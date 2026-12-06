@@ -898,11 +898,20 @@ xav_align_down_8(X) ->
 xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
     case (Slot > EndSlot) of
         true -> Rslots;
-        false -> xav_taint_gc_loop(al_wrap((Slot + 8)), EndSlot, xav_rs_put(Rslots, Slot, true))
+        false ->
+            xav_taint_gc_loop(
+                al_wrap((Slot + 8)),
+                EndSlot,
+                case (xav_rs_get(Rslots, Slot) =:= clob) of
+                    true -> Rslots;
+                    false -> xav_rs_put(Rslots, Slot, true)
+                end
+            )
     end.
 
 %% Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-%% while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+%% while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+%% call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 % -spec xav_taint_store_loop(integer(), integer(), integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_taint_store_loop(Slot, EndSlot, Lo, Hi, Rslots) ->
     case (Slot > EndSlot) of
@@ -913,9 +922,13 @@ xav_taint_store_loop(Slot, EndSlot, Lo, Hi, Rslots) ->
                 EndSlot,
                 Lo,
                 Hi,
-                case (((Slot < Lo) orelse (al_wrap((Slot + 8)) > Hi)) andalso (xav_rs_get(Rslots, Slot) =:= uninit)) of
-                    true -> Rslots;
-                    false -> xav_rs_put(Rslots, Slot, true)
+                begin
+                    Tag = xav_rs_get(Rslots, Slot),
+                    case ((Tag =:= clob) orelse
+                        (((Slot < Lo) orelse (al_wrap((Slot + 8)) > Hi)) andalso (Tag =:= uninit))) of
+                        true -> Rslots;
+                        false -> xav_rs_put(Rslots, Slot, true)
+                    end
                 end
             )
     end.
@@ -934,7 +947,7 @@ xav_taint_store_range(Lo, Hi, Rslots) ->
     end.
 
 %% Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-%% slots already known to hold raw values stay raw.
+%% slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
     case (Off < End) of
         true -> Rslots;
@@ -942,9 +955,12 @@ xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
             xav_uninit_range_loop(
                 al_wrap((Off - 8)),
                 End,
-                case (al_truthy(KeepRaw) andalso (xav_rs_get(Rslots, Off) =:= true)) of
-                    true -> Rslots;
-                    false -> xav_rs_put(Rslots, Off, uninit)
+                begin
+                    Tag = xav_rs_get(Rslots, Off),
+                    case ((Tag =:= clob) orelse (al_truthy(KeepRaw) andalso (Tag =:= true))) of
+                        true -> Rslots;
+                        false -> xav_rs_put(Rslots, Off, uninit)
+                    end
                 end,
                 KeepRaw
             )

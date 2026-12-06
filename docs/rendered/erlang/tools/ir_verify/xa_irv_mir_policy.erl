@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_rt_variadic_p/1, xav_amir_call_prov_err/5]).
+-export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 % -spec xav_rt_strict_unpriv_p(list()) -> boolean().
@@ -163,7 +163,7 @@ xav_ubnd_step_inst(Ins, Ubnds, Um) ->
         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 60 -> {values, Ubnds, Um};
         4 -> D = xav_i1(Ins),
         Imm = xav_i2(Ins),
-        case (is_number(Imm) andalso (Imm >= 0) andalso (Imm =< 2147483646)) of
+        case (al_truthy(fixnump(Imm)) andalso (Imm >= 0) andalso (Imm =< 2147483646)) of
             true -> {values, al_put(Ubnds, D, al_wrap((Imm + 1))), (Um bor xav_bitm(D))};
             false -> xav_ubnd_del_reg(Ubnds, Um, D)
         end;
@@ -180,13 +180,13 @@ xav_ubnd_step_inst(Ins, Ubnds, Um) ->
         end;
         31 -> D_3 = xav_i1(Ins),
         M = xav_i2(Ins),
-        case (is_number(M) andalso (M >= 0) andalso (M =< 2147483646)) of
+        case (al_truthy(fixnump(M)) andalso (M >= 0) andalso (M =< 2147483646)) of
             true -> {values, al_put(Ubnds, D_3, al_wrap((M + 1))), (Um bor xav_bitm(D_3))};
             false -> xav_ubnd_del_reg(Ubnds, Um, D_3)
         end;
         35 -> D_4 = xav_i1(Ins),
         Imm_1 = xav_i2(Ins),
-        K = case is_number(Imm_1) of
+        K = case al_truthy(fixnump(Imm_1)) of
             true -> (Imm_1 band 63);
             false -> 0
         end,
@@ -218,10 +218,10 @@ xav_ubnd_branch_edge(Imap, S, E, L2b, FallBlk) ->
             Op1 = al_car(Ins1),
             case (not ((Op1 =:= 10) andalso
                 ((Op0 =:= 5) orelse (Op0 =:= 6)) andalso
-                is_number(xav_i1(Ins1)) andalso
+                al_truthy(fixnump(xav_i1(Ins1))) andalso
                 (xav_i1(Ins1) >= 0) andalso
                 (xav_i1(Ins1) < 16) andalso
-                is_number(xav_i2(Ins1)) andalso
+                al_truthy(fixnump(xav_i2(Ins1))) andalso
                 (xav_i2(Ins1) >= 0) andalso
                 (xav_i2(Ins1) =< 2147483646))) of
                 true -> {values, -1, -1, 0};
@@ -286,7 +286,8 @@ xav_ubnd_mark_edges(Edges, TgtBlk, R, U, Acc) ->
                             al_at(St, 9),
                             al_at(St, 10),
                             Nub,
-                            Num
+                            Num,
+                            al_at(St, 13)
                         )), Acc)
                     );
                 false -> xav_ubnd_mark_edges(al_cdr(Edges), TgtBlk, R, U, al_cons(Ed, Acc))
@@ -342,7 +343,9 @@ xav_amir_jtbl_bounds_err(Ins, St, Tlbl, Span, FnName, Idx) ->
     end.
 
 %% Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
-%% Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation.
+%% Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
+%% raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
+%% rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 % local
 % -spec xav_amir_rt_core_allow_p(string()) -> boolean().
 xav_amir_rt_core_allow_p(Lbl) ->
@@ -360,15 +363,10 @@ xav_amir_rt_core_allow_p(Lbl) ->
                     (Lbl =:= "rt_arena_unwind_to_depth") orelse
                     (Lbl =:= "rt_add2") orelse
                     (Lbl =:= "rt_add2_fold"));
-                98 -> ((Lbl =:= "rt_bad_ret") orelse (Lbl =:= "rt_big_cmp_abs"));
-                99 -> ((Lbl =:= "rt_call_clo") orelse
-                    (Lbl =:= "rt_call_clo_vec") orelse
-                    (Lbl =:= "rt_cmp") orelse
-                    (Lbl =:= "rt_cmp_i") orelse
-                    (Lbl =:= "rt_cstr_to_num") orelse
-                    (Lbl =:= "rt_crc32c_hw"));
+                98 -> (Lbl =:= "rt_bad_ret");
+                99 -> ((Lbl =:= "rt_call_clo") orelse (Lbl =:= "rt_cmp") orelse (Lbl =:= "rt_cmp_i"));
                 100 -> ((Lbl =:= "rt_div_zero") orelse (Lbl =:= "rt_div2"));
-                101 -> ((Lbl =:= "rt_error") orelse (Lbl =:= "rt_equal_bool") orelse (Lbl =:= "rt_el_core"));
+                101 -> (Lbl =:= "rt_equal_bool");
                 102 -> ((Lbl =:= "rt_fx_ovf") orelse
                     (Lbl =:= "rt_fatal_str") orelse
                     (Lbl =:= "rt_f64_both") orelse
@@ -383,14 +381,13 @@ xav_amir_rt_core_allow_p(Lbl) ->
                     (Lbl =:= "rt_mod2") orelse
                     (Lbl =:= "rt_map_get_str_range"));
                 110 -> (Lbl =:= "rt_neg");
-                114 -> ((Lbl =:= "rt_ryu_ent_mv") orelse (Lbl =:= "rt_rem_slot"));
+                114 -> (Lbl =:= "rt_rem_slot");
                 115 -> ((Lbl =:= "rt_sandbox_fuel_err") orelse
                     (Lbl =:= "rt_sandbox_tick") orelse
                     (Lbl =:= "rt_sb_cap_err") orelse
                     (Lbl =:= "rt_sb_stack_err") orelse
                     (Lbl =:= "rt_sub2") orelse
                     (Lbl =:= "rt_sub2_fold") orelse
-                    (Lbl =:= "rt_sha256_blocks_shani") orelse
                     (Lbl =:= "rt_slice_chk") orelse
                     (Lbl =:= "rt_str_append2") orelse
                     (Lbl =:= "rt_str_range_eq") orelse
@@ -398,10 +395,7 @@ xav_amir_rt_core_allow_p(Lbl) ->
                     (Lbl =:= "rt_str_range_to_sym"));
                 116 -> ((Lbl =:= "rt_tail_guard") orelse (Lbl =:= "rt_tail_guard_chk") orelse (Lbl =:= "rt_type_err"));
                 117 -> ((Lbl =:= "rt_unwind_return") orelse (Lbl =:= "rt_u64_to_val"));
-                118 -> ((Lbl =:= "rt_val_to_i64") orelse
-                    (Lbl =:= "rt_val_to_raw_i64") orelse
-                    (Lbl =:= "rt_vref_f64s") orelse
-                    (Lbl =:= "rt_vref_i64s"));
+                118 -> ((Lbl =:= "rt_val_to_i64") orelse (Lbl =:= "rt_val_to_raw_i64"));
                 119 -> ((Lbl =:= "rt_w1d_in_nursery") orelse
                     (Lbl =:= "rt_w1d_vec_writable") orelse
                     (Lbl =:= "rt_w1d_strbuf_writable"));
@@ -409,8 +403,9 @@ xav_amir_rt_core_allow_p(Lbl) ->
             end
     end.
 
-%% Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR
-%% (excludes scheduler/slab/uring/reactor/ctx/tc/desc internals).
+%% Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
+%% node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
+%% reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
 % local
 % -spec xav_amir_rt_acr_allow_p(string()) -> boolean().
 xav_amir_rt_acr_allow_p(Lbl) ->
@@ -424,22 +419,26 @@ xav_amir_rt_acr_allow_p(Lbl) ->
                 105 -> string_eq_at(Lbl, 0, "rt_acr_io_");
                 108 -> (Lbl =:= "rt_acr_link");
                 109 -> ((Lbl =:= "rt_acr_monitor") orelse (Lbl =:= "rt_acr_monotonic_ns"));
-                110 -> string_eq_at(Lbl, 0, "rt_acr_node_");
+                110 -> ((Lbl =:= "rt_acr_node_connect") orelse (Lbl =:= "rt_acr_node_listen"));
                 112 -> ((Lbl =:= "rt_acr_poll") orelse
                     (Lbl =:= "rt_acr_pid_alive") orelse
                     (Lbl =:= "rt_acr_pmap") orelse
                     (Lbl =:= "rt_acr_pmap_vec") orelse
                     (Lbl =:= "rt_acr_pfold") orelse
                     (Lbl =:= "rt_acr_par_run"));
-                114 -> string_eq_at(Lbl, 0, "rt_acr_recv");
+                114 -> ((Lbl =:= "rt_acr_recv") orelse
+                    (Lbl =:= "rt_acr_recv_timeout") orelse
+                    (Lbl =:= "rt_acr_recv_mbox_raw") orelse
+                    (Lbl =:= "rt_acr_recv_f64_vec") orelse
+                    (Lbl =:= "rt_acr_recv_i64_vec"));
                 115 -> ((Lbl =:= "rt_acr_spawn") orelse
                     (Lbl =:= "rt_acr_send") orelse
                     (Lbl =:= "rt_acr_send_move") orelse
                     (Lbl =:= "rt_acr_self"));
-                116 -> case string_eq_at(Lbl, 0, "rt_acr_tcp") of
+                116 -> case (Lbl =:= "rt_acr_trap_exit") of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
-                        (Lbl =:= "rt_acr_trap_exit")
+                        xav_amir_rt_acr_tcp_allow_p(Lbl)
                 end;
                 117 -> case string_eq_at(Lbl, 0, "rt_acr_udp_") of
                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
@@ -450,6 +449,99 @@ xav_amir_rt_acr_allow_p(Lbl) ->
                                 (Lbl =:= "rt_acr_unlink")
                         end
                 end;
+                _ -> nil
+            end
+    end.
+
+%% Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
+% local
+% -spec xav_amir_rt_acr_tcp_allow_p(string()) -> boolean().
+xav_amir_rt_acr_tcp_allow_p(Lbl) ->
+    ((Lbl =:= "rt_acr_tcp_accept") orelse
+        (Lbl =:= "rt_acr_tcp_close") orelse
+        (Lbl =:= "rt_acr_tcp_connect") orelse
+        (Lbl =:= "rt_acr_tcp_listen") orelse
+        (Lbl =:= "rt_acr_tcp_listen_reuseport") orelse
+        (Lbl =:= "rt_acr_tcp_owner_cas") orelse
+        (Lbl =:= "rt_acr_tcp_read") orelse
+        (Lbl =:= "rt_acr_tcp_sendfile") orelse
+        (Lbl =:= "rt_acr_tcp_write") orelse
+        (Lbl =:= "rt_acr_tcp6_connect") orelse
+        (Lbl =:= "rt_acr_tcp6_listen") orelse
+        (Lbl =:= "rt_acr_tcp6_listen_reuseport")).
+
+%% Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
+%% src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
+%% `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
+% local
+% -spec xav_amir_rt_ffi_allow_p(string()) -> boolean().
+xav_amir_rt_ffi_allow_p(Lbl) ->
+    case (al_len(Lbl) < 9) of
+        true -> nil;
+        false ->
+            case al_at(Lbl, 7) of
+                97 -> (Lbl =:= "rt_ffi_alloc_buf");
+                98 -> ((Lbl =:= "rt_ffi_bool_to_val") orelse (Lbl =:= "rt_ffi_box_f64"));
+                99 -> ((Lbl =:= "rt_ffi_cleanup_pop_one") orelse
+                    (Lbl =:= "rt_ffi_cleanup_unwind") orelse
+                    (Lbl =:= "rt_ffi_clear_last_err") orelse
+                    (Lbl =:= "rt_ffi_copy_at") orelse
+                    (Lbl =:= "rt_ffi_cstr_to_val"));
+                102 -> ((Lbl =:= "rt_ffi_f64_dot_norm_ptr") orelse
+                    (Lbl =:= "rt_ffi_f64_dot_ptr") orelse
+                    (Lbl =:= "rt_ffi_find_json_special") orelse
+                    (Lbl =:= "rt_ffi_free_buf"));
+                105 -> (Lbl =:= "rt_ffi_i64_to_val");
+                109 -> ((Lbl =:= "rt_ffi_memcpy") orelse (Lbl =:= "rt_ffi_memeq") orelse (Lbl =:= "rt_ffi_memset"));
+                110 -> (Lbl =:= "rt_ffi_null_ptr");
+                112 -> ((Lbl =:= "rt_ffi_parse_f64_to") orelse
+                    (Lbl =:= "rt_ffi_parse_i64_to") orelse
+                    (Lbl =:= "rt_ffi_ptr_add") orelse
+                    (Lbl =:= "rt_ffi_ptr_null_p"));
+                114 -> ((Lbl =:= "rt_ffi_read_bytes") orelse
+                    (Lbl =:= "rt_ffi_read_cstr") orelse
+                    (Lbl =:= "rt_ffi_read_f64") orelse
+                    (Lbl =:= "rt_ffi_read_f64_vec") orelse
+                    (Lbl =:= "rt_ffi_read_f64_vec_into") orelse
+                    (Lbl =:= "rt_ffi_read_i32") orelse
+                    (Lbl =:= "rt_ffi_read_i64") orelse
+                    (Lbl =:= "rt_ffi_read_i64_fx") orelse
+                    (Lbl =:= "rt_ffi_read_i64_vec") orelse
+                    (Lbl =:= "rt_ffi_read_leb128_to") orelse
+                    (Lbl =:= "rt_ffi_read_str") orelse
+                    (Lbl =:= "rt_ffi_read_u32") orelse
+                    (Lbl =:= "rt_ffi_read_u8") orelse
+                    (Lbl =:= "rt_ffi_read_zigzag_array") orelse
+                    (Lbl =:= "rt_ffi_read_zigzag_to"));
+                115 -> ((Lbl =:= "rt_ffi_scan_copy_json_str") orelse
+                    (Lbl =:= "rt_ffi_secret_alloc") orelse
+                    (Lbl =:= "rt_ffi_set_last_err") orelse
+                    (Lbl =:= "rt_ffi_set_last_err_val") orelse
+                    (Lbl =:= "rt_ffi_skip_json_ws") orelse
+                    (Lbl =:= "rt_ffi_span_eq") orelse
+                    (Lbl =:= "rt_ffi_state_get") orelse
+                    (Lbl =:= "rt_ffi_state_set"));
+                117 -> (Lbl =:= "rt_ffi_u64_to_val");
+                118 -> ((Lbl =:= "rt_ffi_val_to_bool") orelse
+                    (Lbl =:= "rt_ffi_val_to_cstr_buf") orelse
+                    (Lbl =:= "rt_ffi_val_to_f32") orelse
+                    (Lbl =:= "rt_ffi_val_to_f64") orelse
+                    (Lbl =:= "rt_ffi_val_to_i32") orelse
+                    (Lbl =:= "rt_ffi_val_to_i64") orelse
+                    (Lbl =:= "rt_ffi_val_to_u32") orelse
+                    (Lbl =:= "rt_ffi_val_to_u64"));
+                119 -> ((Lbl =:= "rt_ffi_write_bytes") orelse
+                    (Lbl =:= "rt_ffi_write_f64") orelse
+                    (Lbl =:= "rt_ffi_write_f64_vec") orelse
+                    (Lbl =:= "rt_ffi_write_i32") orelse
+                    (Lbl =:= "rt_ffi_write_i64") orelse
+                    (Lbl =:= "rt_ffi_write_i64_vec") orelse
+                    (Lbl =:= "rt_ffi_write_leb128") orelse
+                    (Lbl =:= "rt_ffi_write_u8") orelse
+                    (Lbl =:= "rt_ffi_write_zigzag") orelse
+                    (Lbl =:= "rt_ffi_write_zigzag_array") orelse
+                    (Lbl =:= "rt_ffi_write_zigzag_from"));
+                122 -> (Lbl =:= "rt_ffi_zeroize");
                 _ -> nil
             end
     end.
@@ -469,7 +561,7 @@ xav_amir_rt_callable_fast_p(Lbl) ->
                     false -> case al_truthy(string_eq_at(Lbl, 0, "rt_fbip_")) of
                         true -> true;
                         false -> case al_truthy(string_eq_at(Lbl, 0, "rt_ffi_")) of
-                            true -> true;
+                            true -> xav_amir_rt_ffi_allow_p(Lbl);
                             false -> case al_truthy(string_eq_at(Lbl, 0, "rt_acr_")) of
                                 true -> xav_amir_rt_acr_allow_p(Lbl);
                                 false -> xav_amir_rt_core_allow_p(Lbl)
@@ -484,7 +576,7 @@ xav_amir_rt_callable_fast_p(Lbl) ->
 %% Tier A (default): true when `lbl` is an audited user-callable `rt_*` runtime entrypoint.
 %% Rejects all `rt_pal_*`, `rt_gc_run`, `rt_old_alloc`, `rt_w1s_*`, `rt_w2s_*`, `rt_w2p_*`,
 %% `rt_acr_reactor_*`, `rt_acr_slab_*`, `rt_acr_uring_*`, `rt_acr_ctx_*`, `rt_lib_*`, `rt_perm_*`,
-%% `rt_clone_thread`, `rt_jit_invoke_tramp`, and any uncatalogued runtime symbol.
+%% `rt_clone_thread`, `rt_jit_invoke_tramp`, raw internal FFI/ACR/crypto helpers, and any uncatalogued symbol.
 % -spec xav_amir_rt_callable_p(any()) -> boolean().
 xav_amir_rt_callable_p(Lbl) ->
     case (not is_list(Lbl)) of
@@ -682,15 +774,56 @@ xav_amir_clo_strict_unpriv_p(Lbl) ->
         end
     end.
 
+%% Tier B (`--strict-unpriv`): true when `lbl` names an unverified cross-unit symbol: a label outside `rt_*` and
+%% outside this dump's function entries that carries an XAO object prefix, a cross-unit `xfn_`/`xfn:` entry, or a
+%% bare exported closure `xclo:<name>` whose `xfn:<name>` this dump does not define.
+% -spec xav_amir_strict_cross_unit_lbl_p(any(), xai_str_set()) -> boolean().
+xav_amir_strict_cross_unit_lbl_p(Lbl, FnEntries) ->
+    case (not is_list(Lbl)) of
+        true -> nil;
+        false -> case al_truthy(string_eq_at(Lbl, 0, "rt_")) of
+            true -> nil;
+            false -> case maps:is_key(Lbl, FnEntries) of
+                true -> nil;
+                false -> case (xav_amir_objpfx_len(Lbl) > 0) of
+                    true -> true;
+                    false -> case (al_truthy(string_eq_at(Lbl, 0, "xfn_")) orelse al_truthy(string_eq_at(Lbl, 0, "xfn:"))) of
+                        true -> true;
+                        false -> case al_truthy(string_eq_at(Lbl, 0, "xclo:")) of
+                            true -> (not maps:is_key(("xfn:" ++ al_sub(Lbl, 5, al_len(Lbl))), FnEntries));
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
 % -spec xav_amir_rt_variadic_p(string()) -> boolean().
 xav_amir_rt_variadic_p(Lbl) ->
     xav_rt_variadic_name_p(Lbl).
 
+%% True when any 8-byte aligned frame slot in `[lo, hi)` is tagged raw, uninitialized, or a dead call-clobbered spill.
+% local
+% -spec xav_amir_staged_slots_bad_p(xai_rslots_map(), integer(), integer()) -> boolean().
+xav_amir_staged_slots_bad_p(Rslots, Lo, Hi) ->
+    case (Lo >= Hi) of
+        true -> nil;
+        false -> case al_truthy(begin
+            V = xav_rs_get(Rslots, Lo),
+            ((not (V =:= nil orelse V =:= [])) andalso (not (V =:= nfx)) andalso (not (V =:= fx)))
+        end) of
+            true -> true;
+            false -> xav_amir_staged_slots_bad_p(Rslots, al_wrap((Lo + 8)), Hi)
+        end
+    end.
+
 %% Check staged-argument frame window for `(count-reg, base-reg)`: fails closed unless `count-reg` has a proven
 %% unsigned upper bound `N = ub - 1`. When `N == 0`, `base-reg` is never dereferenced; when `N > 0`, `base-reg`
-%% MUST be a tracked frame pointer at an aligned offset inside the counted GC-slot window `[rbp - 8*(nslots+1) .. rbp - 8)`
-%% whose entire non-wrapping footprint `[off .. off + 8*N)` stays strictly below `-8`.
+%% MUST be a tracked frame pointer at an aligned offset inside both the allocated stack `[rsp+8 .. -8)` and the
+%% counted GC-slot window `[rbp - 8*(nslots+1) .. rbp - 8)` whose entire footprint `[off .. off + 8*N)` holds
+%% initialized tagged values and stays strictly below `-8`.
 % local
 % -spec xav_amir_staged_window_err(xai_amir_st(), integer(), integer(), string(), string(), integer()) -> string().
 xav_amir_staged_window_err(St, CntReg, BaseReg, Tgt, FnName, Idx) ->
@@ -717,11 +850,18 @@ xav_amir_staged_window_err(St, CntReg, BaseReg, Tgt, FnName, Idx) ->
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array base in " ++ xav_reg_name(BaseReg) ++ " is not a counted frame pointer for " ++ Tgt);
                 false -> RbpOff = al_wrap((Be + 8)),
                 GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
-                case ((RbpOff < GcLo) orelse (RbpOff >= -8) orelse (not ((RbpOff band 7) =:= 0))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array base [rbp" ++ al_str(RbpOff) ++ "] outside counted GC window for " ++ Tgt);
-                    false -> case (al_wrap((RbpOff + al_wrap((8 * MaxCnt)))) > -8) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array footprint [rbp" ++ al_str(RbpOff) ++ " + " ++ al_str(al_wrap((8 * MaxCnt))) ++ ") overlaps protected frame header for " ++ Tgt);
-                        false -> ""
+                EndOff = al_wrap((RbpOff + al_wrap((8 * MaxCnt)))),
+                case (RbpOff < al_wrap((al_at(St, 0) + 8))) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array base [rbp" ++ al_str(RbpOff) ++ "] below allocated stack rsp for " ++ Tgt);
+                    false -> case ((RbpOff < GcLo) orelse (RbpOff >= -8) orelse (not ((RbpOff band 7) =:= 0))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array base [rbp" ++ al_str(RbpOff) ++ "] outside counted GC window for " ++ Tgt);
+                        false -> case (EndOff > -8) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array footprint [rbp" ++ al_str(RbpOff) ++ " + " ++ al_str(al_wrap((8 * MaxCnt))) ++ ") overlaps protected frame header for " ++ Tgt);
+                            false -> case al_truthy(xav_amir_staged_slots_bad_p(al_at(St, 6), RbpOff, EndOff)) of
+                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": staged-array footprint [rbp" ++ al_str(RbpOff) ++ ".." ++ al_str(EndOff) ++ ") contains raw/uninit slot for " ++ Tgt);
+                                false -> ""
+                            end
+                        end
                     end
                 end
             end
@@ -730,8 +870,8 @@ xav_amir_staged_window_err(St, CntReg, BaseReg, Tgt, FnName, Idx) ->
 
 %% Check one SysV/closure argument register `r` at a call/jmp to `tgt` (or indirect when `tgt` is nil).
 % local
-% -spec xav_amir_check_arg_reg(integer(), xai_fp_map(), any(), integer(), integer(), integer(), string(), integer()) -> string().
-xav_amir_check_arg_reg(R, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx) ->
+% -spec xav_amir_check_arg_reg(integer(), xai_fp_map(), integer(), any(), integer(), integer(), integer(), string(), integer()) -> string().
+xav_amir_check_arg_reg(R, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx) ->
     Bit = xav_bitm(R),
     case ((not (R =:= AllowTcR)) andalso maps:is_key(al_wrap((R + 16)), Fpm)) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": thread-context pointer passed in " ++ xav_reg_name(R) ++ " to " ++ case (Tgt =:= nil orelse Tgt =:= []) of
@@ -753,39 +893,101 @@ end);
     true -> "<indirect>";
     false -> al_str(Tgt)
 end);
-                    false -> ""
+                    false -> case ((not ((Dm band Bit) =:= 0)) andalso al_truthy(xav_amir_clob_arg_checked_p(Tgt, R))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": call-clobbered register passed in " ++ xav_reg_name(R) ++ " to " ++ al_str(Tgt));
+                        false -> ""
+                    end
                 end
+            end
+        end
+    end.
+
+%% True when a call-clobbered dead register (state slot 13) in `r` must be rejected at a transfer to `tgt`: every
+%% direct target but an indirect one (`nil`, whose arity is unknown), the published multi-value return registers
+%% (checked through the slot-13 publication bad flag instead), r10 of rt_call_clo (an output there) and the
+%% forwarded argument registers of rt_tail_guard (checked against the tail callee, xav-amir-tg-clob-err).
+% local
+% -spec xav_amir_clob_arg_checked_p(any(), integer()) -> boolean().
+xav_amir_clob_arg_checked_p(Tgt, R) ->
+    case (Tgt =:= nil orelse Tgt =:= []) of
+        true -> nil;
+        false -> case (Tgt =:= "<mv-return>") of
+            true -> nil;
+            false -> case (Tgt =:= "rt_call_clo") of
+                true -> (not (R =:= 10));
+                false -> case (Tgt =:= "rt_tail_guard") of
+                    true -> (R =:= 11);
+                    false -> true
+                end
+            end
+        end
+    end.
+
+%% Check every GPR set in `mask` (ascending register order) at a transfer to `tgt` with xav-amir-check-arg-reg.
+% -spec xav_amir_check_mask_regs(integer(), integer(), xai_fp_map(), integer(), any(), integer(), integer(), integer(), string(), integer()) -> string().
+xav_amir_check_mask_regs(Mask, R, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx) ->
+    case ((Mask =:= 0) orelse (R >= 16)) of
+        true -> "";
+        false -> case ((Mask band 1) =:= 0) of
+            true -> xav_amir_check_mask_regs(
+                (Mask bsr 1),
+                al_wrap((R + 1)),
+                Fpm,
+                Dm,
+                Tgt,
+                AllowFrameR,
+                AllowElblR,
+                AllowTcR,
+                FnName,
+                Idx
+            );
+            false -> E = xav_amir_check_arg_reg(R, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+            case (not (E =:= "")) of
+                true -> E;
+                false ->
+                    xav_amir_check_mask_regs(
+                        (Mask bsr 1),
+                        al_wrap((R + 1)),
+                        Fpm,
+                        Dm,
+                        Tgt,
+                        AllowFrameR,
+                        AllowElblR,
+                        AllowTcR,
+                        FnName,
+                        Idx
+                    )
             end
         end
     end.
 
 %% Check the first `n` SysV GPR argument registers (`rdi, rsi, rdx, rcx, r8, r9`) in exact order with zero list allocation.
 % local
-% -spec xav_amir_check_sysv_n(integer(), xai_fp_map(), any(), integer(), integer(), integer(), string(), integer()) -> string().
-xav_amir_check_sysv_n(N, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx) ->
+% -spec xav_amir_check_sysv_n(integer(), xai_fp_map(), integer(), any(), integer(), integer(), integer(), string(), integer()) -> string().
+xav_amir_check_sysv_n(N, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx) ->
     case (N =< 0) of
         true -> "";
         false ->
-            E1 = xav_amir_check_arg_reg(7, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+            E1 = xav_amir_check_arg_reg(7, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
             case ((not (E1 =:= "")) orelse (N =< 1)) of
                 true -> E1;
                 false ->
-                    E2 = xav_amir_check_arg_reg(6, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+                    E2 = xav_amir_check_arg_reg(6, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
                     case ((not (E2 =:= "")) orelse (N =< 2)) of
                         true -> E2;
                         false ->
-                            E3 = xav_amir_check_arg_reg(2, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+                            E3 = xav_amir_check_arg_reg(2, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
                             case ((not (E3 =:= "")) orelse (N =< 3)) of
                                 true -> E3;
                                 false ->
-                                    E4 = xav_amir_check_arg_reg(1, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+                                    E4 = xav_amir_check_arg_reg(1, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
                                     case ((not (E4 =:= "")) orelse (N =< 4)) of
                                         true -> E4;
                                         false ->
-                                            E5 = xav_amir_check_arg_reg(8, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
+                                            E5 = xav_amir_check_arg_reg(8, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx),
                                             case ((not (E5 =:= "")) orelse (N =< 5)) of
                                                 true -> E5;
-                                                false -> xav_amir_check_arg_reg(9, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx)
+                                                false -> xav_amir_check_arg_reg(9, Fpm, Dm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Idx)
                                             end
                                     end
                             end
@@ -795,30 +997,30 @@ xav_amir_check_sysv_n(N, Fpm, Tgt, AllowFrameR, AllowElblR, AllowTcR, FnName, Id
 
 %% Check closure-call argument registers `(7, 6, 2, 10)` in exact order with zero list allocation.
 % local
-% -spec xav_amir_check_clo_regs(xai_fp_map(), any(), integer(), string(), integer()) -> string().
-xav_amir_check_clo_regs(Fpm, Tgt, AllowFrameR, FnName, Idx) ->
-    E = xav_amir_check_sysv_n(3, Fpm, Tgt, AllowFrameR, -1, -1, FnName, Idx),
+% -spec xav_amir_check_clo_regs(xai_fp_map(), integer(), any(), integer(), string(), integer()) -> string().
+xav_amir_check_clo_regs(Fpm, Dm, Tgt, AllowFrameR, FnName, Idx) ->
+    E = xav_amir_check_sysv_n(3, Fpm, Dm, Tgt, AllowFrameR, -1, -1, FnName, Idx),
     case (not (E =:= "")) of
         true -> E;
-        false -> xav_amir_check_arg_reg(10, Fpm, Tgt, AllowFrameR, -1, -1, FnName, Idx)
+        false -> xav_amir_check_arg_reg(10, Fpm, Dm, Tgt, AllowFrameR, -1, -1, FnName, Idx)
     end.
 
 %% Check `rt_tail_guard` argument registers `(7, 6, 2, 1, 8, 9, 10, 0, 11)` in exact order with zero list allocation.
 % local
-% -spec xav_amir_check_tg_regs(xai_fp_map(), any(), string(), integer()) -> string().
-xav_amir_check_tg_regs(Fpm, Tgt, FnName, Idx) ->
-    E = xav_amir_check_sysv_n(6, Fpm, Tgt, -1, 11, -1, FnName, Idx),
+% -spec xav_amir_check_tg_regs(xai_fp_map(), integer(), any(), string(), integer()) -> string().
+xav_amir_check_tg_regs(Fpm, Dm, Tgt, FnName, Idx) ->
+    E = xav_amir_check_sysv_n(6, Fpm, Dm, Tgt, -1, 11, -1, FnName, Idx),
     case (not (E =:= "")) of
         true -> E;
         false ->
-            E7 = xav_amir_check_arg_reg(10, Fpm, Tgt, -1, 11, -1, FnName, Idx),
+            E7 = xav_amir_check_arg_reg(10, Fpm, Dm, Tgt, -1, 11, -1, FnName, Idx),
             case (not (E7 =:= "")) of
                 true -> E7;
                 false ->
-                    E8 = xav_amir_check_arg_reg(0, Fpm, Tgt, -1, 11, -1, FnName, Idx),
+                    E8 = xav_amir_check_arg_reg(0, Fpm, Dm, Tgt, -1, 11, -1, FnName, Idx),
                     case (not (E8 =:= "")) of
                         true -> E8;
-                        false -> xav_amir_check_arg_reg(11, Fpm, Tgt, -1, 11, -1, FnName, Idx)
+                        false -> xav_amir_check_arg_reg(11, Fpm, Dm, Tgt, -1, 11, -1, FnName, Idx)
                     end
             end
     end.
@@ -842,7 +1044,9 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_u32") orelse
             (Nm =:= "rt_b_bytes_u64") orelse
             (Nm =:= "rt_b_bytes_concat") orelse
-            (Nm =:= "rt_b_bytes_crc32c")) of
+            (Nm =:= "rt_b_bytes_crc32c") orelse
+            (Nm =:= "rt_b_bytes_ascii_upcase") orelse
+            (Nm =:= "rt_b_bytes_ascii_downcase")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse
@@ -856,13 +1060,31 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_f64be_at") orelse
                 (Nm =:= "rt_b_bytes_skip_ws") orelse
                 (Nm =:= "rt_b_bytes_find_non_ascii") orelse
-                (Nm =:= "rt_b_bytes_scan_atom")) of
+                (Nm =:= "rt_b_bytes_scan_atom") orelse
+                (Nm =:= "rt_b_bytes_aes128_ecb_block")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
-                    (Nm =:= "rt_b_bytes_find_byte")) of
+                    (Nm =:= "rt_b_bytes_find_byte") orelse
+                    (Nm =:= "rt_b_bytes_find_json_special") orelse
+                    (Nm =:= "rt_b_bytes_skip_json_ws") orelse
+                    (Nm =:= "rt_b_bytes_from_tvec") orelse
+                    (Nm =:= "rt_b_bytes_to_i64_vec") orelse
+                    (Nm =:= "rt_b_bytes_to_f64_vec") orelse
+                    (Nm =:= "rt_b_bytes_to_i32_vec") orelse
+                    (Nm =:= "rt_b_bytes_to_f32_vec")) of
                     true -> 3;
-                    false -> -1
+                    false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
+                        (Nm =:= "rt_b_bytes_xxh32") orelse
+                        (Nm =:= "rt_b_bytes_xxh64") orelse
+                        (Nm =:= "rt_b_bytes_xxh64_low") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_seal") orelse
+                        (Nm =:= "rt_b_bytes_aes128_gcm_open") orelse
+                        (Nm =:= "rt_b_bytes_chacha20_poly1305_seal") orelse
+                        (Nm =:= "rt_b_bytes_chacha20_poly1305_open")) of
+                        true -> 4;
+                        false -> -1
+                    end
                 end
             end
         end;
@@ -880,7 +1102,10 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_cdar") orelse
                         (Nm =:= "rt_b_char_code")) of
                         true -> 1;
-                        false -> -1
+                        false -> case ((Nm =:= "rt_b_crc32c_str") orelse (Nm =:= "rt_b_crc32c_u8_vec")) of
+                            true -> 4;
+                            false -> -1
+                        end
                     end
                 end
             end
@@ -891,6 +1116,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
         end;
         102 -> case ((Nm =:= "rt_b_functionp") orelse
             (Nm =:= "rt_b_futurep") orelse
+            (Nm =:= "rt_b_fixnump") orelse
             (Nm =:= "rt_b_f64p") orelse
             (Nm =:= "rt_b_f64_vecp") orelse
             (Nm =:= "rt_b_f32_vecp") orelse
@@ -905,6 +1131,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_f64_vec_from_list") orelse
             (Nm =:= "rt_b_f64_vec_len") orelse
             (Nm =:= "rt_b_f64_vec_sum") orelse
+            (Nm =:= "rt_b_f64_vec_sum_u") orelse
             (Nm =:= "rt_b_f32_vec_from_list") orelse
             (Nm =:= "rt_b_f32_vec_len") orelse
             (Nm =:= "rt_b_f32_vec_sum")) of
@@ -1065,7 +1292,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                     (Nm =:= "rt_b_shm_ring_call") orelse
                     (Nm =:= "rt_b_sys_fd_read_ptr") orelse
                     (Nm =:= "rt_b_sys_fd_read_exact_ptr") orelse
-                    (Nm =:= "rt_b_sys_fd_write_ptr")) of
+                    (Nm =:= "rt_b_sys_fd_write_ptr") orelse
+                    (Nm =:= "rt_b_strbuf_push_backref")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_string_ref") orelse
                         (Nm =:= "rt_b_string_join") orelse
@@ -1081,6 +1309,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                         false -> case ((Nm =:= "rt_b_symbolp") orelse
                             (Nm =:= "rt_b_stringp") orelse
                             (Nm =:= "rt_b_slicep") orelse
+                            (Nm =:= "rt_b_strbufp") orelse
                             (Nm =:= "rt_b_string_length") orelse
                             (Nm =:= "rt_b_slice_len") orelse
                             (Nm =:= "rt_b_str") orelse
@@ -1101,7 +1330,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                             (Nm =:= "rt_b_shm_ring_attach") orelse
                             (Nm =:= "rt_b_shm_ring_close") orelse
                             (Nm =:= "rt_b_strbuf_len") orelse
-                            (Nm =:= "rt_b_strbuf_to_str")) of
+                            (Nm =:= "rt_b_strbuf_to_str") orelse
+                            (Nm =:= "rt_b_strbuf_clear")) of
                             true -> 1;
                             false -> -1
                         end
@@ -1112,7 +1342,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
         117 -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
             (Nm =:= "rt_b_unix_write_bounded") orelse
             (Nm =:= "rt_b_u8_vec_set") orelse
-            (Nm =:= "rt_b_u8_vec_find")) of
+            (Nm =:= "rt_b_u8_vec_find") orelse
+            (Nm =:= "rt_b_u8_vec_copy_str")) of
             true -> 3;
             false -> case ((Nm =:= "rt_b_unix_write") orelse
                 (Nm =:= "rt_b_u8_vec_make") orelse
@@ -1132,7 +1363,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                 end
             end
         end;
-        118 -> case (Nm =:= "rt_b_vec_ref") of
+        118 -> case ((Nm =:= "rt_b_vec_ref") orelse (Nm =:= "rt_b_vec_make")) of
             true -> 2;
             false -> case (Nm =:= "rt_b_vec_set") of
                 true -> 3;
@@ -1176,64 +1407,71 @@ xav_amir_rt_arity(Tgt) ->
                 true -> Ar;
                 false -> 6
             end;
-            false -> case ((Tgt =:= "rt_arena_enter") orelse
-                (Tgt =:= "rt_arena_exit_mv") orelse
-                (Tgt =:= "rt_sandbox_tick") orelse
-                (Tgt =:= "rt_acr_poll") orelse
-                (Tgt =:= "rt_acr_self") orelse
-                (Tgt =:= "rt_freeze_const_globals") orelse
-                (Tgt =:= "rt_gc_entry")) of
-                true -> 0;
-                false -> case ((Tgt =:= "rt_alloc") orelse
-                    (Tgt =:= "rt_alloc_slow") orelse
-                    (Tgt =:= "rt_arena_exit") orelse
-                    (Tgt =:= "rt_tail_guard_chk") orelse
-                    (Tgt =:= "rt_unwind_return") orelse
-                    (Tgt =:= "rt_bad_ret") orelse
-                    (Tgt =:= "rt_w1d_in_nursery") orelse
-                    (Tgt =:= "rt_w1d_vec_writable") orelse
-                    (Tgt =:= "rt_w1d_strbuf_writable") orelse
+            false -> case ((al_len(Tgt) >= 9) andalso al_truthy(string_eq_at(Tgt, 0, "rt_fbip_"))) of
+                true -> Bn = ("rt_b_" ++ al_sub(Tgt, 8, al_len(Tgt))),
+                C5_1 = al_at(Bn, 5),
+                Ar_1 = case (C5_1 < 108) of
+                    true -> xav_amir_rt_arity_b_lo(Bn, C5_1);
+                    false -> xav_amir_rt_arity_b_hi(Bn, C5_1)
+                end,
+                case (Ar_1 >= 0) of
+                    true -> Ar_1;
+                    false -> 6
+                end;
+                false -> case ((Tgt =:= "rt_arena_enter") orelse
+                    (Tgt =:= "rt_arena_exit_mv") orelse
                     (Tgt =:= "rt_f64_box") orelse
                     (Tgt =:= "rt_f64_box_slow") orelse
-                    (Tgt =:= "rt_f64_unbox") orelse
                     (Tgt =:= "rt_f64_to_str_raw") orelse
-                    (Tgt =:= "rt_i64_to_val") orelse
-                    (Tgt =:= "rt_u64_to_val") orelse
-                    (Tgt =:= "rt_val_to_i64") orelse
-                    (Tgt =:= "rt_val_to_raw_i64") orelse
-                    (Tgt =:= "rt_neg") orelse
-                    (Tgt =:= "rt_fbip_reverse") orelse
-                    (Tgt =:= "rt_ffi_alloc_buf")) of
-                    true -> 1;
-                    false -> case ((Tgt =:= "rt_add2") orelse
-                        (Tgt =:= "rt_add2_fold") orelse
-                        (Tgt =:= "rt_sub2") orelse
-                        (Tgt =:= "rt_sub2_fold") orelse
-                        (Tgt =:= "rt_mul2") orelse
-                        (Tgt =:= "rt_mul2_fold") orelse
-                        (Tgt =:= "rt_div2") orelse
-                        (Tgt =:= "rt_mod2") orelse
-                        (Tgt =:= "rt_cmp") orelse
-                        (Tgt =:= "rt_cmp_i") orelse
-                        (Tgt =:= "rt_equal_bool") orelse
-                        (Tgt =:= "rt_str_append2") orelse
-                        (Tgt =:= "rt_rem_slot") orelse
-                        (Tgt =:= "rt_f64_both") orelse
-                        (Tgt =:= "rt_arena_unwind_to_depth") orelse
-                        (Tgt =:= "rt_cstr_to_num") orelse
-                        (Tgt =:= "rt_ffi_free_buf")) of
-                        true -> 2;
-                        false -> case ((Tgt =:= "rt_fbip_map_put") orelse
-                            (Tgt =:= "rt_fbip_vec_set") orelse
-                            (Tgt =:= "rt_slice_chk") orelse
-                            (Tgt =:= "rt_str_range_to_str") orelse
-                            (Tgt =:= "rt_str_range_to_sym") orelse
-                            (Tgt =:= "rt_sha256_blocks_shani") orelse
-                            (Tgt =:= "rt_crc32c_hw")) of
-                            true -> 3;
-                            false -> case ((Tgt =:= "rt_map_get_str_range") orelse (Tgt =:= "rt_str_range_eq")) of
-                                true -> 4;
-                                false -> 6
+                    (Tgt =:= "rt_sandbox_tick") orelse
+                    (Tgt =:= "rt_acr_poll") orelse
+                    (Tgt =:= "rt_acr_self") orelse
+                    (Tgt =:= "rt_freeze_const_globals") orelse
+                    (Tgt =:= "rt_gc_entry")) of
+                    true -> 0;
+                    false -> case ((Tgt =:= "rt_alloc") orelse
+                        (Tgt =:= "rt_alloc_slow") orelse
+                        (Tgt =:= "rt_arena_exit") orelse
+                        (Tgt =:= "rt_unwind_return") orelse
+                        (Tgt =:= "rt_bad_ret") orelse
+                        (Tgt =:= "rt_fatal_str") orelse
+                        (Tgt =:= "rt_w1d_in_nursery") orelse
+                        (Tgt =:= "rt_w1d_vec_writable") orelse
+                        (Tgt =:= "rt_w1d_strbuf_writable") orelse
+                        (Tgt =:= "rt_f64_unbox") orelse
+                        (Tgt =:= "rt_i64_to_val") orelse
+                        (Tgt =:= "rt_u64_to_val") orelse
+                        (Tgt =:= "rt_val_to_i64") orelse
+                        (Tgt =:= "rt_val_to_raw_i64") orelse
+                        (Tgt =:= "rt_neg") orelse
+                        (Tgt =:= "rt_fbip_reverse") orelse
+                        (Tgt =:= "rt_ffi_alloc_buf")) of
+                        true -> 1;
+                        false -> case ((Tgt =:= "rt_add2") orelse
+                            (Tgt =:= "rt_add2_fold") orelse
+                            (Tgt =:= "rt_sub2") orelse
+                            (Tgt =:= "rt_sub2_fold") orelse
+                            (Tgt =:= "rt_mul2") orelse
+                            (Tgt =:= "rt_mul2_fold") orelse
+                            (Tgt =:= "rt_div2") orelse
+                            (Tgt =:= "rt_mod2") orelse
+                            (Tgt =:= "rt_cmp") orelse
+                            (Tgt =:= "rt_cmp_i") orelse
+                            (Tgt =:= "rt_equal_bool") orelse
+                            (Tgt =:= "rt_str_append2") orelse
+                            (Tgt =:= "rt_rem_slot") orelse
+                            (Tgt =:= "rt_f64_both") orelse
+                            (Tgt =:= "rt_arena_unwind_to_depth") orelse
+                            (Tgt =:= "rt_ffi_free_buf")) of
+                            true -> 2;
+                            false -> case ((Tgt =:= "rt_slice_chk") orelse
+                                (Tgt =:= "rt_str_range_to_str") orelse
+                                (Tgt =:= "rt_str_range_to_sym")) of
+                                true -> 3;
+                                false -> case ((Tgt =:= "rt_map_get_str_range") orelse (Tgt =:= "rt_str_range_eq")) of
+                                    true -> 4;
+                                    false -> 6
+                                end
                             end
                         end
                     end
@@ -1242,66 +1480,149 @@ xav_amir_rt_arity(Tgt) ->
         end
     end.
 
-%% Check indirect `call-r` / `jmp-r` target register `treg` for frame-pointer or TC-pointer targets
+%% Check indirect `call-r` / `jmp-r` target register `treg` for frame-pointer, TC-pointer or call-clobbered dead targets
 %% (local code labels in `treg` are already rejected by xav-amir-step-call / xav-amir-step-ctl).
 % local
-% -spec xav_amir_check_ind_tgt(integer(), xai_fp_map(), string(), integer()) -> string().
-xav_amir_check_ind_tgt(Treg, Fpm, FnName, Idx) ->
-    case (al_len(Fpm) =:= 0) of
+% -spec xav_amir_check_ind_tgt(integer(), xai_fp_map(), integer(), string(), integer()) -> string().
+xav_amir_check_ind_tgt(Treg, Fpm, Dm, FnName, Idx) ->
+    case ((al_len(Fpm) =:= 0) andalso (Dm =:= 0)) of
         true -> "";
         false -> case maps:is_key(al_wrap((Treg + 16)), Fpm) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden indirect transfer to thread-context pointer in " ++ xav_reg_name(Treg));
             false -> case maps:is_key(Treg, Fpm) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden indirect transfer to frame pointer in " ++ xav_reg_name(Treg));
-                false -> ""
+                false -> case (not ((Dm band xav_bitm(Treg)) =:= 0)) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden indirect transfer to call-clobbered register " ++ xav_reg_name(Treg));
+                    false -> ""
+                end
             end
         end
     end.
 
-%% Intra-procedural argument provenance check for direct `rt_*` calls/jumps and indirect `call-r`/`jmp-r`.
-%% Enforces TC, local-code-label, exact-label, and frame-pointer rules (with audited exceptions for
-%% `rt_arena_unwind_to`, `rt_alloc_clo`, `rt_tail_guard`, `rt_call_clo`, and variadic staged arrays).
-% -spec xav_amir_call_prov_err(integer(), any(), xai_amir_st(), string(), integer()) -> string().
-xav_amir_call_prov_err(Op, Tgt, St, FnName, Idx) ->
+%% Proven `count - 1` bound of the staged-array count register `r` is positive (the base register may be read),
+%% from the separate unsigned upper bounds `(ubnds, um)` of `st`.
+% local
+% -spec xav_amir_staged_cnt_pos_p(xai_amir_st(), integer()) -> boolean().
+xav_amir_staged_cnt_pos_p(St, R) ->
+    ((not ((al_at(St, 12) band xav_bitm(R)) =:= 0)) andalso (maps:get(R, al_at(St, 11), nil) > 1)).
+
+%% Live-on-entry GPR mask of a direct user callee `tgt` from the inter-procedural `fn-amasks` table (rt-tbls slot 7):
+%% a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
+%% rsp/rbp/r12/r13 (53199, fail closed).
+% local
+% -spec xav_amir_user_callee_mask(any(), list()) -> integer().
+xav_amir_user_callee_mask(Tgt, RtTbls) ->
+    Amap = case (xav_list_len(RtTbls) >= 8) of
+        true -> al_nth(7, RtTbls);
+        false -> nil
+    end,
+    case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Tgt, Amap)) of
+        true -> maps:get(Tgt, Amap, nil);
+        false -> 53199
+    end.
+
+%% Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
+%% callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
+%% frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
+%% `rt_call_clo` and variadic staged arrays, rt_b_error included: a trap label is exempt only after those).
+% -spec xav_amir_call_prov_err(integer(), any(), xai_amir_st(), list(), string(), integer()) -> string().
+xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
     Fpm = al_at(St, 10),
+    Dm = xav_cd_dead(al_at(St, 13)),
+    Clean = ((al_len(Fpm) =:= 0) andalso (Dm =:= 0)),
     case ((Op =:= 59) orelse (Op =:= 60)) of
-        true -> case is_number(Tgt) of
-            true -> xav_amir_check_ind_tgt(Tgt, Fpm, FnName, Idx);
-            false -> ""
-        end;
-        false -> case ((not is_list(Tgt)) orelse (not al_truthy(string_eq_at(Tgt, 0, "rt_")))) of
+        true -> case al_truthy(Clean) of
             true -> "";
-            false -> case al_truthy(xav_trap_label_p(Tgt)) of
-                true -> "";
+            false -> case (not is_number(Tgt)) of
+                true -> xav_amir_check_sysv_n(6, Fpm, Dm, nil, -1, -1, -1, FnName, Idx);
+                false -> Te = xav_amir_check_ind_tgt(Tgt, Fpm, Dm, FnName, Idx),
+                case (not (Te =:= "")) of
+                    true -> Te;
+                    false -> xav_amir_check_sysv_n(6, Fpm, Dm, nil, -1, Tgt, -1, FnName, Idx)
+                end
+            end
+        end;
+        false -> case (not is_list(Tgt)) of
+            true -> "";
+            false -> case (not al_truthy(string_eq_at(Tgt, 0, "rt_"))) of
+                true -> case al_truthy(Clean) of
+                    true -> "";
+                    false ->
+                        xav_amir_check_mask_regs(
+                            xav_amir_user_callee_mask(Tgt, RtTbls),
+                            0,
+                            Fpm,
+                            Dm,
+                            Tgt,
+                            -1,
+                            -1,
+                            -1,
+                            FnName,
+                            Idx
+                        )
+                end;
                 false -> case (Tgt =:= "rt_arena_unwind_to") of
                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block");
                     false -> case (Tgt =:= "rt_call_clo") of
                         true -> We = xav_amir_staged_window_err(St, 6, 2, Tgt, FnName, Idx),
                         case (not (We =:= "")) of
                             true -> We;
-                            false -> case (al_len(Fpm) =:= 0) of
+                            false -> case al_truthy(Clean) of
                                 true -> "";
-                                false -> xav_amir_check_clo_regs(Fpm, Tgt, 2, FnName, Idx)
+                                false -> xav_amir_check_clo_regs(
+                                    Fpm,
+                                    Dm,
+                                    Tgt,
+                                    case al_truthy(xav_amir_staged_cnt_pos_p(St, 6)) of
+                                        true -> 2;
+                                        false -> -1
+                                    end,
+                                    FnName,
+                                    Idx
+                                )
                             end
                         end;
                         false -> case al_truthy(xav_rt_variadic_name_p(Tgt)) of
                             true -> We_1 = xav_amir_staged_window_err(St, 7, 6, Tgt, FnName, Idx),
                             case (not (We_1 =:= "")) of
                                 true -> We_1;
-                                false -> case (al_len(Fpm) =:= 0) of
+                                false -> case al_truthy(Clean) of
                                     true -> "";
-                                    false -> xav_amir_check_sysv_n(2, Fpm, Tgt, 6, -1, -1, FnName, Idx)
+                                    false -> xav_amir_check_sysv_n(
+                                        2,
+                                        Fpm,
+                                        Dm,
+                                        Tgt,
+                                        case al_truthy(xav_amir_staged_cnt_pos_p(St, 7)) of
+                                            true -> 6;
+                                            false -> -1
+                                        end,
+                                        -1,
+                                        -1,
+                                        FnName,
+                                        Idx
+                                    )
                                 end
                             end;
-                            false -> case (al_len(Fpm) =:= 0) of
+                            false -> case al_truthy(xav_trap_label_p(Tgt)) of
                                 true -> "";
-                                false -> case (Tgt =:= "rt_alloc_clo") of
-                                    true -> xav_amir_check_sysv_n(4, Fpm, Tgt, -1, 7, -1, FnName, Idx);
-                                    false -> case (Tgt =:= "rt_tail_guard") of
-                                        true -> xav_amir_check_tg_regs(Fpm, Tgt, FnName, Idx);
-                                        false -> case (Tgt =:= "rt_call_clo_vec") of
-                                            true -> xav_amir_check_clo_regs(Fpm, Tgt, -1, FnName, Idx);
-                                            false -> xav_amir_check_sysv_n(xav_amir_rt_arity(Tgt), Fpm, Tgt, -1, -1, -1, FnName, Idx)
+                                false -> case al_truthy(Clean) of
+                                    true -> "";
+                                    false -> case (Tgt =:= "rt_alloc_clo") of
+                                        true -> xav_amir_check_sysv_n(4, Fpm, Dm, Tgt, -1, 7, -1, FnName, Idx);
+                                        false -> case (Tgt =:= "rt_tail_guard") of
+                                            true -> xav_amir_check_tg_regs(Fpm, Dm, Tgt, FnName, Idx);
+                                            false -> case (Tgt =:= "rt_tail_guard_chk") of
+                                                true -> E0 = xav_amir_check_arg_reg(0, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx),
+                                                case (not (E0 =:= "")) of
+                                                    true -> E0;
+                                                    false -> xav_amir_check_arg_reg(11, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                end;
+                                                false -> case (Tgt =:= "rt_call_clo_vec") of
+                                                    true -> xav_amir_check_clo_regs(Fpm, Dm, Tgt, -1, FnName, Idx);
+                                                    false -> xav_amir_check_sysv_n(xav_amir_rt_arity(Tgt), Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -1311,6 +1632,395 @@ xav_amir_call_prov_err(Op, Tgt, St, FnName, Idx) ->
                 end
             end
         end
+    end.
+
+%% Check return registers at `ret` (`op 21`) so a callee cannot launder TC, frame, code-label or dead call-clobbered
+%% provenance back to its caller in `rax` (non-`$f64`) or in the multi-value registers published in state slot 13.
+% -spec xav_amir_ret_prov_err(xai_amir_st(), string(), integer()) -> string().
+xav_amir_ret_prov_err(St, FnName, Idx) ->
+    Fpm = al_at(St, 10),
+    Cd = al_at(St, 13),
+    Dm = xav_cd_dead(Cd),
+    case ((al_len(Fpm) =:= 0) andalso (Cd =:= 0)) of
+        true -> "";
+        false ->
+            Mvraw = xav_cd_mv(Cd),
+            Mvk = (Mvraw band 7),
+            E0 = case al_truthy(xav_str_ends_with_p(FnName, "$f64")) of
+                true -> "";
+                false -> xav_amir_check_arg_reg(0, Fpm, Dm, "<return>", -1, -1, -1, FnName, Idx)
+            end,
+            case (not (E0 =:= "")) of
+                true -> E0;
+                false -> case (not ((Mvraw band 8) =:= 0)) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": call-clobbered register returned via published MV return");
+                    false -> case (Mvk < 2) of
+                        true -> "";
+                        false -> xav_amir_check_mask_regs(
+                            xav_amir_mv_need_mask(Mvk),
+                            0,
+                            Fpm,
+                            Dm,
+                            "<mv-return>",
+                            -1,
+                            -1,
+                            -1,
+                            FnName,
+                            Idx
+                        )
+                    end
+                end
+            end
+    end.
+
+%% GPR mask of the extra multi-value return registers a published count `k` makes the caller read: rdx for 2, rdx/rcx
+%% for 3, rdx/rcx/r8 for 4 or more (the remaining values live in the GC-scanned mv-roots).
+% -spec xav_amir_mv_need_mask(integer()) -> integer().
+xav_amir_mv_need_mask(K) ->
+    case (K >= 4) of
+        true -> 262;
+        false -> case (K =:= 3) of
+            true -> 6;
+            false -> case (K =:= 2) of
+                true -> 4;
+                false -> 0
+            end
+        end
+    end.
+
+%% Call-clobbered dead-register mask (state slot 13) after one non-call instruction: overwriting a register clears its
+%% bit, a computation from a dead register propagates it, and a reload from a `'clob` frame spill sets it.
+% local
+% -spec xav_amir_clob_dead_mask(list(), any(), integer(), boolean(), integer(), boolean(), xai_rslots_map(), xai_fp_map(), integer(), integer()) -> integer().
+xav_amir_clob_dead_mask(Ins, PrevIns, C0, Spill, Rsp, Framed, Rslots, Fpm, Rmask, Wmask) ->
+    Op = al_car(Ins),
+    Notw = ((Wmask bxor 65535) band 65535),
+    case ((Op =:= 2) andalso (not al_truthy(Spill))) of
+        true -> (C0 band Notw);
+        false -> case (Op =:= 2) of
+            true -> Be = case al_truthy(Framed) of
+                true -> xav_fp_base_ea(xav_i2(Ins), Rsp, Framed, Fpm);
+                false -> nil
+            end,
+            Roff = case is_number(Be) of
+                true -> al_wrap((al_wrap((Be + xav_i3(Ins))) + 8));
+                false -> 1
+            end,
+            ClobLd = (((Roff band 7) =:= 0) andalso (xav_rs_get(Rslots, Roff) =:= clob)),
+            case al_truthy(ClobLd) of
+                true -> ((C0 band Notw) bor xav_bitm(xav_i1(Ins)));
+                false -> (C0 band Notw)
+            end;
+            false -> case (C0 =:= 0) of
+                true -> 0;
+                false -> case ((Op =:= 9) orelse (Op =:= 59) orelse (Wmask =:= 0)) of
+                    true -> C0;
+                    false -> case ((Op =:= 4) orelse
+                        (Op =:= 15) orelse
+                        (Op =:= 16) orelse
+                        (Op =:= 70) orelse
+                        (Op =:= 80) orelse
+                        (Op =:= 93) orelse
+                        al_truthy(xav_amir_setcc_zext_p(Ins, PrevIns)) orelse
+                        (((Op =:= 24) orelse (Op =:= 27) orelse (Op =:= 163)) andalso (xav_i1(Ins) =:= xav_i2(Ins)))) of
+                        true -> (C0 band Notw);
+                        false -> case (Op =:= 1) of
+                            true -> case ((C0 band xav_bitm(xav_i2(Ins))) =:= 0) of
+                                true -> (C0 band Notw);
+                                false -> ((C0 band Notw) bor xav_bitm(xav_i1(Ins)))
+                            end;
+                            false -> case (Op =:= 76) of
+                                true -> case ((C0 band (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))) =:= 0) of
+                                    true -> C0;
+                                    false -> (C0 bor xav_bitm(xav_i2(Ins)))
+                                end;
+                                false -> case (not ((Rmask band C0) =:= 0)) of
+                                    true -> ((C0 band Notw) bor Wmask);
+                                    false -> (C0 band Notw)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Multi-value publication word (state slot 13, `count | 8*bad`) after one non-call instruction: `(71 216 r)` and
+%% `(150 216 imm)` set the count (from r's proven bound, else 4), `(71 224 r)` with r the caller's post-return rsp
+%% publishes it (bad when a needed register is dead, xav-amir-mv-need-mask), a later dead write into a needed register
+%% marks it bad, and `syscall` or `(150 224 0)` withdraws it.
+% local
+% -spec xav_amir_mv_pub_word(list(), integer(), integer(), integer(), boolean(), xai_fp_map(), xai_int_int_map(), integer(), integer()) -> integer().
+xav_amir_mv_pub_word(Ins, Mv0, C1, Rsp, Framed, Fpm, Ubnds, Um, Wmask) ->
+    Op = al_car(Ins),
+    Mv0k = (Mv0 band 7),
+    Mv0bad = (Mv0 band 8),
+    PubP = ((Op =:= 71) andalso
+        (xav_i1(Ins) =:= 224) andalso
+        (xav_fp_base_ea(xav_i2(Ins), Rsp, Framed, Fpm) =:= 8)),
+    ChkK = case al_truthy(PubP) of
+        true ->
+            case (Mv0k >= 2) of
+                true -> Mv0k;
+                false -> 4
+            end;
+        false -> Mv0k
+    end,
+    Need = xav_amir_mv_need_mask(ChkK),
+    BadNow = case ((Need > 0) andalso
+        ((al_truthy(PubP) andalso (not ((C1 band Need) =:= 0))) orelse
+            ((Mv0k > 1) andalso (not ((C1 band (Wmask band Need)) =:= 0))))) of
+        true -> 8;
+        false -> 0
+    end,
+    case ((Op =:= 71) andalso (xav_i1(Ins) =:= 216)) of
+        true -> R = xav_i2(Ins),
+        Ub = case (al_truthy(fixnump(R)) andalso
+            (R >= 0) andalso
+            (R < 16) andalso
+            (not ((Um band xav_bitm(R)) =:= 0))) of
+            true -> maps:get(R, Ubnds, nil);
+            false -> 0
+        end,
+        (case (Ub =< 0) of
+    true -> 4;
+    false -> case (al_wrap((Ub - 1)) > 4) of
+        true -> 4;
+        false -> al_wrap((Ub - 1))
+    end
+end bor Mv0bad);
+        false -> case ((Op =:= 150) andalso (xav_i1(Ins) =:= 216)) of
+            true -> Iv = xav_i2(Ins),
+            (case (not al_truthy(fixnump(Iv))) of
+    true -> 4;
+    false -> case (Iv =< 1) of
+        true -> 0;
+        false -> case (Iv > 4) of
+            true -> 4;
+            false -> Iv
+        end
+    end
+end bor Mv0bad);
+            false -> case al_truthy(PubP) of
+                true -> (ChkK bor (Mv0bad bor BadNow));
+                false -> case ((Op =:= 53) orelse ((Op =:= 150) andalso (xav_i1(Ins) =:= 224) andalso (xav_i2(Ins) =:= 0))) of
+                    true -> 0;
+                    false -> (Mv0k bor (Mv0bad bor BadNow))
+                end
+            end
+        end
+    end.
+
+%% True when `ins` spills a call-clobbered dead register (mask `c0`) into an aligned frame slot at or below rbp-16,
+%% the store xav-amir-update-vkind tags `'clob` in rslots (and xav-amir-clob-dead-err allows).
+% -spec xav_amir_clob_spill_p(list(), integer(), integer(), boolean(), xai_fp_map()) -> boolean().
+xav_amir_clob_spill_p(Ins, C0, Rsp, Framed, Fpm) ->
+    case (al_car(Ins) =:= 3) of
+        true ->
+            case al_truthy(Framed) of
+                true ->
+                    case (not (C0 =:= 0)) of
+                        true ->
+                            case (not ((C0 band xav_bitm(xav_i3(Ins))) =:= 0)) of
+                                true ->
+                                    begin
+                                        Be = xav_fp_base_ea(xav_i1(Ins), Rsp, Framed, Fpm),
+                                        case is_number(Be) of
+                                            true ->
+                                                begin
+                                                    Roff = al_wrap((al_wrap((Be + xav_i2(Ins))) + 8)),
+                                                    (((Roff band 7) =:= 0) andalso (Roff =< -16))
+                                                end;
+                                            false -> nil
+                                        end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
+%% `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+% -spec xav_amir_clob_dead_step(list(), any(), integer(), boolean(), xai_rslots_map(), xai_fp_map(), integer(), xai_int_int_map(), integer(), integer(), integer()) -> integer().
+xav_amir_clob_dead_step(Ins, PrevIns, Rsp, Framed, Rslots, Fpm, Cd, Ubnds, Um, Rmask, Wmask) ->
+    Op = al_car(Ins),
+    case ((Cd =:= 0) andalso (not ((Op =:= 71) orelse (Op =:= 150)))) of
+        true -> Cd;
+        false ->
+            C0 = xav_cd_dead(Cd),
+            Spill = (not ((Cd band 1048576) =:= 0)),
+            C1 = case ((C0 =:= 0) andalso (not (al_truthy(Spill) andalso (Op =:= 2)))) of
+                true -> 0;
+                false -> xav_amir_clob_dead_mask(Ins, PrevIns, C0, Spill, Rsp, Framed, Rslots, Fpm, Rmask, Wmask)
+            end,
+            Mv0 = xav_cd_mv(Cd),
+            Mv1 = case ((Mv0 =:= 0) andalso (not ((Op =:= 71) orelse (Op =:= 150)))) of
+                true -> 0;
+                false -> xav_amir_mv_pub_word(Ins, Mv0, C1, Rsp, Framed, Fpm, Ubnds, Um, Wmask)
+            end,
+            Sp1 = case (al_truthy(Spill) orelse
+                ((not (C0 =:= 0)) andalso al_truthy(xav_amir_clob_spill_p(Ins, C0, Rsp, Framed, Fpm)))) of
+                true -> 1048576;
+                false -> 0
+            end,
+            case ((C1 =:= C0) andalso (Mv1 =:= Mv0) andalso (Sp1 =:= (Cd band 1048576))) of
+                true -> Cd;
+                false -> xav_cd_pack(C1, Mv1, Sp1)
+            end
+    end.
+
+%% True when some 8-byte frame slot from `slot` (8-aligned) below the rbp-relative end `hi` is a `'clob` spill.
+% local
+% -spec xav_amir_clob_slots_p(xai_rslots_map(), integer(), integer()) -> boolean().
+xav_amir_clob_slots_p(Rslots, Slot, Hi) ->
+    case (Slot >= Hi) of
+        true -> nil;
+        false -> case (xav_rs_get(Rslots, Slot) =:= clob) of
+            true -> true;
+            false -> xav_amir_clob_slots_p(Rslots, al_wrap((Slot + 8)), Hi)
+        end
+    end.
+
+%% True when some 8-byte frame slot overlapping the rbp-relative byte range `[roff, roff + w)` is a `'clob` spill.
+% local
+% -spec xav_amir_clob_range_p(xai_rslots_map(), integer(), integer()) -> boolean().
+xav_amir_clob_range_p(Rslots, Roff, W) ->
+    xav_amir_clob_slots_p(Rslots, (Roff band -8), al_wrap((Roff + W))).
+
+%% While some frame slot may hold a `'clob` spill (state slot 13 bit 20), only an aligned qword `mov` may touch it: a
+%% reload (`2`, which marks its destination dead) or a full overwrite (`3`, `142`). A partial, vector, atomic, SIB, `pop`
+%% or `rep movs` access, or a load through a frame address of unknown offset, could rebuild the dead value unmarked.
+% -spec xav_amir_clob_slot_err(list(), integer(), integer(), integer(), integer(), integer(), boolean(), xai_fp_map(), xai_rslots_map()) -> string().
+xav_amir_clob_slot_err(Ins, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Rslots) ->
+    Op = al_car(Ins),
+    case (not al_truthy(Framed)) of
+        true -> "";
+        false -> case ((Mkind =:= 6) orelse (Mkind =:= 7)) of
+            true -> case al_null(xav_fp_base_ea(Base, Rsp, Framed, Fpm)) of
+                true -> "";
+                false -> "SIB access through a frame address while a call-clobbered spill is live"
+            end;
+            false -> case ((Op =:= 54) orelse (Op =:= 55)) of
+                true -> case (al_null(xav_fp_base_ea(6, Rsp, Framed, Fpm)) andalso
+                    al_null(xav_fp_base_ea(7, Rsp, Framed, Fpm))) of
+                    true -> "";
+                    false -> "rep movs over the frame while a call-clobbered spill is live"
+                end;
+                false -> case (Op =:= 19) of
+                    true -> case al_truthy(xav_amir_clob_range_p(Rslots, al_wrap((Rsp + 8)), 8)) of
+                        true -> "pop of a call-clobbered spill slot";
+                        false -> ""
+                    end;
+                    false -> case ((Mkind >= 1) andalso (Mkind =< 5)) of
+                        true -> Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
+                        case (Be =:= raw) of
+                            true -> "frame access of unknown offset while a call-clobbered spill is live";
+                            false -> case (not is_number(Be)) of
+                                true -> "";
+                                false -> Roff = al_wrap((al_wrap((Be + Disp)) + 8)),
+                                case (not al_truthy(xav_amir_clob_range_p(Rslots, Roff, Width))) of
+                                    true -> "";
+                                    false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142)) andalso
+                                        (Width =:= 8) andalso
+                                        ((Roff band 7) =:= 0)) of
+                                        true -> "";
+                                        false -> "partial, vector or atomic access to a call-clobbered spill slot"
+                                    end
+                                end
+                            end
+                        end;
+                        false -> ""
+                    end
+                end
+            end
+        end
+    end.
+
+%% Reject a dangerous use of a call-clobbered dead register (mask `c0`, state slot 13): a memory access through it, an escape
+%% store (an aligned qword frame spill is allowed and tracked as `'clob`), an indirect branch, `rep movs` or `syscall`.
+% -spec xav_amir_clob_dead_err(list(), integer(), integer(), integer(), boolean(), xai_fp_map(), integer()) -> string().
+xav_amir_clob_dead_err(Ins, Mkind, Base, Rsp, Framed, Fpm, C0) ->
+    case (C0 =:= 0) of
+        true -> "";
+        false ->
+            Op = al_car(Ins),
+            Esc = xav_amir_escape_src(Ins),
+            FrameSpillP = case (Op =:= 3) of
+                true ->
+                    case al_truthy(Framed) of
+                        true ->
+                            begin
+                                Be = xav_fp_base_ea(xav_i1(Ins), Rsp, Framed, Fpm),
+                                case is_number(Be) of
+                                    true ->
+                                        begin
+                                            Roff = al_wrap((al_wrap((Be + xav_i2(Ins))) + 8)),
+                                            (((Roff band 7) =:= 0) andalso (Roff =< -16))
+                                        end;
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case ((Mkind >= 1) andalso (Mkind =< 5) andalso (not ((C0 band xav_bitm(Base)) =:= 0))) of
+                true -> ("memory access through call-clobbered register " ++ xav_reg_name(Base));
+                false -> case ((Mkind =:= 6) andalso
+                    ((not ((C0 band xav_bitm(xav_i2(Ins))) =:= 0)) orelse
+                        (not ((C0 band xav_bitm(xav_i3(Ins))) =:= 0)))) of
+                    true -> "SIB load through call-clobbered register";
+                    false -> case ((Mkind =:= 7) andalso
+                        ((not ((C0 band xav_bitm(xav_i1(Ins))) =:= 0)) orelse
+                            (not ((C0 band xav_bitm(xav_i2(Ins))) =:= 0)))) of
+                        true -> "SIB store through call-clobbered register";
+                        false -> case ((Esc >= 0) andalso (not al_truthy(FrameSpillP)) andalso (not ((C0 band xav_bitm(Esc)) =:= 0))) of
+                            true -> ("call-clobbered register " ++ xav_reg_name(Esc) ++ " escapes register file");
+                            false -> case (((Op =:= 54) orelse (Op =:= 55)) andalso (not ((C0 band 194) =:= 0))) of
+                                true -> "rep movs through call-clobbered rcx/rsi/rdi";
+                                false -> case ((Op =:= 53) andalso (not ((C0 band 1989) =:= 0))) of
+                                    true -> "call-clobbered register passed to syscall";
+                                    false -> ""
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Check a rt_tail_guard transfer at `idx` of `imap`: every register its guarded tail callee may read on entry (the
+%% callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
+%% and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
+%% six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
+% -spec xav_amir_tg_clob_err(xai_amir_st(), xai_inst_vec(), list(), string(), integer()) -> string().
+xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx) ->
+    C0 = xav_cd_dead(al_at(St, 13)),
+    case (C0 =:= 0) of
+        true -> "";
+        false ->
+            TgLbl = xav_amir_tg_target(Imap, al_wrap((Idx - 1)), 12),
+            M = case ((TgLbl =:= "rt_b_apply") orelse (TgLbl =:= "rt_b_funcall")) of
+                true -> 193;
+                false -> case (is_list(TgLbl) andalso (not al_truthy(string_eq_at(TgLbl, 0, "rt_")))) of
+                    true -> (1 bor xav_amir_user_callee_mask(TgLbl, RtTbls));
+                    false -> (1025 bor xav_amir_clo_arity_mask(Imap, al_wrap((Idx - 1)), 11))
+                end
+            end,
+            Bad = (C0 band (M band 63487)),
+            case (Bad =:= 0) of
+                true -> "";
+                false ->
+                    (FnName ++ "@" ++ al_str(Idx) ++ ": call-clobbered register " ++ xav_reg_name(xav_first_bit_loop(Bad, 0)) ++ " forwarded through rt_tail_guard to " ++ case is_list(TgLbl) of
+    true -> TgLbl;
+    false -> "<dynamic>"
+end)
+            end
     end.
 
 %% Alien semantics helpers

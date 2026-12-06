@@ -1322,23 +1322,28 @@ export function xavTaintGcLoop(slot: bigint, endSlot: bigint, rslots: XaiRslotsM
   if ((slot > endSlot)) {
     return rslots;
   } else {
-    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, xavRsPut(rslots, slot, true));
+    return xavTaintGcLoop(al_wrap((slot + 8n)), endSlot, (al_eq(xavRsGet(rslots, slot), sym("clob")) ? rslots : xavRsPut(rslots, slot, true)));
   }
 }
 
 /**
  * Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
- * while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+ * while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+ * call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
  */
 export function xavTaintStoreLoop(slot: bigint, endSlot: bigint, lo: bigint, hi: bigint, rslots: XaiRslotsMap): XaiRslotsMap {
   if ((slot > endSlot)) {
     return rslots;
   } else {
-    return xavTaintStoreLoop(al_wrap((slot + 8n)), endSlot, lo, hi, (
-      (((slot < lo) || (al_wrap((slot + 8n)) > hi)) && al_eq(xavRsGet(rslots, slot), sym("uninit")))
-        ? rslots
-        : xavRsPut(rslots, slot, true)
-    ));
+    return xavTaintStoreLoop(al_wrap((slot + 8n)), endSlot, lo, hi, (() => {
+      const tag = xavRsGet(rslots, slot);
+      if ((al_eq(tag, sym("clob")) ||
+        (((slot < lo) || (al_wrap((slot + 8n)) > hi)) && al_eq(tag, sym("uninit"))))) {
+        return rslots;
+      } else {
+        return xavRsPut(rslots, slot, true);
+      }
+    })());
   }
 }
 
@@ -1357,17 +1362,20 @@ export function xavTaintStoreRange(lo: bigint, hi: bigint, rslots: XaiRslotsMap)
 
 /**
  * Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
- * slots already known to hold raw values stay raw.
+ * slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
  */
 export function xavUninitRangeLoop(off: unknown, end: unknown, rslots: unknown, keepRaw: unknown): unknown {
   if ((off < end)) {
     return rslots;
   } else {
-    return xavUninitRangeLoop(al_wrap((off - 8n)), end, (
-      (al_truthy(keepRaw) && al_eq(xavRsGet(rslots, off), true))
-        ? rslots
-        : xavRsPut(rslots, off, sym("uninit"))
-    ), keepRaw);
+    return xavUninitRangeLoop(al_wrap((off - 8n)), end, (() => {
+      const tag = xavRsGet(rslots, off);
+      if ((al_eq(tag, sym("clob")) || (al_truthy(keepRaw) && al_eq(tag, true)))) {
+        return rslots;
+      } else {
+        return xavRsPut(rslots, off, sym("uninit"));
+      }
+    })(), keepRaw);
   }
 }
 

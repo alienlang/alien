@@ -844,19 +844,24 @@ def xav_taint_gc_loop(slot: int, end_slot: int, rslots: XaiRslotsMap) -> XaiRslo
     if (slot > end_slot):
         return rslots
     else:
-        return xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, xav_rs_put(rslots, slot, True))
+        return xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, (rslots if al_eq(xav_rs_get(rslots, slot), sym("clob")) else xav_rs_put(rslots, slot, True)))
 
 # Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-# while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+# while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+# call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 def xav_taint_store_loop(slot: int, end_slot: int, lo: int, hi: int, rslots: XaiRslotsMap) -> XaiRslotsMap:
     if (slot > end_slot):
         return rslots
     else:
         return xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, (
-            rslots
-            if (((slot < lo) or (al_wrap((slot + 8)) > hi)) and al_eq(xav_rs_get(rslots, slot), sym("uninit")))
-            else xav_rs_put(rslots, slot, True)
-        ))
+            lambda tag:
+                (
+                    rslots
+                    if (al_eq(tag, sym("clob")) or
+                        (((slot < lo) or (al_wrap((slot + 8)) > hi)) and al_eq(tag, sym("uninit"))))
+                    else xav_rs_put(rslots, slot, True)
+                )
+        )(xav_rs_get(rslots, slot)))
 
 # Clip a stack store span [lo, hi) below the frame header (-32) and apply coverage-aware raw tainting at any depth: a
 # raw store far below the GC window still taints its slot, so a later 8-byte reload of it is raw, never "any".
@@ -868,16 +873,19 @@ def xav_taint_store_range(lo: int, hi: int, rslots: XaiRslotsMap) -> XaiRslotsMa
         return xav_taint_store_loop(xav_align_down_8(lo), xav_align_down_8(al_wrap((ahi - 1))), lo, hi, rslots)
 
 # Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-# slots already known to hold raw values stay raw.
+# slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 def xav_uninit_range_loop(off, end, rslots, keep_raw):
     if (off < end):
         return rslots
     else:
         return xav_uninit_range_loop(al_wrap((off - 8)), end, (
-            rslots
-            if (al_truthy(keep_raw) and al_eq(xav_rs_get(rslots, off), True))
-            else xav_rs_put(rslots, off, sym("uninit"))
-        ), keep_raw)
+            lambda tag:
+                (
+                    rslots
+                    if (al_eq(tag, sym("clob")) or (al_truthy(keep_raw) and al_eq(tag, True)))
+                    else xav_rs_put(rslots, off, sym("uninit"))
+                )
+        )(xav_rs_get(rslots, off)), keep_raw)
 
 # Value kind of an 8-byte load from the frame slot at rbp offset ROFF (tracked when 8-aligned and <= TOP): 'nfx is a
 # tagged pointer (1) and a raw tag is raw (2). An 'uninit GC slot of the counted window (GC-P: never written, or not

@@ -1441,7 +1441,7 @@ function xavAirNegGroup23(): readonly unknown[] {
       [3n, 2n, 16n, 4n],
       [3n, 2n, 24n, 0n],
       [71n, 208n, 2n],
-      [9n, "rt_error"],
+      [9n, "rt_type_err"],
       [1n, 4n, 5n],
       [19n, 5n],
       [21n],
@@ -1476,7 +1476,7 @@ function xavAirNegGroup23(): readonly unknown[] {
       [15n, 0n, 12n],
       [3n, 2n, 24n, 0n],
       [71n, 208n, 2n],
-      [9n, "rt_error"],
+      [9n, "rt_type_err"],
       [1n, 4n, 5n],
       [19n, 5n],
       [21n],
@@ -1722,6 +1722,7 @@ function xavAirNegGroup23(): readonly unknown[] {
       [19n, 5n],
       [21n],
       [0n, 12n],
+      [4n, 6n, 7n],
       [9n, "rt_b_cons"],
       [2n, 3n, 5n, -16n],
       [2n, 14n, 5n, -24n],
@@ -2419,7 +2420,7 @@ function xavAirNegGroup25(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [[4n, 7n, 1094795585n], [70n, 9n, 208n], [10n, 9n, 0n], [5n, "e", "rt_unwind_return"]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 12n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
+      [[0n, 12n], [4n, 6n, 7n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r34-h2-tail-mv-raw",
@@ -2495,6 +2496,7 @@ function xavAirNegGroup25(): readonly unknown[] {
         [4n, 7n, 1094795585n],
         [9n, "rt_unwind_return"],
         [0n, 12n],
+        [4n, 6n, 7n],
         [3n, 5n, -40n, 0n],
         [9n, "rt_b_cons"],
         [9n, "rt_type_err"]
@@ -2665,7 +2667,7 @@ function xavAirNegGroup26(): readonly unknown[] {
       [
         [4n, 1n, 1094795585n],
         [3n, 5n, -48n, 1n],
-        [9n, "rt_b_error"],
+        [9n, "rt_type_err"],
         [0n, 12n],
         [2n, 0n, 5n, -48n],
         [3n, 5n, -40n, 0n],
@@ -2787,8 +2789,9 @@ function xavAirNegGroup26(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [
         [142n, 5n, -8n, 4n],
-        [9n, "rt_b_error"],
+        [9n, "rt_type_err"],
         [0n, 12n],
+        [4n, 6n, 7n],
         [9n, "rt_b_cons"],
         [3n, 5n, -48n, 0n],
         [9n, "rt_b_cons"],
@@ -2888,7 +2891,7 @@ function xavAirNegGroup26(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [[4n, 1n, 1094795585n], [3n, 5n, -16n, 1n], [5n, "o", "rt_fx_ovf"]],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
+      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
     ),
     xavAmirNeg(
       "air-mir-neg-r34-h4-ctop32-null-record",
@@ -2991,7 +2994,7 @@ function xavAirNegGroup27(): readonly unknown[] {
       [18n, 5n],
       [1n, 5n, 4n],
       [20n, 0n],
-      [15n, 0n, 12n],
+      [15n, 11n, 12n],
       [1n, 4n, 5n],
       [19n, 5n],
       [21n],
@@ -3062,7 +3065,7 @@ function xavAirNegGroup27(): readonly unknown[] {
       xavAmirCatchExitSeq(),
       [[1n, 8n, 5n], [4n, 6n, 7n], [0n, 20n]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 12n], [3n, 8n, 8n, 6n], [9n, "rt_type_err"]]
+      [[0n, 12n], [4n, 8n, 7n], [4n, 6n, 7n], [3n, 8n, 8n, 6n], [9n, "rt_type_err"]]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h1-pop-tcb-overwrite",
@@ -3075,7 +3078,7 @@ function xavAirNegGroup27(): readonly unknown[] {
       xavAmirCatchExitSeq(),
       [[70n, 8n, 0n], [4n, 6n, 7n], [0n, 20n]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 12n], [3n, 8n, 0n, 6n], [9n, "rt_type_err"]]
+      [[0n, 12n], [4n, 8n, 7n], [4n, 6n, 7n], [3n, 8n, 0n, 6n], [9n, "rt_type_err"]]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h1-pop-stale-rslots",
@@ -3099,7 +3102,14 @@ function xavAirNegGroup27(): readonly unknown[] {
       xavAmirCatchExitSeq(),
       [[4n, 1n, 1094795585n], [3n, 5n, -48n, 1n], [0n, 20n]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 12n], [2n, 0n, 5n, -48n], [3n, 5n, -40n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
+      [
+        [0n, 12n],
+        [4n, 6n, 7n],
+        [2n, 0n, 5n, -48n],
+        [3n, 5n, -40n, 0n],
+        [9n, "rt_b_cons"],
+        [9n, "rt_type_err"]
+      ]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h1-pop-rc-nslots",
@@ -3125,7 +3135,14 @@ function xavAirNegGroup27(): readonly unknown[] {
       xavAmirCatchExitSeq(),
       [[142n, 5n, -8n, 4n], [4n, 1n, 1094795585n], [3n, 5n, -48n, 1n], [0n, 20n]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 12n], [2n, 0n, 5n, -48n], [3n, 5n, -16n, 0n], [9n, "rt_b_cons"], [9n, "rt_type_err"]]
+      [
+        [0n, 12n],
+        [4n, 6n, 7n],
+        [2n, 0n, 5n, -48n],
+        [3n, 5n, -16n, 0n],
+        [9n, "rt_b_cons"],
+        [9n, "rt_type_err"]
+      ]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h1-nested-wrong-handler",
@@ -3138,7 +3155,16 @@ function xavAirNegGroup27(): readonly unknown[] {
       xavAmirCatchEnterSeq(13n, 14n, 15n),
       [[4n, 2n, 7n], [1n, 8n, 5n], [4n, 6n, 7n], [0n, 20n]],
       xavAmirCatchRetTailSeq(2n),
-      [[0n, 13n], [4n, 8n, 7n], [9n, "rt_type_err"], [0n, 12n], [3n, 8n, 8n, 6n], [9n, "rt_type_err"]]
+      [
+        [0n, 13n],
+        [4n, 8n, 7n],
+        [9n, "rt_type_err"],
+        [0n, 12n],
+        [4n, 8n, 7n],
+        [4n, 6n, 7n],
+        [3n, 8n, 8n, 6n],
+        [9n, "rt_type_err"]
+      ]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h1-pop-add-rsp",
@@ -3453,7 +3479,7 @@ function xavAirNegGroup28(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [[4n, 6n, 7n], [1n, 7n, 5n], [15n, 11n, "rt_unwind_return"], [59n, 11n]],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
+      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h3-callr-unwind-tcb",
@@ -3464,7 +3490,7 @@ function xavAirNegGroup28(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [[4n, 6n, 7n], [70n, 7n, 0n], [15n, 11n, "rt_unwind_return"], [59n, 11n]],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 0n, 6n], [9n, "rt_type_err"]]
+      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 0n, 6n], [9n, "rt_type_err"]]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r35-h3-callr-unwind-raw",
@@ -3490,6 +3516,7 @@ function xavAirNegGroup28(): readonly unknown[] {
         [19n, 5n],
         [21n],
         [0n, 12n],
+        [4n, 6n, 7n],
         [3n, 5n, -40n, 0n],
         [9n, "rt_b_cons"],
         [9n, "rt_type_err"]
@@ -3557,6 +3584,7 @@ function xavAirNegGroup28(): readonly unknown[] {
                   [19n, 5n],
                   [21n],
                   [0n, 12n],
+                  [4n, 6n, 7n],
                   [3n, 5n, -40n, 0n],
                   [9n, "rt_b_cons"],
                   [9n, "rt_type_err"]
@@ -3609,6 +3637,7 @@ function xavAirNegGroup28(): readonly unknown[] {
                   [19n, 5n],
                   [21n],
                   [0n, 12n],
+                  [4n, 6n, 7n],
                   [3n, 5n, -40n, 0n],
                   [9n, "rt_b_cons"],
                   [9n, "rt_type_err"]
@@ -3647,7 +3676,7 @@ function xavAirNegGroup28(): readonly unknown[] {
       xavAmirCatchEnterSeq(12n, 9n, 11n),
       [[4n, 6n, 7n], [1n, 7n, 5n], [15n, 11n, ".Lm4b_ur_noar"], [59n, 11n]],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
+      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
     ),
     xavAmirNeg(
       "air-mir-neg-r35-h3-call-sb-longjmp",
@@ -3827,6 +3856,7 @@ function xavAirNegGroup29(): readonly unknown[] {
         [4n, 7n, 7n],
         [9n, "rt_unwind_return"],
         [0n, 12n],
+        [4n, 6n, 7n],
         [9n, "rt_b_cons"],
         [9n, "rt_type_err"]
       ]
@@ -3995,6 +4025,7 @@ function xavAirNegGroup29(): readonly unknown[] {
       [19n, 5n],
       [21n],
       [0n, 12n],
+      [4n, 6n, 7n],
       [3n, 5n, -16n, 0n],
       [9n, "rt_b_cons"],
       [4n, 0n, 1094795585n],
@@ -4170,6 +4201,7 @@ function xavAirNegGroup29(): readonly unknown[] {
       [19n, 5n],
       [21n],
       [0n, 12n],
+      [4n, 6n, 7n],
       [3n, 5n, -16n, 0n],
       [9n, "rt_b_cons"],
       [9n, "rt_type_err"]
@@ -4927,7 +4959,16 @@ function xavAirNegGroup31(): readonly unknown[] {
         [0n, 20n]
       ],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
+      [
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 12n],
+        [4n, 6n, 7n],
+        [3n, 0n, 8n, 6n],
+        [9n, "rt_type_err"]
+      ]
     ),
     xavAmirNegSegs(
       "air-mir-neg-r30-h1-cprev-p56-retaddr",
@@ -4986,10 +5027,12 @@ function xavAirNegGroup31(): readonly unknown[] {
       ],
       xavAmirCatchExitSeq(),
       [
+        [4n, 0n, 7n],
         [1n, 4n, 5n],
         [19n, 5n],
         [21n],
         [0n, 12n],
+        [4n, 6n, 7n],
         [3n, 5n, -16n, 0n],
         [9n, "rt_b_cons"],
         [9n, "rt_type_err"]
@@ -5090,6 +5133,9 @@ function xavAirNegGroup31(): readonly unknown[] {
       [3n, 0n, 8n, 6n],
       [9n, "rt_type_err"],
       [0n, 12n],
+      [4n, 1n, 7n],
+      [4n, 2n, 7n],
+      [4n, 9n, 7n],
       [1n, 11n, 0n],
       [1n, 0n, 5n],
       [59n, 11n],
@@ -5105,10 +5151,15 @@ function xavAirNegGroup31(): readonly unknown[] {
       [[15n, 7n, 13n], [13n, 7n, 7n], [5n, "ne", 20n], [7n, "rt_unwind_return"], [0n, 20n]],
       xavAmirCatchExitSeq(),
       [
+        [4n, 0n, 7n],
         [1n, 4n, 5n],
         [19n, 5n],
         [21n],
         [0n, 12n],
+        [4n, 1n, 7n],
+        [4n, 2n, 7n],
+        [4n, 7n, 7n],
+        [4n, 9n, 7n],
         [1n, 11n, 0n],
         [1n, 0n, 5n],
         [59n, 11n],
@@ -5150,10 +5201,15 @@ function xavAirNegGroup31(): readonly unknown[] {
       ],
       xavAmirCatchExitSeq(),
       [
+        [4n, 0n, 7n],
         [1n, 4n, 5n],
         [19n, 5n],
         [21n],
         [0n, 12n],
+        [4n, 1n, 7n],
+        [4n, 2n, 7n],
+        [4n, 7n, 7n],
+        [4n, 9n, 7n],
         [1n, 11n, 0n],
         [1n, 0n, 5n],
         [59n, 11n],
@@ -5209,6 +5265,7 @@ function xavAirNegGroup31(): readonly unknown[] {
       [4n, 6n, 7n],
       [9n, "rt_type_err"],
       [0n, 12n],
+      [4n, 6n, 7n],
       [3n, 5n, -16n, 0n],
       [9n, "rt_b_cons"],
       [9n, "rt_type_err"]
@@ -6018,7 +6075,16 @@ function xavAirNegGroup33(): readonly unknown[] {
         [0n, 20n]
       ],
       xavAmirCatchExitSeq(),
-      [[1n, 4n, 5n], [19n, 5n], [21n], [0n, 12n], [4n, 6n, 7n], [3n, 0n, 8n, 6n], [9n, "rt_type_err"]]
+      [
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 12n],
+        [4n, 6n, 7n],
+        [3n, 0n, 8n, 6n],
+        [9n, "rt_type_err"]
+      ]
     ),
     xavAmirNeg(
       "air-mir-neg-r31-h2-rrip-entry-root",
@@ -6441,6 +6507,7 @@ function xavAirNegGroup34(): readonly unknown[] {
       ],
       xavAmirCatchExitSeq(),
       [
+        [4n, 0n, 7n],
         [1n, 4n, 5n],
         [19n, 5n],
         [21n],
