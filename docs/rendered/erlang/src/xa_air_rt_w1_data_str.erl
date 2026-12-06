@@ -2923,11 +2923,11 @@ xa_air_rt_w1d_beam_search_a() ->
             [
                 'let*',
                 [
-                    [sp, ptr, ['i64->ptr', ['+', ws, 11]]],
-                    [gp, ptr, ['i64->ptr', ['+', wg, 11]]],
+                    [sa, i64, ['+', ws, 11]],
+                    [ga, i64, ['+', wg, 11]],
                     [ng, i64, [load, i64, ['i64->ptr', wg], 3]],
                     [umax, i64, ['if', ['>', ng, gb], [udiv, ['-', ['-', ng, gb], 1], gs], -1]],
-                    [k, i64, ['f64->i64', [loadx, f64, sp, b, 8, 0]]],
+                    [k, i64, ['f64->i64', [loadx, f64, ['i64->ptr', sa], b, 8, 0]]],
                     [sb, i64, ['tc-load', sandbox]],
                     [go, i64, 1]
                 ],
@@ -2936,9 +2936,9 @@ xa_air_rt_w1d_beam_search_a() ->
                     [
                         'and',
                         ['==', [load, i64, ['i64->ptr', wk], 3], 0],
-                        ['==', ['f64->i64', [loadx, f64, sp, b, 8, 8]], 0],
+                        ['==', ['f64->i64', [loadx, f64, ['i64->ptr', sa], b, 8, 8]], 0],
                         ['>=', k, 1],
-                        ['>=', ['f64->i64', [loadx, f64, sp, b, 8, 16]], k],
+                        ['>=', ['f64->i64', [loadx, f64, ['i64->ptr', sa], b, 8, 16]], k],
                         ['<', k, 2147483648]
                     ],
                     [tailcall, "rt_w1d_beam_pool_run", ws, b, wq, wf, rs, wg, gb, gs, umax, sl, xmax]
@@ -2948,7 +2948,7 @@ xa_air_rt_w1d_beam_search_a() ->
                     ['!=', go, 0],
                     [
                         'let*',
-                        [[uf, f64, [loadx, f64, sp, ['-', b, 1], 8, 0]], [u, i64, ['f64->i64', uf]]],
+                        [[uf, f64, [loadx, f64, ['i64->ptr', sa], ['-', b, 1], 8, 0]], [u, i64, ['f64->i64', uf]]],
                         [
                             'if',
                             ['f<', uf, [f, 0.0]],
@@ -2964,7 +2964,7 @@ xa_air_rt_w1d_beam_search_a() ->
                                     'let*',
                                     [
                                         [base, i64, ['+', gb, ['*', u, gs]]],
-                                        [cnt, i64, [sext, i64, [loadx, i32, gp, base, 4, 0]]],
+                                        [cnt, i64, [sext, i64, [loadx, i32, ['i64->ptr', ga], base, 4, 0]]],
                                         [i, i64, 0]
                                     ],
                                     [
@@ -2977,7 +2977,7 @@ xa_air_rt_w1d_beam_search_a() ->
                                         ['<', i, cnt],
                                         [
                                             'let',
-                                            [[x, i64, [sext, i64, [loadx, i32, gp, ['+', ['+', base, 1], i], 4, 0]]]],
+                                            [[x, i64, [sext, i64, [loadx, i32, ['i64->ptr', ga], ['+', ['+', base, 1], i], 4, 0]]]],
                                             ['if', ['or', ['<', x, 0], ['>=', x, xmax]], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]]
                                         ],
                                         ['set!', i, ['+', i, 1]]
@@ -3113,29 +3113,41 @@ xa_air_rt_w1d_beam_search_b() ->
             [
                 'let*',
                 [
-                    [buf, ptr, [alloca, 4096]],
-                    [ids, ptr, [alloca, 2048]],
-                    [sp, ptr, ['i64->ptr', ['+', ws, 11]]],
-                    [gp, ptr, ['i64->ptr', ['+', wg, 11]]],
-                    [st, ptr, ['i64->ptr', ['+', ['+', ws, 11], [shl, sl, 3]]]],
-                    [g32, i64, [sext, i64, [trunc, i32, ['f64->i64', [loadx, f64, sp, ['-', sl, 1], 8, 0]]]]],
-                    [k, i64, ['f64->i64', [loadx, f64, sp, b, 8, 0]]],
-                    [rp, ptr, ['i64->ptr', ['+', ['+', ws, 11], [shl, ['+', b, 4], 3]]]],
+                    [buf, i64, ['ptr->i64', [alloca, 4096]]],
+                    [ids, i64, ['ptr->i64', [alloca, 2048]]],
+                    [sa, i64, ['+', ws, 11]],
+                    [ga, i64, ['+', wg, 11]],
+                    [st, i64, ['+', sa, [shl, sl, 3]]],
+                    [
+                        g32,
+                        i64,
+                        [sext, i64, [trunc, i32, ['f64->i64', [loadx, f64, ['i64->ptr', sa], ['-', sl, 1], 8, 0]]]]
+                    ],
+                    [k, i64, ['f64->i64', [loadx, f64, ['i64->ptr', sa], b, 8, 0]]],
+                    [ra, i64, ['+', sa, [shl, ['+', b, 4], 3]]],
                     [ng, i64, [load, i64, ['i64->ptr', wg], 3]],
                     [sb, i64, ['tc-load', sandbox]],
                     [rn, i64, 0],
                     [cur, i64, 0],
                     [j, i64, 0],
-                    [uf, f64, [loadx, f64, sp, ['-', b, 1], 8, 0]],
+                    [uf, f64, [loadx, f64, ['i64->ptr', sa], ['-', b, 1], 8, 0]],
                     [go, i64, 1]
                 ],
                 ['call-void', "rt_w1d_beam_sort_run", ws, b, k],
-                ['set!', rn, ['f64->i64', [loadx, f64, sp, b, 8, 24]]],
+                ['set!', rn, ['f64->i64', [loadx, f64, ['i64->ptr', sa], b, 8, 24]]],
                 ['if', ['or', ['<', rn, 0], ['>', rn, k]], ['set!', rn, k]],
                 [
                     while,
                     ['<', j, rn],
-                    [storex, f64, rp, j, 16, 8, [fsub, [f, -1.0], [loadx, f64, rp, j, 16, 8]]],
+                    [
+                        storex,
+                        f64,
+                        ['i64->ptr', ra],
+                        j,
+                        16,
+                        8,
+                        [fsub, [f, -1.0], [loadx, f64, ['i64->ptr', ra], j, 16, 8]]
+                    ],
                     ['set!', j, ['+', j, 1]]
                 ],
                 ['set!', cur, rn],
@@ -3155,7 +3167,7 @@ xa_air_rt_w1d_beam_search_b() ->
                             'let*',
                             [
                                 [base, i64, ['+', gb, ['*', u, gs]]],
-                                [cnt, i64, [sext, i64, [loadx, i32, gp, base, 4, 0]]],
+                                [cnt, i64, [sext, i64, [loadx, i32, ['i64->ptr', ga], base, 4, 0]]],
                                 [w, i64, 0]
                             ],
                             [
@@ -3167,16 +3179,7 @@ xa_air_rt_w1d_beam_search_b() ->
                             [
                                 'set!',
                                 w,
-                                [
-                                    call,
-                                    "rt_w1d_pool_stamp",
-                                    ['+', ['ptr->i64', gp], [shl, ['+', base, 1], 2]],
-                                    cnt,
-                                    ['ptr->i64', st],
-                                    g32,
-                                    ['ptr->i64', ids],
-                                    xmax
-                                ]
+                                [call, "rt_w1d_pool_stamp", ['+', ga, [shl, ['+', base, 1], 2]], cnt, st, g32, ids, xmax]
                             ],
                             ['if', ['<', w, 0], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
                             [
@@ -3185,30 +3188,15 @@ xa_air_rt_w1d_beam_search_b() ->
                                 [
                                     'let',
                                     [[r, i64, 0]],
-                                    [
-                                        'call-void',
-                                        "rt_w1d_f32_dots",
-                                        ['+', wq, 11],
-                                        ['+', wf, 11],
-                                        rs,
-                                        rs,
-                                        ['ptr->i64', ids],
-                                        0,
-                                        w,
-                                        ['ptr->i64', buf]
-                                    ],
-                                    [
-                                        'set!',
-                                        r,
-                                        [call, "rt_w1d_pool_merge", ['ptr->i64', rp], k, rn, cur, ['ptr->i64', buf], ['ptr->i64', ids], w]
-                                    ],
+                                    ['call-void', "rt_w1d_f32_dots", ['+', wq, 11], ['+', wf, 11], rs, rs, ids, 0, w, buf],
+                                    ['set!', r, [call, "rt_w1d_pool_merge", ra, k, rn, cur, buf, ids, w]],
                                     ['set!', rn, [shr, r, 32]],
                                     ['set!', cur, ['and', r, 4294967295]]
                                 ]
                             ],
                             [
                                 while,
-                                ['and', ['<', cur, rn], ['f<', [loadx, f64, rp, cur, 16, 8], [f, 0.0]]],
+                                ['and', ['<', cur, rn], ['f<', [loadx, f64, ['i64->ptr', ra], cur, 16, 8], [f, 0.0]]],
                                 ['set!', cur, ['+', cur, 1]]
                             ],
                             [
@@ -3217,8 +3205,8 @@ xa_air_rt_w1d_beam_search_b() ->
                                 ['set!', go, 0],
                                 [
                                     progn,
-                                    ['set!', uf, [loadx, f64, rp, cur, 16, 8]],
-                                    [storex, f64, rp, cur, 16, 8, [fsub, [f, -1.0], uf]],
+                                    ['set!', uf, [loadx, f64, ['i64->ptr', ra], cur, 16, 8]],
+                                    [storex, f64, ['i64->ptr', ra], cur, 16, 8, [fsub, [f, -1.0], uf]],
                                     ['set!', cur, ['+', cur, 1]]
                                 ]
                             ]
@@ -3229,13 +3217,21 @@ xa_air_rt_w1d_beam_search_b() ->
                 [
                     while,
                     ['<', j, rn],
-                    [storex, f64, rp, j, 16, 8, [fsub, [f, -1.0], [loadx, f64, rp, j, 16, 8]]],
+                    [
+                        storex,
+                        f64,
+                        ['i64->ptr', ra],
+                        j,
+                        16,
+                        8,
+                        [fsub, [f, -1.0], [loadx, f64, ['i64->ptr', ra], j, 16, 8]]
+                    ],
                     ['set!', j, ['+', j, 1]]
                 ],
-                ['call-void', "rt_w1d_pairs_reverse", ['ptr->i64', rp], rn],
-                [storex, f64, sp, b, 8, 8, [f, 0.0]],
-                [storex, f64, sp, b, 8, 24, ['i64->f64', rn]],
-                [storex, f64, sp, ['-', b, 1], 8, 0, [f, -1.0]],
+                ['call-void', "rt_w1d_pairs_reverse", ra, rn],
+                [storex, f64, ['i64->ptr', sa], b, 8, 8, [f, 0.0]],
+                [storex, f64, ['i64->ptr', sa], b, 8, 24, ['i64->f64', rn]],
+                [storex, f64, ['i64->ptr', sa], ['-', b, 1], 8, 0, [f, -1.0]],
                 [ret, 1]
             ]
         ],

@@ -1425,9 +1425,11 @@
          (uses (vec-ref mi 1))
          (defs (vec-ref mi 2))
          (tcall-p (if (fx= (fxand fl 3) 0) nil (xa-air-v-tailcall-op-p (vec-ref mi 0))))
-         ;; A cold safepoint (flag 256) is no safepoint for crossing: its slow path saves live caller-saved regs.
+         ;; A cold safepoint (flag 256) is no safepoint or call for crossing: its slow path (or, for a call in a cold
+         ;; block, the call itself) saves and reloads the live caller-saved registers; `rcall-p` still clobbers flags.
          (sp-p (and (not tcall-p) (not (fx= (fxand fl 1) 0)) (fx= (fxand fl 256) 0)))
-         (call-p (and (not tcall-p) (not (fx= (fxand fl 2) 0))))
+         (rcall-p (and (not tcall-p) (not (fx= (fxand fl 2) 0))))
+         (call-p (and rcall-p (fx= (fxand fl 256) 0)))
          (fdef-p (not (fx= (fxand fl 4) 0)))
          (fuse-p (not (fx= (fxand fl 8) 0)))
          (aenter-p (not (fx= (fxand fl 16) 0)))
@@ -1435,7 +1437,7 @@
          ;; Track flag-clobbering ops (another flag-def or call) inside an open flag range
          (fclob-acc1 (if (and (not (null flag-open))
                               (not fuse-p)
-                              (or fdef-p call-p (and (pairp clobs) (xa-air-ra-in-list-p "flags" clobs))))
+                              (or fdef-p rcall-p (and (pairp clobs) (xa-air-ra-in-list-p "flags" clobs))))
                        (cons ipos fclob-acc)
                        fclob-acc))
          (fr-acc1 (if (and fuse-p (not (null flag-open)))

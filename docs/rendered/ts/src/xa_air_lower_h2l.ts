@@ -443,7 +443,8 @@ export function xaAirH2lEmitTrapBlk(bname: unknown, trapKind: unknown, src: unkn
 /**
  * Fact / kind helpers for H->L
  * Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
- * payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+ * payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+ * payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
  */
 export function xaAirH2lBuildDataKinds(data: unknown, acc: unknown): unknown {
   if ((data === null)) {
@@ -453,12 +454,13 @@ export function xaAirH2lBuildDataKinds(data: unknown, acc: unknown): unknown {
     return xaAirH2lBuildDataKinds(tail(data), (
       (pairp(d) && pairp(tail(d)) && stringp(nth(0n, d)))
         ? (() => {
-          const acc1 = xaSbPut(nth(0n, d), al_str(nth(1n, d)), acc);
-          if ((al_equal(al_str(nth(1n, d)), "string") &&
-            pairp(tail(tail(d))) &&
-            stringp(nth(2n, d)) &&
-            (al_len(nth(2n, d)) <= 32n))) {
+          const k = al_str(nth(1n, d));
+          const plP = pairp(tail(tail(d)));
+          const acc1 = xaSbPut(nth(0n, d), k, acc);
+          if ((al_equal(k, "string") && al_truthy(plP) && stringp(nth(2n, d)) && (al_len(nth(2n, d)) <= 32n))) {
             return xaSbPut(("$s:" + nth(0n, d)), nth(2n, d), acc1);
+          } else if ((al_equal(k, "f64") && al_truthy(plP) && f64p(nth(2n, d)))) {
+            return xaSbPut(("$f:" + nth(0n, d)), nth(2n, d), acc1);
           } else {
             return acc1;
           }

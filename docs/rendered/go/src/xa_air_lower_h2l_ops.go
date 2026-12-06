@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 82 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2905,10 +2905,9 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 		origArgs := alHead(argMeta)
 		subst := xaAirH2lStSubst(st0)
 		args := func() any { if ((origArgs == nil) || (alLen(subst) == 0)) { return origArgs }; return xaAirH2lSubstScan(origArgs, origArgs, subst) }()
-		if (alTruthy(stringEqAt(op, 0, "l.")) ||
-			alEqual(op, "h.const") ||
-			alEqual(op, "call") ||
-			alEqual(op, "call.clo")) {
+		if alEqual(op, "h.const") {
+			return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
+		} else if (alTruthy(stringEqAt(op, 0, "l.")) || alEqual(op, "call") || alEqual(op, "call.clo")) {
 			return xaAirH2lEmitInst(
 				func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, op0, args, alHead(meta), src, nth(2, meta)) }(),
 				st0,
@@ -2930,6 +2929,29 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				st0,
 			)
 		}
+	}
+}
+
+// After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
+// exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64
+// consumer the definition dominates uses that register instead of loading through the boxed constant, which DCE then
+// drops when nothing needs the box.
+func xaAirH2lF64ConstRaw(dsts any, args any, st any) any {
+	a := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	fv := func() any { if (alEq(xaAirVOpTag(a), alSym("imm-data")) && pairp(dsts) && (alTail(dsts) == nil)) { return xaSbGetVal(alCat("$f:", alStr(xaAirVOpArg1(a))), xaAirH2lStDkmap(st)) }; return nil }()
+	if ((!f64p(fv)) || (!(fv == fv))) {
+		return st
+	} else {
+		r := xaAirH2lEmitFresh(
+			"f64",
+			"l.bitcast",
+			[]any{[]any{alSym("imm-type"), "f64"}, []any{alSym("imm-i"), xaBeA64F64ToBits(fv)}},
+			st,
+		)
+		return xaAirH2lStSetF64map(
+			alTail(r),
+			xaSbPut(alHead(alHead(dsts)), alHead(r), xaAirH2lStF64map(alTail(r))),
+		)
 	}
 }
 

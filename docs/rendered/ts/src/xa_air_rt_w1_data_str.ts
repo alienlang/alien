@@ -4785,8 +4785,8 @@ function xaAirRtW1dBeamSearchA(): unknown {
       [
         sym("let*"),
         [
-          [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("ws"), 11n]]],
-          [sym("gp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("wg"), 11n]]],
+          [sym("sa"), sym("i64"), [sym("+"), sym("ws"), 11n]],
+          [sym("ga"), sym("i64"), [sym("+"), sym("wg"), 11n]],
           [sym("ng"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wg")], 3n]],
           [
             sym("umax"),
@@ -4798,7 +4798,11 @@ function xaAirRtW1dBeamSearchA(): unknown {
               -1n
             ]
           ],
-          [sym("k"), sym("i64"), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8n, 0n]]],
+          [
+            sym("k"),
+            sym("i64"),
+            [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 0n]]
+          ],
           [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
           [sym("go"), sym("i64"), 1n]
         ],
@@ -4807,9 +4811,17 @@ function xaAirRtW1dBeamSearchA(): unknown {
           [
             sym("and"),
             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wk")], 3n], 0n],
-            [sym("=="), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8n, 8n]], 0n],
+            [
+              sym("=="),
+              [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 8n]],
+              0n
+            ],
             [sym(">="), sym("k"), 1n],
-            [sym(">="), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8n, 16n]], sym("k")],
+            [
+              sym(">="),
+              [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 16n]],
+              sym("k")
+            ],
             [sym("<"), sym("k"), 2147483648n]
           ],
           [
@@ -4834,7 +4846,11 @@ function xaAirRtW1dBeamSearchA(): unknown {
           [
             sym("let*"),
             [
-              [sym("uf"), sym("f64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1n], 8n, 0n]],
+              [
+                sym("uf"),
+                sym("f64"),
+                [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("b"), 1n], 8n, 0n]
+              ],
               [sym("u"), sym("i64"), [sym("f64->i64"), sym("uf")]]
             ],
             [
@@ -4859,7 +4875,11 @@ function xaAirRtW1dBeamSearchA(): unknown {
                     [
                       sym("cnt"),
                       sym("i64"),
-                      [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4n, 0n]]
+                      [
+                        sym("sext"),
+                        sym("i64"),
+                        [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("ga")], sym("base"), 4n, 0n]
+                      ]
                     ],
                     [sym("i"), sym("i64"), 0n]
                   ],
@@ -4885,7 +4905,14 @@ function xaAirRtW1dBeamSearchA(): unknown {
                           [
                             sym("sext"),
                             sym("i64"),
-                            [sym("loadx"), sym("i32"), sym("gp"), [sym("+"), [sym("+"), sym("base"), 1n], sym("i")], 4n, 0n]
+                            [
+                              sym("loadx"),
+                              sym("i32"),
+                              [sym("i64->ptr"), sym("ga")],
+                              [sym("+"), [sym("+"), sym("base"), 1n], sym("i")],
+                              4n,
+                              0n
+                            ]
                           ]
                         ]
                       ],
@@ -5116,15 +5143,11 @@ function xaAirRtW1dBeamSearchB(): unknown {
       [
         sym("let*"),
         [
-          [sym("buf"), sym("ptr"), [sym("alloca"), 4096n]],
-          [sym("ids"), sym("ptr"), [sym("alloca"), 2048n]],
-          [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("ws"), 11n]]],
-          [sym("gp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("wg"), 11n]]],
-          [
-            sym("st"),
-            sym("ptr"),
-            [sym("i64->ptr"), [sym("+"), [sym("+"), sym("ws"), 11n], [sym("shl"), sym("sl"), 3n]]]
-          ],
+          [sym("buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096n]]],
+          [sym("ids"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048n]]],
+          [sym("sa"), sym("i64"), [sym("+"), sym("ws"), 11n]],
+          [sym("ga"), sym("i64"), [sym("+"), sym("wg"), 11n]],
+          [sym("st"), sym("i64"), [sym("+"), sym("sa"), [sym("shl"), sym("sl"), 3n]]],
           [
             sym("g32"),
             sym("i64"),
@@ -5134,32 +5157,36 @@ function xaAirRtW1dBeamSearchB(): unknown {
               [
                 sym("trunc"),
                 sym("i32"),
-                [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("sl"), 1n], 8n, 0n]]
+                [
+                  sym("f64->i64"),
+                  [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("sl"), 1n], 8n, 0n]
+                ]
               ]
             ]
           ],
-          [sym("k"), sym("i64"), [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8n, 0n]]],
           [
-            sym("rp"),
-            sym("ptr"),
-            [
-              sym("i64->ptr"),
-              [sym("+"), [sym("+"), sym("ws"), 11n], [sym("shl"), [sym("+"), sym("b"), 4n], 3n]]
-            ]
+            sym("k"),
+            sym("i64"),
+            [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 0n]]
           ],
+          [sym("ra"), sym("i64"), [sym("+"), sym("sa"), [sym("shl"), [sym("+"), sym("b"), 4n], 3n]]],
           [sym("ng"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wg")], 3n]],
           [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
           [sym("rn"), sym("i64"), 0n],
           [sym("cur"), sym("i64"), 0n],
           [sym("j"), sym("i64"), 0n],
-          [sym("uf"), sym("f64"), [sym("loadx"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1n], 8n, 0n]],
+          [
+            sym("uf"),
+            sym("f64"),
+            [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], [sym("-"), sym("b"), 1n], 8n, 0n]
+          ],
           [sym("go"), sym("i64"), 1n]
         ],
         [sym("call-void"), "rt_w1d_beam_sort_run", sym("ws"), sym("b"), sym("k")],
         [
           sym("set!"),
           sym("rn"),
-          [sym("f64->i64"), [sym("loadx"), sym("f64"), sym("sp"), sym("b"), 8n, 24n]]
+          [sym("f64->i64"), [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 24n]]
         ],
         [
           sym("if"),
@@ -5172,11 +5199,15 @@ function xaAirRtW1dBeamSearchB(): unknown {
           [
             sym("storex"),
             sym("f64"),
-            sym("rp"),
+            [sym("i64->ptr"), sym("ra")],
             sym("j"),
             16n,
             8n,
-            [sym("fsub"), [sym("f"), -1.0], [sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16n, 8n]]
+            [
+              sym("fsub"),
+              [sym("f"), -1.0],
+              [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("j"), 16n, 8n]
+            ]
           ],
           [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]
         ],
@@ -5204,7 +5235,11 @@ function xaAirRtW1dBeamSearchB(): unknown {
                 [
                   sym("cnt"),
                   sym("i64"),
-                  [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("gp"), sym("base"), 4n, 0n]]
+                  [
+                    sym("sext"),
+                    sym("i64"),
+                    [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("ga")], sym("base"), 4n, 0n]
+                  ]
                 ],
                 [sym("w"), sym("i64"), 0n]
               ],
@@ -5233,11 +5268,11 @@ function xaAirRtW1dBeamSearchB(): unknown {
                 [
                   sym("call"),
                   "rt_w1d_pool_stamp",
-                  [sym("+"), [sym("ptr->i64"), sym("gp")], [sym("shl"), [sym("+"), sym("base"), 1n], 2n]],
+                  [sym("+"), sym("ga"), [sym("shl"), [sym("+"), sym("base"), 1n], 2n]],
                   sym("cnt"),
-                  [sym("ptr->i64"), sym("st")],
+                  sym("st"),
                   sym("g32"),
-                  [sym("ptr->i64"), sym("ids")],
+                  sym("ids"),
                   sym("xmax")
                 ]
               ],
@@ -5259,10 +5294,10 @@ function xaAirRtW1dBeamSearchB(): unknown {
                     [sym("+"), sym("wf"), 11n],
                     sym("rs"),
                     sym("rs"),
-                    [sym("ptr->i64"), sym("ids")],
+                    sym("ids"),
                     0n,
                     sym("w"),
-                    [sym("ptr->i64"), sym("buf")]
+                    sym("buf")
                   ],
                   [
                     sym("set!"),
@@ -5270,12 +5305,12 @@ function xaAirRtW1dBeamSearchB(): unknown {
                     [
                       sym("call"),
                       "rt_w1d_pool_merge",
-                      [sym("ptr->i64"), sym("rp")],
+                      sym("ra"),
                       sym("k"),
                       sym("rn"),
                       sym("cur"),
-                      [sym("ptr->i64"), sym("buf")],
-                      [sym("ptr->i64"), sym("ids")],
+                      sym("buf"),
+                      sym("ids"),
                       sym("w")
                     ]
                   ],
@@ -5288,7 +5323,11 @@ function xaAirRtW1dBeamSearchB(): unknown {
                 [
                   sym("and"),
                   [sym("<"), sym("cur"), sym("rn")],
-                  [sym("f<"), [sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16n, 8n], [sym("f"), 0.0]]
+                  [
+                    sym("f<"),
+                    [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("cur"), 16n, 8n],
+                    [sym("f"), 0.0]
+                  ]
                 ],
                 [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 1n]]
               ],
@@ -5298,11 +5337,15 @@ function xaAirRtW1dBeamSearchB(): unknown {
                 [sym("set!"), sym("go"), 0n],
                 [
                   sym("progn"),
-                  [sym("set!"), sym("uf"), [sym("loadx"), sym("f64"), sym("rp"), sym("cur"), 16n, 8n]],
+                  [
+                    sym("set!"),
+                    sym("uf"),
+                    [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("cur"), 16n, 8n]
+                  ],
                   [
                     sym("storex"),
                     sym("f64"),
-                    sym("rp"),
+                    [sym("i64->ptr"), sym("ra")],
                     sym("cur"),
                     16n,
                     8n,
@@ -5321,18 +5364,38 @@ function xaAirRtW1dBeamSearchB(): unknown {
           [
             sym("storex"),
             sym("f64"),
-            sym("rp"),
+            [sym("i64->ptr"), sym("ra")],
             sym("j"),
             16n,
             8n,
-            [sym("fsub"), [sym("f"), -1.0], [sym("loadx"), sym("f64"), sym("rp"), sym("j"), 16n, 8n]]
+            [
+              sym("fsub"),
+              [sym("f"), -1.0],
+              [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("ra")], sym("j"), 16n, 8n]
+            ]
           ],
           [sym("set!"), sym("j"), [sym("+"), sym("j"), 1n]]
         ],
-        [sym("call-void"), "rt_w1d_pairs_reverse", [sym("ptr->i64"), sym("rp")], sym("rn")],
-        [sym("storex"), sym("f64"), sym("sp"), sym("b"), 8n, 8n, [sym("f"), 0.0]],
-        [sym("storex"), sym("f64"), sym("sp"), sym("b"), 8n, 24n, [sym("i64->f64"), sym("rn")]],
-        [sym("storex"), sym("f64"), sym("sp"), [sym("-"), sym("b"), 1n], 8n, 0n, [sym("f"), -1.0]],
+        [sym("call-void"), "rt_w1d_pairs_reverse", sym("ra"), sym("rn")],
+        [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("sa")], sym("b"), 8n, 8n, [sym("f"), 0.0]],
+        [
+          sym("storex"),
+          sym("f64"),
+          [sym("i64->ptr"), sym("sa")],
+          sym("b"),
+          8n,
+          24n,
+          [sym("i64->f64"), sym("rn")]
+        ],
+        [
+          sym("storex"),
+          sym("f64"),
+          [sym("i64->ptr"), sym("sa")],
+          [sym("-"), sym("b"), 1n],
+          8n,
+          0n,
+          [sym("f"), -1.0]
+        ],
         [sym("ret"), 1n]
       ]
     ],

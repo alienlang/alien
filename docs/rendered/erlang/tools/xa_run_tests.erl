@@ -2747,6 +2747,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/search/hnsw_alien.aln",
         "bench/raster/scene.aln",
         "bench/raster/run.aln",
+        "bench/physics2d/scene.aln",
+        "bench/physics2d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
@@ -2757,7 +2759,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/rope_crdt/run.aln",
         "bench/h2_ws/run.aln",
         "bench/h2_ws/driver.aln",
-        "bench/h2_ws/fixtures.aln"
+        "bench/h2_ws/fixtures.aln",
+        "bench/peg/fixtures.aln",
+        "bench/peg/peg_alien.aln",
+        "bench/peg/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2928,6 +2933,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_xlsx_oracle_test.aln",
         "tests/exp_raster_test.aln",
         "tests/exp_raster_hostile_test.aln",
+        "tests/exp_physics2d_test.aln",
+        "tests/exp_physics2d_edge_test.aln",
+        "tests/exp_physics2d_review_test.aln",
         "tests/exp_x509_test.aln",
         "tests/exp_x509_hostile_test.aln",
         "tests/exp_x509_oracle_test.aln",
@@ -2943,7 +2951,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_rope_crdt_regress_test.aln",
         "tests/exp_h2_ws_test.aln",
         "tests/exp_h2_ws_hostile_test.aln",
-        "tests/exp_h2_ws_regress_test.aln"
+        "tests/exp_h2_ws_regress_test.aln",
+        "tests/exp_peg_test.aln",
+        "tests/exp_peg_hostile_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3654,6 +3664,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-physics2d-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["physics2d"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-x509-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["x509"]),
@@ -3705,6 +3723,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-http2-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["http2"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-peg-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["peg"]),
             EnvS,
             Wd,
             nil

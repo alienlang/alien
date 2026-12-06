@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 81 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2184,10 +2184,9 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             if ((orig_args is None) or al_num_eq(al_len(subst), 0))
             else xa_air_h2l_subst_scan(orig_args, orig_args, subst)
         )
-        if (al_truthy(string_eq_at(op, 0, "l.")) or
-            al_equal(op, "h.const") or
-            al_equal(op, "call") or
-            al_equal(op, "call.clo")):
+        if al_equal(op, "h.const"):
+            return xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
+        elif (al_truthy(string_eq_at(op, 0, "l.")) or al_equal(op, "call") or al_equal(op, "call.clo")):
             return xa_air_h2l_emit_inst(
                 (
                     ins
@@ -2198,6 +2197,31 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             )
         else:
             return xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, head(meta), src, nth(2, meta), subst, valtbl, blocks, st0)
+
+# After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
+# exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64
+# consumer the definition dominates uses that register instead of loading through the boxed constant, which DCE then
+# drops when nothing needs the box.
+def xa_air_h2l_f64_const_raw(dsts, args, st):
+    a = (head(args) if pairp(args) else None)
+    fv = (
+        xa_sb_get_val(("$f:" + str(xa_air_v_op_arg1(a))), xa_air_h2l_st_dkmap(st))
+        if (al_eq(xa_air_v_op_tag(a), sym("imm-data")) and pairp(dsts) and (tail(dsts) is None))
+        else None
+    )
+    if ((not f64p(fv)) or (not al_num_eq(fv, fv))):
+        return st
+    else:
+        r = xa_air_h2l_emit_fresh(
+            "f64",
+            "l.bitcast",
+            [[sym("imm-type"), "f64"], [sym("imm-i"), xa_be_a64_f64_to_bits(fv)]],
+            st
+        )
+        return xa_air_h2l_st_set_f64map(
+            tail(r),
+            xa_sb_put(head(head(dsts)), head(r), xa_air_h2l_st_f64map(tail(r)))
+        )
 
 # Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.
 # local
