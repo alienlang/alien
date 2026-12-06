@@ -6,7 +6,7 @@
   (export
     SqlCompatResult make-sqlcompatresult sqlcompatresult-cols sqlcompatresult-rows sqlcompatresult-changes
     dbval->sqlval sqlval->dbval
-    db-sql-query db-sql-exec)
+    db-sql-query db-sql-stage db-sql-exec)
 
   (import result :as res)
   (import exp.sql :as sql)
@@ -331,7 +331,7 @@
 
   ;; Reconcile one table's post-DML rows from sdb back into pure DbTxn staging ops.
   (def- sync-one-table ((tx st/DbTxn) (sdb sql/SqlDb) (tid i64)) -> (res/Result st/DbTxn dbt/DbErr)
-    (match (st/db-table-by-id (st/dbtxn-base-snap tx) tid)
+    (match (st/db-table-by-id (st/dbtxn-staging-snap tx) tid)
       ((res/Err e) (res/Err e))
       ((res/Ok td)
        (let* ((sc (st/tabledata-schema td))
@@ -363,32 +363,34 @@
         ((res/Err e) (res/Err e))
         ((res/Ok tx2) (sync-all-tables tx2 sdb (cdr tids))))))
 
+  ;; Stage one SQL statement in an existing transaction, preserving prior uncommitted mutations.
+  (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (tids (map-keys (st/dbsnap-tables snap)))
+           (sdb0 (sql/sql-open-limits 10000 32)))
+      (match (project-snap-loop sdb0 snap tids)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sdb1)
+         (match (sql/sql-exec-params sdb1 stmt-sql (apply vec (params-to-sql params nil)))
+           ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+           ((res/Ok run)
+            (let* ((sdb2 (sql/sqlrun-db run))
+                   (results (sql/sqlrun-results run))
+                   (last-r (if (null results) nil (car (reverse results)))))
+              (match (sync-all-tables tx sdb2 tids)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tx2)
+                 (if (null last-r)
+                   (res/Ok (cons tx2 (make-sqlcompatresult nil nil 0)))
+                   (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok drows)
+                      (res/Ok (cons tx2 (make-sqlcompatresult (sql/sqlresult-columns last-r)
+                                                              drows
+                                                              (sql/sqlresult-changes last-r))))))))))))))))
+
   ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
   (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))
       -> (res/Result (tuple st/DbEngine SqlCompatResult (list st/TxnOp)) dbt/DbErr)
-    (st/db-exec-txn
-      eng
-      (lambda ((tx st/DbTxn))
-        (let* ((snap (st/dbtxn-base-snap tx))
-               (tids (map-keys (st/dbsnap-tables snap)))
-               (sdb0 (sql/sql-open-limits 10000 32)))
-          (match (project-snap-loop sdb0 snap tids)
-            ((res/Err e) (res/Err e))
-            ((res/Ok sdb1)
-             (match (sql/sql-exec-params sdb1 stmt-sql (apply vec (params-to-sql params nil)))
-               ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-               ((res/Ok run)
-                (let* ((sdb2 (sql/sqlrun-db run))
-                       (results (sql/sqlrun-results run))
-                       (last-r (if (null results) nil (car (reverse results)))))
-                  (match (sync-all-tables tx sdb2 tids)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok tx2)
-                     (if (null last-r)
-                       (res/Ok (cons tx2 (make-sqlcompatresult nil nil 0)))
-                       (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok drows)
-                          (res/Ok (cons tx2 (make-sqlcompatresult (sql/sqlresult-columns last-r)
-                                                                  drows
-                                                                  (sql/sqlresult-changes last-r)))))))))))))))))))
+    (st/db-exec-txn eng (lambda ((tx st/DbTxn)) (db-sql-stage tx stmt-sql params)))))
