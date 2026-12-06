@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 890 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 889 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16388,9 +16388,9 @@ function xaModImpTypesStep(impform, modmap, stbl) {
 }
 
 /**
- * Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
- * accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
- * single-field structs referencing imported types parse accurately before collision checks.
+ * Adds the names a top-level `struct`/`data`/`type`/`trait` declaration defines (type or trait name, constructor,
+ * predicate, field accessors and updaters) to the top-level definition set, tracking unqualified imported types in
+ * source order so single-field structs referencing imported types parse accurately before collision checks.
  */
 function xaModTopDeclDefs(forms, modmap, stbl, defs) {
   if ((forms === null)) {
@@ -16424,6 +16424,11 @@ function xaModTopDeclDefs(forms, modmap, stbl, defs) {
       } else if (al_equal(hn, "type")) {
         const tname = nth(0n, xaParseTypeHdr(nth(1n, f), "Type error"));
         return xaModTopDeclDefs(tail(forms), modmap, stbl, xaAvlPut(tname, true, defs));
+      } else if ((al_equal(hn, "trait") &&
+        pairp(nth(1n, f)) &&
+        symbolp(head(nth(1n, f))) &&
+        (!(head(nth(1n, f)) === null)))) {
+        return xaModTopDeclDefs(tail(forms), modmap, stbl, xaAvlPut(stringDowncase(al_str(head(nth(1n, f)))), true, defs));
       } else {
         return xaModTopDeclDefs(tail(forms), modmap, stbl, defs);
       }
@@ -16658,7 +16663,10 @@ function xaModUnitIface(forms, ifm) {
   return cons(head(ex), privmap);
 }
 
-/** Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO. */
+/**
+ * Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
+ * module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.
+ */
 function xaModLocalizePrivDefs(forms, privmap, acc) {
   if ((privmap === null)) {
     return forms;
@@ -16676,7 +16684,7 @@ function xaModLocalizePrivDefs(forms, privmap, acc) {
         })()))
         ? (() => {
           const fn0 = xaDefHdrName(nth(1n, f));
-          if (((!(fn0 === null)) && (!(xaSbHasP(stringDowncase(al_str(fn0)), privmap) === null)))) {
+          if (((!(fn0 === null)) && (!(xaModPrivHit(stringDowncase(al_str(fn0)), privmap) === null)))) {
             return cons(sym("defun-local"), tail(f));
           } else {
             return f;
@@ -16688,7 +16696,11 @@ function xaModLocalizePrivDefs(forms, privmap, acc) {
   }
 }
 
-/** Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`. */
+/**
+ * Filters a list of generated `defun` forms to only those `xa-mod-priv-hit` does not find module-private in
+ * `privmap` (impl helpers of private traits and specializations of private generics included), returning
+ * `(pub-defs . pub-name-set)`.
+ */
 function xaModFilterPubDefs(defs, privmap, dacc, nset) {
   if ((defs === null)) {
     return cons(reverse(dacc), nset);
@@ -16696,7 +16708,7 @@ function xaModFilterPubDefs(defs, privmap, dacc, nset) {
     const f = head(defs);
     const fn0 = ((pairp(f) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
     const low = ((fn0 === null) ? "" : stringDowncase(al_str(fn0)));
-    if (((!(privmap === null)) && (!(fn0 === null)) && (!(xaSbHasP(low, privmap) === null)))) {
+    if (((!(privmap === null)) && (!(fn0 === null)) && (!(xaModPrivHit(low, privmap) === null)))) {
       return xaModFilterPubDefs(tail(defs), privmap, dacc, nset);
     } else {
       return xaModFilterPubDefs(tail(defs), privmap, cons(f, dacc), ((fn0 === null) ? nset : xaAvlPut(low, true, nset)));
@@ -16810,8 +16822,9 @@ function xaExpandModulesIf(forms, ifm) {
 }
 
 /**
- * Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
- * trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+ * Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
+ * bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
+ * `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
  */
 function xaExpandModulesWithModsExt(forms, outerTypes, seedMods, trIfm, partial) {
   const globalTypes = xaModPrescanTypes(forms, outerTypes);
@@ -16844,6 +16857,7 @@ function xaExpandModulesWithModsExt(forms, outerTypes, seedMods, trIfm, partial)
   const rws = head(rwp);
   const topUnqual = tail(rwp);
   const _tic = xaTrChkUnqualImports(forms, trIfm, topUnqual);
+  const _msc = xaModChkScopeTraits(forms, trIfm, modmap);
   const out = (
     (modmap === null)
       ? rws
@@ -17158,32 +17172,6 @@ function xaModPrivOfFn(fnm) {
   }
 }
 
-/**
- * Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
- * reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
- * trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
- */
-function xaModPrivFail(low, privmap, ownmod) {
-  const hit = xaAvlGet(low, privmap);
-  if ((hit === null)) {
-    const tr = xaTrHelperTrait(low);
-    if (((tr === null) || (stringFind(tr, "/", 0n) < 0n))) {
-      return true;
-    } else {
-      return xaModPrivFail(tr, privmap, ownmod);
-    }
-  } else {
-    const pmod = tail(hit);
-    if (((ownmod === null) || (!(al_equal(pmod, ownmod))))) {
-      const sl = xaModLastSlash(low, 0n, -1n);
-      const mem = ((sl < 0n) ? low : al_sub(low, (sl + 1n), al_len(low)));
-      throw new Error(("Module error: symbol " + (mem + (" is not exported by module " + pmod))));
-    } else {
-      return true;
-    }
-  }
-}
-
 /** Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules. */
 function xaModChkPrivQuote(stk, privmap, ownmod) {
   if ((stk === null)) {
@@ -17293,7 +17281,10 @@ function xaModChkPrivLoop(stk, privmap, ownmod) {
   return xaModChkPrivLoopEx(stk, privmap, ownmod, true);
 }
 
-/** Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol. */
+/**
+ * Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
+ * and specializations included, through `xa-mod-priv-hit`).
+ */
 function xaModChkExportPriv(syms, privmap) {
   if ((syms === null)) {
     return true;
@@ -17303,7 +17294,7 @@ function xaModChkExportPriv(syms, privmap) {
       symbolp(s)
         ? (() => {
           const low = stringDowncase(al_str(s));
-          if ((!(xaSbHasP(low, privmap) === null))) {
+          if ((!(xaModPrivHit(low, privmap) === null))) {
             throw new Error(("Module error: cannot export private module symbol " + al_str(s)));
           } else {
             return true;
@@ -17510,7 +17501,7 @@ function xaModEnforceLoop(forms, privmap, hasauth, authcounts, chkTypesP, acc) {
           const ownmod = xaModOwnOfDef(lowfn, hassl, privmap);
           const _ok = xaModChkDefunPrivInEx(f, privmap, ownmod, chkTypesP);
           const nf = (
-            ((al_equal(hn, "defun") || al_equal(hn, "def")) && (!(xaSbHasP(lowfn, privmap) === null)))
+            ((al_equal(hn, "defun") || al_equal(hn, "def")) && (!(xaModPrivHit(lowfn, privmap) === null)))
               ? cons(sym("defun-local"), tail(f))
               : f
           );

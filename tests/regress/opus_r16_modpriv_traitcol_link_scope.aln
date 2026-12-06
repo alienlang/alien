@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Opus 5ecd84c6 MEDIUM, alien-link): a module body in one unit that imports unqualified, defines or
+;; macro-defines a name it calls captures a top-level trait method of that name declared in another unit; every such
+;; binding is rejected at link time (including an exported macro that the shared prelude expands before the unit
+;; compiles), while a qualified `:as` import keeps linking.
+
+;; Runs a command, requiring its exit status (any nonzero status when `want` is -1) and a token in its output.
+(def- r16l-expect ((cmd (list str)) (want i64) (token str)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (text (cat (cadr r) (nth 2 r))))
+    (if (and (if (fx< want 0) (not (fx= (car r) 0)) (fx= (car r) want)) (fx>= (string-find text token 0) 0))
+      (cadr r)
+      (error (cat "r16 link scope: expected " token " rc=" (str want) " from " (str cmd) ": " text)))))
+
+;; Writes each `(name . source)` unit of scenario `tag` and a manifest listing them; returns the manifest path.
+(def- r16l-units ((dir str) (tag str) (units (list any)) (lines (list str))) -> str !fs
+  (if (null units)
+    (let ((mp (cat dir "/" tag ".manifest")))
+      (write-file mp (bytes-concat (reverse lines)))
+      mp)
+    (let ((p (cat dir "/" tag "_" (car (car units)) ".aln")))
+      (write-file p (cdr (car units)))
+      (r16l-units dir tag (cdr units) (cons (cat p "\n") lines)))))
+
+;; Links scenario `tag` under a 120 s watchdog, requiring status `want` and `token` in the linker's output.
+(def- r16l-link ((dir str) (tag str) (units (list any)) (want i64) (token str)) -> str (!fs !exec)
+  (r16l-expect (list "/usr/bin/timeout" "120" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+                     "./build/alien-link" "--compiler" "./build/alien-compiler"
+                     "--manifest" (r16l-units dir tag units nil)
+                     "--out-elf" (cat dir "/" tag ".bin") "--cache-dir" (cat dir "/" tag ".cache"))
+               want token))
+
+;; Links the capture scenarios and the qualified control in a temporary directory.
+(def main () -> str (!fs !exec)
+  (let* ((d0 (r16l-expect (list "/usr/bin/mktemp" "-d" "/tmp/r16_link_scope_XXXXXX") 0 "/tmp/"))
+         (dir (sub d0 0 (fx- (len d0) 1)))
+         (tr (cat "(trait (Foo a) (bar ((x a)) -> i64))\n" "(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))\n"))
+         (mb-fn "(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))\n")
+         (mb-mac "(module mb (export bar) (defmacro bar (x) (list '+ x 1000)))\n")
+         (main-f "(import mc)\n(def main () -> i64 (f))\n")
+         (mc-imp (cat "(module mc (export f) (import mb) (def f () -> i64 (bar 5)))\n" main-f))
+         (mc-only (cat "(module mc (export f) (import mb :only (bar)) (def f () -> i64 (bar 5)))\n" main-f))
+         (mc-mac (cat "(module mc (export f) (defmacro bar (x) (list '+ x 1000)) (def f () -> i64 (bar 5)))\n" main-f))
+         (mc-def (cat "(module mc (export f) (def- bar ((x i64)) -> i64 (+ x 10)) (def f () -> i64 (bar 5)))\n" main-f))
+         (mc-as (cat "(module mc (export f) (import mb :as m) (def f () -> i64 (+ (bar 5) (m/bar 5))))\n" main-f)))
+    (r16l-link dir "imp" (list (cons "a" tr) (cons "b" mb-fn) (cons "c" mc-imp)) -1
+      "collides with imported mb/bar in module mc")
+    (r16l-link dir "mac_imp" (list (cons "a" tr) (cons "b" mb-mac) (cons "c" mc-imp)) -1
+      "collides with imported mb/bar in module mc")
+    (r16l-link dir "only_rev" (list (cons "b" mb-fn) (cons "c" mc-only) (cons "a" tr)) -1
+      "collides with imported mb/bar in module mc")
+    (r16l-link dir "local_mac" (list (cons "a" tr) (cons "c" mc-mac)) -1 "collides with the definition of bar in module mc")
+    (r16l-link dir "local_def" (list (cons "c" mc-def) (cons "a" tr)) -1 "collides with the definition of bar in module mc")
+    (r16l-link dir "as_ok" (list (cons "a" tr) (cons "b" mb-fn) (cons "c" mc-as)) 0 "Built")
+    (r16l-expect (list (cat dir "/as_ok.bin") "--call" "main") 0 "111")
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    "ok"))
