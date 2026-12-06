@@ -185,9 +185,84 @@
     ((res/Ok a) (if (f64= (ts/arfit-variance a) 0.0) "TIMESERIES_R76_ALLOC_OK" (error "ar0 variance")))
     ((res/Err e) (error e))))
 
+;; True when lanes of a from i match every entry of want within tol relative (and exactly 0.0 when want is 0.0).
+(def- near-list? ((a f64-vec) (want (list f64)) (tol f64) (i i64)) -> bool
+  (cond ((null want) (fx= i (f64-vec-len a)))
+        ((fx>= i (f64-vec-len a)) nil)
+        (t (let ((v (f64-vec-ref a i)) (w (car want)))
+             (and (fin? v)
+                  (if (f64= w 0.0) (f64= v 0.0) (not (f64> (mag (f64- v w)) (f64* tol (mag w)))))
+                  (near-list? a (cdr want) tol (fx+ i 1)))))))
+
+;; Rolling standard deviation of xs (window w, ddof) is Ok and matches want within tol relative.
+(def- rstd-want? ((xs (list f64)) (w i64) (ddof i64) (want (list f64)) (tol f64)) -> bool
+  (match (ts/ts-rolling-std (f64-vec-from-list xs) w ddof (ts/ts-default-limits))
+    ((res/Err _) nil)
+    ((res/Ok a) (near-list? a want tol 0))))
+
+;; Ordinary lanes (i * 37 mod 101) with one 1e300 outlier at lane 500.
+(def- sensor-fill ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len out)) out
+    (sensor-fill (fx+ i 1) (f64-vec-set out i (if (fx= i 500) 1e300 (f64 (fxmod (fx* i 37) 101)))))))
+
+;; Two-pass sample standard deviation of lanes [a, b) with ddof.
+(def- ref-std ((x f64-vec) (a i64) (b i64) (ddof i64)) -> f64
+  (let* ((n (f64 (fx- b a))) (mu (f64/ (sum-dev x a b 0.0 nil 0.0) n)))
+    (f64sqrt (f64/ (sum-dev x a b mu t 0.0) (f64- n (f64 ddof))))))
+
+;; Verifies all 981 clean windows of the 1,000-lane sensor series match ref-std within 1e-13 and stay in [27.9, 31.9].
+(def- sensor-clean? ((x f64-vec) (got f64-vec) (i i64) (seen i64)) -> bool
+  (cond ((fx>= i (f64-vec-len got)) (fx= seen 981))
+        ((and (fx<= i 500) (fx> (fx+ i 10) 500)) (sensor-clean? x got (fx+ i 1) seen))
+        (t (let ((r (ref-std x i (fx+ i 10) 1)) (g (f64-vec-ref got i)))
+             (and (fin? g) (f64> g 27.9) (f64< g 31.9)
+                  (not (f64> (mag (f64- g r)) (f64* 1e-13 r)))
+                  (sensor-clean? x got (fx+ i 1) (fx+ seen 1)))))))
+
+;; True when ts-rolling-std returns the exact expected error message.
+(def- rstd-err? ((xs (list f64)) (w i64) (ddof i64) (msg str)) -> bool
+  (match (ts/ts-rolling-std (f64-vec-from-list xs) w ddof (ts/ts-default-limits))
+    ((res/Err e) (equal e msg))
+    ((res/Ok _) nil)))
+
+;; MR134 HIGH-1: global series-wide scaling crushed ordinary windows beside an extreme outlier to 0.0 and degraded
+;; tiny windows beside 1e150 by 11 orders of magnitude. Per-window scaling keeps every window accurate across mixed
+;; scales, constant huge windows, tiny/subnormal windows, overflowing true stds, and non-finite inputs.
+(def- rstd-mixed-ok? () -> bool
+  (let* ((lim (ts/ts-default-limits))
+         (s0 0.816496580927726) (s150 8.164965809277261e-151) (s100 8.164965809277261e-101)
+         (s200 8.164965809277261e-201) (s300 8.164965809277261e-301)
+         (big308 4.714045207910316e+307) (big300 4.714045207910317e+299)
+         (big200 4.714045207910317e+199) (big150 4.714045207910317e+149)
+         (sensor (sensor-fill 0 (f64-vec-make 1000 0.0)))
+         (inf (f64/ 1.0 0.0)) (nan (f64- inf inf)))
+    (and (rstd-want? (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 1e308) 3 0 (list s0 s0 s0 s0 s0 s0 big308) 1e-14)
+         (rstd-want? (list -1e300 1e300 1.0 2.0 3.0 4.0 5.0) 2 0 (list 1e300 5e299 0.5 0.5 0.5 0.5) 1e-14)
+         (match (ts/ts-rolling-std sensor 10 1 lim)
+           ((res/Err _) nil)
+           ((res/Ok got)
+            (and (sensor-clean? sensor got 0 0)
+                 (not (f64> (mag (f64- (f64-vec-ref got 495) 3.1622776601683796e+299)) 1e+286)))))
+         (rstd-want? (list 1e-150 2e-150 3e-150 4e-150 5e-150 6e-150 7e-150 8e-150 1e150) 3 0
+           (list s150 s150 s150 s150 s150 s150 big150) 1e-14)
+         (rstd-want? (list 1e-100 2e-100 3e-100 4e-100 5e-100 6e-100 7e-100 8e-100 1e200) 3 0
+           (list s100 s100 s100 s100 s100 s100 big200) 1e-14)
+         (rstd-want? (list 1e300 1e300 1e300 1e300) 3 0 (list 0.0 0.0) 0.0)
+         (rstd-want? (list 1e-300 2e-300 3e-300) 3 0 (list s300) 1e-14)
+         (rstd-want? (list 1e-300 2e-300 3e-300 1e300 1e-300 2e-300 3e-300) 3 0
+           (list s300 big300 big300 big300 s300) 1e-14)
+         (rstd-want? (list 1e-200 2e-200 3e-200 1.0 2.0 3.0) 3 0
+           (list s200 0.4714045207910317 0.816496580927726 s0) 1e-14)
+         (rstd-want? (list 1e-320 2e-320 3e-320) 3 0 (list 8.165e-321) 1e-3)
+         (rstd-want? (list -1.7e308 1.7e308) 2 0 (list 1.7e308) 1e-14)
+         (rstd-err? (list -1.7e308 1.7e308) 2 1 "rolling: numerical overflow")
+         (rstd-err? (list 1.0 nan 3.0) 2 0 "rolling: invalid sample, window, ddof, or work limit")
+         (rstd-err? (list 1.0 inf 3.0) 2 0 "rolling: invalid sample, window, ddof, or work limit")
+         (rstd-err? (list 1.0 (f64- 0.0 inf) 3.0) 2 0 "rolling: invalid sample, window, ddof, or work limit"))))
+
 ;; Emits the marker only when every group holds.
 (def main () -> str
-  (let ((r (list (ets-ok?) (rstd-ok?) (pelt-ok?) (budget-ok?) (extremes-ok?))))
-    (if (equal r (list t t t t t))
-      "TIMESERIES_R76_OK ETS RSTD PELT BUDGET EXTREMES ALL_TESTS_PASSED"
+  (let ((r (list (ets-ok?) (rstd-ok?) (rstd-mixed-ok?) (pelt-ok?) (budget-ok?) (extremes-ok?))))
+    (if (equal r (list t t t t t t))
+      "TIMESERIES_R76_OK ETS RSTD RSTD_MIXED PELT BUDGET EXTREMES ALL_TESTS_PASSED"
       (error (cat "time-series R76 regression " (format-sexp r))))))
