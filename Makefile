@@ -875,8 +875,9 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
-#   1. All 10 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
-#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA extraction check (FAILS without lean).
+#   1. All 14 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
+#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA and AES/Poly1305 extraction checks
+#      (FAILS without lean).
 #   2. `tests/run_exp_pkg_test.aln crypto` (12 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
 #      SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf).
