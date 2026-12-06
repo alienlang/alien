@@ -9,6 +9,8 @@
 ;;;     (not just on idle :after timeouts).
 ;;;   - LeaseStop kills all remaining readers and loops re-killing/waiting until EVERY reader emits DOWN
 ;;;     before exiting (zero un-fenced pin abandonment even if a reader is temporarily in dirty I/O).
+;;;   - lease-refresh advances or replaces a lease in ONE authority turn; a refusal, or a request its caller
+;;;     already stopped waiting for, never mutates the old lease nor registers the caller on a new one.
 
 (module exp.web.data
   (export
@@ -51,6 +53,12 @@
     (readers (list (pid sym)))
     (pinned bool))
 
+  ;; Authority loop state threaded out of a handler that may mint a lease (table, next lease id, tag seed).
+  (struct LeaseState
+    (leases (map i64 LeaseEntry))
+    (next-id i64)
+    (tag-seed i64))
+
   ;; Tagged reply ADT carrying unique request ID ref so a late timed-out reply can NEVER satisfy a later call!
   (data LeaseReply
     (LRepCap (ref i64) (v (res/Result DbReadCap str)))
@@ -67,6 +75,7 @@
     (LeaseRenew (ref i64) (cap DbReadCap) (caller (pid sym)) (ttl-ms i64) (reply (pid LeaseReply)))
     (LeaseAdvance (ref i64) (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64) (ttl-ms i64) (reply (pid LeaseReply)))
     (LeaseAdvanceAsync (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64))
+    (LeaseRefresh (ref i64) (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64) (ttl-ms i64) (deadline-ms i64) (reply (pid LeaseReply)))
     (LeaseRelease (ref i64) (cap DbReadCap) (caller (pid sym)) (force-kill bool) (reply (pid LeaseReply)))
     (LeaseExpireTtl (ref i64) (reply (pid LeaseReply)))
     (LeasePinned (ref i64) (reply (pid LeaseReply)))
@@ -184,6 +193,21 @@
   (def- has-helper-readers-p ((rs (list (pid sym))) (owner (pid sym))) -> bool
     (not (null (pid-remove rs owner nil))))
 
+  ;; True iff ttl-ms is an admissible lease TTL (1 ms .. one day).
+  (def- ttl-ok-p ((ttl-ms i64)) -> bool
+    (and (fx> ttl-ms 0) (fx<= ttl-ms 86400000)))
+
+  ;; Move live lease e to snap-tx stx with deadline now-ms + ttl-ms (readers kept) and reply Ok with its new cap.
+  (def- advance-in-place ((leases (map i64 LeaseEntry)) (e LeaseEntry) (ref i64) (cap DbReadCap) (stx i64)
+                          (now-ms i64) (ttl-ms i64) (reply (pid LeaseReply))) -> (map i64 LeaseEntry) !actors
+    (let* ((dl-ms (fx+ now-ms ttl-ms))
+           (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                 stx dl-ms nil (leaseentry-readers e) t))
+           (cap1 (make-dbreadcap (leaseentry-id e) (dbreadcap-tenant cap)
+                   (dbreadcap-principal cap) stx dl-ms (leaseentry-tag e))))
+      (send reply (LRepCap ref (res/Ok cap1)))
+      (put leases (leaseentry-id e) e1)))
+
   ;; Handle LeaseRenew / LeaseAdvance: owner-authenticated TTL renewal and monotonic snap-tx advancement.
   (def- handle-lease-update ((leases (map i64 LeaseEntry)) (ref i64) (cap DbReadCap) (caller (pid sym))
                              (new-snap-tx i64) (ttl-ms i64) (advance-p bool) (reply (pid LeaseReply)))
@@ -191,7 +215,7 @@
     (let ((e (get leases (dbreadcap-lease-id cap)))
           (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
       (cond
-        ((or (fx<= ttl-ms 0) (fx> ttl-ms 86400000))
+        ((not (ttl-ok-p ttl-ms))
          (send reply (LRepCap ref (res/Err "lease: invalid ttl-ms (must be 1..86400000)")))
          leases)
         ((not (if advance-p (cap-tag-valid-p e cap) (cap-valid-p e cap)))
@@ -209,15 +233,7 @@
         ((and advance-p (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
          (send reply (LRepCap ref (res/Err "lease: helper readers active")))
          leases)
-        (t
-         (let* ((stx (if advance-p new-snap-tx (leaseentry-snap-tx e)))
-                (dl-ms (fx+ now-ms ttl-ms))
-                (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                      stx dl-ms nil (leaseentry-readers e) t))
-                (cap1 (make-dbreadcap (leaseentry-id e) (dbreadcap-tenant cap)
-                        (dbreadcap-principal cap) stx dl-ms (leaseentry-tag e))))
-           (send reply (LRepCap ref (res/Ok cap1)))
-           (put leases (leaseentry-id e) e1))))))
+        (t (advance-in-place leases e ref cap (if advance-p new-snap-tx (leaseentry-snap-tx e)) now-ms ttl-ms reply)))))
 
   ;; Handle fire-and-forget monotonic snap-tx watermark advance (no-op if any helper reader is registered).
   (def- handle-lease-advance-async ((leases (map i64 LeaseEntry)) (cap DbReadCap)
@@ -241,6 +257,48 @@
            (m2 (fxand (fx+ (fx* hi 16777619) (fxxor m1 2147483647)) 1073741823)))
       (fxor (fxshl m2 30) m1)))
 
+  ;; Mint a fresh lease for owner (monitored and its first registered reader) plus the capability naming it.
+  (def- mint-lease ((st LeaseState) (tenant str) (princ str) (snap-tx i64) (ttl-ms i64) (owner (pid sym))
+                    (now-ms i64)) -> (pair LeaseState DbReadCap) !actors
+    (let* ((id (leasestate-next-id st))
+           (dl-ms (fx+ now-ms ttl-ms))
+           (tag (next-tag-seed (fxxor (leasestate-tag-seed st) (fx+ id now-ms))))
+           (e (make-leaseentry id owner tag snap-tx dl-ms nil (list owner) t)))
+      (monitor owner)
+      (cons (make-leasestate (put (leasestate-leases st) id e) (fx+ id 1) tag)
+            (make-dbreadcap id tenant princ snap-tx dl-ms tag))))
+
+  ;; LeaseRefresh in one turn: dropped unapplied and unanswered within 1 s of the caller's deadline (a timed-out caller
+  ;; never holds a stale cap nor joins a lease it never got); refusals mutate nothing; a live helper-free lease advances
+  ;; in place, else the caller leaves the revoked old lease (still fencing its helpers) and a fresh lease replaces it.
+  (def- handle-lease-refresh ((st LeaseState) (ref i64) (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64)
+                              (ttl-ms i64) (deadline-ms i64) (reply (pid LeaseReply))) -> LeaseState (!io !actors)
+    (let* ((leases (leasestate-leases st))
+           (e (get leases (dbreadcap-lease-id cap)))
+           (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+           (why (cond
+                  ((not (ttl-ok-p ttl-ms)) "lease: invalid ttl-ms (must be 1..86400000)")
+                  ((not (cap-tag-valid-p e cap)) "lease: invalid or forged capability")
+                  ((not (equal (leaseentry-owner e) caller)) "lease: unauthorized update")
+                  ((fx< new-snap-tx (leaseentry-snap-tx e)) "lease: snap-tx must advance monotonically")
+                  (t ""))))
+      (cond
+        ((fx> (fx+ now-ms 1000) deadline-ms) st)
+        ((fx> (len why) 0)
+         (send reply (LRepCap ref (res/Err why)))
+         st)
+        ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e))
+             (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
+         (let* ((old (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+                       (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t
+                       (pid-remove (leaseentry-readers e) caller nil) t))
+                (st1 (make-leasestate (maybe-release-pin leases old) (leasestate-next-id st) (leasestate-tag-seed st)))
+                (m (mint-lease st1 (dbreadcap-tenant cap) (dbreadcap-principal cap) new-snap-tx ttl-ms caller now-ms)))
+           (send reply (LRepCap ref (res/Ok (cdr m))))
+           (car m)))
+        (t (make-leasestate (advance-in-place leases e ref cap new-snap-tx now-ms ttl-ms reply)
+                            (leasestate-next-id st) (leasestate-tag-seed st))))))
+
   ;; Main LeaseAuthority event loop with inline monotonic TTL sweep under load and complete shutdown fencing.
   (def- lease-authority-loop ((leases0 (map i64 LeaseEntry)) (next-id i64) (tag-seed i64) (next-sweep-ms i64))
     -> bool (!io !actors)
@@ -249,18 +307,15 @@
            (nsw (cdr sw)))
       (recv-match
         ((LeaseAcquire ref tenant princ snap-tx ttl-ms owner reply)
-         (if (or (fx<= ttl-ms 0) (fx> ttl-ms 86400000))
+         (if (not (ttl-ok-p ttl-ms))
            (progn
              (send reply (LRepCap ref (res/Err "lease: invalid ttl-ms (must be 1..86400000)")))
              (lease-authority-loop leases next-id tag-seed nsw))
-           (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
-                  (dl-ms (fx+ now-ms ttl-ms))
-                  (tag (next-tag-seed (fxxor tag-seed (fx+ next-id now-ms))))
-                  (e (make-leaseentry next-id owner tag snap-tx dl-ms nil (list owner) t))
-                  (cap (make-dbreadcap next-id tenant princ snap-tx dl-ms tag)))
-             (monitor owner)
-             (send reply (LRepCap ref (res/Ok cap)))
-             (lease-authority-loop (put leases next-id e) (fx+ next-id 1) tag nsw))))
+           (let* ((m (mint-lease (make-leasestate leases next-id tag-seed) tenant princ snap-tx ttl-ms owner
+                                 (fx/ (net/acr-monotonic-ns) 1000000)))
+                  (st (car m)))
+             (send reply (LRepCap ref (res/Ok (cdr m))))
+             (lease-authority-loop (leasestate-leases st) (leasestate-next-id st) (leasestate-tag-seed st) nsw))))
         ((LeaseAddReader ref cap caller rpid reply)
          (let ((e (get leases (dbreadcap-lease-id cap)))
                (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
@@ -308,6 +363,10 @@
         ((LeaseAdvanceAsync cap caller new-snap-tx)
          (let ((leases1 (handle-lease-advance-async leases cap caller new-snap-tx)))
            (lease-authority-loop leases1 next-id tag-seed nsw)))
+        ((LeaseRefresh ref cap caller new-snap-tx ttl-ms deadline-ms reply)
+         (let ((st (handle-lease-refresh (make-leasestate leases next-id tag-seed) ref cap caller new-snap-tx
+                                         ttl-ms deadline-ms reply)))
+           (lease-authority-loop (leasestate-leases st) (leasestate-next-id st) (leasestate-tag-seed st) nsw)))
         ((LeaseRelease ref cap caller force-kill reply)
          (let ((e (get leases (dbreadcap-lease-id cap))))
            (if (or (not (cap-tag-valid-p e cap)) (not (equal (leaseentry-owner e) caller)))
@@ -404,17 +463,18 @@
         ((LRepCap r v) :when (fx= r ref) v)
         ((:after 5000) (res/Err "lease: authority timeout")))))
 
-  ;; Owner-side fence refresh: advance the lease to snap-tx; if the authority refuses (expired, revoked,
-  ;; helper readers registered, or timed out), release the stale lease FIRST so its TTL sweep can never
-  ;; fence (kill) the caller as a still-registered reader nor keep its pin alive, then mint a fresh lease.
-  (def lease-refresh ((auth (pid LeaseCmd)) (cap DbReadCap) (tenant str) (principal str)
-                      (snap-tx i64) (ttl-ms i64)) -> (res/Result DbReadCap str) (!io !actors)
-    (match (lease-advance auth cap snap-tx ttl-ms)
-      ((res/Ok cap1) (res/Ok cap1))
-      ((res/Err _)
-       (progn
-         (lease-release auth cap nil)
-         (lease-acquire auth tenant principal snap-tx ttl-ms)))))
+  ;; Owner-side fence refresh in ONE authority turn (single 5 s round trip): advance the lease to snap-tx in place,
+  ;; or replace a revoked, expired or helper-pinned lease with a fresh one after dropping the caller from its
+  ;; readers (so its TTL fence never kills the caller). An Err leaves cap exactly as it was.
+  (def lease-refresh ((auth (pid LeaseCmd)) (cap DbReadCap) (snap-tx i64) (ttl-ms i64))
+    -> (res/Result DbReadCap str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns))
+          ((me (pid sym)) (self))
+          ((rep (pid LeaseReply)) (self)))
+      (send auth (LeaseRefresh ref cap me snap-tx ttl-ms (fx+ (fx/ ref 1000000) 5000) rep))
+      (recv-match
+        ((LRepCap r v) :when (fx= r ref) v)
+        ((:after 5000) (res/Err "lease: authority timeout")))))
 
   ;; Fire-and-forget monotonic snap-tx watermark advance; returns updated DbReadCap (old watermark <= new-snap-tx stays pinned).
   (def lease-advance-async ((auth (pid LeaseCmd)) (cap DbReadCap) (new-snap-tx i64)) -> DbReadCap !actors
