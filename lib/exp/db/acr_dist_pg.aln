@@ -1,0 +1,293 @@
+;;; lib/exp/db/acr_dist_pg.aln -- Loopback PostgreSQL v3.0 frontend for the exp.db.acr_dist_sql cluster
+;;; Compile with: build/alien --acr --lib-dir lib ...
+;;; Serves a DistSqlCluster over PG v3.0 on 127.0.0.1 with trust auth: Simple Query (multi-statement, stops at the
+;;; first error) and Extended Query (Parse / Bind / Describe / Execute / Close / Sync, text format with binary int4/int8
+;;; parameters). Every connection owns one dist-sql session, so BEGIN..COMMIT spans messages as in PostgreSQL.
+
+(module exp.db.acr_dist_pg
+  (export DistPgServer distpgserver-port dist-sql-pg-serve dist-sql-pg-stop)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import exp.db.types :as dbt)
+  (import exp.db.sql_exec :as se)
+  (import exp.db.acr_dist_sql :as ds)
+
+  ;; ===== 1. Shared helpers =====
+
+  ;; True for a successful result.
+  (def- (ok-p a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) (_ nil)))
+
+  ;; True when s is 1..18 ASCII digits, so int never yields a BigInt.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (cond ((or (fx= (len s) 0) (fx> (len s) 18)) nil)
+          ((fx= i (len s)) t)
+          (t (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (digits-p s (fx+ i 1)))))))
+
+  ;; n NULLs.
+  (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx<= n 0) acc (nulls (fx- n 1) (cons (dbt/DbNull) acc))))
+
+  ;; ===== 2. Wire protocol =====
+
+  ;; Running listener: bound port and accept actor.
+  (struct DistPgServer (port i64) (pid (pid sym)))
+
+  ;; Prepared statement with declared parameter OIDs and the RowDescription OIDs chosen at Describe.
+  (struct PStmt (sql str) (oids (list i64)) (desc (list i64)))
+
+  ;; Bound portal: inlined SQL, statement name and a result computed early by Describe.
+  (struct Portal (sql str) (stmt str) (res (? (res/Result ds/DistResult str))))
+
+  ;; Connection state: session, input buffer, named objects, error-skip mode and pending output.
+  (struct PgC (fd i64) (s ds/DistSession) (buf str) (stmts (map str PStmt)) (portals (map str Portal)) (skip bool) (out (list str)))
+
+  ;; Big-endian 16-bit field.
+  (def- be16 ((v i64)) -> str (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Big-endian 32-bit field (negative values in two's complement).
+  (def- be32 ((v i64)) -> str (cat (be16 (fxand (fxshr v 16) 65535)) (be16 (fxand v 65535))))
+
+  ;; One backend message.
+  (def- msg ((tag str) (body str)) -> str (cat tag (be32 (fx+ 4 (len body))) body))
+
+  ;; NUL-terminated string.
+  (def- cz ((s str)) -> str (cat s (bytes-byte 0)))
+
+  ;; Queue output bytes.
+  (def- emit ((c PgC) (bs str)) -> PgC (pgc-with-out c (cons bs (pgc-out c))))
+
+  ;; Write queued output.
+  (def- flush ((c PgC)) -> PgC !io
+    (if (null (pgc-out c)) c
+      (let ((_ (net/acr-tcp-write-opt (pgc-fd c) (bytes-concat (reverse (pgc-out c))) 30000))) (pgc-with-out c nil))))
+
+  ;; Text form of a value (nil for NULL).
+  (def- val-text ((v dbt/DbVal)) -> (? str)
+    (match v (dbt/DbNull nil) ((dbt/DbInt n) (str n)) ((dbt/DbReal r) (f64->str r)) ((dbt/DbBool b) (if b "t" "f"))
+      ((dbt/DbText s) s) ((dbt/DbBytes s) s)))
+
+  ;; RowDescription fields.
+  (def- row-desc ((cols (list str)) (oids (list i64)) (acc (list str))) -> str
+    (if (null cols) (msg "T" (cat (be16 (len acc)) (bytes-concat (reverse acc))))
+      (let* ((o (if (null oids) 25 (car oids))) (sz (cond ((or (fx= o 20) (fx= o 701)) 8) ((fx= o 16) 1) (t -1))))
+        (row-desc (cdr cols) (if (null oids) nil (cdr oids))
+          (cons (cat (cz (car cols)) (be32 0) (be16 0) (be32 o) (be16 (fxand sz 65535)) (be32 -1) (be16 0)) acc)))))
+
+  ;; DataRow messages for all rows.
+  (def- data-rows ((rows (list (list dbt/DbVal))) (acc (list str))) -> str
+    (if (null rows) (bytes-concat (reverse acc)) (data-rows (cdr rows) (cons (data-row (car rows)) acc))))
+
+  ;; One DataRow.
+  (def- data-row ((vs (list dbt/DbVal))) -> str
+    (msg "D" (cat (be16 (len vs)) (bytes-concat (cell-texts vs nil)))))
+
+  ;; Length-prefixed text cells.
+  (def- cell-texts ((vs (list dbt/DbVal)) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc)
+      (let ((t2 (val-text (car vs)))) (cell-texts (cdr vs) (cons (if (null t2) (be32 -1) (cat (be32 (len t2)) t2)) acc)))))
+
+  ;; SQLSTATE for an error message.
+  (def- sqlstate ((e str)) -> str
+    (cond ((fx>= (string-find e "aborted:" 0) 0) "40001") ((fx>= (string-find e "in doubt" 0) 0) "40003")
+          ((fx>= (string-find e "current transaction is aborted" 0) 0) "25P02")
+          ((fx>= (string-find e "does not exist" 0) 0) "42P01") ((fx>= (string-find e "unsupported" 0) 0) "0A000")
+          ((fx= (string-find e "LIMIT must not be negative" 0) 0) "2201W")
+          ((fx= (string-find e "OFFSET must not be negative" 0) 0) "2201X")
+          (t "XX000")))
+
+  ;; ErrorResponse.
+  (def- err-msg ((e str)) -> str
+    (msg "E" (cat "SERROR" (bytes-byte 0) "VERROR" (bytes-byte 0) "C" (cz (sqlstate e)) "M" (cz e) (bytes-byte 0))))
+
+  ;; ReadyForQuery with the session's transaction status.
+  (def- ready ((c PgC)) -> PgC
+    (emit c (msg "Z" (ds/dist-sql-txn-status (pgc-s c)))))
+
+  ;; Run a statement and queue its rows and completion (RowDescription only when asked).
+  (def- run-stmt ((c PgC) (sql str) (desc bool) (oids (list i64)) (cached (? (res/Result ds/DistResult str)))) -> (pair PgC bool) (!actors !io)
+    (let* ((pr (if (null cached) (ds/dist-sql-exec (pgc-s c) sql) (cons (pgc-s c) cached))) (c1 (pgc-with-s c (car pr))))
+      (match (cdr pr)
+        ((res/Err e) (cons (emit c1 (err-msg e)) nil))
+        ((res/Ok r)
+         (let* ((cols (ds/distresult-cols r)) (o (if (fx= (len oids) (len cols)) oids (ds/distresult-oids r)))
+                (c2 (if (and desc (not (null cols))) (emit c1 (row-desc cols o nil)) c1))
+                (c3 (emit c2 (data-rows (ds/distresult-rows r) nil))))
+           (cons (emit c3 (if (equal (ds/distresult-tag r) "") (msg "I" "") (msg "C" (cz (ds/distresult-tag r))))) t))))))
+
+  ;; Source slices between top-level semicolons.
+  (def- split-stmts ((sql str) (ts (list se/WTok)) (start i64) (acc (list str))) -> (list str)
+    (cond ((null ts) (reverse (if (fx< start (len sql)) (cons (sub sql start (len sql)) acc) acc)))
+          ((and (fx= (se/wtok-kind (car ts)) 5) (equal (se/wtok-text (car ts)) ";"))
+           (split-stmts sql (cdr ts) (se/wtok-hi (car ts)) (cons (sub sql start (se/wtok-lo (car ts))) acc)))
+          (t (split-stmts sql (cdr ts) start acc))))
+
+  ;; Simple Query: run statements in order, stopping at the first error.
+  (def- simple-loop ((c PgC) (qs (list str))) -> PgC (!actors !io)
+    (cond ((null qs) c)
+          ((fx= (len (se/sql-w7-lex (car qs))) 0) (simple-loop c (cdr qs)))
+          (t (let ((r (run-stmt c (car qs) t nil nil))) (if (cdr r) (simple-loop (car r) (cdr qs)) (car r))))))
+
+  ;; NUL-terminated string at pos: (string . next).
+  (def- rd-cstr ((b str) (pos i64)) -> (pair str i64)
+    (let ((k (bytes-find-byte b pos 0))) (if (fx< k 0) (cons "" (len b)) (cons (sub b pos k) (fx+ k 1)))))
+
+  ;; n big-endian int16/int32 values at pos: (values . next).
+  (def- rd-ints ((b str) (pos i64) (n i64) (w i64) (acc (list i64))) -> (pair (list i64) i64)
+    (if (or (fx<= n 0) (fx> (fx+ pos w) (len b))) (cons (reverse acc) pos)
+      (rd-ints b (fx+ pos w) (fx- n 1) w (cons (if (fx= w 2) (bytes-u16be-at b pos) (bytes-u32be-at b pos)) acc))))
+
+  ;; Typed value of one text parameter (OID 0 guesses integer, else text).
+  (def- param-val ((raw str) (oid i64)) -> dbt/DbVal
+    (let* ((neg (and (fx> (len raw) 1) (fx= (byte raw 0) 45))) (body (if neg (sub raw 1 (len raw)) raw)))
+      (cond ((and (member oid (list 0 20 21 23 26)) (digits-p body 0)) (dbt/DbInt (if neg (fx- 0 (int body)) (int body))))
+            ((and (member oid (list 700 701 1700)) (fx> (len raw) 0)) (dbt/DbReal (f64 raw)))
+            ((fx= oid 16) (dbt/DbBool (member (string-downcase raw) (list "t" "true" "1" "on" "yes"))))
+            (t (dbt/DbText raw)))))
+
+  ;; Decode Bind parameters (binary int4/int8 accepted, others as text).
+  (def- rd-params ((b str) (pos i64) (n i64) (fmts (list i64)) (oids (list i64)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (or (fx>= i n) (fx> (fx+ pos 4) (len b))) (reverse acc)
+      (let* ((ln (bytes-u32be-at b pos)) (null-p2 (fx= ln 4294967295)) (end (if null-p2 (fx+ pos 4) (fx+ (fx+ pos 4) ln)))
+             (raw (if null-p2 "" (sub b (fx+ pos 4) end))) (f (cond ((null fmts) 0) ((null (cdr fmts)) (car fmts)) (t (nth i fmts))))
+             (oid (if (fx< i (len oids)) (nth i oids) 0))
+             (v (cond (null-p2 (dbt/DbNull))
+                      ((and (fx= f 1) (fx= ln 4)) (dbt/DbInt (let ((u (bytes-u32be-at raw 0))) (if (fx>= u 2147483648) (fx- u 4294967296) u))))
+                      ((and (fx= f 1) (fx= ln 8)) (dbt/DbInt (fxor (fxshl (bytes-u32be-at raw 0) 32) (bytes-u32be-at raw 4))))
+                      (t (param-val raw oid)))))
+        (rd-params b end n fmts oids (fx+ i 1) (cons v acc)))))
+
+  ;; Parse: remember the statement.
+  (def- on-parse ((c PgC) (b str)) -> PgC
+    (let* ((nm (rd-cstr b 0)) (q (rd-cstr b (cdr nm))) (np (if (fx<= (fx+ (cdr q) 2) (len b)) (bytes-u16be-at b (cdr q)) 0))
+           (oids (car (rd-ints b (fx+ (cdr q) 2) np 4 nil))))
+      (emit (pgc-with-stmts c (put (pgc-stmts c) (car nm) (make-pstmt (car q) oids nil))) (msg "1" ""))))
+
+  ;; Bind: inline the parameters into the statement text.
+  (def- on-bind ((c PgC) (b str)) -> (pair PgC bool)
+    (let* ((pn (rd-cstr b 0)) (sn (rd-cstr b (cdr pn))) (st2 (get-or (pgc-stmts c) (car sn) nil))
+           (nf (bytes-u16be-at b (cdr sn))) (fm (rd-ints b (fx+ (cdr sn) 2) nf 2 nil)) (np (bytes-u16be-at b (cdr fm)))
+           (ps (rd-params b (fx+ (cdr fm) 2) np (car fm) (if (null st2) nil (pstmt-oids st2)) 0 nil)))
+      (if (null st2) (cons (emit c (err-msg "prepared statement does not exist")) nil)
+        (match (se/sql-w7-inline-params (pstmt-sql st2) ps)
+          ((res/Err e) (cons (emit c (err-msg e)) nil))
+          ((res/Ok sql) (cons (emit (pgc-with-portals c (put (pgc-portals c) (car pn) (make-portal sql (car sn) nil))) (msg "2" "")) t))))))
+
+  ;; True when a statement returns rows.
+  (def- rowish-p ((sql str)) -> bool (let ((w (ds/dist-sql-lead-word sql))) (or (equal w "select") (equal w "show"))))
+
+  ;; Describe a statement: ParameterDescription, then a RowDescription computed with NULL parameters.
+  (def- describe-stmt ((c PgC) (name str)) -> (pair PgC bool) (!actors !io)
+    (let* ((p (get-or (pgc-stmts c) name nil)) (sql (if (null p) "" (pstmt-sql p))) (n (se/sql-w7-param-count sql))
+           (c1 (emit c (msg "t" (cat (be16 n) (bytes-concat (desc-oids (if (null p) nil (pstmt-oids p)) n nil)))))))
+      (cond ((null p) (cons (emit c (err-msg "prepared statement does not exist")) nil))
+            ((not (equal (ds/dist-sql-admin-col sql) "")) (cons (emit c1 (row-desc (list (ds/dist-sql-admin-col sql)) (list 20) nil)) t))
+            ((not (rowish-p sql)) (cons (emit c1 (msg "n" "")) t))
+            (t (match (se/sql-w7-inline-params sql (nulls n nil))
+                 ((res/Err e) (cons (emit c1 (err-msg e)) nil))
+                 ((res/Ok q) (match (cdr (ds/dist-sql-exec (pgc-s c) q))
+                               ((res/Err e) (cons (emit c1 (err-msg e)) nil))
+                               ((res/Ok r) (cons (emit (pgc-with-stmts c1 (put (pgc-stmts c1) name (pstmt-with-desc p (ds/distresult-oids r))))
+                                                       (row-desc (ds/distresult-cols r) (ds/distresult-oids r) nil)) t)))))))))
+
+  ;; Declared parameter OIDs, defaulting to text.
+  (def- desc-oids ((oids (list i64)) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) (reverse acc) (desc-oids (if (null oids) nil (cdr oids)) (fx- n 1) (cons (be32 (if (or (null oids) (fx= (car oids) 0)) 25 (car oids))) acc))))
+
+  ;; Describe a portal: execute row-returning portals now and cache the result for Execute.
+  (def- describe-portal ((c PgC) (name str)) -> (pair PgC bool) (!actors !io)
+    (let ((p (get-or (pgc-portals c) name nil)))
+      (cond ((null p) (cons (emit c (err-msg "portal does not exist")) nil))
+            ((not (rowish-p (portal-sql p))) (cons (emit c (msg "n" "")) t))
+            (t (let* ((pr (ds/dist-sql-exec (pgc-s c) (portal-sql p))) (c1 (pgc-with-s c (car pr))))
+                 (match (cdr pr)
+                   ((res/Err e) (cons (emit c1 (err-msg e)) nil))
+                   ((res/Ok r) (cons (emit (pgc-with-portals c1 (put (pgc-portals c1) name (portal-with-res p (cdr pr))))
+                                           (row-desc (ds/distresult-cols r) (ds/distresult-oids r) nil)) t))))))))
+
+  ;; Execute a portal (no RowDescription: Describe sent it).
+  (def- on-execute ((c PgC) (name str)) -> (pair PgC bool) (!actors !io)
+    (let ((p (get-or (pgc-portals c) name nil)))
+      (if (null p) (cons (emit c (err-msg "portal does not exist")) nil)
+        (let ((st2 (get-or (pgc-stmts c) (portal-stmt p) nil)))
+          (run-stmt (pgc-with-portals c (put (pgc-portals c) name (portal-with-res p nil))) (portal-sql p) nil
+                    (if (null st2) nil (pstmt-desc st2)) (portal-res p))))))
+
+  ;; Close: forget the named statement ('S') or portal ('P'); closing an unknown name is not an error.
+  (def- on-close ((c PgC) (b str)) -> PgC
+    (cond ((fx< (len b) 2) c)
+          ((fx= (byte b 0) 83) (pgc-with-stmts c (del (pgc-stmts c) (car (rd-cstr b 1)))))
+          ((fx= (byte b 0) 80) (pgc-with-portals c (del (pgc-portals c) (car (rd-cstr b 1)))))
+          (t c)))
+
+  ;; Handle one frontend message; nil closes the connection.
+  (def- on-msg ((c PgC) (tag i64) (b str)) -> (? PgC) (!actors !io)
+    (let ((ext (lambda ((r (pair PgC bool))) -> PgC (if (cdr r) (car r) (pgc-with-skip (car r) t)))))
+      (cond
+        ((fx= tag 88) nil)
+        ((fx= tag 83) (flush (ready (pgc-with-skip c nil))))
+        ((pgc-skip c) c)
+        ((fx= tag 81) (let ((q (car (rd-cstr b 0))))
+                        (flush (ready (if (fx= (len (se/sql-w7-lex q)) 0) (emit c (msg "I" "")) (simple-loop c (split-stmts q (se/sql-w7-lex q) 0 nil)))))))
+        ((fx= tag 80) (on-parse c b))
+        ((fx= tag 66) (funcall ext (on-bind c b)))
+        ((fx= tag 68) (funcall ext (if (fx= (byte b 0) 83) (describe-stmt c (car (rd-cstr b 1))) (describe-portal c (car (rd-cstr b 1))))))
+        ((fx= tag 69) (funcall ext (on-execute c (car (rd-cstr b 0)))))
+        ((fx= tag 72) (flush c))
+        ((fx= tag 67) (emit (on-close c b) (msg "3" "")))
+        (t (pgc-with-skip (emit c (err-msg "unsupported protocol message")) t)))))
+
+  ;; Read until buf holds at least n bytes (nil on EOF, error or idle timeout).
+  (def- fill ((fd i64) (buf str) (n i64)) -> (? str) !io
+    (if (fx>= (len buf) n) buf
+      (let ((chunk (net/acr-tcp-read-opt fd 65536 600000)))
+        (if (or (null chunk) (fx= (len chunk) 0)) nil (fill fd (cat buf chunk) n)))))
+
+  ;; Message loop over tagged frames; a malformed frame that raises closes only this connection.
+  (def- conn-loop ((c PgC)) -> bool (!actors !io !try)
+    (let* ((b5 (fill (pgc-fd c) (pgc-buf c) 5)) (n (if (null b5) 0 (fx+ 1 (bytes-u32be-at b5 1))))
+           (b (if (or (null b5) (fx< n 5) (fx> n 16777216)) nil (fill (pgc-fd c) b5 n))))
+      (if (null b) t
+        (match (res/from-try (xa-try (lambda () -> (? PgC) (on-msg (pgc-with-buf c (sub b n (len b))) (byte b 0) (sub b 5 n)))))
+          ((res/Ok next) (if (null next) t (conn-loop next)))
+          (_ nil)))))
+
+  ;; Startup: refuse SSL/GSS politely, then trust-authenticate the v3.0 startup packet.
+  (def- startup ((fd i64) (buf str)) -> (? str) !io
+    (let* ((b4 (fill fd buf 4)) (n (if (null b4) 0 (bytes-u32be-at b4 0))) (b (if (or (null b4) (fx< n 8) (fx> n 10000)) nil (fill fd b4 n)))
+           (code (if (null b) 0 (bytes-u32be-at b 4))))
+      (cond ((null b) nil)
+            ((or (fx= code 80877103) (fx= code 80877104)) (let ((_ (net/acr-tcp-write-opt fd "N" 5000))) (startup fd (sub b n (len b)))))
+            ((fx= code 196608) (sub b n (len b)))
+            (t nil))))
+
+  ;; ParameterStatus messages clients expect.
+  (def- params-msgs () -> str
+    (bytes-concat (list (msg "S" (cat (cz "server_version") (cz "16.0"))) (msg "S" (cat (cz "client_encoding") (cz "UTF8")))
+                        (msg "S" (cat (cz "server_encoding") (cz "UTF8"))) (msg "S" (cat (cz "DateStyle") (cz "ISO, MDY")))
+                        (msg "S" (cat (cz "integer_datetimes") (cz "on"))) (msg "S" (cat (cz "standard_conforming_strings") (cz "on"))))))
+
+  ;; One client connection actor.
+  (def- conn-entry ((fd i64) (cl ds/DistSqlCluster)) -> bool (!actors !io !try)
+    (let* ((rest (startup fd ""))
+           (s (ds/dist-sql-session cl))
+           (ok (and (not (null rest)) (ok-p s)
+                    (conn-loop (flush (make-pgc fd (match s ((res/Ok x) x) (_ (error "session"))) rest (map) (map) nil
+                                                (list (msg "Z" "I") (msg "K" (cat (be32 1) (be32 2))) (params-msgs) (msg "R" (be32 0))))))))
+           (_ (net/acr-tcp-close fd)))
+      ok))
+
+  ;; Accept loop polling for 'stop.
+  (def- accept-loop ((lfd i64) (cl ds/DistSqlCluster)) -> bool (!actors !io !try)
+    (recv-match
+      ('stop (net/acr-tcp-close lfd))
+      ((:after 0) (let* ((fd (net/acr-tcp-accept-opt lfd 50)) (_ (if (null fd) nil (spawn conn-entry (list fd cl))))) (accept-loop lfd cl)))))
+
+  ;; Serve the cluster over PostgreSQL v3.0 on 127.0.0.1:port (0 picks a free port), trust auth for loopback clients.
+  (def dist-sql-pg-serve ((cl ds/DistSqlCluster) (port i64)) -> (res/Result DistPgServer str) (!actors !io !try)
+    (let ((fp (if (or (fx< port 0) (fx> port 65535)) nil (net/acr-tcp-listen-opt port))))
+      (if (null fp) (res/Err "failed to bind 127.0.0.1 PG listener")
+        (res/Ok (make-distpgserver (cdr fp) (spawn accept-loop (list (car fp) cl)))))))
+
+  ;; Stop accepting new connections (open connections finish on their own).
+  (def dist-sql-pg-stop ((srv DistPgServer)) -> bool !actors (send (distpgserver-pid srv) 'stop)))
