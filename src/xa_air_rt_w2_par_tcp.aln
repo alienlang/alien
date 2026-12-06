@@ -927,11 +927,13 @@
              (capped b1 (or (== sb 1) (== sb 2)))
              (extra i64 (if (and capped (> nref 0)) (call "rt_w2p_xf_leaf_sum" refs nref) 0))
              (i i64 0))
-        ;; A stream of leaf-only images might otherwise allocate nothing in the nursery and never collect.
+        ;; A stream of leaf-only images might otherwise allocate nothing in the nursery and never collect, and futures
+        ;; such images register stay mapped until a collection proves them dead (rt_w2p_fut_gc_pressure).
         (if (and (> nref 0) (not capped))
           (let ((stats ptr (i64->ptr (+ (tc-load base) 69704))))
             (if (or (u>= (load i64 stats 0) 134217728) (u>= (load i64 stats 8) 256))
-              (progn (tc-store is-major 1) (call-void "rt_gc_entry")))))
+              (progn (tc-store is-major 1) (call-void "rt_gc_entry")))
+            (call-void "rt_w2p_fut_gc_pressure")))
         (let* ((total i64 (+ n extra))
                (dst i64 (if (== total 0) 0 (call "rt_alloc" total))))
           (if (> n 0) (memcpy (i64->ptr dst) (i64->ptr (+ msg 48)) n))
