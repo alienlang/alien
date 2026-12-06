@@ -796,7 +796,9 @@
          (t
           (xa-air-l-cont (list 'err (cat "Unbound variable: " nm)) kstk st)))))
     ((pairp expr)
-     (xa-air-l-eval-call expr env in-tail want-mv kstk st))
+     (if (null (xa-air-l-st-dbg st))
+       (xa-air-l-eval-call expr env in-tail want-mv kstk st)
+       (xa-dws-l-eval-call expr env in-tail want-mv kstk st)))
     (t
      (xa-air-l-cont (list 'err "air-lower: unsupported expression form") kstk st))))
 
@@ -1757,6 +1759,7 @@
             (rem (cdr kstk))
             (tag (car fr)))
        (cond
+         ((eq tag 'dbg-src) (xa-air-l-cont vres rem (xa-dws-l-restore st (nth 1 fr))))
          ((and (eq (car vres) 'term) (xa-air-l-cont-term-pass-p tag))
           (xa-air-l-cont vres rem st))
 
@@ -2061,7 +2064,8 @@
               (eu0 (xa-air-l-seed-param-env params (map) (map)))
               (used0 (cdr eu0))
               (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
-              (st0a (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq fname))
+              (st0b (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq fname))
+              (st0a (if (fx> (xa-list-len def-item) 13) (xa-air-l-st-set-dbg st0b (nth 13 def-item)) st0b))
               (st-ent (xa-air-l-open-blk "entry" eparams nil st0a))
               (prep (if (not use-body0)
                       (let ((eu (xa-air-l-seed-param-env-mut params raw-pnames (map) used0 st-ent)))

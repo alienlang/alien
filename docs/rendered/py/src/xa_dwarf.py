@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 5 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -188,12 +189,12 @@ def xa_dw_skip_datum(s, i, n, depth):
             else:
                 return xa_dw_skip_datum(s, e, n, depth)
 
-# Drop the backslashes of a bar-symbol body (each escapes the byte after it).
+# Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
 def xa_dw_unbar(s, i, n, acc):
     if (i >= n):
         return xa_dw_join(reverse(acc))
     elif (al_num_eq(al_at(s, i), 92) and (al_wrap((i + 1)) < n)):
-        return xa_dw_unbar(s, al_wrap((i + 2)), n, cons(al_sub(s, al_wrap((i + 1)), al_wrap((i + 2))), acc))
+        return xa_dw_unbar(s, al_wrap((i + 2)), n, cons(xa_std_unesc(al_sub(s, al_wrap((i + 1)), al_wrap((i + 2)))), acc))
     else:
         return xa_dw_unbar(s, al_wrap((i + 1)), n, cons(al_sub(s, i, al_wrap((i + 1))), acc))
 
@@ -497,7 +498,7 @@ def xa_dw_off_line_map(offs, lines, m):
     else:
         return xa_dw_off_line_map(tail(offs), tail(lines), map_put(m, head(offs), head(lines)))
 
-# True for a code label that starts a function (not a local block or jump-table landing label).
+# True for a code label that starts a function (not a local block, jump-table landing or `-g` statement label).
 def xa_dw_fn_label_p(lbl):
     return (
         stringp(lbl) and
@@ -507,11 +508,21 @@ def xa_dw_fn_label_p(lbl):
                 al_bool((not al_num_eq(al_at(lbl, 0), 46))) and
                 (
                     al_bool((not al_truthy(xa_dw_prefix_p(lbl, "xjta_")))) and
-                    al_bool((not al_truthy(xa_dw_prefix_p(lbl, "xjtd_"))))
+                    (
+                        al_bool((not al_truthy(xa_dw_prefix_p(lbl, "xjtd_")))) and
+                        al_bool((not al_truthy(xa_dw_prefix_p(lbl, "xdbg_"))))
+                    )
                 )
             )
         )
     )
+
+# Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64).
+def xa_dw_lbl_addr(v):
+    if pairp(v):
+        return head(v)
+    else:
+        return v
 
 # Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
 def xa_dw_code_labels(lbls, tbl, lo, hi, m):
@@ -519,7 +530,7 @@ def xa_dw_code_labels(lbls, tbl, lo, hi, m):
         return m
     else:
         l = head(lbls)
-        a = (tbl.get(l) if stringp(l) else None)
+        a = (xa_dw_lbl_addr(tbl.get(l)) if stringp(l) else None)
         if (numberp(a) and (a >= lo) and (a < hi) and al_truthy(xa_dw_fn_label_p(l))):
             return xa_dw_code_labels(tail(lbls), tbl, lo, hi, map_put(m, a, cons(l, m.get(a))))
         else:
@@ -533,32 +544,51 @@ def xa_dw_fid_names(names, funs, m):
         rec = xa_sb_get_val(head(names), funs)
         return xa_dw_fid_names(tail(names), funs, (map_put(m, head(rec), head(names)) if (pairp(rec) and numberp(head(rec))) else m))
 
-# Lambda index -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` / `xclo_lam_t_<idx>`
-# closure labels of the label table.
+# `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
+# definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+def xa_dw_chunk_split(l):
+    if (al_truthy(xa_dw_prefix_p(l, "_c")) and (al_len(l) > 3)):
+        us = string_find(l, "_", 2)
+        if ((us > 2) and (not (xa_dw_digits(al_sub(l, 0, us), 2) is None))):
+            return cons(al_sub(l, 0, al_wrap((us + 1))), al_sub(l, al_wrap((us + 1)), al_len(l)))
+        else:
+            return cons("", l)
+    else:
+        return cons("", l)
+
+# Lambda key (chunk prefix and index) -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` /
+# `xclo_lam_t_<idx>` closure labels of the label table, chunk-prefixed or not.
 def xa_dw_lam_owners(lbls, m):
     if (lbls is None):
         return m
     else:
         l = head(lbls)
-        if (stringp(l) and al_truthy(xa_dw_prefix_p(l, "xclo_lam_t_"))):
-            idx = xa_dw_digits(l, 11)
-            return xa_dw_lam_owners(tail(lbls), (m if (idx is None) else map_put(m, idx, -1)))
-        elif (stringp(l) and al_truthy(xa_dw_prefix_p(l, "xclo_lam_f"))):
-            us = string_find(l, "_", 10)
-            fid = (None if (us < 0) else xa_dw_digits(al_sub(l, 0, us), 10))
-            idx = (None if (us < 0) else xa_dw_digits(l, al_wrap((us + 1))))
-            return xa_dw_lam_owners(tail(lbls), (m if ((fid is None) or (idx is None)) else map_put(m, idx, fid)))
+        cs = (xa_dw_chunk_split(l) if stringp(l) else cons("", ""))
+        r = tail(cs)
+        if al_truthy(xa_dw_prefix_p(r, "xclo_lam_t_")):
+            idx = xa_dw_digits(r, 11)
+            return xa_dw_lam_owners(tail(lbls), (m if (idx is None) else map_put(m, xa_dw_lam_key(head(cs), idx), -1)))
+        elif al_truthy(xa_dw_prefix_p(r, "xclo_lam_f")):
+            us = string_find(r, "_", 10)
+            fid = (None if (us < 0) else xa_dw_digits(al_sub(r, 0, us), 10))
+            idx = (None if (us < 0) else xa_dw_digits(r, al_wrap((us + 1))))
+            return xa_dw_lam_owners(tail(lbls), (m if ((fid is None) or (idx is None)) else map_put(m, xa_dw_lam_key(head(cs), idx), fid)))
         else:
             return xa_dw_lam_owners(tail(lbls), m)
 
-# Source name of a user-code label (`xfn_<fid>`, `xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil for any
-# other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+# Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+def xa_dw_lam_key(pfx, idx):
+    return (pfx + number_to_string(idx))
+
+# Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
+# for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
 def xa_dw_user_name(lbl, fidn, lamo):
     if al_equal(lbl, "xfn___air_top_init"):
         return "__air_top_init"
-    elif al_truthy(xa_dw_prefix_p(lbl, "xfn_lam_")):
-        idx = xa_dw_digits(lbl, 8)
-        ofid = (None if (idx is None) else lamo.get(idx))
+    elif al_truthy(xa_dw_prefix_p(tail(xa_dw_chunk_split(lbl)), "xfn_lam_")):
+        cs = xa_dw_chunk_split(lbl)
+        idx = xa_dw_digits(tail(cs), 8)
+        ofid = (None if (idx is None) else lamo.get(xa_dw_lam_key(head(cs), idx)))
         owner = (None if (ofid is None) else ("toplevel" if (ofid < 0) else fidn.get(ofid)))
         if (idx is None):
             return None
@@ -721,11 +751,11 @@ def xa_dw_fallback_line(u, km, ks, fm):
     hif = (None if (hi < 0) else km.get(hi))
     file = (head(lof) if al_truthy(lof) else (head(hif) if al_truthy(hif) else 1))
     lol = (tail(lof) if (al_truthy(lof) and al_num_eq(head(lof), file)) else 0)
-    hil = (tail(hif) if (al_truthy(hif) and al_num_eq(head(hif), file)) else 4611686018427387903)
+    hil = (tail(hif) if (al_truthy(hif) and al_num_eq(head(hif), file)) else 1073741823)
     between = xa_dw_form_between(fm.get(file), lol, hil)
     return cons(
         file,
-        (between if (between > 0) else (lol if (lol > 0) else (hil if (hil < 4611686018427387903) else (lambda fs: (1 if (fs is None) else head(head(fs))))(fm.get(file)))))
+        (between if (between > 0) else (lol if (lol > 0) else (hil if (hil < 1073741823) else (lambda fs: (1 if (fs is None) else head(head(fs))))(fm.get(file)))))
     )
 
 # Copy of record `f` with file and line.
@@ -962,14 +992,16 @@ def xa_dw_display(dbg):
 
 # Producer string of the compile units.
 def xa_dw_producer():
-    return "Alien compiler (alien -g, DWARF 4 function-level lines)"
+    return "Alien compiler (alien -g, DWARF 4 statement lines)"
 
 # DWARF language code of the CUs: the start of the user range (0x8000), so consumers treat the source as an
 # unknown language instead of applying C or assembler conventions.
 def xa_dw_lang():
     return 32768
 
-# The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without.
+# The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
+# subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
+# location, 7 base type.
 def xa_dw_abbrev():
     return xa_dwc_bytes(
         reverse(
@@ -1019,10 +1051,76 @@ def xa_dw_abbrev():
                 6,
                 0,
                 0,
+                4,
+                46,
+                1,
+                3,
+                8,
+                58,
+                15,
+                59,
+                15,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                5,
+                5,
+                0,
+                3,
+                8,
+                73,
+                19,
+                2,
+                23,
+                0,
+                0,
+                6,
+                5,
+                0,
+                3,
+                8,
+                73,
+                19,
+                0,
+                0,
+                7,
+                36,
+                0,
+                3,
+                8,
+                62,
+                11,
+                11,
+                11,
+                0,
+                0,
                 0
             ]
         )
     )
+
+# DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
+# fixnums).
+def xa_dw_base_type_die():
+    return xa_dw_join([xa_dw_u8(7), xa_dw_cstr("aln_value"), xa_dw_u8(5), xa_dw_u8(8)])
+
+# DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
+def xa_dw_param_dies(ps, ty, acc):
+    if (ps is None):
+        return xa_dw_join(reverse(acc))
+    else:
+        p = head(ps)
+        return xa_dw_param_dies(tail(ps), ty, cons(
+            (
+                xa_dw_join([xa_dw_u8(6), xa_dw_cstr(head(p)), xa_dw_u32(ty)])
+                if (tail(p) is None)
+                else xa_dw_join([xa_dw_u8(5), xa_dw_cstr(head(p)), xa_dw_u32(ty), xa_dw_u32(tail(p))])
+            ),
+            acc
+        ))
 
 # DIE bytes of one function record.
 def xa_dw_subprogram_die(f):
@@ -1043,16 +1141,33 @@ def xa_dw_subprogram_die(f):
             xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
         ])
 
-# DIE byte strings of the function records, in order.
-def xa_dw_subprogram_dies(fs, acc):
+# DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
+def xa_dw_subprogram_die_params(f, ps, ty):
+    return xa_dw_join([
+        xa_dw_u8(4),
+        xa_dw_cstr(al_at(f, 2)),
+        xa_dw_uleb(al_at(f, 4)),
+        xa_dw_uleb(al_at(f, 5)),
+        xa_dw_u64(al_at(f, 0)),
+        xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
+        xa_dw_param_dies(ps, ty, None),
+        xa_dw_u8(0)
+    ])
+
+# DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
+# the CU has no parameter information).
+def xa_dw_subprogram_dies(fs, pm, ty, acc):
     if (fs is None):
         return reverse(acc)
     else:
-        return xa_dw_subprogram_dies(tail(fs), cons(xa_dw_subprogram_die(head(fs)), acc))
+        f = head(fs)
+        ps = (pm.get(al_at(f, 0)) if (al_truthy(pm) and (al_at(f, 5) > 0)) else None)
+        return xa_dw_subprogram_dies(tail(fs), pm, ty, cons((xa_dw_subprogram_die(f) if (ps is None) else xa_dw_subprogram_die_params(f, ps, ty)), acc))
 
 # One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
-# list at `ranges-off`, its line program at `line-off`) and the subprograms of `fs`.
-def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off):
+# list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
+# and the subprograms of `fs`.
+def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, pm):
     cu = xa_dw_join([
         xa_dw_u8(1),
         xa_dw_cstr(xa_dw_producer()),
@@ -1063,7 +1178,9 @@ def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off):
         xa_dw_u32(ranges_off),
         xa_dw_u32(line_off)
     ])
-    body = xa_dw_join(cons(cu, append(xa_dw_subprogram_dies(fs, None), [xa_dw_u8(0)])))
+    ty = al_wrap((11 + al_len(cu)))
+    bt = (None if (pm is None) else [xa_dw_base_type_die()])
+    body = xa_dw_join(cons(cu, append(bt, append(xa_dw_subprogram_dies(fs, pm, ty, None), [xa_dw_u8(0)]))))
     hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)])
     return xa_dw_join([xa_dw_u32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body])
 
@@ -1113,40 +1230,64 @@ def xa_dw_aranges_tuples(runs, acc):
 def xa_dw_line_close(st):
     return xa_dw_join([xa_dw_u8(2), xa_dw_uleb(al_wrap((nth(3, st) - head(st)))), xa_dw_u8(0), xa_dw_uleb(1), xa_dw_u8(1)])
 
-# Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
-def xa_dw_line_row(f, st):
+# Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+def xa_dw_line_row_at(addr, file, line, st):
     file0 = (1 if (st is None) else nth(1, st))
     line0 = (1 if (st is None) else nth(2, st))
     return xa_dw_join([
         (
-            xa_dw_join([xa_dw_u8(0), xa_dw_uleb(9), xa_dw_u8(2), xa_dw_u64(al_at(f, 0))])
+            xa_dw_join([xa_dw_u8(0), xa_dw_uleb(9), xa_dw_u8(2), xa_dw_u64(addr)])
             if (st is None)
-            else (xa_dw_u8(2) + xa_dw_uleb(al_wrap((al_at(f, 0) - head(st)))))
+            else (xa_dw_u8(2) + xa_dw_uleb(al_wrap((addr - head(st)))))
         ),
-        ("" if al_num_eq(file0, al_at(f, 4)) else (xa_dw_u8(4) + xa_dw_uleb(al_at(f, 4)))),
-        (
-            ""
-            if al_num_eq(line0, al_at(f, 5))
-            else (xa_dw_u8(3) + xa_dw_sleb(al_wrap((al_at(f, 5) - line0))))
-        ),
+        ("" if al_num_eq(file0, file) else (xa_dw_u8(4) + xa_dw_uleb(file))),
+        ("" if al_num_eq(line0, line) else (xa_dw_u8(3) + xa_dw_sleb(al_wrap((line - line0))))),
         xa_dw_u8(1)
     ])
 
-# Line-program rows for the records `fs` (ascending): one sequence per contiguous run of records with a known
-# line. `st` is nil outside a sequence, else `(addr file line end)`; returns the reversed list of byte strings.
-def xa_dw_line_rows(fs, st, acc):
+# Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
+def xa_dw_line_row(f, st):
+    return xa_dw_line_row_at(al_at(f, 0), al_at(f, 4), al_at(f, 5), st)
+
+# Statement rows `ss` (ascending `(addr . src)`) from the first one at or after `lo`.
+def xa_dw_rows_from(ss, lo):
+    if (pairp(ss) and (head(head(ss)) < lo)):
+        return xa_dw_rows_from(tail(ss), lo)
+    else:
+        return ss
+
+# Emit the statement rows of `ss` below `end` into the open sequence `st` (one row wherever the position moves to
+# another line); returns `(remaining-rows st acc)`.
+def xa_dw_stmt_rows(ss, end, st, acc):
+    if ((ss is None) or (head(head(ss)) >= end)):
+        return [ss, st, acc]
+    else:
+        a = head(head(ss))
+        file = xa_dws_src_file(tail(head(ss)))
+        line = xa_dws_src_line(tail(head(ss)))
+        if ((a <= head(st)) or (al_num_eq(file, nth(1, st)) and al_num_eq(line, nth(2, st)))):
+            return xa_dw_stmt_rows(tail(ss), end, st, acc)
+        else:
+            return xa_dw_stmt_rows(tail(ss), end, [a, file, line, nth(3, st)], cons(xa_dw_line_row_at(a, file, line, st), acc))
+
+# Line-program rows for the records `fs` (ascending) and statement rows `ss`: one sequence per contiguous run of
+# records with a known line, each record's definition row followed by its statement rows. `st` is nil outside a
+# sequence, else `(addr file line end)`; returns the reversed list of byte strings.
+def xa_dw_line_rows(fs, ss, st, acc):
     if ((fs is None) and (st is None)):
         return acc
     elif ((fs is None) or
         al_num_eq(al_at(head(fs), 5), 0) or
         (pairp(st) and (not al_num_eq(nth(3, st), al_at(head(fs), 0))))):
         if (st is None):
-            return xa_dw_line_rows(tail(fs), None, acc)
+            return xa_dw_line_rows(tail(fs), ss, None, acc)
         else:
-            return xa_dw_line_rows(fs, None, cons(xa_dw_line_close(st), acc))
+            return xa_dw_line_rows(fs, ss, None, cons(xa_dw_line_close(st), acc))
     else:
         f = head(fs)
-        return xa_dw_line_rows(tail(fs), [al_at(f, 0), al_at(f, 4), al_at(f, 5), al_at(f, 1)], cons(xa_dw_line_row(f, st), acc))
+        st1 = [al_at(f, 0), al_at(f, 4), al_at(f, 5), al_at(f, 1)]
+        r = xa_dw_stmt_rows(xa_dw_rows_from(ss, al_wrap((al_at(f, 0) + 1))), al_at(f, 1), st1, cons(xa_dw_line_row(f, st), acc))
+        return xa_dw_line_rows(tail(fs), head(r), head(tail(r)), nth(2, r))
 
 # File-name entries of a line-program header (directory 0 = the compilation directory).
 def xa_dw_line_files(paths, acc):
@@ -1156,29 +1297,31 @@ def xa_dw_line_files(paths, acc):
         return xa_dw_line_files(tail(paths), cons(xa_dw_join([xa_dw_cstr(head(paths)), xa_dw_uleb(0), xa_dw_uleb(0), xa_dw_uleb(0)]), acc))
 
 # One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
-# directories and the source files `paths`, then the rows of `fs`.
-def xa_dw_line(fs, paths):
+# directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
+def xa_dw_line(fs, paths, ss):
     fixed = xa_dwc_bytes(reverse([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0]))
     hrest = (fixed + xa_dw_line_files(paths, None))
-    prog = xa_dw_join(reverse(xa_dw_line_rows(fs, None, None)))
+    prog = xa_dw_join(reverse(xa_dw_line_rows(fs, ss, None, None)))
     after_len = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(hrest)), hrest, prog])
     return (xa_dw_u32(al_len(after_len)) + after_len)
 
-# The four DWARF sections for the program CU (records `ufs`, displayed sources `usrcs`, directory `comp-dir`) and
-# the runtime CU (records `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges)`.
-def xa_dw_debug_sections(ufs, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir):
-    l1 = xa_dw_line(ufs, usrcs)
-    l2 = xa_dw_line(rfs, rsrcs)
+# The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
+# `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
+# `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+def xa_dw_debug_sections(ufs, uss, upar, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir):
+    l1 = xa_dw_line(ufs, usrcs, uss)
+    l2 = xa_dw_line(rfs, rsrcs, None)
     u_runs = xa_dw_runs(ufs, 0, None, None)
     r_runs = xa_dw_runs(rfs, 0, None, None)
     rg1 = xa_dw_ranges(u_runs, None)
-    i1 = xa_dw_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0)
-    i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1))
+    i1 = xa_dw_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0, (None if (upar is None) else head(upar)))
+    i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1), None)
     return [
         (i1 + i2),
         (l1 + l2),
         (rg1 + xa_dw_ranges(r_runs, None)),
-        (xa_dw_aranges(u_runs, 0) + xa_dw_aranges(r_runs, al_len(i1)))
+        (xa_dw_aranges(u_runs, 0) + xa_dw_aranges(r_runs, al_len(i1))),
+        ("" if (upar is None) else tail(upar))
     ]
 
 # Section record constructor.
@@ -1356,7 +1499,8 @@ def xa_dwarf_finish_elf(cmod, sst, rtdata, udata, note_desc):
         return [
             sym("xa-dwarf-capture"),
             xa_stream_finish_elf_parts(sst, rtdata, udata, 0, note_desc),
-            xa_cmod_xcmfuns(cmod)
+            xa_cmod_xcmfuns(cmod),
+            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod))
         ]
 
 # The user-code records (`want` t) or the other records (`want` nil), in order.
@@ -1376,35 +1520,37 @@ def xa_dw_cfi_funcs(fs, lo, acc):
 
 # Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 # (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
-# `lay` is `#(code-off code-end data-off data-size data-memsize)`, vbase 0x400000.
+# `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
 def xa_dw_elf_sections(lay, dw, fs, frames):
     codeoff = al_at(lay, 0)
     dataoff = al_at(lay, 2)
     datasz = al_at(lay, 3)
+    dva = al_at(lay, 5)
     vb = 4194304
     syms = xa_dw_fn_syms(fs, None)
     st = xa_dw_symtab(syms, 1, 1, [xa_dw_zeros(24)], [xa_dw_u8(0)])
     return [
         xa_dw_sec("", 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
         xa_dw_sec(".text", 1, 6, al_wrap((vb + codeoff)), codeoff, al_wrap((al_at(lay, 1) - codeoff)), 0, 0, 16, 0, None),
-        xa_dw_sec(".data", 1, 3, al_wrap((vb + dataoff)), dataoff, datasz, 0, 0, 16, 0, None),
-        xa_dw_sec(".bss", 8, 3, al_wrap((al_wrap((vb + dataoff)) + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4) - datasz)), 0, 0, 16, 0, None),
+        xa_dw_sec(".data", 1, 3, dva, dataoff, datasz, 0, 0, 16, 0, None),
+        xa_dw_sec(".bss", 8, 3, al_wrap((dva + datasz)), al_wrap((dataoff + datasz)), al_wrap((al_at(lay, 4) - datasz)), 0, 0, 16, 0, None),
         xa_dw_sec(".debug_abbrev", 1, 0, 0, 0, 0, 0, 0, 1, 0, xa_dw_abbrev()),
         xa_dw_sec(".debug_info", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 0)),
         xa_dw_sec(".debug_line", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 1)),
         xa_dw_sec(".debug_ranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 2)),
         xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 3)),
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
-        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 11, al_wrap((al_len(syms) + 1)), 8, 24, head(st)),
+        xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 4)),
+        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 12, al_wrap((al_len(syms) + 1)), 8, 24, head(st)),
         xa_dw_sec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, tail(st)),
         xa_dw_sec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, "")
     ]
 
 # Build the `-g` ELF from a capture: the unchanged image (its header's section-table fields aside) followed by the
 # debug sections. `dbg` is `(comp-dir (program-sources ...) (runtime-sources ...) ((old . new) ...) runtime-root)`,
-# main program source first (see `xa-dw-display`).
+# main program source first (see `xa-dw-display`); `a64` selects AArch64 code (CFI decoder and registers).
 # !caps: (!fs-ro !try)
-def xa_dwarf_elf_from_capture(cap, dbg):
+def xa_dwarf_elf_from_capture(cap, dbg, a64):
     parts = al_at(cap, 1)
     funs = al_at(cap, 2)
     usrcs = nth(1, dbg)
@@ -1426,10 +1572,31 @@ def xa_dwarf_elf_from_capture(cap, dbg):
         al_wrap((al_len(rsrcs) + 1))
     ]
     fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), hi, ctx, None), al_at(sc, 2))
-    frames = xa_dwc_debug_frame(al_sub(img, codeoff, al_at(parts, 2)), lo, xa_dw_cfi_funcs(fs, lo, None))
+    frames = xa_dwc_debug_frame(al_sub(img, codeoff, al_at(parts, 2)), lo, xa_dw_cfi_funcs(fs, lo, None), a64)
     disp = xa_dw_display(dbg)
-    dw = xa_dw_debug_sections(xa_dw_filter_user(fs, True, None), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
-    lay = [codeoff, al_at(parts, 2), al_at(parts, 3), al_at(parts, 4), al_at(parts, 5)]
+    ufs = xa_dw_filter_user(fs, True, None)
+    dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), (
+        None
+        if al_truthy(a64)
+        else xa_dwl_cu_params(
+            ufs,
+            funs,
+            (al_at(cap, 3) if (al_len(cap) > 3) else None),
+            img,
+            4194304,
+            {},
+            0,
+            None
+        )
+    ), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
+    lay = [
+        codeoff,
+        al_at(parts, 2),
+        al_at(parts, 3),
+        al_at(parts, 4),
+        al_at(parts, 5),
+        (al_at(parts, 7) if (al_len(parts) > 7) else al_wrap((4194304 + al_at(parts, 3))))
+    ]
     return xa_dw_assemble(img, xa_dw_elf_sections(lay, dw, fs, al_at(frames, 0)))
 
 # `-g` twin of `xa-compile-air-m4b-elf-full-prof`: compiles exactly as it does, with the module flagged `:dbg`,
@@ -1452,7 +1619,7 @@ def xa_compile_air_m4b_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, 
         None,
         None
     )
-    mod1c = xa_cmod_upd(al_at(hd, 0), _dbg, True)
+    mod1c = xa_cmod_upd(al_at(hd, 0), _dbg, xa_dws_ctx(nth(1, dbg)))
     mres0 = al_at(hd, 1)
     r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
     cap = (
@@ -1461,7 +1628,7 @@ def xa_compile_air_m4b_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, 
         else xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
     )
     if (vecp(cap) and al_eq(al_at(cap, 0), sym("xa-dwarf-capture"))):
-        return xa_dwarf_elf_from_capture(cap, dbg)
+        return xa_dwarf_elf_from_capture(cap, dbg, None)
     else:
         raise RuntimeError("-g: internal error: the M4b pipeline dropped the debug-info request")
 

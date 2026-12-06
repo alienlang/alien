@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -313,12 +313,17 @@ func xaDwSkipDatum(s any, i any, n any, depth any) any {
 	}
 }
 
-// Drop the backslashes of a bar-symbol body (each escapes the byte after it).
+// Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
 func xaDwUnbar(s any, i any, n any, acc any) any {
 	if (i >= n) {
 		return xaDwJoin(reverse(acc))
 	} else if ((alAt(s, i) == 92) && (alWrap((i + 1)) < n)) {
-		return xaDwUnbar(s, alWrap((i + 2)), n, alCons(alSub(s, alWrap((i + 1)), alWrap((i + 2))), acc))
+		return xaDwUnbar(
+			s,
+			alWrap((i + 2)),
+			n,
+			alCons(xaStdUnesc(alSub(s, alWrap((i + 1)), alWrap((i + 2)))), acc),
+		)
 	} else {
 		return xaDwUnbar(s, alWrap((i + 1)), n, alCons(alSub(s, i, alWrap((i + 1))), acc))
 	}
@@ -717,13 +722,23 @@ func xaDwOffLineMap(offs any, lines any, m any) any {
 	}
 }
 
-// True for a code label that starts a function (not a local block or jump-table landing label).
+// True for a code label that starts a function (not a local block, jump-table landing or `-g` statement label).
 func xaDwFnLabelP(lbl any) any {
 	return (stringp(lbl) &&
 		(alLen(lbl) > 0) &&
 		(!(alAt(lbl, 0) == 46)) &&
 		(!(alTruthy(xaDwPrefixP(lbl, "xjta_")))) &&
-		(!(alTruthy(xaDwPrefixP(lbl, "xjtd_")))))
+		(!(alTruthy(xaDwPrefixP(lbl, "xjtd_")))) &&
+		(!(alTruthy(xaDwPrefixP(lbl, "xdbg_")))))
+}
+
+// Address of a label-table value: a number (x86-64) or `(address . code-p)` (AArch64).
+func xaDwLblAddr(v any) any {
+	if pairp(v) {
+		return alHead(v)
+	} else {
+		return v
+	}
 }
 
 // Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
@@ -732,7 +747,7 @@ func xaDwCodeLabels(lbls any, tbl any, lo any, hi any, m any) any {
 		return m
 	} else {
 		l := alHead(lbls)
-		a := func() any { if stringp(l) { return alGet(tbl, l) }; return nil }()
+		a := func() any { if stringp(l) { return xaDwLblAddr(alGet(tbl, l)) }; return nil }()
 		if (numberp(a) && (a >= lo) && (a < hi) && alTruthy(xaDwFnLabelP(l))) {
 			return xaDwCodeLabels(alTail(lbls), tbl, lo, hi, alPut(m, a, alCons(l, alGet(m, a))))
 		} else {
@@ -755,26 +770,43 @@ func xaDwFidNames(names any, funs any, m any) any {
 	}
 }
 
-// Lambda index -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` / `xclo_lam_t_<idx>`
-// closure labels of the label table.
+// `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
+// definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+func xaDwChunkSplit(l any) any {
+	if (alTruthy(xaDwPrefixP(l, "_c")) && (alLen(l) > 3)) {
+		us := stringFind(l, "_", 2)
+		if ((us > 2) && (!(xaDwDigits(alSub(l, 0, us), 2) == nil))) {
+			return alCons(alSub(l, 0, alWrap((us + 1))), alSub(l, alWrap((us + 1)), alLen(l)))
+		} else {
+			return alCons("", l)
+		}
+	} else {
+		return alCons("", l)
+	}
+}
+
+// Lambda key (chunk prefix and index) -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` /
+// `xclo_lam_t_<idx>` closure labels of the label table, chunk-prefixed or not.
 func xaDwLamOwners(lbls any, m any) any {
 	if (lbls == nil) {
 		return m
 	} else {
 		l := alHead(lbls)
-		if (stringp(l) && alTruthy(xaDwPrefixP(l, "xclo_lam_t_"))) {
-			idx := xaDwDigits(l, 11)
+		cs := func() any { if stringp(l) { return xaDwChunkSplit(l) }; return alCons("", "") }()
+		r := alTail(cs)
+		if alTruthy(xaDwPrefixP(r, "xclo_lam_t_")) {
+			idx := xaDwDigits(r, 11)
 			return xaDwLamOwners(
 				alTail(lbls),
-				func() any { if (idx == nil) { return m }; return alPut(m, idx, -1) }(),
+				func() any { if (idx == nil) { return m }; return alPut(m, xaDwLamKey(alHead(cs), idx), -1) }(),
 			)
-		} else if (stringp(l) && alTruthy(xaDwPrefixP(l, "xclo_lam_f"))) {
-			us := stringFind(l, "_", 10)
-			fid := func() any { if (us < 0) { return nil }; return xaDwDigits(alSub(l, 0, us), 10) }()
-			idx := func() any { if (us < 0) { return nil }; return xaDwDigits(l, alWrap((us + 1))) }()
+		} else if alTruthy(xaDwPrefixP(r, "xclo_lam_f")) {
+			us := stringFind(r, "_", 10)
+			fid := func() any { if (us < 0) { return nil }; return xaDwDigits(alSub(r, 0, us), 10) }()
+			idx := func() any { if (us < 0) { return nil }; return xaDwDigits(r, alWrap((us + 1))) }()
 			return xaDwLamOwners(
 				alTail(lbls),
-				func() any { if ((fid == nil) || (idx == nil)) { return m }; return alPut(m, idx, fid) }(),
+				func() any { if ((fid == nil) || (idx == nil)) { return m }; return alPut(m, xaDwLamKey(alHead(cs), idx), fid) }(),
 			)
 		} else {
 			return xaDwLamOwners(alTail(lbls), m)
@@ -782,14 +814,20 @@ func xaDwLamOwners(lbls any, m any) any {
 	}
 }
 
-// Source name of a user-code label (`xfn_<fid>`, `xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil for any
-// other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+// Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+func xaDwLamKey(pfx any, idx any) any {
+	return alCat(pfx, numberToString(idx))
+}
+
+// Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
+// for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
 func xaDwUserName(lbl any, fidn any, lamo any) any {
 	if alEqual(lbl, "xfn___air_top_init") {
 		return "__air_top_init"
-	} else if alTruthy(xaDwPrefixP(lbl, "xfn_lam_")) {
-		idx := xaDwDigits(lbl, 8)
-		ofid := func() any { if (idx == nil) { return nil }; return alGet(lamo, idx) }()
+	} else if alTruthy(xaDwPrefixP(alTail(xaDwChunkSplit(lbl)), "xfn_lam_")) {
+		cs := xaDwChunkSplit(lbl)
+		idx := xaDwDigits(alTail(cs), 8)
+		ofid := func() any { if (idx == nil) { return nil }; return alGet(lamo, xaDwLamKey(alHead(cs), idx)) }()
 		owner := func() any {
 			if (ofid == nil) {
 				return nil
@@ -1008,14 +1046,14 @@ func xaDwFallbackLine(u any, km any, ks any, fm any) any {
 		}
 	}()
 	lol := func() any { if (alTruthy(lof) && (alHead(lof) == file)) { return alTail(lof) }; return 0 }()
-	hil := func() any { if (alTruthy(hif) && (alHead(hif) == file)) { return alTail(hif) }; return 4611686018427387903 }()
+	hil := func() any { if (alTruthy(hif) && (alHead(hif) == file)) { return alTail(hif) }; return 1073741823 }()
 	between := xaDwFormBetween(alGet(fm, file), lol, hil)
 	return alCons(file, func() any {
 		if (between > 0) {
 			return between
 		} else if (lol > 0) {
 			return lol
-		} else if (hil < 4611686018427387903) {
+		} else if (hil < 1073741823) {
 			return hil
 		} else {
 			fs := alGet(fm, file)
@@ -1371,7 +1409,7 @@ func xaDwDisplay(dbg any) any {
 
 // Producer string of the compile units.
 func xaDwProducer() any {
-	return "Alien compiler (alien -g, DWARF 4 function-level lines)"
+	return "Alien compiler (alien -g, DWARF 4 statement lines)"
 }
 
 // DWARF language code of the CUs: the start of the user range (0x8000), so consumers treat the source as an
@@ -1380,7 +1418,9 @@ func xaDwLang() any {
 	return 32768
 }
 
-// The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without.
+// The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
+// subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
+// location, 7 base type.
 func xaDwAbbrev() any {
 	return xaDwcBytes(
 		reverse(
@@ -1430,10 +1470,76 @@ func xaDwAbbrev() any {
 				6,
 				0,
 				0,
+				4,
+				46,
+				1,
+				3,
+				8,
+				58,
+				15,
+				59,
+				15,
+				17,
+				1,
+				18,
+				6,
+				0,
+				0,
+				5,
+				5,
+				0,
+				3,
+				8,
+				73,
+				19,
+				2,
+				23,
+				0,
+				0,
+				6,
+				5,
+				0,
+				3,
+				8,
+				73,
+				19,
+				0,
+				0,
+				7,
+				36,
+				0,
+				3,
+				8,
+				62,
+				11,
+				11,
+				11,
+				0,
+				0,
 				0,
 			},
 		),
 	)
+}
+
+// DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
+// fixnums).
+func xaDwBaseTypeDie() any {
+	return xaDwJoin([]any{xaDwU8(7), xaDwCstr("aln_value"), xaDwU8(5), xaDwU8(8)})
+}
+
+// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
+func xaDwParamDies(ps any, ty any, acc any) any {
+	if (ps == nil) {
+		return xaDwJoin(reverse(acc))
+	} else {
+		p := alHead(ps)
+		return xaDwParamDies(
+			alTail(ps),
+			ty,
+			alCons(func() any { if (alTail(p) == nil) { return xaDwJoin([]any{xaDwU8(6), xaDwCstr(alHead(p)), xaDwU32(ty)}) }; return xaDwJoin([]any{xaDwU8(5), xaDwCstr(alHead(p)), xaDwU32(ty), xaDwU32(alTail(p))}) }(), acc),
+		)
+	}
 }
 
 // DIE bytes of one function record.
@@ -1461,18 +1567,43 @@ func xaDwSubprogramDie(f any) any {
 	}
 }
 
-// DIE byte strings of the function records, in order.
-func xaDwSubprogramDies(fs any, acc any) any {
+// DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
+func xaDwSubprogramDieParams(f any, ps any, ty any) any {
+	return xaDwJoin(
+		[]any{
+			xaDwU8(4),
+			xaDwCstr(alAt(f, 2)),
+			xaDwUleb(alAt(f, 4)),
+			xaDwUleb(alAt(f, 5)),
+			xaDwU64(alAt(f, 0)),
+			xaDwU32(alWrap((alAt(f, 1) - alAt(f, 0)))),
+			xaDwParamDies(ps, ty, nil),
+			xaDwU8(0),
+		},
+	)
+}
+
+// DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
+// the CU has no parameter information).
+func xaDwSubprogramDies(fs any, pm any, ty any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
 	} else {
-		return xaDwSubprogramDies(alTail(fs), alCons(xaDwSubprogramDie(alHead(fs)), acc))
+		f := alHead(fs)
+		ps := func() any { if (alTruthy(pm) && (alAt(f, 5) > 0)) { return alGet(pm, alAt(f, 0)) }; return nil }()
+		return xaDwSubprogramDies(
+			alTail(fs),
+			pm,
+			ty,
+			alCons(func() any { if (ps == nil) { return xaDwSubprogramDie(f) }; return xaDwSubprogramDieParams(f, ps, ty) }(), acc),
+		)
 	}
 }
 
 // One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
-// list at `ranges-off`, its line program at `line-off`) and the subprograms of `fs`.
-func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any) any {
+// list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
+// and the subprograms of `fs`.
+func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, pm any) any {
 	cu := xaDwJoin(
 		[]any{
 			xaDwU8(1),
@@ -1485,7 +1616,9 @@ func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any) any {
 			xaDwU32(lineOff),
 		},
 	)
-	body := xaDwJoin(alCons(cu, append(xaDwSubprogramDies(fs, nil), []any{xaDwU8(0)})))
+	ty := alWrap((11 + alLen(cu)))
+	bt := func() any { if (pm == nil) { return nil }; return []any{xaDwBaseTypeDie()} }()
+	body := xaDwJoin(alCons(cu, append(bt, append(xaDwSubprogramDies(fs, pm, ty, nil), []any{xaDwU8(0)}))))
 	hdr := xaDwJoin([]any{xaDwU16(4), xaDwU32(0), xaDwU8(8)})
 	return xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body})
 }
@@ -1562,40 +1695,80 @@ func xaDwLineClose(st any) any {
 	return xaDwJoin([]any{xaDwU8(2), xaDwUleb(alWrap((nth(3, st) - alHead(st)))), xaDwU8(0), xaDwUleb(1), xaDwU8(1)})
 }
 
-// Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
-func xaDwLineRow(f any, st any) any {
+// Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+func xaDwLineRowAt(addr any, file any, line any, st any) any {
 	file0 := func() any { if (st == nil) { return 1 }; return nth(1, st) }()
 	line0 := func() any { if (st == nil) { return 1 }; return nth(2, st) }()
 	return xaDwJoin(
 		[]any{
-			func() any { if (st == nil) { return xaDwJoin([]any{xaDwU8(0), xaDwUleb(9), xaDwU8(2), xaDwU64(alAt(f, 0))}) }; return alCat(xaDwU8(2), xaDwUleb(alWrap((alAt(f, 0) - alHead(st))))) }(),
-			func() any { if (file0 == alAt(f, 4)) { return "" }; return alCat(xaDwU8(4), xaDwUleb(alAt(f, 4))) }(),
-			func() any { if (line0 == alAt(f, 5)) { return "" }; return alCat(xaDwU8(3), xaDwSleb(alWrap((alAt(f, 5) - line0)))) }(),
+			func() any { if (st == nil) { return xaDwJoin([]any{xaDwU8(0), xaDwUleb(9), xaDwU8(2), xaDwU64(addr)}) }; return alCat(xaDwU8(2), xaDwUleb(alWrap((addr - alHead(st))))) }(),
+			func() any { if (file0 == file) { return "" }; return alCat(xaDwU8(4), xaDwUleb(file)) }(),
+			func() any { if (line0 == line) { return "" }; return alCat(xaDwU8(3), xaDwSleb(alWrap((line - line0)))) }(),
 			xaDwU8(1),
 		},
 	)
 }
 
-// Line-program rows for the records `fs` (ascending): one sequence per contiguous run of records with a known
-// line. `st` is nil outside a sequence, else `(addr file line end)`; returns the reversed list of byte strings.
-func xaDwLineRows(fs any, st any, acc any) any {
+// Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
+func xaDwLineRow(f any, st any) any {
+	return xaDwLineRowAt(alAt(f, 0), alAt(f, 4), alAt(f, 5), st)
+}
+
+// Statement rows `ss` (ascending `(addr . src)`) from the first one at or after `lo`.
+func xaDwRowsFrom(ss any, lo any) any {
+	if (pairp(ss) && (alHead(alHead(ss)) < lo)) {
+		return xaDwRowsFrom(alTail(ss), lo)
+	} else {
+		return ss
+	}
+}
+
+// Emit the statement rows of `ss` below `end` into the open sequence `st` (one row wherever the position moves to
+// another line); returns `(remaining-rows st acc)`.
+func xaDwStmtRows(ss any, end any, st any, acc any) any {
+	if ((ss == nil) || (alHead(alHead(ss)) >= end)) {
+		return []any{ss, st, acc}
+	} else {
+		a := alHead(alHead(ss))
+		file := xaDwsSrcFile(alTail(alHead(ss)))
+		line := xaDwsSrcLine(alTail(alHead(ss)))
+		if ((a <= alHead(st)) || ((file == nth(1, st)) && (line == nth(2, st)))) {
+			return xaDwStmtRows(alTail(ss), end, st, acc)
+		} else {
+			return xaDwStmtRows(
+				alTail(ss),
+				end,
+				[]any{a, file, line, nth(3, st)},
+				alCons(xaDwLineRowAt(a, file, line, st), acc),
+			)
+		}
+	}
+}
+
+// Line-program rows for the records `fs` (ascending) and statement rows `ss`: one sequence per contiguous run of
+// records with a known line, each record's definition row followed by its statement rows. `st` is nil outside a
+// sequence, else `(addr file line end)`; returns the reversed list of byte strings.
+func xaDwLineRows(fs any, ss any, st any, acc any) any {
 	if ((fs == nil) && (st == nil)) {
 		return acc
 	} else if ((fs == nil) ||
 		(alAt(alHead(fs), 5) == 0) ||
 		(pairp(st) && (!(nth(3, st) == alAt(alHead(fs), 0))))) {
 		if (st == nil) {
-			return xaDwLineRows(alTail(fs), nil, acc)
+			return xaDwLineRows(alTail(fs), ss, nil, acc)
 		} else {
-			return xaDwLineRows(fs, nil, alCons(xaDwLineClose(st), acc))
+			return xaDwLineRows(fs, ss, nil, alCons(xaDwLineClose(st), acc))
 		}
 	} else {
 		f := alHead(fs)
-		return xaDwLineRows(
-			alTail(fs),
-			[]any{alAt(f, 0), alAt(f, 4), alAt(f, 5), alAt(f, 1)},
+		st1 := []any{alAt(f, 0), alAt(f, 4), alAt(f, 5), alAt(f, 1)}
+		r := xaDwStmtRows(
+			xaDwRowsFrom(ss, alWrap((alAt(f, 0) + 1))),
+			alAt(f, 1),
+			st1,
 			alCons(xaDwLineRow(f, st), acc),
 		)
+		return xaDwLineRows(alTail(fs), alHead(r), alHead(alTail(r)), nth(2, r))
 	}
 }
 
@@ -1612,20 +1785,21 @@ func xaDwLineFiles(paths any, acc any) any {
 }
 
 // One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
-// directories and the source files `paths`, then the rows of `fs`.
-func xaDwLine(fs any, paths any) any {
+// directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
+func xaDwLine(fs any, paths any, ss any) any {
 	fixed := xaDwcBytes(reverse([]any{1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0}))
 	hrest := alCat(fixed, xaDwLineFiles(paths, nil))
-	prog := xaDwJoin(reverse(xaDwLineRows(fs, nil, nil)))
+	prog := xaDwJoin(reverse(xaDwLineRows(fs, ss, nil, nil)))
 	afterLen := xaDwJoin([]any{xaDwU16(4), xaDwU32(alLen(hrest)), hrest, prog})
 	return alCat(xaDwU32(alLen(afterLen)), afterLen)
 }
 
-// The four DWARF sections for the program CU (records `ufs`, displayed sources `usrcs`, directory `comp-dir`) and
-// the runtime CU (records `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges)`.
-func xaDwDebugSections(ufs any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
-	l1 := xaDwLine(ufs, usrcs)
-	l2 := xaDwLine(rfs, rsrcs)
+// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
+// `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
+// `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+func xaDwDebugSections(ufs any, uss any, upar any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any) any {
+	l1 := xaDwLine(ufs, usrcs, uss)
+	l2 := xaDwLine(rfs, rsrcs, nil)
 	uRuns := xaDwRuns(ufs, 0, nil, nil)
 	rRuns := xaDwRuns(rfs, 0, nil, nil)
 	rg1 := xaDwRanges(uRuns, nil)
@@ -1635,13 +1809,15 @@ func xaDwDebugSections(ufs any, usrcs any, rfs any, rsrcs any, compDir any, rtCo
 		compDir,
 		0,
 		0,
+		func() any { if (upar == nil) { return nil }; return alHead(upar) }(),
 	)
-	i2 := xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1))
+	i2 := xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1), alLen(l1), nil)
 	return []any{
 		alCat(i1, i2),
 		alCat(l1, l2),
 		alCat(rg1, xaDwRanges(rRuns, nil)),
 		alCat(xaDwAranges(uRuns, 0), xaDwAranges(rRuns, alLen(i1))),
+		func() any { if (upar == nil) { return "" }; return alTail(upar) }(),
 	}
 }
 
@@ -1903,6 +2079,14 @@ func xaDwarfFinishElf(cmod any, sst any, rtdata any, udata any, noteDesc any) an
 			alSym("xa-dwarf-capture"),
 			xaStreamFinishElfParts(sst, rtdata, udata, 0, noteDesc),
 			xaCmodXcmfuns(cmod),
+			func() any {
+				tt := xaCmodTyptbl(cmod)
+				if pairp(tt) {
+					return alHead(tt)
+				} else {
+					return nil
+				}
+			}(),
 		}
 	}
 }
@@ -1936,11 +2120,12 @@ func xaDwCfiFuncs(fs any, lo any, acc any) any {
 
 // Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 // (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
-// `lay` is `#(code-off code-end data-off data-size data-memsize)`, vbase 0x400000.
+// `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
 func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 	codeoff := alAt(lay, 0)
 	dataoff := alAt(lay, 2)
 	datasz := alAt(lay, 3)
+	dva := alAt(lay, 5)
 	vb := 4194304
 	syms := xaDwFnSyms(fs, nil)
 	st := xaDwSymtab(syms, 1, 1, []any{xaDwZeros(24)}, []any{xaDwU8(0)})
@@ -1959,12 +2144,12 @@ func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 			0,
 			nil,
 		),
-		xaDwSec(".data", 1, 3, alWrap((vb + dataoff)), dataoff, datasz, 0, 0, 16, 0, nil),
+		xaDwSec(".data", 1, 3, dva, dataoff, datasz, 0, 0, 16, 0, nil),
 		xaDwSec(
 			".bss",
 			8,
 			3,
-			alWrap((alWrap((vb + dataoff)) + datasz)),
+			alWrap((dva + datasz)),
 			alWrap((dataoff + datasz)),
 			alWrap((alAt(lay, 4) - datasz)),
 			0,
@@ -1979,7 +2164,8 @@ func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 		xaDwSec(".debug_ranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 2)),
 		xaDwSec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 3)),
 		xaDwSec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
-		xaDwSec(".symtab", 2, 0, 0, 0, 0, 11, alWrap((alLen(syms) + 1)), 8, 24, alHead(st)),
+		xaDwSec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, alAt(dw, 4)),
+		xaDwSec(".symtab", 2, 0, 0, 0, 0, 12, alWrap((alLen(syms) + 1)), 8, 24, alHead(st)),
 		xaDwSec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, alTail(st)),
 		xaDwSec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, ""),
 	}
@@ -1987,9 +2173,9 @@ func xaDwElfSections(lay any, dw any, fs any, frames any) any {
 
 // Build the `-g` ELF from a capture: the unchanged image (its header's section-table fields aside) followed by the
 // debug sections. `dbg` is `(comp-dir (program-sources ...) (runtime-sources ...) ((old . new) ...) runtime-root)`,
-// main program source first (see `xa-dw-display`).
+// main program source first (see `xa-dw-display`); `a64` selects AArch64 code (CFI decoder and registers).
 // !caps: (!fs-ro !try)
-func xaDwarfElfFromCapture(cap_2 any, dbg any) any {
+func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 	parts := alAt(cap_2, 1)
 	funs := alAt(cap_2, 2)
 	usrcs := nth(1, dbg)
@@ -2015,17 +2201,42 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any) any {
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, nil), alAt(sc, 2))
-	frames := xaDwcDebugFrame(alSub(img, codeoff, alAt(parts, 2)), lo, xaDwCfiFuncs(fs, lo, nil))
+	frames := xaDwcDebugFrame(alSub(img, codeoff, alAt(parts, 2)), lo, xaDwCfiFuncs(fs, lo, nil), a64)
 	disp := xaDwDisplay(dbg)
+	ufs := xaDwFilterUser(fs, true, nil)
 	dw := xaDwDebugSections(
-		xaDwFilterUser(fs, true, nil),
+		ufs,
+		xaDwsLabelRows(tbl, lo, hi),
+		func() any {
+			if alTruthy(a64) {
+				return nil
+			} else {
+				return xaDwlCuParams(
+					ufs,
+					funs,
+					func() any { if (alLen(cap_2) > 3) { return alAt(cap_2, 3) }; return nil }(),
+					img,
+					4194304,
+					map[any]any{},
+					0,
+					nil,
+				)
+			}
+		}(),
 		alAt(disp, 1),
 		xaDwFilterUser(fs, nil, nil),
 		append(alAt(disp, 3), []any{"<alien-runtime>"}),
 		alAt(disp, 0),
 		alAt(disp, 2),
 	)
-	lay := []any{codeoff, alAt(parts, 2), alAt(parts, 3), alAt(parts, 4), alAt(parts, 5)}
+	lay := []any{
+		codeoff,
+		alAt(parts, 2),
+		alAt(parts, 3),
+		alAt(parts, 4),
+		alAt(parts, 5),
+		func() any { if (alLen(parts) > 7) { return alAt(parts, 7) }; return alWrap((4194304 + alAt(parts, 3))) }(),
+	}
 	return xaDwAssemble(img, xaDwElfSections(lay, dw, fs, alAt(frames, 0)))
 }
 
@@ -2049,7 +2260,7 @@ func xaCompileAirM4bElfDbg(forms any, capsStr any, shk any, prof any, pure any, 
 		nil,
 		nil,
 	)
-	mod1c := xaCmodUpd(alAt(hd, 0), _dbg, true)
+	mod1c := xaCmodUpd(alAt(hd, 0), _dbg, xaDwsCtx(nth(1, dbg)))
 	mres0 := alAt(hd, 1)
 	r := xaTry(
 		func() any {
@@ -2058,7 +2269,7 @@ func xaCompileAirM4bElfDbg(forms any, capsStr any, shk any, prof any, pure any, 
 	)
 	cap_2 := func() any { if alEqual(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof) }()
 	if (vecp(cap_2) && alEq(alAt(cap_2, 0), alSym("xa-dwarf-capture"))) {
-		return xaDwarfElfFromCapture(cap_2, dbg)
+		return xaDwarfElfFromCapture(cap_2, dbg, nil)
 	} else {
 		panic("-g: internal error: the M4b pipeline dropped the debug-info request")
 	}

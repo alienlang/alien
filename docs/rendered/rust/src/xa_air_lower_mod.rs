@@ -955,21 +955,25 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                     None
                 };
                 xa_air_ok(
-                    vec![
+                    xa_dws_def_with_info(
+                        vec![
+                            fname,
+                            nth(0, pinfo),
+                            1,
+                            tail(cr),
+                            body,
+                            None,
+                            nth(1, pinfo),
+                            rguards,
+                            has_ret,
+                            nth(2, pinfo),
+                            fbip_pn,
+                            kst,
+                            sgi
+                        ],
                         fname,
-                        nth(0, pinfo),
-                        1,
-                        tail(cr),
-                        body,
-                        None,
-                        nth(1, pinfo),
-                        rguards,
-                        has_ret,
-                        nth(2, pinfo),
-                        fbip_pn,
-                        kst,
-                        sgi
-                    ]
+                        cmod
+                    )
                 )
             }
         }
@@ -2642,7 +2646,7 @@ pub fn xa_air_l_cw_strip_defs(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
-        xa_air_l_cw_strip_defs(tail(defs), cons(xa_air_l_cw_first_n(head(defs), 12, None), acc))
+        xa_air_l_cw_strip_defs(tail(defs), cons(xa_dws_def_keep(head(defs), xa_air_l_cw_first_n(head(defs), 12, None)), acc))
     }
 }
 
@@ -3211,7 +3215,7 @@ pub fn xa_air_l_cw_rewrite_defs(defs: Val, ctx: Val, bks: Val, cmod: Val, tfn: V
             ],
             xa_air_l_def_tail(d12, 10)
         ) } else { d12 }) });
-        xa_air_l_cw_rewrite_defs(tail(defs), ctx, bks, cmod, tfn, cons(nd, acc))
+        xa_air_l_cw_rewrite_defs(tail(defs), ctx, bks, cmod, tfn, cons(xa_dws_def_keep(d, nd), acc))
     }
 }
 

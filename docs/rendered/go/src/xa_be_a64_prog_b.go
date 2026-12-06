@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1057,7 +1057,7 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
 	rtData := xaBeA64RtDataForOpts(bcloRefsF, jitSyms)
 	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
-	return xaBeA64LinkRuntimePacked(codeChunks, rtData, udata, jitNoteP)
+	return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)
 }
 
 // Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
@@ -1133,10 +1133,19 @@ func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
 // honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromAirOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
-	cmod0 := xaBeA64CmodWithLse(
-		xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-		xaBeA64CliLseP(),
+	return xaBeA64BuildElfFromCmod(
+		xaBeA64CmodWithLse(
+			xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+			xaBeA64CliLseP(),
+		),
+		prof,
 	)
+}
+
+// Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+// fused parallel pipeline for >=64 definitions.
+// !caps: (!jit !io !try)
+func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)

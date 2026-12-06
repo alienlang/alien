@@ -285,7 +285,7 @@ def xac_air_dbg_args(opts: XacOpts, spec: str) -> str:
     full = xac_air_full_prof_args(opts)
     return (al_sub(full, 0, al_wrap((al_len(full) - 1))) + " " + spec + ")")
 
-# Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+# Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
 # was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
 def xac_debug_info_err(opts: XacOpts) -> Any:
     bad_map = xac_debug_bad_map(opts.get("debug-prefix-map-rev"))
@@ -295,8 +295,8 @@ def xac_debug_info_err(opts: XacOpts) -> Any:
         return ("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " + bad_map)
     elif (opts.get("debug-info") is None):
         return None
-    elif al_truthy(xac_non_x64_target_p(opts)):
-        return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)")
+    elif (al_truthy(xac_non_x64_target_p(opts)) and (not al_truthy(xac_a64_target_p(opts)))):
+        return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
     elif al_truthy(opts.get("acr")):
         return "-g is not supported with --acr yet"
     elif (al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))):
@@ -521,7 +521,11 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
                         )(("xa-acr-compile-a64-elf-coop-packed" if (al_truthy(is_a64) and al_truthy(coop)) else ("xa-acr-compile-a64-elf-o2-packed" if (al_truthy(is_a64) and al_truthy(o2)) else ("xa-acr-compile-a64-elf-packed" if al_truthy(is_a64) else ("xa-acr-compile-elf-coop-packed" if al_truthy(coop) else ("xa-acr-compile-elf-o2-packed" if al_truthy(o2) else "xa-acr-compile-elf-packed"))))))
                 )(opts.get("o2"))
         )(opts.get("acr-coop")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (append(
-            [compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+            [
+                compiler,
+                "--call",
+                ("xa-compile-air-a64-elf-dbg" if al_truthy(is_a64) else "xa-compile-air-m4b-elf-dbg")
+            ],
             in_flags,
             ["--args", xac_air_dbg_args(opts, opts.get("debug-spec"))],
             tail_2

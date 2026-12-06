@@ -2417,6 +2417,11 @@
 ;; Link packed code with initialized data and an optional tail of zero-fill runtime buffers.
 ;; Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
 (def- xa-be-a64-par-merge-packed-bss (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
+  (at (xa-be-a64-par-merge-packed-parts code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels) 0))
+
+;; Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
+;; jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+(def xa-be-a64-par-merge-packed-parts (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
   (let* ((vbase 4194304)
          (code-off (if jit-note-p (xa-elf-air-jit-code-off) 176))
          (sh (xa-be-a64-shift-chunks-loop code-chunks code-off vbase (map) nil))
@@ -2446,7 +2451,7 @@
          (r4 (xa-push-zeros-raw gap r3))
          (r5 (xa-be-a64-encode-loop data-forms 0 data-vaddr tbl3 r4))
          (tot-bytes (+ data-off data-sz)))
-    (cons tot-bytes (reverse r5))))
+    (vec (cons tot-bytes (reverse r5)) tbl3 code-end data-off data-sz dmemsz jit-note-p data-vaddr)))
 
 ;; Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note.
 (def xa-be-a64-par-merge-packed-opts (code-chunks data-forms bss-size jit-note-p)
@@ -2456,6 +2461,12 @@
 (def xa-be-a64-link-runtime-packed (code-chunks rt-data user-data jit-note-p)
   (let ((split (xa-rt-bss-split rt-data 'lbl 'zeros)))
     (xa-be-a64-par-merge-packed-bss code-chunks (xa-append-fast (car split) user-data)
+      0 jit-note-p (cadr split) (cddr split))))
+
+;; `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
+(def xa-be-a64-link-runtime-parts (code-chunks rt-data user-data jit-note-p)
+  (let ((split (xa-rt-bss-split rt-data 'lbl 'zeros)))
+    (xa-be-a64-par-merge-packed-parts code-chunks (xa-append-fast (car split) user-data)
       0 jit-note-p (cadr split) (cddr split))))
 
 ;; Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.
