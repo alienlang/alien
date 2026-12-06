@@ -23,6 +23,7 @@
 (def xa-gtyp-any-claim-push (a b rem)
   (cond
     ((or (null (pairp a)) (null (pairp b))) rem)
+    ((and (xa-gtrec-term-p a) (xa-gtrec-term-p b)) (xa-gtrec-claim-pairs a b rem))
     ((and (equal (car a) "fn") (equal (car b) "fn") (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))) (cons (cons (nth 2 a) (nth 2 b)) (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) rem)))
     ((and (or (equal (car a) "g") (equal (car a) "m")) (or (equal (car b) "g") (equal (car b) "m"))
        (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 a)) (xa-list-len (nth 2 b)))) (xa-gtyp-push-pairs (nth 2 a) (nth 2 b) rem))

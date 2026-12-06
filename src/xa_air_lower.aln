@@ -2353,6 +2353,7 @@
       ((xa-air-l-gk-tvec-p gk)
        (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
       ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) nil nil st))
+      ((xa-air-l-gk-rec-p gk) (xa-air-l-emit-rec-retguard v (nth 2 gk) nil nil st))
       (t (cons v st)))))
 
 ;; True for a Wave-T12 singleton symbol guard descriptor `(symlit "<name>")`. Carrying it as a first-class return
@@ -2371,6 +2372,25 @@
          (sr (xa-air-l-emit-sym nm (cdr trr)))
          (ck (xa-air-l-emit1 "ylk" "b1" "h.eq" (list (list 'var v) (list 'var (car sr))) (cdr sr))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car ck) bok btr) (cdr ck))
+      (xa-air-l-finish-guard-blks bok btr bfail)
+      (cons v))))
+
+;; True for a Wave-T15 record guard descriptor `(rec "<canon>" "<predicate>")`. Equality of two descriptors compares
+;; the full canonical shape, so a self or same-record tail call stays a direct tail call.
+(def xa-air-l-gk-rec-p (gk)
+  (and (pairp gk) (eq (car gk) 'rec) (pairp (cdr gk)) (stringp (nth 1 gk)) (pairp (cdr (cdr gk))) (stringp (nth 2 gk))))
+
+;; Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
+;; field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
+;; guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
+(def xa-air-l-emit-rec-retguard (v pname bok0 bfail st)
+  (let* ((okr (xa-air-l-guard-ok-blk "rcok_" bok0 st))
+         (trr (xa-air-l-guard-fail-blk "rctr_" bfail (cdr okr)))
+         (bok (car okr))
+         (btr (car trr))
+         (cr (xa-air-l-emit1 "rcc" "val" "call" (list (list 'imm-sym pname) (list 'var v)) (cdr trr)))
+         (nr (xa-air-l-emit1 "rcn" "b1" "h.null?" (list (list 'var (car cr))) (cdr cr))))
+    (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car nr) btr bok) (cdr nr))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons v))))
 
@@ -2402,7 +2422,7 @@
 ;; True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 ;; `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
 (def xa-air-l-gk-head-p (h)
-  (or (eq h 'or) (eq h 'opt) (eq h 'pvec) (eq h 'tup) (eq h 'adt) (eq h 'tvec) (eq h 'symlit)
+  (or (eq h 'or) (eq h 'opt) (eq h 'pvec) (eq h 'tup) (eq h 'adt) (eq h 'tvec) (eq h 'symlit) (eq h 'rec)
       (eq h 'struct) (eq h 'raw-f64-struct) (eq h 'raw-i64-struct)))
 
 ;; Inner descriptor of a nullable guard descriptor, accepting the canonical `(list 'opt inner)` spelling and the
@@ -2455,6 +2475,7 @@
       ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
       ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
       ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) bok bfail st))
+      ((xa-air-l-gk-rec-p gk) (xa-air-l-emit-rec-retguard v (nth 2 gk) bok bfail st))
       (t (xa-air-l-emit-guard-jump v bok st)))))
 
 ;; Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
