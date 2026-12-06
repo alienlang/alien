@@ -208,7 +208,7 @@ xa_acr_par_spawn_routines() ->
                                 [
                                     'let-mv',
                                     [[c_fn, val], [cap_b, i64], [cap_bump, i64], [cap_e, i64]],
-                                    [call, "rt_w2p_copy_capture", fn_keep, tc],
+                                    [call, "rt_acr_copy_capture", fn_keep, tc],
                                     [
                                         'if',
                                         ['<', cap_b, 0],
