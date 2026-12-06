@@ -14708,16 +14708,16 @@
         (if (not (null h2)) (car (cdr h2)) nil)))))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td nogc acc)
+  (if (null funcs) (cons cmod (reverse acc))
+    (let ((res (xa-be-x64-compile-fn-td-nogc (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td nogc)))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let ((pl (cdr res)))
+          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td nogc
+            (cons (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)) acc)))))))
+;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
-  (if (null funcs)
-    (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-td (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((pl (cdr res))
-               (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
-               (ncmod (xa-cmod-upd (nth 1 pl) :code nil)))
-          (xa-obj-x64-compile-fns-td (cdr funcs) fn-lbl-map data-map ncmod ra-tgt td (cons ir acc)))))))
+  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td (xa-be-x64-compute-nogc-fns funcs) acc))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 (def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)
