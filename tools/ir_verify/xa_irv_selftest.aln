@@ -1038,7 +1038,7 @@
     (cons "air-mir-neg-o2r35-h1-lrip-xa-table" "xfn_o2r35_607@4: forbidden lea-rip of a label outside the user code and static data namespaces: xa_exports_table")
     (cons "air-mir-neg-o2r35-h1-callr-sa-main-tc" "xfn_o2r35_608@4: forbidden lea-rip of a label outside the user code and static data namespaces: rt_sa_main_tc")))
 
-;; Expected rejection reasons 06, entries 623-686 of xav-air-neg-expected, in original suite order.
+;; Expected rejection reasons 06, entries 623-696 of xav-air-neg-expected, in original suite order.
 (def- xav-air-neg-expected-group-06 () -> xai-str-pair-list
   (list
     (cons "air-mir-neg-o2r35-h1-callr-xstr" "xfn_o2r35_609@5: forbidden indirect call-r to local code label")
@@ -1104,7 +1104,17 @@
     (cons "air-mir-neg-o2r37-l2-quad-sa-main-tc" "xfn_o2r37_669@6: quad-label data word names a non-entry code label or forbidden runtime label: rt_sa_main_tc")
     (cons "air-mir-neg-o2r37-l2-quad-value-slot" "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0")
     (cons "air-mir-neg-o2r37-l2-quad-acr-global" "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global")
-    (cons "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")))
+    (cons "air-mir-neg-o2r37-l2-quad-undefined-numeric" "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999")
+    (cons "air-mir-neg-adr-shr3-shl3-imul1-rbp" "xfn_n3r49_673@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-shl3-rbp" "xfn_n3r49_674@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-shl3-guard-rbp" "xfn_n3r49_675@13: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-imul8-tcbase" "xfn_n3r49_676@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-shr3-imulrri8-rbp" "xfn_n3r49_677@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-rbp" "xfn_n3r49_678@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-retaddr" "xfn_n3r49_679@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-andri-fresh-ptr" "xfn_n3r49_680@10: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-sub-neg-shr-shl-rbp" "xfn_n3r49_681@14: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-push-pop-r12" "xfn_n3r49_682@13: R1 violation: raw unboxed value in callee-saved GC root reg")))
 
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.

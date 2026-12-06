@@ -42,7 +42,7 @@
 
   ;; Unchecked view of x at another static type; callers test the runtime type first.
   (def- (narrow a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; x as a string, or Err for any other value.
   (def- (text a) ((x a)) -> (res/Result str str)

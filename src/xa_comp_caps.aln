@@ -4215,6 +4215,10 @@
          (tl (car (cdr sp)))
          (proper (xa-rstl-tail-proper-p tl rmap)))
     (cond
+      ((and proper (pairp tl) (symbolp (car tl))
+            (not (equal (string-downcase (str (car tl))) "quote"))
+            (>= (+ n (xa-list-len (cdr tl))) k))
+       (xa-rstl-mk-call shape (xa-append-fast lead (cdr tl)) k))
       ((< n k) (xa-rstl-apply-narrow shape lead (- k n) tl proper))
       (proper (xa-rstl-apply-wide shape lead k tl))
       (t
