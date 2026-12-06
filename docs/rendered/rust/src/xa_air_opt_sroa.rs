@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -31,9 +31,14 @@ pub fn xa_air_sroa_vname(op: Val) -> Val {
     }
 }
 
-/// Integer payload of an `(imm-i k)` operand, or nil.
+/// Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
+/// folding never feeds a BigInt to the `fx*` ops).
 pub fn xa_air_sroa_imm_int(op: Val) -> Val {
-    if (pairp(op) && al_eq(head(op), sym("imm-i")) && numberp(nth(1, op)) && (!(f64p(nth(1, op))))) {
+    if (pairp(op) &&
+        al_eq(head(op), sym("imm-i")) &&
+        numberp(nth(1, op)) &&
+        (!(f64p(nth(1, op)))) &&
+        al_truthy(&(xa_air_l_fixnum_fits(nth(1, op))))) {
         nth(1, op)
     } else {
         None
@@ -630,10 +635,10 @@ pub fn xa_air_sroa_ci_of(op: Val, ci: Val) -> Val {
 pub fn xa_air_sroa_cv_of(op: Val, cv: Val) -> Val {
     let tag = (if pairp(op) { head(op) } else { None });
     if al_eq(tag, sym("imm-i")) {
-        if ((!xa_air_sroa_imm_int(op).is_none()) && al_truthy(&(xa_air_l_fixnum_fits(nth(1, op))))) {
-            cons(sym("i"), nth(1, op))
-        } else {
+        if xa_air_sroa_imm_int(op).is_none() {
             None
+        } else {
+            cons(sym("i"), nth(1, op))
         }
     } else if al_eq(tag, sym("imm-sym")) {
         cons(sym("s"), (nth(1, op)).to_string())
@@ -763,7 +768,7 @@ pub fn xa_air_sroa_field_op(r: Val, op: Val, args: Val, ci: Val, cv: Val) -> Val
         } else {
             xa_air_sroa_r_slots(r).get(al_wrap((11 + al_wrap((k * 8)))))
         };
-        if pairp(s) {
+        if (pairp(s) && (head(s) == "val")) {
             tail(s)
         } else {
             None
@@ -790,7 +795,7 @@ pub fn xa_air_sroa_hdr_load_p(r: Val, args: Val) -> Val {
 /// Vector length of an active vector root, from its length slot, or nil.
 pub fn xa_air_sroa_vec_len(r: Val) -> Val {
     let s = xa_air_sroa_r_slots(r).get(3);
-    if ((xa_air_sroa_r_kind(r) == "vec") && pairp(s)) {
+    if ((xa_air_sroa_r_kind(r) == "vec") && pairp(s) && (head(s) == "i64")) {
         xa_air_sroa_imm_int(tail(s))
     } else {
         None
@@ -975,14 +980,38 @@ pub fn xa_air_sroa_reach(work: Val, blocks: Val, blkidx: Val, cb: Val, seen: Val
     }
 }
 
-/// Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`.
+/// Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
+/// a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
 pub fn xa_air_sroa_alias_args(args: Val, j: Val, ctx: Val, good: Val, acc: Val) -> Val {
     if args.is_none() {
         acc
     } else {
-        let nm = xa_air_sroa_vname(head(args));
+        let op = head(args);
+        let tag = (if pairp(op) { head(op) } else { None });
+        let nm = xa_air_sroa_vname(op);
         let rn = (if nm.is_none() { None } else { (nth(1, ctx)).get(nm) });
-        xa_air_sroa_alias_args(tail(args), al_wrap((j + 1)), ctx, good, (if ((!rn.is_none()) && good.contains_key(rn)) { cons(cons(j, rn), acc) } else { acc }))
+        xa_air_sroa_alias_args(tail(args), al_wrap((j + 1)), ctx, good, (if (al_eq(tag, sym("blk-ref")) || al_eq(tag, sym("sw-arm"))) { xa_air_sroa_alias_nested(vec![op], ctx, good, acc) } else { (if ((!rn.is_none()) && good.contains_key(rn)) { cons(cons(j, rn), acc) } else { acc }) }))
+    }
+}
+
+/// Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+pub fn xa_air_sroa_alias_nested(ops: Val, ctx: Val, good: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        acc
+    } else {
+        let op = head(ops);
+        let tag = (if pairp(op) { head(op) } else { None });
+        let nm = xa_air_sroa_vname(op);
+        let rn = (if nm.is_none() { None } else { (nth(1, ctx)).get(nm) });
+        if al_eq(tag, sym("blk-ref")) {
+            xa_air_sroa_alias_nested(xa_append_fast(nth(2, op), tail(ops)), ctx, good, acc)
+        } else if al_eq(tag, sym("sw-arm")) {
+            xa_air_sroa_alias_nested(cons(nth(2, op), tail(ops)), ctx, good, acc)
+        } else if ((!rn.is_none()) && good.contains_key(rn)) {
+            xa_air_sroa_alias_nested(tail(ops), ctx, good, cons(cons(-1, rn), acc))
+        } else {
+            xa_air_sroa_alias_nested(tail(ops), ctx, good, acc)
+        }
     }
 }
 
@@ -1005,7 +1034,9 @@ pub fn xa_air_sroa_use_action(r: Val, rn: Val, pos: Val, ins: Val, cs: Val, alia
     let src = xa_air_inst_src(ins);
     let ci = nth(0, cs);
     let cv = nth(1, cs);
-    if (!(pairp(dsts) && tail(dsts).is_none())) {
+    if (pos < 0) {
+        None
+    } else if (!(pairp(dsts) && tail(dsts).is_none())) {
         None
     } else if (((op == "h.refine") || (op == "h.check")) &&
         (!(alias.get(xa_air_v_dst_name(head(dsts))) == rn))) {
@@ -1589,7 +1620,13 @@ pub fn xa_air_sroa_st_src_a() -> Val {
 /// Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
 /// (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
 pub fn xa_air_sroa_st_src_b() -> Val {
-    concat("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n", "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n", "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n", "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n", "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n", "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n", "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n", "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n", "    (block n ()\n      (ret b)))\n", "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n", "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n", "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n", "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n", "    (block bad ()\n      (ret v))))\n")
+    concat("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n", "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n", "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n", "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n", "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n", "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n", "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n", "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n", "    (block n ()\n      (ret b)))\n", "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n", "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n", "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n", "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n", "    (block bad ()\n      (ret v)))\n")
+}
+
+/// Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
+/// is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
+pub fn xa_air_sroa_st_src_c() -> Val {
+    concat("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n", "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n", "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n", "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n", "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n", "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n", "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n", "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n", "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n", "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n", "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n")
 }
 
 /// Number of instructions with opcode `op` over all blocks of a function.
@@ -1648,7 +1685,7 @@ pub fn xa_air_sroa_st_map(fns: Val, acc: Val) -> Val {
 /// function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 /// the failing check names.
 pub fn xa_air_sroa_selftest() -> Val {
-    let pr = xa_air_parse_str(concat("(air-module st_sroa\n", concat(xa_air_sroa_st_src_a(), xa_air_sroa_st_src_b())));
+    let pr = xa_air_parse_str(concat("(air-module st_sroa\n", concat(xa_air_sroa_st_src_a(), concat(xa_air_sroa_st_src_b(), xa_air_sroa_st_src_c()))));
     if al_truthy(&(xa_air_err_p(pr))) {
         vec![concat("sroa-parse: ", tail(pr).to_string())]
     } else {
@@ -1694,7 +1731,24 @@ pub fn xa_air_sroa_selftest() -> Val {
                     "sroa-merged-pairs-kept"
                 ),
                 xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "sroa_eq", "h.cons") == 1), "sroa-identity-kept"),
-                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "sroa_vec", "h.vec.new") == 0), "sroa-tuple-replaced")
+                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "sroa_vec", "h.vec.new") == 0), "sroa-tuple-replaced"),
+                xa_air_opt_licm_st_check((xa_air_sroa_st_n(m, "sroa_case", "h.cons") == 1), "sroa-hcase-arg-kept"),
+                xa_air_opt_licm_st_check(
+                    if (xa_air_sroa_st_n(m, "sroa_big", "l.alloc") == 0) {
+                        if (xa_air_sroa_st_n(m, "sroa_big", "l.eq") == 1) {
+                            if al_truthy(&(xa_air_sroa_st_blk_p(m, "sroa_big", "y"))) {
+                                xa_air_sroa_st_blk_p(m, "sroa_big", "n")
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    },
+                    "sroa-big-imm-not-folded"
+                )
             ],
             None
         )

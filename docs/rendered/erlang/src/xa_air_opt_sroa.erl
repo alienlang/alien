@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_sroa_key/2, xa_air_sroa_vname/1, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_pow2/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_int_in_p/2, xa_air_sroa_subst_ops/4, xa_air_sroa_subst_blk_ref/3, xa_air_sroa_drop_args/5, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/5, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_all_good/2, xa_air_sroa_round/1, xa_air_sroa_fn_loop/2, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_n_insts/4, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_sroa_st_src_a/0, xa_air_sroa_st_src_b/0, xa_air_sroa_st_count/5, xa_air_sroa_st_count_insts/5, xa_air_sroa_st_n/3, xa_air_sroa_st_blk_p/3, xa_air_sroa_st_map/2, xa_air_sroa_selftest/0]).
+-export([xa_air_sroa_key/2, xa_air_sroa_vname/1, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_pow2/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_int_in_p/2, xa_air_sroa_subst_ops/4, xa_air_sroa_subst_blk_ref/3, xa_air_sroa_drop_args/5, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/5, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_all_good/2, xa_air_sroa_round/1, xa_air_sroa_fn_loop/2, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_n_insts/4, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_sroa_st_src_a/0, xa_air_sroa_st_src_b/0, xa_air_sroa_st_src_c/0, xa_air_sroa_st_count/5, xa_air_sroa_st_count_insts/5, xa_air_sroa_st_n/3, xa_air_sroa_st_blk_p/3, xa_air_sroa_st_map/2, xa_air_sroa_selftest/0]).
 
 %% Integer key of instruction `i` of block `b` in the per-function action maps.
 xa_air_sroa_key(B, I) ->
@@ -13,12 +13,14 @@ xa_air_sroa_vname(Op) ->
         false -> nil
     end.
 
-%% Integer payload of an `(imm-i k)` operand, or nil.
+%% Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
+%% folding never feeds a BigInt to the `fx*` ops).
 xa_air_sroa_imm_int(Op) ->
     case ((is_list(Op) andalso Op =/= []) andalso
         (al_car(Op) =:= 'imm-i') andalso
         is_number(al_nth(1, Op)) andalso
-        (not is_float(al_nth(1, Op)))) of
+        (not is_float(al_nth(1, Op))) andalso
+        al_truthy(xa_air_l_fixnum_fits(al_nth(1, Op)))) of
         true -> al_nth(1, Op);
         false -> nil
     end.
@@ -721,9 +723,9 @@ xa_air_sroa_cv_of(Op, Cv) ->
         false -> nil
     end,
     case (Tag =:= 'imm-i') of
-        true -> case ((not al_null(xa_air_sroa_imm_int(Op))) andalso al_truthy(xa_air_l_fixnum_fits(al_nth(1, Op)))) of
-            true -> al_cons(i, al_nth(1, Op));
-            false -> nil
+        true -> case al_null(xa_air_sroa_imm_int(Op)) of
+            true -> nil;
+            false -> al_cons(i, al_nth(1, Op))
         end;
         false -> case (Tag =:= 'imm-sym') of
             true -> al_cons(s, al_str(al_nth(1, Op)));
@@ -872,7 +874,7 @@ xa_air_sroa_field_op(R, Op, Args, Ci, Cv) ->
                         true -> nil;
                         false -> maps:get(al_wrap((11 + al_wrap((K * 8)))), xa_air_sroa_r_slots(R), nil)
                     end,
-                    case (is_list(S_1) andalso S_1 =/= []) of
+                    case ((is_list(S_1) andalso S_1 =/= []) andalso (al_car(S_1) =:= "val")) of
                         true -> al_cdr(S_1);
                         false -> nil
                     end;
@@ -892,7 +894,9 @@ xa_air_sroa_hdr_load_p(R, Args) ->
 %% Vector length of an active vector root, from its length slot, or nil.
 xa_air_sroa_vec_len(R) ->
     S = maps:get(3, xa_air_sroa_r_slots(R), nil),
-    case ((xa_air_sroa_r_kind(R) =:= "vec") andalso (is_list(S) andalso S =/= [])) of
+    case ((xa_air_sroa_r_kind(R) =:= "vec") andalso
+        (is_list(S) andalso S =/= []) andalso
+        (al_car(S) =:= "i64")) of
         true -> xa_air_sroa_imm_int(al_cdr(S));
         false -> nil
     end.
@@ -1117,12 +1121,18 @@ xa_air_sroa_reach(Work, Blocks, Blkidx, Cb, Seen) ->
             end
     end.
 
-%% Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`.
+%% Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
+%% a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
 xa_air_sroa_alias_args(Args, J, Ctx, Good, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Acc;
         false ->
-            Nm = xa_air_sroa_vname(al_car(Args)),
+            Op = al_car(Args),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            Nm = xa_air_sroa_vname(Op),
             Rn = case (Nm =:= nil orelse Nm =:= []) of
                 true -> nil;
                 false -> maps:get(Nm, al_nth(1, Ctx), nil)
@@ -1132,11 +1142,41 @@ xa_air_sroa_alias_args(Args, J, Ctx, Good, Acc) ->
                 al_wrap((J + 1)),
                 Ctx,
                 Good,
-                case ((not (Rn =:= nil orelse Rn =:= [])) andalso maps:is_key(Rn, Good)) of
-                    true -> al_cons(al_cons(J, Rn), Acc);
-                    false -> Acc
+                case ((Tag =:= 'blk-ref') orelse (Tag =:= 'sw-arm')) of
+                    true -> xa_air_sroa_alias_nested([Op], Ctx, Good, Acc);
+                    false -> case ((not (Rn =:= nil orelse Rn =:= [])) andalso maps:is_key(Rn, Good)) of
+                        true -> al_cons(al_cons(J, Rn), Acc);
+                        false -> Acc
+                    end
                 end
             )
+    end.
+
+%% Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+xa_air_sroa_alias_nested(Ops, Ctx, Good, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            Op = al_car(Ops),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            Nm = xa_air_sroa_vname(Op),
+            Rn = case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false -> maps:get(Nm, al_nth(1, Ctx), nil)
+            end,
+            case (Tag =:= 'blk-ref') of
+                true -> xa_air_sroa_alias_nested(xa_append_fast(al_nth(2, Op), al_cdr(Ops)), Ctx, Good, Acc);
+                false -> case (Tag =:= 'sw-arm') of
+                    true -> xa_air_sroa_alias_nested(al_cons(al_nth(2, Op), al_cdr(Ops)), Ctx, Good, Acc);
+                    false -> case ((not (Rn =:= nil orelse Rn =:= [])) andalso maps:is_key(Rn, Good)) of
+                        true -> xa_air_sroa_alias_nested(al_cdr(Ops), Ctx, Good, al_cons(al_cons(-1, Rn), Acc));
+                        false -> xa_air_sroa_alias_nested(al_cdr(Ops), Ctx, Good, Acc)
+                    end
+                end
+            end
     end.
 
 %% Marks every root of a `(pos . root)` list bad.
@@ -1156,48 +1196,51 @@ xa_air_sroa_use_action(R, Rn, Pos, Ins, Cs, Alias) ->
     Src = xa_air_inst_src(Ins),
     Ci = al_nth(0, Cs),
     Cv = al_nth(1, Cs),
-    case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
+    case (Pos < 0) of
         true -> nil;
-        false -> case (((Op =:= "h.refine") orelse (Op =:= "h.check")) andalso
-            (not (maps:get(xa_air_v_dst_name(al_car(Dsts)), Alias, nil) =:= Rn))) of
+        false -> case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
             true -> nil;
-            false -> case ((Op =:= "h.refine") andalso
-                (Pos =:= 0) andalso
-                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-fact')) of
-                true -> case (xa_air_sroa_fact_test(R, al_nth(1, al_nth(1, Args))) =:= yes) of
-                    true -> del;
-                    false -> nil
-                end;
-                false -> case ((Op =:= "h.check") andalso (Pos =:= 1) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-kind')) of
-                    true -> case (xa_air_sroa_kind_test(R, al_str(al_nth(1, al_car(Args)))) =:= yes) of
+            false -> case (((Op =:= "h.refine") orelse (Op =:= "h.check")) andalso
+                (not (maps:get(xa_air_v_dst_name(al_car(Dsts)), Alias, nil) =:= Rn))) of
+                true -> nil;
+                false -> case ((Op =:= "h.refine") andalso
+                    (Pos =:= 0) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-fact')) of
+                    true -> case (xa_air_sroa_fact_test(R, al_nth(1, al_nth(1, Args))) =:= yes) of
                         true -> del;
                         false -> nil
                     end;
-                    false -> case ((Op =:= "h.is") andalso (Pos =:= 1) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-kind')) of
-                        true -> K = xa_air_sroa_kind_test(R, al_str(al_nth(1, al_car(Args)))),
-                        case (K =:= nil orelse K =:= []) of
-                            true -> nil;
-                            false -> [rep, xa_air_opt_h_b1_fold_inst(Dsts, Src, nil, (K =:= yes))]
+                    false -> case ((Op =:= "h.check") andalso (Pos =:= 1) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-kind')) of
+                        true -> case (xa_air_sroa_kind_test(R, al_str(al_nth(1, al_car(Args)))) =:= yes) of
+                            true -> del;
+                            false -> nil
                         end;
-                        false -> case ((Op =:= "h.null?") andalso (Pos =:= 0)) of
-                            true -> [rep, xa_air_opt_h_b1_fold_inst(Dsts, Src, nil, nil)];
-                            false -> case ((Op =:= "l.load") andalso (Pos =:= 1) andalso al_truthy(xa_air_sroa_hdr_load_p(R, Args))) of
-                                true -> [rep, xa_air_mk_inst(Dsts, "l.add", [['imm-i', xa_air_sroa_r_hdr(R)], ['imm-i', 0]], nil, Src, nil)];
-                                false -> case ((Op =:= "h.vec.len") andalso (Pos =:= 0) andalso (not al_null(xa_air_sroa_vec_len(R)))) of
-                                    true -> C = ['imm-i', xa_air_sroa_vec_len(R)],
-                                    [rep, xa_air_mk_inst(Dsts, "h.const", [C], ["fix"], Src, nil)];
-                                    false -> case (((Op =:= "l.load") andalso (Pos =:= 1)) orelse
-                                        ((Pos =:= 0) andalso ((Op =:= "h.car") orelse (Op =:= "h.cdr") orelse (Op =:= "h.vec.ref")))) of
-                                        true -> F = xa_air_sroa_field_op(R, Op, Args, Ci, Cv),
-                                        Ty = case (Op =:= "l.load") of
-                                            true -> xa_air_sroa_imm_type(al_nth(0, Args));
-                                            false -> "val"
-                                        end,
-                                        case (F =:= nil orelse F =:= []) of
-                                            true -> nil;
-                                            false -> [val, xa_air_v_dst_name(al_car(Dsts)), Ty, F]
-                                        end;
-                                        false -> nil
+                        false -> case ((Op =:= "h.is") andalso (Pos =:= 1) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-kind')) of
+                            true -> K = xa_air_sroa_kind_test(R, al_str(al_nth(1, al_car(Args)))),
+                            case (K =:= nil orelse K =:= []) of
+                                true -> nil;
+                                false -> [rep, xa_air_opt_h_b1_fold_inst(Dsts, Src, nil, (K =:= yes))]
+                            end;
+                            false -> case ((Op =:= "h.null?") andalso (Pos =:= 0)) of
+                                true -> [rep, xa_air_opt_h_b1_fold_inst(Dsts, Src, nil, nil)];
+                                false -> case ((Op =:= "l.load") andalso (Pos =:= 1) andalso al_truthy(xa_air_sroa_hdr_load_p(R, Args))) of
+                                    true -> [rep, xa_air_mk_inst(Dsts, "l.add", [['imm-i', xa_air_sroa_r_hdr(R)], ['imm-i', 0]], nil, Src, nil)];
+                                    false -> case ((Op =:= "h.vec.len") andalso (Pos =:= 0) andalso (not al_null(xa_air_sroa_vec_len(R)))) of
+                                        true -> C = ['imm-i', xa_air_sroa_vec_len(R)],
+                                        [rep, xa_air_mk_inst(Dsts, "h.const", [C], ["fix"], Src, nil)];
+                                        false -> case (((Op =:= "l.load") andalso (Pos =:= 1)) orelse
+                                            ((Pos =:= 0) andalso ((Op =:= "h.car") orelse (Op =:= "h.cdr") orelse (Op =:= "h.vec.ref")))) of
+                                            true -> F = xa_air_sroa_field_op(R, Op, Args, Ci, Cv),
+                                            Ty = case (Op =:= "l.load") of
+                                                true -> xa_air_sroa_imm_type(al_nth(0, Args));
+                                                false -> "val"
+                                            end,
+                                            case (F =:= nil orelse F =:= []) of
+                                                true -> nil;
+                                                false -> [val, xa_air_v_dst_name(al_car(Dsts)), Ty, F]
+                                            end;
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -1837,7 +1880,12 @@ xa_air_sroa_st_src_a() ->
 %% Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
 %% (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
 xa_air_sroa_st_src_b() ->
-    ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" ++ "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" ++ "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" ++ "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" ++ "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" ++ "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" ++ "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" ++ "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" ++ "    (block n ()\n      (ret b)))\n" ++ "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" ++ "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" ++ "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" ++ "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" ++ "    (block bad ()\n      (ret v))))\n").
+    ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" ++ "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" ++ "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" ++ "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" ++ "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" ++ "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" ++ "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" ++ "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" ++ "    (block n ()\n      (ret b)))\n" ++ "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" ++ "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" ++ "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" ++ "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" ++ "    (block bad ()\n      (ret v)))\n").
+
+%% Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
+%% is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
+xa_air_sroa_st_src_c() ->
+    ("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n" ++ "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n" ++ "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n" ++ "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" ++ "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n" ++ "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" ++ "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n" ++ "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n" ++ "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n" ++ "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n" ++ "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n").
 
 %% Number of instructions with opcode `op` over all blocks of a function.
 xa_air_sroa_st_count(Blocks, B, Nb, Op, Acc) ->
@@ -1898,7 +1946,7 @@ xa_air_sroa_st_map(Fns, Acc) ->
 %% function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 %% the failing check names.
 xa_air_sroa_selftest() ->
-    Pr = xa_air_parse_str(("(air-module st_sroa\n" ++ (xa_air_sroa_st_src_a() ++ xa_air_sroa_st_src_b()))),
+    Pr = xa_air_parse_str(("(air-module st_sroa\n" ++ (xa_air_sroa_st_src_a() ++ (xa_air_sroa_st_src_b() ++ xa_air_sroa_st_src_c())))),
     case al_truthy(xa_air_err_p(Pr)) of
         true -> [("sroa-parse: " ++ al_str(al_cdr(Pr)))];
         false ->
@@ -1947,6 +1995,23 @@ xa_air_sroa_selftest() ->
                     xa_air_opt_licm_st_check(
                         (xa_air_sroa_st_n(M, "sroa_vec", "h.vec.new") =:= 0),
                         "sroa-tuple-replaced"
+                    ),
+                    xa_air_opt_licm_st_check((xa_air_sroa_st_n(M, "sroa_case", "h.cons") =:= 1), "sroa-hcase-arg-kept"),
+                    xa_air_opt_licm_st_check(
+                        case (xa_air_sroa_st_n(M, "sroa_big", "l.alloc") =:= 0) of
+                            true ->
+                                case (xa_air_sroa_st_n(M, "sroa_big", "l.eq") =:= 1) of
+                                    true ->
+                                        case al_truthy(xa_air_sroa_st_blk_p(M, "sroa_big", "y")) of
+                                            true ->
+                                                xa_air_sroa_st_blk_p(M, "sroa_big", "n");
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        "sroa-big-imm-not-folded"
                     )
                 ],
                 nil

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -48,9 +48,14 @@ def xa_air_sroa_vname(op):
     else:
         return None
 
-# Integer payload of an `(imm-i k)` operand, or nil.
+# Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
+# folding never feeds a BigInt to the `fx*` ops).
 def xa_air_sroa_imm_int(op):
-    if (pairp(op) and al_eq(head(op), sym("imm-i")) and numberp(nth(1, op)) and (not f64p(nth(1, op)))):
+    if (pairp(op) and
+        al_eq(head(op), sym("imm-i")) and
+        numberp(nth(1, op)) and
+        (not f64p(nth(1, op))) and
+        al_truthy(xa_air_l_fixnum_fits(nth(1, op)))):
         return nth(1, op)
     else:
         return None
@@ -556,10 +561,10 @@ def xa_air_sroa_ci_of(op, ci):
 def xa_air_sroa_cv_of(op, cv):
     tag = (head(op) if pairp(op) else None)
     if al_eq(tag, sym("imm-i")):
-        if ((not (xa_air_sroa_imm_int(op) is None)) and al_truthy(xa_air_l_fixnum_fits(nth(1, op)))):
-            return cons(sym("i"), nth(1, op))
-        else:
+        if (xa_air_sroa_imm_int(op) is None):
             return None
+        else:
+            return cons(sym("i"), nth(1, op))
     elif al_eq(tag, sym("imm-sym")):
         return cons(sym("s"), str(nth(1, op)))
     elif al_eq(tag, sym("var")):
@@ -672,7 +677,7 @@ def xa_air_sroa_field_op(r, op, args, ci, cv):
             if ((k is None) or (k < 0))
             else xa_air_sroa_r_slots(r).get(al_wrap((11 + al_wrap((k * 8)))))
         )
-        if pairp(s):
+        if (pairp(s) and al_equal(head(s), "val")):
             return tail(s)
         else:
             return None
@@ -695,7 +700,7 @@ def xa_air_sroa_hdr_load_p(r, args):
 # Vector length of an active vector root, from its length slot, or nil.
 def xa_air_sroa_vec_len(r):
     s = xa_air_sroa_r_slots(r).get(3)
-    if (al_equal(xa_air_sroa_r_kind(r), "vec") and pairp(s)):
+    if (al_equal(xa_air_sroa_r_kind(r), "vec") and pairp(s) and al_equal(head(s), "i64")):
         return xa_air_sroa_imm_int(tail(s))
     else:
         return None
@@ -846,14 +851,35 @@ def xa_air_sroa_reach(work, blocks, blkidx, cb, seen):
             else:
                 return xa_air_sroa_reach(xa_append_fast(xa_air_sroa_succ_names(al_vec_ref(blocks, bi), cb), tail(work)), blocks, blkidx, cb, map_put(seen, nm, True))
 
-# Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`.
+# Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
+# a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
 def xa_air_sroa_alias_args(args, j, ctx, good, acc):
     if (args is None):
         return acc
     else:
-        nm = xa_air_sroa_vname(head(args))
+        op = head(args)
+        tag = (head(op) if pairp(op) else None)
+        nm = xa_air_sroa_vname(op)
         rn = (None if (nm is None) else (nth(1, ctx)).get(nm))
-        return xa_air_sroa_alias_args(tail(args), al_wrap((j + 1)), ctx, good, (cons(cons(j, rn), acc) if ((not (rn is None)) and (rn in good)) else acc))
+        return xa_air_sroa_alias_args(tail(args), al_wrap((j + 1)), ctx, good, (xa_air_sroa_alias_nested([op], ctx, good, acc) if (al_eq(tag, sym("blk-ref")) or al_eq(tag, sym("sw-arm"))) else (cons(cons(j, rn), acc) if ((not (rn is None)) and (rn in good)) else acc)))
+
+# Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+def xa_air_sroa_alias_nested(ops, ctx, good, acc):
+    if (ops is None):
+        return acc
+    else:
+        op = head(ops)
+        tag = (head(op) if pairp(op) else None)
+        nm = xa_air_sroa_vname(op)
+        rn = (None if (nm is None) else (nth(1, ctx)).get(nm))
+        if al_eq(tag, sym("blk-ref")):
+            return xa_air_sroa_alias_nested(xa_append_fast(nth(2, op), tail(ops)), ctx, good, acc)
+        elif al_eq(tag, sym("sw-arm")):
+            return xa_air_sroa_alias_nested(cons(nth(2, op), tail(ops)), ctx, good, acc)
+        elif ((not (rn is None)) and (rn in good)):
+            return xa_air_sroa_alias_nested(tail(ops), ctx, good, cons(cons(-1, rn), acc))
+        else:
+            return xa_air_sroa_alias_nested(tail(ops), ctx, good, acc)
 
 # Marks every root of a `(pos . root)` list bad.
 def xa_air_sroa_mark_bad(hits, bad):
@@ -872,7 +898,9 @@ def xa_air_sroa_use_action(r, rn, pos, ins, cs, alias):
     src = xa_air_inst_src(ins)
     ci = nth(0, cs)
     cv = nth(1, cs)
-    if (not (pairp(dsts) and (tail(dsts) is None))):
+    if (pos < 0):
+        return None
+    elif (not (pairp(dsts) and (tail(dsts) is None))):
         return None
     elif ((al_equal(op, "h.refine") or al_equal(op, "h.check")) and
         (not al_equal(alias.get(xa_air_v_dst_name(head(dsts))), rn))):
@@ -1382,7 +1410,12 @@ def xa_air_sroa_st_src_a():
 # Self-test fixture functions, part 2: a pair forwarded through a block parameter (replaced), two pairs merged at a join
 # (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
 def xa_air_sroa_st_src_b():
-    return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v))))\n")
+    return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v)))\n")
+
+# Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
+# is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
+def xa_air_sroa_st_src_c():
+    return ("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n" + "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n" + "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n" + "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n" + "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" + "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n" + "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n" + "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n" + "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n" + "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n")
 
 # Number of instructions with opcode `op` over all blocks of a function.
 def xa_air_sroa_st_count(blocks, b, nb, op, acc):
@@ -1427,7 +1460,7 @@ def xa_air_sroa_st_map(fns, acc):
 # function without `loop-opt` is untouched, and the rewritten module passes the AIR verifier. Returns nil on success or
 # the failing check names.
 def xa_air_sroa_selftest():
-    pr = xa_air_parse_str(("(air-module st_sroa\n" + (xa_air_sroa_st_src_a() + xa_air_sroa_st_src_b())))
+    pr = xa_air_parse_str(("(air-module st_sroa\n" + (xa_air_sroa_st_src_a() + (xa_air_sroa_st_src_b() + xa_air_sroa_st_src_c()))))
     if al_truthy(xa_air_err_p(pr)):
         return [("sroa-parse: " + str(tail(pr)))]
     else:
@@ -1491,6 +1524,26 @@ def xa_air_sroa_selftest():
                 xa_air_opt_licm_st_check(
                     al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_vec", "h.vec.new"), 0)),
                     "sroa-tuple-replaced"
+                ),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_sroa_st_n(m, "sroa_case", "h.cons"), 1)),
+                    "sroa-hcase-arg-kept"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        (
+                            (
+                                xa_air_sroa_st_blk_p(m, "sroa_big", "n")
+                                if al_truthy(xa_air_sroa_st_blk_p(m, "sroa_big", "y"))
+                                else None
+                            )
+                            if al_num_eq(xa_air_sroa_st_n(m, "sroa_big", "l.eq"), 1)
+                            else None
+                        )
+                        if al_num_eq(xa_air_sroa_st_n(m, "sroa_big", "l.alloc"), 0)
+                        else None
+                    ),
+                    "sroa-big-imm-not-folded"
                 )
             ],
             None
