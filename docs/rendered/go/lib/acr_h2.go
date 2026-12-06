@@ -1753,7 +1753,7 @@ func h2SrvWorkerLoop(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd]
 				sid,
 				makeReqMap(method, path, scheme, authority, headers, trailers, body),
 			)
-			if alTruthy(srvWorkerVerdict(coord, alWrap((sysTimeNs() + 10000000000)))) {
+			if alTruthy(srvWorkerVerdict(coord, -10000)) {
 				return h2SrvWorkerLoop(handler, writer, coord, nil)
 			} else {
 				return alSym("stopped")

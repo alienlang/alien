@@ -2993,7 +2993,7 @@ xa_acr_dio_dispatch_ring_and_streams() ->
                     [
                         'let*',
                         [
-                            [now, i64, [call, "rt_w1s_now_ns"]],
+                            [now, i64, [call, "rt_acr_now_ns"]],
                             [
                                 slice_dl,
                                 i64,
@@ -3005,7 +3005,7 @@ xa_acr_dio_dispatch_ring_and_streams() ->
                         ['if', ['!=', wst, 0], [break]],
                         [
                             'let',
-                            [[now2, i64, [call, "rt_w1s_now_ns"]]],
+                            [[now2, i64, [call, "rt_acr_now_ns"]]],
                             ['if', ['or', ['<', now2, 0], ['>=', now2, arg1]], [break]]
                         ],
                         ['if', ['!=', [call, "rt_acr_dio_cancelled", job], 0], [break]],

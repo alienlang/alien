@@ -998,7 +998,7 @@
     (recv-match
       ((H2WkRun sid method path scheme authority headers trailers body)
        (srv-worker-run handler writer coord sid (make-req-map method path scheme authority headers trailers body))
-       (if (srv-worker-verdict coord (fx+ (sys-time-ns) 10000000000))
+       (if (srv-worker-verdict coord -10000)
          (h2-srv-worker-loop handler writer coord nil)
          'stopped))
       ((H2WkStop) 'stopped)

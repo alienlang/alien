@@ -610,7 +610,7 @@ function xaAcrReactorUnixReadRoutines(): unknown {
               [sym(">="), sym("tmo_ms"), 0n],
               [
                 sym("let"),
-                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                 [
                   sym("if"),
                   [sym("<"), sym("now"), 0n],
@@ -677,7 +677,7 @@ function xaAcrReactorUnixReadRoutines(): unknown {
                     [sym(">="), sym("deadline"), 0n],
                     [
                       sym("let"),
-                      [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                      [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                       [
                         sym("if"),
                         [sym("<="), sym("left"), 0n],
@@ -713,7 +713,7 @@ function xaAcrReactorUnixReadRoutines(): unknown {
                           [sym(">="), sym("deadline"), 0n],
                           [
                             sym("let"),
-                            [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                            [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                             [
                               sym("if"),
                               [sym("<="), sym("left"), 0n],
@@ -818,7 +818,7 @@ function xaAcrReactorUnixReadRoutines(): unknown {
                                   [
                                     sym("and"),
                                     [sym(">="), sym("deadline"), 0n],
-                                    [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0n]
+                                    [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]], 0n]
                                   ],
                                   [sym("progn"), [sym("set!"), sym("c_err"), 1n], [sym("break")]]
                                 ],
@@ -836,7 +836,7 @@ function xaAcrReactorUnixReadRoutines(): unknown {
                                   [sym(">="), sym("deadline"), 0n],
                                   [
                                     sym("let"),
-                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                                     [
                                       sym("if"),
                                       [sym("<="), sym("left"), 0n],
@@ -1029,7 +1029,7 @@ function xaAcrReactorUnixWriteRoutines(): unknown {
               [sym(">="), sym("tmo_ms"), 0n],
               [
                 sym("let"),
-                [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                 [
                   sym("if"),
                   [sym("<"), sym("now"), 0n],
@@ -1067,7 +1067,7 @@ function xaAcrReactorUnixWriteRoutines(): unknown {
                   [sym(">="), sym("deadline"), 0n],
                   [
                     sym("if"),
-                    [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]], 0n],
+                    [sym("<="), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]], 0n],
                     [sym("progn"), [sym("set!"), sym("ok"), 0n], [sym("break")]]
                   ]
                 ],
@@ -1106,7 +1106,7 @@ function xaAcrReactorUnixWriteRoutines(): unknown {
                         [sym(">="), sym("deadline"), 0n],
                         [
                           sym("let"),
-                          [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                          [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                           [
                             sym("if"),
                             [sym("<="), sym("left"), 0n],
@@ -1773,7 +1773,7 @@ function xaAcrReactorTcpRefRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
         [sym("if"), [sym("<"), sym("now"), 0n], [sym("ret"), -1n, -1n]],
         [
           sym("let"),
@@ -1953,7 +1953,7 @@ function xaAcrReactorTcpListenRoutines(): unknown {
               [sym(">"), sym("tmo_ms"), 0n],
               [
                 sym("let"),
-                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_w1s_now_ns"]]]],
+                [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
                 [sym("if"), [sym("<="), sym("left"), 0n], [sym("ret"), 0n]],
                 [sym("set!"), sym("wms"), [sym("sdiv"), [sym("+"), sym("left"), 999999n], 1000000n]],
                 [sym("if"), [sym("<"), sym("wms"), 1n], [sym("set!"), sym("wms"), 1n]]
@@ -2592,7 +2592,7 @@ function xaAcrReactorTcpAcceptRoutines(): unknown {
                   [sym(">"), sym("tmo_ms"), 0n],
                   [
                     sym("let"),
-                    [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                    [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                     [
                       sym("if"),
                       [sym("<"), sym("now"), 0n],
@@ -2864,7 +2864,7 @@ function xaAcrReactorTcpWriteRoutines(): unknown {
       [sym("if"), [sym("<"), sym("deadline"), 0n], [sym("ret"), 1n]],
       [
         sym("let"),
-        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
         [
           sym("ret"),
           [
@@ -2886,7 +2886,7 @@ function xaAcrReactorTcpWriteRoutines(): unknown {
       [sym("if"), [sym("<="), sym("tmo_ms"), 0n], [sym("ret"), -1n]],
       [
         sym("let"),
-        [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+        [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
         [sym("if"), [sym("<"), sym("now"), 0n], [sym("ret"), 0n]],
         [
           sym("ret"),
@@ -4320,7 +4320,7 @@ function xaAcrReactorV6UdpBindRoutines(): unknown {
                   [sym(">"), sym("tmo_ms"), 0n],
                   [
                     sym("let"),
-                    [[sym("now"), sym("i64"), [sym("call"), "rt_w1s_now_ns"]]],
+                    [[sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]],
                     [
                       sym("if"),
                       [sym("<"), sym("now"), 0n],
