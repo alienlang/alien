@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -439,13 +439,28 @@ pub fn xca_step_bits(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     (c, xca_wz(st, nth(1, ins), r, xcb_fresh(idx)), 0, None)
 }
 
+/// Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow.
+pub fn xca_mul_fix_tag(st: Val, rn: i64, a: Val, rm: i64, b: Val) -> Val {
+    let vn = (if (rn == 31) { None } else { xcb_vn(st, rn) });
+    let vm = (if (rm == 31) { None } else { xcb_vn(st, rm) });
+    if ((!vn.is_none()) && al_truthy(&(xct_fix_mul_no_ovf_p(a, b)))) {
+        vec![vn, xct_ko(b)]
+    } else if ((!vm.is_none()) && al_truthy(&(xct_fix_mul_no_ovf_p(b, a)))) {
+        vec![vm, xct_ko(a)]
+    } else {
+        None
+    }
+}
+
 /// Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
 /// shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
 pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = head(ins);
     let d = nth(1, ins);
-    let a = xca_rz(st, nth(2, ins));
-    let b = xca_rz(st, nth(3, ins));
+    let rn = nth(2, ins);
+    let rm = nth(3, ins);
+    let a = xca_rz(st, rn);
+    let b = xca_rz(st, rm);
     let acc = if (al_eq(op, sym("madd")) || al_eq(op, sym("msub"))) {
         xca_rz(st, nth(4, ins))
     } else {
@@ -460,8 +475,25 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         )
     );
     let c1 = (if (al_truthy(&(div)) && (al_truthy(&(xct_s(a))) || al_truthy(&(xct_s(b))))) { xct_viol(c, concat(xcb_where(c, idx), ": secret operand to variable-latency ", op.to_string())) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_s(b)))) { xct_viol(c, concat(xcb_where(c, idx), ": secret variable shift count in ", op.to_string())) } else { c }) });
-    let r = (if al_eq(op, sym("mul")) { xct_mul(a, b) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("rorv32")) || al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
-    (c1, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
+    let ftag = if (al_eq(op, sym("mul")) || al_eq(op, sym("smulh"))) {
+        xca_mul_fix_tag(st, rn, a, rm, b)
+    } else {
+        None
+    };
+    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("rorv32")) || al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
+    let nvn = xcb_fresh(idx);
+    let st1 = xca_wz(st, d, r, nvn);
+    let st2 = if ((!ftag.is_none()) && (!(d == 31))) {
+        vec![
+            al_at(st1, 0),
+            al_at(st1, 1),
+            al_at(st1, 2),
+            map_put(al_at(st1, 3), concat((if al_eq(op, sym("smulh")) { "mh" } else { "ml" }), nvn.to_string()), ftag)
+        ]
+    } else {
+        st1
+    };
+    (c1, st2, 0, None)
 }
 
 /// A variable shift whose count is a known constant k.
@@ -529,16 +561,31 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             )
         )
     );
+    let mh = if (al_eq(op, sym("cmp-r-asr63")) && (!va.is_none())) {
+        (al_at(st, 3)).get(concat("mh", va.to_string()))
+    } else {
+        None
+    };
+    let ml = if (al_eq(op, sym("cmp-r-asr63")) && (!vm.is_none())) {
+        (al_at(st, 3)).get(concat("ml", vm.to_string()))
+    } else {
+        None
+    };
+    let movf = ((!mh.is_none()) && (mh == ml));
     let same = if al_truthy(&(sh3)) {
         sh3
     } else {
-        (
+        if al_truthy(&(movf)) {
+            movf
+        } else {
             (
-                (!al_truthy(&(imm_p))) &&
-                ((!al_truthy(&(bm_p))) && (kind.is_none() && ((n == nth(2, ins)) && (!(n == 31)))))
-            ) ||
-            (kind.is_none() && ((!va.is_none()) && (va == vm)))
-        )
+                (
+                    (!al_truthy(&(imm_p))) &&
+                    ((!al_truthy(&(bm_p))) && (kind.is_none() && ((n == nth(2, ins)) && (!(n == 31)))))
+                ) ||
+                (kind.is_none() && ((!va.is_none()) && (va == vm)))
+            )
+        }
     };
     let fs = al_or(xct_s(a), || xct_s(b));
     if al_eq(op, sym("ccmp-i")) {

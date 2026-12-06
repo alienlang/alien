@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2144,13 +2144,37 @@ func xctEvalInst(c XaiCfgMap, ins any) XaiCfgMap {
 	}
 }
 
-// Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+// True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+func xctFixMulNoOvfP(a any, b any) bool {
+	return (alTruthy(xctFx(a)) && alTruthy(xctKnownP(b)) && (xctKo(b) >= 0) && (xctKo(b) <= 8))
+}
+
+// Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+// (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 func xctEvalMulti(c XaiCfgMap, op string, dsts []any, args []any) any {
 	avs := xctOpnds(c, args)
-	if alTruthy(xctAllP(avs)) {
-		return xctDefDsts(c, dsts, xctData(avs))
-	} else {
+	if (!alTruthy(xctAllP(avs))) {
 		return c
+	} else if (alEqual(op, "l.mul.ovf") &&
+		(xavListLen(dsts) == 2) &&
+		(xavListLen(avs) == 2) &&
+		(alTruthy(xctFixMulNoOvfP(nth(0, avs), nth(1, avs))) ||
+			alTruthy(xctFixMulNoOvfP(nth(1, avs), nth(0, avs))))) {
+		a := nth(0, avs)
+		b := nth(1, avs)
+		prod := func() any {
+			if (alTruthy(xctKnownP(b)) && (xctKo(b) == 8)) {
+				return xctShlK(a, 3)
+			} else if (alTruthy(xctKnownP(a)) && (xctKo(a) == 8)) {
+				return xctShlK(b, 3)
+			} else {
+				return xctMul(a, b)
+			}
+		}()
+		c1 := xctDef(c, alHead(nth(0, dsts)), prod)
+		return xctDef(c1, alHead(nth(1, dsts)), xctConst(0))
+	} else {
+		return xctDefDsts(c, dsts, xctData(avs))
 	}
 }
 

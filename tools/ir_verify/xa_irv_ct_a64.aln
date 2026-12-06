@@ -277,13 +277,24 @@
               (t (xct-data (list a))))))
     (values c (xca-wz st (nth 1 ins) r (xcb-fresh idx)) 0 nil)))
 
+;; Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow.
+(def xca-mul-fix-tag (st (rn i64) a (rm i64) b)
+  (let ((vn (if (fx= rn 31) nil (xcb-vn st rn)))
+        (vm (if (fx= rm 31) nil (xcb-vn st rm))))
+    (cond
+      ((and (not (null vn)) (xct-fix-mul-no-ovf-p a b)) (list vn (xct-ko b)))
+      ((and (not (null vm)) (xct-fix-mul-no-ovf-p b a)) (list vm (xct-ko a)))
+      (t nil))))
+
 ;; Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
 ;; shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
 (def xca-step-mul ((c xai-cfg-map) st ins (idx i64))
   (let* ((op (car ins))
          (d (nth 1 ins))
-         (a (xca-rz st (nth 2 ins)))
-         (b (xca-rz st (nth 3 ins)))
+         (rn (nth 2 ins))
+         (rm (nth 3 ins))
+         (a (xca-rz st rn))
+         (b (xca-rz st rm))
          (acc (if (or (eq op 'madd) (eq op 'msub)) (xca-rz st (nth 4 ins)) nil))
          (div (or (eq op 'sdiv) (eq op 'udiv)))
          (vsh (or (eq op 'lslv) (eq op 'lsrv) (eq op 'asrv) (eq op 'rorv) (eq op 'rorv32)))
@@ -292,14 +303,24 @@
                 (xct-viol c (cat (xcb-where c idx) ": secret operand to variable-latency " (str op))))
                ((and vsh (xct-s b)) (xct-viol c (cat (xcb-where c idx) ": secret variable shift count in " (str op))))
                (t c)))
+         (ftag (if (or (eq op 'mul) (eq op 'smulh)) (xca-mul-fix-tag st rn a rm b) nil))
          (r (cond
-              ((eq op 'mul) (xct-mul a b))
+              ((eq op 'mul)
+               (cond ((and (xct-known-p b) (fx= (xct-ko b) 8)) (xct-shl-k a 3))
+                     ((and (xct-known-p a) (fx= (xct-ko a) 8)) (xct-shl-k b 3))
+                     (t (xct-mul a b))))
               ((eq op 'madd) (xct-addsub acc (xct-mul a b) nil))
               ((eq op 'msub) (xct-addsub acc (xct-mul a b) t))
               ((and vsh (xct-known-p b)) (xca-vshift-k op a (fxand (xct-ko b) (if (eq op 'rorv32) 31 63))))
               ((or (eq op 'rorv32) (xav-str-starts-with-p (str op) "crc32c")) (xct-zext (xct-data (list a b)) 32))
-              (t (xct-data (list a b))))))
-    (values c1 (xca-wz st d r (xcb-fresh idx)) 0 nil)))
+              (t (xct-data (list a b)))))
+         (nvn (xcb-fresh idx))
+         (st1 (xca-wz st d r nvn))
+         (st2 (if (and (not (null ftag)) (not (fx= d 31)))
+                (vec (at st1 0) (at st1 1) (at st1 2)
+                     (put (at st1 3) (cat (if (eq op 'smulh) "mh" "ml") (str nvn)) ftag))
+                st1)))
+    (values c1 st2 0 nil)))
 
 ;; A variable shift whose count is a known constant k.
 (def xca-vshift-k (op a (k i64))
@@ -342,7 +363,10 @@
          (va (if (and (fx= n 31) (not sp-n)) nil (xcb-vn st n)))
          (vm (if (or imm-p bm-p (fx= (nth 2 ins) 31)) nil (xcb-vn st (nth 2 ins))))
          (sh3 (and (equal kind "asr") (fx= k 3) (not (null vm)) (not (null va)) (equal (get (at st 3) (cat "h" (str vm))) va)))
-         (same (or sh3 (and (not imm-p) (not bm-p) (null kind) (fx= n (nth 2 ins)) (not (fx= n 31))) (and (null kind) (not (null va)) (equal va vm))))
+         (mh (if (and (eq op 'cmp-r-asr63) (not (null va))) (get (at st 3) (cat "mh" (str va))) nil))
+         (ml (if (and (eq op 'cmp-r-asr63) (not (null vm))) (get (at st 3) (cat "ml" (str vm))) nil))
+         (movf (and (not (null mh)) (equal mh ml)))
+         (same (or sh3 movf (and (not imm-p) (not bm-p) (null kind) (fx= n (nth 2 ins)) (not (fx= n 31))) (and (null kind) (not (null va)) (equal va vm))))
          (fs (or (xct-s a) (xct-s b))))
     (cond
       ((eq op 'ccmp-i) (values c (xcb-set-flags st (or fs (at (xcb-flags st) 0)) nil) 0 nil))
