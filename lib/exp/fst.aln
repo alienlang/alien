@@ -1,0 +1,178 @@
+;;; Flat, sorted byte trie map with exact, prefix and bounded Levenshtein searches.
+(module exp.fst
+  (export Fst FstHit fst-build fst-build-with-limits fst-get fst-prefix fst-fuzzy-search fsthit-key fsthit-value fsthit-distance)
+  (import result :as res)
+  (import exp.automata_limits :as lim)
+  (import exp.automata_trie :as tr)
+
+  ;; Payloads stay in sorted key order; the trie only needs integer key intervals.
+  (struct (Fst a) (tree tr/Trie) (entries (vec (pair str a))) (limits lim/AutomataLimits))
+
+  ;; Fuzzy hits carry the exact byte edit distance, not the requested maximum.
+  (struct (FstHit a) (key str) (value a) (distance i64))
+
+  ;; Validates all keys and bounds the topology before allocation. Empty keys are valid.
+  (def (fst-build-with-limits a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result (Fst a) str)
+    (match (tr/build xs limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tree) (res/Ok (make-fst tree xs limits)))))
+
+  ;; Builds a trie from strictly increasing, distinct byte keys with any typed payload.
+  (def (fst-build a) ((xs (vec (pair str a)))) -> (res/Result (Fst a) str)
+    (fst-build-with-limits xs (lim/default-automata-limits)))
+
+  ;; Point lookup preserves the distinction between a present nil payload and absence.
+  (def (fst-get a) ((m (Fst a)) (key str)) -> (res/Option a)
+    (let* ((tree (fst-tree m)) (node (tr/walk tree 0 key 0)) (i (if (fx< node 0) -1 (tr/terminal tree node))))
+      (if (fx< i 0) (res/None) (res/Some (cdr (at (fst-entries m) i))))))
+
+  ;; Traverses the sorted range backwards to build its forward-order result without reversing it.
+  (def- (entries a) ((xs (vec (pair str a))) (i i64) (lo i64) (out (list (pair str a)))) -> (list (pair str a))
+    (if (fx< i lo) out (entries xs (fx- i 1) lo (cons (at xs i) out))))
+
+  ;; Returns exactly the contiguous dictionary range owned by the prefix.
+  (def (fst-prefix a) ((m (Fst a)) (key str)) -> (res/Result (list (pair str a)) str)
+    (let* ((tree (fst-tree m)) (node (tr/walk tree 0 key 0)))
+      (if (fx< node 0) (res/Ok nil)
+        (let ((lo (tr/lower tree node)) (hi (tr/upper tree node)))
+          (if (fx> (fx- hi lo) (lim/automatalimits-results (fst-limits m))) (res/Err "fst: result limit")
+            (res/Ok (entries (fst-entries m) (fx- hi 1) lo nil)))))))
+
+  ;; The band is j=depth-k..depth+k. Three bits per lane store 0..k+1 (infinity).
+  (struct Query (text str) (n i64) (k i64) (last i64) (inf i64))
+
+  ;; Root distances are the insertion-only cost of query prefixes.
+  (def- initial-row ((q Query) (lane i64) (out i64)) -> i64
+    (if (fx> lane (query-last q)) out
+      (let* ((j (fx- lane (query-k q))) (v (if (or (fx< j 0) (fx> j (query-n q))) (query-inf q) j)))
+        (initial-row q (fx+ lane 1) (fxor out (fxshl v (fx* lane 3)))))))
+
+  ;; The band's maximum width is five lanes; bit 15 indicates a viable current row.
+  (def- edit-row ((q Query) (old i64) (label i64) (lane i64) (j i64) (left i64) (out i64)) -> i64
+    (if (fx> lane (query-last q)) out
+      (let* ((inf (query-inf q)) (shift (fx* lane 3))
+             (v (cond ((or (fx< j 0) (fx> j (query-n q))) inf)
+                      ((fx= j 0) (fx+ 1 (fxand (fxshr old (fx+ shift 3)) 7)))
+                      (t (let* ((ins (fx+ left 1))
+                                (del (if (fx= lane (query-last q)) inf (fx+ 1 (fxand (fxshr old (fx+ shift 3)) 7))))
+                                (sub (fx+ (fxand (fxshr old shift) 7) (if (fx= label (byte (query-text q) (fx- j 1))) 0 1)))
+                                (b (if (fx< ins del) ins del)))
+                           (if (fx< sub b) sub b)))))
+             (d (if (fx< v inf) v inf))
+             (next (fxor out (fxshl d shift))))
+        (edit-row q old label (fx+ lane 1) (fx+ j 1) d (if (fx< d inf) (fxor next 32768) next)))))
+
+  ;; The rightmost lane for d=0's zero column uses a clipped deletion, not a nonexistent parent lane.
+  (def- advance-row ((q Query) (old i64) (b i64) (d i64)) -> i64
+    (edit-row q (fxor (fxand old 32767) (fxshl (query-inf q) (fx* 3 (fx+ 1 (query-last q)))))
+      b 0 (fx- d (query-k q)) (query-inf q) 0))
+
+  ;; Reading the complete-query column is only meaningful if that column is in the band.
+  (def- distance ((q Query) (row i64) (depth i64)) -> i64
+    (let ((lane (fx+ (fx- (query-n q) depth) (query-k q))))
+      (if (or (fx< lane 0) (fx> lane (query-last q))) (query-inf q) (fxand (fxshr row (fx* lane 3)) 7))))
+
+  ;; A shared immutable context keeps dictionary and query data off the DFS argument path.
+  (struct (Search a) (tree tr/Trie) (xs (vec (pair str a))) (q Query) (cap i64))
+
+  ;; Ascends without recursion frames; a later sibling's row is derived from its parent's cached row.
+  (def- (after-subtree a) ((s (Search a)) (node i64) (depth i64) (rows !i32-vec) (size i64)
+                           (out (list (FstHit a)))) -> (res/Result (list (FstHit a)) str)
+    (if (fx= node 0) (res/Ok (reverse out))
+      (let* ((tree (search-tree s)) (parent (tr/parent tree node)) (next (fx+ node 1)))
+        (if (fx< next (tr/end-child tree parent)) (visit s next depth rows size out)
+          (after-subtree s parent (fx- depth 1) rows size out)))))
+
+  ;; The DFS visits terminals before children. Only live rows enter the depth stack.
+  (def- (visit a) ((s (Search a)) (node i64) (depth i64) (rows !i32-vec) (size i64)
+                   (out (list (FstHit a)))) -> (res/Result (list (FstHit a)) str)
+    (let* ((tree (search-tree s)) (q (search-q s))
+           (row (if (fx= node 0) (fxor 32768 (i32-vec-ref rows 0))
+                  (advance-row q (i32-vec-ref rows (fx- depth 1)) (tr/label tree node) depth))))
+      (if (fx= (fxand row 32768) 0) (after-subtree s node depth rows size out)
+        (let* ((id (tr/terminal tree node)) (d (distance q row depth))
+               (hit (and (fx>= id 0) (fx<= d (query-k q)))))
+          (if (and hit (fx= size (search-cap s))) (res/Err "fst: result limit")
+            (let ((next (if hit (let ((p (at (search-xs s) id))) (cons (make-fsthit (car p) (cdr p) d) out)) out))
+                  (n (if hit (fx+ size 1) size)) (first (tr/first-child tree node)))
+              (if (and (fx< depth (fx+ (query-n q) (query-k q))) (fx< first (tr/end-child tree node)))
+                (visit s first (fx+ depth 1) (i32-vec-set rows depth row) n next)
+                (after-subtree s node depth rows n next))))))))
+
+  ;; Radius zero can use the exact index rather than entering the edit automaton.
+  (def- (fuzzy-exact a) ((m (Fst a)) (text str) (cap i64)) -> (res/Result (list (FstHit a)) str)
+    (match (fst-get m text)
+      ((res/None) (res/Ok nil))
+      ((res/Some v) (if (fx= cap 0) (res/Err "fst: result limit") (res/Ok (list (make-fsthit text v 0)))))))
+
+  ;; Packs a short-query Myers row: two 26-bit differential masks and its last-column score.
+  (struct (BitSearch a) (shape i32-vec) (xs (vec (pair str a))) (eq i32-vec) (mask i64) (top i64)
+    (k i64) (max-depth i64) (cap i64))
+
+  ;; Equality masks encode all query positions for each possible byte.
+  (def- equal-masks ((s str) (i i64) (v !i32-vec)) -> i32-vec
+    (if (fx= i (len s)) v
+      (let ((b (byte s i)))
+        (equal-masks s (fx+ i 1) (i32-vec-set v b (fxor (i32-vec-ref v b) (fxshl 1 i)))))))
+
+  ;; Bit-parallel Wagner-Fischer updates every query column at once.
+  (def- bit-row ((old i64) (e i64) (mask i64) (top i64)) -> i64
+    (let* ((p (fxand old 67108863)) (m (fxand (fxshr old 26) 67108863)) (xv (fxor e m))
+           (xh (fxor (fxxor (fx+ (fxand e p) p) p) e))
+           (ph (fxor m (fxxor mask (fxand mask (fxor xh p))))) (mh (fxand p xh))
+           (score (fx+ (fxshr old 52) (fx- (if (fx= (fxand ph top) 0) 0 1) (if (fx= (fxand mh top) 0) 0 1))))
+           (sh (fxor (fxshl ph 1) 1))
+           (next-p (fxor (fxand mask (fxshl mh 1)) (fxxor mask (fxand mask (fxor xv sh)))))
+           (next-m (fxand sh xv)))
+      (fxor (fxshl score 52) (fxor (fxshl next-m 26) next-p))))
+
+  ;; Moves to the next DFS sibling, using the immutable packed parent/edge lane.
+  (def- (bit-ascent a) ((s (BitSearch a)) (node i64) (depth i64) (rows !i64-vec) (left i64)
+                          (hits (list (FstHit a)))) -> (res/Result (list (FstHit a)) str)
+    (if (fx= node 0) (res/Ok (reverse hits))
+      (let* ((shape (bitsearch-shape s)) (p (fxshr (i32-vec-ref shape (fx+ (fx* node 5) 2)) 8)) (next (fx+ node 1)))
+        (if (fx< next (i32-vec-ref shape (fx+ (fx* p 5) 1))) (bit-visit s next depth rows left hits)
+          (bit-ascent s p (fx- depth 1) rows left hits)))))
+
+  ;; Each additional byte can lower the score by at most one: use the dictionary depth bound to prune.
+  (def- (bit-visit a) ((s (BitSearch a)) (node i64) (depth i64) (rows !i64-vec) (left i64)
+                         (hits (list (FstHit a)))) -> (res/Result (list (FstHit a)) str)
+    (let* ((shape (bitsearch-shape s)) (slot (fx* node 5))
+           (row (if (fx= node 0) (i64-vec-ref rows 0)
+                  (bit-row (i64-vec-ref rows (fx- depth 1))
+                    (i32-vec-ref (bitsearch-eq s) (fxand (i32-vec-ref shape (fx+ slot 2)) 255))
+                    (bitsearch-mask s) (bitsearch-top s))))
+           (d (fxshr row 52)) (k (bitsearch-k s)))
+      (if (fx> d (fx+ k (fx- (bitsearch-max-depth s) depth))) (bit-ascent s node depth rows left hits)
+        (let* ((term (i32-vec-ref shape (fx+ slot 3))) (take (and (fx<= d k) (fx< term 0))))
+          (if (and take (fx= left 0)) (res/Err "fst: result limit")
+            (let* ((next (if take (let ((p (at (bitsearch-xs s) (fx- -1 term))))
+                                    (cons (make-fsthit (car p) (cdr p) d) hits)) hits))
+                   (budget (if take (fx- left 1) left)) (first (i32-vec-ref shape slot)))
+              (if (and (fx< depth (bitsearch-max-depth s)) (fx< first (i32-vec-ref shape (fx+ slot 1))))
+                (bit-visit s first (fx+ depth 1) (i64-vec-set rows depth row) budget next)
+                (bit-ascent s node depth rows budget next))))))))
+
+  ;; Short queries keep their complete DP state in a single signed 64-bit lane per depth.
+  (def- (search-bits a) ((m (Fst a)) (q str) (n i64) (k i64) (cap i64)) -> (res/Result (list (FstHit a)) str)
+    (let* ((trie (fst-tree m)) (bound (fx+ n k)) (max (tr/trie-max-depth trie))
+           (last (if (fx< max bound) max bound)) (mask (fx- (fxshl 1 n) 1))
+           (s (make-bitsearch (tr/trie-shape trie) (fst-entries m) (equal-masks q 0 (i32-vec-make 256 0))
+                mask (fxshl 1 (fx- n 1)) k last cap)))
+      (bit-visit s 0 0 (i64-vec-set (i64-vec-make (fx+ last 1) 0) 0 (fxor (fxshl n 52) mask)) cap nil)))
+
+  ;; Dispatches checked radii to the exact lookup, short bit-parallel, or long banded engine.
+  (def- (fuzzy-with-radius a) ((m (Fst a)) (text str) (k i64)) -> (res/Result (list (FstHit a)) str)
+    (let* ((n (len text)) (limits (fst-limits m)) (cap (lim/automatalimits-results limits)))
+      (cond ((or (fx< k 0) (fx> k 2)) (res/Err "fst: radius must be 0..2"))
+            ((fx> n (lim/automatalimits-text limits)) (res/Err "fst: query byte limit"))
+            ((fx= k 0) (fuzzy-exact m text cap))
+            ((and (fx> n 0) (fx<= n 26)) (search-bits m text n k cap))
+            (t (let* ((tree (fst-tree m)) (nodes (tr/node-count tree)) (depth (fx+ (fx+ n k) 1))
+                      (q (make-query text n k (fxshl k 1) (fx+ k 1))))
+                 (visit (make-search tree (fst-entries m) q cap) 0 0
+                   (i32-vec-set (i32-vec-make (if (fx< nodes depth) nodes depth) 0) 0 (initial-row q 0 0)) 0 nil))))))
+
+  ;; Exact byte Levenshtein, with arbitrary-sized integer radii rejected as Results rather than traps.
+  (def (fst-fuzzy-search a) ((m (Fst a)) (text str) (k int)) -> (res/Result (list (FstHit a)) str)
+    (if (fixnump k) (fuzzy-with-radius m text k) (res/Err "fst: radius must be 0..2"))))

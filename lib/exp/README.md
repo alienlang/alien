@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (73 documented package entries: 66 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, database, PDF, signal-processing, dense linear-algebra, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, Excel OOXML, and 2D vector rasterizer/SVG/TrueType packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (77 documented package entries: 70 packages below, including data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, database, PDF, signal-processing, dense linear-algebra, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, Excel OOXML, and 2D vector rasterizer/SVG/TrueType packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -868,6 +868,26 @@ Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env 
 | `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
 | `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!io !fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), `expect-*` assertions, and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!`, `fail-lines`, `has-skip-suite`, `has-output-line`) |
 | `exp.san_probe` | [`san_probe.aln`](san_probe.aln) | `pure` + `!io !fs-ro !exec` (imports `exp.sh`) | Cached sanitizer compiler probe: `probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags` |
+
+### `exp.suffix_array` ([`suffix_array.aln`](suffix_array.aln))
+
+`sa-build` uses linear-time SA-IS over raw unsigned bytes. `sa-order` includes the empty suffix as row zero; `sa-lcp` uses Kasai's linear-time algorithm, with zero in row zero. `sa-count` and `sa-locate` use binary-search bounds; locate returns ascending byte offsets. `sa-longest-repeated-substring` allows overlap and breaks ties in byte order.
+
+### `exp.fm_index` ([`fm_index.aln`](fm_index.aln))
+
+`fm-build` indexes a sentinel-free Burrows-Wheeler transform using 256-byte occurrence checkpoints over its active alphabet. Local rank searches at most 256 packed offsets, so each backward-search step in `fm-count` is bounded independently of text size. `fm-locate` uses suffix-position samples every 32 bytes and returns ascending offsets. Both the suffix array and FM-index count an empty pattern at all `n+1` boundaries.
+
+`fm-encode` writes a canonical `AFM` version-1 header (little-endian length, primary row and XXH32 seeded with that row), followed by `n` BWT bytes. `fm-decode` checks exact length, limits, checksum, and that the LF permutation is one cycle, then rebuilds the samples. The checksum detects corruption; it is not authentication.
+
+### `exp.aho_corasick` ([`aho_corasick.aln`](aho_corasick.aln))
+
+`ac-compile` accepts a list of patterns, retains source positions as IDs even for duplicates, and ignores empty patterns. Small active alphabets use dense transitions when they fit; larger tables fall back to byte-sorted sparse edges. `ac-find-all` emits half-open spans in end order, longest first at each end, then ascending ID. `ac-count` counts all overlaps without materializing matches. `ac-find-leftmost-longest` uses a reverse automaton and chooses the lowest pattern ID on ties. `ac-replace-all` uses those same spans and takes one replacement per original pattern, without rescanning replacements.
+
+### `exp.fst` ([`fst.aln`](fst.aln))
+
+`fst-build` takes a vector of `(cons key value)` pairs with strictly ascending, distinct byte-string keys and any typed payload. Empty keys are valid. The compact breadth-first trie stores contiguous child ranges and shares common prefixes without storing per-node maps. `fst-get` returns an `Option`, `fst-prefix` returns the matching entries in key order, and `fst-fuzzy-search` returns exact byte Levenshtein hits with distances for `k=0,1,2`. Short queries use bit-parallel Myers rows; a five-cell DP band handles longer queries. Transposition is not a primitive edit.
+
+All four packages compile with `--caps none --strict-types`. Builders and FM decoding accept bounded policies from [`automata_limits.aln`](automata_limits.aln) via their `-with-limits` variants. Fallible calls return `Result` errors for invalid dimensions, key ordering, unsupported radii, or capacity overruns. Limits bound input bytes, individual vector lane counts, materialized hits and output bytes; they are not a total process-heap quota. Run `./tests/run_exp_pkg_test.aln automata` for exact oracles and binary mutation tests, or use the [five-language benchmark](../../bench/automata/README.md).
 
 ## Classical Statistics, Optimization, and Tree ML ([`exp.stats`](stats.aln), [`exp.optim`](optim.aln), [`exp.trees`](trees.aln))
 
