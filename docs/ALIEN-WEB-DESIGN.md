@@ -347,7 +347,7 @@ Pure component contract (100% `--caps none` testable):
 2. **Tag-Specific Validated DOM Patching**:
    - Patches carry `(expected_rev, next_rev, ops)` where `SetAttr` passes through the EXACT same tag-specific allowlist, `html-safe-url` validator, AND reserved `aw-*` / DOM-property clobbering guards on **both `id` and `name`** attributes as `html-render-strbuf`, and `ReplaceNode` emits output exclusively from `html-render-strbuf`. Mismatched revisions trigger a clean server resync.
 3. **Honest Memory Reporting**:
-   - Active live-view RSS includes transport actors, live-view actor heap, state, and diff snapshot; benchmarks report **measured active KiB/session** separately from ACR's 1.66 KiB parked-actor figure.
+   - Active live-view RSS includes transport actors, live-view actor heap, state, and diff snapshot. Report **measured active KiB/session** separately from the [ACR live-actor scale benchmarks](../bench/acr/proto_bench/README.md), which do not measure live-view sessions.
 
 ---
 
