@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -957,7 +957,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     } else {
         None
     };
-    xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
+    xa_dwarf_a64_link(modf, code_chunks, rt_data, udata, jit_note_p)
 }
 
 /// Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
@@ -1031,10 +1031,16 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val)
 /// honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
-    let cmod0 = xa_be_a64_cmod_with_lse(
+    xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_lse(
         xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
         xa_be_a64_cli_lse_p()
-    );
+    ), prof)
+}
+
+/// Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+/// fused parallel pipeline for >=64 definitions.
+// !caps: (!jit !io !try)
+pub fn xa_be_a64_build_elf_from_cmod(cmod0: Val, prof: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);

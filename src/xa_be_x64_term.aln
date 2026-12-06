@@ -1991,10 +1991,11 @@
 
 ;; Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 ;; Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
-(def xa-be-x64-lower-blk-insts (insts i n bstart air-fn ctx st)
+(def xa-be-x64-lower-blk-insts (insts i n bstart air-fn ctx st0)
   (if (fx>= i n)
-    st
-    (let* ((ins (xa-air-v-inst-at insts i))
+    (xa-dws-x64-ckpt-end insts n st0)
+    (let* ((st (xa-dws-x64-ckpt-at insts i st0))
+           (ins (xa-air-v-inst-at insts i))
            (op0-raw (xa-air-inst-op ins))
            (opstr (if (stringp op0-raw) op0-raw (str op0-raw)))
            (oplen (len opstr))

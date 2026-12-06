@@ -1062,21 +1062,25 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 				)
 				sgi := func() any { if (alTruthy(guardP) && (!alTruthy(tracedP))) { return []any{body3r, useParams, ptypes, xaAirLCmodParamDescs(useParams, ptypes, cmod, nil)} }; return nil }()
 				return xaAirOk(
-					[]any{
+					xaDwsDefWithInfo(
+						[]any{
+							fname,
+							nth(0, pinfo),
+							1,
+							alTail(cr),
+							body,
+							nil,
+							nth(1, pinfo),
+							rguards,
+							hasRet,
+							nth(2, pinfo),
+							fbipPn,
+							kst,
+							sgi,
+						},
 						fname,
-						nth(0, pinfo),
-						1,
-						alTail(cr),
-						body,
-						nil,
-						nth(1, pinfo),
-						rguards,
-						hasRet,
-						nth(2, pinfo),
-						fbipPn,
-						kst,
-						sgi,
-					},
+						cmod,
+					),
 				)
 			}
 		}
@@ -3034,7 +3038,10 @@ func xaAirLCwStripDefs(defs any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
 	} else {
-		return xaAirLCwStripDefs(alTail(defs), alCons(xaAirLCwFirstN(alHead(defs), 12, nil), acc))
+		return xaAirLCwStripDefs(
+			alTail(defs),
+			alCons(xaDwsDefKeep(alHead(defs), xaAirLCwFirstN(alHead(defs), 12, nil)), acc),
+		)
 	}
 }
 
@@ -3708,7 +3715,7 @@ func xaAirLCwRewriteDefs(defs any, ctx any, bks any, cmod any, tfn any, acc any)
 				return d12
 			}
 		}()
-		return xaAirLCwRewriteDefs(alTail(defs), ctx, bks, cmod, tfn, alCons(nd, acc))
+		return xaAirLCwRewriteDefs(alTail(defs), ctx, bks, cmod, tfn, alCons(xaDwsDefKeep(d, nd), acc))
 	}
 }
 

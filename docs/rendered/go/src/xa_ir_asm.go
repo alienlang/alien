@@ -1925,13 +1925,18 @@ func xaPeepLoop(xs any, acc any) any {
 	}
 }
 
-// Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
+// Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+// statement labels are kept out of its way by `xa-dws-peep`).
 func xaPeephole(insts any) any {
-	res := xaPeepLoop(insts, nil)
-	if alEq(res, alSym("xa-need-norm")) {
-		return xaPeepLoop(xaNormInstsLoop(insts, nil), nil)
+	if alTruthy(xaDwsIrMarkedP(insts)) {
+		return xaDwsPeep(insts, nil)
 	} else {
-		return res
+		res := xaPeepLoop(insts, nil)
+		if alEq(res, alSym("xa-need-norm")) {
+			return xaPeepLoop(xaNormInstsLoop(insts, nil), nil)
+		} else {
+			return res
+		}
 	}
 }
 
@@ -3014,13 +3019,18 @@ func xaPeepO2Pass(insts any) any {
 	return alHead(xaPeepO2PassChg(insts))
 }
 
-// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+// Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+// are kept out of their way by `xa-dws-peep`).
 func xaPeepholeO2(insts any) any {
-	p1 := xaPeepO2PassChg(insts)
-	if alTruthy(alTail(p1)) {
-		return xaPeepO2Pass(alHead(p1))
+	if alTruthy(xaDwsIrMarkedP(insts)) {
+		return xaDwsPeep(insts, true)
 	} else {
-		return alHead(p1)
+		p1 := xaPeepO2PassChg(insts)
+		if alTruthy(alTail(p1)) {
+			return xaPeepO2Pass(alHead(p1))
+		} else {
+			return alHead(p1)
+		}
 	}
 }
 

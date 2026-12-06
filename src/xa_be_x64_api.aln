@@ -991,10 +991,11 @@
          (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m (cdr layout)
                 (xa-be-x64-save-plan-map (xa-air-ra-res-save-plan ra-res) (map))
                 jtbl-blk-m td))
-         (st0 (list nil nil cmod2))
+         (st0 (list nil nil (xa-dws-x64-reset cmod2)))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-x64-emit-entry-params air-l-fn ra-res loc-map vmap fr target clo-self-vids st1))
          (st3 (xa-be-x64-lower-blks-loop (car layout) air-l-fn ctx st2))
+         (dbg-m (xa-dws-x64-map st3))
          (cold-ir (reverse (nth 1 st3)))
          (ir-raw (xa-rev-prepend (nth 0 st3) cold-ir))
          (cold-first (if (null cold-ir) nil (car cold-ir)))
@@ -1011,7 +1012,8 @@
          (ccw-res (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3)))
          (sw-res (xa-be-x64-shrink-wrap-ex (car ccw-res) air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res)))
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (not (eq ir-rcs ir-peep)))))
-    (cons (xa-be-x64-guard-sink (xa-be-x64-drop-dead-blks (car fx-res) nil) (cdr fx-res)) (cdr fx-res))))
+    (cons (xa-dws-x64-label (xa-be-x64-guard-sink (xa-be-x64-drop-dead-blks (car fx-res) nil) (cdr fx-res)) dbg-m fn-lbl)
+          (xa-dws-x64-reset (cdr fx-res)))))
 
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 (def xa-be-x64-emit-fn-body-sv (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m)

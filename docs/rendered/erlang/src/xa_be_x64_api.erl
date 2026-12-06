@@ -1773,10 +1773,11 @@ xa_be_x64_emit_fn_body_sv_td(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap,
         JtblBlkM,
         Td
     ]),
-    St0 = [nil, nil, Cmod2],
+    St0 = [nil, nil, xa_dws_x64_reset(Cmod2)],
     St1 = xa_be_x64_emit_prologue_opts(FnLbl, EntryAliases, NoguardP, Fr, St0),
     St2 = xa_be_x64_emit_entry_params(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St1),
     St3 = xa_be_x64_lower_blks_loop(al_car(Layout), AirLFn, Ctx, St2),
+    DbgM = xa_dws_x64_map(St3),
     ColdIr = lists:reverse(al_nth(1, St3)),
     IrRaw = xa_rev_prepend(al_nth(0, St3), ColdIr),
     ColdFirst = case (ColdIr =:= nil orelse ColdIr =:= []) of
@@ -1815,7 +1816,11 @@ end, al_nth(1, ColdFirst), true);
     ),
     SwRes = xa_be_x64_shrink_wrap_ex(al_car(CcwRes), AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, al_cdr(CcwRes)),
     FxRes = xa_be_x64_fix_ext_jcc(al_car(SwRes), Fr, al_cdr(SwRes), (not (IrRcs =:= IrPeep))),
-    al_cons(xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(al_car(FxRes), nil), al_cdr(FxRes)), al_cdr(FxRes)).
+    al_cons(xa_dws_x64_label(
+    xa_be_x64_guard_sink(xa_be_x64_drop_dead_blks(al_car(FxRes), nil), al_cdr(FxRes)),
+    DbgM,
+    FnLbl
+), xa_dws_x64_reset(al_cdr(FxRes))).
 
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.
 xa_be_x64_emit_fn_body_sv(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, BjoinM, EmitOrd, Target, CloSelfVids, Cmod1, SvM) ->

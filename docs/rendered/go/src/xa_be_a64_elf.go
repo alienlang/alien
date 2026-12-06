@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4625,6 +4625,12 @@ func xaBeA64BindBssLabels(labels any, base any, tbl any) any {
 // Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
 // local
 func xaBeA64ParMergePackedBss(codeChunks any, dataForms any, bssSize any, jitNoteP any, rtBssSize any, rtBssLabels any) any {
+	return alAt(xaBeA64ParMergePackedParts(codeChunks, dataForms, bssSize, jitNoteP, rtBssSize, rtBssLabels), 0)
+}
+
+// Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
+// jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+func xaBeA64ParMergePackedParts(codeChunks any, dataForms any, bssSize any, jitNoteP any, rtBssSize any, rtBssLabels any) any {
 	vbase := 4194304
 	codeOff := func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }()
 	sh := xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, map[any]any{}, nil)
@@ -4657,7 +4663,16 @@ func xaBeA64ParMergePackedBss(codeChunks any, dataForms any, bssSize any, jitNot
 	r4 := xaPushZerosRaw(gap, r3)
 	r5 := xaBeA64EncodeLoop(dataForms, 0, dataVaddr, tbl3, r4)
 	totBytes := (dataOff + dataSz)
-	return alCons(totBytes, reverse(r5))
+	return []any{
+		alCons(totBytes, reverse(r5)),
+		tbl3,
+		codeEnd,
+		dataOff,
+		dataSz,
+		dmemsz,
+		jitNoteP,
+		dataVaddr,
+	}
 }
 
 // Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note.
@@ -4669,6 +4684,19 @@ func xaBeA64ParMergePackedOpts(codeChunks any, dataForms any, bssSize any, jitNo
 func xaBeA64LinkRuntimePacked(codeChunks any, rtData any, userData any, jitNoteP any) any {
 	split := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
 	return xaBeA64ParMergePackedBss(
+		codeChunks,
+		xaAppendFast(alHead(split), userData),
+		0,
+		jitNoteP,
+		alHead(alTail(split)),
+		alTail(alTail(split)),
+	)
+}
+
+// `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
+func xaBeA64LinkRuntimeParts(codeChunks any, rtData any, userData any, jitNoteP any) any {
+	split := xaRtBssSplit(rtData, alSym("lbl"), alSym("zeros"))
+	return xaBeA64ParMergePackedParts(
 		codeChunks,
 		xaAppendFast(alHead(split), userData),
 		0,

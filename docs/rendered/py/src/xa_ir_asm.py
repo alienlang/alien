@@ -1599,13 +1599,17 @@ def xa_peep_loop(xs, acc):
             else:
                 return sym("xa-need-norm")
 
-# Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
+# Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+# statement labels are kept out of its way by `xa-dws-peep`).
 def xa_peephole(insts):
-    res = xa_peep_loop(insts, None)
-    if al_eq(res, sym("xa-need-norm")):
-        return xa_peep_loop(xa_norm_insts_loop(insts, None), None)
+    if al_truthy(xa_dws_ir_marked_p(insts)):
+        return xa_dws_peep(insts, None)
     else:
-        return res
+        res = xa_peep_loop(insts, None)
+        if al_eq(res, sym("xa-need-norm")):
+            return xa_peep_loop(xa_norm_insts_loop(insts, None), None)
+        else:
+            return res
 
 # Test whether an instruction is a direct jmp or jcc targeting a specific label.
 def xa_o2_branch_to_p(ins, lbl):
@@ -2489,13 +2493,17 @@ def xa_peep_o2_pass_chg(insts):
 def xa_peep_o2_pass(insts):
     return head(xa_peep_o2_pass_chg(insts))
 
-# Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+# Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+# are kept out of their way by `xa-dws-peep`).
 def xa_peephole_o2(insts):
-    p1 = xa_peep_o2_pass_chg(insts)
-    if al_truthy(tail(p1)):
-        return xa_peep_o2_pass(head(p1))
+    if al_truthy(xa_dws_ir_marked_p(insts)):
+        return xa_dws_peep(insts, True)
     else:
-        return head(p1)
+        p1 = xa_peep_o2_pass_chg(insts)
+        if al_truthy(tail(p1)):
+            return xa_peep_o2_pass(head(p1))
+        else:
+            return head(p1)
 
 # Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
 def xa_gcd_lowmask(k):
