@@ -100,7 +100,7 @@
               ((eq (at attempt 0) 'err) (fail (str (at attempt 1))))
               (t (at attempt 1)))))))
 
-;; Starts only a preflighted daemon and stops it regardless of verification outcome.
+;; Always stops the daemon and requires a clean process exit before publication.
 (def- validate-daemon ((dir str) (opts (map str any)) (p fx/FxPlan)) -> (pair sym any)
                       (!io !fs !fs-ro !net !exec !try)
   (let* ((bin (get opts "daemon")) (be (get opts "backend")))
@@ -108,7 +108,12 @@
       (let ((r (rt/rt-start (sh/realpath bin) be)))
         (if (eq (car r) 'err) r
           (let* ((sess (cdr r)) (v (xa-try (lambda () -> (pair sym any) (validate-live sess dir opts p)))) (z (rt/rt-stop sess)))
-            (cond ((eq (at v 0) 'err) (fail (str (at v 1)))) ((eq (car z) 'err) z) (t (at v 1)))))))))
+            (cond
+              ((eq (at v 0) 'err) (fail (str (at v 1))))
+              ((eq (car (at v 1)) 'err) (at v 1))
+              ((eq (car z) 'err) z)
+              ((not (equal (cdr z) 0)) (fail (cat "daemon exited with status " (str (cdr z)))))
+              (t (at v 1)))))))))
 
 ;; Keeps the implicit recipe path consistent for publication and invalidation.
 (def- default-recipe ((dir str)) -> str
