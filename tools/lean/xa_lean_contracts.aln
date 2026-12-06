@@ -663,7 +663,7 @@
          ((null r) nil)
          ((and (xaln-tag-p r 'str)
             (or (eq hd 'len) (eq hd 'string-length)))
-          (cons 'int (cat "(Int.ofNat (" (cdr r) ").utf8ByteSize)")))
+          (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
          ((and (eq hd 'vec-len) (eq (car r) 'bvec))
           (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
          ((or (and (or (eq hd 'length) (eq hd 'len)) (xal-list-kind-p (car r)))
@@ -754,7 +754,7 @@
      (if (xal-opt-kind-p expected-k)
        (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")"))
        (cons 'bool "false")))
-    ((stringp expr) (cons 'str (xal-lean-str expr)))
+    ((stringp expr) (cons 'str (xal-lean-bytes expr)))
     ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
     ((not (null (xal-t12-symlit-name expr)))
      (cons (xal-t12-symset-kind expr)
