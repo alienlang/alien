@@ -576,7 +576,9 @@
                        (t (s/dw-f64-ninf)))))
       (cons emin emax)))
 
-  ;; True iff v is an integer literal, the only kind an IntZone can compare exactly.
+  ;; True iff v is an integer literal, the only kind an IntZone can compare exactly. Callers pass only literals of the
+  ;; column's own kind (exec_scan zone-literal): a BOOL column's IntZone holds 0/1, which dw-val-cmp never orders
+  ;; against integers by value.
   (def- zone-int-lit-p ((v s/DwVal)) -> bool
     (match v ((s/DwValI64 _) t) ((s/DwValI32 _) t) (_ nil)))
 
@@ -584,9 +586,17 @@
   (def- zone-flt-lit-p ((v s/DwVal)) -> bool
     (match v ((s/DwValF64 _) t) ((s/DwValF32 _) t) (_ nil)))
 
-  ;; True iff v is a string or bytes literal, the only kinds a StrZone compares.
+  ;; True iff v is a string or bytes literal, the only kinds a StrZone compares. A StrZone serves STR and BYTES
+  ;; columns alike while dw-val-cmp orders every STR below every BYTES, so callers pass only the column's own kind.
   (def- zone-str-lit-p ((v s/DwVal)) -> bool
     (match v ((s/DwValStr _) t) ((s/DwValBytes _) t) (_ nil)))
+
+  ;; True iff BETWEEN bounds v1 and v2 are both STR or both BYTES literals, so one StrZone order can bound them.
+  (def- zone-str-same-kind-p ((v1 s/DwVal) (v2 s/DwVal)) -> bool
+    (match v1
+      ((s/DwValStr _) (match v2 ((s/DwValStr _) t) (_ nil)))
+      ((s/DwValBytes _) (match v2 ((s/DwValBytes _) t) (_ nil)))
+      (_ nil)))
 
   ;; Sound zone-map predicate check: returns nil ONLY when stripe is PROVEN to have 0 matches.
   (def dw-zone-may-match ((zm DwZoneMap) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
@@ -654,9 +664,10 @@
          (_
           (cond
             ((or (fx= nn 0) (s/dw-val-null-p v1)) nil)
-            ;; A non-string literal has no image in the string zone, so it never prunes.
+            ;; A non-string literal has no image in the string zone, and STR/BYTES BETWEEN bounds share no order, so
+            ;; neither prunes.
             ((not (and (zone-str-lit-p v1)
-                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-str-lit-p v2))))
+                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-str-same-kind-p v1 v2))))
              t)
             (t
             (let ((k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
