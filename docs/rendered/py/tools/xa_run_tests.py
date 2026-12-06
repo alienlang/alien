@@ -2321,7 +2321,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/tsdb/fixtures.aln",
         "bench/search/run.aln",
         "bench/search/bm25_alien.aln",
-        "bench/search/hnsw_alien.aln"
+        "bench/search/hnsw_alien.aln",
+        "bench/raster/scene.aln",
+        "bench/raster/run.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2481,7 +2483,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_xlsx_test.aln",
         "tests/exp_xlsx_regress_test.aln",
         "tests/exp_xlsx_hostile_test.aln",
-        "tests/exp_xlsx_oracle_test.aln"
+        "tests/exp_xlsx_oracle_test.aln",
+        "tests/exp_raster_test.aln",
+        "tests/exp_raster_hostile_test.aln"
     ]
     return append(
         src_fs,
@@ -2617,7 +2621,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), env_s, wd, None),
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geo"]), env_s, wd, None),
-        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), env_s, wd, None)
+        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xlsx"]), env_s, wd, None),
+        xrt_cmd_job("exp-raster-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raster"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
