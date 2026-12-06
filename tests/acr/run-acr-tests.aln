@@ -210,6 +210,15 @@
                          ((equal tier "O2 uring pbuf=8") "8")
                          ((equal tier "O2 uring retire") "1")
                          (t nil)))
+         ;; t66 tiers: "O2 uring accept" (multishot ACCEPT required once a ring runs,
+         ;; the fixture itself reports [SKIP] when no ring is available, so this stays
+         ;; green on epoll-only and qemu hosts), "O2 uring accept-off" (Phase 1 parity),
+         ;; and "O2 epoll". The plain O1/O2 cells run with the default backend.
+         (t66-tier (cond ((not (equal name "t66_acr_uring_p2")) nil)
+                         ((equal tier "O2 uring accept") "accept")
+                         ((equal tier "O2 uring accept-off") "off")
+                         ((equal tier "O2 epoll") "epoll")
+                         (t nil)))
          (env (cond
                 (t56-p
                  (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
@@ -227,6 +236,14 @@
                 (t61-p
                  (append (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0")
                                (cons "ALIEN_ACR_TC_CACHE" "2")) base-env))
+                (t66-tier
+                 (append (list (cons "ALIEN_ACR_IO_URING" (if (equal t66-tier "epoll") "0" "1"))
+                               (cons "ALIEN_ACR_URING_ACCEPT" (if (equal t66-tier "accept") "1" "0"))
+                               (cons "ALIEN_ACR_URING_BATCH" (if (equal t66-tier "accept") "1" "0"))
+                               (cons "T66_REQUIRE_ACCEPT" (if (equal t66-tier "accept") "1" "0"))
+                               (cons "T66_STRESS_RETIRE" (if (equal t66-tier "accept") "1" "0"))
+                               (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (equal t66-tier "accept") "1000000" "")))
+                         base-env))
                 (t60-ring
                  (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_PBUF" t60-ring)
                                (cons "T60_REQUIRE_PBUF" (if (equal t60-ring "0") "0" "1"))
@@ -238,7 +255,7 @@
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p t61-p r47-p t60-ring) (list "--gc-size" "65536") nil))
+         (args (if (or budget1-p t56-p t61-p r47-p t60-ring t66-tier) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
                    (if (or budget1-p t61-p t60-ring) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
@@ -339,6 +356,13 @@
               (let* ((c1 (run-acr-matrix-cell (car r) name "O2 uring coop" bin-o2 1 nil verbose (cdr r)))
                      (c4 (run-acr-matrix-cell (car c1) name "O2 uring coop" bin-o2 4 nil verbose (cdr c1)))
                      (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
+                (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
+             ((equal name "t66_acr_uring_p2")
+              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring accept" bin-o2 1 nil verbose (cdr r)))
+                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring accept" bin-o2 4 nil verbose (cdr u1)))
+                     (o1 (run-acr-matrix-cell (car u4) name "O2 uring accept-off" bin-o2 1 nil verbose (cdr u4)))
+                     (o4 (run-acr-matrix-cell (car o1) name "O2 uring accept-off" bin-o2 4 nil verbose (cdr o1)))
+                     (e1 (run-acr-matrix-cell (car o4) name "O2 epoll" bin-o2 1 nil verbose (cdr o4))))
                 (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
              ((equal name "t60_acr_uring_pbuf")
               (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring" bin-o2 1 nil verbose (cdr r)))
@@ -751,6 +775,7 @@
                                  "t_r47_acr_uring_close_release"
                                  "t60_acr_uring_pbuf"
                                  "t65_acr_oldgen_pool_inline_poll"
+                                 "t66_acr_uring_p2"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"

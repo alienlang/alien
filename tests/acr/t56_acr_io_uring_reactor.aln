@@ -1032,11 +1032,12 @@
              (udp-bytes (run-udp))
              (deadline-ms (run-deadlines))
              (_nudge (run-nudges))
-             (before-close (uring-stat 3))
+             ;; The listener can use completion ACCEPT instead of a readiness watch.
+             (before-close (fx+ (uring-stat 3) (uring-stat 31)))
              (close-n (run-close-wakes))
-             (after-close (uring-stat 3))
+             (after-close (fx+ (uring-stat 3) (uring-stat 31)))
              (kill-n (run-kill-wakes))
-             (after-kill (uring-stat 3)))
+             (after-kill (fx+ (uring-stat 3) (uring-stat 31))))
         (if (fx> multi 0)
           (assert-ok "active multishot watches cancelled on close and kill"
             (and (fx> after-close before-close) (fx> after-kill after-close)))

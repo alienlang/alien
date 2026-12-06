@@ -161,7 +161,7 @@
 
 ;; Declare the trailing uring-only data for manifest validation.
 (def xa-acr-uring-data-labels ()
-  (list "acr_uring_eexist" "acr_uring_pbuf_on"))
+  (list "acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"))
 
 ;; Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
 (def- xa-acr-uring-drop-tail (rev rtail)
@@ -396,7 +396,8 @@
 ;;; Shards (128 bytes, both kinds): +0 lock, +8 epfd, +16 evfd, +24 waiter list head,
 ;;;   +64 owner worker + 1 (0 for fallback), +96/+104/+112 heap pointer/length/capacity,
 ;;;   +120 one-shot generation. Fallback: +32 deadline hint, +40 ring, +48/+56 SQ FIFO.
-;;;   Integrated: +32 waiter count, +40 deadline hint, +48 optional ring, +72 wait_until_ns,
+;;;   Integrated: +32 waiter count, +40 deadline hint, +48 optional ring, +56 deferred listener
+;;;   close releases, +72 wait_until_ns,
 ;;;   +80 foreign-wait retry hint (cleared when the shard empties), +88 poll lock.
 ;;; An inline ring's +280 peer cursor is protected by the shard lock and points only to a linked waiter.
 ;;; The indexed min-heap holds linked waiters with deadlines as 16-byte entries (deadline_ns, waiter).
@@ -767,7 +768,9 @@
     (list "rt_acr_uring_enter" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_uring_clear_queue" (list "i64") nil)
     (list "rt_acr_uring_enqueue_locked" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_uring_stage_batch_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_submit_locked" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_uring_poll_submit_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_drain_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_close_sync" (list "i64" "i64" "i64") nil)
     (list "rt_acr_uring_await_ack" (list "i64" "i64" "i64") nil)
@@ -776,6 +779,7 @@
     (list "rt_acr_reactor_evfd_drain" (list "i64") nil)
     (list "rt_acr_uring_put_locked" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_uring_pending" (list "i64") (list "i64"))
+    (list "rt_acr_uring_batch_limit" (list "i64") (list "i64"))
     (list "rt_acr_uring_flush_locked" (list "i64") (list "i64"))
     (list "rt_acr_uring_unwatch_locked" (list "i64" "i64") nil)
     (list "rt_acr_uring_forget_locked" (list "i64" "i64") (list "i64"))
@@ -790,6 +794,9 @@
     (list "rt_acr_uring_cq_ready" (list "i64") (list "i64"))
     (list "rt_acr_uring_needs_enter" (list "i64") (list "i64"))
     (list "rt_acr_uring_wait" (list "i64" "i64") nil)
+    (list "rt_acr_uring_submit_wait" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_uring_handoff_locked" (list "i64") (list "i64"))
+    (list "rt_acr_uring_batch_wait_locked" (list "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_uring_spin" (list "i64" "i64") nil)
     (list "rt_acr_uring_peer_locked" (list "i64" "i64") (list "i64"))
     (list "rt_acr_uring_inline_poll" (list "i64" "i64" "i64" "i64") (list "i64"))
@@ -837,6 +844,7 @@
     (list "rt_acr_reactor_fdst_ptr" (list "i64") (list "i64"))
     (list "rt_acr_reactor_fd_et_locked" (list "i64") (list "i64"))
     (list "rt_acr_reactor_wake_list" (list "i64") nil)
+    (list "rt_acr_reactor_lock_delete" (list "i64") (list "i64"))
     (list "rt_acr_reactor_del_fd" (list "i64" "i64") nil)
     (list "rt_acr_reactor_cancel_where" (list "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_cancel_key" (list "i64") nil)
@@ -888,6 +896,8 @@
     (list "rt_acr_tcp_listen" (list "val") (list "val"))
     (list "rt_acr_tcp_listen_reuseport" (list "val") (list "val"))
     (list "rt_acr_tcp_accept" (list "val" "val") (list "val"))
+    (list "rt_acr_tcp_accept_poll" (list "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_tcp_accept_publish" (list "i64") (list "val"))
     (list "rt_acr_tcp_connect" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_read" (list "val" "val" "val") (list "val"))
     (list "rt_acr_tcp_read_stk" (list "val" "val" "val") (list "val"))
