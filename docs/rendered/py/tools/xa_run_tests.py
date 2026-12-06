@@ -2313,7 +2313,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/pdf/pdf_report.aln",
         "bench/pdf/run_pdf_bench.aln",
         "bench/linalg_fft/alien_arm.aln",
-        "bench/linalg_fft/run_bench.aln"
+        "bench/linalg_fft/run_bench.aln",
+        "bench/audio/run.aln",
+        "bench/audio/bench_audio.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2456,7 +2458,12 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_linalg_fft_oracle_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
-        "tests/exp_binfmt_oracle_test.aln"
+        "tests/exp_binfmt_oracle_test.aln",
+        "tests/exp_audio_test.aln",
+        "tests/exp_audio_hostile_test.aln",
+        "tests/exp_audio_oracle_test.aln",
+        "tests/exp_audio_regress_test.aln",
+        "tests/exp_audio_mem_test.aln"
     ]
     return append(
         src_fs,
@@ -2587,7 +2594,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-fft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fft"]), env_s, wd, None),
         xrt_cmd_job("exp-linalg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), env_s, wd, None),
-        xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None)
+        xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None),
+        xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

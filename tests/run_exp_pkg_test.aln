@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -142,6 +142,14 @@
 ;;;   binfmt   exp.{binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
 ;;;   bpe      exp.bpe, exp.bpe_pretok and exp.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
 ;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
+;;;   audio    exp.wav, exp.flac, exp.flac_enc and exp.audio: zero-caps strict compile, the pure suite
+;;;         (tests/exp_audio_test.aln) in every mode and AArch64 -O2 under qemu-aarch64, the hostile-input and mutation
+;;;         gate (tests/exp_audio_hostile_test.aln: crafted WAV/FLAC bombs and every truncation in < 2 ms each, then
+;;;         80,000 mutants per mode at -O1, -O2 and -O2 GC64K, 0 raises), the review regressions
+;;;         (tests/exp_audio_regress_test.aln, every mode and AArch64), the float WAV heap bound
+;;;         (tests/exp_audio_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB) and the bit-exact libFLAC/libsndfile
+;;;         oracle (tests/exp_audio_oracle_test.aln: corpus generated once with the flac CLI and Python soundfile, then
+;;;         checked in every mode and on AArch64; [SKIP] without both tools).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -2288,6 +2296,64 @@
     (run-binfmt-oracle-mode repo-dir alien 'o2gc)
     (run-binfmt-oracle-a64 repo-dir alien tmp-dir)))
 
+;; Checks the generated audio oracle corpus in dir with a build per mode and an AArch64 build under qemu-aarch64.
+(def run-audio-oracle-checks ((repo-dir str) (alien str) (tmp-dir str) (dir str) (modes (list sym)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes)
+    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "audio_oracle_a64")))
+      (if (null qemu) (progn (print "[SKIP] exp_audio oracle aarch64 -O2: qemu-aarch64 not found") tally)
+        (let ((t1 (run-marker-check repo-dir "exp_audio oracle build aarch64 -O2"
+                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_audio_oracle_test.aln"
+                          "--bin" bin) nil nil tally)))
+          (if (sh/file-p bin)
+            (run-marker-check repo-dir "exp_audio libFLAC/libsndfile oracle aarch64 -O2 (qemu-aarch64)"
+              (list qemu bin "--call" "check" "--args" (cat "(\"" dir "\")")) nil "AUDIO_ORACLE_OK" t1)
+            t1))))
+    (let* ((mode (car modes)) (opts (mode-flags mode)) (bin (sh/path-join tmp-dir (cat "audio_oracle_" (str mode))))
+           (built (run-marker-check repo-dir (cat "exp_audio oracle build " (mode-label mode))
+                    (list alien (car opts) "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_audio_oracle_test.aln" "--bin" bin) nil nil tally))
+           (ran (if (sh/file-p bin)
+                  (run-marker-check repo-dir (cat "exp_audio libFLAC/libsndfile oracle (bit-exact) " (mode-label mode))
+                    (append (cons bin (cdr opts)) (list "--call" "check" "--args" (cat "(\"" dir "\")"))) nil "AUDIO_ORACLE_OK" built)
+                  built)))
+      (run-audio-oracle-checks repo-dir alien tmp-dir dir (cdr modes) ran))))
+
+;; Generates the audio oracle corpus once with the reference tools, then checks it in every mode; [SKIP] lines pass through.
+(def run-audio-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "audio_oracle_gen")) (dir (sh/path-join tmp-dir "audio_corpus"))
+         (built (sh/exec-in-dir repo-dir nil (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_audio_oracle_test.aln"
+                                                   "--bin" bin) "")))
+    (if (not (sh/file-p bin))
+      (progn (print "[FAIL] exp_audio oracle generator build") (print (s/rstrip-nl (cat (at built 1) (at built 2))))
+             (cons (car tally) (fx+ (cdr tally) 1)))
+      (let* ((g (sh/exec-in-dir repo-dir nil (list bin "--call" "generate" "--args" (cat "(\"" dir "\")")) ""))
+             (out (cat (at g 1) (at g 2))))
+        (print-skips (skip-lines out))
+        (cond ((and (fx= (at g 0) 0) (s/contains out "AUDIO_ORACLE_GEN_OK"))
+               (progn (print "[PASS] exp_audio oracle corpus generated with the reference tools")
+                      (run-audio-oracle-checks repo-dir alien tmp-dir dir (all-modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+              ((s/contains out "[SKIP]") tally)
+              (t (progn (print "[FAIL] exp_audio oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
+;; and mutation gate, the review regressions, the float WAV heap bound, and the bit-exact reference oracle.
+(def run-audio ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.audio (exp.wav, exp.flac, exp.flac_enc) compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/audio.aln"
+        "--bin" (sh/path-join tmp-dir "audio_core")) nil nil)
+    (run-modes repo-dir alien "exp_audio --strict-types --caps none" "tests/exp_audio_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_audio" "tests/exp_audio_test.aln")
+    (run-modes repo-dir alien "exp_audio_hostile crafted inputs, truncations and 80k mutants (0 raises)" "tests/exp_audio_hostile_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro,try") "AUDIO_HOSTILE_OK" (list 'o1 'o2 'o2gc))
+    (run-modes repo-dir alien "exp_audio_regress review regressions (C1-C3, H1-H4, M1, M3, L1)" "tests/exp_audio_regress_test.aln"
+      (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_audio_regress" "tests/exp_audio_regress_test.aln" "io,try")
+    (run-peak-live-modes repo-dir alien "exp_audio 6M-sample float WAV decode PEAK_LIVE <= 128 MiB" "tests/exp_audio_mem_test.aln"
+      (list "--strict-types" "--caps" "none") "AUDIO_MEM_OK" 134217728 (list 'o1 'o2 'o2gc))
+    (run-audio-oracle repo-dir alien tmp-dir)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -2350,8 +2416,9 @@
          (t57 (if (or all-p (equal section "linalg")) (run-linalg repo-dir alien tmp-dir t56) t56))
          (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57) t57))
          (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58) t58))
-         (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59)))
-    (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60)))
+         (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59))
+         (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60)))
+    (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61)))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2402,7 +2469,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2474,7 +2541,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
