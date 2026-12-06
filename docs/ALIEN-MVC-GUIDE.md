@@ -489,7 +489,14 @@ Before deploying an AlienMVC binary to production, verify every item below:
 
 ## 12. Benchmarks & Performance Profile
 
-![AlienMVC benchmark results and matched App LOC](assets/alienmvc-benchmarks.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-1-light.svg"><img src="assets/bench/mvc-1-light.svg" alt="AlienMVC M1: SSR Index (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-2-light.svg"><img src="assets/bench/mvc-2-light.svg" alt="AlienMVC M2: JSON REST API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-3-light.svg"><img src="assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST Create (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-4-light.svg"><img src="assets/bench/mvc-4-light.svg" alt="AlienMVC M4: Validation 422 (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-5-light.svg"><img src="assets/bench/mvc-5-light.svg" alt="AlienMVC: Feature-Parity App LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-6-light.svg"><img src="assets/bench/mvc-6-light.svg" alt="AlienMVC: Peak Read RSS (VmHWM)" width="390"></picture>
+</p>
 
 Measured on the feature-matched **Multi-User Board MVC Benchmark** ([`bench/web/mvc/README.md`](../bench/web/mvc/README.md), [`results.json`](../bench/web/mvc/results.json), SVG auto-generated via [`bench/web/mvc/render_svg.aln`](../bench/web/mvc/render_svg.aln)): 50 seeded posts + 100 comments, authenticated session cookies, 3-check Origin/Fetch-Metadata, 64-byte BREACH-masked CSRF, HS256 Bearer JWT, `W=4` workers pinned to `SERVER_CPUS=168-171`, `32` clients pinned to `CLIENT_CPUS=144-151`, `64` warmup reqs/client, `>= 2,000 ms` and `>= 8,000` validated reqs/sample, median (and `[min-max]` spread) of **5 rotated rounds** (`per-metric median across runs`; 12 requests / 28 conformance checks verified on every arm before timing; `AMD EPYC-Genoa Processor`, host 1m load `156.20 -> 244.28`):
 
