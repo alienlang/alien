@@ -2080,7 +2080,9 @@
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
     (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
     (xrt-cmd-job "sync-doc-links --check" ""
-      (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)))
+      (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)
+    (xrt-cmd-job "update-bench-docs --check" ""
+      (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil)))
 
 ;; Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
 (def xrt-wave1-jobs (cfg irv-log) !fs-ro
@@ -2136,7 +2138,9 @@
         (xrt-cmd-job "alien-test (native Mach-O phases)" "" (list "build/alien-test") envp wd nil)
         (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd))
         (xrt-cmd-job "sync-doc-links --check" ""
-          (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)))))
+          (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)
+        (xrt-cmd-job "update-bench-docs --check" ""
+          (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) envp wd nil)))))
 
 ;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 (def xrt-do-linux-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
