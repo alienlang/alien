@@ -569,46 +569,48 @@
     (stack (list sym))
     (pending bool)
     (depth i64)
-    (drop i64))
+    (drop i64)
+    (ignored-void bool))
 
   ;; Fresh empty builder.
   (def html-builder-new () -> SafeHtmlBuilder
-    (make-safehtmlbuilder nil nil nil 0 0))
+    (make-safehtmlbuilder nil nil nil 0 0 nil))
 
   ;; Append one sealed chunk (internal only).
   (def- shb-emit ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder
     (make-safehtmlbuilder (cons s (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b)
-      (safehtmlbuilder-pending b) (safehtmlbuilder-depth b) (safehtmlbuilder-drop b)))
+      (safehtmlbuilder-pending b) (safehtmlbuilder-depth b) (safehtmlbuilder-drop b) nil))
 
   ;; Close a pending start tag with ">"; a void element is complete at that point and leaves the stack.
   (def- shb-seal ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (if (not (safehtmlbuilder-pending b))
-      b
-      (let ((tag (car (safehtmlbuilder-stack b))))
-        (if (html-void-tag-p tag)
-          (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (cdr (safehtmlbuilder-stack b)) nil
-            (fx- (safehtmlbuilder-depth b) 1) 0)
-          (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) nil
-            (safehtmlbuilder-depth b) 0)))))
+    (cond
+      ((safehtmlbuilder-ignored-void b)
+       (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil
+         (safehtmlbuilder-depth b) (safehtmlbuilder-drop b) nil))
+      ((not (safehtmlbuilder-pending b)) b)
+      ((html-void-tag-p (car (safehtmlbuilder-stack b)))
+       (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (cdr (safehtmlbuilder-stack b)) nil
+         (fx- (safehtmlbuilder-depth b) 1) 0 nil))
+      (t
+       (make-safehtmlbuilder (cons ">" (safehtmlbuilder-chunks b)) (safehtmlbuilder-stack b) nil
+         (safehtmlbuilder-depth b) 0 nil))))
 
-  ;; Same builder with the dropped-subtree depth changed by delta.
-  (def- shb-drop ((b SafeHtmlBuilder) (delta i64)) -> SafeHtmlBuilder
-    (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) (safehtmlbuilder-pending b)
-      (safehtmlbuilder-depth b) (fx+ (safehtmlbuilder-drop b) delta)))
+  ;; Track skipped elements; a skipped void tag can be sealed but never adds a subtree level.
+  (def- shb-drop ((b SafeHtmlBuilder) (delta i64) (ignored-void bool)) -> SafeHtmlBuilder
+    (make-safehtmlbuilder (safehtmlbuilder-chunks b) (safehtmlbuilder-stack b) nil
+      (safehtmlbuilder-depth b) (fx+ (safehtmlbuilder-drop b) delta) ignored-void))
 
-  ;; Open an element. Like HElem, a tag outside the allowlist, any element inside RCDATA (<title>, <textarea>), or
-  ;; nesting past 128 levels drops the whole subtree up to its matching html-sb-close.
+  ;; Open an element unless its subtree is excluded by the tag, RCDATA or depth rules.
   (def html-sb-open ((b SafeHtmlBuilder) (tag sym)) -> SafeHtmlBuilder
-    (if (fx> (safehtmlbuilder-drop b) 0)
-      (shb-drop b 1)
-      (let* ((b1 (shb-seal b))
-             (st (safehtmlbuilder-stack b1)))
-        (if (or (not (html-tag-allowed-p tag))
-                (and (pairp st) (html-rcdata-tag-p (car st)))
-                (fx>= (safehtmlbuilder-depth b1) 128))
-          (shb-drop b1 1)
-          (make-safehtmlbuilder (cons (cat "<" (lower-name tag)) (safehtmlbuilder-chunks b1)) (cons tag st) t
-            (fx+ (safehtmlbuilder-depth b1) 1) 0)))))
+    (let* ((b1 (shb-seal b))
+           (st (safehtmlbuilder-stack b1)))
+      (if (or (fx> (safehtmlbuilder-drop b1) 0)
+              (not (html-tag-allowed-p tag))
+              (and (pairp st) (html-rcdata-tag-p (car st)))
+              (fx>= (safehtmlbuilder-depth b1) 128))
+        (if (html-void-tag-p tag) (shb-drop b1 0 t) (shb-drop b1 1 nil))
+        (make-safehtmlbuilder (cons (cat "<" (lower-name tag)) (safehtmlbuilder-chunks b1)) (cons tag st) t
+          (fx+ (safehtmlbuilder-depth b1) 1) 0 nil))))
 
   ;; Emit one attribute on the pending start tag with exactly the HtmlNode attribute rules (dropped otherwise).
   (def- shb-attr ((b SafeHtmlBuilder) (a HtmlAttr)) -> SafeHtmlBuilder
@@ -628,26 +630,29 @@
   (def html-sb-attr-id ((b SafeHtmlBuilder) (id str)) -> SafeHtmlBuilder
     (shb-attr b (AAttr 'id id)))
 
-  ;; Finish the pending start tag (optional: text, children and close finish it implicitly).
+  ;; Finish a start tag. Seal void tags with this or close before closing the enclosing element.
   (def html-sb-end-open ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
-    (if (fx> (safehtmlbuilder-drop b) 0) b (shb-seal b)))
+    (shb-seal b))
 
-  ;; Append HTML-escaped text (dropped inside a dropped subtree or past the depth bound, like HText).
+  ;; Match the tree renderer: RCDATA text is part of its parent even at the depth bound.
   (def html-sb-text ((b SafeHtmlBuilder) (s str)) -> SafeHtmlBuilder
-    (if (fx> (safehtmlbuilder-drop b) 0)
-      b
-      (let ((b1 (shb-seal b)))
-        (if (fx>= (safehtmlbuilder-depth b1) 128) b1 (shb-emit b1 (html-escape-text s))))))
+    (let* ((b1 (shb-seal b))
+           (st (safehtmlbuilder-stack b1)))
+      (if (or (fx> (safehtmlbuilder-drop b1) 0)
+              (and (fx>= (safehtmlbuilder-depth b1) 128) (not (and (pairp st) (html-rcdata-tag-p (car st))))))
+        b1
+        (shb-emit b1 (html-escape-text s)))))
 
   ;; Append the decimal digits of an integer.
   (def html-sb-int ((b SafeHtmlBuilder) (i i64)) -> SafeHtmlBuilder
     (html-sb-text b (str i)))
 
-  ;; Close the innermost open element ("</tag>"). A void element is already complete after its start tag, so a close
-  ;; right after opening one only finishes the start tag; a close with nothing open is ignored.
+  ;; Close the innermost element. If a void start tag is still pending (even if suppressed),
+  ;; this call only seals it. A close with no open element or pending tag does nothing.
   (def html-sb-close ((b SafeHtmlBuilder)) -> SafeHtmlBuilder
     (cond
-      ((fx> (safehtmlbuilder-drop b) 0) (shb-drop b -1))
+      ((safehtmlbuilder-ignored-void b) (shb-seal b))
+      ((fx> (safehtmlbuilder-drop b) 0) (shb-drop b -1 nil))
       ((and (safehtmlbuilder-pending b) (html-void-tag-p (car (safehtmlbuilder-stack b)))) (shb-seal b))
       (t
        (let* ((b1 (shb-seal b))
@@ -655,7 +660,7 @@
          (if (null st)
            b1
            (make-safehtmlbuilder (cons (cat "</" (lower-name (car st)) ">") (safehtmlbuilder-chunks b1)) (cdr st) nil
-             (fx- (safehtmlbuilder-depth b1) 1) 0))))))
+             (fx- (safehtmlbuilder-depth b1) 1) 0 nil))))))
 
   ;; Close every open element and seal the document into an unforgeable SafeHtml.
   (def html-sb-finish ((b SafeHtmlBuilder)) -> SafeHtml
