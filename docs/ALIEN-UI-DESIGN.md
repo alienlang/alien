@@ -301,7 +301,7 @@ const AmSlabConfig AM_SLAB_WIDGET = {
        + (size_t)total_scroll_views * 17U   /* AM_BP_SCROLL_RESTORE per AM_VIEW_SCROLL_VIEW */
        + (size_t)present_count * 12U + total_present_title_bytes;
    ```
-   Whenever `reset_bound > app->cfg.patch_buf_bytes`, run exact `count_only` serialization (`am_pw_begin(..., true)`); if exact `FULL_RESET` size `> app->cfg.patch_buf_bytes`, reject with `AM_ERR_OOM (-7)` **before commit**! CI verifies `reset_bound >= exact_count_only` on adversarial trees plus exact-fit, `+1 B` overflow, `widget_140_nodes_reset`, and `widget_pool_overflow_recovery`.
+   Whenever `reset_bound > app->cfg.patch_buf_bytes`, run exact `count_only` serialization (`am_pw_begin(..., true)`); if exact `FULL_RESET` size `> app->cfg.patch_buf_bytes`, reject with `AM_ERR_OOM (-7)` **before commit**! A `FULL_RESET` over `AM_MAX_PATCH_OPS` stays `AM_ERR_FRAME_LIMIT` even when its bytes overflow too (the `count_only` writer measures exact totals past an overflow, and the pure engine applies the same rule). CI verifies `reset_bound >= exact_count_only` on adversarial trees plus exact-fit, `+1 B` overflow, `widget_140_nodes_reset`, and `widget_pool_overflow_recovery`.
 
 ### 3.2 Exact Measured Arena Bytes & Fresh-Instance Wasm32 Pages (With `256 KiB` Stack)
 
