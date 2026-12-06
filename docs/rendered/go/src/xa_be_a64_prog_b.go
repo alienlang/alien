@@ -1081,7 +1081,10 @@ func xaBeA64ElfRtPlan(usesJitP any, lmod any, extraRoots any) any {
 // honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 func xaBeA64BuildElfFromAirOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any) any {
-	cmod0 := xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true)
+	cmod0 := xaBeA64CmodWithLse(
+		xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+		xaBeA64CliLseP(),
+	)
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -2188,23 +2191,33 @@ func xaBeA64TrampSaTcOnto(cSym any, failLbl any, acc any) any {
 	return alCons([]any{alSym("lbl"), okLbl}, __th_14)
 }
 
-// Clear the TC's pending error and release-decrement the aggregate only on
-// its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
-func xaBeA64TrampClearErrOnto(libP any, done any, retry any, acc any) any {
+// Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+// Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
+func xaBeA64TrampClearErrOnto(libP any, lseP any, done any, retry any, acc any) any {
 	if (!alTruthy(libP)) {
 		return xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, acc)
 	} else {
-		__th_1 := acc
-		__th_2 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70048, 17, __th_1)
-		__th_3 := alCons([]any{alSym("cbz"), 16, done}, __th_2)
-		__th_4 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, __th_3)
-		__th_5 := alCons([]any{alSym("adr-lbl"), 17, "rt_lib_err_active"}, __th_4)
-		__th_6 := alCons([]any{alSym("lbl"), retry}, __th_5)
-		__th_7 := alCons([]any{alSym("ldaxr-x"), 16, 17}, __th_6)
-		__th_8 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_7)
-		__th_9 := alCons([]any{alSym("stlxr-x"), 9, 16, 17}, __th_8)
-		__th_10 := alCons([]any{alSym("cbnz"), 9, retry}, __th_9)
-		return alCons([]any{alSym("lbl"), done}, __th_10)
+		a0 := func() any {
+			__th_1 := acc
+			__th_2 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 70048, 17, __th_1)
+			__th_3 := alCons([]any{alSym("cbz"), 16, done}, __th_2)
+			__th_4 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70048, 17, __th_3)
+			return alCons([]any{alSym("adr-lbl"), 17, "rt_lib_err_active"}, __th_4)
+		}()
+		if alTruthy(lseP) {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("movn"), 16, 0, 0}, __th_1)
+			__th_3 := alCons([]any{alSym("ldaddal-x"), 16, 31, 17}, __th_2)
+			return alCons([]any{alSym("lbl"), done}, __th_3)
+		} else {
+			__th_1 := a0
+			__th_2 := alCons([]any{alSym("lbl"), retry}, __th_1)
+			__th_3 := alCons([]any{alSym("ldaxr-x"), 16, 17}, __th_2)
+			__th_4 := alCons([]any{alSym("sub-i"), 16, 16, 1}, __th_3)
+			__th_5 := alCons([]any{alSym("stlxr-x"), 9, 16, 17}, __th_4)
+			__th_6 := alCons([]any{alSym("cbnz"), 9, retry}, __th_5)
+			return alCons([]any{alSym("lbl"), done}, __th_6)
+		}
 	}
 }
 
@@ -2251,6 +2264,7 @@ func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP an
 		__th_2 := xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1)
 		__th_3 := xaBeA64TrampClearErrOnto(
 			libP,
+			alAnd((!(tgtDesc == nil)), func() any { return xaTgtAppleP(tgtDesc) }),
 			alCat(".Ltramp_clre_", cSym),
 			alCat(".Ltramp_retre_", cSym),
 			__th_2,
@@ -2321,6 +2335,7 @@ func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP an
 		__th_4 := xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3)
 		__th_5 := xaBeA64TrampClearErrOnto(
 			libP,
+			alAnd((!(tgtDesc == nil)), func() any { return xaTgtAppleP(tgtDesc) }),
 			alCat(".Ltramp_clrx_", cSym),
 			alCat(".Ltramp_retrx_", cSym),
 			__th_4,

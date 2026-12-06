@@ -23077,7 +23077,7 @@ xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath,
         true -> LibPfx;
         false -> ""
     end,
-    MtOpts = xa_mt_opts_mk(Td, true, LibP, Pfx, Minos, Sdk),
+    MtOpts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td, true, LibP, Pfx, Minos, Sdk), xa_be_a64_cli_lse_p()),
     Cmod0 = xa_air_prep_cmod_mt_stash(Forms, CapsStr, Shk, O2, Contracts, TcMode, MtOpts, AllowStash),
     Ffi = xa_cmod_ffi(Cmod0),
     Exts = case (is_list(Ffi) andalso Ffi =/= []) of
@@ -23271,11 +23271,14 @@ xa_obj_cli_parse(Av, Opts) ->
                                                                                 true -> xa_obj_cli_parse(Rest, al_put(Opts, "contracts", true));
                                                                                 false -> case (A =:= "--eval-host") of
                                                                                     true -> xa_obj_cli_parse(Rest, al_put(Opts, "eval-host", true));
-                                                                                    false -> case (A =:= "--file") of
-                                                                                        true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "file", al_car(Rest)));
-                                                                                        false -> case (A =:= "--aln-manifest") of
-                                                                                            true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "manifest", al_car(Rest)));
-                                                                                            false -> error(("xa-compile-air-obj-cli: unknown option: " ++ al_str(A)))
+                                                                                    false -> case (A =:= "--a64-lse") of
+                                                                                        true -> xa_obj_cli_parse(Rest, al_put(Opts, "a64-lse", true));
+                                                                                        false -> case (A =:= "--file") of
+                                                                                            true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "file", al_car(Rest)));
+                                                                                            false -> case (A =:= "--aln-manifest") of
+                                                                                                true -> xa_obj_cli_parse(al_cdr(Rest), al_put(Opts, "manifest", al_car(Rest)));
+                                                                                                false -> error(("xa-compile-air-obj-cli: unknown option: " ++ al_str(A)))
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
