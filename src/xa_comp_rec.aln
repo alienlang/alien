@@ -715,40 +715,132 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; Collects the unit's record-valued aliases `(type Name (record ...))` (and plain aliases of them) into a table
-;; name -> record form, so the refinement desugar can read a parameter typed `Config` as its record.
+;; name -> record form, so the refinement desugar can read a parameter typed `Config` as its record. A
+;; parameterized alias `(type (Cfg a) T)` records `(" ?palias" params T)`, instantiated at each `(Cfg X)` use.
 (def xa-rec-collect-aliases (forms acc)
   (if (null forms)
     acc
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "type")
-               (xa-proper-list-p f) (equal (xa-list-len f) 3) (symbolp (nth 1 f))
-               (or (xa-rec-type-p (nth 2 f)) (and (symbolp (nth 2 f)) (not (null (nth 2 f))))))
-        (xa-rec-collect-aliases (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) (nth 2 f) acc))
+               (xa-proper-list-p f) (equal (xa-list-len f) 3))
+        (xa-rec-collect-aliases (cdr forms) (xa-rec-alias-entry (nth 1 f) (nth 2 f) acc))
         (xa-rec-collect-aliases (cdr forms) acc)))))
+
+;; Adds one `type` declaration (header `hdr`, target `tgt`) to the record alias table when it can denote a
+;; record: a plain alias of a record form or a name, or a parameterized alias of a record form, name or application.
+(def xa-rec-alias-entry (hdr tgt acc)
+  (cond
+    ((and (symbolp hdr) (not (null hdr)) (or (xa-rec-type-p tgt) (and (symbolp tgt) (not (null tgt)))))
+     (xa-avl-put (string-downcase (str hdr)) tgt acc))
+    ((and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr))
+          (or (xa-rec-type-p tgt) (and (symbolp tgt) (not (null tgt))) (and (pairp tgt) (xa-proper-list-p tgt))))
+     (xa-avl-put (string-downcase (str (car hdr))) (list " ?palias" (xa-rec-hdr-params (cdr hdr) nil) tgt) acc))
+    (t acc)))
+
+;; Lowercased parameter names of a parameterized alias header (a constrained `(a Trait)` parameter by its name).
+(def xa-rec-hdr-params (ps acc)
+  (cond
+    ((null (pairp ps)) (reverse acc))
+    ((and (pairp (car ps)) (symbolp (car (car ps)))) (xa-rec-hdr-params (cdr ps) (cons (string-downcase (str (car (car ps)))) acc)))
+    ((symbolp (car ps)) (xa-rec-hdr-params (cdr ps) (cons (string-downcase (str (car ps))) acc)))
+    (t (xa-rec-hdr-params (cdr ps) (cons "" acc)))))
 
 ;; Record form a raw annotation denotes for refinement purposes: the form itself, or the target of a
 ;; record-valued alias; nil otherwise.
 (def xa-rec-refine-target (rawt ratab)
   (xa-rec-refine-target-loop rawt ratab 0))
 
-;; Follows plain alias chains (`(type Cfg2 Cfg1)`) up to 16 hops to the record form they name, else nil.
+;; Follows plain alias chains (`(type Cfg2 Cfg1)`) and parameterized alias applications (`(Cfg str)`, its
+;; parameters substituted) up to 16 hops to the record form they name, else nil.
 (def xa-rec-refine-target-loop (x ratab n)
   (cond
     ((xa-rec-type-p x) x)
-    ((and (symbolp x) (not (null x)) (not (null ratab)) (< n 16))
-     (xa-rec-refine-target-loop (xa-sb-get-val (string-downcase (str x)) ratab) ratab (+ n 1)))
+    ((or (null ratab) (>= n 16)) nil)
+    ((and (symbolp x) (not (null x)))
+     (let ((e (xa-sb-get-val (string-downcase (str x)) ratab)))
+       (if (xa-rec-palias-p e) nil (xa-rec-refine-target-loop e ratab (+ n 1)))))
+    ((and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x))))
+     (xa-rec-refine-target-loop (xa-rec-palias-app (xa-sb-get-val (string-downcase (str (car x))) ratab) (cdr x)) ratab (+ n 1)))
     (t nil)))
 
-;; Conjoins the field predicates of a record over value expression `to`. Each field is read with the
-;; shadow-proof `__xa_b_map-get`; an optional field (or any field below an optional ancestor) only checks when
-;; its key is present (`(or (not (__xa_b_map-has ...)) pred)`), so an absent optional refined field never traps.
+;; True for a parameterized alias entry of the record alias table.
+(def xa-rec-palias-p (e)
+  (and (pairp e) (equal (car e) " ?palias")))
+
+;; Body of parameterized alias entry `e` instantiated with type arguments `args`, or nil when `e` is no such
+;; entry or the arity differs.
+(def xa-rec-palias-app (e args)
+  (if (and (xa-rec-palias-p e) (equal (xa-list-len (nth 1 e)) (xa-list-len args)))
+    (xa-rec-psubst (nth 2 e) (xa-rec-zip-env (nth 1 e) args nil))
+    nil))
+
+;; Lookup table parameter name -> type argument.
+(def xa-rec-zip-env (ps args acc)
+  (if (or (null ps) (null args)) acc (xa-rec-zip-env (cdr ps) (cdr args) (xa-avl-put (car ps) (car args) acc))))
+
+;; Raw type `x` with every parameter symbol bound in `env` replaced by its argument (a row name after `&open`
+;; stays verbatim, so the record form always parses).
+(def xa-rec-psubst (x env)
+  (cond
+    ((and (symbolp x) (not (null x)) (not (eq x t)) (not (null (xa-sb-has-p (string-downcase (str x)) env))))
+     (xa-sb-get-val (string-downcase (str x)) env))
+    ((and (pairp x) (xa-proper-list-p x)) (xa-rec-psubst-list x env nil))
+    (t x)))
+
+;; Maps `xa-rec-psubst` over the elements of a raw type application.
+(def xa-rec-psubst-list (xs env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((xa-rec-sym-is-p (car xs) "&open") (xa-rev-prepend acc xs))
+    (t (xa-rec-psubst-list (cdr xs) env (cons (xa-rec-psubst (car xs) env) acc)))))
+
+;; Base spelling of a raw type for the record refinement lowering: an inline refinement `(i64 p (> p 0))` on a
+;; record field (at any record depth, also under `(? ...)`) is replaced by its base, its predicate going to the
+;; synthesized contract; every other type is kept verbatim.
+(def xa-rec-strip-ref (typ tnames tpset)
+  (let ((uw (xa-ref-unwrap-opt typ 0)))
+    (if (equal (cdr uw) 0)
+      (xa-rec-strip-ref-core typ tnames tpset)
+      (xa-ref-rewrap-opt (xa-rec-strip-ref-core (car uw) tnames tpset) (cdr uw)))))
+
+;; `xa-rec-strip-ref` of a type with its `(? ...)` wrappers already peeled.
+(def xa-rec-strip-ref-core (typ tnames tpset)
+  (cond
+    ((xa-rec-type-p typ) (cons (car typ) (xa-rec-strip-ref-items (cdr typ) tnames tpset nil)))
+    ((equal (xa-ref-spec-kind typ tnames tpset) 2) (car typ))
+    (t typ)))
+
+;; Strips the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+(def xa-rec-strip-ref-items (items tnames tpset acc)
+  (cond
+    ((null (pairp items)) (xa-rev-prepend acc items))
+    ((xa-rec-sym-is-p (car items) "&open") (xa-rev-prepend acc items))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 2))
+     (xa-rec-strip-ref-items (cdr items) tnames tpset
+       (cons (list (car (car items)) (xa-rec-strip-ref (nth 1 (car items)) tnames tpset)) acc)))
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (equal (xa-list-len (car items)) 3))
+     (xa-rec-strip-ref-items (cdr items) tnames tpset
+       (cons (list (car (car items)) (nth 1 (car items)) (xa-rec-strip-ref (nth 2 (car items)) tnames tpset)) acc)))
+    (t (xa-rec-strip-ref-items (cdr items) tnames tpset (cons (car items) acc)))))
+
+;; Fresh local naming a field read below value `to`: distinct from every enclosing one (it extends `to`'s own
+;; name), so a nested `null` / `has` test narrows a variable, never a `map-get` expression.
+(def xa-rec-rf-var (to)
+  (if (and (symbolp to) (not (null to)) (xa-ref-prefix-p (str to) "__xa_rf"))
+    (string-to-symbol (cat (str to) "_"))
+    (string-to-symbol "__xa_rf")))
+
+;; Conjoins the field predicates of a record over local `to`. Each field is read with the shadow-proof
+;; `__xa_b_map-get` into a fresh `let` local the field predicate tests; an optional field only checks when its
+;; key is present (`(or (not (__xa_b_map-has to ...)) pred)`, which narrows `to`), so an absent field never traps.
 (def xa-rec-refine-fields (fields to rtab tnames tpset ctx ratab depth acc)
   (if (null fields)
     acc
     (let* ((f (car fields))
            (qk (list 'quote (string-to-symbol (car f))))
-           (rd (list '__xa_b_map-get to qk))
-           (p (xa-rec-refine-one (nth 2 f) rd rtab tnames tpset ctx ratab depth))
+           (v (xa-rec-rf-var to))
+           (p0 (xa-rec-refine-one (nth 2 f) v rtab tnames tpset ctx ratab depth))
+           (p (if (null p0) nil (list 'let (list (list v (list '__xa_b_map-get to qk))) p0)))
            (gp (cond
                  ((null p) nil)
                  ((nth 1 f) p)
@@ -768,10 +860,36 @@
          (if (null r) nil (cdr r)))))))
 
 ;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
-;; the base type is kept verbatim (alias expansion reduces refined field aliases to their base later).
+;; the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
+;; expansion reduces refined field aliases to their base later.
 (def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
   (let ((rt (xa-rec-refine-target rawt ratab)))
     (if (null rt)
       nil
       (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
-        (if (null p) nil (cons rawt p))))))
+        (if (null p) nil (cons (xa-rec-strip-ref rawt tnames tpset) p))))))
+
+;; True when a record type (directly, under `(? ...)`, or nested in a field) has a field type that may be an
+;; inline refinement spec (a list of 3+ items), so the refinement desugar's shallow scan runs on its unit.
+(def xa-rec-ref-scan-p (typ)
+  (xa-rec-ref-scan-loop (list typ) 0))
+
+;; Worklist worker of `xa-rec-ref-scan-p`, bounded by a node budget.
+(def xa-rec-ref-scan-loop (stk n)
+  (if (or (null stk) (> n 4096))
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((xa-rec-type-p x) (xa-rec-ref-scan-loop (xa-rec-ref-scan-items (cdr x) (cdr stk)) (+ n 1)))
+        ((and (pairp x) (xa-proper-list-p x) (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?"))
+         (xa-rec-ref-scan-loop (cons (nth 1 x) (cdr stk)) (+ n 1)))
+        ((and (pairp x) (xa-proper-list-p x) (>= (xa-list-len x) 3) (> n 0)) t)
+        (t (xa-rec-ref-scan-loop (cdr stk) (+ n 1)))))))
+
+;; Pushes the field type of every `(:k T)` / `(:k :opt T)` item of a record form onto `stk`.
+(def xa-rec-ref-scan-items (items stk)
+  (cond
+    ((null (pairp items)) stk)
+    ((and (pairp (car items)) (xa-proper-list-p (car items)) (>= (xa-list-len (car items)) 2))
+     (xa-rec-ref-scan-items (cdr items) (cons (car (reverse (car items))) stk)))
+    (t (xa-rec-ref-scan-items (cdr items) stk))))
