@@ -3012,6 +3012,52 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"]
     } else if (hn == "fd-mmap-read-f64-vec") {
         vec![3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"]
+    } else if (hn == "fd-mmap-read-i32-vec") {
+        vec![3, 3, "rt_b_fd_mmap_read_i32_vec", "fs-ro"]
+    } else if (hn == "fd-mmap-read-f32-vec") {
+        vec![3, 3, "rt_b_fd_mmap_read_f32_vec", "fs-ro"]
+    } else if (hn == "bytes-crc32c") {
+        vec![3, 3, "rt_b_bytes_crc32c", None]
+    } else if (hn == "bytes-to-i64-vec") {
+        vec![3, 3, "rt_b_bytes_to_i64_vec", None]
+    } else if (hn == "bytes-to-f64-vec") {
+        vec![3, 3, "rt_b_bytes_to_f64_vec", None]
+    } else if (hn == "bytes-to-i32-vec") {
+        vec![3, 3, "rt_b_bytes_to_i32_vec", None]
+    } else if (hn == "bytes-to-f32-vec") {
+        vec![3, 3, "rt_b_bytes_to_f32_vec", None]
+    } else if (hn == "bytes-from-tvec") {
+        vec![3, 3, "rt_b_bytes_from_tvec", None]
+    } else if (hn == "i32-vec-filter-range") {
+        vec![5, 5, "rt_b_i32_vec_filter_range", None]
+    } else if (hn == "f64-vec-filter-sel") {
+        vec![5, 5, "rt_b_f64_vec_filter_sel", None]
+    } else if (hn == "i32-vec-hist") {
+        vec![4, 4, "rt_b_i32_vec_hist", None]
+    } else if (hn == "f64-vec-scatter-add") {
+        vec![5, 5, "rt_b_f64_vec_scatter_add", None]
+    } else if (hn == "i64-vec-radix-part8") {
+        vec![4, 4, "rt_b_i64_vec_radix_part8", None]
+    } else if (hn == "i32-vec-pack-cond") {
+        vec![7, 7, "rt_b_i32_vec_pack_cond", None]
+    } else if (hn == "i64-vec-count-distinct-sel") {
+        vec![2, 2, "rt_b_i64_vec_count_distinct_sel", None]
+    } else if (hn == "i64-vec-hash-sum") {
+        vec![4, 4, "rt_b_i64_vec_hash_sum", None]
+    } else if (hn == "f64-vec-mul-add1") {
+        vec![3, 3, "rt_b_f64_vec_mul_add1", None]
+    } else if (hn == "f64-vec-scatter-add2") {
+        vec![6, 6, "rt_b_f64_vec_scatter_add2", None]
+    } else if (hn == "i32-vec-filter-sel") {
+        vec![4, 4, "rt_b_i32_vec_filter_sel", None]
+    } else if (hn == "f64-vec-dot-sel") {
+        vec![3, 3, "rt_b_f64_vec_dot_sel", None]
+    } else if (hn == "i32-vec-mask-range") {
+        vec![5, 5, "rt_b_i32_vec_mask_range", None]
+    } else if (hn == "f64-vec-mask-filter") {
+        vec![6, 6, "rt_b_f64_vec_mask_filter", None]
+    } else if (hn == "f64-vec-mask-dot") {
+        vec![4, 4, "rt_b_f64_vec_mask_dot", None]
     } else if (hn == "__xa_b_f64") {
         vec![1, 1, "rt_b_f64", None]
     } else if (hn == "__xa_slice_chk") {

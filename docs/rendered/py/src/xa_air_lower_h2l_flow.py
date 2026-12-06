@@ -605,7 +605,7 @@ def xa_air_h2l_mark_f64_arg(opnd, orig_opnd, b, other_op, other_orig_op, is_bin,
     else:
         vn = xa_air_v_op_arg1(opnd)
         db = xa_sb_get_val(vn, def_blk)
-        if (((db is None) or (not al_num_eq(db, b))) and (not al_truthy(xa_sb_has_p(vn, pbox)))):
+        if (((db is None) or (db > b)) and (not al_truthy(xa_sb_has_p(vn, pbox)))):
             return xa_sb_put(vn, True, mb0)
         elif (al_truthy(is_bin) and
             (not (al_truthy(xa_air_h2l_op_is_kind_p(other_orig_op, kmap, "f64")) or
@@ -648,9 +648,14 @@ def xa_air_h2l_fp_mark_edge_args(args, qs, b, subst, def_blk, conv, must_box):
             if al_eq(xa_air_v_op_tag(a), sym("var"))
             else None
         )
+        db = (None if (rv is None) else xa_sb_get_val(rv, def_blk))
         keep = (
             (
-                (al_equal(xa_sb_get_val(rv, def_blk), b) if al_truthy(xa_sb_has_p(nth(0, q), conv)) else None)
+                (
+                    (al_bool((not (db is None))) and al_bool((db <= b)))
+                    if al_truthy(xa_sb_has_p(nth(0, q), conv))
+                    else None
+                )
                 if pairp(q)
                 else None
             )
@@ -1180,10 +1185,8 @@ def xa_air_h2l_blks_loop(blocks, b, nb, valtbl, fp, seed, st):
         battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         term = xa_air_blk_term(blk)
-        st1 = xa_air_h2l_st_set_f64map(
-            xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st)),
-            seed
-        )
+        st0 = xa_air_h2l_open_blk(bname, bparams, battrs, xa_air_h2l_vs_enter(b, st))
+        st1 = (xa_air_h2l_st_set_f64map(st0, seed) if al_num_eq(b, 0) else st0)
         vs1 = xa_air_h2l_st_vs(st1)
         fz = (None if (vs1 is None) else xa_sb_get_val(b, vs1[7]))
         if (not (fz is None)):

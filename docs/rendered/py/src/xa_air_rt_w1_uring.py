@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 34 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 37 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -870,6 +870,147 @@ def xa_air_rt_w1u_fd_mmap_read_f64_vec_routine():
                 ]
             ]
         ]
+    ]
+
+# Shared 4-byte-element bulk mmap reader into fresh i32-vec (subtag 184) or f32-vec (subtag 88).
+def xa_air_rt_w1u_mmap_read_vec4_routine():
+    return [
+        sym("routine"),
+        "rt_w1u_mmap_read_vec4",
+        [
+            [sym("handle_v"), sym("val")],
+            [sym("boff_v"), sym("val")],
+            [sym("count_v"), sym("val")],
+            [sym("subtag"), sym("i64")]
+        ],
+        sym("->"),
+        [sym("val")],
+        [sym("call-void"), "rt_w1s_chk_cap", 2],
+        [
+            sym("if"),
+            [
+                sym("or"),
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("handle_v")], 7], 0],
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("boff_v")], 7], 0],
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("count_v")], 7], 0]
+            ],
+            [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+        ],
+        [
+            sym("let*"),
+            [
+                [sym("handle"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("handle_v")], 3]],
+                [sym("boff"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("boff_v")], 3]],
+                [sym("count"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("count_v")], 3]]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("<="), sym("handle"), 0],
+                    [sym("<"), sym("boff"), 0],
+                    [sym("<"), sym("count"), 0],
+                    [sym("u>"), sym("count"), 16777216]
+                ],
+                [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [None]]]
+            ],
+            [
+                sym("let"),
+                [[sym("nbytes"), sym("i64"), [sym("shl"), sym("count"), 2]]],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("call"), "rt_w1u_check_range", sym("handle"), sym("boff"), sym("nbytes")], 0],
+                    [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [None]]]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16, sym("nbytes")], 7], -8]],
+                        [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                        [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                    ],
+                    [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], sym("subtag")]],
+                    [sym("store"), sym("i64"), sym("pp"), 8, sym("count")],
+                    [
+                        sym("if"),
+                        [sym(">"), sym("nbytes"), 0],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("+"), sym("p"), [sym("-"), sym("totb"), 8]]],
+                            0,
+                            0
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("vv"), sym("val"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]],
+                        [sym("if"), [sym("=="), sym("nbytes"), 0], [sym("ret"), sym("vv")]],
+                        [
+                            sym("let"),
+                            [[sym("info"), sym("ptr"), [sym("alloca"), 8]]],
+                            [
+                                sym("let"),
+                                [[sym("base"), sym("i64"), [sym("call"), "rt_w1u_acquire_reader", sym("handle"), sym("info")]]],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("base"), 0],
+                                    [sym("progn"), [sym("call-void"), "rt_w1s_io_err"], [sym("ret"), [None]]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("mlen"), sym("i64"), [sym("load"), sym("i64"), sym("info"), 0]]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [sym("u>"), sym("boff"), sym("mlen")],
+                                            [sym("u>"), sym("nbytes"), [sym("-"), sym("mlen"), sym("boff")]]
+                                        ],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                                            [sym("call-void"), "rt_w1s_io_err"],
+                                            [sym("ret"), [None]]
+                                        ]
+                                    ],
+                                    [
+                                        sym("memcpy"),
+                                        [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("vv")], 5], 16]],
+                                        [sym("i64->ptr"), [sym("+"), sym("base"), sym("boff")]],
+                                        sym("nbytes")
+                                    ],
+                                    [sym("call-void"), "rt_w1u_release_reader", sym("handle")],
+                                    [sym("ret"), sym("vv")]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# fd-mmap-read-i32-vec: bulk copy count little-endian i32s from mapped region into fresh i32-vec (subtag 184).
+def xa_air_rt_w1u_fd_mmap_read_i32_vec_routine():
+    return [
+        sym("routine"),
+        "rt_b_fd_mmap_read_i32_vec",
+        [[sym("handle_v"), sym("val")], [sym("boff_v"), sym("val")], [sym("count_v"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 184]
+    ]
+
+# fd-mmap-read-f32-vec: bulk copy count IEEE-754 f32s from mapped region into fresh f32-vec (subtag 88).
+def xa_air_rt_w1u_fd_mmap_read_f32_vec_routine():
+    return [
+        sym("routine"),
+        "rt_b_fd_mmap_read_f32_vec",
+        [[sym("handle_v"), sym("val")], [sym("boff_v"), sym("val")], [sym("count_v"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("tailcall"), "rt_w1u_mmap_read_vec4", sym("handle_v"), sym("boff_v"), sym("count_v"), 88]
     ]
 
 # uring-probe: test Linux io_uring availability by attempting io_uring_setup and closing.
@@ -3406,6 +3547,9 @@ def xa_air_rt_w1u_routines():
         xa_air_rt_w1u_fd_mmap_read_i64_routine(),
         xa_air_rt_w1u_fd_mmap_read_i64_vec_routine(),
         xa_air_rt_w1u_fd_mmap_read_f64_vec_routine(),
+        xa_air_rt_w1u_mmap_read_vec4_routine(),
+        xa_air_rt_w1u_fd_mmap_read_i32_vec_routine(),
+        xa_air_rt_w1u_fd_mmap_read_f32_vec_routine(),
         xa_air_rt_w1u_uring_probe_routine(),
         xa_air_rt_w1u_pwrite_fallback_routine(),
         xa_air_rt_w1u_pread_fallback_routine(),

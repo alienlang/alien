@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 91 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -186,7 +186,81 @@ func xaAirOptLicmPureOps() any {
 	}
 }
 
-// Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted).
+// True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
+func xaAirOptLicmPvecKindP(facts any) any {
+	if (facts == nil) {
+		return nil
+	} else if (pairp(alHead(facts)) && alEqual(alHead(alHead(facts)), "kind") && pairp(alTail(alHead(facts)))) {
+		k := nth(1, alHead(facts))
+		if (alEqual(k, "i64-vec") ||
+			alEqual(k, "f64-vec") ||
+			alEqual(k, "i32-vec") ||
+			alEqual(k, "f32-vec") ||
+			alEqual(k, "u8-vec")) {
+			return true
+		} else {
+			return xaAirOptLicmPvecKindP(alTail(facts))
+		}
+	} else {
+		return xaAirOptLicmPvecKindP(alTail(facts))
+	}
+}
+
+// True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+func xaAirOptLicmSandboxTcP(op any, args any) any {
+	return (alEqual(op, "l.tc.load") &&
+		pairp(args) &&
+		pairp(alTail(args)) &&
+		alEq(alHead(nth(1, args)), alSym("imm-sym")) &&
+		alEqual(alStr(nth(1, nth(1, args))), "sandbox"))
+}
+
+// True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+func xaAirOptLicmVecLenArgsP(args any, valtbl any) any {
+	return alAnd(
+		pairp(args),
+		func() any {
+			return alAnd(
+				pairp(alTail(args)),
+				func() any {
+					return alAnd(
+						pairp(alTail(alTail(args))),
+						func() any {
+							return alAnd(
+								alEq(alHead(nth(0, args)), alSym("imm-type")),
+								func() any {
+									return alAnd(
+										alEqual(alStr(nth(1, nth(0, args))), "i64"),
+										func() any {
+											return alAnd(
+												xaAirOptLicmVarP(nth(1, args)),
+												func() any {
+													return alAnd(
+														alEq(alHead(nth(2, args)), alSym("imm-i")),
+														func() any {
+															return alAnd(
+																(nth(1, nth(2, args)) == 3),
+																func() any {
+																	return xaAirOptLicmPvecKindP(xaAirOptLicmFactsOf(nth(1, nth(1, args)), valtbl))
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 func xaAirOptLicmOpClass(op any) any {
 	if alTruthy(xaAirOptLicmStrInP(op, xaAirOptLicmPureOps())) {
 		return alSym("pure")
@@ -197,6 +271,8 @@ func xaAirOptLicmOpClass(op any) any {
 		return alSym("div")
 	} else if (alEqual(op, "l.load") || alEqual(op, "l.load.imm")) {
 		return alSym("load")
+	} else if alEqual(op, "l.tc.load") {
+		return alSym("tc-load")
 	} else {
 		return nil
 	}
@@ -840,18 +916,43 @@ func xaAirOptLicmCand(ins any, cx any, sel any, prefixOk any) any {
 }
 
 // Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+// Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+// and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
 func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, prefixOk any) any {
 	cls := xaAirOptLicmOpClass(op)
 	args := xaAirInstArgs(ins)
+	sbP := alAnd(
+		(!(alTruthy(alVecRef(cx, 5)))),
+		func() any {
+			return alAnd(alEq(cls, alSym("tc-load")), func() any { return xaAirOptLicmSandboxTcP(op, args) })
+		},
+	)
+	vlP := alAnd(
+		prefixOk,
+		func() any {
+			return alAnd(
+				alEqual(op, "l.load"),
+				func() any {
+					return alAnd(alEqual(dty, "i64"), func() any { return xaAirOptLicmVecLenArgsP(args, alVecRef(cx, 3)) })
+				},
+			)
+		},
+	)
 	if ((cls == nil) ||
-		(!(alTruthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk)))) ||
+		((!alTruthy(sbP)) &&
+			(!alTruthy(vlP)) &&
+			(!(alTruthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk))))) ||
 		(!(alTruthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel))))) {
 		return nil
 	} else {
 		nargs := xaAirOptLicmMapArgs(args, cx, sel, nil)
 		if alEq(nargs, alSym("no")) {
 			return nil
-		} else if (alTruthy(alVecRef(cx, 5)) &&
+		} else if (alTruthy(vlP) && (!(alTruthy(xaAirOptLicmVecLenArgsP(nargs, alVecRef(cx, 3)))))) {
+			return nil
+		} else if ((!alTruthy(sbP)) &&
+			(!alTruthy(vlP)) &&
+			alTruthy(alVecRef(cx, 5)) &&
 			(!(alEqual(dty, "val"))) &&
 			(!(alTruthy(xaAirOptLicmAllStableP(args, nargs, cx))))) {
 			return nil
@@ -952,7 +1053,12 @@ func xaAirOptLicmKeep(selRev any, need any, acc any) any {
 		free := alAnd(
 			(!(alEq(xaAirOptLicmOpClass(op), alSym("load")))),
 			func() any {
-				return alOr(xaAirOptLicmNoVarsP(args), func() any { return xaAirOptLicmFreeOpP(op) })
+				return alAnd(
+					(!(alEq(xaAirOptLicmOpClass(op), alSym("tc-load")))),
+					func() any {
+						return alOr(xaAirOptLicmNoVarsP(args), func() any { return xaAirOptLicmFreeOpP(op) })
+					},
+				)
 			},
 		)
 		if (alTruthy(free) && (!(alHas(need, dn)))) {

@@ -2050,7 +2050,9 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "fd-mmap-read-u8") ||
                     (nm == "fd-mmap-read-i64") ||
                     (nm == "fd-mmap-read-i64-vec") ||
-                    (nm == "fd-mmap-read-f64-vec")) {
+                    (nm == "fd-mmap-read-f64-vec") ||
+                    (nm == "fd-mmap-read-i32-vec") ||
+                    (nm == "fd-mmap-read-f32-vec")) {
                     "fs-ro"
                 } else if ((nm == "fd-open") ||
                     (nm == "fd-close") ||
@@ -2872,6 +2874,7 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
                         "bytes-skip-ws",
                         "bytes-scan-atom",
                         "bytes-find-byte",
+                        "bytes-crc32c",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/8, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/3, xa_air_opt_licm_dst_set/2, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_move_defs/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0]).
+-export([xa_air_opt_licm_opstr/1, xa_air_opt_licm_str_in_p/2, xa_air_opt_licm_pure_ops/0, xa_air_opt_licm_pvec_kind_p/1, xa_air_opt_licm_sandbox_tc_p/2, xa_air_opt_licm_vec_len_args_p/2, xa_air_opt_licm_op_class/1, xa_air_opt_licm_free_op_p/1, xa_air_opt_licm_var_p/1, xa_air_opt_licm_no_vars_p/1, xa_air_opt_licm_width_mask/1, xa_air_opt_licm_nonzero_imm_p/2, xa_air_opt_licm_tag_p/2, xa_air_opt_licm_facts_of/2, xa_air_opt_licm_type_of/2, xa_air_opt_licm_facts_sub_p/2, xa_air_opt_licm_nonptr_facts_p/1, xa_air_opt_licm_fresh/5, xa_air_opt_licm_fresh_blk/3, xa_air_opt_licm_nonptr_def_p/2, xa_air_opt_licm_any_le_p/2, xa_air_opt_licm_has_retreat_p/4, xa_air_opt_licm_be_succs/4, xa_air_opt_licm_backedges/5, xa_air_opt_licm_headers/3, xa_air_opt_licm_push_preds/3, xa_air_opt_licm_body_wl/4, xa_air_opt_licm_body_order/3, xa_air_opt_licm_outside_preds/3, xa_air_opt_licm_sum_op/2, xa_air_opt_licm_sum_insts/4, xa_air_opt_licm_summary/4, xa_air_opt_licm_refs_to/3, xa_air_opt_licm_edge_args/4, xa_air_opt_licm_all_pass_p/3, xa_air_opt_licm_all_same_p/3, xa_air_opt_licm_inv_params/7, xa_air_opt_licm_mk_cx/8, xa_air_opt_licm_param_has_p/2, xa_air_opt_licm_site/3, xa_air_opt_licm_dblk/2, xa_air_opt_licm_outside_p/2, xa_air_opt_licm_nonptr_vn_p/2, xa_air_opt_licm_map_opnd/3, xa_air_opt_licm_map_args/4, xa_air_opt_licm_facts_ok_p/3, xa_air_opt_licm_stable_p/3, xa_air_opt_licm_all_stable_p/3, xa_air_opt_licm_class_ok_p/5, xa_air_opt_licm_cand/4, xa_air_opt_licm_cand_op/7, xa_air_opt_licm_prefix_safe_p/1, xa_air_opt_licm_sel_insts/7, xa_air_opt_licm_sel_blks/6, xa_air_opt_licm_add_uses/2, xa_air_opt_licm_add_fact_uses/2, xa_air_opt_licm_keep/3, xa_air_opt_licm_dst_set/2, xa_air_opt_licm_drop_insts/6, xa_air_opt_licm_drop_blks/3, xa_air_opt_licm_move_defs/3, xa_air_opt_licm_vec_append/5, xa_air_opt_licm_loop_info/9, xa_air_opt_licm_pre_jump_p/2, xa_air_opt_licm_one/9, xa_air_opt_licm_loops/9, xa_air_opt_licm_bm_init/4, xa_air_opt_licm_blks_from_bm/5, xa_air_opt_licm_rename_params/5, xa_air_opt_licm_param_vars/2, xa_air_opt_licm_entry_pre/4, xa_air_opt_licm_vec_to_list/3, xa_air_opt_licm_run/4, xa_air_opt_licm_fn/1, xa_air_opt_licm_iota/3, xa_air_opt_licm_mod/1, xa_air_opt_licm_fns/2, xa_air_opt_licm_st_check/2, xa_air_opt_licm_st_fails/2, xa_air_opt_licm_st_find_fn_loop/2, xa_air_opt_licm_st_find_fn/2, xa_air_opt_licm_st_insts_def_p/4, xa_air_opt_licm_st_def_loop/4, xa_air_opt_licm_st_def_blk/2, xa_air_opt_licm_st_pos_src/0, xa_air_opt_licm_st_neg_src/0, xa_air_opt_licm_st_r2_src/0, xa_air_opt_licm_st_mod/0, xa_air_opt_licm_st_at_p/4, xa_air_opt_licm_st_r2_checks/1, xa_air_opt_licm_selftest/0]).
 
 %% Normalizes an AIR opcode (string or symbol) to its string spelling.
 xa_air_opt_licm_opstr(Op) ->
@@ -62,7 +62,71 @@ xa_air_opt_licm_pure_ops() ->
         "h.const"
     ].
 
-%% Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted).
+%% True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
+xa_air_opt_licm_pvec_kind_p(Facts) ->
+    case (Facts =:= nil orelse Facts =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Facts)) andalso
+            (al_car(al_car(Facts)) =:= "kind") andalso
+            al_pairp(al_cdr(al_car(Facts)))) of
+            true -> K = al_nth(1, al_car(Facts)),
+            case ((K =:= "i64-vec") orelse
+                (K =:= "f64-vec") orelse
+                (K =:= "i32-vec") orelse
+                (K =:= "f32-vec") orelse
+                (K =:= "u8-vec")) of
+                true -> true;
+                false -> xa_air_opt_licm_pvec_kind_p(al_cdr(Facts))
+            end;
+            false -> xa_air_opt_licm_pvec_kind_p(al_cdr(Facts))
+        end
+    end.
+
+%% True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+xa_air_opt_licm_sandbox_tc_p(Op, Args) ->
+    ((Op =:= "l.tc.load") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        (al_car(al_nth(1, Args)) =:= 'imm-sym') andalso
+        (al_str(al_nth(1, al_nth(1, Args))) =:= "sandbox")).
+
+%% True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+xa_air_opt_licm_vec_len_args_p(Args, Valtbl) ->
+    case (is_list(Args) andalso Args =/= []) of
+        true ->
+            case al_pairp(al_cdr(Args)) of
+                true ->
+                    case al_pairp(al_cdr(al_cdr(Args))) of
+                        true ->
+                            case (al_car(al_nth(0, Args)) =:= 'imm-type') of
+                                true ->
+                                    case (al_str(al_nth(1, al_nth(0, Args))) =:= "i64") of
+                                        true ->
+                                            case al_truthy(xa_air_opt_licm_var_p(al_nth(1, Args))) of
+                                                true ->
+                                                    case (al_car(al_nth(2, Args)) =:= 'imm-i') of
+                                                        true ->
+                                                            case (al_nth(1, al_nth(2, Args)) =:= 3) of
+                                                                true ->
+                                                                    xa_air_opt_licm_pvec_kind_p(xa_air_opt_licm_facts_of(al_nth(1, al_nth(1, Args)), Valtbl));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 xa_air_opt_licm_op_class(Op) ->
     case al_truthy(xa_air_opt_licm_str_in_p(Op, xa_air_opt_licm_pure_ops())) of
         true -> pure;
@@ -70,7 +134,10 @@ xa_air_opt_licm_op_class(Op) ->
             true -> 'div';
             false -> case ((Op =:= "l.load") orelse (Op =:= "l.load.imm")) of
                 true -> load;
-                false -> nil
+                false -> case (Op =:= "l.tc.load") of
+                    true -> 'tc-load';
+                    false -> nil
+                end
             end
         end
     end.
@@ -717,29 +784,56 @@ xa_air_opt_licm_cand(Ins, Cx, Sel, PrefixOk) ->
     end.
 
 %% Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+%% Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+%% and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
 xa_air_opt_licm_cand_op(Ins, Dsts, Dty, Op, Cx, Sel, PrefixOk) ->
     Cls = xa_air_opt_licm_op_class(Op),
     Args = xa_air_inst_args(Ins),
+    SbP = case (not al_truthy(al_at(Cx, 5))) of
+        true ->
+            case (Cls =:= 'tc-load') of true -> xa_air_opt_licm_sandbox_tc_p(Op, Args); false -> nil end;
+        false -> nil
+    end,
+    VlP = case al_truthy(PrefixOk) of
+        true ->
+            case (Op =:= "l.load") of
+                true ->
+                    case (Dty =:= "i64") of
+                        true ->
+                            xa_air_opt_licm_vec_len_args_p(Args, al_at(Cx, 3));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     case ((Cls =:= nil orelse Cls =:= []) orelse
-        (not al_truthy(xa_air_opt_licm_class_ok_p(Cls, Args, Dty, Cx, PrefixOk))) orelse
+        ((not al_truthy(SbP)) andalso
+            (not al_truthy(VlP)) andalso
+            (not al_truthy(xa_air_opt_licm_class_ok_p(Cls, Args, Dty, Cx, PrefixOk)))) orelse
         (not al_truthy(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(Ins), Cx, Sel)))) of
         true -> nil;
         false ->
             Nargs = xa_air_opt_licm_map_args(Args, Cx, Sel, nil),
             case (Nargs =:= no) of
                 true -> nil;
-                false -> case (al_truthy(al_at(Cx, 5)) andalso
-                    (not (Dty =:= "val")) andalso
-                    (not al_truthy(xa_air_opt_licm_all_stable_p(Args, Nargs, Cx)))) of
+                false -> case (al_truthy(VlP) andalso (not al_truthy(xa_air_opt_licm_vec_len_args_p(Nargs, al_at(Cx, 3))))) of
                     true -> nil;
-                    false -> xa_air_mk_inst(
-                        Dsts,
-                        xa_air_inst_op(Ins),
-                        Nargs,
-                        xa_air_inst_facts(Ins),
-                        xa_air_inst_src(Ins),
-                        xa_air_inst_attrs(Ins)
-                    )
+                    false -> case ((not al_truthy(SbP)) andalso
+                        (not al_truthy(VlP)) andalso
+                        al_truthy(al_at(Cx, 5)) andalso
+                        (not (Dty =:= "val")) andalso
+                        (not al_truthy(xa_air_opt_licm_all_stable_p(Args, Nargs, Cx)))) of
+                        true -> nil;
+                        false -> xa_air_mk_inst(
+                            Dsts,
+                            xa_air_inst_op(Ins),
+                            Nargs,
+                            xa_air_inst_facts(Ins),
+                            xa_air_inst_src(Ins),
+                            xa_air_inst_attrs(Ins)
+                        )
+                    end
                 end
             end
     end.
@@ -834,10 +928,14 @@ xa_air_opt_licm_keep(SelRev, Need, Acc) ->
             Dn = al_nth(0, al_car(xa_air_inst_dsts(Ins))),
             Free = case (not (xa_air_opt_licm_op_class(Op) =:= load)) of
                 true ->
-                    case xa_air_opt_licm_no_vars_p(Args) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xa_air_opt_licm_free_op_p(Op)
+                    case (not (xa_air_opt_licm_op_class(Op) =:= 'tc-load')) of
+                        true ->
+                            case xa_air_opt_licm_no_vars_p(Args) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_air_opt_licm_free_op_p(Op)
+                            end;
+                        false -> nil
                     end;
                 false -> nil
             end,

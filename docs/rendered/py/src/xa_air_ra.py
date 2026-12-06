@@ -1554,11 +1554,16 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
     attrs = xa_air_inst_attrs(ins)
     in_nurs_p = (
         (
-            al_equal(opstr, "call.rt") and
             (
-                al_equal(xa_air_v_callee_name(raw_args), "rt_w1d_in_nursery") and
                 (al_bool(al_num_eq(xa_list_len(raw_args), 2)) and al_bool(al_num_eq(xa_list_len(def_vids), 1)))
+                if al_truthy((
+                    lambda cn:
+                        (al_equal(cn, "rt_w1d_in_nursery") or al_equal(cn, "rt_w1d_vec_writable"))
+                )(xa_air_v_callee_name(raw_args)))
+                else None
             )
+            if al_equal(opstr, "call.rt")
+            else None
         )
         if al_truthy(x64_p)
         else None

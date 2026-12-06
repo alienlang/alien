@@ -374,7 +374,7 @@ def xa_be_x64_ffi_nogc_p(nm):
 def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
     if (al_len(rt_name) < 6):
         return None
-    elif al_equal(rt_name, "rt_w1d_in_nursery"):
+    elif (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_w1d_vec_writable")):
         return True
     elif al_truthy(xa_word_rt_nogc_p(rt_name)):
         return True
@@ -3254,7 +3254,7 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         rt_callee = (xa_air_v_callee_name(raw_args) if (al_truthy(rt_call_p) and pairp(raw_args)) else None)
         in_nurs_p = (
             (
-                al_equal(rt_callee, "rt_w1d_in_nursery") and
+                (al_equal(rt_callee, "rt_w1d_in_nursery") or al_equal(rt_callee, "rt_w1d_vec_writable")) and
                 (al_bool(al_num_eq(xa_list_len(raw_args), 2)) and al_bool(al_num_eq(xa_list_len(def_vids), 1)))
             )
             if al_truthy(rt_call_p)

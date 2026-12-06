@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 91 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -79,7 +79,78 @@ pub fn xa_air_opt_licm_pure_ops() -> Val {
     ]
 }
 
-/// Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted).
+/// True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
+pub fn xa_air_opt_licm_pvec_kind_p(facts: Val) -> Val {
+    if facts.is_none() {
+        None
+    } else if (pairp(head(facts)) && (head(head(facts)) == "kind") && pairp(tail(head(facts)))) {
+        let k = nth(1, head(facts));
+        if ((k == "i64-vec") ||
+            (k == "f64-vec") ||
+            (k == "i32-vec") ||
+            (k == "f32-vec") ||
+            (k == "u8-vec")) {
+            true
+        } else {
+            xa_air_opt_licm_pvec_kind_p(tail(facts))
+        }
+    } else {
+        xa_air_opt_licm_pvec_kind_p(tail(facts))
+    }
+}
+
+/// True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+pub fn xa_air_opt_licm_sandbox_tc_p(op: Val, args: Val) -> Val {
+    (
+        (op == "l.tc.load") &&
+        (
+            pairp(args) &&
+            (
+                pairp(tail(args)) &&
+                (al_eq(head(nth(1, args)), sym("imm-sym")) && ((nth(1, nth(1, args))).to_string() == "sandbox"))
+            )
+        )
+    )
+}
+
+/// True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+pub fn xa_air_opt_licm_vec_len_args_p(args: Val, valtbl: Val) -> Val {
+    if pairp(args) {
+        if pairp(tail(args)) {
+            if pairp(tail(tail(args))) {
+                if al_eq(head(nth(0, args)), sym("imm-type")) {
+                    if ((nth(1, nth(0, args))).to_string() == "i64") {
+                        if al_truthy(&(xa_air_opt_licm_var_p(nth(1, args)))) {
+                            if al_eq(head(nth(2, args)), sym("imm-i")) {
+                                if (nth(1, nth(2, args)) == 3) {
+                                    xa_air_opt_licm_pvec_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, args)), valtbl))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 pub fn xa_air_opt_licm_op_class(op: Val) -> Val {
     if al_truthy(&(xa_air_opt_licm_str_in_p(op, xa_air_opt_licm_pure_ops()))) {
         sym("pure")
@@ -87,6 +158,8 @@ pub fn xa_air_opt_licm_op_class(op: Val) -> Val {
         sym("div")
     } else if ((op == "l.load") || (op == "l.load.imm")) {
         sym("load")
+    } else if (op == "l.tc.load") {
+        sym("tc-load")
     } else {
         None
     }
@@ -666,18 +739,40 @@ pub fn xa_air_opt_licm_cand(ins: Val, cx: Val, sel: Val, prefix_ok: Val) -> Val 
 }
 
 /// Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+/// Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+/// and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
 pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, sel: Val, prefix_ok: Val) -> Val {
     let cls = xa_air_opt_licm_op_class(op);
     let args = xa_air_inst_args(ins);
+    let sb_p = if (!al_truthy(&(cx[5]))) {
+        (if al_eq(cls, sym("tc-load")) { xa_air_opt_licm_sandbox_tc_p(op, args) } else { None })
+    } else {
+        None
+    };
+    let vl_p = if al_truthy(&(prefix_ok)) {
+        if (op == "l.load") {
+            (if (dty == "i64") { xa_air_opt_licm_vec_len_args_p(args, cx[3]) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if (cls.is_none() ||
-        (!(al_truthy(&(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok))))) ||
+        ((!al_truthy(&(sb_p))) &&
+            (!al_truthy(&(vl_p))) &&
+            (!(al_truthy(&(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok)))))) ||
         (!(al_truthy(&(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(ins), cx, sel)))))) {
         None
     } else {
         let nargs = xa_air_opt_licm_map_args(args, cx, sel, None);
         if al_eq(nargs, sym("no")) {
             None
-        } else if (al_truthy(&(cx[5])) &&
+        } else if (al_truthy(&(vl_p)) && (!(al_truthy(&(xa_air_opt_licm_vec_len_args_p(nargs, cx[3])))))) {
+            None
+        } else if ((!al_truthy(&(sb_p))) &&
+            (!al_truthy(&(vl_p))) &&
+            al_truthy(&(cx[5])) &&
             (!(dty == "val")) &&
             (!(al_truthy(&(xa_air_opt_licm_all_stable_p(args, nargs, cx)))))) {
             None
@@ -777,7 +872,11 @@ pub fn xa_air_opt_licm_keep(sel_rev: Val, need: Val, acc: Val) -> Val {
         let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
         let dn = nth(0, head(xa_air_inst_dsts(ins)));
         let free = if (!(al_eq(xa_air_opt_licm_op_class(op), sym("load")))) {
-            al_or(xa_air_opt_licm_no_vars_p(args), || xa_air_opt_licm_free_op_p(op))
+            if (!(al_eq(xa_air_opt_licm_op_class(op), sym("tc-load")))) {
+                al_or(xa_air_opt_licm_no_vars_p(args), || xa_air_opt_licm_free_op_p(op))
+            } else {
+                None
+            }
         } else {
             None
         };
