@@ -1729,7 +1729,7 @@ func xaBuiltinInfoV(name any) any {
 	} else if alEqual(name, "vecp") {
 		return []any{1, "rt_b_vecp", "rt_clo_vecp"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 

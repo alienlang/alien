@@ -974,7 +974,7 @@
     ((equal name "vec-set") (list 3 "rt_b_vec_set" "rt_clo_vec_set"))
     ((equal name "vec-len") (list 1 "rt_b_vec_len" "rt_clo_vec_len"))
     ((equal name "vecp") (list 1 "rt_b_vecp" "rt_clo_vecp"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 (def xa-builtin-info-i32 (name)

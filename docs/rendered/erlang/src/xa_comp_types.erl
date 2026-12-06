@@ -1993,7 +1993,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                             false -> 0
                         end
                     end;
-                    false -> 0
+                    false -> xa_word_arg_type(Hn, Argc, Idx)
                 end;
                 97 -> case ((Argc =:= 2) andalso (Idx =:= 1) andalso (Hn =:= "at")) of
                     true -> 1;

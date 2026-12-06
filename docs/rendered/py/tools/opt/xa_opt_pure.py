@@ -118,6 +118,8 @@ def xao_pure_op_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("vec")):
         return True
+    elif al_equal(__xar_case_k, sym("vec-make")):
+        return True
     elif al_equal(__xar_case_k, sym("car")):
         return True
     elif al_equal(__xar_case_k, sym("cdr")):
@@ -159,6 +161,8 @@ def xao_pure_op_p(sym_2):
     elif al_equal(__xar_case_k, sym("f64>")):
         return True
     elif al_equal(__xar_case_k, sym("f64=")):
+        return True
+    elif al_equal(__xar_case_k, sym("f64-vec-make")):
         return True
     elif al_equal(__xar_case_k, sym("f32-vec-make")):
         return True

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
+-export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_vec_make/4, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
 
 %% Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
 %% itself so `(f64-vec N)` takes only the compile-time length.
@@ -654,6 +654,26 @@ xa_gtyp_eval_packed_vecn(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
                     al_cons(T0_1, Dyn1_2)
             end
         end
+    end.
+
+%% Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
+%% (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
+%% (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
+xa_gtyp_eval_vec_make(ArgsOrig, ArgVals, State, Dyn) ->
+    Dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, ArgVals, 0, State, Dyn),
+    Er = xa_gtyp_eval_vec_elems(al_cdr(ArgVals), Dyn1),
+    Vt = al_car(Er),
+    Et0 = case ((is_list(Vt) andalso Vt =/= []) andalso (al_car(Vt) =:= "g")) of
+        true -> al_car(al_nth(2, Vt));
+        false -> nil
+    end,
+    Et = case ((Et0 =:= "nil") orelse (al_car(ArgsOrig) =:= 0)) of
+        true -> nil;
+        false -> Et0
+    end,
+    case al_truthy(xa_vecn_len_ok_p(al_car(ArgsOrig))) of
+        true -> al_cons(xa_gtyp_mk_vn_k("vec", Et, al_car(ArgsOrig), inf), al_cdr(Er));
+        false -> al_cons(["g", "vec", [Et]], al_cdr(Er))
     end.
 
 %% Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
