@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1120">
+<meta name="ap-vm-wasm" content="./alien_mobile_vm_dev.wasm">
+<meta name="ap-compiler-wasm" content="./alien_mobile_compiler.wasm">
+<meta name="ap-backend-wasm" content="./alienpic_backend.wasm">
+<meta name="ap-initial-ambc" content="./alienpic_live.ambc">
+<meta name="ap-ui-src" content="./alienpic_live.aln">
+<meta name="ap-backend-src" content="./backend_default.aln">
+<meta name="ap-assets" content="./assets/">
+<title>AlienPic Full-Stack Wasm Playground</title>
+<link rel="stylesheet" href="./playground.css">
+<script type="module" src="./playground_app.mjs"></script>
+</head>
+<body>
+<header class="pg-topbar">
+  <div class="pg-brand">
+    <span class="pg-logo">(\ /)</span>
+    <span class="pg-title">AlienPic Full-Stack Playground</span>
+    <span class="pg-badge" id="pg-badge-stack">Zero-Server Wasm: AlienUI + AlienWeb + AlienDB</span>
+  </div>
+  <div class="pg-controls">
+    <label class="pg-select-wrap" for="pg-preset">
+      <span>Preset:</span>
+      <select id="pg-preset" class="pg-select">
+        <option value="default">Default Full-Stack AlienPic</option>
+        <option value="cyberpunk">UI Edit: Neon Cyberpunk Theme</option>
+        <option value="superlikes">Backend Edit: +10 Likes &amp; Top-Likes Sort</option>
+        <option value="auth_route">Backend Edit: Require JWT+CSRF &amp; Custom Route</option>
+        <option value="sql_boost">SQL Edit: Boost Europa &amp; Insert Expedition</option>
+      </select>
+    </label>
+    <label class="pg-toggle">
+      <input type="checkbox" id="pg-auto-reload" checked>
+      <span>Live Reload</span>
+    </label>
+    <button type="button" id="pg-run-btn" class="pg-btn pg-btn-primary">Run / Reload (Ctrl+Enter)</button>
+    <button type="button" id="pg-viewport-btn" class="pg-btn">Full Width</button>
+    <button type="button" id="pg-reset-db-btn" class="pg-btn pg-btn-danger">Reset DB</button>
+  </div>
+</header>
+
+<main class="pg-workspace">
+  <section class="pg-editor-pane">
+    <div class="pg-tabs" role="tablist">
+      <button type="button" class="pg-tab pg-tab-active" data-tab="ui" role="tab" aria-selected="true">
+        alienpic.aln <span class="pg-tab-tag">UI Wasm</span>
+      </button>
+      <button type="button" class="pg-tab" data-tab="backend" role="tab" aria-selected="false">
+        backend.aln <span class="pg-tab-tag">AlienWeb</span>
+      </button>
+      <button type="button" class="pg-tab" data-tab="sql" role="tab" aria-selected="false">
+        console.sql <span class="pg-tab-tag">AlienDB</span>
+      </button>
+      <div class="pg-tabs-spacer"></div>
+      <button type="button" id="pg-revert-tab-btn" class="pg-btn pg-btn-sm">Reset File</button>
+    </div>
+
+    <div class="pg-editor-wrap" id="pg-editor-host">
+      <div class="pg-gutter" id="pg-gutter" aria-hidden="true"></div>
+      <div class="pg-code-stack">
+        <pre class="pg-highlight" id="pg-highlight" aria-hidden="true"><code id="pg-highlight-code"></code></pre>
+        <textarea class="pg-textarea" id="pg-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Alien code editor"></textarea>
+      </div>
+    </div>
+
+    <div class="pg-statusbar" id="pg-statusbar">
+      <span class="pg-status-dot pg-dot-ok" id="pg-status-dot"></span>
+      <span id="pg-status-text">Booting WebAssembly stack...</span>
+      <span class="pg-status-metrics" id="pg-status-metrics"></span>
+    </div>
+    <div class="pg-error-banner pg-hidden" id="pg-error-banner" role="alert"></div>
+  </section>
+
+  <section class="pg-preview-pane">
+    <div class="pg-preview-stage" id="pg-preview-stage">
+      <div class="pg-phone-shell" id="pg-phone-shell">
+        <div id="app" class="pg-app-mount"></div>
+      </div>
+    </div>
+
+    <div class="pg-inspector">
+      <div class="pg-tabs pg-insp-tabs" role="tablist">
+        <button type="button" class="pg-tab pg-tab-active" data-insp="net">Network (AlienWeb)</button>
+        <button type="button" class="pg-tab" data-insp="db">AlienDB + WAL</button>
+        <button type="button" class="pg-tab" data-insp="ssr">SSR Preview (/p/:id)</button>
+        <div class="pg-tabs-spacer"></div>
+        <div class="pg-route-tester">
+          <input type="text" id="pg-test-path" class="pg-input-sm" value="/api/stats" aria-label="Test route path">
+          <button type="button" id="pg-test-route-btn" class="pg-btn pg-btn-sm">GET Route</button>
+        </div>
+      </div>
+
+      <div class="pg-insp-body">
+        <div class="pg-insp-panel" id="pg-insp-net">
+          <div class="pg-net-list" id="pg-net-list"></div>
+          <pre class="pg-net-detail" id="pg-net-detail">Click any request or press "GET Route" to inspect live AlienWeb JSON/HTML responses.</pre>
+        </div>
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-db">
+          <div class="pg-db-cards" id="pg-db-cards"></div>
+          <div class="pg-sql-out" id="pg-sql-out">Run SQL in console.sql or interact with AlienPic to see live AlienDB tables and WAL growth.</div>
+        </div>
+        <div class="pg-insp-panel pg-hidden" id="pg-insp-ssr">
+          <div class="pg-ssr-bar">
+            <span id="pg-ssr-meta">GET /p/24 via exp.web.html SafeHtml</span>
+            <button type="button" id="pg-ssr-refresh-btn" class="pg-btn pg-btn-sm">Refresh SSR</button>
+          </div>
+          <div class="pg-ssr-split">
+            <iframe id="pg-ssr-frame" class="pg-ssr-frame" sandbox="" title="AlienWeb SafeHtml SSR Preview"></iframe>
+            <pre id="pg-ssr-raw" class="pg-ssr-raw"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>
