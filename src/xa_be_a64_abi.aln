@@ -1405,14 +1405,13 @@
     (xa-be-a64-load-gpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) reg st)
     (xa-be-a64-load-const-reg op reg box-int-p data-map st)))
 
-;; Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns.
+;; Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+;; other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
 (def xa-be-a64-load-op-fpr-with-tmp (op freg tmp-gpr loc-map vmap fr data-map st)
   (let ((tag (xa-air-v-op-tag op)))
     (if (eq tag 'var)
       (xa-be-a64-load-fpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) freg fr st)
-      (->> st
-        (xa-be-a64-load-const-reg op tmp-gpr nil data-map)
-        (xa-be-a64-emit (list 'fmov-dx freg tmp-gpr))))))
+      (xa-be-a64-load-const-fpr op freg tmp-gpr data-map st))))
 
 ;; Load a vreg or constant AIR operand into FPR `freg` using default scratch `x16`.
 (def xa-be-a64-load-op-fpr (op freg loc-map vmap fr data-map st)
@@ -1967,7 +1966,8 @@
          (t sc))))
     (t sc)))
 
-;; Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`).
+;; Compact 7-arg fused MIR + frame/callee-mask instruction loop
+;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
 (def- xa-be-a64-mir-insts-rev-scan (insts i n menv acc fmask cs-sc)
   (if (fx>= i n)
     (list acc fmask (car cs-sc) (cdr cs-sc))
@@ -1975,7 +1975,8 @@
            (op (xa-be-a64-op-str (xa-air-inst-op ins)))
            (c0 (if (fx> (len op) 0) (char-code-at op 0) 0))
            (vmap (at menv 3))
-           (mi (xa-be-a64-mir-inst-op ins op c0 vmap (at menv 4) (at menv 6) (at menv 7)))
+           (mi (xa-be-a64-nhr-demote-call (xa-be-a64-mir-inst-op ins op c0 vmap (at menv 4) (at menv 6) (at menv 7))
+                 ins op c0 (at menv 10)))
            (cs0 (car cs-sc))
            (sc0 (cdr cs-sc))
            (cs1 (if (and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 99) (equal op "l.clo.self"))
@@ -2101,6 +2102,10 @@
 
 ;; Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
 (def xa-be-a64-build-mir-with-scan (air-fn target fn-lbl-map)
+  (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nil))
+
+;; `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+(def xa-be-a64-build-mir-with-scan-nhr (air-fn target fn-lbl-map nhr-m)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (nblks (xa-air-v-nblks blocks))
          (valtbl (xa-air-fn-valtbl air-fn))
@@ -2120,7 +2125,7 @@
                           blocks bmap (put (map) 0 nil) (map))))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map))
+         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m))
          (bres (xa-be-a64-mir-blocks-loop-scan 0 nblks menv nil 0 nil (list 0 nil nil (map)))))
     (list
       (xa-air-ra-mk-mfn

@@ -1403,6 +1403,8 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_v_copy_word(1308634112, 32, a1, a2, a3)
     } else if __xar_case_k == sym("v-movi0") {
         xa_be_a64_u32((1862329344 | xa_be_a64_chk_reg31(a1, "rd")))
+    } else if __xar_case_k == sym("fmov-di") {
+        xa_be_a64_u32((509612032 | (al_wrap((xa_be_a64_chk_u(a2, 255, "fmov imm8") << 13)) | xa_be_a64_chk_reg31(a1, "rd"))))
     } else if __xar_case_k == sym("ldr-rq") {
         xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     } else if __xar_case_k == sym("str-rq") {

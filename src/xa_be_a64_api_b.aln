@@ -1453,15 +1453,19 @@
 ;; spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
 ;; allocator does neither.
 (def xa-be-a64-ra-remat (air-fn0 fast-ra-p check-p target fn-lbl-map)
+  (xa-be-a64-ra-remat-nhr air-fn0 fast-ra-p check-p target fn-lbl-map nil))
+
+;; `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
+(def xa-be-a64-ra-remat-nhr (air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m)
   (let* ((air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (mir0 (xa-be-a64-build-mir-with-scan air-fn target fn-lbl-map))
+         (mir0 (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nhr-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
          (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
     (if (null fn1)
       (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-a64-build-mir-with-scan fn1 target fn-lbl-map))
+      (let* ((mir1 (xa-be-a64-build-mir-with-scan-nhr fn1 target fn-lbl-map nhr-m))
              (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 
@@ -1483,7 +1487,13 @@
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 ;; RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
 (def xa-be-a64-compile-fn-with-tgt-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
-  (let* ((rm (xa-be-a64-ra-remat air-l-fn0 fast-ra-p check-p target fn-lbl-map))
+  (xa-be-a64-compile-fn-with-tgt-sv-nhr air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil))
+
+;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
+;; `xa-be-a64-nhr-resolve`) plus the post-RA peepholes of `src/xa_be_a64_peep.aln`.
+(def xa-be-a64-compile-fn-with-tgt-sv-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)
+  (let* ((rm (xa-be-a64-ra-remat-nhr air-l-fn0 fast-ra-p check-p target fn-lbl-map
+               (xa-be-a64-nhr-resolve nhr air-l-fn0 cmod fast-ra-p)))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -1532,7 +1542,7 @@
                               (has-fp 0)
                               ((fx< (xa-be-a64-fr-alloca-base fr) 0) (xa-be-a64-fr-tmp3 fr))
                               (t -1000000000)))
-             (ir-peep (xa-be-a64-peephole-core-sv (car em) safe-slot-min has-sw call-use-m sv-m))
+             (ir-peep (xa-be-a64-peephole-core-sv (xa-be-a64-peep-pre (car em)) safe-slot-min has-sw call-use-m sv-m))
              (ir-tco (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m))
              (ir-rcs (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m))
              (ir-dss (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp))
@@ -1542,7 +1552,7 @@
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
-             (ir-pair (xa-be-a64-peep-pair-ldst-ex ir-thr nil has-vol))
+             (ir-pair (xa-be-a64-peep-pair-ldst-ex (xa-be-a64-peep-post ir-thr) nil has-vol))
              (ir-list (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
@@ -1711,16 +1721,21 @@
 
 ;; Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
 (def xa-be-a64-compile-fns-packed-loop-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sst sv-m)
+  (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p target sst sv-m nil))
+
+;; `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`).
+(def xa-be-a64-compile-fns-packed-loop-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sst sv-m nhr)
   (if (null funcs)
     (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst) cmod))
-    (let ((res (xa-be-a64-compile-fn-with-tgt-sv (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)))
+    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)))
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
                (cmod1 (nth 1 payload))
                (sst1 (xa-be-a64-stream-add-fn-ir fn-ir 0 sst)))
-          (xa-be-a64-compile-fns-packed-loop-sv (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sst1 sv-m))))))
+          (xa-be-a64-compile-fns-packed-loop-nhr (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sst1 sv-m
+            nhr))))))
 
 ;; Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk to bound peak memory.
 (def xa-be-a64-compile-fns-packed-loop (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sst)
@@ -1736,9 +1751,10 @@
          (fast-ra-p (nth 5 task))
          (check-p (nth 6 task))
          (sv-m (if (fx> (xa-list-len task) 7) (nth 7 task) nil))
+         (nhr (if (fx> (xa-list-len task) 8) (nth 8 task) nil))
          (m0 (xa-be-a64-cmod-chunk-init cmod base-id)))
-    (xa-be-a64-compile-fns-packed-loop-sv chunk-funcs fn-lbl-map data-map m0 fast-ra-p check-p
-      (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m)))
+    (xa-be-a64-compile-fns-packed-loop-nhr chunk-funcs fn-lbl-map data-map m0 fast-ra-p check-p
+      (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr)))
 
 ;; Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
 (def xa-be-a64-par-merge-packed-res (res-vec idx nchunks cmod new-id chunks-rev syms symord strs strord bigs bigord quos data)
@@ -1770,11 +1786,15 @@
 
 ;; Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 (def xa-be-a64-compile-mod-packed-par (funcs fn-lbl-map data-map cmod fast-ra-p check-p)
+  (xa-be-a64-compile-mod-packed-par-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p nil))
+
+;; `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
+(def xa-be-a64-compile-mod-packed-par-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p nhr)
   (let ((nfuncs (xa-list-len funcs))
         (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
     (if (< nfuncs 32)
-      (let ((r (xa-be-a64-compile-fns-packed-loop-sv funcs fn-lbl-map data-map cmod fast-ra-p check-p
-                 (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m)))
+      (let ((r (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
+                 (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr)))
         (if (xa-air-err-p r)
           r
           (xa-air-ok (list (list (nth 0 (cdr r))) (nth 1 (cdr r))))))
@@ -1783,7 +1803,9 @@
              (r (mod nfuncs nworkers))
              (id0 (xa-cmod-xcmid cmod))
              (id-step 10000000)
-             (tasks (xa-be-a64-par-split-tasks-sv funcs 0 nworkers q r id0 id-step cmod fn-lbl-map data-map fast-ra-p check-p sv-m nil))
+             (tasks (xa-be-a64-par-tasks-add-nhr
+                      (xa-be-a64-par-split-tasks-sv funcs 0 nworkers q r id0 id-step cmod fn-lbl-map data-map fast-ra-p check-p sv-m nil)
+                      0 nworkers nhr))
              (res-vec (pmap-vec xa-be-a64-par-compile-packed-chunk tasks))
              (new-id (+ id0 (* (+ nworkers 1) id-step))))
         (xa-be-a64-par-merge-packed-res res-vec 0 nworkers cmod new-id nil
@@ -2098,7 +2120,7 @@
            (rr (if jit1
                  (cons rt-seen rt-acc)
                  (xa-be-a64-dedup-refs-loop fn-refs rt-seen rt-acc)))
-           (res (xa-be-a64-compile-fn-with-tgt-sv afn4 fn-lbl-map data-map mod nil nil target sv-m)))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn4 fn-lbl-map data-map mod nil nil target sv-m 'local)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))

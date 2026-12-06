@@ -3192,14 +3192,15 @@ func xaDumpAirA64Insts(insts any) any {
 	}
 }
 
-// Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
-func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target any, svM any, acc any) any {
+// Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
+// serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target any, svM any, nhr any, acc any) any {
 	if (funcs == nil) {
 		return xaJoinRev(alCons(")", acc))
 	} else {
 		afn := alHead(funcs)
 		oldData := xaCmodXcmdata(cmod)
-		res := xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, nil, true, target, svM)
+		res := xaBeA64CompileFnWithTgtSvNhr(afn, fnLblMap, dataMap, cmod, nil, true, target, svM, nhr)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -3219,7 +3220,16 @@ func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target 
 				xaDumpAirA64Insts(irList),
 				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
 			)
-			return xaDumpAirA64FnsLoop(alTail(funcs), fnLblMap, dataMap, newCmod, target, svM, alCons(entry, acc))
+			return xaDumpAirA64FnsLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				newCmod,
+				target,
+				svM,
+				nhr,
+				alCons(entry, acc),
+			)
 		}
 	}
 }
@@ -3250,6 +3260,7 @@ func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 		cmod0b,
 		xaAirRaTargetA64(),
 		svM,
+		xaBeA64UserNhrFns(lfuncs, cmod0b),
 		alCons("(\n", nil),
 	)
 	modeStr := func() any { if alTruthy(o2) { return "\"a64-o2\"" }; return "\"a64\"" }()
@@ -3301,6 +3312,7 @@ func xaDumpAirA64SMirTo(sForms any, outPath any) any {
 		map[any]any{},
 		xaCmodNew(),
 		xaAirRaTargetA64(),
+		nil,
 		nil,
 		alCons("(\n", nil),
 	)

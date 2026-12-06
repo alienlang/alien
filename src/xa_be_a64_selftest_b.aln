@@ -800,6 +800,7 @@
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
          (_pc-mixed-check (if (xa-be-a64-parcopy-mixed-selftest) t (error "a64 mixed GPR/FP parcopy selftest failed")))
          (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
+         (_p9-peep-check (xa-be-a64-p9-peep-selftest))
          (_rotate-check (xa-be-a64-rotate-selftest))
          (_mmio-check (xa-be-a64-mmio-selftest))
          (_r11-peep-fail (xa-be-a64-r11-peep-edge-selftest))

@@ -2000,6 +2000,7 @@ func xaBeA64SelftestEncoderBitPatternSpot() any {
 	_localPeepCheck := func() any { if alTruthy(xaBeA64R5LocalPeepSelftest()) { return true }; return func() any { panic("a64 R5 local peephole selftest failed") }() }()
 	_pcMixedCheck := func() any { if alTruthy(xaBeA64ParcopyMixedSelftest()) { return true }; return func() any { panic("a64 mixed GPR/FP parcopy selftest failed") }() }()
 	_cmp0TstCheck := xaBeA64Cmp0TstSelftest()
+	_p9PeepCheck := xaBeA64P9PeepSelftest()
 	_rotateCheck := xaBeA64RotateSelftest()
 	_mmioCheck := xaBeA64MmioSelftest()
 	_r11PeepFail := xaBeA64R11PeepEdgeSelftest()

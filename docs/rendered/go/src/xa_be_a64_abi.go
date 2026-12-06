@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2437,15 +2437,14 @@ func xaBeA64LoadOpGpr(op any, reg any, locMap any, vmap any, fr any, boxIntP any
 	}
 }
 
-// Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns.
+// Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+// other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
 func xaBeA64LoadOpFprWithTmp(op any, freg any, tmpGpr any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	tag := xaAirVOpTag(op)
 	if alEq(tag, alSym("var")) {
 		return xaBeA64LoadFpr(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr), freg, fr, st)
 	} else {
-		__th_1 := st
-		__th_2 := xaBeA64LoadConstReg(op, tmpGpr, nil, dataMap, __th_1)
-		return xaBeA64Emit([]any{alSym("fmov-dx"), freg, tmpGpr}, __th_2)
+		return xaBeA64LoadConstFpr(op, freg, tmpGpr, dataMap, st)
 	}
 }
 
@@ -3402,7 +3401,8 @@ func xaBeA64MirScanInst(ins any, op any, c0 any, valtbl any, fnLblMap any, sc an
 	}
 }
 
-// Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`).
+// Compact 7-arg fused MIR + frame/callee-mask instruction loop
+// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
 // local
 func xaBeA64MirInstsRevScan(insts any, i any, n any, menv any, acc any, fmask any, csSc any) any {
 	if (i >= n) {
@@ -3412,7 +3412,13 @@ func xaBeA64MirInstsRevScan(insts any, i any, n any, menv any, acc any, fmask an
 		op := xaBeA64OpStr(xaAirInstOp(ins))
 		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
 		vmap := alAt(menv, 3)
-		mi := xaBeA64MirInstOp(ins, op, c0, vmap, alAt(menv, 4), alAt(menv, 6), alAt(menv, 7))
+		mi := xaBeA64NhrDemoteCall(
+			xaBeA64MirInstOp(ins, op, c0, vmap, alAt(menv, 4), alAt(menv, 6), alAt(menv, 7)),
+			ins,
+			op,
+			c0,
+			alAt(menv, 10),
+		)
 		cs0 := alHead(csSc)
 		sc0 := alTail(csSc)
 		cs1 := func() any { if ((c0 == 108) && (alLen(op) > 2) && (alAt(op, 2) == 99) && alEqual(op, "l.clo.self")) { return xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil), cs0) }; return cs0 }()
@@ -3593,6 +3599,11 @@ func xaBeA64MirBlocksLoopScan(i any, n any, menv any, blkAcc any, bflags any, cs
 
 // Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
 func xaBeA64BuildMirWithScan(airFn any, target any, fnLblMap any) any {
+	return xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nil)
+}
+
+// `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+func xaBeA64BuildMirWithScanNhr(airFn any, target any, fnLblMap any, nhrM any) any {
 	blocks := xaAirFnBlocks(airFn)
 	nblks := xaAirVNblks(blocks)
 	valtbl := xaAirFnValtbl(airFn)
@@ -3619,7 +3630,19 @@ func xaBeA64BuildMirWithScan(airFn any, target any, fnLblMap any) any {
 	}()
 	allCallerClobs := xaAirRaTgtAllCaller(target)
 	mirVrepM := func() any { if alTruthy(xaBeA64VregsHasFpP(vregs, 0, alLen(vregs))) { return vrepM }; return nil }()
-	menv := []any{blocks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, valtbl, fnLblMap}
+	menv := []any{
+		blocks,
+		bmap,
+		bpvids,
+		vmap,
+		mirVrepM,
+		abnEdgesM,
+		target,
+		allCallerClobs,
+		valtbl,
+		fnLblMap,
+		nhrM,
+	}
 	bres := xaBeA64MirBlocksLoopScan(0, nblks, menv, nil, 0, nil, []any{0, nil, nil, map[any]any{}})
 	return []any{
 		xaAirRaMkMfn(
