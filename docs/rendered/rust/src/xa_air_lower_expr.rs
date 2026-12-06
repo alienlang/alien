@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3228,10 +3228,27 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                (if (retcnt < 0) { vec!["var-results"] } else { None })
+                xa_air_l_def_fn_attrs(def_item, retcnt)
             );
             cons(xa_air_ok(fn_), st2)
         }
+    }
+}
+
+/// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
+/// the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+pub fn xa_air_l_def_fn_attrs(def_item: Val, retcnt: Val) -> Val {
+    let lo = ((xa_list_len(def_item) > 14) && (!(nth(14, def_item)).is_none()));
+    if (retcnt < 0) {
+        if al_truthy(&(lo)) {
+            vec!["var-results", "loop-opt"]
+        } else {
+            vec!["var-results"]
+        }
+    } else if al_truthy(&(lo)) {
+        vec!["loop-opt"]
+    } else {
+        None
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4931,8 +4931,39 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 		if alTruthy(xaAirErrP(sr)) {
 			return sr
 		} else {
-			return xaAirOk(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod), cmod))
+			return xaAirOk(
+				xaAirLLoopOptApply(
+					xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod), cmod),
+					cmod,
+				),
+			)
 		}
+	}
+}
+
+// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
+// up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+func xaAirLLoopOptApply(sd any, cmod any) any {
+	if (!alTruthy(xaCmodO2P(cmod))) {
+		return sd
+	} else {
+		return alCons(nth(0, sd), alCons(xaAirLLoopOptDefs(nth(1, sd), nil), alTail(alTail(sd))))
+	}
+}
+
+// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+func xaAirLLoopOptDefs(defs any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		return xaAirLLoopOptDefs(
+			alTail(defs),
+			alCons(append(
+				xaDwsPad13(d, 0, func() any { if (xaListLen(d) > 13) { return nth(13, d) }; return nil }(), nil),
+				[]any{true},
+			), acc),
+		)
 	}
 }
 
