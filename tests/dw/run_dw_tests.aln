@@ -1204,10 +1204,71 @@
       (pvec-push acc (exp.dw.schema/dw-pvec-from-list
                        (list (exp.dw.schema/DwValI64 (fxmod i 4)) (exp.dw.schema/DwValF64 42.5)))))))
 
+;; Helper: patch little-endian u32 at offset off in byte string bs.
+(def- patch-w5b-u32 ((bs str) (off i64) (v i64)) -> str
+  (cat (sub bs 0 off) (bytes-u32 v) (sub bs (fx+ off 4) (len bs))))
+
+;; Helper: build n rows of (ts, reg, amt, qty) for streaming Q1 raw-page dlen validation tests.
+(def- make-w5b-q1-rows ((i i64) (n i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> (pvec (pvec exp.dw.schema/DwVal))
+  (if (fx>= i n)
+    acc
+    (make-w5b-q1-rows (fx+ i 1) n
+      (pvec-push acc (exp.dw.schema/dw-pvec-from-list
+                       (list (exp.dw.schema/DwValI64 (fx+ 1000 i)) (exp.dw.schema/DwValI32 1)
+                             (exp.dw.schema/DwValF64 10.0) (exp.dw.schema/DwValI32 2)))))))
+
+;; Regression guard: crafted CODEC-NONE page with dlen < rows*4 and valid CRC must return Err on BOTH nw=1 (mmap) and nw=2 (pread), never OOB/deadlock.
+(def- test-w5b-stream-raw-dlen-guard () -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (sc (match (exp.dw.schema/dw-make-schema "w5b_oob"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "reg" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "qty" (exp.dw.schema/DwI32) nil)))
+                      (pvec-empty))
+               ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (st1 (pvec-ref (exp.dw.column/dwtable-stripes
+                          (exp.dw.column/dw-build-table-from-rows sbbf-t sc (make-w5b-q1-rows 0 64 (pvec-empty)) 0))
+                        0))
+         (st2 (pvec-ref (exp.dw.column/dwtable-stripes
+                          (exp.dw.column/dw-build-table-from-rows sbbf-t sc (make-w5b-q1-rows 0 64 (pvec-empty)) 0))
+                        0))
+         (wdir (cat "/tmp/alien_dw_w5b_oob_" (str (sys-time-ns))))
+         (_mk (sys-mkdir wdir))
+         (tdir (cat wdir "/w5b_oob"))
+         (_cr (exp.dw.storage/dw-create-table! wdir "w5b_oob" sc (exp.dw.format/LOCK-MODE-M1)))
+         (_ap (exp.dw.storage/dw-commit-append-codec! wdir tdir (exp.dw.format/LOCK-MODE-M1) -1
+                (exp.dw.schema/dw-pvec-from-list (list st1 st2)) (exp.dw.format/CODEC-NONE)))
+         (m (match (exp.dw.storage/dw-open-head-manifest tdir (exp.dw.format/LOCK-MODE-M1))
+              ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (spath (cat tdir "/stripes/" (pvec-ref (exp.dw.format/dwmanifest-stripes m) 0)))
+         (bs0 (read-file spath))
+         (sz (len bs0))
+         (flen (bytes-u32-at bs0 (fx- sz 16)))
+         (foff (fx- (fx- sz 16) flen))
+         (h0 (match (exp.dw.format/dw-stripe-open sc bs0 (exp.dw.format/TrustWarehouse))
+               ((result/Ok x) x) ((result/Err e) (error (exp.dw.schema/dw-err-msg e)))))
+         (pm-reg (pvec-ref (exp.dw.format/dwcolmeta-pages (pvec-ref (exp.dw.format/dwstripehandle-col-metas h0) 1)) 0))
+         (reg-doff (exp.dw.format/dwchunkpagemeta-data-off pm-reg))
+         (reg-dlen (exp.dw.format/dwchunkpagemeta-data-len pm-reg))
+         (pat (cat (bytes-u32 reg-dlen) (bytes-u32 reg-dlen)))
+         (rel-p (string-find (sub bs0 foff (fx- sz 16)) pat 0))
+         (dlen-off (fx+ foff rel-p))
+         (dcrc-off (fx+ dlen-off 8))
+         (new-dcrc (bytes-crc32c (sub bs0 reg-doff (fx+ reg-doff 8)) 0 8))
+         (bs1 (patch-w5b-u32 (patch-w5b-u32 bs0 dlen-off 8) dcrc-off new-dcrc))
+         (new-fcrc (bytes-crc32c (sub bs1 foff (fx- sz 16)) 0 flen))
+         (bs2 (patch-w5b-u32 bs1 (fx- sz 12) new-fcrc))
+         (_w (write-file spath bs2))
+         (r1 (exp.dw.exec_stream/dw-stream-q1-mmap-verified tdir (exp.dw.format/LOCK-MODE-M1) 0 1 2 3 0 9999 1 0.0 1))
+         (r2 (exp.dw.exec_stream/dw-stream-q1-mmap-verified tdir (exp.dw.format/LOCK-MODE-M1) 0 1 2 3 0 9999 1 0.0 2)))
+    (and (result/err-p r1) (result/err-p r2))))
+
 ;; ---------------------------------------------------------------------------
 ;; Suite 14: Wave 5B ALNDW1 Snappy/LZMA/Zstd codecs, Windows, Sketches & CBO
 ;; ---------------------------------------------------------------------------
-(def- test-w5b-codecs-windows-sketches-cbo () -> i64 !io
+(def- test-w5b-codecs-windows-sketches-cbo () -> i64 (!io !fs !fs-ro !actors !try)
   (let* (;; 1. ALNDW1 CODEC-SNAPPY (3) & CODEC-LZMA (5) round-trip + CODEC-ZSTD invalid rejection
          (sbbf-t (exp.dw.schema/dw-sbbf-make-table))
          (sc (match (exp.dw.schema/dw-make-schema "w5bt"
@@ -1322,9 +1383,10 @@
                        ((result/Err _) nil)
                        ((result/Ok f0)
                         (fx= (i32-vec-len (exp.dw.exec_window/dw-bitset-filter-sel-i64 f0 (i64-vec-make 1 -1000000000000))) 0))))
-         (ulen-cap-rej (result/err-p (exp.dw.format/dw-decompress-page-bytes "x" (exp.dw.format/CODEC-NONE) 99999999))))
+         (ulen-cap-rej (result/err-p (exp.dw.format/dw-decompress-page-bytes "x" (exp.dw.format/CODEC-NONE) 99999999)))
+         (stream-dlen-ok (test-w5b-stream-raw-dlen-guard)))
     (check "w5b-codecs-windows-sketches-cbo"
-           (and sn-ok lz-ok zs-rej win-ok sk-ok cbo-ok cbo-disc-rej inf-mavg-ok vh-ok hll-bad-rej bs-wrap-ok ulen-cap-rej))))
+           (and sn-ok lz-ok zs-rej win-ok sk-ok cbo-ok cbo-disc-rej inf-mavg-ok vh-ok hll-bad-rej bs-wrap-ok ulen-cap-rej stream-dlen-ok))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 15: Wave 5C Unified Multimodal Lakehouse (BM25+HNSW + Gorilla TSDB/ASOF)
