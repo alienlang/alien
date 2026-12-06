@@ -48,7 +48,9 @@
   (let* ((secret "0123456789abcdef0123456789abcdef")
          (short-secret "too-short-secret")
          (claims "{\"sub\":\"u-42\",\"iss\":\"https://auth.example.com\",\"aud\":\"api\",\"nbf\":1000,\"exp\":2000}")
+         (no-exp-claims "{\"sub\":\"u-42\",\"iss\":\"https://auth.example.com\",\"aud\":\"api\"}")
          (signed (auth/jwt-sign-hs256 secret claims))
+         (no-exp-signed (auth/jwt-sign-hs256 secret no-exp-claims))
          (weak-sign (auth/jwt-sign-hs256 short-secret claims))
          (empty-sign (auth/jwt-sign-hs256 "" claims)))
     (match signed
@@ -85,6 +87,12 @@
            (chk "jwt-reject-trailing-segment" (match (auth/jwt-verify-hs256 secret trailing-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-bad-sig" (match (auth/jwt-verify-hs256 secret bad-sig 1500 nil nil) ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-now-zero" (match (auth/jwt-verify-hs256 secret tok 0 nil nil) ((res/Err _) t) (_ nil)))
+           (chk "jwt-reject-missing-exp"
+             (match no-exp-signed
+               ((res/Ok ne-tok)
+                (and (match (auth/jwt-verify-hs256 secret ne-tok 1500 nil nil) ((res/Err _) t) (_ nil))
+                     (match (auth/jwt-verify-hs256 secret ne-tok 99999999999 nil nil) ((res/Err _) t) (_ nil))))
+               (_ nil)))
            (chk "jwt-has-two-dots" (and (fx> dot1 0) (fx> dot2 dot1)))))))))
 
 ;; 3. CSRF double-submit + signed synchronizer middleware tests.
@@ -187,10 +195,13 @@
       (and (fx<= (len (auth/ratelimiter-buckets rl1)) max-k)
            (flood-keys-loop rl1 (fx+ i 1) n max-k)))))
 
-;; 5. Deterministic token-bucket rate limiter, LRU eviction, and 429 middleware tests.
+;; 5. Deterministic token-bucket rate limiter, O(1) FIFO eviction, clock skew, and stateful 429 middleware tests.
 (def- test-rate-limiter () -> bool
   (let ((bad-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 0 10 100)))
-        (ok-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 2 2 3))))
+        (too-many-keys (auth/rate-limiter-new (auth/make-ratelimitcfg 10 10 65537)))
+        (ok-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 2 2 3)))
+        (skew-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 1 1 8)))
+        (rot-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 1 1 500))))
     (match ok-cfg
       ((res/Err e) (chk (cat "rl-new-ok: " e) nil))
       ((res/Ok rl0)
@@ -199,28 +210,45 @@
               (r3 (auth/rate-limiter-check (auth/ratelimitres-limiter r2) "k1" 1000 1))
               ;; Refill 2 tokens/sec => 500ms grants 1 token!
               (r4 (auth/rate-limiter-check (auth/ratelimitres-limiter r3) "k1" 1500 1))
-              ;; Clock skew backwards must not mint free tokens
-              (r5 (auth/rate-limiter-check (auth/ratelimitres-limiter r4) "k1" 1200 1))
+              ;; Clock skew backwards must not mint free tokens on return to original time
+              (skew-ok (match skew-cfg
+                         ((res/Ok srl0)
+                          (let* ((s1 (auth/rate-limiter-check srl0 "k" 10000 1))
+                                 (s2 (auth/rate-limiter-check (auth/ratelimitres-limiter s1) "k" 9000 1))
+                                 (s3 (auth/rate-limiter-check (auth/ratelimitres-limiter s2) "k" 10000 1))
+                                 (s4 (auth/rate-limiter-check (auth/ratelimitres-limiter s3) "k" 11000 1)))
+                            (and (auth/ratelimitres-allowed s1)
+                                 (not (auth/ratelimitres-allowed s2))
+                                 (not (auth/ratelimitres-allowed s3))
+                                 (auth/ratelimitres-allowed s4))))
+                         (_ nil)))
+              (rot-ok (match rot-cfg
+                        ((res/Ok rrl0) (flood-keys-loop rrl0 0 2000 500))
+                        (_ nil)))
+              ;; Send N+1 requests (capacity 2 -> 3 requests) through stateful rate-limit-middleware
               (base-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
               (req (mk-req "GET" "/api" nil (wt/ReqEmpty)))
-              (mw-ok (funcall (auth/rate-limit-middleware rl0 (lambda ((r wt/WebReq)) -> str (wt/webreq-peer-addr r)) 1) base-h))
-              (resp-ok (funcall mw-ok req (mk-env 1000)))
-              (mw-deny (funcall (auth/rate-limit-middleware (auth/ratelimitres-limiter r2)
-                                  (lambda ((_r wt/WebReq)) -> str "k1") 1) base-h))
-              (resp-429 (funcall mw-deny req (mk-env 1000))))
+              (mw-h (funcall (auth/rate-limit-middleware (lambda ((r wt/WebReq)) -> str (wt/webreq-peer-addr r)) 1) base-h))
+              (m1 (funcall mw-h rl0 req (mk-env 1000)))
+              (m2 (funcall mw-h (cdr m1) req (mk-env 1000)))
+              (m3 (funcall mw-h (cdr m2) req (mk-env 1000))))
          (and
            (chk "rl-reject-bad-cfg" (match bad-cfg ((res/Err _) t) (_ nil)))
+           (chk "rl-reject-max-keys-over-65536" (match too-many-keys ((res/Err _) t) (_ nil)))
            (chk "rl-first-allowed" (and (auth/ratelimitres-allowed r1) (fx= (auth/ratelimitres-remaining r1) 1)))
            (chk "rl-second-allowed" (and (auth/ratelimitres-allowed r2) (fx= (auth/ratelimitres-remaining r2) 0)))
            (chk "rl-third-denied" (and (not (auth/ratelimitres-allowed r3)) (fx= (auth/ratelimitres-retry-after-ms r3) 500)))
            (chk "rl-refill-500ms-allowed" (and (auth/ratelimitres-allowed r4) (fx= (auth/ratelimitres-remaining r4) 0)))
-           (chk "rl-clock-skew-denied" (not (auth/ratelimitres-allowed r5)))
-           (chk "rl-bounded-lru-eviction" (flood-keys-loop rl0 0 25 3))
-           (chk "rl-mw-200" (and (fx= (wt/webresp-status resp-ok) 200)
-                                 (equal (resp-hdr resp-ok "x-ratelimit-remaining") "1")))
-           (chk "rl-mw-429" (and (fx= (wt/webresp-status resp-429) 429)
-                                 (equal (resp-hdr resp-429 "retry-after") "1")
-                                 (equal (resp-hdr resp-429 "x-ratelimit-remaining") "0")))))))))
+           (chk "rl-clock-skew-no-free-tokens" skew-ok)
+           (chk "rl-bounded-fifo-eviction" (flood-keys-loop rl0 0 25 3))
+           (chk "rl-bounded-fifo-2000-keys" rot-ok)
+           (chk "rl-mw-req1-200" (and (fx= (wt/webresp-status (car m1)) 200)
+                                      (equal (resp-hdr (car m1) "x-ratelimit-remaining") "1")))
+           (chk "rl-mw-req2-200" (and (fx= (wt/webresp-status (car m2)) 200)
+                                      (equal (resp-hdr (car m2) "x-ratelimit-remaining") "0")))
+           (chk "rl-mw-req3-429" (and (fx= (wt/webresp-status (car m3)) 429)
+                                      (equal (resp-hdr (car m3) "retry-after") "1")
+                                      (equal (resp-hdr (car m3) "x-ratelimit-remaining") "0")))))))))
 
 ;; Run all exp.web.auth tests.
 (def main () -> i64
