@@ -3,7 +3,9 @@
 ;;; A dense switch that rebases its scrutinee saves a scratch temp and restores it between the table load and the
 ;;; indirect jump; peephole slot forwarding rewrites that reload into a register copy, which the post-RA CFG
 ;;; verifier once rejected ("unclaimed jump-table target"), so importing exp.cron, exp.protobuf or exp.dwarf_line
-;;; failed to compile under --acr. Each switch below runs every arm and checks its exact result.
+;;; failed to compile under --acr. Where the restored value is a known constant, constant forwarding goes on to
+;;; rewrite the restore into `mov reg, imm` or a self-zeroing `xor reg, reg`, which the verifier also rejected (the
+;;; b2 switches). Each switch below runs every arm and checks its exact result.
 
 (import exp.cron :as c)
 (import exp.protobuf :as pb)
@@ -30,6 +32,53 @@
 ;; Sum of the result lengths of nest-sw over codes i..30, so every arm and both defaults are dispatched.
 (def- nest-total ((i i64) (acc i64)) -> i64
   (if (fx> i 30) acc (nest-total (fx+ i 1) (fx+ acc (len (nest-sw i))))))
+
+;; Dense switch on code (keys 20..29) run only when p0 is 999, so the backend knows the value its saved temp is
+;; restored to before `jmp r11` and constant forwarding rewrites that restore into `mov reg, imm`.
+(def b2 ((p0 i64) (code i64)) -> str
+  (if (fx= p0 999)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at p0 = 0, whose restore constant forwarding turns into a self-zeroing `xor reg, reg`.
+(def b2-zero ((p0 i64) (code i64)) -> str
+  (if (fx= p0 0)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at a negative p0.
+(def b2-neg ((p0 i64) (code i64)) -> str
+  (if (fx= p0 -42)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 at 268435455, the largest fixnum whose tagged value still fits the i32 immediate of `mov reg, imm`.
+(def b2-i32 ((p0 i64) (code i64)) -> str
+  (if (fx= p0 268435455)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (cat (str p0) (str code))))
+    (str p0)))
+
+;; b2 whose switch arms never read p0.
+(def b2-min ((p0 i64) (code i64)) -> str
+  (if (fx= p0 999)
+    (case code
+      (20 "a") (21 "b") (22 "c") (23 "d") (24 "e") (25 "f") (26 "g") (27 "h") (28 "i") (29 "j")
+      (else (str code)))
+    (str p0)))
+
+;; Results of the b2 switches at their constants over codes i..30 (both defaults and every arm), comma-separated.
+(def- b2-row ((i i64) (acc str)) -> str
+  (if (fx> i 30)
+    acc
+    (b2-row (fx+ i 1) (cat acc (b2 999 i) (b2-zero 0 i) (b2-neg -42 i) (b2-i32 268435455 i) (b2-min 999 i) ","))))
 
 ;; Error text of an RRULE parse, or "ok".
 (def- rr-err ((s str)) -> str
@@ -82,10 +131,11 @@
     ((equal (rr-err (car (car cs))) (cdr (car cs))) (rr-ok-count (cdr cs) (fx+ n 1)))
     (t (error (cat "t_r98_acr_jtbl_restore FAIL: rrule " (car (car cs)) " -> " (rr-err (car (car cs))))))))
 
-;; Entry point: every arm of the nested switches, the exp.cron error tables, the exp.protobuf scalar decoder and the
-;; exp.dwarf_line extended opcodes, under the ACR runtime.
+;; Entry point: every arm of the nested switches and the b2 switches, the exp.cron error tables, the exp.protobuf
+;; scalar decoder and the exp.dwarf_line extended opcodes, under the ACR runtime.
 (def xa-cli-main () -> i64 !io
   (let* ((tot (nest-total -1 0))
+         (b2r (b2-row 19 ""))
          (rr (rr-ok-count (rr-cases) 0))
          (pb-sch "syntax = \"proto3\"; message P { int32 a = 1; double d = 2; fixed32 f = 3; string s = 4; sint64 z = 5; bool b = 6; float g = 7; }")
          (pb-in (cat (bytes-byte 8) (bytes-byte 150) (bytes-byte 1) (bytes-byte 17) (bytes-u64 4609434218613702656)
@@ -100,8 +150,12 @@
                                (equal (nest-sw 31) "invalid value for BYSETPOS") (equal (nest-sw 10) "invalid value for BYSECOND")
                                (equal (nest-sw 29) "BYDAY ordinal outside -5..5 for a monthly scope")))
     (check "nest-sw total" (fx= tot 890))
+    (check "b2 arms" (equal b2r (cat "99919019-42192684354551919,aaaaa,bbbbb,ccccc,ddddd,eeeee,fffff,ggggg,hhhhh,iiiii,"
+                                     "jjjjj,99930030-42302684354553030,")))
+    (check "b2 off-constant" (equal (cat (b2 5 20) (b2-zero 7 21) (b2-neg 42 22) (b2-i32 268435456 23) (b2-min 1 24))
+                                    "57422684354561"))
     (check "protobuf text" (equal pbt "a: 150\nd: 1.5\nf: 7\ns: \"hi\"\nz: -2\nb: true\ng: 1.0\n"))
     (check "dwarf rows" (and (fx= (car dwr) 2) (equal (cdr dwr) 4096)))
-    (print (cat "PASS t_r98_acr_jtbl_restore: nest=" (str tot) " rrule=" (str rr) " pb=" (str (len pbt))
-                " dwarf=" (str (car dwr))))
+    (print (cat "PASS t_r98_acr_jtbl_restore: nest=" (str tot) " b2=" (str (len b2r)) " rrule=" (str rr)
+                " pb=" (str (len pbt)) " dwarf=" (str (car dwr))))
     0))
