@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1117,11 +1117,22 @@ function xaAirRtSCheckMode(idx, sl, w, env, fs) {
     return sym("neg");
   } else if (((w > 1n) && al_truthy(xaAirRtSProve(fs, xaAirRtSZero(), n, (0n - w))))) {
     return sym("range");
+  } else if ((al_truthy(lo) && (w > 1n) && al_truthy(xaAirRtSSmallTopP(fs, l, w)))) {
+    return sym("bounded");
   } else if (al_truthy(lo)) {
     return sym("end");
   } else {
     return sym("both");
   }
+}
+
+/**
+ * True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
+ * guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+ */
+function xaAirRtSSmallTopP(fs, l, w) {
+  const u = xaAirRtSBound(fs, head(l), xaAirRtSZero());
+  return (al_bool((!(u === null))) && al_bool(((u + (tail(l) + w)) <= 4611686018427387904n)));
 }
 
 /** Keeps the facts of cands that still follow from fs. */

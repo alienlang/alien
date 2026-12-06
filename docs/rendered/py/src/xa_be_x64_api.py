@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 212 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2100,10 +2100,50 @@ def xa_be_x64_rt_nhr_p(callee):
         else None
     )
 
+# Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled.
+def xa_be_x64_leaf_fns(funcs, m):
+    if (funcs is None):
+        return m
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "no-tc")):
+        return xa_be_x64_leaf_fns(tail(funcs), map_put(m, xa_air_fn_name(head(funcs)), True))
+    else:
+        return xa_be_x64_leaf_fns(tail(funcs), m)
+
+# A non-safepoint `call.rt` (site `nogc` hint, no GC/alloc/io effects) to a `no-tc` leaf compiled in the same module:
+# the callee runs without an Alien thread context, so it cannot reach the collector, and the caller's analysis may
+# treat the site as an ordinary call-graph edge whose callee body is then checked transitively.
+def xa_be_x64_leaf_call_p(op, callee, attrs, leaf_m):
+    return (
+        (
+            (
+                (
+                    (
+                        lambda ng:
+                            (
+                                al_bool((not (ng is None))) and
+                                (
+                                    al_bool((not (tail(ng) is None))) and
+                                    al_bool(al_num_eq((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28), 0))
+                                )
+                            )
+                    )(xa_air_v_get_attr(attrs, "nogc"))
+                    if pairp(attrs)
+                    else None
+                )
+                if (callee in leaf_m)
+                else None
+            )
+            if al_equal(op, "call.rt")
+            else None
+        )
+        if (not (leaf_m is None))
+        else None
+    )
+
 # Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
 # and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
 # local
-def xa_be_x64_nhr_call_deps(op, args, attrs, deps):
+def xa_be_x64_nhr_call_deps(op, args, attrs, deps, leaf_m):
     callee = xa_air_v_callee_name(args)
     if ((callee is None) or al_truthy(xa_air_v_has_attr_p(attrs, "safepoint"))):
         return None
@@ -2111,18 +2151,20 @@ def xa_be_x64_nhr_call_deps(op, args, attrs, deps):
         return cons(callee, (None if al_eq(deps, True) else deps))
     elif al_truthy(xa_be_x64_rt_nhr_p(callee)):
         return deps
+    elif al_truthy(xa_be_x64_leaf_call_p(op, callee, attrs, leaf_m)):
+        return cons(callee, (None if al_eq(deps, True) else deps))
     else:
         return None
 
 # Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
 # local
-def xa_be_x64_nhr_inst_deps(insts, i, n, deps):
+def xa_be_x64_nhr_inst_deps(insts, i, n, deps, leaf_m):
     if ((deps is None) or (i >= n)):
         return deps
     else:
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
-        d1 = (xa_be_x64_nhr_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "call.rt")) else (deps if (al_equal(op, "h.const") or al_equal(op, "h.refine")) else (deps if al_truthy(string_eq_at(op, 0, "v.")) else (deps if (al_truthy(string_eq_at(op, 0, "l.")) and
+        d1 = (xa_be_x64_nhr_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps, leaf_m) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "call.rt")) else (deps if (al_equal(op, "h.const") or al_equal(op, "h.refine")) else (deps if al_truthy(string_eq_at(op, 0, "v.")) else (deps if (al_truthy(string_eq_at(op, 0, "l.")) and
             (not (al_equal(op, "l.alloc") or
                 al_equal(op, "l.alloc.fill") or
                 al_equal(op, "l.gc.poll") or
@@ -2135,11 +2177,11 @@ def xa_be_x64_nhr_inst_deps(insts, i, n, deps):
                 al_equal(op, "l.hp.set") or
                 al_equal(op, "l.hl.get") or
                 al_equal(op, "l.hl.set")))) else None))))
-        return xa_be_x64_nhr_inst_deps(insts, al_wrap((i + 1)), n, d1)
+        return xa_be_x64_nhr_inst_deps(insts, al_wrap((i + 1)), n, d1, leaf_m)
 
 # Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
 # local
-def xa_be_x64_nhr_blk_deps(blocks, i, n, deps):
+def xa_be_x64_nhr_blk_deps(blocks, i, n, deps, leaf_m):
     if ((deps is None) or (i >= n)):
         return deps
     else:
@@ -2148,29 +2190,29 @@ def xa_be_x64_nhr_blk_deps(blocks, i, n, deps):
         tm = xa_air_blk_term(blk)
         op = str(xa_air_term_op(tm))
         args = xa_air_term_args(tm)
-        d1 = (None if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) else (xa_be_x64_nhr_call_deps(op, args, xa_air_term_attrs(tm), deps) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "tailcall.rt")) else (deps if (al_equal(op, "ret") or
+        d1 = (None if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) else (xa_be_x64_nhr_call_deps(op, args, xa_air_term_attrs(tm), deps, leaf_m) if (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "tailcall.rt")) else (deps if (al_equal(op, "ret") or
             al_equal(op, "jump") or
             al_equal(op, "br") or
             al_equal(op, "switch") or
             al_equal(op, "unreachable")) else (deps if (al_equal(op, "trap") and (not al_equal(str(xa_air_v_op_arg1(head(args))), "user"))) else None))))
-        return xa_be_x64_nhr_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_x64_nhr_inst_deps(ins, 0, xa_air_v_ninsts(ins), d1))
+        return xa_be_x64_nhr_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_x64_nhr_inst_deps(ins, 0, xa_air_v_ninsts(ins), d1, leaf_m), leaf_m)
 
 # Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
 # local
-def xa_be_x64_nhr_init(funcs, candidates, edges):
+def xa_be_x64_nhr_init(funcs, candidates, edges, leaf_m):
     if (funcs is None):
         return cons(candidates, edges)
     else:
         fn = head(funcs)
         nm = xa_air_fn_name(fn)
         blocks = xa_air_fn_blocks(fn)
-        deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True)
-        return xa_be_x64_nhr_init(tail(funcs), (map_put(candidates, nm, True) if al_truthy(deps) else candidates), (cons(cons(nm, deps), edges) if pairp(deps) else edges))
+        deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True, leaf_m)
+        return xa_be_x64_nhr_init(tail(funcs), (map_put(candidates, nm, True) if al_truthy(deps) else candidates), (cons(cons(nm, deps), edges) if pairp(deps) else edges), leaf_m)
 
 # Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
 # directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
 def xa_be_x64_compute_nhr_fns(funcs):
-    init = xa_be_x64_nhr_init(funcs, {}, None)
+    init = xa_be_x64_nhr_init(funcs, {}, None, xa_be_x64_leaf_fns(funcs, {}))
     return xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(tail(init), head(init)))
 
 # Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
@@ -2198,7 +2240,7 @@ def xa_be_x64_nhr_all_self_p(deps, self_nm):
 # or purely self-recursive functions.
 def xa_be_x64_fn_local_nhr_p(air_fn):
     blocks = xa_air_fn_blocks(air_fn)
-    deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True)
+    deps = xa_be_x64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True, None)
     if (deps is None):
         return None
     elif al_eq(deps, True):
@@ -2206,11 +2248,335 @@ def xa_be_x64_fn_local_nhr_p(air_fn):
     else:
         return xa_be_x64_nhr_all_self_p(deps, xa_air_fn_name(air_fn))
 
+# Initial IPRA state `(vec leaf-m name-m lbl-m callee-m)` (no-tc no-heap-regs leaves; callee name and label -> mask;
+# leaves called from inside the module), or nil.
+def xa_be_x64_ipra_init(funcs, nhr_ctx):
+    nhr = (head(nhr_ctx) if pairp(nhr_ctx) else None)
+    if (not al_truthy(xa_cmod_map_p(nhr))):
+        return None
+    else:
+        leaf_m = xa_be_x64_ipra_leaf_set(funcs, nhr, {})
+        if al_num_eq(al_len(leaf_m), 0):
+            return None
+        else:
+            return [leaf_m, {}, {}, xa_be_x64_ipra_callees(funcs, leaf_m, {})]
+
+# Leaves in `leaf-m` that some function in `funcs` reaches through a raw leaf call (xa-be-x64-leaf-call-p).
+def xa_be_x64_ipra_callees(funcs, leaf_m, m):
+    if (funcs is None):
+        return m
+    else:
+        blocks = xa_air_fn_blocks(head(funcs))
+        return xa_be_x64_ipra_callees(tail(funcs), leaf_m, xa_be_x64_ipra_callees_blks(blocks, 0, xa_air_v_nblks(blocks), leaf_m, m))
+
+# Block walk of xa-be-x64-ipra-callees.
+def xa_be_x64_ipra_callees_blks(blocks, i, n, leaf_m, m):
+    if (i >= n):
+        return m
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i))
+        return xa_be_x64_ipra_callees_blks(blocks, al_wrap((i + 1)), n, leaf_m, xa_be_x64_ipra_callees_insts(insts, 0, xa_air_v_ninsts(insts), leaf_m, m))
+
+# Instruction walk of xa-be-x64-ipra-callees.
+def xa_be_x64_ipra_callees_insts(insts, j, n, leaf_m, m):
+    if (j >= n):
+        return m
+    else:
+        ins = xa_air_v_inst_at(insts, j)
+        args = xa_air_inst_args(ins)
+        callee = (xa_air_v_callee_name(args) if pairp(args) else None)
+        return xa_be_x64_ipra_callees_insts(insts, al_wrap((j + 1)), n, leaf_m, (
+            map_put(m, callee, True)
+            if (stringp(callee) and
+                al_truthy(xa_be_x64_leaf_call_p(str(xa_air_inst_op(ins)), callee, xa_air_inst_attrs(ins), leaf_m)))
+            else m
+        ))
+
+# True when `m` is a non-empty map (a module-wide fact set rather than a tag like 'local).
+def xa_cmod_map_p(m):
+    return (
+        al_bool((not (m is None))) and
+        (al_bool((not symbolp(m))) and (al_bool((not pairp(m))) and al_bool((al_len(m) > 0))))
+    )
+
+# Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
+# whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
+# which the narrowed clobbers never list).
+def xa_be_x64_ipra_leaf_set(funcs, nhr, m):
+    if (funcs is None):
+        return m
+    elif (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "no-tc")) and
+        (xa_air_fn_name(head(funcs)) in nhr) and
+        al_truthy(xa_be_x64_ipra_int_params_p(xa_air_fn_params(head(funcs)))) and
+        al_truthy(xa_be_x64_ipra_int_tys_p(xa_air_fn_rets(head(funcs))))):
+        return xa_be_x64_ipra_leaf_set(tail(funcs), nhr, map_put(m, xa_air_fn_name(head(funcs)), True))
+    else:
+        return xa_be_x64_ipra_leaf_set(tail(funcs), nhr, m)
+
+# True for the integer and raw-pointer AIR types that travel in GPRs only.
+def xa_be_x64_ipra_int_ty_p(ty):
+    t0 = (ty if stringp(ty) else str(ty))
+    return (
+        al_equal(t0, "i64") or
+        (
+            al_equal(t0, "i32") or
+            (al_equal(t0, "i16") or (al_equal(t0, "i8") or (al_equal(t0, "b1") or al_equal(t0, "ptr"))))
+        )
+    )
+
+# True when every type in the list is an integer or raw pointer type.
+def xa_be_x64_ipra_int_tys_p(tys):
+    if (tys is None):
+        return True
+    elif al_truthy(xa_be_x64_ipra_int_ty_p(head(tys))):
+        return xa_be_x64_ipra_int_tys_p(tail(tys))
+    else:
+        return None
+
+# True when every `(name type)` parameter has an integer or raw pointer type.
+def xa_be_x64_ipra_int_params_p(ps):
+    if (ps is None):
+        return True
+    elif (pairp(head(ps)) and
+        pairp(tail(head(ps))) and
+        al_truthy(xa_be_x64_ipra_int_ty_p(nth(1, head(ps))))):
+        return xa_be_x64_ipra_int_params_p(tail(ps))
+    else:
+        return None
+
+# True when every call argument is an integer literal or an integer/pointer variable.
+def xa_be_x64_ipra_int_args_p(args, valtbl):
+    if (args is None):
+        return True
+    elif al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")):
+        return xa_be_x64_ipra_int_args_p(tail(args), valtbl)
+    elif (al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+        al_truthy(xa_be_x64_ipra_int_ty_p(xa_air_v_op_type(head(args), valtbl)))):
+        return xa_be_x64_ipra_int_args_p(tail(args), valtbl)
+    else:
+        return None
+
+# True when every `(name type)` destination has an integer or raw pointer type.
+def xa_be_x64_ipra_int_dsts_p(ds):
+    if (ds is None):
+        return True
+    elif al_truthy(xa_be_x64_ipra_int_ty_p(xa_air_v_dst_type(head(ds)))):
+        return xa_be_x64_ipra_int_dsts_p(tail(ds))
+    else:
+        return None
+
+# Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR.
+def xa_be_x64_ipra_record(ipra, fn, ir):
+    if ((ipra is None) or (not (xa_air_fn_name(fn) in ipra[0]))):
+        return ipra
+    else:
+        mask = xa_be_x64_ipra_ir_mask(ir, xa_be_x64_ipra_own_lbls(ir, {}), ipra[2], 0)
+        if (mask < 0):
+            return ipra
+        else:
+            return [
+                ipra[0],
+                map_put(ipra[1], xa_air_fn_name(fn), mask),
+                xa_be_x64_ipra_put_lbls(ir, mask, ipra[2]),
+                ipra[3]
+            ]
+
+# String labels defined in a function's IR (its entry label and aliases).
+def xa_be_x64_ipra_own_lbls(ir, m):
+    if (ir is None):
+        return m
+    elif (al_num_eq(head(head(ir)), 0) and stringp(nth(1, head(ir)))):
+        return xa_be_x64_ipra_own_lbls(tail(ir), map_put(m, nth(1, head(ir)), True))
+    else:
+        return xa_be_x64_ipra_own_lbls(tail(ir), m)
+
+# Maps every string label defined in `ir` to `mask`.
+def xa_be_x64_ipra_put_lbls(ir, mask, m):
+    if (ir is None):
+        return m
+    elif (al_num_eq(head(head(ir)), 0) and stringp(nth(1, head(ir)))):
+        return xa_be_x64_ipra_put_lbls(tail(ir), mask, map_put(m, nth(1, head(ir)), mask))
+    else:
+        return xa_be_x64_ipra_put_lbls(tail(ir), mask, m)
+
+# Mask contribution of a call or jump target: local numeric labels and the function's own labels add nothing, a
+# no-return runtime error entry never comes back, a recorded leaf adds its mask, anything else is unknown (-1).
+def xa_be_x64_ipra_tgt_mask(tgt, own, lbl_m):
+    if numberp(tgt):
+        return 0
+    elif (not stringp(tgt)):
+        return -1
+    elif (tgt in own):
+        return 0
+    elif al_truthy(xa_be_x64_noreturn_rt_p(tgt)):
+        return 0
+    elif (tgt in lbl_m):
+        return lbl_m.get(tgt)
+    else:
+        return -1
+
+# GPRs (read or) written by one final IR instruction for IPRA, or -1 when it is outside the audited set or writes
+# an FP/SIMD register.
+def xa_be_x64_ipra_ins_mask(ins, own, lbl_m):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 9):
+        return xa_be_x64_ipra_tgt_mask(nth(1, ins), own, lbl_m)
+    elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+        return xa_be_x64_ipra_tgt_mask(nth(2, ins), own, lbl_m)
+    elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
+        return xa_be_x64_ipra_tgt_mask(nth(1, ins), own, lbl_m)
+    elif al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 75):
+        return 0
+    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57):
+        return al_wrap((1 << (nth(1, ins) & 63)))
+    elif al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92):
+        return -1
+    else:
+        return xa_be_x64_ccw_ins_gpr_mask(ins)
+
+# Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
+# every function's own frame), or -1 as soon as one instruction is unknown.
+def xa_be_x64_ipra_ir_mask(ir, own, lbl_m, acc):
+    if (ir is None):
+        return (acc & 4039)
+    else:
+        m = xa_be_x64_ipra_ins_mask(head(ir), own, lbl_m)
+        if (m < 0):
+            return -1
+        else:
+            return xa_be_x64_ipra_ir_mask(tail(ir), own, lbl_m, (acc | m))
+
+# Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
+def xa_be_x64_ipra_gpr_name(r):
+    __xar_case_k = r
+    if al_equal(__xar_case_k, 0):
+        return "rax"
+    elif al_equal(__xar_case_k, 1):
+        return "rcx"
+    elif al_equal(__xar_case_k, 2):
+        return "rdx"
+    elif al_equal(__xar_case_k, 6):
+        return "rsi"
+    elif al_equal(__xar_case_k, 7):
+        return "rdi"
+    elif al_equal(__xar_case_k, 8):
+        return "r8"
+    elif al_equal(__xar_case_k, 9):
+        return "r9"
+    elif al_equal(__xar_case_k, 10):
+        return "r10"
+    else:
+        return None
+
+# Register names for the bits of `mask` among `regs`.
+def xa_be_x64_ipra_mask_names(regs, mask, acc):
+    if (regs is None):
+        return reverse(acc)
+    elif al_num_eq((mask & al_wrap((1 << (head(regs) & 63)))), 0):
+        return xa_be_x64_ipra_mask_names(tail(regs), mask, acc)
+    else:
+        return xa_be_x64_ipra_mask_names(tail(regs), mask, cons(xa_be_x64_ipra_gpr_name(head(regs)), acc))
+
+# Mask of the first `n` SysV integer argument registers (rdi rsi rdx rcx r8 r9), written by the call setup.
+def xa_be_x64_ipra_arg_mask(n):
+    __xar_case_k = n
+    if al_equal(__xar_case_k, 0):
+        return 0
+    elif al_equal(__xar_case_k, 1):
+        return 128
+    elif al_equal(__xar_case_k, 2):
+        return 192
+    elif al_equal(__xar_case_k, 3):
+        return 196
+    elif al_equal(__xar_case_k, 4):
+        return 198
+    elif al_equal(__xar_case_k, 5):
+        return 454
+    else:
+        return 966
+
+# Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
+# xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
+def xa_be_x64_ipra_apply(mir, air_fn, ipra_m):
+    blocks = xa_air_fn_blocks(air_fn)
+    if ((ipra_m is None) or
+        al_num_eq(al_len(ipra_m), 0) or
+        al_truthy(xa_air_ra_blocks_have_handler_p(blocks, 0, xa_air_v_nblks(blocks)))):
+        return mir
+    else:
+        mfn = nth(0, mir)
+        return cons(
+            vec_set(
+                mfn,
+                3,
+                xa_be_x64_ipra_apply_blks(blocks, 0, xa_air_v_nblks(blocks), xa_air_ra_mfn_blks(mfn), ipra_m, xa_air_fn_valtbl(air_fn))
+            ),
+            tail(mir)
+        )
+
+# Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
+def xa_be_x64_ipra_apply_blks(blocks, i, n, mblks, ipra_m, valtbl):
+    if (i >= n):
+        return mblks
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, i))
+        mb = al_vec_ref(mblks, i)
+        ms = xa_air_ra_mblk_minsts(mb)
+        ms1 = xa_be_x64_ipra_apply_insts(insts, 0, xa_air_v_ninsts(insts), ms, ipra_m, valtbl)
+        return xa_be_x64_ipra_apply_blks(blocks, al_wrap((i + 1)), n, (mblks if al_eq(ms1, ms) else vec_set(mblks, i, vec_set(mb, 4, ms1))), ipra_m, valtbl)
+
+# Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
+# the updated instruction vector.
+def xa_be_x64_ipra_apply_insts(insts, j, n, minsts, ipra_m, valtbl):
+    if (j >= n):
+        return minsts
+    else:
+        mi = al_vec_ref(minsts, j)
+        mask = xa_be_x64_ipra_site_mask(xa_air_v_inst_at(insts, j), mi, ipra_m, valtbl)
+        return xa_be_x64_ipra_apply_insts(insts, al_wrap((j + 1)), n, (
+            vec_set(
+                minsts,
+                j,
+                xa_air_ra_mk_minst(
+                    mi[0],
+                    mi[1],
+                    mi[2],
+                    cons("flags", xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], mask, None)),
+                    0
+                )
+            )
+            if (mask >= 0)
+            else minsts
+        ), ipra_m, valtbl)
+
+# Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
+# integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
+# cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
+# stack alignment and frameless decisions come from the AIR scan (xa-be-x64-scan-fn-frame), which still sees the call.
+def xa_be_x64_ipra_site_mask(ins, mi, ipra_m, valtbl):
+    args = xa_air_inst_args(ins)
+    callee = (xa_air_v_callee_name(args) if pairp(args) else None)
+    if (stringp(callee) and
+        (callee in ipra_m) and
+        al_num_eq(mi[4], 2) and
+        (xa_list_len(tail(args)) <= 6) and
+        al_truthy(xa_be_x64_ipra_int_args_p(tail(args), valtbl)) and
+        al_truthy(xa_be_x64_ipra_int_dsts_p(xa_air_inst_dsts(ins))) and
+        al_truthy(xa_be_x64_leaf_call_p(str(xa_air_inst_op(ins)), callee, xa_air_inst_attrs(ins), ipra_m))):
+        return (ipra_m.get(callee) | (1 | xa_be_x64_ipra_arg_mask(xa_list_len(tail(args)))))
+    else:
+        return -1
+
 # Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
 def xa_be_x64_compile_fn_with_facts_nhr(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx):
+    return xa_be_x64_compile_fn_with_facts_ipra(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, None)
+
+# As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
+def xa_be_x64_compile_fn_with_facts_ipra(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, ipra_m):
     wide_site = xa_be_x64_wide_abi_site(air_l_fn)
     if (wide_site is None):
-        return xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns, nhr_ctx)
+        return xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None, nogc_fns, nhr_ctx, ipra_m)
     else:
         return xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " + (wide_site + (" in " + str(xa_air_fn_name(air_l_fn))))))
 
@@ -2236,8 +2602,12 @@ def xa_be_x64_map_or_nil(m):
 # is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
 # larger. The O(N) fast allocator does neither.
 def xa_be_x64_ra_remat(air_fn0, fast_ra_p, check_p, target, nogc_fns):
+    return xa_be_x64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, nogc_fns, None)
+
+# xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
+def xa_be_x64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, nogc_fns, ipra_m):
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
-    mir0 = xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns)
+    mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m)
     ra0 = (
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
         if al_truthy(fast_ra_p)
@@ -2247,7 +2617,7 @@ def xa_be_x64_ra_remat(air_fn0, fast_ra_p, check_p, target, nogc_fns):
     if (fn1 is None):
         return [air_fn, mir0, ra0]
     else:
-        mir1 = xa_be_x64_build_mir_nogc(fn1, target, nogc_fns)
+        mir1 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(fn1, target, nogc_fns), fn1, ipra_m)
         ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
         if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
             return [fn1, mir1, ra1]
@@ -2257,6 +2627,10 @@ def xa_be_x64_ra_remat(air_fn0, fast_ra_p, check_p, target, nogc_fns):
 # Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 # `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
 def xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx):
+    return xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, None)
+
+# xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
     fn0_name = xa_air_fn_name(air_l_fn0)
     nhr_tag = (head(nhr_ctx) if pairp(nhr_ctx) else nhr_ctx)
     nhr_tgt = (tail(nhr_ctx) if pairp(nhr_ctx) else None)
@@ -2279,7 +2653,7 @@ def xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fas
         else target0
     )
     eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else (map_put({}, fn0_name, True) if (nogc_fns is None) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True))))
-    rm = xa_be_x64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, eff_nogc)
+    rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m)
     air_l_fn = nth(0, rm)
     mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
@@ -2388,24 +2762,34 @@ def xa_be_x64_data_quote(kind, lbl, payload, cm):
     else:
         return xa_cmod_add_quote(xa_be_x64_norm_qval(payload), cm)
 
-# Compile each function with the same module facts, while threading updated intern tables.
+# Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
+# the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
 # local
-def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, acc):
+def xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, ipra, acc):
     if (funcs is None):
         return xa_air_ok([reverse(acc), cmod])
     else:
-        res = xa_be_x64_compile_fn_with_facts_nhr(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx)
+        res = xa_be_x64_compile_fn_with_facts_ipra(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, (None if (ipra is None) else ipra[1]))
         if al_truthy(xa_air_err_p(res)):
             return res
         else:
             payload = tail(res)
             fn_ir = nth(0, payload)
             cmod1 = nth(1, payload)
-            return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, cons(fn_ir, acc))
+            return xa_be_x64_compile_mod_loop_facts(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nogc_fns, nhr_ctx, xa_be_x64_ipra_record(ipra, head(funcs), fn_ir), cons(xa_be_x64_ipra_align(ipra, head(funcs), fn_ir), acc))
+
+# Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
+# function entries; entry points called only from outside the module keep the packed layout.
+def xa_be_x64_ipra_align(ipra, fn, ir):
+    if ((ipra is None) or (not (xa_air_fn_name(fn) in ipra[3]))):
+        return ir
+    else:
+        return cons([51], ir)
 
 # Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 def xa_be_x64_compile_mod_loop_tgt_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, acc):
-    return xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, target), acc)
+    nhr_ctx = xa_be_x64_mk_nhr_ctx(funcs, target)
+    return xa_be_x64_compile_mod_loop_facts(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, xa_be_x64_compute_nogc_fns(funcs), nhr_ctx, (None if al_truthy(fast_ra_p) else xa_be_x64_ipra_init(funcs, nhr_ctx)), acc)
 
 # Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 def xa_be_x64_compile_mod_loop_tgt(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, acc):

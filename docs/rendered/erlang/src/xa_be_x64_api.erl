@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 212 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_any_key_p/2, xa_be_x64_sh_put_keys/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_emit_fn_body_sv/19, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
+-export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_any_key_p/2, xa_be_x64_sh_put_keys/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_emit_fn_body_sv/19, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
 
 %% Classify a hoistable stub move as `(list kind dst read-key)`: kind 'reg (GPR destination) or 'slot (8-byte
 %% `[rbp + off]` destination below the GC count header), read-key the GPR id or slot offset it reads (nil for an
@@ -2620,10 +2620,47 @@ xa_be_x64_rt_nhr_p(Callee) ->
         false -> nil
     end.
 
+%% Names of the raw-ABI module leaves (`no-tc`, such as Alien-S `call-leaf` targets) among the functions being compiled.
+xa_be_x64_leaf_fns(Funcs, M) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> M;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_car(Funcs)), "no-tc")) of
+            true -> xa_be_x64_leaf_fns(al_cdr(Funcs), al_put(M, xa_air_fn_name(al_car(Funcs)), true));
+            false -> xa_be_x64_leaf_fns(al_cdr(Funcs), M)
+        end
+    end.
+
+%% A non-safepoint `call.rt` (site `nogc` hint, no GC/alloc/io effects) to a `no-tc` leaf compiled in the same module:
+%% the callee runs without an Alien thread context, so it cannot reach the collector, and the caller's analysis may
+%% treat the site as an ordinary call-graph edge whose callee body is then checked transitively.
+xa_be_x64_leaf_call_p(Op, Callee, Attrs, LeafM) ->
+    case (not (LeafM =:= nil orelse LeafM =:= [])) of
+        true ->
+            case (Op =:= "call.rt") of
+                true ->
+                    case maps:is_key(Callee, LeafM) of
+                        true ->
+                            case (is_list(Attrs) andalso Attrs =/= []) of
+                                true ->
+                                    begin
+                                        Ng = xa_air_v_get_attr(Attrs, "nogc"),
+                                        ((not (Ng =:= nil orelse Ng =:= [])) andalso
+                                            (not al_null(al_cdr(Ng))) andalso
+                                            ((al_cdr(xa_air_v_attr_eff_mask(Attrs, 0, nil)) band 28) =:= 0))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Classify a call for transitive no-heap-regs analysis (strictly stronger than `nogc`: rejects heap-reg RT helpers
 %% and variadic staging calls so `r12`/`r13` can be unlocked as callee-saved GPRs in uncounted frames).
 % local
-xa_be_x64_nhr_call_deps(Op, Args, Attrs, Deps) ->
+xa_be_x64_nhr_call_deps(Op, Args, Attrs, Deps, LeafM) ->
     Callee = xa_air_v_callee_name(Args),
     case ((Callee =:= nil orelse Callee =:= []) orelse
         al_truthy(xa_air_v_has_attr_p(Attrs, "safepoint"))) of
@@ -2635,21 +2672,27 @@ xa_be_x64_nhr_call_deps(Op, Args, Attrs, Deps) ->
 end);
             false -> case al_truthy(xa_be_x64_rt_nhr_p(Callee)) of
                 true -> Deps;
-                false -> nil
+                false -> case al_truthy(xa_be_x64_leaf_call_p(Op, Callee, Attrs, LeafM)) of
+                    true -> al_cons(Callee, case (Deps =:= true) of
+    true -> nil;
+    false -> Deps
+end);
+                    false -> nil
+                end
             end
         end
     end.
 
 %% Scan one block's instructions for no-heap-regs eligibility (excluding alloc, GC, WB, syscall, hp/hl, and fp.get).
 % local
-xa_be_x64_nhr_inst_deps(Insts, I, N, Deps) ->
+xa_be_x64_nhr_inst_deps(Insts, I, N, Deps, LeafM) ->
     case ((Deps =:= nil orelse Deps =:= []) orelse (I >= N)) of
         true -> Deps;
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             D1 = case (al_truthy(xa_air_v_call_op_p(Op)) orelse (Op =:= "call.rt")) of
-                true -> xa_be_x64_nhr_call_deps(Op, xa_air_inst_args(Ins), xa_air_inst_attrs(Ins), Deps);
+                true -> xa_be_x64_nhr_call_deps(Op, xa_air_inst_args(Ins), xa_air_inst_attrs(Ins), Deps, LeafM);
                 false -> case ((Op =:= "h.const") orelse (Op =:= "h.refine")) of
                     true -> Deps;
                     false -> case al_truthy(string_eq_at(Op, 0, "v.")) of
@@ -2673,12 +2716,12 @@ xa_be_x64_nhr_inst_deps(Insts, I, N, Deps) ->
                     end
                 end
             end,
-            xa_be_x64_nhr_inst_deps(Insts, al_wrap((I + 1)), N, D1)
+            xa_be_x64_nhr_inst_deps(Insts, al_wrap((I + 1)), N, D1, LeafM)
     end.
 
 %% Scan all blocks of one function for no-heap-regs eligibility (rejecting handlers, user traps, and non-nhr calls).
 % local
-xa_be_x64_nhr_blk_deps(Blocks, I, N, Deps) ->
+xa_be_x64_nhr_blk_deps(Blocks, I, N, Deps, LeafM) ->
     case ((Deps =:= nil orelse Deps =:= []) orelse (I >= N)) of
         true -> Deps;
         false ->
@@ -2690,7 +2733,7 @@ xa_be_x64_nhr_blk_deps(Blocks, I, N, Deps) ->
             D1 = case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")) of
                 true -> nil;
                 false -> case (al_truthy(xa_air_v_call_op_p(Op)) orelse (Op =:= "tailcall.rt")) of
-                    true -> xa_be_x64_nhr_call_deps(Op, Args, xa_air_term_attrs(Tm), Deps);
+                    true -> xa_be_x64_nhr_call_deps(Op, Args, xa_air_term_attrs(Tm), Deps, LeafM);
                     false -> case ((Op =:= "ret") orelse
                         (Op =:= "jump") orelse
                         (Op =:= "br") orelse
@@ -2708,20 +2751,21 @@ xa_be_x64_nhr_blk_deps(Blocks, I, N, Deps) ->
                 Blocks,
                 al_wrap((I + 1)),
                 N,
-                xa_be_x64_nhr_inst_deps(Ins, 0, xa_air_v_ninsts(Ins), D1)
+                xa_be_x64_nhr_inst_deps(Ins, 0, xa_air_v_ninsts(Ins), D1, LeafM),
+                LeafM
             )
     end.
 
 %% Collect optimistic no-heap-regs candidates and call-graph edges across `funcs` for GFP pruning.
 % local
-xa_be_x64_nhr_init(Funcs, Candidates, Edges) ->
+xa_be_x64_nhr_init(Funcs, Candidates, Edges, LeafM) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Candidates, Edges);
         false ->
             Fn = al_car(Funcs),
             Nm = xa_air_fn_name(Fn),
             Blocks = xa_air_fn_blocks(Fn),
-            Deps = xa_be_x64_nhr_blk_deps(Blocks, 0, xa_air_v_nblks(Blocks), true),
+            Deps = xa_be_x64_nhr_blk_deps(Blocks, 0, xa_air_v_nblks(Blocks), true, LeafM),
             xa_be_x64_nhr_init(
                 al_cdr(Funcs),
                 case al_truthy(Deps) of
@@ -2731,14 +2775,15 @@ xa_be_x64_nhr_init(Funcs, Candidates, Edges) ->
                 case (is_list(Deps) andalso Deps =/= []) of
                     true -> al_cons(al_cons(Nm, Deps), Edges);
                     false -> Edges
-                end
+                end,
+                LeafM
             )
     end.
 
 %% Prove transitive no-heap-regs over `funcs`: functions in the returned map never read/write `r12`/`r13`
 %% directly or transitively (even across mutual recursion) and can unlock `r12`/`r13` as callee-saved GPRs.
 xa_be_x64_compute_nhr_fns(Funcs) ->
-    Init = xa_be_x64_nhr_init(Funcs, #{}, nil),
+    Init = xa_be_x64_nhr_init(Funcs, #{}, nil, xa_be_x64_leaf_fns(Funcs, #{})),
     xa_be_x64_map_or_nil(xa_be_x64_sv_fixpoint(al_cdr(Init), al_car(Init))).
 
 %% Build a hoisted `(nhr-fns . nhr-target)` context once per module/chunk (or nil when no function qualifies).
@@ -2768,7 +2813,7 @@ xa_be_x64_nhr_all_self_p(Deps, SelfNm) ->
 %% or purely self-recursive functions.
 xa_be_x64_fn_local_nhr_p(AirFn) ->
     Blocks = xa_air_fn_blocks(AirFn),
-    Deps = xa_be_x64_nhr_blk_deps(Blocks, 0, xa_air_v_nblks(Blocks), true),
+    Deps = xa_be_x64_nhr_blk_deps(Blocks, 0, xa_air_v_nblks(Blocks), true, nil),
     case (Deps =:= nil orelse Deps =:= []) of
         true -> nil;
         false -> case (Deps =:= true) of
@@ -2777,12 +2822,398 @@ xa_be_x64_fn_local_nhr_p(AirFn) ->
         end
     end.
 
+%% Initial IPRA state `(vec leaf-m name-m lbl-m callee-m)` (no-tc no-heap-regs leaves; callee name and label -> mask;
+%% leaves called from inside the module), or nil.
+xa_be_x64_ipra_init(Funcs, NhrCtx) ->
+    Nhr = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
+        true -> al_car(NhrCtx);
+        false -> nil
+    end,
+    case (not al_truthy(xa_cmod_map_p(Nhr))) of
+        true -> nil;
+        false ->
+            LeafM = xa_be_x64_ipra_leaf_set(Funcs, Nhr, #{}),
+            case (al_len(LeafM) =:= 0) of
+                true -> nil;
+                false -> al_vec([LeafM, #{}, #{}, xa_be_x64_ipra_callees(Funcs, LeafM, #{})])
+            end
+    end.
+
+%% Leaves in `leaf-m` that some function in `funcs` reaches through a raw leaf call (xa-be-x64-leaf-call-p).
+xa_be_x64_ipra_callees(Funcs, LeafM, M) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> M;
+        false ->
+            Blocks = xa_air_fn_blocks(al_car(Funcs)),
+            xa_be_x64_ipra_callees(
+                al_cdr(Funcs),
+                LeafM,
+                xa_be_x64_ipra_callees_blks(Blocks, 0, xa_air_v_nblks(Blocks), LeafM, M)
+            )
+    end.
+
+%% Block walk of xa-be-x64-ipra-callees.
+xa_be_x64_ipra_callees_blks(Blocks, I, N, LeafM, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blocks, I)),
+            xa_be_x64_ipra_callees_blks(
+                Blocks,
+                al_wrap((I + 1)),
+                N,
+                LeafM,
+                xa_be_x64_ipra_callees_insts(Insts, 0, xa_air_v_ninsts(Insts), LeafM, M)
+            )
+    end.
+
+%% Instruction walk of xa-be-x64-ipra-callees.
+xa_be_x64_ipra_callees_insts(Insts, J, N, LeafM, M) ->
+    case (J >= N) of
+        true -> M;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, J),
+            Args = xa_air_inst_args(Ins),
+            Callee = case (is_list(Args) andalso Args =/= []) of
+                true -> xa_air_v_callee_name(Args);
+                false -> nil
+            end,
+            xa_be_x64_ipra_callees_insts(
+                Insts,
+                al_wrap((J + 1)),
+                N,
+                LeafM,
+                case (is_list(Callee) andalso
+                    al_truthy(xa_be_x64_leaf_call_p(al_str(xa_air_inst_op(Ins)), Callee, xa_air_inst_attrs(Ins), LeafM))) of
+                    true -> al_put(M, Callee, true);
+                    false -> M
+                end
+            )
+    end.
+
+%% True when `m` is a non-empty map (a module-wide fact set rather than a tag like 'local).
+xa_cmod_map_p(M) ->
+    ((not (M =:= nil orelse M =:= [])) andalso
+        (not is_atom(M)) andalso
+        (not (is_list(M) andalso M =/= [])) andalso
+        (al_len(M) > 0)).
+
+%% Names of the `no-tc` functions in `funcs` that the no-heap-regs analysis proved (their r12/r13 are saved) and
+%% whose parameters and results are all integers or raw pointers (an FP/SIMD value crosses the call in XMM registers,
+%% which the narrowed clobbers never list).
+xa_be_x64_ipra_leaf_set(Funcs, Nhr, M) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> M;
+        false -> case (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_car(Funcs)), "no-tc")) andalso
+            maps:is_key(xa_air_fn_name(al_car(Funcs)), Nhr) andalso
+            al_truthy(xa_be_x64_ipra_int_params_p(xa_air_fn_params(al_car(Funcs)))) andalso
+            al_truthy(xa_be_x64_ipra_int_tys_p(xa_air_fn_rets(al_car(Funcs))))) of
+            true -> xa_be_x64_ipra_leaf_set(al_cdr(Funcs), Nhr, al_put(M, xa_air_fn_name(al_car(Funcs)), true));
+            false -> xa_be_x64_ipra_leaf_set(al_cdr(Funcs), Nhr, M)
+        end
+    end.
+
+%% True for the integer and raw-pointer AIR types that travel in GPRs only.
+xa_be_x64_ipra_int_ty_p(Ty) ->
+    T0 = case is_list(Ty) of
+        true -> Ty;
+        false -> al_str(Ty)
+    end,
+    ((T0 =:= "i64") orelse
+        (T0 =:= "i32") orelse
+        (T0 =:= "i16") orelse
+        (T0 =:= "i8") orelse
+        (T0 =:= "b1") orelse
+        (T0 =:= "ptr")).
+
+%% True when every type in the list is an integer or raw pointer type.
+xa_be_x64_ipra_int_tys_p(Tys) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_be_x64_ipra_int_ty_p(al_car(Tys))) of
+            true -> xa_be_x64_ipra_int_tys_p(al_cdr(Tys));
+            false -> nil
+        end
+    end.
+
+%% True when every `(name type)` parameter has an integer or raw pointer type.
+xa_be_x64_ipra_int_params_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case (al_pairp(al_car(Ps)) andalso
+            al_pairp(al_cdr(al_car(Ps))) andalso
+            al_truthy(xa_be_x64_ipra_int_ty_p(al_nth(1, al_car(Ps))))) of
+            true -> xa_be_x64_ipra_int_params_p(al_cdr(Ps));
+            false -> nil
+        end
+    end.
+
+%% True when every call argument is an integer literal or an integer/pointer variable.
+xa_be_x64_ipra_int_args_p(Args, Valtbl) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> true;
+        false -> case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') of
+            true -> xa_be_x64_ipra_int_args_p(al_cdr(Args), Valtbl);
+            false -> case ((xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                al_truthy(xa_be_x64_ipra_int_ty_p(xa_air_v_op_type(al_car(Args), Valtbl)))) of
+                true -> xa_be_x64_ipra_int_args_p(al_cdr(Args), Valtbl);
+                false -> nil
+            end
+        end
+    end.
+
+%% True when every `(name type)` destination has an integer or raw pointer type.
+xa_be_x64_ipra_int_dsts_p(Ds) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_be_x64_ipra_int_ty_p(xa_air_v_dst_type(al_car(Ds)))) of
+            true -> xa_be_x64_ipra_int_dsts_p(al_cdr(Ds));
+            false -> nil
+        end
+    end.
+
+%% Records the clobber mask of a just-compiled leaf under its name and every entry label of its IR.
+xa_be_x64_ipra_record(Ipra, Fn, Ir) ->
+    case ((Ipra =:= nil orelse Ipra =:= []) orelse (not maps:is_key(xa_air_fn_name(Fn), al_at(Ipra, 0)))) of
+        true -> Ipra;
+        false ->
+            Mask = xa_be_x64_ipra_ir_mask(Ir, xa_be_x64_ipra_own_lbls(Ir, #{}), al_at(Ipra, 2), 0),
+            case (Mask < 0) of
+                true -> Ipra;
+                false ->
+                    al_vec([
+                        al_at(Ipra, 0),
+                        al_put(al_at(Ipra, 1), xa_air_fn_name(Fn), Mask),
+                        xa_be_x64_ipra_put_lbls(Ir, Mask, al_at(Ipra, 2)),
+                        al_at(Ipra, 3)
+                    ])
+            end
+    end.
+
+%% String labels defined in a function's IR (its entry label and aliases).
+xa_be_x64_ipra_own_lbls(Ir, M) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> M;
+        false -> case ((al_car(al_car(Ir)) =:= 0) andalso is_list(al_nth(1, al_car(Ir)))) of
+            true -> xa_be_x64_ipra_own_lbls(al_cdr(Ir), al_put(M, al_nth(1, al_car(Ir)), true));
+            false -> xa_be_x64_ipra_own_lbls(al_cdr(Ir), M)
+        end
+    end.
+
+%% Maps every string label defined in `ir` to `mask`.
+xa_be_x64_ipra_put_lbls(Ir, Mask, M) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> M;
+        false -> case ((al_car(al_car(Ir)) =:= 0) andalso is_list(al_nth(1, al_car(Ir)))) of
+            true -> xa_be_x64_ipra_put_lbls(al_cdr(Ir), Mask, al_put(M, al_nth(1, al_car(Ir)), Mask));
+            false -> xa_be_x64_ipra_put_lbls(al_cdr(Ir), Mask, M)
+        end
+    end.
+
+%% Mask contribution of a call or jump target: local numeric labels and the function's own labels add nothing, a
+%% no-return runtime error entry never comes back, a recorded leaf adds its mask, anything else is unknown (-1).
+xa_be_x64_ipra_tgt_mask(Tgt, Own, LblM) ->
+    case is_number(Tgt) of
+        true -> 0;
+        false -> case (not is_list(Tgt)) of
+            true -> -1;
+            false -> case maps:is_key(Tgt, Own) of
+                true -> 0;
+                false -> case al_truthy(xa_be_x64_noreturn_rt_p(Tgt)) of
+                    true -> 0;
+                    false -> case maps:is_key(Tgt, LblM) of
+                        true -> maps:get(Tgt, LblM, nil);
+                        false -> -1
+                    end
+                end
+            end
+        end
+    end.
+
+%% GPRs (read or) written by one final IR instruction for IPRA, or -1 when it is outside the audited set or writes
+%% an FP/SIMD register.
+xa_be_x64_ipra_ins_mask(Ins, Own, LblM) ->
+    Op = al_car(Ins),
+    case Op of
+        9 -> xa_be_x64_ipra_tgt_mask(al_nth(1, Ins), Own, LblM);
+        AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6 -> xa_be_x64_ipra_tgt_mask(al_nth(2, Ins), Own, LblM);
+        AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8 -> xa_be_x64_ipra_tgt_mask(al_nth(1, Ins), Own, LblM);
+        AlCase_3 when AlCase_3 =:= 20; AlCase_3 =:= 21; AlCase_3 =:= 75 -> 0;
+        AlCase_4 when AlCase_4 =:= 18; AlCase_4 =:= 19; AlCase_4 =:= 57 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
+        AlCase_5 when AlCase_5 =:= 79; AlCase_5 =:= 92 -> -1;
+        _ -> xa_be_x64_ccw_ins_gpr_mask(Ins)
+    end.
+
+%% Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
+%% every function's own frame), or -1 as soon as one instruction is unknown.
+xa_be_x64_ipra_ir_mask(Ir, Own, LblM, Acc) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> (Acc band 4039);
+        false ->
+            M = xa_be_x64_ipra_ins_mask(al_car(Ir), Own, LblM),
+            case (M < 0) of
+                true -> -1;
+                false -> xa_be_x64_ipra_ir_mask(al_cdr(Ir), Own, LblM, (Acc bor M))
+            end
+    end.
+
+%% Caller-saved allocatable GPR names by register number (r11 is the reserved scratch and never allocated).
+xa_be_x64_ipra_gpr_name(R) ->
+    case R of
+        0 -> "rax";
+        1 -> "rcx";
+        2 -> "rdx";
+        6 -> "rsi";
+        7 -> "rdi";
+        8 -> "r8";
+        9 -> "r9";
+        10 -> "r10";
+        _ -> nil
+    end.
+
+%% Register names for the bits of `mask` among `regs`.
+xa_be_x64_ipra_mask_names(Regs, Mask, Acc) ->
+    case (Regs =:= nil orelse Regs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((Mask band al_wrap((1 bsl (al_car(Regs) band 63)))) =:= 0) of
+            true -> xa_be_x64_ipra_mask_names(al_cdr(Regs), Mask, Acc);
+            false -> xa_be_x64_ipra_mask_names(al_cdr(Regs), Mask, al_cons(xa_be_x64_ipra_gpr_name(al_car(Regs)), Acc))
+        end
+    end.
+
+%% Mask of the first `n` SysV integer argument registers (rdi rsi rdx rcx r8 r9), written by the call setup.
+xa_be_x64_ipra_arg_mask(N) ->
+    case N of
+        0 -> 0;
+        1 -> 128;
+        2 -> 192;
+        3 -> 196;
+        4 -> 198;
+        5 -> 454;
+        _ -> 966
+    end.
+
+%% Narrow the MIR clobbers of every eligible raw leaf call (see xa-be-x64-ipra-site-mask) in `mir` (the
+%% xa-be-x64-build-mir-nogc result). MIR block i and instruction j mirror AIR block i, instruction j.
+xa_be_x64_ipra_apply(Mir, AirFn, IpraM) ->
+    Blocks = xa_air_fn_blocks(AirFn),
+    case ((IpraM =:= nil orelse IpraM =:= []) orelse
+        (al_len(IpraM) =:= 0) orelse
+        al_truthy(xa_air_ra_blocks_have_handler_p(Blocks, 0, xa_air_v_nblks(Blocks)))) of
+        true -> Mir;
+        false ->
+            Mfn = al_nth(0, Mir),
+            al_cons(vec_set(
+    Mfn,
+    3,
+    xa_be_x64_ipra_apply_blks(
+        Blocks,
+        0,
+        xa_air_v_nblks(Blocks),
+        xa_air_ra_mfn_blks(Mfn),
+        IpraM,
+        xa_air_fn_valtbl(AirFn)
+    )
+), al_cdr(Mir))
+    end.
+
+%% Rewrites the MIR blocks for xa-be-x64-ipra-apply, returning the updated block vector.
+xa_be_x64_ipra_apply_blks(Blocks, I, N, Mblks, IpraM, Valtbl) ->
+    case (I >= N) of
+        true -> Mblks;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blocks, I)),
+            Mb = al_at(Mblks, I),
+            Ms = xa_air_ra_mblk_minsts(Mb),
+            Ms1 = xa_be_x64_ipra_apply_insts(Insts, 0, xa_air_v_ninsts(Insts), Ms, IpraM, Valtbl),
+            xa_be_x64_ipra_apply_blks(
+                Blocks,
+                al_wrap((I + 1)),
+                N,
+                case (Ms1 =:= Ms) of
+                    true -> Mblks;
+                    false -> vec_set(Mblks, I, vec_set(Mb, 4, Ms1))
+                end,
+                IpraM,
+                Valtbl
+            )
+    end.
+
+%% Replaces each eligible call minst by a plain (non-call) instruction with the narrowed explicit clobbers, returning
+%% the updated instruction vector.
+xa_be_x64_ipra_apply_insts(Insts, J, N, Minsts, IpraM, Valtbl) ->
+    case (J >= N) of
+        true -> Minsts;
+        false ->
+            Mi = al_at(Minsts, J),
+            Mask = xa_be_x64_ipra_site_mask(xa_air_v_inst_at(Insts, J), Mi, IpraM, Valtbl),
+            xa_be_x64_ipra_apply_insts(
+                Insts,
+                al_wrap((J + 1)),
+                N,
+                case (Mask >= 0) of
+                    true ->
+                        vec_set(
+                            Minsts,
+                            J,
+                            xa_air_ra_mk_minst(
+                                al_at(Mi, 0),
+                                al_at(Mi, 1),
+                                al_at(Mi, 2),
+                                al_cons("flags", xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], Mask, nil)),
+                                0
+                            )
+                        );
+                    false -> Minsts
+                end,
+                IpraM,
+                Valtbl
+            )
+    end.
+
+%% Clobbered GPR mask of an eligible site, or -1: a `nogc` call.rt (no GC/alloc/io effects) with at most six
+%% integer/pointer arguments and results to a recorded leaf, whose MIR is a plain call (flag 2 only: no safepoint,
+%% cold-call or other bits). Clearing that flag only changes the allocator's crossing and clobber sets: frame layout,
+%% stack alignment and frameless decisions come from the AIR scan (xa-be-x64-scan-fn-frame), which still sees the call.
+xa_be_x64_ipra_site_mask(Ins, Mi, IpraM, Valtbl) ->
+    Args = xa_air_inst_args(Ins),
+    Callee = case (is_list(Args) andalso Args =/= []) of
+        true -> xa_air_v_callee_name(Args);
+        false -> nil
+    end,
+    case (is_list(Callee) andalso
+        maps:is_key(Callee, IpraM) andalso
+        (al_at(Mi, 4) =:= 2) andalso
+        (xa_list_len(al_cdr(Args)) =< 6) andalso
+        al_truthy(xa_be_x64_ipra_int_args_p(al_cdr(Args), Valtbl)) andalso
+        al_truthy(xa_be_x64_ipra_int_dsts_p(xa_air_inst_dsts(Ins))) andalso
+        al_truthy(xa_be_x64_leaf_call_p(al_str(xa_air_inst_op(Ins)), Callee, xa_air_inst_attrs(Ins), IpraM))) of
+        true -> (maps:get(Callee, IpraM, nil) bor (1 bor xa_be_x64_ipra_arg_mask(xa_list_len(al_cdr(Args)))));
+        false -> -1
+    end.
+
 %% Compile one AIR-L function with optional module-wide single-value, GC, and no-heap-regs facts.
 xa_be_x64_compile_fn_with_facts_nhr(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, NogcFns, NhrCtx) ->
+    xa_be_x64_compile_fn_with_facts_ipra(
+        AirLFn,
+        FnLblMap,
+        DataMap,
+        Cmod,
+        FastRaP,
+        CheckP,
+        Target,
+        SvM,
+        NogcFns,
+        NhrCtx,
+        nil
+    ).
+
+%% As xa-be-x64-compile-fn-with-facts-nhr, also narrowing the clobbers of raw leaf calls to the callee masks in `ipra-m`.
+xa_be_x64_compile_fn_with_facts_ipra(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, NogcFns, NhrCtx, IpraM) ->
     WideSite = xa_be_x64_wide_abi_site(AirLFn),
     case (WideSite =:= nil orelse WideSite =:= []) of
         true ->
-            xa_be_x64_compile_fn_ra_sv_td_nhr(
+            xa_be_x64_compile_fn_ra_sv_td_ipra(
                 AirLFn,
                 FnLblMap,
                 DataMap,
@@ -2793,7 +3224,8 @@ xa_be_x64_compile_fn_with_facts_nhr(AirLFn, FnLblMap, DataMap, Cmod, FastRaP, Ch
                 SvM,
                 nil,
                 NogcFns,
-                NhrCtx
+                NhrCtx,
+                IpraM
             );
         false -> xa_air_err(("x64 SIMD: 256-bit vector crosses a function boundary as " ++ (WideSite ++ (" in " ++ al_str(xa_air_fn_name(AirLFn))))))
     end.
@@ -2831,11 +3263,15 @@ xa_be_x64_map_or_nil(M) ->
 %% is re-lowered once with the spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no
 %% larger. The O(N) fast allocator does neither.
 xa_be_x64_ra_remat(AirFn0, FastRaP, CheckP, Target, NogcFns) ->
+    xa_be_x64_ra_remat_ipra(AirFn0, FastRaP, CheckP, Target, NogcFns, nil).
+
+%% xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask).
+xa_be_x64_ra_remat_ipra(AirFn0, FastRaP, CheckP, Target, NogcFns, IpraM) ->
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)
     end,
-    Mir0 = xa_be_x64_build_mir_nogc(AirFn, Target, NogcFns),
+    Mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(AirFn, Target, NogcFns), AirFn, IpraM),
     Ra0 = case al_truthy(FastRaP) of
         true -> xa_air_ra_allocate_fast_opts(al_nth(0, Mir0), Target, CheckP);
         false -> xa_air_ra_allocate_opts(al_nth(0, Mir0), Target, CheckP)
@@ -2847,7 +3283,7 @@ xa_be_x64_ra_remat(AirFn0, FastRaP, CheckP, Target, NogcFns) ->
     case (Fn1 =:= nil orelse Fn1 =:= []) of
         true -> [AirFn, Mir0, Ra0];
         false ->
-            Mir1 = xa_be_x64_build_mir_nogc(Fn1, Target, NogcFns),
+            Mir1 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(Fn1, Target, NogcFns), Fn1, IpraM),
             Ra1 = xa_air_ra_allocate_opts(al_nth(0, Mir1), Target, CheckP),
             case al_truthy(xa_air_ra_remat_better_p(Ra0, Ra1)) of
                 true -> [Fn1, Mir1, Ra1];
@@ -2858,6 +3294,23 @@ xa_be_x64_ra_remat(AirFn0, FastRaP, CheckP, Target, NogcFns) ->
 %% Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 %% `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
 xa_be_x64_compile_fn_ra_sv_td_nhr(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target0, SvM, Td, NogcFns, NhrCtx) ->
+    xa_be_x64_compile_fn_ra_sv_td_ipra(
+        AirLFn0,
+        FnLblMap,
+        DataMap,
+        Cmod,
+        FastRaP,
+        CheckP,
+        Target0,
+        SvM,
+        Td,
+        NogcFns,
+        NhrCtx,
+        nil
+    ).
+
+%% xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+xa_be_x64_compile_fn_ra_sv_td_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target0, SvM, Td, NogcFns, NhrCtx, IpraM) ->
     Fn0Name = xa_air_fn_name(AirLFn0),
     NhrTag = case (is_list(NhrCtx) andalso NhrCtx =/= []) of
         true -> al_car(NhrCtx);
@@ -2904,7 +3357,7 @@ xa_be_x64_compile_fn_ra_sv_td_nhr(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Che
             end
         end
     end,
-    Rm = xa_be_x64_ra_remat(AirLFn0, FastRaP, CheckP, Target, EffNogc),
+    Rm = xa_be_x64_ra_remat_ipra(AirLFn0, FastRaP, CheckP, Target, EffNogc, IpraM),
     AirLFn = al_nth(0, Rm),
     MirRes = al_nth(1, Rm),
     Mfn = al_nth(0, MirRes),
@@ -3100,13 +3553,14 @@ xa_be_x64_data_quote(Kind, Lbl, Payload, Cm) ->
         false -> xa_cmod_add_quote(xa_be_x64_norm_qval(Payload), Cm)
     end.
 
-%% Compile each function with the same module facts, while threading updated intern tables.
+%% Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
+%% the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
 % local
-xa_be_x64_compile_mod_loop_facts(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, NogcFns, NhrCtx, Acc) ->
+xa_be_x64_compile_mod_loop_facts(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, NogcFns, NhrCtx, Ipra, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> xa_air_ok([lists:reverse(Acc), Cmod]);
         false ->
-            Res = xa_be_x64_compile_fn_with_facts_nhr(
+            Res = xa_be_x64_compile_fn_with_facts_ipra(
                 al_car(Funcs),
                 FnLblMap,
                 DataMap,
@@ -3116,7 +3570,11 @@ xa_be_x64_compile_mod_loop_facts(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP
                 Target,
                 SvM,
                 NogcFns,
-                NhrCtx
+                NhrCtx,
+                case (Ipra =:= nil orelse Ipra =:= []) of
+                    true -> nil;
+                    false -> al_at(Ipra, 1)
+                end
             ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> Res;
@@ -3135,13 +3593,23 @@ xa_be_x64_compile_mod_loop_facts(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP
                         SvM,
                         NogcFns,
                         NhrCtx,
-                        al_cons(FnIr, Acc)
+                        xa_be_x64_ipra_record(Ipra, al_car(Funcs), FnIr),
+                        al_cons(xa_be_x64_ipra_align(Ipra, al_car(Funcs), FnIr), Acc)
                     )
             end
     end.
 
+%% Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
+%% function entries; entry points called only from outside the module keep the packed layout.
+xa_be_x64_ipra_align(Ipra, Fn, Ir) ->
+    case ((Ipra =:= nil orelse Ipra =:= []) orelse (not maps:is_key(xa_air_fn_name(Fn), al_at(Ipra, 3)))) of
+        true -> Ir;
+        false -> al_cons([51], Ir)
+    end.
+
 %% Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 xa_be_x64_compile_mod_loop_tgt_sv(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP, Target, SvM, Acc) ->
+    NhrCtx = xa_be_x64_mk_nhr_ctx(Funcs, Target),
     xa_be_x64_compile_mod_loop_facts(
         Funcs,
         FnLblMap,
@@ -3152,7 +3620,11 @@ xa_be_x64_compile_mod_loop_tgt_sv(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Check
         Target,
         SvM,
         xa_be_x64_compute_nogc_fns(Funcs),
-        xa_be_x64_mk_nhr_ctx(Funcs, Target),
+        NhrCtx,
+        case al_truthy(FastRaP) of
+            true -> nil;
+            false -> xa_be_x64_ipra_init(Funcs, NhrCtx)
+        end,
         Acc
     ).
 
