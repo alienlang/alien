@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +42,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -3506,14 +3509,14 @@ def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_
         )
         return xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
 
-# Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
+# Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 def xa_air_opt_l_sbpos_fixpoint(iter, max_iter, rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m):
     if (iter >= max_iter):
         return None
     else:
         r = xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m, None)
         if (not al_truthy(nth(2, r))):
-            return nth(0, r)
+            return cons(nth(0, r), nth(1, r))
         else:
             return xa_air_opt_l_sbpos_fixpoint(al_wrap((iter + 1)), max_iter, rpo, blocks, preds, blkidx, info, init_bot, nth(0, r), nth(1, r))
 
@@ -3631,7 +3634,404 @@ def xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, folded_b1, blks_m):
         )
         return xa_air_opt_l_sbpos_rw_rpo(tail(rpo), blocks, in_m, info, fb1, bm1)
 
-# Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants.
+# Builds a block-name -> block-index map across `blocks[i..n)`.
+def xa_air_opt_l_build_blkidx(blocks, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_air_opt_l_build_blkidx(blocks, al_wrap((i + 1)), n, map_put(acc, xa_air_blk_name(al_vec_ref(blocks, i)), i))
+
+# Copies `blocks[0..nb)` into a list with `extra` appended.
+# local
+def xa_air_opt_l_append_blks(blocks, i, nb, extra, acc):
+    if (i >= nb):
+        return xa_air_list_to_vec(xa_append_fast(reverse(acc), extra))
+    else:
+        return xa_air_opt_l_append_blks(blocks, al_wrap((i + 1)), nb, extra, cons(al_vec_ref(blocks, i), acc))
+
+# True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
+# local
+def xa_air_opt_l_sbpos_ops_use2_p(ops, v1, v2):
+    if (ops is None):
+        return None
+    else:
+        o = head(ops)
+        tg = xa_air_v_op_tag(o)
+        if (al_eq(tg, sym("var")) and
+            al_truthy((lambda nm: (al_equal(nm, v1) or al_equal(nm, v2)))(xa_air_v_op_arg1(o)))):
+            return True
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_opt_l_sbpos_ops_use2_p(xa_append_fast(xa_air_v_op_arg2(o), tail(ops)), v1, v2)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_opt_l_sbpos_ops_use2_p(cons(xa_air_v_op_arg2(o), tail(ops)), v1, v2)
+        else:
+            return xa_air_opt_l_sbpos_ops_use2_p(tail(ops), v1, v2)
+
+# True when any instruction in `insts[i..n)` references SSA name `v1` or `v2`.
+# local
+def xa_air_opt_l_sbpos_insts_use2_p(insts, i, n, v1, v2):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_inst_args(al_vec_ref(insts, i)), v1, v2)):
+        return True
+    else:
+        return xa_air_opt_l_sbpos_insts_use2_p(insts, al_wrap((i + 1)), n, v1, v2)
+
+# True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+# local
+def xa_air_opt_l_sbpos_entries_hit_p(es, pfx, pn, v1, v2):
+    if (es is None):
+        return None
+    else:
+        nm = head(head(es))
+        if (al_equal(nm, v1) or
+            al_equal(nm, v2) or
+            (stringp(nm) and (al_len(nm) >= pn) and al_equal(al_sub(nm, 0, pn), pfx))):
+            return True
+        else:
+            return xa_air_opt_l_sbpos_entries_hit_p(tail(es), pfx, pn, v1, v2)
+
+# True when any instruction in `insts[i..n)` defines a name hitting `pfx`/`v1`/`v2`.
+# local
+def xa_air_opt_l_sbpos_insts_def_hit_p(insts, i, n, pfx, pn, v1, v2):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_inst_dsts(al_vec_ref(insts, i)), pfx, pn, v1, v2)):
+        return True
+    else:
+        return xa_air_opt_l_sbpos_insts_def_hit_p(insts, al_wrap((i + 1)), n, pfx, pn, v1, v2)
+
+# True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
+# local
+def xa_air_opt_l_sbpos_ssa_clash_p(blocks, i, nb, pfx, pn, v1, v2):
+    if (i >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, i)
+        insts = xa_air_blk_insts(blk)
+        if (al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_blk_params(blk), pfx, pn, v1, v2)) or
+            al_truthy(xa_air_opt_l_sbpos_insts_def_hit_p(insts, 0, al_len(insts), pfx, pn, v1, v2))):
+            return True
+        else:
+            return xa_air_opt_l_sbpos_ssa_clash_p(blocks, al_wrap((i + 1)), nb, pfx, pn, v1, v2)
+
+# True when any block other than `skip-b` references `v1` or `v2`.
+# local
+def xa_air_opt_l_sbpos_used_other_p(blocks, i, nb, skip_b, v1, v2):
+    if (i >= nb):
+        return None
+    elif al_num_eq(i, skip_b):
+        return xa_air_opt_l_sbpos_used_other_p(blocks, al_wrap((i + 1)), nb, skip_b, v1, v2)
+    else:
+        blk = al_vec_ref(blocks, i)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        if (al_truthy(xa_air_opt_l_sbpos_insts_use2_p(insts, 0, al_len(insts), v1, v2)) or
+            ((not (term is None)) and
+                al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_term_args(term), v1, v2)))):
+            return True
+        else:
+            return xa_air_opt_l_sbpos_used_other_p(blocks, al_wrap((i + 1)), nb, skip_b, v1, v2)
+
+# Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.
+# local
+def xa_air_opt_l_sbpos_lead_gated_call_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if ((al_equal(op, "call.rt") or al_equal(op, "tailcall.rt")) and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            return xa_air_opt_l_sbpos_rt_gated_p(str(xa_air_v_op_arg1(head(args))))
+        elif al_truthy(xa_air_opt_l_sbpos_safe_op_p(op)):
+            return xa_air_opt_l_sbpos_lead_gated_call_p(insts, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
+# local
+def xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks, lt_idx):
+    if (lt_idx is None):
+        return None
+    else:
+        blk = al_vec_ref(blocks, lt_idx)
+        insts = xa_air_blk_insts(blk)
+        n = al_len(insts)
+        term = xa_air_blk_term(blk)
+        if (al_num_eq(n, 0) and
+            (not (term is None)) and
+            al_equal(str(xa_air_term_op(term)), "trap") and
+            pairp(xa_air_term_args(term)) and
+            al_eq(xa_air_v_op_tag(head(xa_air_term_args(term))), sym("imm-sym")) and
+            al_equal(str(xa_air_v_op_arg1(head(xa_air_term_args(term)))), "cap")):
+            return True
+        elif (n >= 1):
+            return xa_air_opt_l_sbpos_lead_gated_call_p(insts, 0, n)
+        else:
+            return None
+
+# Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
+# with computed exit state, else `nil`.
+# local
+def xa_air_opt_l_sbpos_pred_sb_mix(ps, dst_b, blocks, out_m, blkidx, info, has_t, has_nil):
+    if (ps is None):
+        if (al_truthy(has_t) and al_truthy(has_nil)):
+            return cons(has_t, has_nil)
+        else:
+            return None
+    else:
+        p = head(ps)
+        op = out_m.get(p)
+        term = xa_air_blk_term(al_vec_ref(blocks, p))
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        if (op is None):
+            return None
+        elif (al_equal(top, "jump") and
+            pairp(targs) and
+            al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) and
+            al_equal(blkidx.get(xa_air_v_op_arg1(head(targs))), dst_b)):
+            sb = nth(0, head(op))
+            return xa_air_opt_l_sbpos_pred_sb_mix(tail(ps), dst_b, blocks, out_m, blkidx, info, (has_t if al_truthy(has_t) else sb), (has_nil if al_truthy(has_nil) else al_bool((not al_truthy(sb)))))
+        elif (al_equal(top, "br") and pairp(targs) and pairp(tail(targs)) and pairp(tail(tail(targs)))):
+            c_op = nth(0, targs)
+            bt = (
+                blkidx.get(xa_air_v_op_arg1(nth(1, targs)))
+                if al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref"))
+                else None
+            )
+            bf = (
+                blkidx.get(xa_air_v_op_arg1(nth(2, targs)))
+                if al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref"))
+                else None
+            )
+            ht = al_equal(bt, dst_b)
+            hf = al_equal(bf, dst_b)
+            sbt = (
+                nth(0, xa_air_opt_l_sbpos_br_arm_state(op, c_op, True, bt, bf, info))
+                if al_truthy(ht)
+                else None
+            )
+            sbf = (
+                nth(0, xa_air_opt_l_sbpos_br_arm_state(op, c_op, None, bt, bf, info))
+                if al_truthy(hf)
+                else None
+            )
+            if (not (al_truthy(ht) or al_truthy(hf))):
+                return None
+            else:
+                return xa_air_opt_l_sbpos_pred_sb_mix(tail(ps), dst_b, blocks, out_m, blkidx, info, (
+                    has_t
+                    if al_truthy(has_t)
+                    else al_or((sbt if al_truthy(ht) else None), lambda: (sbf if al_truthy(hf) else None))
+                ), (
+                    has_nil
+                    if al_truthy(has_nil)
+                    else al_or(
+                        (al_bool((not al_truthy(sbt))) if al_truthy(ht) else None),
+                        lambda: (al_bool((not al_truthy(sbf))) if al_truthy(hf) else None)
+                    )
+                ))
+        else:
+            return None
+
+# Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
+# local
+def xa_air_opt_l_sbpos_mk_pre_params(bparams, pfx, k, pacc, aacc):
+    if (bparams is None):
+        return cons(reverse(pacc), reverse(aacc))
+    else:
+        p = head(bparams)
+        qnm = (pfx + str(k))
+        pt = xa_air_v_param_type(p)
+        pf = xa_air_v_param_facts(p)
+        qp = ([qnm, pt] if (pf is None) else [qnm, pt, pf])
+        return xa_air_opt_l_sbpos_mk_pre_params(tail(bparams), pfx, al_wrap((k + 1)), cons(qp, pacc), cons([sym("var"), qnm], aacc))
+
+# Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
+# local
+def xa_air_opt_l_sbpos_redir_preds(ps, dst_b, pre_name, blocks, out_m, blkidx, info, blks_m):
+    if (ps is None):
+        return blks_m
+    else:
+        p = head(ps)
+        blk = (lambda m: (al_vec_ref(blocks, p) if (m is None) else m))(blks_m.get(p))
+        op = out_m.get(p)
+        term = xa_air_blk_term(blk)
+        top = str(xa_air_term_op(term))
+        targs = xa_air_term_args(term)
+        nterm = ((
+            term
+            if (al_truthy(nth(0, head(op))) or
+                (not (pairp(targs) and
+                    al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) and
+                    al_equal(blkidx.get(xa_air_v_op_arg1(head(targs))), dst_b))))
+            else xa_air_mk_term(
+                "jump",
+                [[sym("blk-ref"), pre_name, xa_air_v_op_arg2(head(targs))]],
+                xa_air_term_src(term),
+                xa_air_term_attrs(term)
+            )
+        ) if al_equal(top, "jump") else ((
+            lambda c_op:
+                (
+                    lambda bt_op:
+                        (
+                            lambda bf_op:
+                                (
+                                    lambda bt:
+                                        (
+                                            lambda bf:
+                                                (
+                                                    lambda rt:
+                                                        (
+                                                            lambda rf:
+                                                                (
+                                                                    xa_air_mk_term(
+                                                                        "br",
+                                                                        [
+                                                                            c_op,
+                                                                            ([sym("blk-ref"), pre_name, xa_air_v_op_arg2(bt_op)] if al_truthy(rt) else bt_op),
+                                                                            ([sym("blk-ref"), pre_name, xa_air_v_op_arg2(bf_op)] if al_truthy(rf) else bf_op)
+                                                                        ],
+                                                                        xa_air_term_src(term),
+                                                                        xa_air_term_attrs(term)
+                                                                    )
+                                                                    if (al_truthy(rt) or al_truthy(rf))
+                                                                    else term
+                                                                )
+                                                        )((
+                                                                al_equal(bf, dst_b) and
+                                                                al_bool((not al_truthy(nth(0, xa_air_opt_l_sbpos_br_arm_state(op, c_op, None, bt, bf, info)))))
+                                                            ))
+                                                )((
+                                                        al_equal(bt, dst_b) and
+                                                        al_bool((not al_truthy(nth(0, xa_air_opt_l_sbpos_br_arm_state(op, c_op, True, bt, bf, info)))))
+                                                    ))
+                                        )(blkidx.get(xa_air_v_op_arg1(bf_op)))
+                                )(blkidx.get(xa_air_v_op_arg1(bt_op)))
+                        )(nth(2, targs))
+                )(nth(1, targs))
+        )(nth(0, targs)) if al_equal(top, "br") else term))
+        return xa_air_opt_l_sbpos_redir_preds(tail(ps), dst_b, pre_name, blocks, out_m, blkidx, info, (
+            blks_m
+            if al_eq(nterm, term)
+            else map_put(blks_m, p, xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                xa_air_blk_insts(blk),
+                nterm,
+                xa_air_blk_attrs(blk)
+            ))
+        ))
+
+# Finds the first loop-header sandbox-check block with mixed `sb == nil` (entry) and `sb == t` (back-edge)
+# predecessors and peels a pre-check block on entry edges so back-edges skip `tc.load sandbox` (W12C).
+# local
+def xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb):
+    if (rpo is None):
+        return None
+    else:
+        b = head(rpo)
+        st = in_m.get(b)
+        ps = preds.get(b)
+        if (al_num_eq(b, 0) or
+            (st is None) or
+            al_truthy(nth(0, st)) or
+            al_eq(ps, sym("handler")) or
+            (not pairp(ps)) or
+            (not pairp(tail(ps)))):
+            return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+        else:
+            blk = al_vec_ref(blocks, b)
+            bn = xa_air_blk_name(blk)
+            insts = xa_air_blk_insts(blk)
+            term = xa_air_blk_term(blk)
+            pre_name = ("__sbpre_" + str(nb))
+            trp_name = ("__sbtrp_" + str(nb))
+            ppfx = ("__sbp_" + str(nb) + "_")
+            v_sb2 = ("__sbv_" + str(nb))
+            v_eq2 = ("__sbe_" + str(nb))
+            if ((not al_num_eq(al_len(insts), 2)) or
+                (term is None) or
+                (not al_equal(str(xa_air_term_op(term)), "br")) or
+                (pre_name in blkidx) or
+                (trp_name in blkidx) or
+                al_truthy(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, al_len(ppfx), v_sb2, v_eq2))):
+                return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+            else:
+                i0 = insts[0]
+                i1 = insts[1]
+                d0s = xa_air_inst_dsts(i0)
+                d1s = xa_air_inst_dsts(i1)
+                vsb = (xa_air_v_dst_name(head(d0s)) if (pairp(d0s) and (tail(d0s) is None)) else None)
+                veq = (xa_air_v_dst_name(head(d1s)) if (pairp(d1s) and (tail(d1s) is None)) else None)
+                targs = xa_air_term_args(term)
+                c_op = nth(0, targs)
+                bt_op = nth(1, targs)
+                bf_op = nth(2, targs)
+                if ((not (vsb is None)) and
+                    (not (veq is None)) and
+                    al_truthy(xa_air_opt_l_sbpos_tc_sb_p(str(xa_air_inst_op(i0)), xa_air_inst_args(i0), xa_air_inst_attrs(i0))) and
+                    al_equal(str(xa_air_inst_op(i1)), "l.eq") and
+                    al_equal(xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(i1), 2), vsb) and
+                    al_eq(xa_air_v_op_tag(c_op), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(c_op), veq) and
+                    al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) and
+                    al_eq(xa_air_v_op_tag(bf_op), sym("blk-ref")) and
+                    (not al_equal(xa_air_v_op_arg1(bt_op), bn)) and
+                    (not al_equal(xa_air_v_op_arg1(bf_op), bn)) and
+                    (not al_equal(xa_air_v_op_arg1(bt_op), xa_air_v_op_arg1(bf_op))) and
+                    al_truthy(xa_air_opt_l_sbpos_is_sbtrap_blk_p(blocks, blkidx.get(xa_air_v_op_arg1(bt_op)))) and
+                    (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bt_op), vsb, veq))) and
+                    (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bf_op), vsb, veq))) and
+                    (not al_truthy(xa_air_opt_l_sbpos_used_other_p(blocks, 0, nb, b, vsb, veq))) and
+                    (not (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None) is None))):
+                    pp = xa_air_opt_l_sbpos_mk_pre_params(xa_air_blk_params(blk), ppfx, 0, None, None)
+                    pi0 = xa_air_mk_inst(
+                        [[v_sb2, "i64"]],
+                        "l.tc.load",
+                        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+                        None,
+                        None,
+                        None
+                    )
+                    pi1 = xa_air_mk_inst([[v_eq2, "b1"]], "l.eq", [[sym("var"), v_sb2], [sym("imm-i"), 2]], None, None, None)
+                    pterm = xa_air_mk_term(
+                        "br",
+                        [[sym("var"), v_eq2], [sym("blk-ref"), trp_name, None], [sym("blk-ref"), bn, tail(pp)]],
+                        None,
+                        None
+                    )
+                    b_pre = xa_air_mk_blk(nb, pre_name, head(pp), xa_air_list_to_vec([pi0, pi1]), pterm, None)
+                    b_trp = xa_air_mk_blk(
+                        al_wrap((nb + 1)),
+                        trp_name,
+                        None,
+                        xa_air_list_to_vec(None),
+                        xa_air_mk_term("trap", [[sym("imm-sym"), "cap"]], None, None),
+                        ["cold"]
+                    )
+                    b_new = xa_air_mk_blk(
+                        xa_air_blk_id(blk),
+                        bn,
+                        xa_air_blk_params(blk),
+                        xa_air_list_to_vec(None),
+                        xa_air_mk_term("jump", [bf_op], xa_air_term_src(term), xa_air_term_attrs(term)),
+                        xa_air_blk_attrs(blk)
+                    )
+                    bm0 = xa_air_opt_l_sbpos_redir_preds(ps, b, pre_name, blocks, out_m, blkidx, info, map_put({}, b, b_new))
+                    merged = xa_air_opt_h_merge_blks(blocks, 0, nb, bm0, None)
+                    return xa_air_opt_l_append_blks(merged, 0, nb, [b_pre, b_trp], None)
+                else:
+                    return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
+
+# Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
+# plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
     nb = al_len(blocks)
     if ((nb <= 1) or al_truthy(has_hcase)):
@@ -3649,13 +4049,19 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
             else:
                 init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), {})
                 init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v)
-                in_m = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, {}, {})
-                if (in_m is None):
+                fxp = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, {}, {})
+                if (fxp is None):
                     return cons(blocks, None)
                 else:
+                    in_m = head(fxp)
+                    out_m = tail(fxp)
                     blks_m = xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, {}, {})
-                    if al_num_eq(al_len(blks_m), 0):
-                        return cons(blocks, None)
-                    else:
+                    if (al_len(blks_m) > 0):
                         return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
+                    else:
+                        sblks = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        if (sblks is None):
+                            return cons(blocks, None)
+                        else:
+                            return cons(sblks, True)
 

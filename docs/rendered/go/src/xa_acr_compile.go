@@ -3473,7 +3473,10 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			t0 := xaAirM4bTrampCloIrOpts(nil, true)
 			t1 := xaAirM4bTrampTryUnwindIrTd(t0, true, alOr(libP, func() any { return hasFfi }))
 			t2 := xaAirM4bTrampParSbIrTd(t1, true, true)
-			trampIr := xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap))
+			trampIr := xaRtFfiBmi2MaybeAppend(
+				xaAppendFast(xaAcrCGcRunGateX64(reverse(xaAirM4bTrampShaniIr(t2)), nil, nil), alTail(pswap)),
+				rtMod,
+			)
 			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
 			cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
 			saP := xaObjSaAnchorP(libP, exps, cbs)

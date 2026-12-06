@@ -547,7 +547,16 @@ pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
                 (fnm == "rt_aead_hw_probe") ||
                 (
                     (fnm == "rt_aead_aes128_ecb_hw") ||
-                    ((fnm == "rt_aead_aes128_gcm_hw") || (fnm == "rt_aead_chacha20_avx2"))
+                    (
+                        (fnm == "rt_aead_aes128_gcm_hw") ||
+                        (
+                            (fnm == "rt_aead_chacha20_avx2") ||
+                            (
+                                (fnm == "rt_ffi_bmi2_probe") ||
+                                ((fnm == "rt_ffi_leb128_dec_bmi2") || (fnm == "rt_ffi_leb128_enc_bmi2"))
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -571,12 +580,15 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
     let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
     let m_15 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_14);
-    let m_16 = xa_sb_put("rt_b_xa_try", vec!["val"], m_15);
-    let m_17 = xa_sb_put("rt_unwind_return", None, m_16);
-    let m_18 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_17);
-    let m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18);
-    let m_20 = xa_sb_put("xa_init_program", None, m_19);
-    m_20
+    let m_16 = xa_sb_put("rt_ffi_bmi2_probe", vec!["i64"], m_15);
+    let m_17 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["val"], m_16);
+    let m_18 = xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["val"], m_17);
+    let m_19 = xa_sb_put("rt_b_xa_try", vec!["val"], m_18);
+    let m_20 = xa_sb_put("rt_unwind_return", None, m_19);
+    let m_21 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_20);
+    let m_22 = xa_sb_put("rt_restore_heap_regs", None, m_21);
+    let m_23 = xa_sb_put("xa_init_program", None, m_22);
+    m_23
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

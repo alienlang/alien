@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -181,7 +181,10 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_14 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", None, 1], __th_13)
     __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", None, 1], __th_14)
     __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", None, 1], __th_15)
-    return xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_16)
+    __th_17 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_16)
+    __th_18 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_17)
+    __th_19 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_18)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_19)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -195,7 +198,15 @@ def xa_air_rt_target_x64_sysv_p(target):
         else None
     )
 
-# Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
+# True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
+def xa_air_rt_target_x64_sysv_bmi2_p(target):
+    ch = xa_air_rt_target_chain(target)
+    return (
+        al_bool((not (xa_air_rt_in_list_p("x86-64", ch) is None))) and
+        al_bool((xa_air_rt_in_list_p("windows", ch) is None))
+    )
+
+# Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
 def xa_air_rt_full_merged_forms_for(target):
     if al_truthy(xa_air_rt_target_windows_p(target)):
         data_list = [
@@ -221,15 +232,23 @@ def xa_air_rt_full_merged_forms_for(target):
             xa_air_rt_w2s_routines(),
             xa_air_rt_w2p_routines(),
             xa_air_rt_pal_routines(),
+            xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
             xa_air_rt_pal_win_routines()
         ]
         dlist = xa_air_rt_flatten_data(data_list, None)
         routines = xa_air_rt_merge_routine_groups(routine_lists, None)
         return xa_append_fast(dlist, routines)
-    elif (not al_truthy(xa_air_rt_target_x64_sysv_p(target))):
-        return xa_append_fast(xa_air_rt_full_merged_forms(), xa_air_rt_w1d_aead_nonx64_stubs())
     else:
-        return xa_air_rt_full_merged_forms()
+        f0 = xa_air_rt_full_merged_forms()
+        f1 = (
+            f0
+            if al_truthy(xa_air_rt_target_x64_sysv_p(target))
+            else xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())
+        )
+        if al_truthy(xa_air_rt_target_x64_sysv_bmi2_p(target)):
+            return f1
+        else:
+            return xa_append_fast(f1, xa_air_rt_pal_ffi_bmi2_nonx64_stubs())
 
 # Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 def xa_air_rt_full_mod(target):
@@ -1869,6 +1888,9 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_chacha20_avx2",
+        "rt_ffi_bmi2_probe",
+        "rt_ffi_leb128_dec_bmi2",
+        "rt_ffi_leb128_enc_bmi2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
