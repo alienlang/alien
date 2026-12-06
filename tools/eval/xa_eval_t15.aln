@@ -1489,6 +1489,11 @@
         ((and (equal h "impl") (pairp (cdr f)))
          (let ((ni (xae-t15-scan-impl-rec (cdr f) smap impls)))
            (xae-t15-collect-loop (cdr forms) smap traits ni methods fsigs)))
+        ((and (or (equal h "struct") (equal h "defstruct")) (xae-proper-list-p f) (pairp (cdr f))
+              (symbolp (cadr f)) (not (null (cadr f))))
+         (xae-t15-collect-loop (cdr forms) smap traits impls methods
+           (xae-t15-struct-acc-sigs (string-downcase (str (cadr f))) (cddr f) f
+             (xae-t15-struct-ctor-sig (string-downcase (str (cadr f))) f fsigs))))
         ((and (xae-impl-def-head-p (if (pairp f) (car f) nil)) (pairp (cdr f)) (pairp (cddr f)))
          (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
                 (fnm (string-downcase (str (at hinfo 0))))
@@ -1534,6 +1539,25 @@
     (let ((it (car items)))
       (xae-t15-scan-trait-dflts (cdr items)
         (if (and (pairp it) (xae-impl-def-head-p (car it))) (cons it acc) acc)))))
+
+;; Registers `make-<struct>` of a non-generic struct as returning the struct type (its arguments stay unchecked
+;; here: the constructor's own field guards check them), so trait resolution can read a constructed value's type.
+(def- xae-t15-struct-ctor-sig ((sname str) f fsigs)
+  (let ((cnm (cat "make-" sname)))
+    (if (has fsigs cnm) fsigs (put fsigs cnm (vec cnm nil nil (sym sname) nil f)))))
+
+;; Registers the field accessors `<struct>-<field>` of a non-generic struct as typed signatures (one struct
+;; parameter, the declared field type as the result), so the record audit sees `(Server-ep s)` as the record its
+;; field declares, as the compiler's typechecker does, instead of an untyped value.
+(def- xae-t15-struct-acc-sigs ((sname str) fields f fsigs)
+  (cond
+    ((not (pairp fields)) fsigs)
+    ((and (pairp (car fields)) (symbolp (car (car fields))) (not (null (car (car fields))))
+          (pairp (cdr (car fields))))
+     (let ((anm (cat sname (cat "-" (string-downcase (str (car (car fields))))))))
+       (xae-t15-struct-acc-sigs sname (cdr fields) f
+         (if (has fsigs anm) fsigs (put fsigs anm (vec anm nil (list (sym sname)) (cadr (car fields)) nil f))))))
+    (t (xae-t15-struct-acc-sigs sname (cdr fields) f fsigs))))
 
 ;; Registers each method descriptor under its lowercase method name in `methods`.
 (def- xae-t15-reg-method-sigs (ms (tnm str) methods)
@@ -1927,7 +1951,28 @@
           (progn (xae-t15-rec-walk-args args env ctx) "bool"))
          ((or (equal h "len") (equal h "map-len"))
           (progn (xae-t15-rec-walk-args args env ctx) "i64"))
+         ((and (or (equal h "list") (equal h "vec") (equal h "pvec")) (vecp want) (eq (at want 0) 'cont)
+               (equal (at want 1) h) (xae-t15-rec-ty-p (at want 2)))
+          (xae-t15-rec-cont-lit args env want ctx))
+         ((and (or (equal h "cdr") (equal h "rest") (equal h "reverse")) (pairp args) (null (cdr args)))
+          (let ((aty (xae-t15-rec-expr-ty (car args) env nil ctx)))
+            (if (and (vecp aty) (eq (at aty 0) 'cont) (equal (at aty 1) "list")) aty 'any)))
+         ((and (or (equal h "car") (equal h "first")) (pairp args) (null (cdr args)))
+          (let ((aty (xae-t15-rec-expr-ty (car args) env nil ctx)))
+            (if (and (vecp aty) (eq (at aty 0) 'cont) (equal (at aty 1) "list")) (at aty 2) 'any)))
          (t (xae-t15-rec-audit-call h args env ctx)))))))
+
+;; A `(list e ...)` / `(vec ...)` / `(pvec ...)` literal checked against an expected container of records: every
+;; element must itself be a record that flows into the element type (as the compiler's bidirectional check reads
+;; it), giving the expected container type; any untyped element leaves the literal untyped (`'any`).
+(def- xae-t15-rec-cont-lit (args env want ctx)
+  (cond
+    ((not (pairp args)) want)
+    (t
+     (let ((aty (xae-t15-rec-expr-ty (car args) env (at want 2) ctx)))
+       (if (xae-t15-rec-ty-p aty)
+         (progn (xae-t15-chk-flow aty (at want 2) 'boundary) (xae-t15-rec-cont-lit (cdr args) env want ctx))
+         (progn (xae-t15-rec-walk-args (cdr args) env ctx) 'any))))))
 
 ;; Infers per-slot static types for a `bind`/`mv-let` producer (`(values e1 e2 ...)` or single expression).
 (def- xae-t15-rec-mv-prod-tys (prod env ctx)

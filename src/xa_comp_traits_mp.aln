@@ -375,6 +375,34 @@
 (def xa-trmp-impl-targets (f)
   (let ((h (xa-trmp-impl-hdr f))) (if (pairp h) (cdr h) nil)))
 
+;; Wave-T15 A+B: rejects an impl any of whose target positions is a structural record type, written directly or
+;; through a type alias (impl variables shadow aliases of the same name). Records are not impl targets this wave.
+(def xa-trmp-chk-rec-targets (f ctx)
+  (let ((ivs (if (xa-trmp-pimpl-form-p f) (xa-trmp-rec-ivars (nth 1 f) nil) nil)))
+    (xa-trmp-chk-rec-targets-loop (xa-trmp-impl-targets f) ivs ctx)))
+
+;; Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
+(def xa-trmp-chk-rec-targets-loop (tys ivs ctx)
+  (cond
+    ((null (pairp tys)) t)
+    ((or (xa-rec-type-p (car tys))
+         (and (or (and (symbolp (car tys)) (not (null (car tys))))
+                  (and (pairp (car tys)) (xa-proper-list-p (car tys)) (symbolp (car (car tys)))))
+              (xa-rec-type-p (xa-tr-exp-ty (car tys) ivs ctx))))
+     (error "Impl error: a structural record type cannot be an impl target; wrap it in a struct"))
+    (t (xa-trmp-chk-rec-targets-loop (cdr tys) ivs ctx))))
+
+;; Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
+;; here and reported by the impl's own validation.
+(def xa-trmp-rec-ivars (xs acc)
+  (cond
+    ((null (pairp xs)) (reverse acc))
+    ((and (symbolp (car xs)) (not (null (car xs))))
+     (xa-trmp-rec-ivars (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    ((and (pairp (car xs)) (symbolp (car (car xs))) (not (null (car (car xs)))))
+     (xa-trmp-rec-ivars (cdr xs) (cons (string-downcase (str (car (car xs)))) acc)))
+    (t (xa-trmp-rec-ivars (cdr xs) acc))))
+
 ;; Tests whether an impl form takes the Wave-T15 lowering: its trait is a Wave-T15 trait, or its body binds an
 ;; associated type (rejected there when the trait declares none).
 (def xa-trmp-impl-form-p (f ctx)

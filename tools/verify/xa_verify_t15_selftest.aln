@@ -157,7 +157,10 @@
                  " (def m ((a A) (b B)) -> A (map-merge a b))")
             "map-merge joins key :y at two types")
       (cons "(type D (record (:z i64) &open)) (def g ((d D)) -> i64 (len d))" "len of an open record")
-      (cons "(def __xan_rec_x () -> i64 (let ((c 1)) c)) (def g ((c (record (:a i64)))) -> i64 1)" "Reserved verifier name"))))
+      (cons "(def __xan_rec_x () -> i64 (let ((c 1)) c)) (def g ((c (record (:a i64)))) -> i64 1)" "Reserved verifier name")
+      ;; Integration (A+B): a record impl target of a single-parameter trait used to verify vacuously.
+      (cons "(trait (Show a) (shw ((v a)) -> str)) (impl (Show (record (:a i64))) (def shw ((v (record (:a i64)))) -> str \"x\"))"
+            "a structural record type cannot be an impl target"))))
 
 ;; Every negative is rejected with a message containing its expected substring; returns `(cons ok count-or-detail)`.
 (def- xan-st-t15-all-bad (cases (n i64)) (!try)
