@@ -1,0 +1,345 @@
+;;; lib/exp/web/auth.aln -- Pure AlienWeb auth, HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and rate limiting
+;;; 100% pure (--caps none --strict-types). Fail-closed cryptographic verification via exp.crypto and exp.webauth,
+;;; constant-time comparison, bounded-memory token-bucket rate limiter, and effect-polymorphic middleware.
+
+(module exp.web.auth
+  (export
+    auth-ct-eq
+    jwt-sign-hs256 jwt-verify-hs256
+    CsrfCfg make-csrfcfg csrfcfg-secret csrfcfg-cookie-name csrfcfg-header-name csrfcfg-expected-origin
+    csrf-cfg-build csrf-token-make csrf-verify csrf-safe-method-p csrf-middleware
+    pkce-verifier-valid-p pkce-code-challenge-s256 pkce-verify-s256
+    RateLimitCfg make-ratelimitcfg ratelimitcfg-capacity ratelimitcfg-refill-per-sec ratelimitcfg-max-keys
+    RateBucket make-ratebucket ratebucket-tokens-milli ratebucket-last-ms ratebucket-seq
+    RateLimiter make-ratelimiter ratelimiter-cfg ratelimiter-buckets ratelimiter-seq
+    RateLimitRes make-ratelimitres ratelimitres-allowed ratelimitres-limiter
+    ratelimitres-retry-after-ms ratelimitres-remaining
+    rate-limiter-new rate-limiter-check rate-limit-handle rate-limit-middleware)
+
+  (import result :as res)
+  (import exp.crypto :as crypto)
+  (import exp.webauth :as webauth)
+  (import exp.web.types :as wt)
+  (import exp.web.mw :as mw)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constant-Time Byte Comparison
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compare two byte strings in constant time with zero early-exit branch on byte mismatch.
+  (def auth-ct-eq ((a str) (b str)) -> bool
+    (crypto/ct-eq a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. HS256 Signed JWT & Session Tokens (Fail-Closed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sign a JSON claims object as a compact HS256 JWT, rejecting secrets shorter than 32 bytes.
+  (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
+    (if (fx< (len secret) 32)
+      (res/Err "auth-jwt: HS256 secret must be at least 32 bytes")
+      (webauth/jwt-sign-hs256 secret payload-json)))
+
+  ;; Strictly verify a compact HS256 JWT, enforcing alg==HS256, canonical base64url, secret>=32B, exp/nbf, and iss/aud.
+  (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
+                         (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
+    (cond
+      ((fx< (len secret) 32)
+       (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
+      ((fx<= now-unix 0)
+       (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
+      (t
+       (let ((opts (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192)))
+         (webauth/jwt-verify-opts "HS256" secret token opts)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Fail-Closed Double-Submit + Signed Synchronizer CSRF Protection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for double-submit + HMAC-bound CSRF protection middleware.
+  (struct CsrfCfg
+    (secret str)
+    (cookie-name str)
+    (header-name str)
+    (expected-origin str))
+
+  ;; Construct a validated CsrfCfg, failing closed on weak secrets (< 32 B) or invalid names/origin.
+  (def csrf-cfg-build ((secret str) (cookie-name str) (header-name str) (expected-origin str))
+    -> (res/Result CsrfCfg str)
+    (cond
+      ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
+      ((not (wt/valid-header-name-p cookie-name)) (res/Err "csrf: invalid cookie name"))
+      ((not (wt/valid-header-name-p header-name)) (res/Err "csrf: invalid header name"))
+      ((fx= (len expected-origin) 0) (res/Err "csrf: expected-origin must be non-empty"))
+      (t (res/Ok (make-csrfcfg secret cookie-name (wt/ascii-lower header-name) expected-origin)))))
+
+  ;; Compute the domain-separated HMAC-SHA256 tag for a CSRF token binding session-id and nonce.
+  (def- csrf-compute-mac ((secret str) (session-id str) (nonce-b64 str)) -> str
+    (crypto/hmac-sha256 secret (cat "aw-csrf-v2|" session-id "|" nonce-b64)))
+
+  ;; Mint an HMAC-bound CSRF token "<base64url(nonce)>.<base64url(mac)>" for double-submit and synchronizer checks.
+  (def csrf-token-make ((secret str) (session-id str) (nonce str)) -> (res/Result str str)
+    (cond
+      ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
+      ((fx= (len session-id) 0) (res/Err "csrf: session-id must be non-empty"))
+      ((fx< (len nonce) 16) (res/Err "csrf: nonce must be at least 16 bytes"))
+      (t
+       (let* ((nb64 (crypto/base64url-nopad-encode nonce))
+              (mac (csrf-compute-mac secret session-id nb64))
+              (mb64 (crypto/base64url-nopad-encode mac)))
+         (res/Ok (cat nb64 "." mb64))))))
+
+  ;; Constant-time verify that cookie-tok equals req-tok and carries a valid HMAC bound to (secret, session-id).
+  (def csrf-verify ((secret str) (session-id str) (cookie-tok str) (req-tok str)) -> bool
+    (if (or (fx< (len secret) 32) (fx= (len session-id) 0)
+            (fx= (len cookie-tok) 0) (fx= (len req-tok) 0)
+            (not (auth-ct-eq cookie-tok req-tok)))
+      nil
+      (let* ((n (len req-tok))
+             (dot (bytes-find-byte req-tok 0 46)))
+        (if (or (fx<= dot 0) (fx>= (fx+ dot 1) n) (fx>= (bytes-find-byte req-tok (fx+ dot 1) 46) 0))
+          nil
+          (let ((nb64 (sub req-tok 0 dot))
+                (mb64 (sub req-tok (fx+ dot 1) n)))
+            (match (crypto/base64url-nopad-decode nb64)
+              ((res/Err _) nil)
+              ((res/Ok raw-nonce)
+               (if (fx< (len raw-nonce) 16)
+                 nil
+                 (match (crypto/base64url-nopad-decode mb64)
+                   ((res/Err _) nil)
+                   ((res/Ok raw-mac)
+                    (and (fx= (len raw-mac) 32)
+                         (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64)))))))))))))
+
+  ;; True iff method is in the strict CSRF safe-method allowlist (GET, HEAD, OPTIONS).
+  (def csrf-safe-method-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
+
+  ;; Scan an application/x-www-form-urlencoded body for the csrf_token field value.
+  (def- form-field-scan ((body str) (pos i64) (n i64) (want str)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((amp0 (bytes-find-byte body pos 38))
+             (end (if (fx< amp0 0) n amp0))
+             (eq0 (bytes-find-byte body pos 61)))
+        (if (and (fx>= eq0 pos) (fx< eq0 end))
+          (let ((k (sub body pos eq0))
+                (v (sub body (fx+ eq0 1) end)))
+            (if (equal k want) v (form-field-scan body (fx+ end 1) n want)))
+          (form-field-scan body (fx+ end 1) n want)))))
+
+  ;; Extract CSRF token from the configured header, falling back to csrf_token in form-urlencoded bodies.
+  (def- csrf-extract-req-token ((req wt/WebReq) (hdr-name str)) -> (? str)
+    (let ((h (wt/req-header-get req hdr-name)))
+      (if (not (null h))
+        h
+        (let ((ct (wt/req-header-get req "content-type")))
+          (if (and (not (null ct))
+                   (fx>= (len ct) 33)
+                   (equal (wt/ascii-lower (sub ct 0 33)) "application/x-www-form-urlencoded"))
+            (match (wt/webreq-body req)
+              ((wt/ReqBytes body) (form-field-scan body 0 (len body) "csrf_token"))
+              (_ nil))
+            nil)))))
+
+  ;; Validate Origin and Sec-Fetch-Site headers strictly against expected-origin (fail-closed when both absent).
+  (def- csrf-origin-ok-p ((req wt/WebReq) (expected-origin str)) -> bool
+    (if (fx= (len expected-origin) 0)
+      nil
+      (let ((sfs (wt/req-header-get req "sec-fetch-site"))
+            (orig (wt/req-header-get req "origin")))
+        (cond
+          ((and (null sfs) (null orig)) nil)
+          ((and (not (null sfs)) (not (equal sfs "same-origin"))) nil)
+          ((and (not (null orig)) (not (equal orig expected-origin))) nil)
+          (t t)))))
+
+  ;; Fail-closed CSRF middleware enforcing Origin/Sec-Fetch-Site plus double-submit HMAC token verification.
+  (def (csrf-middleware !e) ((cfg CsrfCfg) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (mw/PureMiddleware !e) !e
+    (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (cond
+          ((csrf-safe-method-p (wt/webreq-method req)) (funcall next req env))
+          ((not (csrf-origin-ok-p req (csrfcfg-expected-origin cfg)))
+           (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
+          (t
+           (let ((sid (funcall session-fn req))
+                 (ctok (mw/req-cookie-get req (csrfcfg-cookie-name cfg)))
+                 (rtok (csrf-extract-req-token req (csrfcfg-header-name cfg))))
+             (if (and (not (null sid)) (not (null ctok)) (not (null rtok))
+                      (csrf-verify (csrfcfg-secret cfg) sid ctok rtok))
+               (funcall next req env)
+               (wt/resp-text 403 "Forbidden: invalid CSRF token"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. OAuth2 PKCE S256 Helper (RFC 7636)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte b is an RFC 7636 unreserved PKCE verifier character [A-Za-z0-9._~-].
+  (def- pkce-char-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+
+  ;; Scan verifier bytes to verify every byte is in the RFC 7636 unreserved charset.
+  (def- pkce-chars-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((pkce-char-p (byte s i)) (pkce-chars-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff verifier satisfies RFC 7636 length (43..128) and unreserved charset rules.
+  (def pkce-verifier-valid-p ((verifier str)) -> bool
+    (let ((n (len verifier)))
+      (and (fx>= n 43) (fx<= n 128) (pkce-chars-loop verifier 0 n))))
+
+  ;; Compute RFC 7636 S256 code challenge BASE64URL-NOPAD(SHA256(verifier)) after strict validation.
+  (def pkce-code-challenge-s256 ((verifier str)) -> (res/Result str str)
+    (if (not (pkce-verifier-valid-p verifier))
+      (res/Err "pkce: verifier must be 43..128 RFC 7636 unreserved characters")
+      (res/Ok (crypto/base64url-nopad-encode (crypto/sha256 verifier)))))
+
+  ;; Constant-time verify an OAuth2 PKCE S256 verifier against an expected code_challenge.
+  (def pkce-verify-s256 ((verifier str) (expected-challenge str)) -> bool
+    (match (pkce-code-challenge-s256 verifier)
+      ((res/Err _) nil)
+      ((res/Ok computed) (auth-ct-eq computed expected-challenge))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Deterministic Token-Bucket Rate Limiter (Bounded Memory)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token-bucket rate limiter parameters with hard key cardinality ceiling against OOM attacks.
+  (struct RateLimitCfg
+    (capacity i64)
+    (refill-per-sec i64)
+    (max-keys i64))
+
+  ;; Per-key bucket state storing milli-tokens (tokens * 1000) and monotonic LRU sequence number.
+  (struct RateBucket
+    (tokens-milli i64)
+    (last-ms i64)
+    (seq i64))
+
+  ;; Pure immutable rate limiter state tracking up to max-keys active buckets.
+  (struct RateLimiter
+    (cfg RateLimitCfg)
+    (buckets (map str RateBucket))
+    (seq i64))
+
+  ;; Pure transition result from rate-limiter-check.
+  (struct RateLimitRes
+    (allowed bool)
+    (limiter RateLimiter)
+    (retry-after-ms i64)
+    (remaining i64))
+
+  ;; Construct an empty RateLimiter after validating positive capacity, refill rate, and max-keys.
+  (def rate-limiter-new ((cfg RateLimitCfg)) -> (res/Result RateLimiter str)
+    (cond
+      ((or (fx<= (ratelimitcfg-capacity cfg) 0) (fx> (ratelimitcfg-capacity cfg) 1000000000))
+       (res/Err "rate-limit: capacity must be in 1..1000000000"))
+      ((or (fx<= (ratelimitcfg-refill-per-sec cfg) 0) (fx> (ratelimitcfg-refill-per-sec cfg) 1000000000))
+       (res/Err "rate-limit: refill-per-sec must be in 1..1000000000"))
+      ((or (fx<= (ratelimitcfg-max-keys cfg) 0) (fx> (ratelimitcfg-max-keys cfg) 1000000))
+       (res/Err "rate-limit: max-keys must be in 1..1000000"))
+      (t (res/Ok (make-ratelimiter cfg (map) 0)))))
+
+  ;; Find the least-recently-used key in buckets by smallest (last-ms, seq) pair.
+  (def- find-lru-key-loop ((ks (list str)) (buckets (map str RateBucket))
+                           (best-k str) (best-ms i64) (best-seq i64)) -> str
+    (if (null ks)
+      best-k
+      (let* ((k (car ks))
+             (b (get buckets k)))
+        (if (null b)
+          (find-lru-key-loop (cdr ks) buckets best-k best-ms best-seq)
+          (let ((ms (ratebucket-last-ms b))
+                (sq (ratebucket-seq b)))
+            (if (or (fx< ms best-ms) (and (fx= ms best-ms) (fx< sq best-seq)))
+              (find-lru-key-loop (cdr ks) buckets k ms sq)
+              (find-lru-key-loop (cdr ks) buckets best-k best-ms best-seq)))))))
+
+  ;; Evict one LRU key from buckets when at capacity so total keys never exceed max-keys.
+  (def- evict-if-full ((buckets (map str RateBucket)) (max-keys i64)) -> (map str RateBucket)
+    (if (fx< (len buckets) max-keys)
+      buckets
+      (let ((ks (map-keys buckets)))
+        (if (null ks)
+          buckets
+          (let* ((k0 (car ks))
+                 (b0 (get buckets k0))
+                 (ms0 (if (null b0) 0 (ratebucket-last-ms b0)))
+                 (sq0 (if (null b0) 0 (ratebucket-seq b0)))
+                 (victim (find-lru-key-loop (cdr ks) buckets k0 ms0 sq0)))
+            (del buckets victim))))))
+
+  ;; Refill milli-tokens over elapsed-ms clamped to cap-m without integer multiplication overflow.
+  (def- refill-tokens-milli ((cur-m i64) (elapsed-ms i64) (refill-per-sec i64) (cap-m i64)) -> i64
+    (if (or (fx<= elapsed-ms 0) (fx>= cur-m cap-m))
+      (if (fx> cur-m cap-m) cap-m cur-m)
+      (let* ((need-m (fx- cap-m cur-m))
+             (max-elapsed (fx+ (fx/ need-m refill-per-sec) 1)))
+        (if (fx>= elapsed-ms max-elapsed)
+          cap-m
+          (let ((nxt (fx+ cur-m (fx* elapsed-ms refill-per-sec))))
+            (if (fx> nxt cap-m) cap-m nxt))))))
+
+  ;; Pure functional token-bucket transition returning allowed flag, updated limiter, retry-after-ms, and remaining tokens.
+  (def rate-limiter-check ((rl RateLimiter) (key str) (now-ms i64) (cost i64)) -> RateLimitRes
+    (let* ((cfg (ratelimiter-cfg rl))
+           (cap (ratelimitcfg-capacity cfg))
+           (refill (ratelimitcfg-refill-per-sec cfg))
+           (max-keys (ratelimitcfg-max-keys cfg))
+           (cap-m (fx* cap 1000))
+           (buckets (ratelimiter-buckets rl))
+           (seq1 (fx+ (ratelimiter-seq rl) 1))
+           (existing (get buckets key))
+           (cur-m (if (null existing)
+                    cap-m
+                    (refill-tokens-milli
+                      (ratebucket-tokens-milli existing)
+                      (fx- now-ms (ratebucket-last-ms existing))
+                      refill
+                      cap-m)))
+           (cost-eff (if (fx< cost 0) 0 cost))
+           (cost-m (if (fx> cost-eff cap) (fx+ cap-m 1) (fx* cost-eff 1000)))
+           (base-buckets (if (null existing) (evict-if-full buckets max-keys) buckets)))
+      (if (fx>= cur-m cost-m)
+        (let* ((rem-m (fx- cur-m cost-m))
+               (nb (make-ratebucket rem-m now-ms seq1))
+               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1)))
+          (make-ratelimitres t rl1 0 (fx/ rem-m 1000)))
+        (let* ((deficit-m (if (fx> cost-eff cap) (fx- (fx* cost-eff 1000) cur-m) (fx- cost-m cur-m)))
+               (retry-ms (fx/ (fx+ deficit-m (fx- refill 1)) refill))
+               (nb (make-ratebucket cur-m now-ms seq1))
+               (rl1 (make-ratelimiter cfg (put base-buckets key nb) seq1)))
+          (make-ratelimitres nil rl1 (if (fx< retry-ms 1) 1 retry-ms) (fx/ cur-m 1000))))))
+
+  ;; Convert retry-after-ms to an HTTP Retry-After whole-seconds header value (>= 1).
+  (def- retry-after-secs ((ms i64)) -> str
+    (let ((s (fx/ (fx+ ms 999) 1000)))
+      (str (if (fx< s 1) 1 s))))
+
+  ;; Execute a handler under a pure rate limiter, returning the response paired with the updated RateLimiter.
+  (def (rate-limit-handle !e) ((rl RateLimiter) (key str) (now-ms i64) (cost i64)
+                               (next (mw/WebHandler !e)) (req wt/WebReq) (env wt/ReqEnv))
+    -> (pair wt/WebResp RateLimiter) !e
+    (let ((res0 (rate-limiter-check rl key now-ms cost)))
+      (if (ratelimitres-allowed res0)
+        (let* ((r0 (funcall next req env))
+               (r1 (wt/resp-with-header r0 "x-ratelimit-remaining" (str (ratelimitres-remaining res0)))))
+          (cons r1 (ratelimitres-limiter res0)))
+        (let* ((r0 (wt/resp-text 429 "Too Many Requests"))
+               (r1 (wt/resp-with-header r0 "retry-after" (retry-after-secs (ratelimitres-retry-after-ms res0))))
+               (r2 (wt/resp-with-header r1 "x-ratelimit-remaining" (str (ratelimitres-remaining res0)))))
+          (cons r2 (ratelimitres-limiter res0))))))
+
+  ;; Pure effect-polymorphic rate-limit middleware checking requests against a RateLimiter snapshot.
+  (def (rate-limit-middleware !e) ((rl RateLimiter) (key-fn (fn (wt/WebReq) str !pure)) (cost i64))
+    -> (mw/PureMiddleware !e) !e
+    (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (car (rate-limit-handle rl (funcall key-fn req) (wt/reqenv-now-ms env) cost next req env))))))

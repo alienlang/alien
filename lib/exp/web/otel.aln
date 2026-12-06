@@ -1,0 +1,348 @@
+;;; lib/exp/web/otel.aln -- Pure W3C Trace Context (Level 1), latency histograms, Prometheus /metrics, and probes
+;;; 100% pure (--caps none --strict-types). Implements strict RFC traceparent/tracestate parsing and formatting,
+;;; deterministic span propagation, fixed-bucket latency histograms, Prometheus text 0.0.4 exposition, and health probes.
+
+(module exp.web.otel
+  (export
+    TraceContext make-tracecontext tracecontext-version tracecontext-trace-id
+    tracecontext-parent-id tracecontext-trace-flags tracecontext-tracestate
+    otel-parse-traceparent otel-format-traceparent
+    otel-new-trace-id otel-new-span-id otel-middleware
+    OtelRegistry make-otelregistry otelregistry-req-counts otelregistry-hist-buckets
+    otelregistry-hist-sum-us otelregistry-hist-count otelregistry-active-conns
+    otel-registry-new otel-record-req otel-set-active-conns otel-inc-active-conns
+    otel-prom-escape-label otel-render-prometheus otel-metrics-handler
+    otel-healthz-handler otel-readyz-handler)
+
+  (import result :as res)
+  (import exp.crypto :as crypto)
+  (import exp.web.types :as wt)
+  (import exp.web.mw :as mw)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. W3C Trace Context Level 1 (traceparent / tracestate)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed W3C Trace Context Level 1 record with optional tracestate header value.
+  (struct TraceContext
+    (version str)
+    (trace-id str)
+    (parent-id str)
+    (trace-flags i64)
+    (tracestate str))
+
+  ;; Decode a single lowercase hex byte [0-9a-f] to 0..15, returning -1 for uppercase or non-hex.
+  (def- lower-hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; True iff s[i..end) consists exclusively of lowercase hex digits [0-9a-f] and contains at least one non-zero digit.
+  (def- lower-hex-nonzero-loop ((s str) (i i64) (end i64) (any-nz bool)) -> bool
+    (if (fx>= i end)
+      any-nz
+      (let ((v (lower-hex-val (byte s i))))
+        (if (fx< v 0)
+          nil
+          (lower-hex-nonzero-loop s (fx+ i 1) end (or any-nz (fx> v 0)))))))
+
+  ;; Map nibble 0..15 to its lowercase ASCII hex character byte.
+  (def- hex-char-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Format a byte 0..255 as two lowercase hex characters.
+  (def- byte-to-hex2 ((v i64)) -> str
+    (let* ((clamped (fxand v 255))
+           (sb0 (strbuf-new 2))
+           (sb1 (strbuf-push-byte! sb0 (hex-char-byte (fxshr clamped 4))))
+           (sb2 (strbuf-push-byte! sb1 (hex-char-byte (fxand clamped 15)))))
+      (strbuf-to-str sb2)))
+
+  ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>"), rejecting all-zero IDs, ff, uppercase, and bad lengths.
+  (def otel-parse-traceparent ((hdr str)) -> (res/Result TraceContext str)
+    (if (not (fx= (len hdr) 55))
+      (res/Err "otel: traceparent must be exactly 55 bytes")
+      (let ((d0 (byte hdr 2))
+            (d1 (byte hdr 35))
+            (d2 (byte hdr 52))
+            (ver (sub hdr 0 2))
+            (f0 (lower-hex-val (byte hdr 53)))
+            (f1 (lower-hex-val (byte hdr 54))))
+        (cond
+          ((or (not (fx= d0 45)) (not (fx= d1 45)) (not (fx= d2 45)))
+           (res/Err "otel: traceparent missing '-' delimiters"))
+          ((not (equal ver "00"))
+           (res/Err "otel: unsupported or invalid traceparent version"))
+          ((not (lower-hex-nonzero-loop hdr 3 35 nil))
+           (res/Err "otel: invalid or all-zero trace-id"))
+          ((not (lower-hex-nonzero-loop hdr 36 52 nil))
+           (res/Err "otel: invalid or all-zero parent-id"))
+          ((or (fx< f0 0) (fx< f1 0))
+           (res/Err "otel: invalid trace-flags hex"))
+          (t
+           (res/Ok (make-tracecontext ver (sub hdr 3 35) (sub hdr 36 52)
+                     (fxor (fxshl f0 4) f1) "")))))))
+
+  ;; Format a TraceContext into canonical lowercase W3C traceparent header syntax.
+  (def otel-format-traceparent ((tc TraceContext)) -> str
+    (cat (tracecontext-version tc) "-"
+         (tracecontext-trace-id tc) "-"
+         (tracecontext-parent-id tc) "-"
+         (byte-to-hex2 (tracecontext-trace-flags tc))))
+
+  ;; Derive a deterministic non-zero 32-hex-char trace-id from seed and sequence counter (pure --caps none).
+  (def otel-new-trace-id ((seed str) (seq i64)) -> str
+    (let ((h (sub (crypto/sha256-hex (cat "aw-otel-trace-v1|" seed "|" (str seq))) 0 32)))
+      (if (equal h "00000000000000000000000000000000")
+        "00000000000000000000000000000001"
+        h)))
+
+  ;; Derive a deterministic non-zero 16-hex-char span/parent-id from seed and sequence counter (pure --caps none).
+  (def otel-new-span-id ((seed str) (seq i64)) -> str
+    (let ((h (sub (crypto/sha256-hex (cat "aw-otel-span-v1|" seed "|" (str seq))) 0 16)))
+      (if (equal h "0000000000000000")
+        "0000000000000001"
+        h)))
+
+  ;; Build a deterministic per-request seed suffix from request metadata and ReqEnv clock/nonce.
+  (def- req-trace-material ((seed str) (req wt/WebReq) (env wt/ReqEnv)) -> str
+    (cat seed "|" (wt/webreq-req-id req) "|" (wt/webreq-method req) "|"
+         (wt/webreq-path req) "|" (wt/reqenv-nonce env)))
+
+  ;; Propagate incoming W3C traceparent/tracestate with a new child span-id, or mint a new root traceparent.
+  (def (otel-middleware !e) ((seed str)) -> (mw/PureMiddleware !e) !e
+    (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
+      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+        (let* ((mat (req-trace-material seed req env))
+               (seq (wt/reqenv-now-ms env))
+               (in-tp (wt/req-header-get req "traceparent"))
+               (in-ts (wt/req-header-get req "tracestate"))
+               (ts-val (if (and (not (null in-ts)) (wt/valid-header-val-p in-ts)) in-ts ""))
+               (child-span (otel-new-span-id mat seq))
+               (tc (if (null in-tp)
+                     (make-tracecontext "00" (otel-new-trace-id mat seq) child-span 1 "")
+                     (match (otel-parse-traceparent in-tp)
+                       ((res/Ok parent-tc)
+                        (make-tracecontext "00" (tracecontext-trace-id parent-tc)
+                          child-span (tracecontext-trace-flags parent-tc) ts-val))
+                       ((res/Err _)
+                        (make-tracecontext "00" (otel-new-trace-id mat seq) child-span 1 "")))))
+               (r0 (funcall next req env))
+               (r1 (wt/resp-with-header r0 "traceparent" (otel-format-traceparent tc))))
+          (if (fx> (len (tracecontext-tracestate tc)) 0)
+            (wt/resp-with-header r1 "tracestate" (tracecontext-tracestate tc))
+            r1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Fixed-Bucket Latency Histogram & Prometheus Exposition 0.0.4
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure telemetry registry tracking request counters, 14 fixed latency buckets, sum/count, and active connections.
+  (struct OtelRegistry
+    (req-counts (map str i64))
+    (hist-buckets (vec i64))
+    (hist-sum-us i64)
+    (hist-count i64)
+    (active-conns i64))
+
+  ;; Construct an empty OtelRegistry with 14 zeroed fixed latency histogram buckets.
+  (def otel-registry-new () -> OtelRegistry
+    (make-otelregistry (map) (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 0 0))
+
+  ;; Map duration-us into its fixed histogram bucket index (0..13, where 13 is +Inf overflow).
+  (def- latency-bucket-idx ((us i64)) -> i64
+    (cond
+      ((fx<= us 500) 0)
+      ((fx<= us 1000) 1)
+      ((fx<= us 5000) 2)
+      ((fx<= us 10000) 3)
+      ((fx<= us 25000) 4)
+      ((fx<= us 50000) 5)
+      ((fx<= us 100000) 6)
+      ((fx<= us 250000) 7)
+      ((fx<= us 500000) 8)
+      ((fx<= us 1000000) 9)
+      ((fx<= us 2500000) 10)
+      ((fx<= us 5000000) 11)
+      ((fx<= us 10000000) 12)
+      (t 13)))
+
+  ;; Return the Prometheus le label string for fixed bucket index 0..13.
+  (def- latency-bucket-le ((idx i64)) -> str
+    (case idx
+      (0 "0.0005")
+      (1 "0.001")
+      (2 "0.005")
+      (3 "0.01")
+      (4 "0.025")
+      (5 "0.05")
+      (6 "0.1")
+      (7 "0.25")
+      (8 "0.5")
+      (9 "1.0")
+      (10 "2.5")
+      (11 "5.0")
+      (12 "10.0")
+      (else "+Inf")))
+
+  ;; Return a copy of the 14-slot bucket vector with slot target incremented by 1.
+  (def- inc-bucket-vec ((bs (vec i64)) (target i64)) -> (vec i64)
+    (vec (fx+ (at bs 0) (if (fx= target 0) 1 0))
+         (fx+ (at bs 1) (if (fx= target 1) 1 0))
+         (fx+ (at bs 2) (if (fx= target 2) 1 0))
+         (fx+ (at bs 3) (if (fx= target 3) 1 0))
+         (fx+ (at bs 4) (if (fx= target 4) 1 0))
+         (fx+ (at bs 5) (if (fx= target 5) 1 0))
+         (fx+ (at bs 6) (if (fx= target 6) 1 0))
+         (fx+ (at bs 7) (if (fx= target 7) 1 0))
+         (fx+ (at bs 8) (if (fx= target 8) 1 0))
+         (fx+ (at bs 9) (if (fx= target 9) 1 0))
+         (fx+ (at bs 10) (if (fx= target 10) 1 0))
+         (fx+ (at bs 11) (if (fx= target 11) 1 0))
+         (fx+ (at bs 12) (if (fx= target 12) 1 0))
+         (fx+ (at bs 13) (if (fx= target 13) 1 0))))
+
+  ;; Escape a Prometheus 0.0.4 label value: backslash -> \\, double-quote -> \", newline -> \n, strip CR/controls.
+  (def- prom-escape-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (prom-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 34) (prom-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 10) (prom-escape-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((or (fx<= b 31) (fx= b 127)) (prom-escape-loop s (fx+ i 1) n sb))
+          (t (prom-escape-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Escape s for safe inclusion inside a double-quoted Prometheus 0.0.4 label value.
+  (def otel-prom-escape-label ((s str)) -> str
+    (prom-escape-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Record one completed HTTP request into the counter map and fixed-bucket latency histogram.
+  (def otel-record-req ((reg OtelRegistry) (route str) (method str) (status-class str) (duration-us i64))
+    -> OtelRegistry
+    (let* ((dur (if (fx< duration-us 0) 0 duration-us))
+           (lbl (cat "method=\"" (otel-prom-escape-label method)
+                     "\",route=\"" (otel-prom-escape-label route)
+                     "\",status_class=\"" (otel-prom-escape-label status-class) "\""))
+           (counts (otelregistry-req-counts reg))
+           (prev (get counts lbl))
+           (next-c (if (null prev) 1 (fx+ prev 1)))
+           (bidx (latency-bucket-idx dur)))
+      (make-otelregistry
+        (put counts lbl next-c)
+        (inc-bucket-vec (otelregistry-hist-buckets reg) bidx)
+        (fx+ (otelregistry-hist-sum-us reg) dur)
+        (fx+ (otelregistry-hist-count reg) 1)
+        (otelregistry-active-conns reg))))
+
+  ;; Set the active connections gauge to n (clamped to >= 0).
+  (def otel-set-active-conns ((reg OtelRegistry) (n i64)) -> OtelRegistry
+    (make-otelregistry (otelregistry-req-counts reg) (otelregistry-hist-buckets reg)
+      (otelregistry-hist-sum-us reg) (otelregistry-hist-count reg)
+      (if (fx< n 0) 0 n)))
+
+  ;; Adjust the active connections gauge by delta (clamped to >= 0).
+  (def otel-inc-active-conns ((reg OtelRegistry) (delta i64)) -> OtelRegistry
+    (otel-set-active-conns reg (fx+ (otelregistry-active-conns reg) delta)))
+
+  ;; Lexicographically compare two strings for deterministic Prometheus label output ordering.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Insert s into a sorted string list xs.
+  (def- insert-sorted ((s str) (xs (list str))) -> (list str)
+    (cond
+      ((null xs) (list s))
+      ((str-lt-loop s (car xs) 0 (len s) (len (car xs))) (cons s xs))
+      (t (cons (car xs) (insert-sorted s (cdr xs))))))
+
+  ;; Insertion-sort a list of metric label keys for deterministic Prometheus exposition.
+  (def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-str-list (cdr xs) (insert-sorted (car xs) acc))))
+
+  ;; Format integer microseconds as an exact decimal seconds string (e.g. 12500 -> "0.012500").
+  (def- format-us-as-sec ((us i64)) -> str
+    (let* ((sec (fx/ us 1000000))
+           (rem (fx- us (fx* sec 1000000)))
+           (rs (str rem))
+           (pad (sub "000000" 0 (fx- 6 (len rs)))))
+      (cat (str sec) "." pad rs)))
+
+  ;; Render all sorted http_requests_total counter lines into sb.
+  (def- render-req-counts ((ks (list str)) (counts (map str i64)) (sb !strbuf)) -> !strbuf
+    (if (null ks)
+      sb
+      (let* ((k (car ks))
+             (v0 (get counts k))
+             (v (if (null v0) 0 v0))
+             ((sb1 !strbuf) (strbuf-push-str! sb (cat "http_requests_total{" k "} " (str v) "\n"))))
+        (render-req-counts (cdr ks) counts sb1))))
+
+  ;; Render cumulative Prometheus histogram bucket lines (0..13) into sb.
+  (def- render-hist-buckets ((bs (vec i64)) (i i64) (cum i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i 14)
+      sb
+      (let* ((cum1 (fx+ cum (at bs i)))
+             (line (cat "http_request_duration_seconds_bucket{le=\""
+                        (latency-bucket-le i) "\"} " (str cum1) "\n"))
+             ((sb1 !strbuf) (strbuf-push-str! sb line)))
+        (render-hist-buckets bs (fx+ i 1) cum1 sb1))))
+
+  ;; Render the full OtelRegistry in valid Prometheus text exposition format 0.0.4.
+  (def otel-render-prometheus ((reg OtelRegistry)) -> str
+    (let* ((counts (otelregistry-req-counts reg))
+           (ks (sort-str-list (map-keys counts) nil))
+           ((sb0 !strbuf) (strbuf-new 512))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "# HELP http_requests_total Total HTTP requests processed.\n# TYPE http_requests_total counter\n"))
+           ((sb2 !strbuf) (render-req-counts ks counts sb1))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "# HELP http_request_duration_seconds HTTP request latency histogram in seconds.\n# TYPE http_request_duration_seconds histogram\n"))
+           ((sb4 !strbuf) (render-hist-buckets (otelregistry-hist-buckets reg) 0 0 sb3))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 (cat "http_request_duration_seconds_sum "
+                                                     (format-us-as-sec (otelregistry-hist-sum-us reg)) "\n")))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 (cat "http_request_duration_seconds_count "
+                                                     (str (otelregistry-hist-count reg)) "\n")))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 (cat "# HELP http_active_connections Current number of active HTTP connections.\n# TYPE http_active_connections gauge\nhttp_active_connections "
+                                                     (str (otelregistry-active-conns reg)) "\n"))))
+      (strbuf-to-str sb7)))
+
+  ;; Pure WebHandler serving Prometheus text exposition format 0.0.4 with Cache-Control: no-store.
+  (def otel-metrics-handler ((reg OtelRegistry)) -> (mw/WebHandler !pure)
+    (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+      (let* ((body (otel-render-prometheus reg))
+             (r0 (wt/resp-bytes 200 "text/plain; version=0.0.4; charset=utf-8" body))
+             (r1 (wt/resp-with-header r0 "cache-control" "no-store")))
+        (wt/resp-with-header r1 "x-content-type-options" "nosniff"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Operational Probes (/healthz & /readyz)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a safe JSON probe payload {"status":"...","service":"..."} using escaped string values.
+  (def- probe-json ((status-s str) (service-name str)) -> str
+    (cat "{\"status\":\"" (otel-prom-escape-label status-s)
+         "\",\"service\":\"" (otel-prom-escape-label service-name) "\"}"))
+
+  ;; Pure liveness probe handler returning 200 OK JSON with Cache-Control: no-store and nosniff.
+  (def otel-healthz-handler ((service-name str)) -> (mw/WebHandler !pure)
+    (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+      (let* ((r0 (wt/resp-json 200 (probe-json "ok" service-name)))
+             (r1 (wt/resp-with-header r0 "cache-control" "no-store")))
+        (wt/resp-with-header r1 "x-content-type-options" "nosniff"))))
+
+  ;; Pure readiness probe handler calling ready-fn to emit 200 OK or 503 Service Unavailable with Cache-Control: no-store.
+  (def otel-readyz-handler ((service-name str) (ready-fn (fn () bool !pure))) -> (mw/WebHandler !pure)
+    (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+      (let* ((ready (funcall ready-fn))
+             (r0 (if ready
+                   (wt/resp-json 200 (probe-json "ready" service-name))
+                   (wt/resp-json 503 (probe-json "not_ready" service-name))))
+             (r1 (wt/resp-with-header r0 "cache-control" "no-store")))
+        (wt/resp-with-header r1 "x-content-type-options" "nosniff")))))

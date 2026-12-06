@@ -7,44 +7,57 @@
 (module exp.web.static_bundle
   (export
     StaticBundle staticbundle-assets staticbundle-contents staticbundle-csp-cfg
-    staticbundle-sw-scope staticbundle-default-index
-    static-bundle-empty static-bundle-with-csp static-bundle-with-sw-scope static-bundle-with-default-index
+    staticbundle-sw-scope staticbundle-default-index staticbundle-encoded
+    ByteRange RangeValid RangeUnsatisfiable RangeIgnore
+    static-bundle-empty static-bundle-new static-bundle-with-csp static-bundle-with-sw-scope static-bundle-with-default-index
     static-bundle-mime-for-path static-bundle-cache-control-for-path
-    static-bundle-add-asset static-bundle-add-manifest-asset
-    static-bundle-handle-req static-bundle-handler)
+    static-bundle-add-asset static-bundle-add-manifest-asset static-bundle-add-encoded
+    static-parse-byte-range static-negotiate-encoding
+    static-bundle-handle-req static-bundle-serve static-bundle-handler)
 
   (import result :as res)
   (import exp.web.types :as wt)
   (import exp.web.mw :as mw)
 
-  ;; Immutable startup-verified static web bundle manifest with Profile A Wasm CSP and PWA headers.
+  ;; Immutable startup-verified static web bundle manifest with Profile A Wasm CSP, PWA headers, and optional encoded variants.
   (struct StaticBundle
     (assets (map str wt/VerifiedAsset))
     (contents (map str str))
     (csp-cfg mw/CspCfg)
     (sw-scope str)
-    (default-index str))
+    (default-index str)
+    (encoded (map str (map str str))))
+
+  ;; RFC 9110 single byte-range parse outcome for Range header handling.
+  (data ByteRange
+    (RangeValid (start i64) (end i64))
+    (RangeUnsatisfiable)
+    (RangeIgnore))
 
   ;; Construct an empty StaticBundle defaulting to Profile A Wasm CSP (allow-wasm-eval = t) and "/index.html".
   (def static-bundle-empty () -> StaticBundle
-    (make-staticbundle (map) (map) (mw/wasm-csp-cfg 0) "" "/index.html"))
+    (make-staticbundle (map) (map) (mw/wasm-csp-cfg 0) "" "/index.html" (map)))
+
+  ;; Alias for static-bundle-empty constructing an empty StaticBundle.
+  (def static-bundle-new () -> StaticBundle
+    (static-bundle-empty))
 
   ;; Return a copy of bundle using an explicit CspCfg (e.g. wasm-csp-cfg with a loopback dev WS port).
   (def static-bundle-with-csp ((b StaticBundle) (cfg mw/CspCfg)) -> StaticBundle
     (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) cfg
-      (staticbundle-sw-scope b) (staticbundle-default-index b)))
+      (staticbundle-sw-scope b) (staticbundle-default-index b) (staticbundle-encoded b)))
 
   ;; Return a copy of bundle configuring the Service-Worker-Allowed scope header emitted on sw.js responses.
   (def static-bundle-with-sw-scope ((b StaticBundle) (scope str)) -> (res/Result StaticBundle str)
     (if (and (fx> (len scope) 0) (not (wt/valid-header-val-p scope)))
       (res/Err "static-bundle: invalid Service-Worker-Allowed scope header value")
       (res/Ok (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-                (staticbundle-csp-cfg b) scope (staticbundle-default-index b)))))
+                (staticbundle-csp-cfg b) scope (staticbundle-default-index b) (staticbundle-encoded b)))))
 
   ;; Return a copy of bundle configuring the default index asset path mapped from "/".
   (def static-bundle-with-default-index ((b StaticBundle) (idx str)) -> StaticBundle
     (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx))
+      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx (staticbundle-encoded b)))
 
   ;; True iff path ends with lowercase ASCII suffix suf.
   (def- ends-with-ci-p ((path str) (suf str)) -> bool
@@ -130,7 +143,8 @@
                  (put (staticbundle-contents b) url-path body)
                  (staticbundle-csp-cfg b)
                  (staticbundle-sw-scope b)
-                 (staticbundle-default-index b))))))
+                 (staticbundle-default-index b)
+                 (staticbundle-encoded b))))))
 
   ;; Register a disk-backed RespAssetId VerifiedAsset into bundle without storing body bytes in memory.
   (def static-bundle-add-manifest-asset ((b StaticBundle) (root-dir str) (url-path str)
@@ -143,7 +157,30 @@
                  (staticbundle-contents b)
                  (staticbundle-csp-cfg b)
                  (staticbundle-sw-scope b)
-                 (staticbundle-default-index b))))))
+                 (staticbundle-default-index b)
+                 (staticbundle-encoded b))))))
+
+  ;; Register a pre-compressed "br" or "gzip" variant for an already-registered static asset path.
+  (def static-bundle-add-encoded ((b StaticBundle) (url-path str) (encoding str) (body str))
+    -> (res/Result StaticBundle str)
+    (let ((enc (wt/ascii-lower (wt/trim-ows encoding))))
+      (cond
+        ((and (not (equal enc "br")) (not (equal enc "gzip")))
+         (res/Err "static-bundle: encoding must be 'br' or 'gzip'"))
+        ((null (get (staticbundle-assets b) url-path))
+         (res/Err "static-bundle: base asset must be registered before adding encoded variant"))
+        (t
+         (let* ((em (staticbundle-encoded b))
+                (cur (get em url-path))
+                (cur-m (if (null cur) (map) cur))
+                (nxt-m (put cur-m enc body)))
+           (res/Ok (make-staticbundle
+                     (staticbundle-assets b)
+                     (staticbundle-contents b)
+                     (staticbundle-csp-cfg b)
+                     (staticbundle-sw-scope b)
+                     (staticbundle-default-index b)
+                     (put em url-path nxt-m))))))))
 
   ;; Strip optional RFC 9110 weak ETag prefix "W/" for conditional If-None-Match comparison.
   (def- strip-weak-etag ((s str)) -> str
@@ -189,7 +226,183 @@
         (staticbundle-default-index b)
         req-path)))
 
-  ;; Serve a GET or HEAD request from a verified StaticBundle manifest with ETag/304, nosniff, and Profile A CSP.
+  ;; Parse an RFC 9110 qvalue string ("0".."1" with up to 3 decimal digits) into milli-units 0..1000, or -1 if invalid.
+  (def- parse-qvalue ((s str)) -> i64
+    (let* ((t0 (wt/trim-ows s))
+           (n (len t0)))
+      (cond
+        ((fx= n 0) -1)
+        ((equal t0 "1") 1000)
+        ((equal t0 "0") 0)
+        ((and (fx>= n 3) (fx<= n 5) (string-eq-at t0 0 "1."))
+         (if (all-zero-digits-p t0 2 n) 1000 -1))
+        ((and (fx>= n 3) (fx<= n 5) (string-eq-at t0 0 "0."))
+         (parse-qfrac t0 2 n 0 100))
+        (t -1))))
+
+  ;; True iff every byte in s[i..n) is ASCII '0'.
+  (def- all-zero-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s i) 48) (all-zero-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Accumulate 1..3 fractional digits after "0." into milli-units (0..999), returning -1 on non-digits.
+  (def- parse-qfrac ((s str) (i i64) (n i64) (acc i64) (scale i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-qfrac s (fx+ i 1) n (fx+ acc (fx* (fx- b 48) scale)) (fx/ scale 10))
+          -1))))
+
+  ;; Extract optional ";q=..." weight from an Accept-Encoding item, defaulting to 1000 when absent (-1 on bad q).
+  (def- parse-enc-q ((item str) (semi0 i64)) -> i64
+    (if (fx< semi0 0)
+      1000
+      (let* ((param (wt/trim-ows (sub item (fx+ semi0 1) (len item))))
+             (eq0 (bytes-find-byte param 0 61)))
+        (if (fx<= eq0 0)
+          -1
+          (let ((k (wt/ascii-lower (wt/trim-ows (sub param 0 eq0))))
+                (v (sub param (fx+ eq0 1) (len param))))
+            (if (equal k "q") (parse-qvalue v) -1))))))
+
+  ;; Scan comma-separated Accept-Encoding header tracking explicit qvalues for br, gzip, and wildcard *.
+  (def- scan-accept-enc ((s str) (pos i64) (n i64) (q-br i64) (q-gz i64) (q-star i64)) -> (vec i64)
+    (if (fx>= pos n)
+      (vec q-br q-gz q-star)
+      (let* ((c0 (bytes-find-byte s pos 44))
+             (end (if (fx< c0 0) n c0))
+             (item (wt/trim-ows (sub s pos end))))
+        (if (fx= (len item) 0)
+          (scan-accept-enc s (fx+ end 1) n q-br q-gz q-star)
+          (let* ((semi0 (bytes-find-byte item 0 59))
+                 (coding (wt/ascii-lower (wt/trim-ows (if (fx< semi0 0) item (sub item 0 semi0)))))
+                 (qv (parse-enc-q item semi0)))
+            (cond
+              ((fx< qv 0) (scan-accept-enc s (fx+ end 1) n q-br q-gz q-star))
+              ((equal coding "br") (scan-accept-enc s (fx+ end 1) n qv q-gz q-star))
+              ((equal coding "gzip") (scan-accept-enc s (fx+ end 1) n q-br qv q-star))
+              ((equal coding "*") (scan-accept-enc s (fx+ end 1) n q-br q-gz qv))
+              (t (scan-accept-enc s (fx+ end 1) n q-br q-gz q-star))))))))
+
+  ;; Negotiate best available pre-compressed encoding ("br", "gzip", or nil) per RFC 9110 qvalues (preferring br on ties).
+  (def static-negotiate-encoding ((accept-enc (? str)) (variants (map str str))) -> (? str)
+    (if (or (null accept-enc) (fx= (len variants) 0))
+      nil
+      (let* ((qs (scan-accept-enc accept-enc 0 (len accept-enc) -1 -1 -1))
+             (q-br0 (at qs 0))
+             (q-gz0 (at qs 1))
+             (q-st (at qs 2))
+             (q-br (if (fx>= q-br0 0) q-br0 q-st))
+             (q-gz (if (fx>= q-gz0 0) q-gz0 q-st))
+             (has-br (and (has variants "br") (fx> q-br 0)))
+             (has-gz (and (has variants "gzip") (fx> q-gz 0))))
+        (cond
+          ((and has-br has-gz) (if (fx>= q-br q-gz) "br" "gzip"))
+          (has-br "br")
+          (has-gz "gzip")
+          (t nil)))))
+
+  ;; Derive a distinct ETag for a compressed variant ("\"abc\"" -> "\"abc-br\"") while preserving weak prefixes.
+  (def- variant-etag ((base-etag str) (enc (? str))) -> str
+    (if (null enc)
+      base-etag
+      (let ((n (len base-etag)))
+        (if (and (fx>= n 2) (fx= (byte base-etag (fx- n 1)) 34))
+          (cat (sub base-etag 0 (fx- n 1)) "-" enc "\"")
+          (cat base-etag "-" enc)))))
+
+  ;; Parse an RFC 9110 single byte-range header ("bytes=S-E", "bytes=S-", "bytes=-N"); ignores multi-range or non-bytes.
+  (def static-parse-byte-range ((hdr str) (total i64)) -> ByteRange
+    (let* ((t0 (wt/trim-ows hdr))
+           (n (len t0)))
+      (if (or (fx< n 7) (not (equal (wt/ascii-lower (sub t0 0 6)) "bytes=")))
+        (RangeIgnore)
+        (let ((spec (wt/trim-ows (sub t0 6 n))))
+          (if (or (fx= (len spec) 0) (fx>= (bytes-find-byte spec 0 44) 0))
+            (RangeIgnore)
+            (let ((dash (bytes-find-byte spec 0 45)))
+              (if (or (fx< dash 0) (fx>= (bytes-find-byte spec (fx+ dash 1) 45) 0))
+                (RangeIgnore)
+                (let ((s-str (sub spec 0 dash))
+                      (e-str (sub spec (fx+ dash 1) (len spec))))
+                  (cond
+                    ((and (fx= (len s-str) 0) (fx= (len e-str) 0)) (RangeIgnore))
+                    ((fx= (len s-str) 0)
+                     (let ((suf (wt/parse-nonneg-i64-strict e-str)))
+                       (cond
+                         ((null suf) (RangeIgnore))
+                         ((or (fx<= suf 0) (fx<= total 0)) (RangeUnsatisfiable))
+                         (t (let ((st (if (fx>= suf total) 0 (fx- total suf))))
+                              (RangeValid st (fx- total 1)))))))
+                    ((fx= (len e-str) 0)
+                     (let ((st (wt/parse-nonneg-i64-strict s-str)))
+                       (cond
+                         ((null st) (RangeIgnore))
+                         ((or (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
+                         (t (RangeValid st (fx- total 1))))))
+                    (t
+                     (let ((st (wt/parse-nonneg-i64-strict s-str))
+                           (en (wt/parse-nonneg-i64-strict e-str)))
+                       (cond
+                         ((or (null st) (null en)) (RangeIgnore))
+                         ((or (fx> st en) (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
+                         (t (RangeValid st (if (fx>= en total) (fx- total 1) en)))))))))))))))
+
+  ;; True iff If-Range allows partial content (absent, or exact strong ETag match; weak ETags never match If-Range).
+  (def- if-range-allows-p ((if-range (? str)) (etag str)) -> bool
+    (if (null if-range)
+      t
+      (let ((ir (wt/trim-ows if-range))
+            (et (wt/trim-ows etag)))
+        (and (not (and (fx>= (len ir) 2) (string-eq-at ir 0 "W/")))
+             (not (and (fx>= (len et) 2) (string-eq-at et 0 "W/")))
+             (equal ir et)))))
+
+  ;; Attach optional Content-Encoding and Vary: Accept-Encoding headers when pre-compressed variants exist.
+  (def- apply-encoding-headers ((resp wt/WebResp) (has-variants bool) (enc (? str))) -> wt/WebResp
+    (if (not has-variants)
+      resp
+      (let ((r1 (wt/resp-add-header resp "vary" "Accept-Encoding")))
+        (if (null enc) r1 (wt/resp-with-header r1 "content-encoding" enc)))))
+
+  ;; Build a full 200 or partial 206/416 response for an in-memory asset body with Range and If-Range handling.
+  (def- serve-in-memory ((b StaticBundle) (req wt/WebReq) (path str) (va wt/VerifiedAsset)
+                         (body str) (etag str) (has-variants bool) (enc (? str))) -> wt/WebResp
+    (let* ((ct (wt/verifiedasset-content-type va))
+           (total (len body))
+           (range-hdr (wt/req-header-get req "range"))
+           (if-range (wt/req-header-get req "if-range"))
+           (rng (if (and (not (null range-hdr)) (if-range-allows-p if-range etag))
+                  (static-parse-byte-range range-hdr total)
+                  (RangeIgnore))))
+      (match rng
+        ((RangeUnsatisfiable)
+         (let* ((r0 (wt/resp-empty 416))
+                (r1 (wt/resp-with-header r0 "content-range" (cat "bytes */" (str total))))
+                (r2 (wt/resp-with-header r1 "accept-ranges" "bytes"))
+                (r3 (wt/resp-with-header r2 "x-content-type-options" "nosniff")))
+           (apply-encoding-headers r3 has-variants enc)))
+        ((RangeValid s e)
+         (let* ((slice (sub body s (fx+ e 1)))
+                (r0 (if (and (null enc) (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+                      (wt/resp-with-header (wt/resp-raw-html-unsafe 206 slice) "content-type" ct)
+                      (wt/resp-bytes 206 ct slice)))
+                (r1 (wt/resp-with-header r0 "content-range" (cat "bytes " (str s) "-" (str e) "/" (str total))))
+                (r2 (wt/resp-with-header r1 "accept-ranges" "bytes"))
+                (r3 (apply-bundle-headers r2 b path etag)))
+           (apply-encoding-headers r3 has-variants enc)))
+        ((RangeIgnore)
+         (let* ((r0 (if (and (null enc) (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+                      (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body) "content-type" ct)
+                      (wt/resp-bytes 200 ct body)))
+                (r1 (wt/resp-with-header r0 "accept-ranges" "bytes"))
+                (r2 (apply-bundle-headers r1 b path etag)))
+           (apply-encoding-headers r2 has-variants enc))))))
+
+  ;; Serve a GET or HEAD request from a verified StaticBundle manifest with ETag/304, Range 206/416, br/gzip, nosniff, and Profile A CSP.
   (def static-bundle-handle-req ((b StaticBundle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
     (let ((meth (wt/webreq-method req))
           (raw-path (wt/webreq-path req)))
@@ -205,17 +418,27 @@
                 (va (get (staticbundle-assets b) path)))
            (if (null va)
              (wt/resp-with-header (wt/resp-text 404 "Asset Not Found") "x-content-type-options" "nosniff")
-             (let ((etag (wt/verifiedasset-etag va))
-                   (ct (wt/verifiedasset-content-type va)))
+             (let* ((variants0 (get (staticbundle-encoded b) path))
+                    (has-variants (and (not (null variants0)) (fx> (len variants0) 0)))
+                    (enc (if has-variants
+                           (static-negotiate-encoding (wt/req-header-get req "accept-encoding") variants0)
+                           nil))
+                    (etag (variant-etag (wt/verifiedasset-etag va) enc))
+                    (ct (wt/verifiedasset-content-type va)))
                (if (if-none-match-p (wt/req-header-get req "if-none-match") etag)
-                 (apply-bundle-headers (wt/resp-empty 304) b path etag)
-                 (let* ((body0 (get (staticbundle-contents b) path))
-                        (r0 (cond
-                              ((null body0) (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct))
-                              ((and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
-                               (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body0) "content-type" ct))
-                              (t (wt/resp-bytes 200 ct body0)))))
-                   (apply-bundle-headers r0 b path etag))))))))))
+                 (apply-encoding-headers (apply-bundle-headers (wt/resp-empty 304) b path etag) has-variants enc)
+                 (let ((body0 (if (and (not (null enc)) has-variants)
+                                (get variants0 enc)
+                                (get (staticbundle-contents b) path))))
+                   (if (null body0)
+                     (apply-encoding-headers
+                       (apply-bundle-headers (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct) b path etag)
+                       has-variants enc)
+                     (serve-in-memory b req path va body0 etag has-variants enc)))))))))))
+
+  ;; Alias for static-bundle-handle-req serving a GET or HEAD request from a StaticBundle.
+  (def static-bundle-serve ((b StaticBundle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (static-bundle-handle-req b req env))
 
   ;; Adapt a StaticBundle into a pure exp.web.mw WebHandler for direct use with exp.web.server.
   (def static-bundle-handler ((b StaticBundle)) -> (mw/WebHandler !pure)
