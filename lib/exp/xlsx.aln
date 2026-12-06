@@ -410,10 +410,13 @@
         (ends-with? rtype "/xlMacrosheet")
         (ends-with? rtype "/xlIntlMacrosheet")))
 
-  ;; Parse every worksheet listed in metas (cleanly skipping non-worksheet sheets such as chartsheets).
+  ;; Parse every worksheet listed in metas (cleanly skipping non-worksheet sheets such as chartsheets). Worksheet XML
+  ;; parsed across all sheets (xml-rem) and translated shared-formula copies (form-rem) share max-xml-bytes budgets, so
+  ;; sheets aliasing one part or shared-formula followers cannot multiply the work and memory of a small file.
   (def- load-sheets-loop ((metas (list SheetMeta)) (rel-map (map str RelEntry)) (parts (map str str))
                           (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits)
-                          (cells-rem i64) (acc (list t/XlsxSheet))) -> (r/Result (vec t/XlsxSheet) str)
+                          (cells-rem i64) (xml-rem i64) (form-rem i64) (acc (list t/XlsxSheet)))
+    -> (r/Result (vec t/XlsxSheet) str)
     (if (null metas)
       (r/Ok (apply vec (reverse acc)))
       (let ((sm (car metas)))
@@ -423,16 +426,18 @@
            (cond
              ((relentry-external re) (r/Err "xlsx: external worksheet relationship is disallowed"))
              ((non-worksheet-rel? (relentry-rtype re))
-              (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim cells-rem acc))
+              (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim cells-rem xml-rem form-rem acc))
              (t (match (zip-part parts (relentry-target re))
                   ((r/None) (r/Err (cat "xlsx: missing worksheet part: " (relentry-target re))))
                   ((r/Some raw)
-                   (match (xs/xlsx-parse-worksheet raw (sheetmeta-name sm) (sheetmeta-sheet-id sm)
-                                                   sst styles date1904 lim cells-rem)
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok sres)
-                      (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim
-                                        (cdr sres) (cons (car sres) acc)))))))))))))
+                   (if (fx> (len raw) xml-rem)
+                     (r/Err "xlsx: worksheet XML parsed across sheets exceeds max-xml-bytes")
+                     (match (xs/xlsx-parse-worksheet raw (sheetmeta-name sm) (sheetmeta-sheet-id sm)
+                                                     sst styles date1904 lim cells-rem form-rem)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok sres)
+                        (load-sheets-loop (cdr metas) rel-map parts sst styles date1904 lim
+                                          (at sres 1) (fx- xml-rem (len raw)) (at sres 2) (cons (at sres 0) acc))))))))))))))
 
   ;; Validate [Content_Types].xml exists and is well-formed XML with <Types> root.
   (def- check-content-types ((parts (map str str)) (lim t/XlsxLimits)) -> (r/Result bool str)
@@ -483,7 +488,8 @@
                  ((r/Err e) (r/Err e))
                  ((r/Ok sst)
                   (match (load-sheets-loop (cdr wb-info) rel-map parts sst styles (car wb-info)
-                                           lim (t/xlsxlimits-max-cells lim) nil)
+                                           lim (t/xlsxlimits-max-cells lim) (t/xlsxlimits-max-xml-bytes lim)
+                                           (t/xlsxlimits-max-xml-bytes lim) nil)
                     ((r/Err e) (r/Err e))
                     ((r/Ok sheets)
                      (r/Ok (t/make-xlsxworkbook sheets (car wb-info) styles))))))))))))))
