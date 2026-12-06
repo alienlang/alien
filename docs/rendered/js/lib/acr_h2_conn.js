@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 69 fns, 15 structs | 24 effectful]
+// [Alien pure view (js) | 71 fns, 15 structs | 24 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -59,7 +59,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
 // import acr_net as net
 
@@ -155,9 +155,10 @@ function AcrH2Conn__H2WkStop() { return { tag: "AcrH2Conn__H2WkStop" }; }
 
 /**
  * Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
- * H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
+ * H2SrvWorkerDone reports a clean handler completion (reuse nil after a large body: retire, do not pool the
+ * worker); H2SrvWorkerIdleExit asks to retire an idle worker.
  */
-/** @typedef {{ tag: "AcrH2Conn__H2SrvInFrame", frame: H2frame } | { tag: "AcrH2Conn__H2SrvInErr", code: bigint, detail: string } | { tag: "AcrH2Conn__H2SrvInEof" } | { tag: "AcrH2Conn__H2SrvWriterEv", sid: bigint, kind: bigint } | { tag: "AcrH2Conn__H2SrvCtlAck" } | { tag: "AcrH2Conn__H2SrvWorkerDone", sid: bigint, w: Pid<AcrH2Conn__H2WorkerMsg> } | { tag: "AcrH2Conn__H2SrvWorkerIdleExit", w: Pid<AcrH2Conn__H2WorkerMsg> } | { tag: "AcrH2Conn__H2SrvStopConn" }} AcrH2Conn__H2SrvCoordMsg */
+/** @typedef {{ tag: "AcrH2Conn__H2SrvInFrame", frame: H2frame } | { tag: "AcrH2Conn__H2SrvInErr", code: bigint, detail: string } | { tag: "AcrH2Conn__H2SrvInEof" } | { tag: "AcrH2Conn__H2SrvWriterEv", sid: bigint, kind: bigint } | { tag: "AcrH2Conn__H2SrvCtlAck" } | { tag: "AcrH2Conn__H2SrvWorkerDone", sid: bigint, w: Pid<AcrH2Conn__H2WorkerMsg>, reuse: boolean } | { tag: "AcrH2Conn__H2SrvWorkerIdleExit", w: Pid<AcrH2Conn__H2WorkerMsg> } | { tag: "AcrH2Conn__H2SrvStopConn" }} AcrH2Conn__H2SrvCoordMsg */
 /** @param {H2frame} frame @returns {AcrH2Conn__H2SrvCoordMsg} */
 function AcrH2Conn__H2SrvInFrame(frame) { return { tag: "AcrH2Conn__H2SrvInFrame", frame }; }
 /** @param {bigint} code @param {string} detail @returns {AcrH2Conn__H2SrvCoordMsg} */
@@ -168,8 +169,8 @@ function AcrH2Conn__H2SrvInEof() { return { tag: "AcrH2Conn__H2SrvInEof" }; }
 function AcrH2Conn__H2SrvWriterEv(sid, kind) { return { tag: "AcrH2Conn__H2SrvWriterEv", sid, kind }; }
 /** @returns {AcrH2Conn__H2SrvCoordMsg} */
 function AcrH2Conn__H2SrvCtlAck() { return { tag: "AcrH2Conn__H2SrvCtlAck" }; }
-/** @param {bigint} sid @param {Pid<AcrH2Conn__H2WorkerMsg>} w @returns {AcrH2Conn__H2SrvCoordMsg} */
-function AcrH2Conn__H2SrvWorkerDone(sid, w) { return { tag: "AcrH2Conn__H2SrvWorkerDone", sid, w }; }
+/** @param {bigint} sid @param {Pid<AcrH2Conn__H2WorkerMsg>} w @param {boolean} reuse @returns {AcrH2Conn__H2SrvCoordMsg} */
+function AcrH2Conn__H2SrvWorkerDone(sid, w, reuse) { return { tag: "AcrH2Conn__H2SrvWorkerDone", sid, w, reuse }; }
 /** @param {Pid<AcrH2Conn__H2WorkerMsg>} w @returns {AcrH2Conn__H2SrvCoordMsg} */
 function AcrH2Conn__H2SrvWorkerIdleExit(w) { return { tag: "AcrH2Conn__H2SrvWorkerIdleExit", w }; }
 /** @returns {AcrH2Conn__H2SrvCoordMsg} */
@@ -1011,7 +1012,8 @@ function acr_h2_conn__srvAwaitSlot(ss, ms) {
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH2Conn__H2SrvWorkerDone")) {
         const sid = __xar_m.sid;
         const w = __xar_m.w;
-        return acr_h2_conn__srvAwaitSlot(acr_h2_conn__srvWorkerDone(ss, sid, w), ms);
+        const reuse = __xar_m.reuse;
+        return acr_h2_conn__srvAwaitSlot(acr_h2_conn__srvWorkerDone(ss, sid, w, reuse), ms);
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
@@ -1147,6 +1149,29 @@ function acr_h2_conn__srvPoolCap(ss) {
   return fxMin(32n, acr_h2_conn__h2srvstateMaxStreams(ss));
 }
 
+/**
+ * Largest request or response body (bytes) a job may carry and still return its worker to the pool. An idle
+ * pooled worker keeps its whole heap until it next runs, so a larger body would stay resident for up to its
+ * minute of idleness on each of up to 32 idle workers per connection; such a worker is retired instead.
+ */
+// local
+/** @returns {bigint} */
+function acr_h2_conn__srvReuseMaxBody() {
+  return 65535n;
+}
+
+/**
+ * True when neither the request body nor the response body of a finished job exceeds srv-reuse-max-body,
+ * so its worker may be pooled.
+ */
+/** @param {string} reqBody @param {string} respBody @returns {boolean} */
+function acr_h2_conn__srvSmallJobP(reqBody, respBody) {
+  return (
+    al_bool((al_len(reqBody) <= acr_h2_conn__srvReuseMaxBody())) &&
+    al_bool((al_len(respBody) <= acr_h2_conn__srvReuseMaxBody()))
+  );
+}
+
 /** Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one). */
 /** @param {AcrH2Conn__H2SrvState} ss @returns {(Pid<AcrH2Conn__H2WorkerMsg> | null)} */
 function acr_h2_conn__srvWorkerTake(ss) {
@@ -1220,10 +1245,11 @@ function acr_h2_conn__removePid(xs, p, acc) {
 
 /**
  * A worker finished stream sid cleanly (its response is already queued on the writer): release the
- * handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+ * handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
+ * the job carried a large body (reuse nil).
  */
-/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {Pid<AcrH2Conn__H2WorkerMsg>} w @caps !actors @returns {AcrH2Conn__H2SrvState} */
-function acr_h2_conn__srvWorkerDone(ss, sid, w) {
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {Pid<AcrH2Conn__H2WorkerMsg>} w @param {boolean} reuse @caps !actors @returns {AcrH2Conn__H2SrvState} */
+function acr_h2_conn__srvWorkerDone(ss, sid, w, reuse) {
   const workers = acr_h2_conn__h2srvstateWorkers(ss);
   const st = al_map_get_or(workers, w, 0n);
   if ((!((st === sid) || (st === al_wrap((0n - sid)))))) {
@@ -1236,7 +1262,9 @@ function acr_h2_conn__srvWorkerDone(ss, sid, w) {
       ),
       mapDel(acr_h2_conn__h2srvstateWsid(ss), sid)
     );
-    if (((st === sid) && (al_len(acr_h2_conn__h2srvstateIdle(ss1)) < acr_h2_conn__srvPoolCap(ss1)))) {
+    if ((al_truthy(reuse) &&
+      (st === sid) &&
+      (al_len(acr_h2_conn__h2srvstateIdle(ss1)) < acr_h2_conn__srvPoolCap(ss1)))) {
       send(w, AcrH2Conn__H2WkPooled());
       return acr_h2_conn__h2srvstateWithIdle(
         acr_h2_conn__h2srvstateWithWorkers(ss1, mapPut(workers, w, 0n)),
