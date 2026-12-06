@@ -29,6 +29,14 @@ const { createAlienRpcWasmClient } = await import(pathToFileURL(BRIDGE_PATH).hre
 
 let passed = 0;
 let failed = 0;
+let skipped = 0;
+
+class SkipCheckError extends Error {
+  constructor(reason) {
+    super(reason);
+    this.name = "SkipCheckError";
+  }
+}
 
 async function runCheck(name, fn) {
   try {
@@ -36,6 +44,11 @@ async function runCheck(name, fn) {
     passed++;
     console.log(`[PASS] ${name}`);
   } catch (err) {
+    if (err instanceof SkipCheckError) {
+      skipped++;
+      console.log(`[SKIP] ${name}: ${err.message}`);
+      return;
+    }
     failed++;
     console.error(`[FAIL] ${name}: ${err?.stack || String(err)}`);
   }
@@ -206,35 +219,38 @@ function stopServerClean(child) {
 }
 
 async function runChromiumChecks(baseUrl, port) {
-  const candidates = [process.env.PLAYWRIGHT_PATH].filter(Boolean);
-
-  let pw = null;
-  for (const p of candidates) {
-    if (existsSync(p)) {
-      pw = await import(pathToFileURL(p).href);
-      break;
-    }
-  }
-  if (!pw) {
-    try {
-      pw = await import("playwright");
-    } catch {
-      throw new Error(
-        "Playwright not found. Install into PLAYWRIGHT_PATH or omit --chromium for zero-dep Mode 1."
-      );
-    }
-  }
-  const chromium = pw.chromium || pw.default?.chromium;
-  assert.ok(chromium, "Playwright chromium launcher available");
-
   let browser = null;
-  try {
-    browser = await chromium.launch({ headless: true });
-  } catch (err) {
-    failed++;
-    console.error(`[FAIL] chromium: failed to launch headless Chromium (${err?.message?.split("\n")[0] || err})`);
-    return;
-  }
+  await runCheck("chromium: launch headless Playwright/Chromium", async () => {
+    const candidates = [process.env.PLAYWRIGHT_PATH].filter(Boolean);
+    let pw = null;
+    for (const p of candidates) {
+      if (existsSync(p)) {
+        pw = await import(pathToFileURL(p).href);
+        break;
+      }
+    }
+    if (!pw) {
+      try {
+        pw = await import("playwright");
+      } catch {
+        throw new SkipCheckError("playwright not found");
+      }
+    }
+    const chromium = pw.chromium || pw.default?.chromium;
+    if (!chromium) {
+      throw new SkipCheckError("playwright chromium launcher not found");
+    }
+    try {
+      browser = await chromium.launch({ headless: true });
+    } catch (err) {
+      const msg = err?.message?.split("\n")[0] || String(err);
+      if (/executable doesn't exist|not found|ENOENT/i.test(msg)) {
+        throw new SkipCheckError(`chromium not found (${msg})`);
+      }
+      throw err;
+    }
+  });
+  if (!browser) return;
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -534,6 +550,74 @@ try {
     }
   });
 
+  await runCheck("security: Host rebinding 403, POST Origin 403 / Content-Type 415, SSE evil Origin 403", async () => {
+    // (a) POST /api/items with text/plain -> 415 Unsupported Media Type
+    const ctPlainResp = await fetch(`${baseUrl}/api/items`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ title: "csrf-plain" }),
+    });
+    assert.equal(ctPlainResp.status, 415, "POST /api/items text/plain must be 415");
+
+    // (a) POST /api/items with foreign Origin -> 403 Forbidden (both application/json and text/plain)
+    const evilOrigJsonResp = await fetch(`${baseUrl}/api/items`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ title: "csrf-origin" }),
+    });
+    assert.equal(evilOrigJsonResp.status, 403, "POST /api/items foreign Origin (json) must be 403");
+
+    const evilOrigPlainResp = await fetch(`${baseUrl}/api/items`, {
+      method: "POST",
+      headers: { "content-type": "text/plain", origin: "https://evil.example" },
+      body: JSON.stringify({ title: "csrf-origin-plain" }),
+    });
+    assert.equal(evilOrigPlainResp.status, 403, "POST /api/items foreign Origin (text/plain) must be 403");
+
+    // (a) POST /rpc with foreign Origin -> 403 Forbidden
+    const rpcPayload = wasmCli.encodeI61(1n);
+    const evilOrigRpcResp = await fetch(`${baseUrl}/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-alien-rpc",
+        "x-alien-schema-hash": schemaHash,
+        origin: "https://evil.example",
+      },
+      body: rpcPayload,
+    });
+    assert.equal(evilOrigRpcResp.status, 403, "POST /rpc foreign Origin must be 403");
+
+    // (b) GET /api/items and GET / with Host: evil.example -> 403 Forbidden (blocks DNS rebinding)
+    const badHostApi = await rawHttpExchange(
+      port,
+      "GET /api/items HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+    );
+    assert.ok(
+      badHostApi.startsWith("HTTP/1.1 403 Forbidden"),
+      `GET /api/items Host: evil.example must be 403, got: ${badHostApi.slice(0, 60)}`
+    );
+
+    const badHostIndex = await rawHttpExchange(
+      port,
+      "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+    );
+    assert.ok(
+      badHostIndex.startsWith("HTTP/1.1 403 Forbidden"),
+      `GET / Host: evil.example must be 403, got: ${badHostIndex.slice(0, 60)}`
+    );
+
+    // (c) GET /events with Origin: https://evil.example -> 403 Forbidden
+    const evilSseOrig = await rawHttpExchange(
+      port,
+      `GET /events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: https://evil.example\r\n` +
+        "Accept: text/event-stream\r\nConnection: close\r\n\r\n"
+    );
+    assert.ok(
+      evilSseOrig.startsWith("HTTP/1.1 403 Forbidden"),
+      `GET /events foreign Origin must be 403, got: ${evilSseOrig.slice(0, 60)}`
+    );
+  });
+
   if (USE_CHROMIUM) {
     await runChromiumChecks(baseUrl, port);
   }
@@ -550,5 +634,7 @@ try {
   rmSync(workDir, { recursive: true, force: true });
 }
 
-console.log(`browser_e2e_test: ${passed} passed, ${failed} failed (mode=${USE_CHROMIUM ? "node+chromium" : "node"})`);
+console.log(
+  `browser_e2e_test: ${passed} passed, ${failed} failed, ${skipped} skipped (mode=${USE_CHROMIUM ? "node+chromium" : "node"})`
+);
 process.exit(failed ? 1 : 0);
