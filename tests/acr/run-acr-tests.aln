@@ -718,6 +718,7 @@
                                  "t_r15_acr_conc_send_pin"
                                  "t_r28_acr_idle_reclaim"
                                  "t_r16_acr_madvise_inward"
+                                 "t_w9d_cblk_msg_leak"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
