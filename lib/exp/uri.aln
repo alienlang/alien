@@ -679,7 +679,7 @@
 
   ;; A parsed base reuses its component strings. Boxed structs are not trusted merely because their tag matches.
   (def- (checked-base? a) ((raw a)) -> bool
-    (let ((x (vec-ref (vec 0 raw) 1)))
+    (let ((x (let ((k__ 1)) (vec-ref (vec 0 raw) k__))))
       (and (vecp x) (fx= (len x) 9) (uri-p x)
         (let ((scheme (at x 1)) (user (at x 2)) (host (at x 3)) (port (at x 4))
               (path (at x 5)) (query (at x 6)) (fragment (at x 7)) (digits (at x 8)))
@@ -861,7 +861,7 @@
       (if (stringp ref)
         (resolve-str-str (str raw-base) (str ref))
         (match (uri-parse (str raw-base)) ((res/Ok u) (resolve-against u ref)) ((res/Err e) (res/Err e))))
-      (let ((base (vec-ref (vec 0 raw-base) 1)))
+      (let ((base (let ((k__ 1)) (vec-ref (vec 0 raw-base) k__))))
         (if (checked-base? base) (resolve-against base ref)
           (bad "expected an absolute base URI or parsed reference")))))
 
@@ -1174,7 +1174,7 @@
               ((out !strbuf) (cond ((fx= run 0) out)
                                    ((fx= run 1) (strbuf-push-byte! out (byte s start)))
                                    (t (strbuf-push-slice! out s start end))))
-              (v (vec-ref (vec 0 val) 1)))
+              (v (let ((k__ 1)) (vec-ref (vec 0 val) k__))))
          (cond
            ((stringp v)
             (if (fx< nleft 1) (bad "invalid query pairs or output exceeds 65536 bytes")
@@ -1234,7 +1234,7 @@
 
   ;; Single-pass query encoder: validates pair shapes, NUL bytes, and 65,536-byte cap while emitting into one strbuf.
   (def- (query-encode-1pass a) ((raw-xs a) (mask i64) (form bool) (left i64) (first bool) (out !strbuf)) -> (res/Result str str)
-    (let ((xs (vec-ref (vec 0 raw-xs) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 raw-xs) k__))))
       (cond
         ((null xs) (res/Ok (strbuf-to-str out)))
         ((not (pairp xs)) (bad "invalid query pairs or output exceeds 65536 bytes"))
@@ -1641,7 +1641,7 @@
   (def- (list-var a) ((raw-xs a) (name str) (before str) (sep str) (named bool) (eq-empty bool) (mode i64)
                      (explode bool) (head bool) (left i64) (rev (list str)) (emit bool) (fuel i64))
     -> (values i64 (list str) bool i64)
-    (let ((xs (vec-ref (vec 0 raw-xs) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 raw-xs) k__))))
       (cond
         ((fx< left 0) (values -1 rev head fuel))
         ((null xs) (values left rev head fuel))
@@ -1687,7 +1687,7 @@
   (def- (template-var a) ((raw-value a) (name str) (mod i64) (before str) (sep str) (named bool) (eq-empty bool)
                          (mode i64) (first bool) (left i64) (rev (list str)) (emit bool) (fuel i64))
     -> (values i64 (list str) bool i64)
-    (let ((value (vec-ref (vec 0 raw-value) 1)) (prefix (if first before sep)))
+    (let ((value (let ((k__ 1)) (vec-ref (vec 0 raw-value) k__))) (prefix (if first before sep)))
       (cond ((null value) (values left rev first fuel))
             ((stringp value) (scalar-var value name mod prefix named eq-empty mode left rev emit fuel))
             (t (bind ((rest i64) (out (list str)) (empty bool) (next i64))
@@ -1701,14 +1701,14 @@
 
   ;; Even a forged spec must pass safe integer comparisons before narrowing to a fixnum.
   (def- (template-mod a) ((raw a)) -> i64
-    (let ((x (vec-ref (vec 0 raw) 1)))
+    (let ((x (let ((k__ 1)) (vec-ref (vec 0 raw) k__))))
       (cond ((eq x 0) 0) ((eq x -1) -1) ((and (numberp x) (>= x 1) (<= x 9999)) (int x)) (t -2))))
 
   ;; Validate raw pair fields during preflight and carry the remaining work across expressions.
   (def- (template-expression a v) ((raw-xs a) (env (map str v)) (before str) (sep str) (named bool) (eq-empty bool)
                                     (mode i64) (first bool) (left i64) (rev (list str)) (emit bool) (fuel i64))
     -> (values i64 (list str) i64)
-    (let ((xs (vec-ref (vec 0 raw-xs) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 raw-xs) k__))))
       (cond ((fx< left 0) (values -1 rev fuel))
             ((null xs) (values left rev fuel))
             ((or (fx<= fuel 0) (not (pairp xs)) (not (pairp (car xs)))) (values -1 rev fuel))
@@ -1731,7 +1731,7 @@
   ;; Preflight or replay a program with a shared 65,536-visit budget to bound repeated composites.
   (def- (template-walk a v) ((raw-xs a) (env (map str v)) (left i64) (rev (list str)) (emit bool) (fuel i64))
     -> (values i64 (list str) i64)
-    (let ((xs (vec-ref (vec 0 raw-xs) 1)))
+    (let ((xs (let ((k__ 1)) (vec-ref (vec 0 raw-xs) k__))))
       (cond ((fx< left 0) (values -1 rev fuel))
             ((null xs) (values left rev fuel))
             ((or (fx<= fuel 0) (not (pairp xs))) (values -1 rev fuel))
@@ -1749,7 +1749,7 @@
 
   ;; Expand strings, lists, and maps from a parsed program only after measuring the entire encoded result.
   (def (uri-template-expand a b) ((raw-template a) (raw-bindings b)) -> (res/Result str str)
-    (let ((template (vec-ref (vec 0 raw-template) 1)) (bindings (vec-ref (vec 0 raw-bindings) 1)))
+    (let ((template (let ((k__ 1)) (vec-ref (vec 0 raw-template) k__))) (bindings (let ((k__ 1)) (vec-ref (vec 0 raw-bindings) k__))))
       (if (not (and (uri-template-p template) (mapp bindings))) (bad "expected a parsed template and a bindings map")
         (let ((parts (at template 1)))
           (bind ((left i64) (_skip (list str)) (_fuel i64)) (template-walk parts bindings 65536 nil nil 65536)
