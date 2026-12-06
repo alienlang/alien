@@ -144,9 +144,17 @@
                 ((has (cur-pre c) i) (r/Ok (cons (get-or (cur-pre c) i (m/empty-buf)) c2)))
                 (t (inflate b (make-job (body-src b) pos n (m/rbheader-codec h)) c2)))))))
 
-  ;; The validity buffer: resolved only when the node has nulls (it is then size-checked), skipped otherwise.
+  ;; The validity buffer: always checks the Buffer descriptor bounds and alignment; resolves and decompresses its
+  ;; bytes only when the node has nulls, skipping payload reads otherwise.
   (def- take-validity ((b Body) (c Cur) (nulls i64)) -> (r/Result (pair m/Buf Cur) str)
-    (if (fx= nulls 0) (r/Ok (cons (m/empty-buf) (skip c 0 1))) (take-buffer b c)))
+    (if (fx> nulls 0)
+      (take-buffer b c)
+      (let ((h (body-hdr b)) (i (cur-buf c)))
+        (if (fx>= i (m/rbheader-buffer-count h)) (r/Err "arrow: missing buffer")
+          (let* ((bf (m/buffer-at h i)) (off (car bf)) (n (cdr bf)))
+            (cond ((or (fx< off 0) (fx< n 0) (fx> off (body-size b)) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
+                  ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
+                  (t (r/Ok (cons (m/empty-buf) (skip c 0 1))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Validation
@@ -249,7 +257,7 @@
     (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (d (m/array-dict a)))
       (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
             ((not (and (buf-ok? (m/array-validity a)) (buf-ok? (m/array-b1 a)) (buf-ok? (m/array-b2 a)))) (r/Err "arrow: buffer view out of range"))
-            ((and (fx> nulls 0) (not (match (m/array-type a) ((m/TNull) t) (_ nil)))
+            ((and (fx> nulls 0) (not (and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))))
                   (fx< (m/buf-len (m/array-validity a)) (fxshr (fx+ n 7) 3)))
              (r/Err "arrow: validity bitmap too short"))
             ((not (null d)) (check-indices a d))

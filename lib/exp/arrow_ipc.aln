@@ -65,8 +65,9 @@
       (match fr
         ((rd/EndOfStream _n) (r/Err "arrow: stream has no schema message"))
         ((rd/Framed msg _b next)
-         (if (not (fx= (m/message-kind msg) 1)) (r/Err "arrow: stream does not start with a schema message")
-           (ok-let ((sc (m/parse-schema (m/message-header msg) lim))) (r/Ok (cons sc next))))))))
+         (cond ((not (fx= (m/message-kind msg) 1)) (r/Err "arrow: stream does not start with a schema message"))
+               ((not (fx= (m/message-body msg) 0)) (r/Err "arrow: schema message must have zero body length"))
+               (t (ok-let ((sc (m/parse-schema (m/message-header msg) lim))) (r/Ok (cons sc next)))))))))
 
   ;; Opens a stream under explicit limits, reading only its schema.
   (def stream-open-limited ((s str) (lim m/Limits)) -> (r/Result Stream str)
@@ -310,9 +311,9 @@
     (if (fx= i (file-batch-count f)) (r/Ok (reverse acc))
       (ok-let ((l (locate f i)) (js (loc-jobs f l sel))) (plan-all f (fx+ i 1) sel (cons (cons l js) acc)))))
 
-  ;; All jobs of planned batches, in order.
-  (def- plan-jobs ((ps (list (pair Loc (list (pair i64 rd/Job))))) (acc (list (list (pair i64 rd/Job))))) -> (list (pair i64 rd/Job))
-    (if (null ps) (apply append (reverse acc)) (plan-jobs (cdr ps) (cons (cdr (car ps)) acc))))
+  ;; All jobs of planned batches, in order, collected in linear time and O(1) stack.
+  (def- plan-jobs ((ps (list (pair Loc (list (pair i64 rd/Job))))) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
+    (if (null ps) (reverse acc) (plan-jobs (cdr ps) (rev-onto (cdr (car ps)) acc))))
 
   ;; Loads planned batches in order from the shared decompression results (from index k on).
   (def- load-all ((f File) (ps (list (pair Loc (list (pair i64 rd/Job))))) (sel (vec i64)) (rs (vec (r/Result m/Buf str))) (k i64)
@@ -339,13 +340,13 @@
   ;; Accessors (entries out of range or null read as zero values)
   ;; ---------------------------------------------------------------------------
 
-  ;; True when entry i is in range and not null (Null arrays have no valid entries; for dictionary-encoded arrays
-  ;; this is the validity of the index).
+  ;; True when entry i is in range and not null (plain Null arrays have no valid entries; for dictionary-encoded
+  ;; arrays this is the validity of the index).
   (def valid? ((a m/Array) (i i64)) -> bool
     (and (fx>= i 0) (fx< i (m/array-length a))
-         (match (m/array-type a)
-           ((m/TNull) nil)
-           (_ (or (fx= (m/array-nulls a) 0) (rd/bit-set? (m/array-validity a) i))))))
+         (if (and (null (m/array-dict a)) (match (m/array-type a) ((m/TNull) t) (_ nil)))
+           nil
+           (or (fx= (m/array-nulls a) 0) (rd/bit-set? (m/array-validity a) i)))))
 
   ;; Number of null entries.
   (def null-count ((a m/Array)) -> i64 (m/array-nulls a))

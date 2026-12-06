@@ -38,14 +38,15 @@
   ;; Unsigned 16-bit value at p (caller checked the extent).
   (def- u16-at ((s str) (p i64)) -> i64 (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
 
-  ;; Validates the table whose soffset sits at pos: vtable header, vtable extent and inline extent.
+  ;; Validates the table whose soffset sits at pos: aligned table and vtable headers, non-overlapping extents.
   (def table-at ((s str) (lo i64) (hi i64) (pos i64)) -> (r/Result Table str)
-    (if (or (fx< pos lo) (fx> pos (fx- hi 4))) (r/Err "fb: table offset out of bounds")
+    (if (or (fx< pos lo) (fx> pos (fx- hi 4)) (not (fx= (fxand (fx- pos lo) 3) 0))) (r/Err "fb: table offset out of bounds")
       (let ((vt (fx- pos (s32-at s pos))))
-        (if (or (fx< vt lo) (fx> vt (fx- hi 4))) (r/Err "fb: vtable offset out of bounds")
+        (if (or (fx< vt lo) (fx> vt (fx- hi 4)) (not (fx= (fxand (fx- vt lo) 1) 0))) (r/Err "fb: vtable offset out of bounds")
           (let ((vtlen (u16-at s vt)) (tlen (u16-at s (fx+ vt 2))))
             (cond ((or (fx< vtlen 4) (fx= (fxand vtlen 1) 1) (fx> vtlen (fx- hi vt))) (r/Err "fb: invalid vtable size"))
                   ((or (fx< tlen 4) (fx> tlen (fx- hi pos))) (r/Err "fb: invalid table size"))
+                  ((and (fx< vt (fx+ pos tlen)) (fx< pos (fx+ vt vtlen))) (r/Err "fb: vtable overlaps table"))
                   (t (r/Ok (make-table s lo hi pos vt vtlen tlen)))))))))
 
   ;; Reads the root table of the buffer occupying [lo, hi) of s (the window is checked against the string first).
@@ -53,7 +54,7 @@
     (cond ((or (fx< lo 0) (fx> hi (len s)) (fx> lo hi)) (r/Err "fb: invalid buffer window"))
           ((fx< (fx- hi lo) 8) (r/Err "fb: buffer too small"))
           (t (let ((off (bytes-u32-at s lo)))
-               (if (fx> off (fx- hi lo)) (r/Err "fb: root offset out of bounds") (table-at s lo hi (fx+ lo off)))))))
+               (if (or (fx< off 4) (fx> off (fx- hi lo))) (r/Err "fb: root offset out of bounds") (table-at s lo hi (fx+ lo off)))))))
 
   ;; Number of slots the table's vtable describes.
   (def slot-count ((t0 Table)) -> i64 (fxshr (fx- (table-vtlen t0) 4) 1))
@@ -65,16 +66,18 @@
   ;; True when slot id is present.
   (def has? ((t0 Table) (id i64)) -> bool (fx> (slot-off t0 id) 0))
 
-  ;; Absolute position of a present field of width bytes, 0 when absent, -1 when it leaves the inline data.
-  (def- field-at ((t0 Table) (id i64) (width i64)) -> i64
+  ;; Absolute position of a present field of width bytes with alignment align (1, 2, 4 or 8), 0 when absent, -1 when
+  ;; out of bounds or misaligned relative to the buffer window start.
+  (def- field-at-aligned ((t0 Table) (id i64) (width i64) (align i64)) -> i64
     (let ((off (slot-off t0 id)))
       (cond ((fx= off 0) 0)
             ((or (fx< off 4) (fx> off (fx- (table-tlen t0) width))) -1)
-            (t (fx+ (table-pos t0) off)))))
+            (t (let ((p (fx+ (table-pos t0) off)))
+                 (if (fx= (fxand (fx- p (table-lo t0)) (fx- align 1)) 0) p -1))))))
 
   ;; Unsigned little-endian scalar of width 1, 2 or 4 bytes, or default when absent.
   (def- get-small ((t0 Table) (id i64) (width i64) (default i64)) -> (r/Result i64 str)
-    (let ((p (field-at t0 id width)) (s (table-src t0)))
+    (let ((p (field-at-aligned t0 id width width)) (s (table-src t0)))
       (cond ((fx= p 0) (r/Ok default))
             ((fx< p 0) (r/Err "fb: scalar field out of bounds"))
             ((fx= width 1) (r/Ok (byte s p)))
@@ -101,30 +104,30 @@
 
   ;; A signed 64-bit field as an exact integer.
   (def get-i64 ((t0 Table) (id i64) (default int)) -> (r/Result int str)
-    (let ((p (field-at t0 id 8)))
+    (let ((p (field-at-aligned t0 id 8 8)))
       (cond ((fx= p 0) (r/Ok default)) ((fx< p 0) (r/Err "fb: scalar field out of bounds"))
             (t (r/Ok (bytes-i64-at (table-src t0) p))))))
 
   ;; An unsigned 64-bit field as an exact integer.
   (def get-u64 ((t0 Table) (id i64) (default int)) -> (r/Result int str)
-    (let ((p (field-at t0 id 8)))
+    (let ((p (field-at-aligned t0 id 8 8)))
       (cond ((fx= p 0) (r/Ok default)) ((fx< p 0) (r/Err "fb: scalar field out of bounds"))
             (t (r/Ok (bytes-u64-at (table-src t0) p))))))
 
   ;; Position of an inline struct field of size bytes, or -1 when absent.
   (def get-struct ((t0 Table) (id i64) (size i64)) -> (r/Result i64 str)
     (if (fx< size 0) (r/Err "fb: invalid struct size")
-      (let ((p (field-at t0 id size)))
+      (let ((p (field-at-aligned t0 id size 1)))
         (cond ((fx= p 0) (r/Ok -1)) ((fx< p 0) (r/Err "fb: struct field out of bounds")) (t (r/Ok p))))))
 
   ;; Follows the uoffset stored at p (p + 4 inside the window); returns the target or -1 when it leaves the window.
   (def- follow ((s str) (lo i64) (hi i64) (p i64)) -> i64
     (let ((off (bytes-u32-at s p)))
-      (if (or (fx= off 0) (fx>= off (fx- hi p))) -1 (fx+ p off))))
+      (if (or (fx< off 4) (fx>= off (fx- hi p))) -1 (fx+ p off))))
 
   ;; Target of a present reference slot, 0 when absent, -1 when the slot or its target is out of bounds.
   (def- ref-at ((t0 Table) (id i64)) -> i64
-    (let ((p (field-at t0 id 4)))
+    (let ((p (field-at-aligned t0 id 4 4)))
       (if (fx<= p 0) p (follow (table-src t0) (table-lo t0) (table-hi t0) p))))
 
   ;; A sub-table, nil when absent.
@@ -133,17 +136,18 @@
       (cond ((fx= p 0) (r/Ok nil)) ((fx< p 0) (r/Err "fb: table reference out of bounds"))
             (t (ok-let ((x (table-at (table-src t0) (table-lo t0) (table-hi t0) p))) (r/Ok x))))))
 
-  ;; Validates a vector header at p for elements of width bytes.
+  ;; Validates a vector header at p for elements of positive width bytes.
   (def- vector-at ((s str) (lo i64) (hi i64) (p i64) (width i64)) -> (r/Result Span str)
-    (if (or (fx< p lo) (fx> p (fx- hi 4))) (r/Err "fb: vector offset out of bounds")
-      (let ((n (bytes-u32-at s p)) (room (fx- (fx- hi p) 4)))
-        (if (fx> n (if (fx= width 0) room (fx/ room width))) (r/Err "fb: vector length out of bounds")
-          (r/Ok (make-span s lo hi (fx+ p 4) n width))))))
+    (cond ((fx<= width 0) (r/Err "fb: invalid vector element width"))
+          ((or (fx< p lo) (fx> p (fx- hi 4)) (not (fx= (fxand (fx- p lo) 3) 0))) (r/Err "fb: vector offset out of bounds"))
+          (t (let ((n (bytes-u32-at s p)) (room (fx- (fx- hi p) 4)))
+               (if (fx> n (fx/ room width)) (r/Err "fb: vector length out of bounds")
+                 (r/Ok (make-span s lo hi (fx+ p 4) n width)))))))
 
-  ;; Reads a string body at p, checking its length and terminating NUL byte against the window and its length
-  ;; against cap before copying it.
-  (def- string-at ((s str) (hi i64) (p i64) (cap i64)) -> (r/Result str str)
-    (if (fx> p (fx- hi 4)) (r/Err "fb: string offset out of bounds")
+  ;; Reads a string body at p, checking alignment, its length and terminating NUL byte against the window and its
+  ;; length against cap before copying it.
+  (def- string-at ((s str) (lo i64) (hi i64) (p i64) (cap i64)) -> (r/Result str str)
+    (if (or (fx< p lo) (fx> p (fx- hi 4)) (not (fx= (fxand (fx- p lo) 3) 0))) (r/Err "fb: string offset out of bounds")
       (let ((n (bytes-u32-at s p)))
         (cond ((fx>= n (fx- (fx- hi p) 4)) (r/Err "fb: string length out of bounds"))
               ((fx> n cap) (r/Err "fb: string exceeds the byte budget"))
@@ -154,17 +158,18 @@
   (def get-string-capped ((t0 Table) (id i64) (cap i64)) -> (r/Result (? str) str)
     (let ((p (ref-at t0 id)))
       (cond ((fx= p 0) (r/Ok nil)) ((fx< p 0) (r/Err "fb: string reference out of bounds"))
-            (t (ok-let ((x (string-at (table-src t0) (table-hi t0) p (if (fx> cap 67108864) 67108864 cap)))) (r/Ok x))))))
+            (t (ok-let ((x (string-at (table-src t0) (table-lo t0) (table-hi t0) p (if (fx> cap 67108864) 67108864 cap)))) (r/Ok x))))))
 
   ;; A string field (at most the 64 MiB string limit), nil when absent.
   (def get-string ((t0 Table) (id i64)) -> (r/Result (? str) str) (get-string-capped t0 id 67108864))
 
-  ;; A vector field of width-byte elements; an absent vector reads as an empty one (has? tells them apart).
+  ;; A vector field of positive width-byte elements; an absent vector reads as an empty one (has? tells them apart).
   (def get-vector ((t0 Table) (id i64) (width i64)) -> (r/Result Span str)
-    (let ((p (ref-at t0 id)))
-      (cond ((fx= p 0) (r/Ok (make-span (table-src t0) (table-lo t0) (table-hi t0) (table-lo t0) 0 width)))
-            ((fx< p 0) (r/Err "fb: vector reference out of bounds"))
-            (t (vector-at (table-src t0) (table-lo t0) (table-hi t0) p width)))))
+    (if (fx<= width 0) (r/Err "fb: invalid vector element width")
+      (let ((p (ref-at t0 id)))
+        (cond ((fx= p 0) (r/Ok (make-span (table-src t0) (table-lo t0) (table-hi t0) (table-lo t0) 0 width)))
+              ((fx< p 0) (r/Err "fb: vector reference out of bounds"))
+              (t (vector-at (table-src t0) (table-lo t0) (table-hi t0) p width))))))
 
   ;; A union stored as a type byte in slot id and its value table in slot id + 1: (type . table), table nil for NONE.
   (def get-union ((t0 Table) (id i64)) -> (r/Result (pair i64 (? Table)) str)
@@ -186,7 +191,7 @@
   (def vec-string ((v Span) (i i64)) -> (r/Result str str)
     (if (or (fx< i 0) (fx>= i (span-count v)) (not (fx= (span-width v) 4))) (r/Err "fb: vector index out of range")
       (let ((p (follow (span-src v) (span-lo v) (span-hi v) (vec-at v i))))
-        (if (fx< p 0) (r/Err "fb: string reference out of bounds") (string-at (span-src v) (span-hi v) p 67108864)))))
+        (if (fx< p 0) (r/Err "fb: string reference out of bounds") (string-at (span-src v) (span-lo v) (span-hi v) p 67108864)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Builder
@@ -265,13 +270,15 @@
   ;; Padding that makes (size + extra) a multiple of align (a power of two).
   (def- pad-for ((size i64) (extra i64) (align i64)) -> i64 (fxand (fx- 0 (fx+ size extra)) (fx- align 1)))
 
-  ;; Places bytes (preceded by nothing) so that their start is aligned; returns the new output. A chunk past the
-  ;; 64 MiB string limit records an error instead of being built.
+  ;; Places bytes (preceded by nothing) so that their start is aligned; returns the new output. Short-circuits on
+  ;; an existing error and refuses output that would push total size past the 64 MiB string limit.
   (def- emit ((o Out) (bytes str) (align i64)) -> Out
-    (let ((pad (pad-for (out-size o) (len bytes) align)))
-      (if (fx> (len bytes) (fx- 67108864 pad)) (fail o "fb: object exceeds the 64 MiB string limit")
-        (make-out (cons (if (fx= pad 0) bytes (cat bytes (zeros pad))) (out-chunks o)) (fx+ (out-size o) (fx+ pad (len bytes)))
-                  (out-err o)))))
+    (if (not (equal (out-err o) "")) o
+      (let ((pad (pad-for (out-size o) (len bytes) align)))
+        (if (or (fx> (len bytes) (fx- 67108864 pad)) (fx> (fx+ pad (len bytes)) (fx- 67108864 (out-size o))))
+          (fail o "fb: buffer exceeds the 64 MiB string limit")
+          (make-out (cons (if (fx= pad 0) bytes (cat bytes (zeros pad))) (out-chunks o)) (fx+ (out-size o) (fx+ pad (len bytes)))
+                    (out-err o))))))
 
   ;; True for the alignments the builder lays out (1, 2, 4 and 8 bytes).
   (def- align-ok? ((a i64)) -> bool (or (fx= a 1) (fx= a 2) (fx= a 4) (fx= a 8)))
@@ -381,22 +388,28 @@
            (sorted (append (of-align xs 8 nil) (append (of-align xs 4 nil) (append (of-align xs 2 nil) (of-align xs 1 nil)))))
            (lay (layout sorted 4 nil)) (ls (cdr lay)) (tlen (car lay)) (talign (max-align ls 4)) (n (slot-span ls 0))
            (vtlen (fx+ 4 (fx* 2 n))) (pad (pad-for (out-size o) tlen talign)) (tpos (fx+ (out-size o) (fx+ pad tlen))))
-      (cond ((not (ids-ok? ls (map))) (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
-            ((not (aligns-ok? ls)) (cons (fail o "fb: field alignment must be 1, 2, 4 or 8") (out-size o)))
-            ((or (not (fx= (len sorted) (len slots))) (fx> tlen 65535)) (cons (fail o "fb: invalid table layout") (out-size o)))
+      (cond ((not (equal (out-err o) "")) (cons o (out-size o)))
+            ((not (fx= (len sorted) (len slots))) (cons (fail o "fb: field alignment must be 1, 2, 4 or 8") (out-size o)))
+            ((not (ids-ok? ls (map))) (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
+            ((or (not (aligns-ok? ls)) (fx> tlen 65535)) (cons (fail o "fb: invalid table layout") (out-size o)))
             (t (let* ((tb (table-bytes ls 4 tpos (list (bytes-u32 vtlen))))
-                      (o1 (emit o tb talign))
-                      (vt (cat (sub (bytes-u32 vtlen) 0 2) (sub (bytes-u32 tlen) 0 2) (vt-entries ls 0 n nil))))
-                 (cons (make-out (cons vt (out-chunks o1)) (fx+ (out-size o1) vtlen) (out-err o1)) tpos))))))
+                      (o1 (emit o tb talign)))
+                 (cond ((not (equal (out-err o1) "")) (cons o1 (out-size o1)))
+                       ((fx> vtlen (fx- 67108864 (out-size o1))) (cons (fail o1 "fb: buffer exceeds the 64 MiB string limit") (out-size o1)))
+                       (t (let ((vt (cat (sub (bytes-u32 vtlen) 0 2) (sub (bytes-u32 tlen) 0 2) (vt-entries ls 0 n nil))))
+                            (cons (make-out (cons vt (out-chunks o1)) (fx+ (out-size o1) vtlen) (out-err o1)) tpos)))))))))
 
-  ;; Serializes a root table into a buffer whose size is a multiple of 8, refusing output above limit bytes (and
-  ;; above the 64 MiB string limit whatever the limit).
+  ;; Serializes a root table into a buffer whose size is a multiple of 8, refusing non-table roots and output above
+  ;; limit bytes (and above the 64 MiB string limit whatever the limit).
   (def finish-limit ((root-obj Fb) (limit i64)) -> (r/Result str str)
-    (let* ((p (place (make-out nil 0 "") root-obj)) (o (car p)) (pad (pad-for (out-size o) 4 8))
-           (total (fx+ (out-size o) (fx+ pad 4))) (cap (if (fx< limit 67108864) limit 67108864)))
-      (cond ((not (equal (out-err o) "")) (r/Err (out-err o)))
-            ((fx> total cap) (r/Err "fb: buffer exceeds the size limit"))
-            (t (r/Ok (bytes-concat (cons (cat (bytes-u32 (fx- total (cdr p))) (zeros pad)) (out-chunks o))))))))
+    (match root-obj
+      ((FbTable _)
+       (let* ((p (place (make-out nil 0 "") root-obj)) (o (car p)) (pad (pad-for (out-size o) 4 8))
+              (total (fx+ (out-size o) (fx+ pad 4))) (cap (if (fx< limit 67108864) limit 67108864)))
+         (cond ((not (equal (out-err o) "")) (r/Err (out-err o)))
+               ((fx> total cap) (r/Err "fb: buffer exceeds the size limit"))
+               (t (r/Ok (bytes-concat (cons (cat (bytes-u32 (fx- total (cdr p))) (zeros pad)) (out-chunks o))))))))
+      (_ (r/Err "fb: root object must be a table"))))
 
   ;; Serializes a root table under the 64 MiB string limit.
   (def finish ((root-obj Fb)) -> (r/Result str str) (finish-limit root-obj 67108864)))
