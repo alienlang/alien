@@ -650,7 +650,7 @@ export function xanVcEvalVecCtorBrs(brs: unknown, mode: unknown, targetK: unknow
       return xanLetOk(
         (_tc(xanVcCheckArgKinds(aks, eks, sym("tuple"))))(s1(xanVcProveTupleSlotRanges(aids, aks, eks, st))),
         (() => {
-          const ar = xanStApp(s1, "tuple", sym("tuple"), aids, targetK);
+          const ar = xanStApp(xanT12AddUtdFacts(s1, aids, aks), "tuple", sym("tuple"), aids, targetK);
           const tid = head(ar);
           const s2 = xanStAssumeTupleLen(tail(ar), tid, targetK);
           const rk = (al_truthy(xanAnyUtdP(aks)) ? xanUtdKind(targetK) : targetK);
@@ -662,7 +662,7 @@ export function xanVcEvalVecCtorBrs(brs: unknown, mode: unknown, targetK: unknow
       return xanLetOk(
         (s1(xanVcCheckVecHomogElems(aids, aks, ek, st)))(),
         (() => {
-          const ar = xanStApp(s1, "vec", sym("vec"), aids, targetK);
+          const ar = xanStApp(xanT12AddUtdFacts(s1, aids, aks), "vec", sym("vec"), aids, targetK);
           return xanVcEvalVecCtorBrs(tail(brs), mode, targetK, cons([head(ar), targetK, xanStAssumeVlen(tail(ar), head(ar), n)], acc));
         })()
       );
@@ -679,7 +679,7 @@ export function xanVcEvalVecCtorBrs(brs: unknown, mode: unknown, targetK: unknow
           return xanLetOk(
             (s1(xanVcProveTupleSlotRanges(aids, aks, eks, st)))(),
             (() => {
-              const ar = xanStApp(s1, "tuple", sym("tuple"), aids, tupK);
+              const ar = xanStApp(xanT12AddUtdFacts(s1, aids, aks), "tuple", sym("tuple"), aids, tupK);
               const tid = head(ar);
               const s2 = xanStAssumeTupleLen(tail(ar), tid, tupK);
               const rk = (al_truthy(hasUtd) ? xanUtdKind(tupK) : tupK);
@@ -707,10 +707,14 @@ export function xanVcEvalVecCtor(args: unknown, env: unknown, st: unknown, genv:
       );
     }
   } else if ((pairp(innerEk) && al_eq(head(innerEk), sym("vec")))) {
-    return xanLetOk(
-      (ar(xanVcEvalArgsTyped(args, xanRepeatKind(alen, tail(innerEk), null), env, st, genv)))(),
-      xanVcEvalVecCtorBrs(ar, sym("pvec-typed"), innerEk, null)
-    );
+    if (al_truthy(xanT18RefContainerKindP(innerEk))) {
+      return xanT18EvalVecCtorRef(args, env, st, genv, innerEk);
+    } else {
+      return xanLetOk(
+        (ar(xanVcEvalArgsTyped(args, xanRepeatKind(alen, tail(innerEk), null), env, st, genv)))(),
+        xanVcEvalVecCtorBrs(ar, sym("pvec-typed"), innerEk, null)
+      );
+    }
   } else if ((al_eq(innerEk, sym("vec")) || (alen === 0n))) {
     return xanLetOk(
       (ar(xanVcEvalArgs(args, env, st, genv)))(),
@@ -1405,7 +1409,11 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
     const s2 = xanStAddEqInt(tail(lr), xanLinAdd(xanLinVar(head(lr)), xanLinConst((0n - al_len(expr)))));
     return cons(true, [[head(ar), sym("str"), s2]]);
   } else if (vecp(expr)) {
-    return xanVcEvalVecLitTyped(st, xanVecToList(expr), expK);
+    if ((pairp(expK) && al_eq(head(expK), sym("vec")) && al_truthy(xanT18RefContainerKindP(expK)))) {
+      return xanT18EvalVecLitRef(st, xanVecToList(expr), expK, genv);
+    } else {
+      return xanVcEvalVecLitTyped(st, xanVecToList(expr), expK);
+    }
   } else if (symbolp(expr)) {
     if (env.has(expr)) {
       const bk = (env.get(expr) ?? null);
@@ -1509,7 +1517,11 @@ export function xanVcEvalApp(hd: unknown, args: unknown, alen: unknown, expr: un
       return cons(null, "Unsupported quoted literal in verified contract");
     }
   } else if (al_eq(hd, sym("__xa_vec_lit"))) {
-    return xanVcEvalVecLitTyped(st, args, expK);
+    if ((pairp(expK) && al_eq(head(expK), sym("vec")) && al_truthy(xanT18RefContainerKindP(expK)))) {
+      return xanT18EvalVecLitRef(st, args, expK, genv);
+    } else {
+      return xanVcEvalVecLitTyped(st, args, expK);
+    }
   } else if (al_eq(hd, sym("and"))) {
     return xanVcEvalAnd(args, env, st, genv, expK);
   } else if (al_eq(hd, sym("or"))) {
@@ -1640,11 +1652,11 @@ export function xanVcEvalAppB(hd: unknown, args: unknown, alen: unknown, expr: u
     return xanVcEvalProgn(args, env, st, genv, expK);
   } else if ((al_eq(hd, sym("cons")) && (alen === 2n))) {
     const isPair = (pairp(expK) && al_eq(head(expK), sym("pair")));
-    const headEk = (al_truthy(isPair) ? head(tail(expK)) : ((pairp(expK) && al_eq(head(expK), sym("list"))) ? tail(expK) : null));
+    const headEk = (al_truthy(isPair) ? head(tail(expK)) : ((pairp(expK) && al_eq(head(expK), sym("list"))) ? (al_truthy(xanT12RefKP(tail(expK))) ? xanT12RefKBase(tail(expK)) : tail(expK)) : null));
     const tailEk = (al_truthy(isPair) ? tail(tail(expK)) : (((!(expK === null)) && al_truthy(xanListKindP(expK))) ? expK : sym("empty-list")));
     return xanLetOk(
       (ar(xanVcEvalArgsTyped(args, [headEk, tailEk], env, st, genv)))(),
-      xanVcEvalConsBrs(ar, expK, null)
+      xanT18EvalConsBrs(ar, expK, genv, null)
     );
   } else if (al_eq(hd, sym("list"))) {
     if ((args === null)) {
@@ -1679,10 +1691,32 @@ export function xanVcEvalAppB(hd: unknown, args: unknown, alen: unknown, expr: u
     al_eq(hd, sym("i32-vec-sum")) ||
     al_eq(hd, sym("u8-vec-sum")) ||
     al_eq(hd, sym("vec-len")) ||
-    al_eq(hd, sym("vec-ref")) ||
     al_eq(hd, sym("len")) ||
     al_eq(hd, sym("length")))) {
     return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalVecOp(hd, ar, null));
+  } else if ((al_eq(hd, sym("vec-ref")) ||
+    al_eq(hd, sym("at")) ||
+    al_eq(hd, sym("vec-make")) ||
+    al_eq(hd, sym("vec-set")) ||
+    al_eq(hd, sym("car")) ||
+    al_eq(hd, sym("cdr")) ||
+    al_eq(hd, sym("nth")) ||
+    al_eq(hd, sym("pvec-empty")) ||
+    al_eq(hd, sym("pvec-len")) ||
+    al_eq(hd, sym("pvec-ref")) ||
+    al_eq(hd, sym("pvec-set")) ||
+    al_eq(hd, sym("pvec-push")) ||
+    al_eq(hd, sym("make-map")) ||
+    al_eq(hd, sym("map")) ||
+    al_eq(hd, sym("has")) ||
+    al_eq(hd, sym("map-has")) ||
+    al_eq(hd, sym("get")) ||
+    al_eq(hd, sym("map-get")) ||
+    al_eq(hd, sym("put")) ||
+    al_eq(hd, sym("map-put")) ||
+    al_eq(hd, sym("del")) ||
+    al_eq(hd, sym("map-del")))) {
+    return xanT18EvalOp(hd, args, alen, env, st, genv, expK);
   } else if (((al_eq(hd, sym("has")) || al_eq(hd, sym("map-has"))) && (alen === 2n))) {
     return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcMapMembership(ar, null));
   } else if ((al_eq(hd, sym("map-get-or")) ||
@@ -1691,12 +1725,12 @@ export function xanVcEvalAppB(hd: unknown, args: unknown, alen: unknown, expr: u
     al_eq(hd, sym("pvec-get-or")))) {
     return xanLetOk(
       (ar(xanVcEvalArgsTyped(args, [null, null, expK], env, st, genv)))(),
-      xanVcEvalSafeStdlib(hd, ar, null)
+      xanT18EvalGetOrRef(hd, ar, genv, null)
     );
   } else if (al_eq(hd, sym("list-head-or"))) {
     return xanLetOk(
       (ar(xanVcEvalArgsTyped(args, [sym("empty-list"), expK], env, st, genv)))(),
-      xanVcEvalSafeStdlib(hd, ar, null)
+      xanT18EvalGetOrRef(hd, ar, genv, null)
     );
   } else if (al_eq(hd, sym("try-parse-lisp"))) {
     return xanLetOk((ar(xanVcEvalArgs(args, env, st, genv)))(), xanVcEvalSafeStdlib(hd, ar, null));
@@ -2303,7 +2337,11 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
     const srec = al_at(sinfo, 2n);
     const tps = al_at(srec, 0n);
     const fspecs = al_at(srec, 1n);
-    const isRaw = xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv));
+    const isRaw = (
+      (!(al_truthy(stringEqAt(stringDowncase(al_str(sn)), 0n, xanT15RecPfx()))))
+        ? xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv))
+        : null
+    );
     const intLo = (al_truthy(isRaw) ? xanI64RawMin() : xanFxMin());
     const intHi = (al_truthy(isRaw) ? xanI64RawMax() : xanFxMax());
     if (al_truthy(xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), new Map()))) {
@@ -2444,7 +2482,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
                     pairp(al_at(sd, 1n)) &&
                     al_eq(head(al_at(sd, 1n)), sym("smake")) &&
                     al_eq(tail(al_at(sd, 1n)), sn))
-                    ? xanStAddTeq(s1b, gid, nth(fidx, al_at(sd, 2n)))
+                    ? xanT18LinkOptSmake(s1b, gid, nth(fidx, al_at(sd, 2n)), fk)
                     : s1b
                 );
                 return xanLetOk(
@@ -2668,109 +2706,116 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
         const inContract = al_eq(xanStMode(st0), sym("off"));
         const outK = ((al_truthy(inContract) && (!al_truthy(xanValuesKindP(resK)))) ? xanUtdKind(resK) : resK);
         return xanLetOk(
-          (tchk(xanVcCheckArgKinds(aks, pkinds, fname)))(
-            _ul(
-              xanT14UtdInvArgs(
-                aks,
-                aids,
-                st0,
-                pkinds,
-                xanGeSmap(genv),
-                xanGeDmap(genv),
-                ("call to " + al_str(fname))
-              )
-            ),
-            cchk(
-              (
-                al_truthy(inContract)
-                  ? xanVcContractGuardCheck(aks, pkinds, xanSigParamGuardedP(sig), fname)
-                  : cons(true, null)
-              )
-            ),
-            stA0(
-              xanVcGuardIntArgs(
-                aids,
-                aks,
-                pkinds,
-                gs,
-                xanFxMin(),
-                xanFxMax(),
-                st0,
-                ("call to " + al_str(fname) + " i64 arg fix61")
-              )
-            ),
-            stA(
-              (
-                (instTpBind === null)
-                  ? cons(true, stA0)
-                  : xanT12ProveSymsetArgs(aids, aks, pkinds, stA0, gCall, fname)
-              )
-            )
-          ),
+          (cAr(xanT18CheckContainerArgs(aids, aks, pkinds, st0, gCall, fname, null)))(),
           (() => {
-            const cenv = xanVcBindCallEnv(pnames, aids, aks, pkinds, gs, new Map());
+            const st0_2 = head(cAr);
+            const aks_2 = tail(cAr);
             return xanLetOk(
-              (st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, ("requires of " + al_str(fname)))))(),
+              (tchk(xanVcCheckArgKinds(aks_2, pkinds, fname)))(
+                _ul(
+                  xanT14UtdInvArgs(
+                    aks_2,
+                    aids,
+                    st0_2,
+                    pkinds,
+                    xanGeSmap(genv),
+                    xanGeDmap(genv),
+                    ("call to " + al_str(fname))
+                  )
+                ),
+                cchk(
+                  (
+                    al_truthy(inContract)
+                      ? xanVcContractGuardCheck(aks_2, pkinds, xanSigParamGuardedP(sig), fname)
+                      : cons(true, null)
+                  )
+                ),
+                stA0(
+                  xanVcGuardIntArgs(
+                    aids,
+                    aks_2,
+                    pkinds,
+                    gs,
+                    xanFxMin(),
+                    xanFxMax(),
+                    st0_2,
+                    ("call to " + al_str(fname) + " i64 arg fix61")
+                  )
+                ),
+                stA(
+                  (
+                    (instTpBind === null)
+                      ? cons(true, stA0)
+                      : xanT12ProveSymsetArgs(aids, aks_2, pkinds, stA0, gCall, fname)
+                  )
+                )
+              ),
               (() => {
-                const st1 = xanStEvRestore(st1r, stA);
-                if (al_eq(fname, xanGeCurFn(genv))) {
-                  return xanLetOk(
-                    (s3r(
-                      (
-                        (!(xanGeCurDecs(genv) === null))
-                          ? xanLetOk(
-                            (mr(xanVcEvalMeasures(decs, cenv, xanStEvOff(st1), gCall, null)))(),
+                const cenv = xanVcBindCallEnv(pnames, aids, aks_2, pkinds, gs, new Map());
+                return xanLetOk(
+                  (st1r(xanVcProvePredsOnSt(reqs, cenv, xanStEvOff(stA), gCall, ("requires of " + al_str(fname)))))(),
+                  (() => {
+                    const st1 = xanStEvRestore(st1r, stA);
+                    if (al_eq(fname, xanGeCurFn(genv))) {
+                      return xanLetOk(
+                        (s3r(
+                          (
+                            (!(xanGeCurDecs(genv) === null))
+                              ? xanLetOk(
+                                (mr(xanVcEvalMeasures(decs, cenv, xanStEvOff(st1), gCall, null)))(),
+                                (() => {
+                                  const argDecs = head(mr);
+                                  const s2 = tail(mr);
+                                  return xanLetOk(
+                                    (nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))),
+                                    xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2)
+                                  );
+                                })()
+                              )
+                              : xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
+                          )
+                        ))(),
+                        (() => {
+                          const s3 = xanStEvRestore(s3r, st1);
+                          const ar = xanStApp(s3, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
+                          const rid = head(ar);
+                          return xanLetOk(
+                            (s4e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(),
                             (() => {
-                              const argDecs = head(mr);
-                              const s2 = tail(mr);
+                              const s4 = (al_truthy(inContract) ? s4e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s4e, rid, resK) : s4e)));
+                              const ihEnv = mapPut(cenv, sym("result"), cons(rid, resK));
                               return xanLetOk(
-                                (nn1(xanVcProveAllNonneg(xanGeCurDecs(genv), s2, "decreases current")))(nn2(xanVcProveAllNonneg(argDecs, nn1, "decreases recursive"))),
-                                xanVcProveLexDec(xanGeCurDecs(genv), argDecs, nn2)
+                                (ihr(xanVcAssumePreds((al_truthy(inContract) ? null : ens), ihEnv, [xanStEvOff(s4)], gCall)))(),
+                                xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, null), rid, outK, null), acc))
                               );
                             })()
-                          )
-                          : xanVcProveAdtDec(xanGeCurAdts(genv), aids, st1)
-                      )
-                    ))(),
-                    (() => {
-                      const s3 = xanStEvRestore(s3r, st1);
-                      const ar = xanStApp(s3, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
-                      const rid = head(ar);
-                      return xanLetOk(
-                        (s4e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(),
-                        (() => {
-                          const s4 = (al_truthy(inContract) ? s4e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s4e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s4e, rid, resK) : s4e)));
-                          const ihEnv = mapPut(cenv, sym("result"), cons(rid, resK));
-                          return xanLetOk(
-                            (ihr(xanVcAssumePreds((al_truthy(inContract) ? null : ens), ihEnv, [xanStEvOff(s4)], gCall)))(),
-                            xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(ihr, s4, null), rid, outK, null), acc))
                           );
                         })()
                       );
-                    })()
-                  );
-                } else if (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname))) {
-                  const d = (xanGeFnmap(genv).get(fname) ?? null);
-                  const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
-                  return xanLetOk(
-                    (ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, null))),
-                    xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(gr, acc))
-                  );
-                } else {
-                  const ar = xanStApp(st1, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
-                  const rid = head(ar);
-                  return xanLetOk(
-                    (s2e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(),
-                    (() => {
-                      const s2 = (al_truthy(inContract) ? s2e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s2e, rid, resK) : s2e)));
-                      const eEnv = mapPut(cenv, sym("result"), cons(rid, resK));
+                    } else if (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname))) {
+                      const d = (xanGeFnmap(genv).get(fname) ?? null);
+                      const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
                       return xanLetOk(
-                        (er(xanVcAssumePreds((al_truthy(inContract) ? null : ens), eEnv, [xanStEvOff(s2)], gCall)))(),
-                        xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, null), rid, outK, null), acc))
+                        (ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, null))),
+                        xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(gr, acc))
                       );
-                    })()
-                  );
-                }
+                    } else {
+                      const ar = xanStApp(st1, ("fn:" + al_str(fname)), cons(sym("fn"), fname), aids, retK);
+                      const rid = head(ar);
+                      return xanLetOk(
+                        (s2e(xanStEvent(tail(ar), cons(sym("call"), al_str(fname)), aids)))(),
+                        (() => {
+                          const s2 = (al_truthy(inContract) ? s2e : (al_eq(xanUnwrapSingleVal(formalRetK), sym("int")) ? xanStAssumeRange(s2e, rid, xanFxMin(), xanFxMax()) : ((al_truthy(retGuarded) && al_truthy(xanTupleKindP(resK))) ? xanStAssumeTupleLen(s2e, rid, resK) : s2e)));
+                          const eEnv = mapPut(cenv, sym("result"), cons(rid, resK));
+                          return xanLetOk(
+                            (er(xanVcAssumePreds((al_truthy(inContract) ? null : ens), eEnv, [xanStEvOff(s2)], gCall)))(),
+                            xanVcEvalFnCall(fname, tail(brs), genv, expK, xanRevAppend(xanVcStsToBrs(xanStEvRestoreList(er, s2, null), rid, outK, null), acc))
+                          );
+                        })()
+                      );
+                    }
+                  })()
+                );
               })()
             );
           })()
@@ -2866,7 +2911,7 @@ export function xanVcCheckEnsuresOnBrs(brs: unknown, retK: unknown, ens: unknown
     const effRet = xanUnwrapSingleVal(retK);
     const guardedRetP = al_bool((!al_truthy(xanValuesKindP(retK))));
     return xanLetOk(
-      (stR(xanVcCheckRetValue(rid, rk, retK, guardedRetP, st, al_str(nm))))(),
+      (cRr(xanT18CheckContainerRet(rid, rk, retK, st, genv, al_str(nm))))(stR(xanVcCheckRetValue(rid, tail(cRr), retK, guardedRetP, head(cRr), al_str(nm)))),
       ((ens === null) ? xanVcCheckEnsuresOnBrs(tail(brs), retK, ens, baseEnv, genv, nm, al_wrap((vcAcc + al_at(stR, 6n))), al_wrap((certAcc + al_at(stR, 7n)))) : (al_truthy(xanMultiValuesKindP(effRet)) ? cons(
         null,
         ("Verification error in " + al_str(nm) + ": ensures is not supported on multi-value (values ...) return")

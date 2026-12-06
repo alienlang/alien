@@ -1103,6 +1103,8 @@ def xa_rec_strip_ref(typ, tnames, tpset):
 def xa_rec_strip_ref_core(typ, tnames, tpset):
     if al_truthy(xa_rec_type_p(typ)):
         return cons(head(typ), xa_rec_strip_ref_items(tail(typ), tnames, tpset, None))
+    elif (not (xa_ref_ctr_parts(typ, tnames) is None)):
+        return xa_ref_ctr_strip(typ, tnames, tpset)
     elif al_equal(xa_ref_spec_kind(typ, tnames, tpset), 2):
         return head(typ)
     else:

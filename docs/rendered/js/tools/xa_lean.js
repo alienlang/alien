@@ -113,11 +113,11 @@ function xalRunSelfTestIn(opts, tmpDir) {
   print(
     ("SELF-TEST " + (
       al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 21 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        ? ((leanBin === null) ? "PASSED WITH 22 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
         : "FAILED"
     ) + " in " + ms + " ms" + (
       (leanBin === null)
-        ? " (21 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        ? " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         : ""
     ))
   );

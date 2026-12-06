@@ -2202,12 +2202,14 @@
     (cons t (reverse acc))
     (let* ((f (car fs))
            (k (xal-t15-lean-key (at f 0)))
-           (rs (xal-t15-ref-list (at f 5) (cat "(aMapGet v " k ")") nil)))
+           (preds (at f 5))
+           (rd (cat "(aMapGet v " k ")"))
+           (r (if (null preds) nil (xal-t18-rec-field-ref-lean (at f 2) preds rd))))
       (cond
-        ((eq rs 'bad) (cons nil (cat "Unmodelled record operation: refinement of record field " (at f 0) " is outside the modelled subset")))
-        ((null rs) (xal-t15-ref-conjs (cdr fs) acc))
-        ((at f 1) (xal-t15-ref-conjs (cdr fs) (xal-append-fast (reverse rs) acc)))
-        (t (xal-t15-ref-conjs (cdr fs) (cons (cat "(!aMapHasB v " k " || (" (xal-join rs " && ") "))") acc)))))))
+        ((eq r 'bad) (cons nil (cat "Unmodelled record operation: refinement of record field " (at f 0) " is outside the modelled subset")))
+        ((null r) (xal-t15-ref-conjs (cdr fs) acc))
+        ((at f 1) (xal-t15-ref-conjs (cdr fs) (cons r acc)))
+        (t (xal-t15-ref-conjs (cdr fs) (cons (cat "(!aMapHasB v " k " || " r ")") acc)))))))
 
 ;; Translate every predicate of one field.
 (def- xal-t15-ref-list (ps (rd str) acc)
@@ -2310,7 +2312,6 @@
        (cond
          ((has seen k) (cat "Type error: duplicate record key " k))
          ((and (null (xal-t15-lfield ri k)) (at ri 1)) (cat "Type error: closed record does not accept key " k))
-         ((null (xal-t15-lfield ri k)) (cat "Unmodelled record operation: undeclared key " k " in an open record literal"))
          (t (xal-t15-lchk-lit (cddr xs) ri (put seen k t))))))))
 
 ;; First required key a literal omits, as a diagnostic.
@@ -2392,7 +2393,47 @@
        (xal-t15-lbind-params (cdr ps) rc (put vars (car (car ps)) (if (stringp k) k 'none)))))
     (t (xal-t15-lbind-params (cdr ps) rc vars))))
 
-;; Check one def's record operations (refinement facts ride on the shape guard, see xal-t15-rec-ref-def).
+;; True when a def's header prefix carries no non-pure capability annotation.
+(def- xal-t15-lrec-pure-p (pre) -> bool
+  (let* ((rest (if (and (pairp pre) (xal-arrow-sym-p (car pre)) (pairp (cdr pre))) (cddr pre) pre)))
+    (if (null rest)
+      t
+      (let ((cv (xal-parse-fn-cap-spec (car rest))))
+        (and (not (null cv)) (eq (at cv 0) 'pure))))))
+
+;; Builds implicit `(requires (__xal_t18_rec 'sname p))` clauses for refined-field record parameters.
+(def- xal-t15-ref-rec-reqs (ps rc acc)
+  (cond
+    ((not (pairp ps)) (reverse acc))
+    ((and (pairp (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))))
+     (let ((sn (xal-t15-ty-rec (cadr (car ps)) rc)))
+       (if (and (stringp sn) (xal-t15-refined-fields-p (at (get (at rc 1) sn) 2) rc))
+         (xal-t15-ref-rec-reqs (cdr ps) rc
+           (cons (list 'requires (list '__xal_t18_rec (list 'quote (sym sn)) (car (car ps)))) acc))
+         (xal-t15-ref-rec-reqs (cdr ps) rc acc))))
+    (t (xal-t15-ref-rec-reqs (cdr ps) rc acc))))
+
+;; True when a refined-field record shape appears anywhere inside `ty`.
+(def- xal-t15-contains-ref-rec-p (ty rc) -> bool
+  (cond
+    ((symbolp ty)
+     (let ((sn (xal-t15-ty-rec ty rc)))
+       (and (stringp sn) (xal-t15-refined-fields-p (at (get (at rc 1) sn) 2) rc))))
+    ((pairp ty) (or (xal-t15-contains-ref-rec-p (car ty) rc) (xal-t15-contains-ref-rec-p (cdr ty) rc)))
+    (t nil)))
+
+;; Returns an error if a refined-field record appears nested inside a compound param or return type.
+(def- xal-t15-nested-ref-rec-err (ps rt rc)
+  (cond
+    ((and (pairp rt) (xal-t15-contains-ref-rec-p rt rc))
+     (cat "Unmodelled record operation: refined record nested inside compound type " (format-sexp rt)))
+    ((not (pairp ps)) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cadr (car ps)))
+          (xal-t15-contains-ref-rec-p (cadr (car ps)) rc))
+     (cat "Unmodelled record operation: refined record nested inside compound type " (format-sexp (cadr (car ps)))))
+    (t (xal-t15-nested-ref-rec-err (cdr ps) nil rc))))
+
+;; Check one def's record operations and attach refined-record boundary contracts for Wave-T18D.
 (def- xal-t15-lrec-def (f rc sigs)
   (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4) (xal-proper-list-p (nth 2 f))))
     (cons t f)
@@ -2400,27 +2441,22 @@
            (sp (xal-t15-split-tail (cdr (cddr f))))
            (rt (if (and (pairp (car sp)) (xal-arrow-sym-p (car (car sp)))) (cadr (car sp)) nil))
            (rk (xal-t15-ty-rec rt rc))
+           (nerr (xal-t15-nested-ref-rec-err ps rt rc))
            (vars (xal-t15-lbind-params ps rc (put (map) " sigs" sigs)))
-           (bad (xal-t15-lchk-list (cdr sp) vars rc))
+           (bad (if (null nerr) (xal-t15-lchk-list (cdr sp) vars rc) nerr))
            (tail (xal-t15-last-form (cdr sp)))
            (bad2 (if (and (null bad) (stringp rk)) (xal-t15-lchk-into tail rk vars rc nil) bad)))
-      (cond
-        ((not (null bad2)) (cons nil bad2))
-        ((not (null (xal-t15-refined-boundary ps rt rc)))
-         (cons nil (cat "Unmodelled record operation: refined record fields at the boundary of " (format-sexp (cadr f))
-                        " (alien-lean does not model record field refinements as contracts)")))
-        (t
-        (cons t f))))))
-
-;; First parameter or return type of a def that is a record shape with refined fields (recursively), or nil.
-(def- xal-t15-refined-boundary (ps rt rc)
-  (cond
-    ((and (stringp (xal-t15-ty-rec rt rc)) (xal-t15-refined-fields-p (at (get (at rc 1) (xal-t15-ty-rec rt rc)) 2) rc)) rt)
-    ((not (pairp ps)) nil)
-    ((and (pairp (car ps)) (pairp (cdr (car ps))) (stringp (xal-t15-ty-rec (cadr (car ps)) rc))
-          (xal-t15-refined-fields-p (at (get (at rc 1) (xal-t15-ty-rec (cadr (car ps)) rc)) 2) rc))
-     (cadr (car ps)))
-    (t (xal-t15-refined-boundary (cdr ps) nil rc))))
+      (if (not (null bad2))
+        (cons nil bad2)
+        (let* ((reqs (if (xal-t15-lrec-pure-p (car sp)) (xal-t15-ref-rec-reqs ps rc nil) nil))
+               (ens (if (and (stringp rk) (xal-t15-refined-fields-p (at (get (at rc 1) rk) 2) rc))
+                      (list (list 'ensures (list '__xal_t18_rec (list 'quote (sym rk)) 'result)))
+                      nil))
+               (cforms (xal-append-fast reqs ens)))
+          (if (null cforms)
+            (cons t f)
+            (cons t (xal-append-fast (list (car f) (cadr f) ps)
+                      (xal-append-fast (car sp) (xal-append-fast cforms (cdr sp)))))))))))
 
 ;; Record return shapes of every def (impl and trait members included), by lowercased name.
 (def- xal-t15-lsigs (forms rc acc)
@@ -2456,6 +2492,9 @@
          (xal-let-ok ((nf (xal-t15-lrec-def f rc sigs))) (xal-t15-lrec-forms (cdr forms) rc sigs (cons nf acc))))
         ((and (pairp f) (member (car f) '(impl trait)) (xal-proper-list-p f))
          (xal-let-ok ((ms (xal-t15-lrec-members (cdr f) rc sigs nil))) (xal-t15-lrec-forms (cdr forms) rc sigs (cons (cons (car f) ms) acc))))
+        ((and (pairp f) (member (car f) '(struct data defstruct)) (xal-proper-list-p f)
+              (xal-t15-contains-ref-rec-p (cddr f) rc))
+         (cons nil (cat "Unmodelled record operation: refined record inside " (str (car f)) " declaration")))
         (t (xal-t15-lrec-forms (cdr forms) rc sigs (cons f acc)))))))
 
 ;; Defs among impl or trait members.
@@ -2481,11 +2520,11 @@
         (t (xal-t15-ldefines-record-p (cdr forms)))))
 
 ;; Wave-T15 record pass for alien-lean: canonical shapes, `__xal_rec_<h>` boundary types guarded by the emitted
-;; `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (cons forms
-;; lean-text))`.
+;; `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (vec forms
+;; lean-text rec-reg))`.
 (def xal-t15-records (forms)
   (cond
-    ((not (xal-t15-lrec-present-p forms)) (cons t (cons forms "")))
+    ((not (xal-t15-lrec-present-p forms)) (cons t (vec forms "" (map))))
     ((xal-t15-ldefines-record-p forms) (cons nil "Unmodelled record operation: a function named record shadows the record type head"))
     ((not (null (xal-t15-find-sym (list forms) "__xal_rec_")))
      (cons nil (cat "Reserved extractor name is not allowed in source: " (str (xal-t15-find-sym (list forms) "__xal_rec_")))))
@@ -2501,7 +2540,7 @@
              (cons nil (at tr 1))
              (xal-let-ok ((nf (xal-t15-lrec-forms (at tr 1) (at tr 2) (xal-t15-lsigs (at tr 1) (at tr 2) (map)) nil))
                           (txt (xal-t15-rec-preds (at tr 2))))
-               (cons t (cons nf txt))))))))))
+               (cons t (vec nf txt (at (at tr 2) 1)))))))))))
 
 ;; Wave-T15 A+B: a structural record written as an impl target position fails with the compiler's diagnostic,
 ;; for single-parameter (Wave-T9C) traits as well as Wave-T15 ones, before any trait pass reads the impl.

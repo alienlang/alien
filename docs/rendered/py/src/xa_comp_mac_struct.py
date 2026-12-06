@@ -1263,7 +1263,8 @@ def xa_mac_top_needs_p(forms):
                     al_truthy(xa_mac_has_match_loop(nth(4, sig))) or
                     al_truthy(nth(2, sig)) or
                     al_truthy(xa_mac_params_need_p(nth(2, f))) or
-                    al_truthy(xa_mac_ret_needs_p(head(sig), nth(1, sig)))):
+                    al_truthy(xa_mac_ret_needs_p(head(sig), nth(1, sig))) or
+                    al_truthy(xa_ref_needs_p([f]))):
                     return True
                 else:
                     return xa_mac_top_needs_p(tail(forms))

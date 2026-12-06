@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 47 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -2199,7 +2199,17 @@ func xalXifValidMetaP(m string) bool {
 													(alMod(alWrap((nth(2, f) - 1000)), 64) == 0))
 											} else if alEqual(h, "__xa_type_meta") {
 												return alAnd(
-													((xalListLen(f) == 5) || ((xalListLen(f) == 6) && alEq(nth(5, f), true))),
+													alOr(
+														(xalListLen(f) == 5),
+														func() any {
+															return alAnd(
+																(xalListLen(f) == 6),
+																func() any {
+																	return alOr(alEq(nth(5, f), true), func() any { return xalXifRefMarkP(nth(5, f)) })
+																},
+															)
+														},
+													),
 													func() any {
 														return alAnd(
 															stringp(nth(1, f)),
@@ -2435,6 +2445,193 @@ func xalXifHdrTparamListP(xs any) bool {
 	} else {
 		return nil
 	}
+}
+
+// True when the worklist holds no symbol in the reserved `__xa_` namespace, no improper tail, and at most 4096
+// nodes: a serialized refinement predicate may only name user code and builtins (float and vector literals are data).
+// local
+func xalXifMarkCleanP(stk []any, n int64) bool {
+	if (stk == nil) {
+		return true
+	} else if (n > 4096) {
+		return nil
+	} else if pairp(alHead(stk)) {
+		if alTruthy(xalXifProperListP(alHead(stk))) {
+			return xalXifMarkCleanP(append(alHead(stk), alTail(stk)), alWrap((n + 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	} else if (symbolp(alHead(stk)) &&
+		(!(alHead(stk) == nil)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(alHead(stk)))
+			return ((alLen(s) >= 5) && alEqual(alSub(s, 0, 5), "__xa_"))
+		}())) {
+		return nil
+	} else {
+		return xalXifMarkCleanP(alTail(stk), alWrap((n + 1)))
+	}
+}
+
+// True for a refinement binder symbol, exactly as the compiler's `xa-ref-binder-sym-p`: not nil, `t`, `_`, a keyword,
+// a `!` effect token or a module-qualified `a/b` name (the reserved `__xa_` space is rejected by the clean check).
+// local
+func xalXifBinderP(b any) bool {
+	return (symbolp(b) &&
+		(!(b == nil)) &&
+		(!(alEq(b, true))) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(b))
+			return ((alLen(s) > 0) &&
+				(!(alAt(s, 0) == 58)) &&
+				(!(alAt(s, 0) == 33)) &&
+				(!(alEqual(s, "t"))) &&
+				(!(alEqual(s, "nil"))) &&
+				(!(alEqual(s, "_"))) &&
+				(stringFind(s, "/", 0) < 0))
+		}()))
+}
+
+// True when every element of `ps` is a call-shaped predicate `(head ...)` with a symbol head.
+// local
+func xalXifPredsP(ps any) bool {
+	if (ps == nil) {
+		return true
+	} else if (pairp(ps) &&
+		pairp(alHead(ps)) &&
+		symbolp(alHead(alHead(ps))) &&
+		(!(alHead(alHead(ps)) == nil))) {
+		return xalXifPredsP(alTail(ps))
+	} else {
+		return nil
+	}
+}
+
+// True when every chain level is `(binder pred ...)` with at least one predicate.
+// local
+func xalXifLevelsP(lvs any) bool {
+	if (lvs == nil) {
+		return true
+	} else if (pairp(lvs) &&
+		pairp(alHead(lvs)) &&
+		alTruthy(xalXifBinderP(alHead(alHead(lvs)))) &&
+		pairp(alTail(alHead(lvs))) &&
+		alTruthy(xalXifPredsP(alTail(alHead(lvs))))) {
+		return xalXifLevelsP(alTail(lvs))
+	} else {
+		return nil
+	}
+}
+
+// Head of a container type node of a `(ctr T)` mark (`list`, `vec`, `vector`, `pvec`, `map`), or "".
+// local
+func xalXifCtrHead(x any) string {
+	if (pairp(x) && symbolp(alHead(x)) && (!(alHead(x) == nil))) {
+		h := stringDowncase(alStr(alHead(x)))
+		n := xalListLen(x)
+		if ((n == 2) &&
+			(alEqual(h, "list") || alEqual(h, "vec") || alEqual(h, "vector") || alEqual(h, "pvec"))) {
+			return h
+		} else if ((n == 3) &&
+			(alEqual(h, "vec") || alEqual(h, "vector")) &&
+			(symbolp(nth(2, x)) || (numberp(nth(2, x)) && (!(f64p(nth(2, x))))))) {
+			return h
+		} else if ((n == 3) && alEqual(h, "map")) {
+			return h
+		} else {
+			return ""
+		}
+	} else {
+		return ""
+	}
+}
+
+// True for a record type node `(record item ...)`.
+// local
+func xalXifRecP(x any) bool {
+	return (pairp(x) && symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "record"))
+}
+
+// True for a nullable type node `(? T)`.
+// local
+func xalXifOptP(x any) bool {
+	return (pairp(x) && symbolp(alHead(x)) && alEqual(alStr(alHead(x)), "?") && (xalListLen(x) == 2))
+}
+
+// True for the top of a `(ctr T)` mark: a container, a nullable container or alias name `(? Name)`, or a record.
+// local
+func xalXifCtrTopP(x any) bool {
+	t0 := func() any { if alTruthy(xalXifOptP(x)) { return nth(1, x) }; return x }()
+	return (alTruthy(xalXifRecP(t0)) ||
+		(!(alEqual(xalXifCtrHead(t0), ""))) ||
+		(alTruthy(xalXifOptP(x)) && symbolp(t0) && (!(t0 == nil)) && (!(alEq(t0, true)))))
+}
+
+// Field types of a record's items `(:k T)` / `(:k :opt T)` pushed onto `stk`; `&open` and its row stay out.
+// local
+func xalXifRecItems(items any, stk []any) []any {
+	if (!pairp(items)) {
+		return stk
+	} else if (pairp(alHead(items)) && (xalListLen(alHead(items)) >= 2)) {
+		return xalXifRecItems(alTail(items), alCons(alHead(reverse(alHead(items))), stk))
+	} else {
+		return xalXifRecItems(alTail(items), stk)
+	}
+}
+
+// Validates every type node of a `(ctr T)` mark: names, length indices, containers, `(? T)`, record forms, and
+// inline refinement specs `(Base binder pred ...)` with a valid binder and call-shaped predicates.
+// local
+func xalXifCtrTypesP(stk []any, n int64) bool {
+	if (stk == nil) {
+		return true
+	} else if (n > 4096) {
+		return nil
+	} else if (symbolp(alHead(stk)) || (numberp(alHead(stk)) && (!f64p(alHead(stk))))) {
+		return xalXifCtrTypesP(alTail(stk), alWrap((n + 1)))
+	} else if (!(pairp(alHead(stk)) && alTruthy(xalXifProperListP(alHead(stk))))) {
+		return nil
+	} else if (!(alEqual(xalXifCtrHead(alHead(stk)), ""))) {
+		return xalXifCtrTypesP(append(alTail(alHead(stk)), alTail(stk)), alWrap((n + 1)))
+	} else if alTruthy(xalXifOptP(alHead(stk))) {
+		return xalXifCtrTypesP(alCons(nth(1, alHead(stk)), alTail(stk)), alWrap((n + 1)))
+	} else if alTruthy(xalXifRecP(alHead(stk))) {
+		return xalXifCtrTypesP(xalXifRecItems(alTail(alHead(stk)), alTail(stk)), alWrap((n + 1)))
+	} else if ((xalListLen(alHead(stk)) >= 3) &&
+		symbolp(alHead(alHead(stk))) &&
+		alTruthy(xalXifBinderP(nth(1, alHead(stk)))) &&
+		alTruthy(xalXifPredsP(alTail(alTail(alHead(stk)))))) {
+		return xalXifCtrTypesP(alTail(stk), alWrap((n + 1)))
+	} else {
+		return nil
+	}
+}
+
+// Strict check of slot 5 of a `__xa_type_meta` record: `(refine (binder pred ...) ...)`, the base-first chain
+// levels of a refined alias, or `(ctr T)`, the raw container, nullable container or record target of an alias that
+// carries a refinement inside.
+// local
+func xalXifRefMarkP(m any) bool {
+	return (pairp(m) &&
+		alTruthy(xalXifProperListP(m)) &&
+		symbolp(alHead(m)) &&
+		pairp(alTail(m)) &&
+		alTruthy(xalXifMarkCleanP([]any{m}, 0)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(m)))
+			if alEqual(h, "refine") {
+				return xalXifLevelsP(alTail(m))
+			} else if alEqual(h, "ctr") {
+				return alAnd(
+					(alTail(alTail(m)) == nil),
+					func() any {
+						return alAnd(xalXifCtrTopP(nth(1, m)), func() any { return xalXifCtrTypesP([]any{nth(1, m)}, 0) })
+					},
+				)
+			} else {
+				return nil
+			}
+		}()))
 }
 
 // Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
@@ -5157,8 +5354,8 @@ func xalXifNamesBin(names XalStrlist, acc XalStrlist) string {
 
 // Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 // the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-// names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-// declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+// names those units publish plus every name a pulled Wave-T14 template mentions or a pulled refinement mark calls
+// (Wave-T18D), and the externs its link lists declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 // helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 // those names are added here or the direct dispatch would reach an undeclared symbol.
 func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any) []any {
@@ -5177,7 +5374,12 @@ func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any
 		xalTgenBinNames(pbin, 0, alLen(pbin), map[any]any{}),
 	)
 	mods := alAt(tg, 0)
-	snames2 := xalSortStrList(mapKeys(alAt(tg, 1)))
+	mk := xalXifMarkSigNames(
+		xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil),
+		alAt(ictx, 2),
+		map[any]any{},
+	)
+	snames2 := xalSortStrList(mapKeys(xalXifUnionKeys(mapKeys(mk), alAt(tg, 1))))
 	impls := xalSortStrList(
 		mapKeys(
 			xalXifImplNames(
@@ -5187,12 +5389,61 @@ func xalXifModsFor(self int64, cbin string, pbin string, ibin string, ictx []any
 			),
 		),
 	)
-	xnames := xalSortStrList(mapKeys(xalXifUnionKeys(impls, alAt(tg, 2))))
+	xnames := xalSortStrList(mapKeys(xalXifUnionKeys(impls, xalXifUnionKeys(mapKeys(mk), alAt(tg, 2)))))
 	return []any{
 		mods,
 		func() any { if (impls == nil) { return snames2 }; return xalSortStrList(append(impls, snames2)) }(),
 		func() any { if (xnames == nil) { return "" }; return xalXifNamesBin(xnames, nil) }(),
 		xalTgenLinkMap(alAt(tg, 3), map[any]any{}),
+	}
+}
+
+// Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
+// `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring
+// unit also receives that helper's stub.
+func xalXifMarkSigNames(metas XalStrlist, smap XalVecmap, acc XalStrset) XalStrset {
+	if (metas == nil) {
+		return acc
+	} else {
+		return xalXifMarkSigNames(
+			alTail(metas),
+			smap,
+			func() any {
+				if alTruthy(stringEqAt(alHead(metas), 0, "(__xa_type_meta")) {
+					r := tryParseLisp(alHead(metas))
+					if (alEq(alAt(r, 0), alSym("ok")) &&
+						pairp(alAt(r, 1)) &&
+						pairp(alHead(alAt(r, 1))) &&
+						(xalListLen(alHead(alAt(r, 1))) == 6) &&
+						pairp(nth(5, alHead(alAt(r, 1))))) {
+						return xalXifMarkSyms([]any{nth(5, alHead(alAt(r, 1)))}, smap, acc, 0)
+					} else {
+						return acc
+					}
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Worklist worker of `xal-xif-mark-sig-names` over one mark's nodes (bounded by the mark node budget).
+// local
+func xalXifMarkSyms(stk []any, smap XalVecmap, acc XalStrset, n int64) XalStrset {
+	if ((stk == nil) || (n > 4096)) {
+		return acc
+	} else if pairp(alHead(stk)) {
+		return xalXifMarkSyms(
+			alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))),
+			smap,
+			acc,
+			alWrap((n + 1)),
+		)
+	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil)) && alHas(smap, alStr(alHead(stk)))) {
+		return xalXifMarkSyms(alTail(stk), smap, alPut(acc, alStr(alHead(stk)), true), alWrap((n + 1)))
+	} else {
+		return xalXifMarkSyms(alTail(stk), smap, acc, alWrap((n + 1)))
 	}
 }
 

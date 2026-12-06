@@ -3000,7 +3000,13 @@ def xa_fe_scan_defun(hn, args, rem, flags):
         _rok = (xa_chk_decl_loop([nth(1, rest)]) if al_truthy(xa_defun_has_ret_p(rest)) else True)
         sig = xa_split_defun_sig(rest)
         _cok = (True if (nth(3, sig) is None) else xa_chk_decl_loop([nth(3, sig)]))
-        f1 = xa_fe_flag_set(f0, 4, al_or(nth(2, sig), lambda: xa_mac_ret_needs_p(head(sig), nth(1, sig))))
+        f1 = xa_fe_flag_set(f0, 4, al_or(
+            nth(2, sig),
+            lambda: al_or(
+                xa_mac_ret_needs_p(head(sig), nth(1, sig)),
+                lambda: xa_ref_needs_top_p([cons(sym("defun"), args)])
+            )
+        ))
         f2 = xa_fe_flag_set(f1, 1, (xa_nvl_has_vec([nth(1, args), nth(1, sig)]) if al_equal((f1 & 1), 0) else None))
         fntps = (
             xa_str_list_to_avl(nth(2, xa_parse_fn_hdr(head(args), "Function error")), None)
@@ -3150,11 +3156,12 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
         return xa_fe_scan_loop(xa_chk_recv_cls(args, rem), __th_3)
     elif al_equal(hn, "lambda"):
         if pairp(args):
-            _idok = xa_pure_id_chk(head(args))
+            _idok = xa_pure_id_chk(xa_ref_lam_strip_preds(head(args)))
             _pok = xa_chk_typed_params(head(args))
             lh = xa_parse_lambda_hdr(args)
             _rok = (xa_chk_decl_loop([nth(3, lh)]) if al_truthy(nth(2, lh)) else True)
-            f1 = xa_fe_flag_set(flags, 1, (xa_nvl_has_vec([nth(0, lh), nth(3, lh)]) if al_equal((flags & 1), 0) else None))
+            f0 = xa_fe_flag_set(flags, 4, xa_ref_lam_binders_need_p(head(args)))
+            f1 = xa_fe_flag_set(f0, 1, (xa_nvl_has_vec([nth(0, lh), nth(3, lh)]) if al_equal((f0 & 1), 0) else None))
             return xa_fe_scan_loop(xa_chk_push_exprs(nth(4, lh), None, rem), f1)
         else:
             return xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)

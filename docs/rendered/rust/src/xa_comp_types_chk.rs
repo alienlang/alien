@@ -2690,13 +2690,14 @@ pub fn xa_strict_check_body_loop(stk: Val, st0: Val, fn_: Val) -> Val {
     }
 }
 
-/// Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`.
+/// Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+/// reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
 pub fn xa_strict_check_typed_binders(bs: Val, st0: Val, fn_: Val, what: Val) -> Val {
     if pairp(bs).is_none() {
         true
     } else {
         let b = head(bs);
-        if (pairp(b) && pairp(tail(b))) {
+        if (pairp(b) && pairp(tail(b)) && (!(al_eq(head(b), sym("__xa_re"))))) {
             let _ok = xa_strict_check_raw_type_loop(vec![nth(1, b)], st0, fn_, concat(what, concat(" ", head(b).to_string())));
             xa_strict_check_typed_binders(tail(bs), st0, fn_, what)
         } else {

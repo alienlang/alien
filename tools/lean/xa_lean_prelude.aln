@@ -41,7 +41,7 @@
          (cond
            ;; Wave-T12 #4: a singleton symbol literal type is ATOMIC.  Its quoted symbol is a datum,
            ;; not a type argument, so descending into it would read a type alias that is not there.
-           ((eq hd 'quote) (cons t (cons ty b1)))
+           ((or (eq hd 'quote) (xal-t18-ctr-type-p ty)) (cons t (cons ty b1)))
            ((xal-t14-ref-type-p ty)
             (xal-let-ok ((er (xal-ta-expand-type-budget (cadr ty) taenv subst active depth b1)))
               (cons t (cons (cons hd (cons (car er) (cddr ty))) (cdr er)))))
@@ -529,7 +529,7 @@
                              ": impure concurrency or effectful function type is unsupported in pure Lean extraction")))
              (t
               (let* ((fname (str (at drec 0)))
-                     (bnd0 (xal-pure-add-syms (at drec 1) (map)))
+                     (bnd0 (xal-t18-pure-add-typed-params (at drec 1) (at drec 3) (map)))
                      (ens-bnd (put bnd0 'result t))
                      (stk0 (xal-pure-push (reverse (at drec 2)) bnd0 nil))
                      (stk1 (xal-pure-push (reverse (at drec 8)) bnd0 stk0))
@@ -2447,7 +2447,8 @@
     (cons "Equality" (xal-emit-prelude-list-operations))
     (cons "Text" (xal-emit-prelude-strings))
     (cons "" (cat (xal-emit-prelude-bytes) (xal-emit-prelude-indexed-containers)))
-    (cons "Text" (xal-emit-prelude-printing))))
+    (cons "Text" (xal-emit-prelude-printing))
+    (cons "" (xal-emit-prelude-t18))))
 
 ;; Emit the full prelude in its original declaration order for ordinary extraction.
 (def xal-emit-prelude-body () -> str
@@ -2489,7 +2490,8 @@
       "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign "
       "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail "
       "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt aBytesToSym "
-      (xal-emit-prelude-bytes-exports))))
+      (xal-emit-prelude-bytes-exports)
+      (xal-emit-prelude-t18-exports))))
 
 ;; Emits a self-test header importing the precompiled AlienPrelude .olean and re-exporting all prelude names into mod-name.
 (def xal-emit-prelude-import (mod-name)
@@ -2519,6 +2521,13 @@
 (def xal-tenv-vmap (tenv) (if (null tenv) nil (at tenv 2)))
 ;; Extracts the typed struct-operation dispatch map from the translator's type environment vector.
 (def xal-tenv-sop (tenv) (if (null tenv) nil (at tenv 3)))
+;; Extracts the Wave-T15 structural record shape registry from slot 5 of `tenv`, or nil when absent.
+(def xal-tenv-rmap (tenv) (if (and (not (null tenv)) (fx>= (len tenv) 6)) (at tenv 5) nil))
+;; Returns a copy of `tenv` carrying the structural record shape registry `rmap` in slot 5.
+(def xal-tenv-with-rmap (tenv rmap)
+  (if (null tenv)
+    nil
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) (if (fx>= (len tenv) 5) (at tenv 4) nil) rmap)))
 
 ;; Emits a list of quoted S-expression elements as Lean `AVal` datum expressions.
 (def xal-emit-datum-list (xs acc)

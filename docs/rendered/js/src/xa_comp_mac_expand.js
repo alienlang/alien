@@ -766,6 +766,7 @@ function xaInternalOpNameP(hn) {
     "__xa_contract_fail",
     "__xa_contract_nonnegative",
     "__xa_contract_assert",
+    "__xa_contract_check",
     "__xa_str_range_eq",
     "__xa_str_range_to_str",
     "__xa_slice_chk",
@@ -1743,7 +1744,7 @@ function xaChkShapeFormA(hn, args, n) {
       al_truthy(xaLamRetHasUniqP(nth(2n, args))))) {
       throw new Error("Type error: uniqueness annotation ! is not supported in lambda return type");
     } else {
-      return xaChkShapeLamBindParams(head(args));
+      return xaChkShapeLamBindParams(xaRefLamStripPreds(head(args)));
     }
   } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
     if ((n < 3n)) {
@@ -3050,7 +3051,7 @@ function xaPureSyntaxLoop(stk) {
           if ((pairp(args) === null)) {
             return xaPureSyntaxLoop(rem);
           } else {
-            const _idok = xaPureIdChk(head(args));
+            const _idok = xaPureIdChk(xaRefLamStripPreds(head(args)));
             const lh = xaParseLambdaHdr(args);
             const _retok = (
               (al_truthy(nth(2n, lh)) && al_truthy(xaLamRetHasUniqP(nth(3n, lh))))

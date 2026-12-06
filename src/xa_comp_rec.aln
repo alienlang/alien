@@ -840,6 +840,7 @@
 (def xa-rec-strip-ref-core (typ tnames tpset)
   (cond
     ((xa-rec-type-p typ) (cons (car typ) (xa-rec-strip-ref-items (cdr typ) tnames tpset nil)))
+    ((not (null (xa-ref-ctr-parts typ tnames))) (xa-ref-ctr-strip typ tnames tpset))
     ((equal (xa-ref-spec-kind typ tnames tpset) 2) (car typ))
     (t typ)))
 

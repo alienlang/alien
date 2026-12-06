@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 305 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 308 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3689,18 +3689,20 @@ def xal_t15_ref_conjs(fs, acc):
     else:
         f = head(fs)
         k = xal_t15_lean_key(al_at(f, 0))
-        rs = xal_t15_ref_list(al_at(f, 5), ("(aMapGet v " + k + ")"), None)
-        if al_eq(rs, sym("bad")):
+        preds = al_at(f, 5)
+        rd = ("(aMapGet v " + k + ")")
+        r = (None if (preds is None) else xal_t18_rec_field_ref_lean(al_at(f, 2), preds, rd))
+        if al_eq(r, sym("bad")):
             return cons(
                 None,
                 ("Unmodelled record operation: refinement of record field " + al_at(f, 0) + " is outside the modelled subset")
             )
-        elif (rs is None):
+        elif (r is None):
             return xal_t15_ref_conjs(tail(fs), acc)
         elif al_truthy(al_at(f, 1)):
-            return xal_t15_ref_conjs(tail(fs), xal_append_fast(reverse(rs), acc))
+            return xal_t15_ref_conjs(tail(fs), cons(r, acc))
         else:
-            return xal_t15_ref_conjs(tail(fs), cons(("(!aMapHasB v " + k + " || (" + xal_join(rs, " && ") + "))"), acc))
+            return xal_t15_ref_conjs(tail(fs), cons(("(!aMapHasB v " + k + " || " + r + ")"), acc))
 
 # Translate every predicate of one field.
 # local
@@ -3859,8 +3861,6 @@ def xal_t15_lchk_lit(xs, ri, seen: dict[str, bool]):
             return ("Type error: duplicate record key " + k)
         elif ((xal_t15_lfield(ri, k) is None) and al_truthy(al_at(ri, 1))):
             return ("Type error: closed record does not accept key " + k)
-        elif (xal_t15_lfield(ri, k) is None):
-            return ("Unmodelled record operation: undeclared key " + k + " in an open record literal")
         else:
             return xal_t15_lchk_lit(tail(tail(xs)), ri, map_put(seen, k, True))
 
@@ -4013,7 +4013,67 @@ def xal_t15_lbind_params(ps, rc, vars):
     else:
         return xal_t15_lbind_params(tail(ps), rc, vars)
 
-# Check one def's record operations (refinement facts ride on the shape guard, see xal-t15-rec-ref-def).
+# True when a def's header prefix carries no non-pure capability annotation.
+# local
+def xal_t15_lrec_pure_p(pre) -> bool:
+    rest = (
+        tail(tail(pre))
+        if (pairp(pre) and al_truthy(xal_arrow_sym_p(head(pre))) and pairp(tail(pre)))
+        else pre
+    )
+    if (rest is None):
+        return True
+    else:
+        cv = xal_parse_fn_cap_spec(head(rest))
+        return (al_bool((not (cv is None))) and al_eq(al_at(cv, 0), sym("pure")))
+
+# Builds implicit `(requires (__xal_t18_rec 'sname p))` clauses for refined-field record parameters.
+# local
+def xal_t15_ref_rec_reqs(ps, rc, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    elif (pairp(head(ps)) and symbolp(head(head(ps))) and pairp(tail(head(ps)))):
+        sn = xal_t15_ty_rec(head(tail(head(ps))), rc)
+        if (stringp(sn) and al_truthy(xal_t15_refined_fields_p(al_at((al_at(rc, 1)).get(sn), 2), rc))):
+            return xal_t15_ref_rec_reqs(tail(ps), rc, cons(
+                [sym("requires"), [sym("__xal_t18_rec"), [sym("quote"), string_to_symbol(sn)], head(head(ps))]],
+                acc
+            ))
+        else:
+            return xal_t15_ref_rec_reqs(tail(ps), rc, acc)
+    else:
+        return xal_t15_ref_rec_reqs(tail(ps), rc, acc)
+
+# True when a refined-field record shape appears anywhere inside `ty`.
+# local
+def xal_t15_contains_ref_rec_p(ty, rc) -> bool:
+    if symbolp(ty):
+        sn = xal_t15_ty_rec(ty, rc)
+        return (xal_t15_refined_fields_p(al_at((al_at(rc, 1)).get(sn), 2), rc) if stringp(sn) else None)
+    elif pairp(ty):
+        return al_or(
+            xal_t15_contains_ref_rec_p(head(ty), rc),
+            lambda: xal_t15_contains_ref_rec_p(tail(ty), rc)
+        )
+    else:
+        return None
+
+# Returns an error if a refined-field record appears nested inside a compound param or return type.
+# local
+def xal_t15_nested_ref_rec_err(ps, rt, rc):
+    if (pairp(rt) and al_truthy(xal_t15_contains_ref_rec_p(rt, rc))):
+        return ("Unmodelled record operation: refined record nested inside compound type " + format_sexp(rt))
+    elif (not pairp(ps)):
+        return None
+    elif (pairp(head(ps)) and
+        pairp(tail(head(ps))) and
+        pairp(head(tail(head(ps)))) and
+        al_truthy(xal_t15_contains_ref_rec_p(head(tail(head(ps))), rc))):
+        return ("Unmodelled record operation: refined record nested inside compound type " + format_sexp(head(tail(head(ps)))))
+    else:
+        return xal_t15_nested_ref_rec_err(tail(ps), None, rc)
+
+# Check one def's record operations and attach refined-record boundary contracts for Wave-T18D.
 # local
 def xal_t15_lrec_def(f, rc, sigs):
     if (not (al_truthy(xal_proper_list_p(f)) and
@@ -4029,35 +4089,31 @@ def xal_t15_lrec_def(f, rc, sigs):
             else None
         )
         rk = xal_t15_ty_rec(rt, rc)
+        nerr = xal_t15_nested_ref_rec_err(ps, rt, rc)
         vars = xal_t15_lbind_params(ps, rc, map_put({}, " sigs", sigs))
-        bad = xal_t15_lchk_list(tail(sp), vars, rc)
+        bad = (xal_t15_lchk_list(tail(sp), vars, rc) if (nerr is None) else nerr)
         tail_2 = xal_t15_last_form(tail(sp))
         bad2 = (xal_t15_lchk_into(tail_2, rk, vars, rc, None) if ((bad is None) and stringp(rk)) else bad)
         if (not (bad2 is None)):
             return cons(None, bad2)
-        elif (not (xal_t15_refined_boundary(ps, rt, rc) is None)):
-            return cons(
-                None,
-                ("Unmodelled record operation: refined record fields at the boundary of " + format_sexp(head(tail(f))) + " (alien-lean does not model record field refinements as contracts)")
-            )
         else:
-            return cons(True, f)
-
-# First parameter or return type of a def that is a record shape with refined fields (recursively), or nil.
-# local
-def xal_t15_refined_boundary(ps, rt, rc):
-    if (stringp(xal_t15_ty_rec(rt, rc)) and
-        al_truthy(xal_t15_refined_fields_p(al_at((al_at(rc, 1)).get(xal_t15_ty_rec(rt, rc)), 2), rc))):
-        return rt
-    elif (not pairp(ps)):
-        return None
-    elif (pairp(head(ps)) and
-        pairp(tail(head(ps))) and
-        stringp(xal_t15_ty_rec(head(tail(head(ps))), rc)) and
-        al_truthy(xal_t15_refined_fields_p(al_at((al_at(rc, 1)).get(xal_t15_ty_rec(head(tail(head(ps))), rc)), 2), rc))):
-        return head(tail(head(ps)))
-    else:
-        return xal_t15_refined_boundary(tail(ps), None, rc)
+            reqs = (xal_t15_ref_rec_reqs(ps, rc, None) if al_truthy(xal_t15_lrec_pure_p(head(sp))) else None)
+            ens = (
+                [[sym("ensures"), [sym("__xal_t18_rec"), [sym("quote"), string_to_symbol(rk)], sym("result")]]]
+                if (stringp(rk) and al_truthy(xal_t15_refined_fields_p(al_at((al_at(rc, 1)).get(rk), 2), rc)))
+                else None
+            )
+            cforms = xal_append_fast(reqs, ens)
+            if (cforms is None):
+                return cons(True, f)
+            else:
+                return cons(
+                    True,
+                    xal_append_fast(
+                        [head(f), head(tail(f)), ps],
+                        xal_append_fast(head(sp), xal_append_fast(cforms, tail(sp)))
+                    )
+                )
 
 # Record return shapes of every def (impl and trait members included), by lowercased name.
 # local
@@ -4118,6 +4174,11 @@ def xal_t15_lrec_forms(forms, rc, sigs, acc):
                 (ms(xal_t15_lrec_members(tail(f), rc, sigs, None)))(),
                 xal_t15_lrec_forms(tail(forms), rc, sigs, cons(cons(head(f), ms), acc))
             )
+        elif (pairp(f) and
+            al_truthy(member(head(f), [sym("struct"), sym("data"), sym("defstruct")])) and
+            al_truthy(xal_proper_list_p(f)) and
+            al_truthy(xal_t15_contains_ref_rec_p(tail(tail(f)), rc))):
+            return cons(None, ("Unmodelled record operation: refined record inside " + str(head(f)) + " declaration"))
         else:
             return xal_t15_lrec_forms(tail(forms), rc, sigs, cons(f, acc))
 
@@ -4163,11 +4224,11 @@ def xal_t15_ldefines_record_p(forms) -> bool:
         return xal_t15_ldefines_record_p(tail(forms))
 
 # Wave-T15 record pass for alien-lean: canonical shapes, `__xal_rec_<h>` boundary types guarded by the emitted
-# `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (cons forms
-# lean-text))`.
+# `aIsRec_<h>` predicates, checked record operations and refinement contracts. Returns `(cons t (vec forms
+# lean-text rec-reg))`.
 def xal_t15_records(forms):
     if (not al_truthy(xal_t15_lrec_present_p(forms))):
-        return cons(True, cons(forms, ""))
+        return cons(True, [forms, "", {}])
     elif al_truthy(xal_t15_ldefines_record_p(forms)):
         return cons(None, "Unmodelled record operation: a function named record shadows the record type head")
     elif (not (xal_t15_find_sym([forms], "__xal_rec_") is None)):
@@ -4192,7 +4253,7 @@ def xal_t15_records(forms):
             else:
                 return xal_let_ok(
                     (nf(xal_t15_lrec_forms(al_at(tr, 1), al_at(tr, 2), xal_t15_lsigs(al_at(tr, 1), al_at(tr, 2), {}), None)))(txt(xal_t15_rec_preds(al_at(tr, 2)))),
-                    cons(True, cons(nf, txt))
+                    cons(True, [nf, txt, al_at(al_at(tr, 2), 1)])
                 )
 
 # Wave-T15 A+B: a structural record written as an impl target position fails with the compiler's diagnostic,

@@ -305,11 +305,22 @@ func xalT12ForwardPass(forms any, acc map[any]any) map[any]any {
 			(xalProperListLen(f) == 3) &&
 			symbolp(alHead(alTail(f))) &&
 			(!(alHead(alTail(f)) == nil)) &&
+			(!(alHas(acc, alHead(alTail(f))))) &&
 			symbolp(nth(2, f)) &&
 			(!(nth(2, f) == nil)) &&
-			alHas(acc, nth(2, f)) &&
-			(!(alHas(acc, alHead(alTail(f)))))) {
+			alHas(acc, nth(2, f))) {
 			return xalT12ForwardPass(alTail(forms), alPut(acc, alHead(alTail(f)), alGet(acc, nth(2, f))))
+		} else if (alEqual(xalT12HeadName(f), "type") &&
+			(xalProperListLen(f) == 3) &&
+			symbolp(alHead(alTail(f))) &&
+			(!(alHead(alTail(f)) == nil)) &&
+			(!(alHas(acc, alHead(alTail(f))))) &&
+			pairp(nth(2, f)) &&
+			alTruthy(xalProperListP(nth(2, f))) &&
+			symbolp(alHead(nth(2, f))) &&
+			alTruthy(xalT18CompoundCtrHeadP(xalUnbangTypeStr(alHead(nth(2, f))))) &&
+			alTruthy(xalT18HasRefAnywhereP(nth(2, f), acc, nil, 16))) {
+			return xalT12ForwardPass(alTail(forms), alPut(acc, alHead(alTail(f)), alCons(alSym("ctr"), nth(2, f))))
 		} else {
 			return xalT12ForwardPass(alTail(forms), acc)
 		}
@@ -416,6 +427,13 @@ func xalT12RwType(ty any, subject any, amap map[any]any, tmap any, srefs map[any
 		return []any{nil, serr}
 	} else if ((!(al == nil)) && alEq(alHead(al), alSym("symset"))) {
 		return xalT12SymSubject(alTail(al), subject)
+	} else if ((!(al == nil)) && alEq(alHead(al), alSym("ctr"))) {
+		cr := xalT18RwContainer(alTail(al), subject, amap, tmap)
+		if alEq(alAt(cr, 0), alSym("none")) {
+			return []any{alSym("ok"), ty, nil}
+		} else {
+			return cr
+		}
 	} else if (!(al == nil)) {
 		r := xalT12ResolveRefine(alTail(al), amap, tmap, alPut(map[any]any{}, ty, true), 32)
 		if (alHead(r) == nil) {
@@ -466,7 +484,12 @@ func xalT12RwType(ty any, subject any, amap map[any]any, tmap any, srefs map[any
 	} else if (!(xalT12StructInvariant(ty, subject, srefs) == nil)) {
 		return []any{alSym("ok"), ty, xalT12StructInvariant(ty, subject, srefs)}
 	} else {
-		return []any{alSym("ok"), ty, nil}
+		cr := xalT18RwContainer(ty, subject, amap, tmap)
+		if alEq(alAt(cr, 0), alSym("none")) {
+			return []any{alSym("ok"), ty, nil}
+		} else {
+			return cr
+		}
 	}
 }
 
@@ -532,6 +555,11 @@ func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 			b,
 			[]any{xalT12SymsetFact(xalT12SymsetMembers(xalT12SymsetKind(alTail(al))), b, nil)},
 		}
+	} else if ((!(al == nil)) && alEq(alHead(al), alSym("ctr"))) {
+		return []any{
+			nil,
+			alCat("Lean verify error: refined container ", alStr(ty), " is only modelled at function parameter and return boundaries"),
+		}
 	} else if (!(al == nil)) {
 		r := xalT12ResolveRefine(alTail(al), amap, tmap, alPut(map[any]any{}, ty, true), 32)
 		if (alHead(r) == nil) {
@@ -594,6 +622,8 @@ func xalT12RwFieldType(ty any, amap map[any]any, tmap any) []any {
 			nil,
 			alCat("Type error: refined field declares a binder but no predicate: ", formatSexp(ty)),
 		}
+	} else if (!(xalT18CheckFieldCtr(ty, amap, tmap) == nil)) {
+		return []any{nil, xalT18CheckFieldCtr(ty, amap, tmap)}
 	} else {
 		return []any{alSym("ok"), ty, nil, nil}
 	}
@@ -2048,6 +2078,26 @@ func xalT12PassDefuns(forms any, amap map[any]any, tmap any, srefs map[any]any, 
 					lvsigs,
 					alCons([]any{alSym("type"), alHead(alTail(f)), xalT14RefType(alAt(r, 1), alAt(r, 2), alAt(r, 3))}, acc),
 				)
+			}
+		} else if (alEqual(xalT12HeadName(f), "type") &&
+			(xalProperListLen(f) == 3) &&
+			symbolp(alHead(alTail(f))) &&
+			alHas(amap, alHead(alTail(f))) &&
+			alEq(alHead(alGet(amap, alHead(alTail(f)))), alSym("ctr"))) {
+			cr := xalT18RwContainer(alTail(alGet(amap, alHead(alTail(f)))), alSym("__xal_a"), amap, tmap)
+			if alEq(alAt(cr, 0), alSym("ok")) {
+				return xalT12PassDefuns(
+					alTail(forms),
+					amap,
+					tmap,
+					srefs,
+					crefs,
+					decls,
+					lvsigs,
+					alCons([]any{alSym("type"), alHead(alTail(f)), alAt(cr, 1)}, acc),
+				)
+			} else {
+				return xalT12Err(alAt(cr, 1))
 			}
 		} else if alTruthy(xalT12DefunFormP(f)) {
 			r := xalT12RwDefun(f, amap, tmap, srefs, crefs, decls, lvsigs)

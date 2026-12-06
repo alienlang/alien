@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 334 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 332 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -193,7 +193,7 @@ fn xan_t15_field_refine(ty: Val, refs: Val, aliases: Val, depth: i64) -> Val {
     if (depth > 32) {
         None
     } else if (symbolp(ty) && (!ty.is_none()) && aliases.contains_key(string_downcase(ty.to_string()))) {
-        let r = xan_t15_refine_shape(aliases.get(string_downcase(ty.to_string())));
+        let r = xan_t18_rec_follow_refine(ty, aliases, 0);
         if r.is_none() {
             None
         } else {
@@ -286,13 +286,7 @@ fn xan_t15_nested_t12_p(ty: Val, aliases: Val, top: bool, depth: i64) -> bool {
     if (depth > 64) {
         true
     } else if (symbolp(ty) && (!ty.is_none())) {
-        (
-            (!al_truthy(&(top))) &&
-            (
-                aliases.contains_key(string_downcase(ty.to_string())) &&
-                (!xan_t15_refine_shape(aliases.get(string_downcase(ty.to_string()))).is_none())
-            )
-        )
+        ((!al_truthy(&(top))) && (!(xan_t18_rec_follow_refine(ty, aliases, 0)).is_none()))
     } else if (!(pairp(ty) && al_truthy(&(xan_proper_list_p(ty))))) {
         None
     } else if al_eq(head(ty), sym("quote")) {
@@ -729,7 +723,13 @@ pub fn xan_t15_rw_types(e: Val, rc: Val) -> Val {
 /// Struct declaration of one record shape: a value field per key and a presence flag per optional key.
 // local
 fn xan_t15_struct_decl(ri: Val) -> Val {
-    cons(sym("struct"), cons(string_to_symbol(al_at(ri, 0)), xan_t15_struct_fields(al_at(ri, 2), None)))
+    cons(
+        sym("struct"),
+        cons(
+            string_to_symbol(al_at(ri, 0)),
+            xan_t18_rec_open_struct_fields(ri, xan_t15_struct_fields(al_at(ri, 2), None))
+        )
+    )
 }
 
 /// Field list of xan-t15-struct-decl.
@@ -1141,7 +1141,17 @@ fn xan_t15_rw_tails(xs: Val, wenv: Val, want: Val, all_tails: bool, acc: Val, ks
         vec![true, reverse(acc), xan_t15_join_kinds(ks)]
     } else {
         let tail_p = (if al_truthy(&(all_tails)) { all_tails } else { tail(xs).is_none() });
-        let r = xan_t15_rw_expr(head(xs), wenv, (if al_truthy(&(tail_p)) { want } else { None }));
+        let r0 = xan_t15_rw_expr(head(xs), wenv, (if al_truthy(&(tail_p)) { want } else { None }));
+        let co = if (al_truthy(&(tail_p)) &&
+                al_truthy(&(al_at(r0, 0))) &&
+                stringp(want) &&
+                stringp(al_at(r0, 2)) &&
+                (!(al_at(r0, 2) == want))) {
+            xan_t18_rec_coerce_open(al_at(r0, 1), al_at(r0, 2), want, al_at(wenv, 1))
+        } else {
+            None
+        };
+        let r = (if co.is_none() { r0 } else { co });
         if (al_at(r, 0)).is_none() {
             r
         } else if ((!al_truthy(&(tail_p))) && stringp(al_at(r, 2))) {
@@ -1224,15 +1234,23 @@ fn xan_t15_bind_one(b: Val, wenv: Val, init_r: Val) -> Val {
     let typed = pairp(head(b));
     let nm = (if al_truthy(&(typed)) { head(head(b)) } else { head(b) });
     let want = (if al_truthy(&(typed)) { xan_t15_ty_rec(head(tail(head(b))), al_at(wenv, 1)) } else { None });
-    let k = al_at(init_r, 2);
-    if al_eq(k, sym("mixed")) {
+    let co = if (stringp(want) && stringp(al_at(init_r, 2)) && (!(want == al_at(init_r, 2)))) {
+        xan_t18_rec_coerce_open(al_at(init_r, 1), al_at(init_r, 2), want, al_at(wenv, 1))
+    } else {
+        None
+    };
+    let ir = (if co.is_none() { init_r } else { co });
+    let k = al_at(ir, 2);
+    if (al_at(ir, 0)).is_none() {
+        ir
+    } else if al_eq(k, sym("mixed")) {
         xan_t15_bad("Unmodelled record operation: record value with an ambiguous shape")
     } else if (stringp(want) && (!(want == k))) {
         xan_t15_bad(concat("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it", " through a typed function parameter"))
     } else if (al_truthy(&(typed)) && stringp(k) && (!(want == k))) {
         xan_t15_bad(concat("Unmodelled record operation: record bound to ", nm.to_string(), " at another type"))
     } else {
-        xan_t15_ok(vec![head(b), al_at(init_r, 1)], (if stringp(k) { k } else { (if al_eq(k, sym("clo")) { sym("clo") } else { sym("none") }) }))
+        xan_t15_ok(vec![head(b), al_at(ir, 1)], (if stringp(k) { k } else { (if al_eq(k, sym("clo")) { sym("clo") } else { sym("none") }) }))
     }
 }
 
@@ -1354,7 +1372,16 @@ fn xan_t15_rw_call_args(as_: Val, pts: Val, wenv: Val, f: Val, i: i64, acc: Val)
         vec![true, reverse(acc), None]
     } else {
         let want = xan_t15_ty_rec(head(pts), al_at(wenv, 1));
-        let r = xan_t15_rw_expr(head(as_), wenv, want);
+        let r0 = xan_t15_rw_expr(head(as_), wenv, want);
+        let co = if (al_truthy(&(al_at(r0, 0))) &&
+                stringp(want) &&
+                stringp(al_at(r0, 2)) &&
+                (!(al_at(r0, 2) == want))) {
+            xan_t18_rec_coerce_open(al_at(r0, 1), al_at(r0, 2), want, al_at(wenv, 1))
+        } else {
+            None
+        };
+        let r = (if co.is_none() { r0 } else { co });
         let k = al_at(r, 2);
         if (al_at(r, 0)).is_none() {
             r
@@ -1388,7 +1415,15 @@ fn xan_t15_lit_loop(xs: Val, ri: Val, wenv: Val, i: i64, binds: Val, got: Val, s
         } else if (f.is_none() && al_truthy(&(al_at(ri, 1)))) {
             xan_t15_bad(concat("Type error: closed record does not accept key ", k))
         } else if f.is_none() {
-            xan_t15_bad(concat("Unmodelled record operation: undeclared key ", k, " in an open record literal"))
+            let r = xan_t15_rw_expr(head(tail(xs)), wenv, None);
+            let tmp = string_to_symbol(concat("__xan_m", i.to_string()));
+            if (al_at(r, 0)).is_none() {
+                r
+            } else if al_truthy(&(xan_t15_reck_p(al_at(r, 2)))) {
+                xan_t15_bad(concat("Unmodelled record operation: record value in extra key ", k))
+            } else {
+                xan_t15_lit_loop(tail(tail(xs)), ri, wenv, al_wrap((i + 1)), cons(vec![tmp, al_at(r, 1)], binds), got, map_put(seen, k, true))
+            }
         } else {
             let want = xan_t15_ty_rec(al_at(f, 2), al_at(wenv, 1));
             let r = xan_t15_rw_expr(head(tail(xs)), wenv, want);
@@ -1417,7 +1452,10 @@ fn xan_t15_lit_finish(ri: Val, binds: Val, got: Val) -> Val {
         xan_t15_ok(vec![
             sym("let*"),
             binds,
-            cons(string_to_symbol(concat("make-", string_downcase(al_at(ri, 0)))), args)
+            cons(
+                string_to_symbol(concat("make-", string_downcase(al_at(ri, 0)))),
+                xan_t18_rec_open_lit_args(ri, args)
+            )
         ], al_at(ri, 0))
     }
 }
@@ -1852,34 +1890,7 @@ fn xan_t15_merge_args(fs: Val, ri: Val, rj: Val, acc: Val) -> Val {
 /// record, its predicates over the field read, guarded by the presence flag for an optional key.
 // local
 fn xan_t15_ref_clauses(head_2: Val, ri: Val, subj: Val, acc: Val) -> Val {
-    xan_t15_ref_clauses_loop(al_at(ri, 2), head_2, ri, subj, acc)
-}
-
-/// Loop of xan-t15-ref-clauses.
-// local
-fn xan_t15_ref_clauses_loop(fs: Val, head_2: Val, ri: Val, subj: Val, acc: Val) -> Val {
-    if fs.is_none() {
-        acc
-    } else {
-        let f = head(fs);
-        xan_t15_ref_clauses_loop(tail(fs), head_2, ri, subj, xan_t15_ref_preds(al_at(f, 5), head_2, ri, f, subj, acc))
-    }
-}
-
-/// One contract clause per predicate of one field.
-// local
-fn xan_t15_ref_preds(ps: Val, head_2: Val, ri: Val, f: Val, subj: Val, acc: Val) -> Val {
-    if ps.is_none() {
-        acc
-    } else {
-        let p = xan_t15_subst_sym(head(ps), sym("__xan_fld"), vec![xan_t15_kacc(ri, f), subj]);
-        let g = if al_truthy(&(al_at(f, 1))) {
-            p
-        } else {
-            vec![sym("or"), vec![sym("not"), vec![xan_t15_hacc(ri, f), subj]], p]
-        };
-        xan_t15_ref_preds(tail(ps), head_2, ri, f, subj, cons(vec![head_2, g], acc))
-    }
+    xan_t18_rec_ref_clauses(head_2, ri, subj, acc)
 }
 
 /// `requires` clauses for every record parameter with refined fields.

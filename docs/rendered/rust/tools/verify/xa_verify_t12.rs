@@ -1502,7 +1502,10 @@ pub fn xan_t12_check_refine_pos_in(ty: Val, tmap: Val, norm_amap: Val, tp_set: V
             if (!(xan_t12_opt_type_refine_in(ty, norm_amap, tp_set)).is_none()) {
                 true
             } else {
-                xan_t12_data_ref_app_p(ty, tmap, norm_amap, tp_set)
+                al_or(
+                    xan_t12_data_ref_app_p(ty, tmap, norm_amap, tp_set),
+                    || xan_t18_ref_container_app_p(ty, norm_amap, tp_set)
+                )
             }
         }
     } else {
@@ -1556,6 +1559,8 @@ pub fn xan_t12_expand_type(ty: Val, tmap: Val, norm_amap: Val, tp_set: Val, allo
             (eargs(xan_t12_expand_data_args(tail(ty), norm_amap, tp_set, None)))(),
             cons(true, cons(head(ty), eargs))
         )
+    } else if (al_truthy(&(allow_top)) && al_truthy(&(xan_t18_ref_container_app_p(ty, norm_amap, tp_set)))) {
+        xan_t18_expand_container_type(ty, norm_amap, tp_set)
     } else {
         xan_expand_type(ty, norm_amap, tp_set)
     }
@@ -2536,7 +2541,9 @@ pub fn xan_t14_kind_inv_in_p(stk: Val, inv_set: Val) -> Val {
         None
     } else {
         let k = xan_strip_utd(head(stk));
-        if (al_truthy(&(xan_t12_ref_k_p(k))) || al_truthy(&(xan_t12_symset_k_p(k)))) {
+        if (al_truthy(&(xan_t12_ref_k_p(k))) ||
+            al_truthy(&(xan_t12_symset_k_p(k))) ||
+            al_truthy(&(xan_t18_ref_container_kind_p(k)))) {
             true
         } else if (!(pairp(k) && al_truthy(&(xan_proper_list_p(k))))) {
             xan_t14_kind_inv_in_p(tail(stk), inv_set)
@@ -2557,6 +2564,8 @@ pub fn xan_t14_slot_inv_p(k: Val, inv_set: Val) -> Val {
     let kk = xan_strip_utd(k);
     if (!pairp(kk)) {
         None
+    } else if al_truthy(&(xan_t18_ref_container_kind_p(kk))) {
+        true
     } else if ((al_eq(head(kk), sym("struct")) || al_eq(head(kk), sym("data"))) && pairp(tail(kk))) {
         if inv_set.contains_key(head(tail(kk))) {
             true
