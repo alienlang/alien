@@ -1050,9 +1050,89 @@ theorem gpu_radix_stripe_in_bounds (bid b : Nat) :
   have h2 : b % 256 < 256 := Nat.mod_lt b (by decide)
   omega
 
+-- 61. Wave 7A Filter pushdown past Inner Join (right-side predicate, preserving bag order & residual_on).
+-- Contrasts with Theorem 24 (`left_right_push_counterexample`), which proves right-side pushdown is unsound for LEFT JOIN!
+theorem filter_push_inner_right {L R : Type} (keyL : L → Int) (keyR : R → Int)
+    (resid : L → R → Option Bool) (pR : R → Option Bool) (ls : List L) (rs : List R) :
+    filter3 (fun lr => pR lr.2) (innerJoin keyL keyR resid ls rs) =
+    innerJoin keyL keyR resid ls (filter3 pR rs) := by
+  unfold innerJoin filter3
+  induction ls with
+  | nil => rfl
+  | cons l t ih =>
+    simp only [List.flatMap_cons, List.filter_append]
+    rw [ih]
+    congr 1
+    clear ih
+    induction rs with
+    | nil => rfl
+    | cons r tr ihr =>
+      have hr' : keep3 (fun lr : L × R => pR lr.2) (l, r) = keep3 pR r := rfl
+      simp only [List.filter_cons]
+      cases hr : keep3 pR r <;>
+        cases hm : (decide (keyL l = keyR r) && keep3 (fun p => resid p.1 p.2) (l, r)) <;>
+        simp only [List.map_cons, List.filter_cons, hr', hr, hm, ↓reduceIte, Bool.false_eq_true, ihr]
+
+-- 62. Wave 7B Per-stripe conjunct simplification soundness (`dw-simplify-pred-for-stripe`):
+-- when every row in a stripe satisfies conjunct p1, dropping p1 from `p1 && p2` preserves exact row selection!
+theorem stripe_simplify_conjunct_sound {A : Type} (p1 p2 : A → Bool) (xs : List A)
+    (hall : ∀ x ∈ xs, p1 x = true) :
+    xs.filter (fun x => p1 x && p2 x) = xs.filter p2 := by
+  induction xs with
+  | nil => rfl
+  | cons x t ih =>
+    have hx : p1 x = true := hall x (List.mem_cons_self ..)
+    have ht : ∀ y ∈ t, p1 y = true := fun y hy => hall y (List.mem_cons_of_mem x hy)
+    simp only [List.filter_cons, hx, Bool.true_and, ih ht]
+
+-- 63. Wave 7B Common-Aggregate Subexpression Elimination (`finalize-cse-iv`/`fv`):
+-- reusing the accumulated sum from SUM(c) for AVG(c) over identical rows yields identical (sum, count).
+theorem agg_cse_same_col_sound (xs : List Int) :
+    let sum1 := xs.foldl (· + ·) 0
+    let avgPair := xs.foldl (fun (acc : Int × Nat) x => (acc.1 + x, acc.2 + 1)) (0, 0)
+    avgPair.1 = sum1 ∧ avgPair.2 = xs.length := by
+  dsimp only
+  suffices h : ∀ (initS : Int) (initN : Nat) (ys : List Int),
+      (ys.foldl (fun (acc : Int × Nat) x => (acc.1 + x, acc.2 + 1)) (initS, initN)).1 = ys.foldl (· + ·) initS ∧
+      (ys.foldl (fun (acc : Int × Nat) x => (acc.1 + x, acc.2 + 1)) (initS, initN)).2 = initN + ys.length by
+    have h0 := h 0 0 xs
+    simpa using h0
+  intro initS initN ys
+  induction ys generalizing initS initN with
+  | nil => simp
+  | cons y t ih =>
+    simp only [List.foldl_cons, List.length_cons]
+    have h1 := ih (initS + y) (initN + 1)
+    exact ⟨h1.1, by omega⟩
+
+-- 64. Wave 7B Commutative range-pair fusion soundness (`match-f64-rng` & `dw-filter-chunk-all`):
+-- `(lo <= x && x <= hi)` and `(x <= hi && lo <= x)` are logically identical for every ordered value.
+theorem range_pair_comm_sound (x lo hi : Int) :
+    (decide (lo ≤ x) && decide (x ≤ hi)) = (decide (x ≤ hi) && decide (lo ≤ x)) := by
+  exact Bool.and_comm _ _
+
+-- 65. Wave 7A/7B Disk-Spilling Hash Aggregation partition disjointness & key completeness:
+-- every key k lands in a unique partition p = h k % P < P, so all occurrences of k reside in partition p.
+theorem spill_hash_agg_partition_unique {V : Type} (h : Int → Nat) (P : Nat) (hp : 0 < P)
+    (xs : List (Int × V)) (row : Int × V) (hmem : row ∈ xs) :
+    ∃ p < P, row ∈ partFilter h P p xs ∧
+      ∀ q, row ∈ partFilter h P q xs → q = p := by
+  refine ⟨h row.1 % P, Nat.mod_lt _ hp, ?_, ?_⟩
+  · simp [partFilter, hmem]
+  · intro q hq
+    simp only [partFilter, List.mem_filter, decide_eq_true_eq] at hq
+    exact hq.2.symm
+
+-- 66. Wave 7B Dense Star-Join DirectArray bounds & index soundness (`FastStarHT`):
+-- when kmin <= k <= kmax and kmax - kmin < kspan, offset (k - kmin).toNat lies strictly in [0, kspan).
+theorem star_direct_array_index_in_bounds (k kmin kmax kspan : Int)
+    (hlo : kmin ≤ k) (hhi : k ≤ kmax) (hspan : kmax - kmin < kspan) :
+    0 ≤ k - kmin ∧ k - kmin < kspan := by
+  omega
+
 end AlienDwProofs
 
--- Strict axiom audit across all 60 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
+-- Strict axiom audit across all 66 theorems (must use ONLY propext, Quot.sound, Classical.choice; 0 sorryAx!)
 #print axioms AlienDwProofs.zm_skip_lt_notnull
 #print axioms AlienDwProofs.zm_skip_le_notnull
 #print axioms AlienDwProofs.zm_skip_eq_notnull
@@ -1113,3 +1193,9 @@ end AlienDwProofs
 #print axioms AlienDwProofs.kway_merge_preserves_sorted
 #print axioms AlienDwProofs.pgwire_be32_roundtrip
 #print axioms AlienDwProofs.gpu_radix_stripe_in_bounds
+#print axioms AlienDwProofs.filter_push_inner_right
+#print axioms AlienDwProofs.stripe_simplify_conjunct_sound
+#print axioms AlienDwProofs.agg_cse_same_col_sound
+#print axioms AlienDwProofs.range_pair_comm_sound
+#print axioms AlienDwProofs.spill_hash_agg_partition_unique
+#print axioms AlienDwProofs.star_direct_array_index_in_bounds
