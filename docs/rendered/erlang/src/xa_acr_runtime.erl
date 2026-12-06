@@ -290,6 +290,8 @@ xa_acr_rt_data_shared_ir(Acc) ->
         quad_data(0),
         label("acr_idle_nappers"),
         quad_data(0),
+        label("acr_idle_spinner"),
+        quad_data(0),
         label("acr_lib_stopping"),
         quad_data(0),
         quad_data(0),
@@ -399,6 +401,7 @@ xa_acr_rt_data_labels() ->
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
         "acr_rmon_next_ref",
@@ -1374,6 +1377,7 @@ xa_acr_rt_abi_mailbox_empty() ->
                             [
                                 while,
                                 ['and', ['<', sp, 4096], ['==', ['load-acq', i64, ['i64->ptr', act], 168], 0]],
+                                ['spin-hint'],
                                 ['set!', sp, ['+', sp, 1]]
                             ],
                             [
