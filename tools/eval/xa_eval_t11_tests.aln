@@ -1,6 +1,5 @@
-;;; xa_eval_t11_tests.aln -- Wave-T11 evaluator parity self-test suite (suite 17, "t11"), split out of
-;;; tools/xa_eval_ext.aln to keep that file inside its size-ratchet ceiling.  Concatenated after it into
-;;; build/xa_eval_all.aln, so every assertion helper and macro it uses is already defined above.
+;;; xa_eval_t11_tests.aln -- Wave-T11 evaluator parity self-test suite (suite 17, "t11").
+;;; EVAL_MODULES puts this shard after xa_eval_tests_a.aln, whose assertion helpers and macros it uses.
 
 ;; Suite 17: Wave-T11 evaluator parity: the exact numeric types `int` (fixnum or BigInt) and `num` (any number) in
 ;; every type position, covariant effect arguments, supertraits, default methods and parameterized impls.

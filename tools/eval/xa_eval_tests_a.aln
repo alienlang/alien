@@ -657,8 +657,8 @@
     (sys-exec (list "/bin/rmdir" dir) "")
     ok))
 
-;; Suite 13: Wave 1-3 Builtins, pvec, defstruct, match & sequential pmap (v2)
-(def xae-test-v2 () (!io !fs !net !exec !actors !jit !try)
+;; Check the V2 core forms and their short spellings.
+(def- xae-test-v2-syntax () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-check-eval "v2-main"
       "(defstruct xpt x y)
@@ -752,7 +752,11 @@
             42 3 7
             "abcd" "bcd" 66 67
             "4.0" "3.5" "-2.5" "7.0" "3.5"
-            t t t))
+            t t t))))
+
+;; Check contract opt-in, failures, and decreasing recursive calls.
+(def- xae-test-v2-contracts () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "v2-contracts-and-wave1"
       "(def clamp ((x i64) (lo i64) (hi i64)) -> i64
          (requires (<= lo hi))
@@ -846,7 +850,11 @@
          (decreases n)
          n)
        (bad-dec -1)"
-      (xae-make-env-ct))
+      (xae-make-env-ct))))
+
+;; Check ADT matching, variant validation, and name collisions.
+(def- xae-test-v2-adt-match () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "v2-adt-0field-match"
       "(data Opt (None) (Some (val i64)))
        (def opt-or ((o Opt) (d i64)) -> i64
@@ -889,8 +897,15 @@
          v50 v51 v52 v53 v54 v55 v56 v57 v58 v59
          v60 v61 v62 v63 v64)")))
 
-;; Suite 14: Sprint 2-4 Parity (27 packed vecs, !T, !caps, with-arena, generics, refinements, :when, recv-match, module/import)
-(def xae-test-sprint234 () (!io !fs !net !exec !actors !jit !try)
+;; Suite 13: Wave 1-3 Builtins, pvec, defstruct, match & sequential pmap (v2)
+(def xae-test-v2 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-v2-syntax)
+    (xae-test-v2-contracts)
+    (xae-test-v2-adt-match)))
+
+;; Check packed vector operations and reject invalid indices and elements.
+(def- xae-test-sprint234-packed-vecs () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-check-eval "sp234-packed-vecs"
       "(let* ((fv0 (f32-vec-make 3 (f64 \"1.5\")))
@@ -954,7 +969,11 @@
       ("sp234-u8-find-oob" "(u8-vec-find (u8-vec-from-list '(1 2)) 1 3)")
       ("sp234-u8-oob-val" "(u8-vec-make 2 256)")
       ("sp234-i32-oob-val" "(i32-vec-from-list '(2147483648))")
-      ("sp234-f32-len-mis" "(f32-vec-dot (f32-vec-make 2 1) (f32-vec-make 3 1))"))
+      ("sp234-f32-len-mis" "(f32-vec-dot (f32-vec-make 2 1) (f32-vec-make 3 1))"))))
+
+;; Check refinement, capability, and arena behavior, including depth and index guards.
+(def- xae-test-sprint234-arena-and-caps () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "sp234-arena-caps-gen-ref-when"
       "(data (Option a) (None) (Some (val a)))
        (data (Result a e) (Ok (val a)) (Err (err e)))
@@ -1021,7 +1040,11 @@
             7
             (vec 'err "with-arena nesting depth exceeded")
             9
-            7))
+            7))))
+
+;; Check receive patterns, module visibility, and parallel and deferred evaluation.
+(def- xae-test-sprint234-modules-and-tasks () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "sp234-recv-match"
       "(data Msg (Ping (n i64)) (Pong (s str)))
        (defun sender (p)
@@ -1126,10 +1149,15 @@
     (xae-check-error "sp234-parlet-dup" "(par-let ((x 1) (x 2)) x)")
     (xae-check-error "sp234-let-dup" "(let ((x 1) (x 2)) x)")))
 
-;; Suite 16: Wave-T9C traits, impls, trait-method dispatch and constrained generic headers.
-;; Verifies concrete dispatch over the 5 primitives plus struct/ADT targets, lexical shadowing, multi-method
-;; traits, constrained generic headers (including an effect parameter), and every rejection the contract names.
-(def xae-test-t9c () (!io !fs !net !exec !actors !jit !try)
+;; Suite 14: Sprint 2-4 Parity (27 packed vecs, !T, !caps, with-arena, generics, refinements, :when, recv-match, module/import)
+(def xae-test-sprint234 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-sprint234-packed-vecs)
+    (xae-test-sprint234-arena-and-caps)
+    (xae-test-sprint234-modules-and-tasks)))
+
+;; Check trait dispatch over primitive and declared types, including inside actors.
+(def- xae-test-t9c-dispatch () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-check-eval "t9c-dispatch-primitives"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
@@ -1178,7 +1206,11 @@
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 1)))
        (let ((me (self))) (spawn (lambda () (send me (cmp 1 2))) nil) (recv))"
-      -1)
+      -1)))
+
+;; Check invalid trait declarations, impl signatures, and constrained calls.
+(def- xae-test-t9c-trait-errors () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error "t9c-duplicate-trait"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (trait (Ord a) (cmp2 ((x a) (y a)) -> i64))")
@@ -1257,7 +1289,11 @@
        (def (pick (a Ord Ord)) ((x a) (y a)) -> i64 1)")
     (xae-check-error "t9c-trait-method-redefined-by-def"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-       (def cmp (x y) 1)")
+       (def cmp (x y) 1)")))
+
+;; Check visibility of imported, exported, and private traits and impls.
+(def- xae-test-t9c-module-traits () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "t9c-trait-inside-module"
       "(module m (export Ord cmp f)
          (trait (Ord a) (cmp ((x a) (y a)) -> i64))
@@ -1291,7 +1327,11 @@
          (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 2))
          (def g () -> i64 (cmp 1 2)))
        (import n)
-       (g)")
+       (g)")))
+
+;; Check that macros creating impls respect module visibility and hygiene.
+(def- xae-test-t9c-module-macros () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error-msg "t9c-macro-impl-priv-fn-escape-rej"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (module m (export f) (def- secret ((n i64)) -> i64 (* n 1000)) (def f () -> i64 1))
@@ -1380,13 +1420,21 @@
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 5))
        (def (pick a) ((x a)) -> i64 (let ((x 1)) (cmp x x)))
        (pick 'anything)"
-      5)
+      5)))
+
+;; Suite 16: Wave-T9C traits, impls, trait-method dispatch and constrained generic headers.
+;; Verifies concrete dispatch over the 5 primitives plus struct/ADT targets, lexical shadowing, multi-method
+;; traits, constrained generic headers (including an effect parameter), and every rejection the contract names.
+(def xae-test-t9c () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-t9c-dispatch)
+    (xae-test-t9c-trait-errors)
+    (xae-test-t9c-module-traits)
+    (xae-test-t9c-module-macros)
     (xae-test-t9c-xat)))
 
-;; Suite 16 continued: the four rejections and the two naming contracts the evaluator shares with the compiler's
-;; monomorphizer (trait/impl effect agreement, no uniqueness in a trait signature, no uninferable type argument,
-;; the specialization depth cap, the reserved `__xat_` prefix, and the generated impl and specialization names).
-(def xae-test-t9c-xat () (!io !fs !net !exec !actors !jit !try)
+;; Check effect agreement, inference, and the specialization depth limit.
+(def- xae-test-t9c-xat-specialization () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-check-error-msg "t9c-impl-drops-trait-effect"
       "(trait (Emit a) (emit ((x a)) -> i64 !io))
@@ -1481,7 +1529,11 @@
          (if (null xs) acc (min-list (cdr xs) (min-of acc (car xs)))))
        (def go () -> i64 (min-list (list 5 2 9) 100))
        (go)"
-      2)
+      2)))
+
+;; Check reserved names, trait calls, and impl method contracts.
+(def- xae-test-t9c-xat-trait-names-and-contracts () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error-msg "t9c-xat-prefix-def-rejected"
       "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)"
       "forbidden internal compiler name __xat_impl_ord_i64_cmp")
@@ -1557,7 +1609,11 @@
            (requires (>= x 0))
            (- x y)))
        (cmp -5 2)"
-      "Contract violation (requires) in cmp" (xae-make-env-ct))
+      "Contract violation (requires) in cmp" (xae-make-env-ct))))
+
+;; Check shadowed, threaded, and specialized generic calls and generated names.
+(def- xae-test-t9c-xat-generic-calls () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "t9c-generic-name-shadowed-by-let"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
@@ -1609,7 +1665,11 @@
        (data (BoxOf a) (BoxOf (v a)))
        (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))
        (unbox (BoxOf 7) 2)"
-      5)
+      5)))
+
+;; Check static trait auditing across binders, dead code, and shadowed builtins.
+(def- xae-test-t9c-xat-static-scope () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-eval "t10-m1-match-pat-shadows-generic"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
@@ -1710,7 +1770,11 @@
        (def go () -> i64 (cmp 1 (sub 5 3)))
        (def sub (a b) (- a b))
        (go)"
-      -1)
+      -1)))
+
+;; Check trait calls inside compound forms and preserve declaration diagnostic order.
+(def- xae-test-t9c-xat-static-forms () (!io !fs !net !exec !actors !jit !try)
+  (and
     (xae-check-error-msg "t9c-tcall-let-init-rejected"
       "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
        (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
@@ -1777,7 +1841,11 @@
       "(type (Box a) (list a))
        (def f ((x Q)) -> Box 1)
        42"
-      "Type error: unknown type q")
+      "Type error: unknown type q")))
+
+;; Check structural signature matching and malformed impl method annotations.
+(def- xae-test-t9c-xat-impl-types () (!io !fs !net !exec !actors !jit !try)
+  (and
     ;; An impl method annotation holding a dotted pair is a signature mismatch, as in the compiler, not a crash of
     ;; the type normaliser (parameter and return positions).
     (xae-check-error-msg "t10-impl-dotted-param-type-mismatch"
@@ -1872,6 +1940,18 @@
        (impl (Mk i64) (def mk ((x i64)) -> (fn nil str) (lambda () -> str \"ok\")))
        (funcall (mk 1))"
       "ok")))
+
+;; Suite 16 continued: the four rejections and the two naming contracts the evaluator shares with the compiler's
+;; monomorphizer (trait/impl effect agreement, no uniqueness in a trait signature, no uninferable type argument,
+;; the specialization depth cap, the reserved `__xat_` prefix, and the generated impl and specialization names).
+(def xae-test-t9c-xat () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-test-t9c-xat-specialization)
+    (xae-test-t9c-xat-trait-names-and-contracts)
+    (xae-test-t9c-xat-generic-calls)
+    (xae-test-t9c-xat-static-scope)
+    (xae-test-t9c-xat-static-forms)
+    (xae-test-t9c-xat-impl-types)))
 
 ;; Asserts that each impl annotation in `tys` (source text, printed back verbatim) is the compiler's signature
 ;; mismatch, never an evaluator crash or a silent acceptance, as a parameter and as a return type of a `Show` impl.
