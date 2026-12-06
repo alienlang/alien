@@ -511,14 +511,19 @@
     (cons (car f) (cons hdr (xa-ref-rw-vars (cdr (cdr f)) rtab tnames tpset ctx nil)))))
 
 ;; Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
-;; existing expander validates and expands; the predicate lives on in the refinement table.
+;; existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+;; keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
 (def xa-ref-rw-type-form (f tnames)
   (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
     f
     (let* ((hdr (nth 1 f))
            (tgt (nth 2 f))
-           (kind (xa-ref-spec-kind tgt tnames (xa-ref-hdr-tpset hdr))))
-      (if (equal kind 2) (list (car f) hdr (car tgt)) f))))
+           (tpset (xa-ref-hdr-tpset hdr))
+           (kind (xa-ref-spec-kind tgt tnames tpset)))
+      (cond
+        ((equal kind 2) (list (car f) hdr (car tgt)))
+        ((xa-rec-type-p tgt) (list (car f) hdr (xa-rec-strip-ref tgt tnames tpset)))
+        (t f)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Lambda bodies
@@ -737,7 +742,7 @@
   (cond
     ((null (pairp ps)) nil)
     ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (nth 1 (car ps)))
-       (xa-proper-list-p (nth 1 (car ps))) (>= (xa-list-len (nth 1 (car ps))) 3))
+       (xa-proper-list-p (nth 1 (car ps))) (or (>= (xa-list-len (nth 1 (car ps))) 3) (xa-rec-ref-scan-p (nth 1 (car ps)))))
      t)
     (t (xa-ref-binders-refined-p (cdr ps)))))
 
@@ -748,10 +753,11 @@
     ((and (pairp (car vs)) (xa-ref-binders-refined-p (cdr (car vs)))) t)
     (t (xa-ref-vars-refined-p (cdr vs)))))
 
-;; True when a definition's `->` return annotation nests an inline refinement spec.
+;; True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 (def xa-ref-ret-refined-p (rest)
   (let ((sig (xa-split-defun-sig rest)))
-    (and (nth 0 sig) (pairp (nth 1 sig)) (xa-proper-list-p (nth 1 sig)) (>= (xa-list-len (nth 1 sig)) 3))))
+    (and (nth 0 sig) (pairp (nth 1 sig)) (xa-proper-list-p (nth 1 sig))
+      (or (>= (xa-list-len (nth 1 sig)) 3) (xa-rec-ref-scan-p (nth 1 sig))))))
 
 ;; Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
 ;; a refined parameter or return on a definition.
@@ -764,7 +770,8 @@
         (let ((hn (xa-ref-low (car f))))
           (cond
             ((and (equal hn "type") (xa-proper-list-p f) (equal (xa-list-len f) 3)
-               (pairp (nth 2 f)) (xa-proper-list-p (nth 2 f)) (>= (xa-list-len (nth 2 f)) 3))
+               (pairp (nth 2 f)) (xa-proper-list-p (nth 2 f))
+               (or (>= (xa-list-len (nth 2 f)) 3) (xa-rec-ref-scan-p (nth 2 f))))
              t)
             ((and (xa-str-in hn "struct" "defstruct") (xa-ref-binders-refined-p (cdr (cdr f)))) t)
             ((and (equal hn "data") (xa-ref-vars-refined-p (cdr (cdr f)))) t)
