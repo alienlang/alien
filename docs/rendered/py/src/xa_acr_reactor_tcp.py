@@ -183,7 +183,16 @@ def xa_acr_reactor_tcp_read_routines():
                                     ]
                                 ],
                                 [sym("epp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdep_ptr", sym("fd")]],
-                                [sym("dtok"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16]],
+                                [
+                                    sym("dtok"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24], 1],
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16],
+                                        0
+                                    ]
+                                ],
                                 [
                                     sym("wtok"),
                                     sym("i64"),

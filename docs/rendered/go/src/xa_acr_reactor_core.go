@@ -3705,6 +3705,20 @@ func xaAcrReactorCoreCancelRoutines() any {
 														[]any{
 															alSym("=="),
 															[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 112},
+															8,
+														},
+														[]any{
+															alSym("call-void"),
+															"rt_acr_udp_wait_cancelled",
+															alSym("sh"),
+															[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 16},
+														},
+													},
+													[]any{
+														alSym("if"),
+														[]any{
+															alSym("=="),
+															[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 112},
 															3,
 														},
 														[]any{alSym("call-void"), "rt_acr_upb_cancel_locked", alSym("sh"), alSym("cur"), alSym("res")},
