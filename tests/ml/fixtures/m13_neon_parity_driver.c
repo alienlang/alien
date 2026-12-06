@@ -791,7 +791,7 @@ static void test_metal_contract_and_msl_audit(void) {
     }
 
     int nk = rt_metal_kernel_count();
-    if (nk != 11) fail_msg("msl_check", "expected 11 Metal kernels");
+    if (nk != 18) fail_msg("msl_check", "expected 18 Metal kernels");
     for (int i = 0; i < nk; ++i) {
         const char *kname = rt_metal_kernel_name(i);
         if (!kname) fail_msg("msl_check", "NULL kernel name");

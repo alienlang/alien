@@ -2,13 +2,15 @@
 #define ALIEN_ML_RT_METAL_OPS_H
 
 /* -------------------------------------------------------------------------
- * Standalone Apple Silicon Metal GPU backend C11 interface and embedded MSL
- * shaders for Alien-ML inference (FP32/FP16 GEMM/GEMV, Q8_0/Q4_G32
- * dequant-GEMV, RMSNorm, RoPE, Softmax, Causal SDPA, SwiGLU).
+ * Apple Silicon Metal GPU backend C11 interface and embedded MSL shaders for
+ * Alien-ML inference: FP32/FP16 GEMM (simdgroup_matrix 64x64 tiles with an
+ * exact 16x16 scalar fallback), GEMV, Q8_0/Q4_G32 dequant-GEMV, RMSNorm,
+ * RoPE, Softmax, strided-KV causal GQA SDPA, SwiGLU, residual add, token
+ * embedding, FP32<->FP16 casts and 3D strided copies (KV-cache append and
+ * head permutes), enough for a zero-host-roundtrip Transformer decode.
  *
- * Integration note: this module provides the standalone C11 / Objective-C
- * Metal backend API and is not yet wired into alien_ml_rt.c daemon RPC
- * dispatch.
+ * Integration: ext/ml/rt_metal_dispatch.h wires this API into the
+ * alien_ml_rt.c daemon (`--device metal`), see that header for the verbs.
  *
  * Hardware / threading contracts:
  *   - Requires a Metal GPU with 32-lane SIMD width (threadExecutionWidth == 32)
@@ -68,9 +70,34 @@ typedef struct {
     uint64_t pool_hits;
     uint64_t pool_misses;
     uint64_t dispatches;
+    bool simdgroup_matrix;   /* simdgroup_matrix GEMM pipelines compiled for this device */
+    bool simdgroup_enabled;  /* GEMM currently routes eligible shapes to the simdgroup kernels */
 } RtMetalInfo;
 
-#define RT_METAL_KERNEL_COUNT 11
+/* Token id element type for rt_metal_embed_f32 (little-endian; i64 ids must fit in 32 bits). */
+typedef enum {
+    RT_METAL_ID_U32 = 0,
+    RT_METAL_ID_I32 = 1,
+    RT_METAL_ID_I64 = 2
+} RtMetalIdKind;
+
+/* 3D strided f32 copy, in elements:
+ *   dst[dst_off + i0*dst_s0 + i1*dst_s1 + i2] = src[src_off + i0*src_s0 + i1*src_s1 + i2]
+ * for i0 < n0, i1 < n1, i2 < n2. Destination addresses must be distinct (checked). */
+typedef struct {
+    uint32_t n0, n1, n2;
+    uint64_t src_off, src_s0, src_s1;
+    uint64_t dst_off, dst_s0, dst_s1;
+} RtMetalCopy3D;
+
+/* Shader loops step 32-bit indices by up to 512 (k += 32, j += 256, d_base += 256, tile * 16);
+ * keep every looped extent below UINT32_MAX - 512 so no index can wrap and loop forever. */
+#define RT_METAL_MAX_DIM (UINT32_MAX - 512u)
+
+/* Kernels 0..RT_METAL_BASE_KERNEL_COUNT-1 form the portable library; the simdgroup_matrix
+ * GEMM kernels after them are optional (compiled out with ALIEN_NO_SIMDGROUP_MATRIX). */
+#define RT_METAL_KERNEL_COUNT 18
+#define RT_METAL_BASE_KERNEL_COUNT 16
 
 static inline int rt_metal_kernel_count(void) {
     return RT_METAL_KERNEL_COUNT;
@@ -88,14 +115,22 @@ static inline const char *rt_metal_kernel_name(int idx) {
         "alien_rope_f32",
         "alien_softmax_f32",
         "alien_causal_sdpa_f32",
-        "alien_swiglu_f32"
+        "alien_swiglu_f32",
+        "alien_add_f32",
+        "alien_embed_f32",
+        "alien_cast_f32_to_f16",
+        "alien_cast_f16_to_f32",
+        "alien_copy_strided_f32",
+        "alien_gemm_f32_sg",
+        "alien_gemm_f16_sg"
     };
     if (idx < 0 || idx >= RT_METAL_KERNEL_COUNT) return NULL;
     return names[idx];
 }
 
 /* Single source of truth for the embedded Metal Shading Language (MSL) library.
- * Compiled on macOS with fastMathEnabled = NO for strict IEEE-754 parity. */
+ * Compiled on macOS with fastMathEnabled = NO for strict IEEE-754 parity; the
+ * simdgroup_matrix section is dropped by defining ALIEN_NO_SIMDGROUP_MATRIX. */
 static inline const char *rt_metal_msl_source(void) {
     static const char msl[] =
         "#include <metal_stdlib>\n"
@@ -128,6 +163,7 @@ static inline const char *rt_metal_msl_source(void) {
         "    uint S;\n"
         "    uint D;\n"
         "    uint bwd;\n"
+        "    uint pos_off;\n"
         "};\n"
         "\n"
         "struct SoftmaxParams {\n"
@@ -144,10 +180,31 @@ static inline const char *rt_metal_msl_source(void) {
         "    uint D;\n"
         "    float scale;\n"
         "    uint causal;\n"
+        "    uint Sk_cap;\n"
         "};\n"
         "\n"
         "struct ElemParams {\n"
         "    uint n;\n"
+        "};\n"
+        "\n"
+        "struct EmbedParams {\n"
+        "    uint T;\n"
+        "    uint D;\n"
+        "    uint V;\n"
+        "    uint id_kind;\n"
+        "};\n"
+        "\n"
+        "struct CopyParams {\n"
+        "    uint n0;\n"
+        "    uint n1;\n"
+        "    uint n2;\n"
+        "    uint pad;\n"
+        "    ulong src_off;\n"
+        "    ulong src_s0;\n"
+        "    ulong src_s1;\n"
+        "    ulong dst_off;\n"
+        "    ulong dst_s0;\n"
+        "    ulong dst_s1;\n"
         "};\n"
         "\n"
         "/* 1. Tiled 16x16 FP32 GEMM supporting trans_a / trans_b and odd shapes. */\n"
@@ -378,8 +435,13 @@ static inline const char *rt_metal_msl_source(void) {
         "    }\n"
         "    float ss_tot = sdata[0];\n"
         "    float inv = rsqrt(ss_tot / float(p.D) + p.eps);\n"
-        "    if (isinf(ss_tot)) {\n"
-        "        /* FP32 sum of squares overflowed: rescale by max|x| (matches the FP64 CPU path). */\n"
+        "    float pre = 1.0f;\n"
+        "    bool big = isinf(ss_tot);\n"
+        "    if (big || (ss_tot < 8.67361738e-19f && p.eps < 1.45519152e-11f)) {\n"
+        "        /* The FP32 sum of squares overflowed (max|x| > 2^48) or, with a negligible eps\n"
+        "         * (< 2^-36), fell below 2^-60 where squares underflow: rescale by max|x| like the FP64\n"
+        "         * CPU path. A 2^-64 (2^64) pre-scale keeps every factor normal, since 1/max|x| alone is\n"
+        "         * subnormal once max|x| > 2^126 and MSL lets GPUs flush FP32 subnormals to zero. */\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        float amax = 0.0f;\n"
         "        for (uint j = tid; j < p.D; j += nt) amax = fmax(amax, fabs(xr[j]));\n"
@@ -392,10 +454,11 @@ static inline const char *rt_metal_msl_source(void) {
         "        amax = sdata[0];\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        if (isfinite(amax) && amax > 0.0f) {\n"
-        "            float rs = 1.0f / amax;\n"
+        "            float k_pre = big ? 5.42101086242752217e-20f : 1.84467440737095516e19f;\n"
+        "            float rs = 1.0f / (amax * k_pre); /* big: (2^-64, 2^16), small: [2^-34, 2^85] */\n"
         "            float sc = 0.0f;\n"
         "            for (uint j = tid; j < p.D; j += nt) {\n"
-        "                float v = xr[j] * rs;\n"
+        "                float v = (xr[j] * k_pre) * rs;\n"
         "                sc = fma(v, v, sc);\n"
         "            }\n"
         "            sdata[tid] = sc;\n"
@@ -404,17 +467,23 @@ static inline const char *rt_metal_msl_source(void) {
         "                if (tid < s) sdata[tid] += sdata[tid + s];\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            }\n"
-        "            float ms = sdata[0] / float(p.D) + (p.eps * rs) * rs;\n"
-        "            inv = rs * rsqrt(ms);\n"
+        "            /* eps/max|x|^2: a flushed term was negligible; an infinite one means eps dominates,\n"
+        "             * so the unscaled inv above is already accurate. */\n"
+        "            float ia = rs * k_pre;\n"
+        "            float ms = sdata[0] / float(p.D) + ((p.eps != 0.0f) ? (p.eps * ia) * ia : 0.0f);\n"
+        "            if (isfinite(ms)) {\n"
+        "                inv = rs * rsqrt(ms);\n"
+        "                pre = k_pre;\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "    for (uint j = tid; j < p.D; j += nt) {\n"
-        "        float v = xr[j] * inv;\n"
+        "        float v = (xr[j] * pre) * inv;\n"
         "        yr[j] = (p.has_weight != 0u) ? (v * W[j]) : v;\n"
         "    }\n"
         "}\n"
         "\n"
-        "/* 8. NeoX half-split RoPE forward/backward. */\n"
+        "/* 8. NeoX half-split RoPE forward/backward (cos/sin row = pos_off + row % S). */\n"
         "kernel void alien_rope_f32(\n"
         "    device const float* X [[buffer(0)]],\n"
         "    device const float* C [[buffer(1)]],\n"
@@ -430,7 +499,7 @@ static inline const char *rt_metal_msl_source(void) {
         "    uint k = gid - r * half_d;\n"
         "    uint s = r % p.S;\n"
         "    ulong base_xy = ulong(r) * ulong(p.D);\n"
-        "    ulong base_cs = ulong(s) * ulong(half_d) + ulong(k);\n"
+        "    ulong base_cs = (ulong(p.pos_off) + ulong(s)) * ulong(half_d) + ulong(k);\n"
         "    float x1 = X[base_xy + ulong(k)];\n"
         "    float x2 = X[base_xy + ulong(half_d) + ulong(k)];\n"
         "    float c = C[base_cs];\n"
@@ -503,7 +572,8 @@ static inline const char *rt_metal_msl_source(void) {
         "    for (uint j = tid; j < p.D; j += nt) yr[j] *= inv;\n"
         "}\n"
         "\n"
-        "/* 10. Causal/non-causal online-softmax SDPA with GQA (1 simdgroup per (bh, qi)). */\n"
+        "/* 10. Causal/non-causal online-softmax SDPA with GQA (1 simdgroup per (bh, qi)); K/V rows of\n"
+        " * kv head j start at j * Sk_cap so a [H_kv, Sk_cap, D] KV cache is read in place. */\n"
         "kernel void alien_causal_sdpa_f32(\n"
         "    device const float* Q [[buffer(0)]],\n"
         "    device const float* K [[buffer(1)]],\n"
@@ -535,10 +605,12 @@ static inline const char *rt_metal_msl_source(void) {
         "        for (uint d = lane; d < p.D; d += 32u) o_row[d] = 0.0f;\n"
         "        return;\n"
         "    }\n"
-        "    /* Normalized online softmax: o is kept as a convex combination of V rows so it never\n"
-        "     * overflows when V is finite. -Inf scores are skipped; +Inf/NaN scores or an empty\n"
-        "     * (all -Inf) row yield NaN, matching the exact CPU row softmax. Head_dim is processed\n"
-        "     * in chunks of up to 256 (8 floats per lane) for arbitrary D. */\n"
+        "    /* Normalized online softmax: acc holds a convex combination of the halved V rows. The\n"
+        "     * rounded weights c_old + c_new may exceed 1 by an ulp, so the halving keeps a finite V\n"
+        "     * from overflowing near FLT_MAX, and the final doubling saturates at +/-FLT_MAX, which\n"
+        "     * bounds the exact result. -Inf scores are skipped; +Inf/NaN scores or an empty (all -Inf)\n"
+        "     * row yield NaN, matching the exact CPU row softmax. Head_dim is processed in chunks of up\n"
+        "     * to 256 (8 floats per lane) for arbitrary D. */\n"
         "    for (uint d_base = 0u; d_base < p.D; d_base += 256u) {\n"
         "        float acc[8];\n"
         "        for (uint u = 0u; u < 8u; ++u) acc[u] = 0.0f;\n"
@@ -546,7 +618,7 @@ static inline const char *rt_metal_msl_source(void) {
         "        float l = 0.0f;\n"
         "        bool bad = false;\n"
         "        for (uint kj = 0u; kj < k_limit; ++kj) {\n"
-        "            ulong kv_off = (ulong(bh_kv) * ulong(p.Sk) + ulong(kj)) * ulong(p.D);\n"
+        "            ulong kv_off = (ulong(bh_kv) * ulong(p.Sk_cap) + ulong(kj)) * ulong(p.D);\n"
         "            device const float* k_row = K + kv_off;\n"
         "            device const float* v_row = V + kv_off;\n"
         "            float dot = 0.0f;\n"
@@ -565,7 +637,7 @@ static inline const char *rt_metal_msl_source(void) {
         "            float c_new = prob / l_new;\n"
         "            for (uint u = 0u; u < 8u; ++u) {\n"
         "                uint d = d_base + u * 32u + lane;\n"
-        "                if (d < p.D) acc[u] = fma(c_new, v_row[d], acc[u] * c_old);\n"
+        "                if (d < p.D) acc[u] = fma(c_new, 0.5f * v_row[d], acc[u] * c_old);\n"
         "            }\n"
         "            l = l_new;\n"
         "            m = m_new;\n"
@@ -573,7 +645,11 @@ static inline const char *rt_metal_msl_source(void) {
         "        bool empty = bad || !(l > 0.0f);\n"
         "        for (uint u = 0u; u < 8u; ++u) {\n"
         "            uint d = d_base + u * 32u + lane;\n"
-        "            if (d < p.D) o_row[d] = empty ? NAN : acc[u];\n"
+        "            if (d < p.D) {\n"
+        "                float o = acc[u] * 2.0f;\n"
+        "                if (isinf(o) && isfinite(acc[u])) o = copysign(FLT_MAX, acc[u]);\n"
+        "                o_row[d] = empty ? NAN : o;\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -600,8 +676,257 @@ static inline const char *rt_metal_msl_source(void) {
         "        s = (x * e) / (1.0f + e);\n"
         "    }\n"
         "    out[gid] = s * up[gid];\n"
-        "}\n";
+        "}\n"
+        "\n"
+        "/* 12. Residual add: out[i] = a[i] + b[i] (out may alias a or b). */\n"
+        "kernel void alien_add_f32(\n"
+        "    device const float* a [[buffer(0)]],\n"
+        "    device const float* b [[buffer(1)]],\n"
+        "    device float*       out [[buffer(2)]],\n"
+        "    constant ElemParams& p [[buffer(3)]],\n"
+        "    uint gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid >= p.n) return;\n"
+        "    out[gid] = a[gid] + b[gid];\n"
+        "}\n"
+        "\n"
+        "/* 13. Token embedding gather: out[t, d] = table[ids[t], d]; an out-of-range id yields a zero\n"
+        " * row (the host rejects such ids before dispatch). ids are u32, i32 or i64 (lo, hi words). */\n"
+        "kernel void alien_embed_f32(\n"
+        "    device const float* table [[buffer(0)]],\n"
+        "    device const uint*  ids   [[buffer(1)]],\n"
+        "    device float*       out   [[buffer(2)]],\n"
+        "    constant EmbedParams& p   [[buffer(3)]],\n"
+        "    uint gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    ulong total = ulong(p.T) * ulong(p.D);\n"
+        "    if (ulong(gid) >= total) return;\n"
+        "    uint t = gid / p.D;\n"
+        "    uint d = gid - t * p.D;\n"
+        "    uint id = 0u;\n"
+        "    bool ok = false;\n"
+        "    if (p.id_kind == 2u) {\n"
+        "        id = ids[ulong(t) * 2ul];\n"
+        "        ok = (ids[ulong(t) * 2ul + 1ul] == 0u) && (id < p.V);\n"
+        "    } else if (p.id_kind == 1u) {\n"
+        "        int sid = as_type<int>(ids[t]);\n"
+        "        ok = (sid >= 0) && (uint(sid) < p.V);\n"
+        "        id = uint(sid);\n"
+        "    } else {\n"
+        "        id = ids[t];\n"
+        "        ok = id < p.V;\n"
+        "    }\n"
+        "    out[ulong(gid)] = ok ? table[ulong(id) * ulong(p.D) + ulong(d)] : 0.0f;\n"
+        "}\n"
+        "\n"
+        "/* 14. FP32 -> IEEE binary16 cast (round to nearest even, overflow to Inf). */\n"
+        "kernel void alien_cast_f32_to_f16(\n"
+        "    device const float* x [[buffer(0)]],\n"
+        "    device half*        y [[buffer(1)]],\n"
+        "    constant ElemParams& p [[buffer(2)]],\n"
+        "    uint gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid >= p.n) return;\n"
+        "    y[gid] = half(x[gid]);\n"
+        "}\n"
+        "\n"
+        "/* 15. IEEE binary16 -> FP32 cast (exact). */\n"
+        "kernel void alien_cast_f16_to_f32(\n"
+        "    device const half* x [[buffer(0)]],\n"
+        "    device float*      y [[buffer(1)]],\n"
+        "    constant ElemParams& p [[buffer(2)]],\n"
+        "    uint gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid >= p.n) return;\n"
+        "    y[gid] = float(x[gid]);\n"
+        "}\n"
+        "\n"
+        "/* 16. 3D strided FP32 copy (KV-cache append, [S,H,D] <-> [H,S,D] permutes), 64-bit offsets. */\n"
+        "kernel void alien_copy_strided_f32(\n"
+        "    device const float* src [[buffer(0)]],\n"
+        "    device float*       dst [[buffer(1)]],\n"
+        "    constant CopyParams& p  [[buffer(2)]],\n"
+        "    uint3 gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid.x >= p.n2 || gid.y >= p.n1 || gid.z >= p.n0) return;\n"
+        "    ulong si = p.src_off + ulong(gid.z) * p.src_s0 + ulong(gid.y) * p.src_s1 + ulong(gid.x);\n"
+        "    ulong di = p.dst_off + ulong(gid.z) * p.dst_s0 + ulong(gid.y) * p.dst_s1 + ulong(gid.x);\n"
+        "    dst[di] = src[si];\n"
+        "}\n"
+        "\n"
+        "#ifndef ALIEN_NO_SIMDGROUP_MATRIX\n"
+        "#include <metal_simdgroup_matrix>\n"
+        "\n"
+        "/* 17/18. simdgroup_matrix GEMM: 64x64 output tile per 128-thread threadgroup, BK = 16,\n"
+        " * 4 simdgroups each owning a 32x32 quadrant (4x4 simdgroup_float8x8 FP32 accumulators).\n"
+        " * A/B tiles are staged (zero padded, any transpose) in padded threadgroup memory; each\n"
+        " * 8x8 result goes through a per-simdgroup scratch so odd edges never write out of bounds. */\n"
+        "#define ALIEN_SG_BM 64u\n"
+        "#define ALIEN_SG_BN 64u\n"
+        "#define ALIEN_SG_BK 16u\n"
+        "#define ALIEN_SG_LDA 24u\n"
+        "#define ALIEN_SG_LDB 72u\n"
+        "\n"
+        "template <typename T, typename OutT>\n"
+        "inline void alien_sg_gemm_tile(\n"
+        "    device const T* A, device const T* B, device OutT* C, constant GemmParams& p,\n"
+        "    threadgroup T* As, threadgroup T* Bs, threadgroup float* Cs,\n"
+        "    uint2 tgid, uint tid, uint sid, uint lane)\n"
+        "{\n"
+        "    uint row0 = tgid.y * ALIEN_SG_BM;\n"
+        "    uint col0 = tgid.x * ALIEN_SG_BN;\n"
+        "    uint sg_r = (sid >> 1) * 32u;\n"
+        "    uint sg_c = (sid & 1u) * 32u;\n"
+        "    simdgroup_float8x8 acc[4][4];\n"
+        "    for (uint i = 0u; i < 4u; ++i) {\n"
+        "        for (uint j = 0u; j < 4u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+        "    }\n"
+        "    for (uint k0 = 0u; k0 < p.K; k0 += ALIEN_SG_BK) {\n"
+        "        for (uint idx = tid; idx < ALIEN_SG_BM * ALIEN_SG_BK; idx += 128u) {\n"
+        "            uint r = idx / ALIEN_SG_BK;\n"
+        "            uint c = idx - r * ALIEN_SG_BK;\n"
+        "            uint gm = row0 + r;\n"
+        "            uint gk = k0 + c;\n"
+        "            T v = T(0);\n"
+        "            if (gm < p.M && gk < p.K) {\n"
+        "                v = (p.trans_a != 0u) ? A[ulong(gk) * ulong(p.M) + ulong(gm)]\n"
+        "                                      : A[ulong(gm) * ulong(p.K) + ulong(gk)];\n"
+        "            }\n"
+        "            As[r * ALIEN_SG_LDA + c] = v;\n"
+        "        }\n"
+        "        for (uint idx = tid; idx < ALIEN_SG_BK * ALIEN_SG_BN; idx += 128u) {\n"
+        "            uint r = idx / ALIEN_SG_BN;\n"
+        "            uint c = idx - r * ALIEN_SG_BN;\n"
+        "            uint gk = k0 + r;\n"
+        "            uint gn = col0 + c;\n"
+        "            T v = T(0);\n"
+        "            if (gk < p.K && gn < p.N) {\n"
+        "                v = (p.trans_b != 0u) ? B[ulong(gn) * ulong(p.K) + ulong(gk)]\n"
+        "                                      : B[ulong(gk) * ulong(p.N) + ulong(gn)];\n"
+        "            }\n"
+        "            Bs[r * ALIEN_SG_LDB + c] = v;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        for (uint kk = 0u; kk < ALIEN_SG_BK; kk += 8u) {\n"
+        "            simdgroup_matrix<T, 8, 8> ma[4];\n"
+        "            simdgroup_matrix<T, 8, 8> mb[4];\n"
+        "            for (uint i = 0u; i < 4u; ++i) {\n"
+        "                simdgroup_load(ma[i], As + (sg_r + i * 8u) * ALIEN_SG_LDA + kk, ALIEN_SG_LDA);\n"
+        "                simdgroup_load(mb[i], Bs + kk * ALIEN_SG_LDB + sg_c + i * 8u, ALIEN_SG_LDB);\n"
+        "            }\n"
+        "            for (uint i = 0u; i < 4u; ++i) {\n"
+        "                for (uint j = 0u; j < 4u; ++j) {\n"
+        "                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    threadgroup float* scratch = Cs + sid * 64u;\n"
+        "    for (uint i = 0u; i < 4u; ++i) {\n"
+        "        for (uint j = 0u; j < 4u; ++j) {\n"
+        "            uint gr = row0 + sg_r + i * 8u;\n"
+        "            uint gc = col0 + sg_c + j * 8u;\n"
+        "            if (gr >= p.M || gc >= p.N) continue;\n"
+        "            simdgroup_store(acc[i][j], scratch, 8u);\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint e = lane; e < 64u; e += 32u) {\n"
+        "                uint rr = gr + (e >> 3);\n"
+        "                uint cc = gc + (e & 7u);\n"
+        "                if (rr < p.M && cc < p.N) C[ulong(rr) * ulong(p.N) + ulong(cc)] = OutT(scratch[e]);\n"
+        "            }\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "/* 17. simdgroup_float8x8 FP32 GEMM (FP32 accumulation, all transposes, odd shapes). */\n"
+        "kernel void alien_gemm_f32_sg(\n"
+        "    device const float* A [[buffer(0)]],\n"
+        "    device const float* B [[buffer(1)]],\n"
+        "    device float*       C [[buffer(2)]],\n"
+        "    constant GemmParams& p [[buffer(3)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint tid  [[thread_index_in_threadgroup]],\n"
+        "    uint sid  [[simdgroup_index_in_threadgroup]],\n"
+        "    uint lane [[thread_index_in_simdgroup]])\n"
+        "{\n"
+        "    threadgroup float As[ALIEN_SG_BM * ALIEN_SG_LDA];\n"
+        "    threadgroup float Bs[ALIEN_SG_BK * ALIEN_SG_LDB];\n"
+        "    threadgroup float Cs[4u * 64u];\n"
+        "    alien_sg_gemm_tile<float, float>(A, B, C, p, As, Bs, Cs, tgid, tid, sid, lane);\n"
+        "}\n"
+        "\n"
+        "/* 18. simdgroup_half8x8 inputs x FP32 simdgroup_float8x8 accumulators, one RNE binary16 store. */\n"
+        "kernel void alien_gemm_f16_sg(\n"
+        "    device const half* A [[buffer(0)]],\n"
+        "    device const half* B [[buffer(1)]],\n"
+        "    device half*       C [[buffer(2)]],\n"
+        "    constant GemmParams& p [[buffer(3)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint tid  [[thread_index_in_threadgroup]],\n"
+        "    uint sid  [[simdgroup_index_in_threadgroup]],\n"
+        "    uint lane [[thread_index_in_simdgroup]])\n"
+        "{\n"
+        "    threadgroup half  As[ALIEN_SG_BM * ALIEN_SG_LDA];\n"
+        "    threadgroup half  Bs[ALIEN_SG_BK * ALIEN_SG_LDB];\n"
+        "    threadgroup float Cs[4u * 64u];\n"
+        "    alien_sg_gemm_tile<half, half>(A, B, C, p, As, Bs, Cs, tgid, tid, sid, lane);\n"
+        "}\n"
+        "#endif /* ALIEN_NO_SIMDGROUP_MATRIX */\n";
     return msl;
+}
+
+/* Validates a 3D strided copy against src/dst extents (in f32 elements) with 64-bit overflow
+ * checks, and requires distinct destination addresses (dst_s1 >= n2 and
+ * dst_s0 >= (n1 - 1) * dst_s1 + n2 whenever that dimension has extent > 1). Shared by the Metal
+ * and CPU paths so both accept and reject exactly the same copies. */
+static inline RtMetalStatus rt_metal_copy3d_check(const RtMetalCopy3D *c, uint64_t src_elems,
+                                                  uint64_t dst_elems) {
+    if (!c) return RT_METAL_ERR_INVALID_ARG;
+    if (c->n0 == 0u || c->n1 == 0u || c->n2 == 0u) return RT_METAL_OK;
+    if (c->n0 > RT_METAL_MAX_DIM || c->n1 > RT_METAL_MAX_DIM || c->n2 > RT_METAL_MAX_DIM) {
+        return RT_METAL_ERR_OVERFLOW;
+    }
+    uint64_t a = 0, b = 0, last = 0;
+    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->src_s0, &a) ||
+        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->src_s1, &b) ||
+        __builtin_add_overflow(c->src_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
+        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
+        return RT_METAL_ERR_OVERFLOW;
+    }
+    if (last >= src_elems) return RT_METAL_ERR_INVALID_ARG;
+    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->dst_s0, &a) ||
+        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->dst_s1, &b) ||
+        __builtin_add_overflow(c->dst_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
+        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
+        return RT_METAL_ERR_OVERFLOW;
+    }
+    if (last >= dst_elems) return RT_METAL_ERR_INVALID_ARG;
+    if (c->n1 > 1u && c->dst_s1 < (uint64_t)c->n2) return RT_METAL_ERR_INVALID_ARG;
+    if (c->n0 > 1u && c->dst_s0 < b + (uint64_t)c->n2) return RT_METAL_ERR_INVALID_ARG;
+    return RT_METAL_OK;
+}
+
+/* Returns true iff every one of the T little-endian token ids is in [0, V). */
+static inline bool rt_metal_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtMetalIdKind kind) {
+    const uint8_t *p = (const uint8_t *)ids;
+    for (uint32_t t = 0; t < T; ++t) {
+        if (kind == RT_METAL_ID_I64) {
+            int64_t v;
+            memcpy(&v, p + (size_t)t * 8u, sizeof(v));
+            if (v < 0 || v >= (int64_t)V) return false;
+        } else if (kind == RT_METAL_ID_I32) {
+            int32_t v;
+            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
+            if (v < 0 || (uint32_t)v >= V) return false;
+        } else {
+            uint32_t v;
+            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
+            if (v >= V) return false;
+        }
+    }
+    return true;
 }
 
 #if defined(__APPLE__) || defined(RT_METAL_NO_INLINE_STUBS)
@@ -631,7 +956,11 @@ RtMetalStatus rt_metal_pool_trim(RtMetalCtx *ctx);
  *   sdpa:   Q/O [B,H,Sq,D], K/V [B,H_kv,Sk,D], head h reads kv head h / (H / H_kv); the causal
  *           mask is bottom-right aligned (query i sees keys [0, i + Sk - Sq + 1)); a query that
  *           sees no key yields 0, a row with a NaN/+Inf score or only -Inf scores yields NaN.
- * Every extent must be <= UINT32_MAX - 512 (RT_METAL_ERR_OVERFLOW otherwise). */
+ *   add:    out[i] = a[i] + b[i]; embed: out[t, :] = table[ids[t], :] (ids checked < V on the host).
+ *   cast:   f32 -> f16 (RNE, overflow to Inf) and f16 -> f32 (exact).
+ *   gemm uses the simdgroup_matrix kernels when M, N, K >= 16 and they are available and enabled
+ *   (rt_metal_set_simdgroup, ALIEN_METAL_NO_SIMDGROUP=1 disables at init), else the 16x16 kernels.
+ * Every extent must be <= RT_METAL_MAX_DIM (RT_METAL_ERR_OVERFLOW otherwise). */
 RtMetalStatus rt_metal_gemm_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
                                 uint32_t M, uint32_t N, uint32_t K, bool trans_a, bool trans_b);
 RtMetalStatus rt_metal_gemm_f16(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_c,
@@ -656,6 +985,25 @@ RtMetalStatus rt_metal_causal_sdpa_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h
                                        float scale, bool causal);
 RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_up,
                                   uint64_t h_out, uint32_t n);
+RtMetalStatus rt_metal_rope_ex_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, uint64_t h_sin,
+                                   uint64_t h_y, uint32_t rows, uint32_t S, uint32_t D,
+                                   uint32_t pos_off, bool bwd);
+RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
+                                        uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
+                                        uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
+                                        float scale, bool causal);
+RtMetalStatus rt_metal_add_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b, uint64_t h_out, uint32_t n);
+RtMetalStatus rt_metal_embed_f32(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
+                                 uint32_t T, uint32_t D, uint32_t V, RtMetalIdKind id_kind);
+RtMetalStatus rt_metal_cast_f32_to_f16(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n);
+RtMetalStatus rt_metal_cast_f16_to_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n);
+RtMetalStatus rt_metal_copy_strided_f32(RtMetalCtx *ctx, uint64_t h_src, uint64_t h_dst,
+                                        const RtMetalCopy3D *c);
+RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable);
+bool rt_metal_simdgroup_active(const RtMetalCtx *ctx);
+/* CPU-visible base address of a shared-storage buffer (NULL for a bad handle). Contents are only
+ * coherent between synchronous ops, which every compute call above is. */
+void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes);
 
 #else /* Non-Apple hosts: header-only no-op stubs returning RT_METAL_ERR_UNAVAILABLE (-1) */
 
@@ -802,6 +1150,71 @@ static inline RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate
                                                 uint64_t h_out, uint32_t n) {
     (void)ctx; (void)h_gate; (void)h_up; (void)h_out; (void)n;
     return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_rope_ex_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos,
+                                                 uint64_t h_sin, uint64_t h_y, uint32_t rows,
+                                                 uint32_t S, uint32_t D, uint32_t pos_off, bool bwd) {
+    (void)ctx; (void)h_x; (void)h_cos; (void)h_sin; (void)h_y;
+    (void)rows; (void)S; (void)D; (void)pos_off; (void)bwd;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_sdpa_strided_f32(RtMetalCtx *ctx, uint64_t h_q, uint64_t h_k,
+                                                      uint64_t h_v, uint64_t h_o,
+                                                      uint32_t B, uint32_t H, uint32_t H_kv,
+                                                      uint32_t Sq, uint32_t Sk, uint32_t Sk_cap,
+                                                      uint32_t D, float scale, bool causal) {
+    (void)ctx; (void)h_q; (void)h_k; (void)h_v; (void)h_o; (void)B; (void)H; (void)H_kv;
+    (void)Sq; (void)Sk; (void)Sk_cap; (void)D; (void)scale; (void)causal;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_add_f32(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_b,
+                                             uint64_t h_out, uint32_t n) {
+    (void)ctx; (void)h_a; (void)h_b; (void)h_out; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_embed_f32(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_ids,
+                                               uint64_t h_out, uint32_t T, uint32_t D, uint32_t V,
+                                               RtMetalIdKind id_kind) {
+    (void)ctx; (void)h_table; (void)h_ids; (void)h_out; (void)T; (void)D; (void)V; (void)id_kind;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_cast_f32_to_f16(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y,
+                                                     uint32_t n) {
+    (void)ctx; (void)h_x; (void)h_y; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_cast_f16_to_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_y,
+                                                     uint32_t n) {
+    (void)ctx; (void)h_x; (void)h_y; (void)n;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_copy_strided_f32(RtMetalCtx *ctx, uint64_t h_src, uint64_t h_dst,
+                                                      const RtMetalCopy3D *c) {
+    (void)ctx; (void)h_src; (void)h_dst; (void)c;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline RtMetalStatus rt_metal_set_simdgroup(RtMetalCtx *ctx, bool enable) {
+    (void)ctx; (void)enable;
+    return RT_METAL_ERR_UNAVAILABLE;
+}
+
+static inline bool rt_metal_simdgroup_active(const RtMetalCtx *ctx) {
+    (void)ctx;
+    return false;
+}
+
+static inline void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_logical_bytes) {
+    (void)ctx; (void)handle;
+    if (out_logical_bytes) *out_logical_bytes = 0;
+    return NULL;
 }
 
 #endif /* defined(__APPLE__) || defined(RT_METAL_NO_INLINE_STUBS) */

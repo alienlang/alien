@@ -32,7 +32,9 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
     hdr->view_epoch = am_rd_u32(buf + 8);
     hdr->last_applied_frame_seq = am_rd_u32(buf + 12);
     hdr->event_count = am_rd_u32(buf + 16);
-    if (hdr->event_count > AM_MAX_EVENTS_PER_BATCH || hdr->event_count > max_recs) {
+    if (hdr->event_count > AM_MAX_EVENTS_PER_BATCH || hdr->event_count > max_recs ||
+        hdr->event_count > (len - AM_AMEV_HDR_SIZE) / AM_AMEV_REC_HDR_SIZE ||
+        (hdr->event_count != 0U && recs == NULL)) {
         return AM_ERR_INVALID;
     }
     size_t pos = AM_AMEV_HDR_SIZE;
@@ -95,7 +97,7 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
 
 int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view_epoch,
                          uint32_t frame_seq, uint32_t event_count) {
-    if (cap < AM_AMEV_HDR_SIZE) return AM_ERR_INVALID;
+    if (buf == NULL || cap < AM_AMEV_HDR_SIZE) return AM_ERR_INVALID;
     am_wr_u32(buf, AM_MAGIC_AMEV);
     am_wr_u16(buf + 4, AM_PROTO_VERSION);
     am_wr_u16(buf + 6, flags);
@@ -106,6 +108,7 @@ int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view
 }
 
 int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *r) {
+    if (buf == NULL || r == NULL || (r->str_len != 0U && r->str == NULL)) return AM_ERR_INVALID;
     size_t need = AM_AMEV_REC_HDR_SIZE + (size_t)r->str_len;
     if (cap < need) return AM_ERR_INVALID;
     buf[0] = r->kind;
@@ -140,7 +143,8 @@ int am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
     if (payload_len > AM_STR_MAX_BYTES) return AM_ERR_EFFECT_CAP;
     if (w->count >= AM_MAX_EFFECTS_LIVE) return AM_ERR_EFFECT_CAP;
     uint32_t need = 8U + payload_len;
-    if (need > w->cap - w->len) return AM_ERR_EFFECT_CAP;
+    if (w->buf == NULL || w->len > w->cap || need > w->cap - w->len ||
+        (payload_len != 0U && payload == NULL)) return AM_ERR_EFFECT_CAP;
     uint8_t *p = w->buf + w->len;
     am_wr_u32(p, effect_id);
     p[4] = kind;
@@ -153,6 +157,7 @@ int am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
 }
 
 void am_amef_finish(AmEfWriter *w, uint32_t code_epoch) {
+    if (w->buf == NULL || w->cap < AM_AMEF_HDR_SIZE) return;
     am_wr_u32(w->buf, AM_MAGIC_AMEF);
     am_wr_u16(w->buf + 4, AM_PROTO_VERSION);
     am_wr_u16(w->buf + 6, 0);
@@ -161,7 +166,8 @@ void am_amef_finish(AmEfWriter *w, uint32_t code_epoch) {
 }
 
 int am_amef_parse_header(const uint8_t *buf, size_t len, uint32_t *code_epoch, uint32_t *count) {
-    if (len < AM_AMEF_HDR_SIZE || len > AM_EFFECT_BUF_BYTES) return AM_ERR_INVALID;
+    if (buf == NULL || code_epoch == NULL || count == NULL ||
+        len < AM_AMEF_HDR_SIZE || len > AM_EFFECT_BUF_BYTES) return AM_ERR_INVALID;
     if (am_rd_u32(buf) != AM_MAGIC_AMEF || am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
     if (am_rd_u16(buf + 6) != 0U) return AM_ERR_INVALID;
     *code_epoch = am_rd_u32(buf + 8);
@@ -196,7 +202,8 @@ int am_ammq_write_header(uint8_t *buf, uint16_t round, uint64_t token,
 
 int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64_t *token,
                          uint32_t *measure_env_gen, uint32_t *res_count) {
-    if (buf == NULL || len < AM_AMMR_HDR_SIZE) return AM_ERR_INVALID;
+    if (buf == NULL || round == NULL || token == NULL || measure_env_gen == NULL ||
+        res_count == NULL || len < AM_AMMR_HDR_SIZE) return AM_ERR_INVALID;
     if (am_rd_u32(buf) != AM_MAGIC_AMMR || am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
     *round = am_rd_u16(buf + 6);
     *token = am_rd_u64(buf + 8);
@@ -209,7 +216,7 @@ int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64
 
 int am_ammr_write_header(uint8_t *buf, size_t cap, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t res_count) {
-    if (cap < AM_AMMR_HDR_SIZE) return AM_ERR_INVALID;
+    if (buf == NULL || cap < AM_AMMR_HDR_SIZE) return AM_ERR_INVALID;
     am_wr_u32(buf, AM_MAGIC_AMMR);
     am_wr_u16(buf + 4, AM_PROTO_VERSION);
     am_wr_u16(buf + 6, round);
@@ -229,7 +236,7 @@ void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only) {
     w->len = AM_AMBP_HDR_SIZE;
     w->ops = 0;
     w->count_only = count_only;
-    w->overflow = false;
+    w->overflow = cap < AM_AMBP_HDR_SIZE || (!count_only && buf == NULL);
 }
 
 /* Reserves n bytes for one op (or op continuation when is_op == false). */
@@ -250,7 +257,7 @@ static uint8_t *pw_reserve(AmPw *w, uint32_t n, bool is_op) {
 }
 
 void am_pw_finish(AmPw *w, uint16_t flags, uint32_t view_epoch, uint32_t frame_seq) {
-    if (w->count_only || w->buf == NULL) return;
+    if (w->count_only || w->overflow) return;
     am_wr_u32(w->buf, AM_MAGIC_AMBP);
     am_wr_u16(w->buf + 4, AM_PROTO_VERSION);
     am_wr_u16(w->buf + 6, flags);
@@ -418,18 +425,27 @@ void am_pw_scroll_restore(AmPw *w, uint32_t id, int64_t restore, uint32_t jump_s
 
 int am_ambp_parse_header(const uint8_t *buf, size_t len, uint16_t *flags,
                          uint32_t *view_epoch, uint32_t *frame_seq, uint32_t *op_count) {
-    if (buf == NULL || len < AM_AMBP_HDR_SIZE || len > AM_PATCH_BUF_BYTES) return AM_ERR_INVALID;
+    if (buf == NULL || flags == NULL || view_epoch == NULL || frame_seq == NULL ||
+        op_count == NULL || len < AM_AMBP_HDR_SIZE || len > AM_PATCH_BUF_BYTES) return AM_ERR_INVALID;
     if (am_rd_u32(buf) != AM_MAGIC_AMBP || am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
     *flags = am_rd_u16(buf + 6);
     if ((*flags & (uint16_t)~AMBP_FLAG_FULL_RESET) != 0U) return AM_ERR_INVALID;
     *view_epoch = am_rd_u32(buf + 8);
     *frame_seq = am_rd_u32(buf + 12);
     *op_count = am_rd_u32(buf + 16);
-    if (*op_count > AM_MAX_PATCH_OPS) return AM_ERR_INVALID;
+    if (*op_count > AM_MAX_PATCH_OPS || *op_count > (len - AM_AMBP_HDR_SIZE) / 2U) {
+        return AM_ERR_INVALID; /* Every opcode needs at least a one-byte payload. */
+    }
     return AM_OK;
 }
 
+/* IDs are sparse unsigned wire keys; only the producer's counter rolls over. */
+static bool bp_node_id(uint32_t id) {
+    return id != 0U;
+}
+
 int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
+    if (buf == NULL || pos == NULL || op == NULL || len > AM_PATCH_BUF_BYTES) return AM_ERR_INVALID;
     size_t p0 = *pos;
     if (p0 >= len) return AM_ERR_INVALID;
     const uint8_t *p = buf + p0 + 1;
@@ -443,36 +459,47 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
             op->a = p[4];
-            if (op->a >= AM_VIEW_KIND_COUNT || op->node_id == 0U) return AM_ERR_INVALID;
+            if (op->a >= AM_VIEW_KIND_COUNT) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_ROOT:
         case AM_BP_DESTROY:
             need = 4;
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
+            if (op->op == AM_BP_SET_ROOT && op->node_id == 0U) goto finish;
             break;
         case AM_BP_PRESENT_STACK: {
             if (rem < 1U) return AM_ERR_INVALID;
             uint32_t depth = p[0];
+            if (depth > AM_MAX_PRESENT_DEPTH) return AM_ERR_INVALID;
             op->a = depth;
             need = 1;
+            uint32_t screens[AM_MAX_PRESENT_DEPTH], roots[AM_MAX_PRESENT_DEPTH];
             for (uint32_t i = 0; i < depth; ++i) {
                 if (rem - need < 11U) return AM_ERR_INVALID;
                 uint16_t tl = am_rd_u16(p + need + 9);
                 uint8_t pk = p[need + 8];
-                if (pk < AM_PRES_NAV || pk > AM_PRES_ALERT) return AM_ERR_INVALID;
+                /* Screen IDs are app-defined u32 keys (including 0), not node IDs. */
+                uint32_t screen = am_rd_u32(p + need), root = am_rd_u32(p + need + 4U);
+                if (pk < AM_PRES_NAV || pk > AM_PRES_ALERT || !bp_node_id(root)) return AM_ERR_INVALID;
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (screens[j] == screen || roots[j] == root) return AM_ERR_INVALID;
+                }
+                screens[i] = screen;
+                roots[i] = root;
                 if (rem - need - 11U < tl) return AM_ERR_INVALID;
                 if (!am_utf8_valid(p + need + 11, tl)) return AM_ERR_UTF8;
                 need += 11U + tl;
             }
-            break;
+            goto finish;
         }
         case AM_BP_REMOVE_CHILD:
             need = 8;
             if (rem < need) return AM_ERR_INVALID;
             op->a = am_rd_u32(p);
             op->b = am_rd_u32(p + 4);
-            break;
+            if (!bp_node_id(op->a) || !bp_node_id(op->b) || op->a == op->b) return AM_ERR_INVALID;
+            goto finish;
         case AM_BP_MOVE_CHILD:
         case AM_BP_INSERT_CHILD:
             need = 12;
@@ -480,14 +507,17 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->a = am_rd_u32(p);
             op->b = am_rd_u32(p + 4);
             op->c = am_rd_u32(p + 8);
-            break;
+            if (!bp_node_id(op->a) || !bp_node_id(op->b) || op->a == op->b || op->c >= AM_MAX_CHILDREN) {
+                return AM_ERR_INVALID;
+            }
+            goto finish;
         case AM_BP_SET_PROP_I32:
             need = 10;
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
             op->prop_id = am_rd_u16(p + 4);
             op->i32 = am_rd_i32(p + 6);
-            if (!am_prop_is_i32(op->prop_id)) return AM_ERR_INVALID;
+            if (!am_prop_i32_valid(op->prop_id, op->i32)) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_PROP_STR:
             need = 8;
@@ -506,6 +536,7 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             if (rem < need) return AM_ERR_INVALID;
             op->node_id = am_rd_u32(p);
             op->prop_id = am_rd_u16(p + 4);
+            if (!am_prop_is_i32(op->prop_id) && !am_prop_is_str(op->prop_id)) return AM_ERR_INVALID;
             break;
         case AM_BP_BIND_EVENT:
             need = 9;
@@ -513,6 +544,7 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->node_id = am_rd_u32(p);
             op->a = p[4];
             op->b = am_rd_u32(p + 5);
+            if (op->a < AM_EV_VIEWPORT || op->a > AM_EV_KIND_MAX) return AM_ERR_INVALID;
             break;
         case AM_BP_SET_FRAME:
             need = 20;
@@ -522,7 +554,10 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->y = am_rd_i32(p + 8);
             op->w = am_rd_i32(p + 12);
             op->h = am_rd_i32(p + 16);
-            if (op->w < 0 || op->h < 0) return AM_ERR_INVALID;
+            if (op->x < AM_Q4_COORD_MIN || op->x > AM_Q4_COORD_MAX ||
+                op->y < AM_Q4_COORD_MIN || op->y > AM_Q4_COORD_MAX ||
+                op->w < 0 || op->w > AM_Q4_COORD_MAX ||
+                op->h < 0 || op->h > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
             break;
         case AM_BP_LIST_WINDOW:
             need = 56;
@@ -538,8 +573,13 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
             op->restore = am_rd_i64(p + 40);
             op->scroll_gen = am_rd_u32(p + 48);
             op->jump_seq = am_rd_u32(p + 52);
-            if (op->first > op->end || op->end - op->first > AM_MAX_LAZY_ROWS) return AM_ERR_INVALID;
-            if (op->restore < 0 || op->list_id == 0U) return AM_ERR_INVALID;
+            if (op->total > AM_MAX_LAZY_TOTAL || op->item_h < AM_LAZY_ITEM_H_MIN ||
+                op->item_h > AM_LAZY_ITEM_H_MAX || op->first > op->end || op->end > op->total ||
+                op->end - op->first > AM_MAX_LAZY_ROWS) return AM_ERR_INVALID;
+            if (op->content_h != (int64_t)op->total * op->item_h ||
+                op->origin != (int64_t)op->first * op->item_h || op->restore < 0 ||
+                op->restore > op->content_h || op->scroll_gen >= AM_ROLLOVER_LIMIT ||
+                op->list_id == 0U) return AM_ERR_INVALID;
             break;
         case AM_BP_SCROLL_TO:
         case AM_BP_SCROLL_RESTORE:
@@ -554,6 +594,8 @@ int am_ambp_next_op(const uint8_t *buf, size_t len, size_t *pos, AmBpOp *op) {
         default:
             return AM_ERR_INVALID;
     }
+    if (!bp_node_id(op->node_id)) return AM_ERR_INVALID;
+finish:
     op->payload = p;
     op->payload_len = (uint32_t)need;
     *pos = p0 + 1U + need;
@@ -1004,7 +1046,8 @@ done:
 
 int am_amst_header(const uint8_t *buf, uint32_t len, uint64_t *schema_hash,
                    const uint8_t **desc, uint32_t *desc_len, uint32_t *values_off) {
-    if (buf == NULL || len < AM_AMST_HDR_SIZE + 4U || len > AM_AMST_MAX_BYTES) return AM_ERR_INVALID;
+    if (buf == NULL || schema_hash == NULL || desc == NULL || desc_len == NULL ||
+        values_off == NULL || len < AM_AMST_HDR_SIZE + 4U || len > AM_AMST_MAX_BYTES) return AM_ERR_INVALID;
     if (am_rd_u32(buf) != AM_MAGIC_AMST || am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
     if (am_rd_u16(buf + 6) != 0U) return AM_ERR_INVALID;
     *schema_hash = am_rd_u64(buf + 8);

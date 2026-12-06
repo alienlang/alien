@@ -251,10 +251,11 @@
                  (emitst-indent st) f
                  (emitst-cur-fn-name st)))
 
-  ;; Emit a check that propagates ctx trap and returns from the current C function.
+  ;; Emit a check that propagates runtime helper errors and returns from the
+  ;; current C function. Every am_rt_* helper sets *err alongside ctx->trap on
+  ;; failure via rt_err(), and emit-fn retains a final ctx->trap guard at exit.
   (def- emit-err-check ((st EmitSt)) -> EmitSt
-    (let* ((st1 (emit-line st "if (err != 0) { am_rt_leave_fn(ctx); return err; }")))
-      (emit-line st1 "if (ctx->trap != 0) { am_rt_leave_fn(ctx); return ctx->trap; }")))
+    (emit-line st "if (err != 0) { am_aot_leave_fn(ctx); return err; }"))
 
   ;; ---------------------------------------------------------------------------
   ;; Inline per-expression lowering into a (st, c-expr-string) pair
@@ -294,21 +295,302 @@
   ;; Emit an `am_val_get_i64(val-expr, &tn-name)` extraction into a freshly
   ;; declared `int64_t tn-name = 0`. On any non-fixnum input (raw arena heap
   ;; pointer, pair, str, vec, struct, bool, nil) traps AM_ERR_INVALID and
-  ;; cleanly unwinds the current C function (matching `lower-binop-body`).
-  ;; This replaces the unchecked `am_val_to_i59(...)` calls that silently
-  ;; truncated non-fixnum operands to garbage integers across all 10
-  ;; integer-taking primitives (Neon C2 + Opus H-1/M-1/L-1). Callers must use
-  ;; `tn-name` as an `int64_t`, never as an `AmVal`.
+  ;; cleanly unwinds the current C function. Callers must use `tn-name` as an
+  ;; `int64_t`, never as an `AmVal`.
   (def- emit-i64-get ((val-expr str) (tn-name str) (st EmitSt)) -> EmitSt
     (let* ((st1 (emit-line st (cat "int64_t " tn-name " = 0;")))
            (st2 (emit-line st1 (cat "if (!am_val_get_i64(" val-expr ", &" tn-name
                                     ")) { err = " (d (p/AM-ERR-INVALID))
-                                    "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }"))))
+                                    "; am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }"))))
       st2))
 
-  ;; Lower a list of MirExprs to parallel C expressions bound to temporaries.
-  ;; Returns a list of the C expression names (each already assigned into a
-  ;; fresh AmVal temp) in argument order.
+  ;; Two-phase integer operand: IntRaw holds a raw int64_t C expression
+  ;; already guaranteed to be in I_MOB (validated literal or unboxed int op);
+  ;; IntBoxed holds an evaluated AmVal C expression whose am_val_get_i64 check
+  ;; is deferred until all sibling operands have finished evaluating left to
+  ;; right, preserving exact VM == AOT trap ordering.
+  (data IntArg
+    (IntRaw (expr str))
+    (IntBoxed (expr str)))
+
+  ;; True iff `op` is a MIR binop whose result is always an I_MOB-domain i64
+  ;; (not a bool comparison), so nested occurrences stay in raw int64_t.
+  (def- int-producing-binop? ((op str)) -> bool
+    (or (equal op "+") (equal op "-") (equal op "*") (equal op "/")
+        (equal op "%") (equal op "shl") (equal op "shr-a") (equal op "shr-l")
+        (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor")))
+
+  ;; Materialize a deferred IntArg into a raw int64_t C expression. IntRaw
+  ;; values flow through untouched; IntBoxed values emit the checked
+  ;; am_val_get_i64 unpack into a fresh int64_t temp.
+  (def- unpack-int-arg ((a IntArg) (st EmitSt)) -> (pair EmitSt str)
+    (match a
+      ((IntRaw ex) (cons st ex))
+      ((IntBoxed vex)
+       (let* ((fr (fresh-tmp st))
+              (st1 (car fr))
+              (tn (cdr fr))
+              (st2 (emit-i64-get vex tn st1)))
+         (cons st2 tn)))))
+
+  ;; Phase-1 fallback: lower e to an AmVal and defer its am_val_get_i64 check
+  ;; so later sibling operands evaluate and trap first (VM parity).
+  (def- eval-int-arg-boxed ((e fe/MirExpr) (env (list (pair str str))) (st EmitSt))
+                           -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (lower-expr e env st nil)
+      ((LowErr c m) (res/Err (cons c m)))
+      ((LowOk st1 ex) (res/Ok (cons st1 (IntBoxed ex))))))
+
+  ;; Phase-1 evaluation of an integer-typed operand. Validated MEInt literals
+  ;; and statically int-producing ops (arithmetic/bitwise binops, mob-min/max/
+  ;; abs/clamp, vec-len, str-byte-len/codepoints, struct tag) produce IntRaw
+  ;; end-to-end without boxing; any other expression produces IntBoxed whose
+  ;; am_val_get_i64 check runs only after all sibling operands have evaluated.
+  ;; Out-of-range synthetic MEInt literals fail with AM_ERR_VERIFY so values
+  ;; like INT64_MIN can never enter C arithmetic or negation.
+  (def- eval-int-arg ((e fe/MirExpr) (env (list (pair str str))) (st EmitSt))
+                     -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match e
+      ((fe/MEInt v)
+       (if (p/am-i-mob-in-range v)
+         (res/Ok (cons st (IntRaw (ci64 v))))
+         (res/Err (cons (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (d v))))))
+      ((fe/MEBinOp op lhs rhs)
+       (if (int-producing-binop? op)
+         (eval-int-binop-direct op lhs rhs env st)
+         (eval-int-arg-boxed e env st)))
+      ((fe/MEPrim op args)
+       (cond
+         ((equal op "vec-len") (eval-int-vec-len args env st))
+         ((equal op "mob-min") (eval-int-mob-mm "<" args env st))
+         ((equal op "mob-max") (eval-int-mob-mm ">" args env st))
+         ((equal op "mob-abs") (eval-int-mob-abs args env st))
+         ((equal op "mob-clamp") (eval-int-mob-clamp args env st))
+         (t (eval-int-arg-boxed e env st))))
+      ((fe/MEStrOp op args)
+       (cond
+         ((equal op "byte-len") (eval-int-str-len "am_rt_str_byte_len" args env st))
+         ((equal op "codepoints") (eval-int-str-len "am_rt_str_codepoints" args env st))
+         (t (eval-int-arg-boxed e env st))))
+      ((fe/MEStructGet obj fidx _)
+       (if (= fidx 255)
+         (eval-int-struct-tag obj env st)
+         (eval-int-arg-boxed e env st)))
+      (_ (eval-int-arg-boxed e env st))))
+
+  ;; Emit a checked raw int64_t arithmetic or bitwise op over validated I_MOB
+  ;; operand expressions an/bn into a fresh `int64_t __tN` temp.
+  (def- emit-int-arith-op ((op str) (an str) (bn str) (st EmitSt)) -> (pair EmitSt str)
+    (let* ((fr (fresh-tmp st))
+           (st1 (car fr))
+           (rn (cdr fr)))
+      (cond
+        ((or (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor"))
+         (let* ((bop (cond ((equal op "bit-and") "&")
+                           ((equal op "bit-or") "|")
+                           (t "^")))
+                (st2 (emit-line st1 (cat "int64_t " rn
+                                         " = am_u64_to_i64(am_i64_to_u64("
+                                         an ") " bop " am_i64_to_u64(" bn "));"))))
+           (cons st2 rn)))
+        (t
+         (let* ((st2 (emit-line st1 (cat "int64_t " rn " = 0;")))
+                (invoke (cond
+                          ((equal op "+") (cat "if (!am_mob_add(" an ", " bn ", &" rn ")) err = "
+                                               (d (p/AM-ERR-OVERFLOW)) ";"))
+                          ((equal op "-") (cat "if (!am_mob_sub(" an ", " bn ", &" rn ")) err = "
+                                               (d (p/AM-ERR-OVERFLOW)) ";"))
+                          ((equal op "*") (cat "if (!am_mob_mul(" an ", " bn ", &" rn ")) err = "
+                                               (d (p/AM-ERR-OVERFLOW)) ";"))
+                          ((equal op "/") (cat "{ int __rc = am_mob_div_trunc(" an ", " bn ", &" rn
+                                               "); if (__rc != 0) err = __rc; }"))
+                          ((equal op "%") (cat "{ int __rc = am_mob_mod_trunc(" an ", " bn ", &" rn
+                                               "); if (__rc != 0) err = __rc; }"))
+                          ((equal op "shl") (cat "{ int __rc = am_mob_shl(" an ", " bn ", &" rn
+                                                 "); if (__rc != 0) err = __rc; }"))
+                          ((equal op "shr-a") (cat "{ int __rc = am_mob_shr_arith(" an ", " bn ", &" rn
+                                                   "); if (__rc != 0) err = __rc; }"))
+                          ((equal op "shr-l") (cat "{ int __rc = am_mob_shr_log(" an ", " bn ", &" rn
+                                                   "); if (__rc != 0) err = __rc; }"))
+                          (t "err = -1;")))
+                (st3 (emit-line st2 invoke))
+                (st4 (emit-line st3 "if (err != 0) { am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }")))
+           (cons st4 rn))))))
+
+  ;; Evaluate an int-producing MEBinOp directly into an IntRaw int64_t temp.
+  ;; Both operands evaluate left-to-right BEFORE either boxed operand unpacks.
+  (def- eval-int-binop-direct ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
+                               (env (list (pair str str))) (st EmitSt))
+                              -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (eval-int-arg lhs env st)
+      ((res/Err ep) (res/Err ep))
+      ((res/Ok pr1)
+       (match (eval-int-arg rhs env (car pr1))
+         ((res/Err ep) (res/Err ep))
+         ((res/Ok pr2)
+          (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
+                 (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                 (res (emit-int-arith-op op (cdr u1) (cdr u2) (car u2))))
+            (res/Ok (cons (car res) (IntRaw (cdr res))))))))))
+
+  ;; Evaluate (vec-len v) directly into a raw int64_t temp.
+  (def- eval-int-vec-len ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt))
+                         -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (res/Err (cons c m)))
+      ((LowOk st1 vex)
+       (let* ((fr (fresh-tmp st1))
+              (st2 (car fr))
+              (rn (cdr fr))
+              (st3 (emit-line st2 (cat "int64_t " rn " = am_rt_vec_len(ctx, " vex ", &err);")))
+              (st4 (emit-err-check st3)))
+         (res/Ok (cons st4 (IntRaw rn)))))))
+
+  ;; Evaluate (str-byte-len s) / (str-codepoints s) directly into a raw int64_t temp.
+  (def- eval-int-str-len ((rt-fn str) (args (list fe/MirExpr))
+                          (env (list (pair str str))) (st EmitSt))
+                         -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (res/Err (cons c m)))
+      ((LowOk st1 sex)
+       (let* ((fr (fresh-tmp st1))
+              (st2 (car fr))
+              (rn (cdr fr))
+              (st3 (emit-line st2 (cat "int64_t " rn " = " rt-fn "(ctx, " sex ", &err);")))
+              (st4 (emit-err-check st3)))
+         (res/Ok (cons st4 (IntRaw rn)))))))
+
+  ;; Evaluate raw struct type_tag extraction (fidx == 255) into a raw int64_t temp.
+  (def- eval-int-struct-tag ((obj fe/MirExpr) (env (list (pair str str))) (st EmitSt))
+                            -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (lower-expr obj env st nil)
+      ((LowErr c m) (res/Err (cons c m)))
+      ((LowOk st1 oex)
+       (let* ((fr (fresh-tmp st1))
+              (st2 (car fr))
+              (rn (cdr fr))
+              (st3 (emit-line st2 (cat "int64_t " rn " = (int64_t)am_rt_struct_tag_of(ctx, "
+                                       oex ", &err);")))
+              (st4 (emit-err-check st3)))
+         (res/Ok (cons st4 (IntRaw rn)))))))
+
+  ;; Evaluate (mob-min a b) / (mob-max a b) directly into a raw int64_t temp.
+  ;; Both operands evaluate left-to-right before any boxed unpack runs.
+  (def- eval-int-mob-mm ((cmp str) (args (list fe/MirExpr))
+                         (env (list (pair str str))) (st EmitSt))
+                        -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (eval-int-arg (nth 0 args) env st)
+      ((res/Err ep) (res/Err ep))
+      ((res/Ok pr1)
+       (match (eval-int-arg (nth 1 args) env (car pr1))
+         ((res/Err ep) (res/Err ep))
+         ((res/Ok pr2)
+          (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
+                 (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                 (an (cdr u1))
+                 (bn (cdr u2))
+                 (fr (fresh-tmp (car u2)))
+                 (st1 (car fr))
+                 (rn (cdr fr))
+                 (st2 (emit-line st1 (cat "int64_t " rn " = ((" an ") " cmp " (" bn ") ? ("
+                                          an ") : (" bn "));"))))
+            (res/Ok (cons st2 (IntRaw rn)))))))))
+
+  ;; Evaluate (mob-abs x) directly into a raw int64_t temp, trapping
+  ;; AM_ERR_OVERFLOW on AM_I_MOB_MIN. Parenthesizes xn so negative literal
+  ;; operands (`-INT64_C(...)`) never juxtapose two minus signs; eval-int-arg
+  ;; guarantees every literal operand is in I_MOB so INT64_MIN cannot cause UB.
+  (def- eval-int-mob-abs ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt))
+                         -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (eval-int-arg (nth 0 args) env st)
+      ((res/Err ep) (res/Err ep))
+      ((res/Ok pr)
+       (let* ((u (unpack-int-arg (cdr pr) (car pr)))
+              (xn (cdr u))
+              (fr (fresh-tmp (car u)))
+              (st1 (car fr))
+              (rn (cdr fr))
+              (st2 (emit-line st1 (cat "if ((" xn ") == AM_I_MOB_MIN) { err = "
+                                       (d (p/AM-ERR-OVERFLOW))
+                                       "; am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }")))
+              (st3 (emit-line st2 (cat "int64_t " rn " = ((" xn ") < 0 ? -(" xn ") : (" xn "));"))))
+         (res/Ok (cons st3 (IntRaw rn)))))))
+
+  ;; Evaluate (mob-clamp x lo hi) directly into a raw int64_t temp, evaluating
+  ;; all three operands left-to-right before unpacking and trapping INVALID if lo > hi.
+  (def- eval-int-mob-clamp ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt))
+                           -> (res/Result (pair EmitSt IntArg) (pair i64 str))
+    (match (eval-int-arg (nth 0 args) env st)
+      ((res/Err ep) (res/Err ep))
+      ((res/Ok pr1)
+       (match (eval-int-arg (nth 1 args) env (car pr1))
+         ((res/Err ep) (res/Err ep))
+         ((res/Ok pr2)
+          (match (eval-int-arg (nth 2 args) env (car pr2))
+            ((res/Err ep) (res/Err ep))
+            ((res/Ok pr3)
+             (let* ((u1 (unpack-int-arg (cdr pr1) (car pr3)))
+                    (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                    (u3 (unpack-int-arg (cdr pr3) (car u2)))
+                    (xn (cdr u1))
+                    (lon (cdr u2))
+                    (hin (cdr u3))
+                    (fr (fresh-tmp (car u3)))
+                    (st1 (car fr))
+                    (rn (cdr fr))
+                    (st2 (emit-line st1 (cat "if ((" lon ") > (" hin ")) { err = "
+                                             (d (p/AM-ERR-INVALID))
+                                             "; am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }")))
+                    (st3 (emit-line st2 (cat "int64_t " rn " = am_clamp_i64("
+                                             xn ", " lon ", " hin ");"))))
+               (res/Ok (cons st3 (IntRaw rn)))))))))))
+
+  ;; True iff e is one of MENil/MEBool/MEInt/MEVar: pure side-effect-free forms
+  ;; whose `lower-expr` output is a bare C expression safe to inline directly
+  ;; into an array or call initializer without an intermediate AmVal temp.
+  (def- simple-amval-expr? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MENil) t)
+      ((fe/MEBool _) t)
+      ((fe/MEInt _) t)
+      ((fe/MEVar _) t)
+      (_ nil)))
+
+  ;; Return an ISO C11 integer constant expression for a compile-time constant
+  ;; AmVal (MENil, MEBool, or I_MOB-range MEInt), enabling `static const AmVal`
+  ;; initializers in .rodata for constant vec/struct/vnode literals.
+  (def- const-amval-expr ((e fe/MirExpr)) -> (res/Option str)
+    (match e
+      ((fe/MENil) (res/Some "AM_NIL"))
+      ((fe/MEBool v) (res/Some (if v "AM_TRUE" "AM_FALSE")))
+      ((fe/MEInt v)
+       (if (p/am-i-mob-in-range v)
+         (if (>= v 0)
+           (res/Some (cat "(UINT64_C(" (d v) ") << 3)"))
+           (res/Some (cat "(((UINT64_C(1) << 61) - UINT64_C(" (d (- 0 v)) ")) << 3)")))
+         (res/None)))
+      (_ (res/None))))
+
+  ;; Return (Some c-const-exprs) iff every expression in es is a compile-time
+  ;; constant AmVal suitable for a `static const AmVal[]` initializer.
+  (def- const-amval-list ((es (list fe/MirExpr)) (acc (list str))) -> (res/Option (list str))
+    (if (null es)
+      (res/Some (reverse acc))
+      (match (const-amval-expr (car es))
+        ((res/None) (res/None))
+        ((res/Some cs) (const-amval-list (cdr es) (cons cs acc))))))
+
+  ;; True iff s is a fresh temp identifier `__t...` already pinned by lower-expr.
+  (def- fresh-tmp-name? ((s str)) -> bool
+    (and (>= (len s) 4)
+         (= (byte s 0) 95)
+         (= (byte s 1) 95)
+         (= (byte s 2) 116)))
+
+  ;; Lower a list of MirExprs to parallel C expressions in argument order.
+  ;; Simple side-effect-free forms (MENil/MEBool/MEInt/MEVar) and expressions
+  ;; already materialized into a fresh `__tN` temp flow directly into the
+  ;; accumulator without redundant copy temps.
   (def- lower-args ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)
                     (acc (list str))) -> (res/Result (pair EmitSt (list str)) (pair i64 str))
     (if (null args)
@@ -316,11 +598,13 @@
       (match (lower-expr (car args) env st nil)
         ((LowErr c m) (res/Err (cons c m)))
         ((LowOk st1 ex)
-         (let* ((fr (fresh-tmp st1))
-                (st2 (car fr))
-                (tn (cdr fr))
-                (st3 (emit-line st2 (cat "AmVal " tn " = " ex ";"))))
-           (lower-args (cdr args) env st3 (cons tn acc)))))))
+         (if (or (simple-amval-expr? (car args)) (fresh-tmp-name? ex))
+           (lower-args (cdr args) env st1 (cons ex acc))
+           (let* ((fr (fresh-tmp st1))
+                  (st2 (car fr))
+                  (tn (cdr fr))
+                  (st3 (emit-line st2 (cat "AmVal " tn " = " ex ";"))))
+             (lower-args (cdr args) env st3 (cons tn acc))))))))
 
   ;; Lower a single MirExpr producing a c-expr suitable for RHS use.
   (def- lower-expr ((e fe/MirExpr) (env (list (pair str str))) (st EmitSt)
@@ -328,7 +612,10 @@
     (match e
       ((fe/MENil) (LowOk st "AM_NIL"))
       ((fe/MEBool v) (LowOk st (if v "AM_TRUE" "AM_FALSE")))
-      ((fe/MEInt v) (LowOk st (cat "am_val_from_i59(" (ci64 v) ")")))
+      ((fe/MEInt v)
+       (if (p/am-i-mob-in-range v)
+         (LowOk st (cat "am_val_from_i59(" (ci64 v) ")"))
+         (LowErr (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (d v)))))
       ((fe/MEStr s) (lower-str-literal s st))
       ((fe/MEVar nm)
        (match (env-lookup env nm)
@@ -357,7 +644,7 @@
       ((fe/MECall nm fn-idx args is-tail is-self-tail)
        (lower-call nm fn-idx args is-tail is-self-tail env st in-tail))
       ((fe/METrap code)
-       (let ((st1 (emit-line st (cat "{ am_ctx_fail(ctx, " (d code) "); am_rt_leave_fn(ctx); return " (d code) "; }"))))
+       (let ((st1 (emit-line st (cat "{ am_ctx_fail(ctx, " (d code) "); am_aot_leave_fn(ctx); return " (d code) "; }"))))
          (LowOk st1 "AM_NIL")))))
 
   ;; Emit a string literal as a reference to a pre-generated static byte array.
@@ -504,7 +791,7 @@
       (let* ((st1 (if (null seen) st (emit-line st "else {")))
              (st2 (if (null seen) st1 (indent+1 st1)))
              (st3 (emit-line st2 (cat "am_ctx_fail(ctx, " (d (p/AM-ERR-INVALID))
-                                      "); am_rt_leave_fn(ctx); return ctx->trap;")))
+                                      "); am_aot_leave_fn(ctx); return ctx->trap;")))
              (st4 (if (null seen) st3 (indent-1 st3)))
              (st5 (if (null seen) st4 (emit-line st4 "}"))))
         (LowOk st5 tn))
@@ -657,92 +944,69 @@
           (let ((st2 (emit-line st1 (cat "(void)(" ex ");"))))
             (lower-progn (cdr es) env st2 in-tail)))))))
 
-  ;; Lower integer binary ops using am_mob_* helpers with explicit checks.
+  ;; Lower binary ops. `=` keeps polymorphic am_rt_val_eq; every integer binop
+  ;; evaluates both operands left-to-right via eval-int-arg before unpacking
+  ;; any boxed operand so trap ordering matches the AMBC VM identically.
   (def- lower-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                      (env (list (pair str str))) (st EmitSt)) -> LowRes
-    (match (lower-expr lhs env st nil)
-      ((LowErr c m) (LowErr c m))
-      ((LowOk st1 lex)
-       (match (lower-expr rhs env st1 nil)
+    (cond
+      ((equal op "=")
+       (match (lower-expr lhs env st nil)
          ((LowErr c m) (LowErr c m))
-         ((LowOk st2 rex)
-          (let* ((fr (fresh-tmp st2))
-                 (st3 (car fr))
-                 (tn (cdr fr)))
-            (lower-binop-body op lex rex tn st3)))))))
+         ((LowOk st1 lex)
+          (match (lower-expr rhs env st1 nil)
+            ((LowErr c m) (LowErr c m))
+            ((LowOk st2 rex)
+             (let* ((fr (fresh-tmp st2))
+                    (st3 (car fr))
+                    (tn (cdr fr))
+                    (st4 (emit-line st3 (cat "AmVal " tn
+                                             " = am_val_from_bool(am_rt_val_eq(ctx, "
+                                             lex ", " rex ", &err));")))
+                    (st5 (emit-err-check st4)))
+               (LowOk st5 tn)))))))
+      (t
+       (match (eval-int-arg lhs env st)
+         ((res/Err ep) (LowErr (car ep) (cdr ep)))
+         ((res/Ok pr1)
+          (match (eval-int-arg rhs env (car pr1))
+            ((res/Err ep) (LowErr (car ep) (cdr ep)))
+            ((res/Ok pr2)
+             (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
+                    (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                    (fr (fresh-tmp (car u2)))
+                    (st1 (car fr))
+                    (tn (cdr fr)))
+               (lower-binop-body-int op (cdr u1) (cdr u2) tn st1)))))))))
 
-  ;; Emit the C11 body of binary op over the evaluated operands lex/rex into tn,
-  ;; failing the call with the VM's error code on a non-integer operand.
-  (def- lower-binop-body ((op str) (lex str) (rex str) (tn str) (st EmitSt)) -> LowRes
+  ;; Emit the C11 body of an integer binop over validated I_MOB int64_t operand
+  ;; expressions an/bn into AmVal destination tn.
+  (def- lower-binop-body-int ((op str) (an str) (bn str) (tn str) (st EmitSt)) -> LowRes
     (cond
       ((or (equal op "<") (equal op "<=") (equal op ">") (equal op ">="))
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (st3 (emit-line st2 (cat "int64_t " an " = 0, " bn " = 0;")))
-              (st4 (emit-line st3 (cat "if (!am_val_get_i64(" lex ", &" an ") || !am_val_get_i64("
-                                       rex ", &" bn ")) { err = " (d (p/AM-ERR-INVALID))
-                                       "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }")))
-              (cmp (cond
-                     ((equal op "<") (cat an " < " bn))
-                     ((equal op "<=") (cat an " <= " bn))
-                     ((equal op ">") (cat an " > " bn))
-                     (t (cat an " >= " bn))))
-              (st5 (emit-line st4 (cat "AmVal " tn " = am_val_from_bool(" cmp ");"))))
-         (LowOk st5 tn)))
-      ((equal op "=")
-       (let* ((st1 (emit-line st (cat "AmVal " tn " = am_val_from_bool(am_rt_val_eq(ctx, "
-                                      lex ", " rex ", &err));")))
-              (st2 (emit-err-check st1)))
-         (LowOk st2 tn)))
-      ((or (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor"))
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (st3 (emit-line st2 (cat "int64_t " an " = 0, " bn " = 0;")))
-              (st4 (emit-line st3 (cat "if (!am_val_get_i64(" lex ", &" an ") || !am_val_get_i64("
-                                       rex ", &" bn ")) { err = " (d (p/AM-ERR-INVALID))
-                                       "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }")))
-              (bop (cond ((equal op "bit-and") "&")
-                         ((equal op "bit-or") "|")
-                         (t "^")))
-              (st5 (emit-line st4 (cat "AmVal " tn " = am_val_from_i59(am_u64_to_i64(am_i64_to_u64("
-                                       an ") " bop " am_i64_to_u64(" bn ")));"))))
-         (LowOk st5 tn)))
+       (let* ((cmp (cond
+                     ((equal op "<") (cat "(" an ") < (" bn ")"))
+                     ((equal op "<=") (cat "(" an ") <= (" bn ")"))
+                     ((equal op ">") (cat "(" an ") > (" bn ")"))
+                     (t (cat "(" an ") >= (" bn ")"))))
+              (st1 (emit-line st (cat "AmVal " tn " = am_val_from_bool(" cmp ");"))))
+         (LowOk st1 tn)))
       (t
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (fr3 (fresh-tmp st2)) (st3 (car fr3)) (rn (cdr fr3))
-              (st4 (emit-line st3 (cat "int64_t " an " = 0, " bn " = 0, " rn " = 0;")))
-              (st5 (emit-line st4 (cat "if (!am_val_get_i64(" lex ", &" an ") || !am_val_get_i64("
-                                       rex ", &" bn ")) { err = " (d (p/AM-ERR-INVALID))
-                                       "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }")))
-              (invoke (cond
-                        ((equal op "+") (cat "if (!am_mob_add(" an ", " bn ", &" rn ")) err = "
-                                             (d (p/AM-ERR-OVERFLOW)) ";"))
-                        ((equal op "-") (cat "if (!am_mob_sub(" an ", " bn ", &" rn ")) err = "
-                                             (d (p/AM-ERR-OVERFLOW)) ";"))
-                        ((equal op "*") (cat "if (!am_mob_mul(" an ", " bn ", &" rn ")) err = "
-                                             (d (p/AM-ERR-OVERFLOW)) ";"))
-                        ((equal op "/") (cat "{ int __rc = am_mob_div_trunc(" an ", " bn ", &" rn
-                                             "); if (__rc != 0) err = __rc; }"))
-                        ((equal op "%") (cat "{ int __rc = am_mob_mod_trunc(" an ", " bn ", &" rn
-                                             "); if (__rc != 0) err = __rc; }"))
-                        ((equal op "shl") (cat "{ int __rc = am_mob_shl(" an ", " bn ", &" rn
-                                               "); if (__rc != 0) err = __rc; }"))
-                        ((equal op "shr-a") (cat "{ int __rc = am_mob_shr_arith(" an ", " bn ", &" rn
-                                                 "); if (__rc != 0) err = __rc; }"))
-                        ((equal op "shr-l") (cat "{ int __rc = am_mob_shr_log(" an ", " bn ", &" rn
-                                                 "); if (__rc != 0) err = __rc; }"))
-                        (t "err = -1;")))
-              (st6 (emit-line st5 invoke))
-              (st7 (emit-line st6 "if (err != 0) { am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }"))
-              (st8 (emit-line st7 (cat "AmVal " tn " = am_val_from_i59(" rn ");"))))
-         (LowOk st8 tn)))))
+       (let* ((res (emit-int-arith-op op an bn st))
+              (st1 (emit-line (car res) (cat "AmVal " tn " = am_val_from_i59(" (cdr res) ");"))))
+         (LowOk st1 tn)))))
 
-  ;; Lower string operations. `slice` and `from-int` extract every integer
-  ;; operand via am_val_get_i64 so non-fixnum inputs trap AM_ERR_INVALID
-  ;; instead of being silently truncated by am_val_to_i59 (Neon C2 + Opus
-  ;; H-1/M-1/L-1).
+  ;; Lower string operations. Integer-taking operands (slice start/end,
+  ;; from-int) route through eval-int-arg + deferred unpack so literals bypass
+  ;; pack/unpack while preserving exact left-to-right VM trap order.
   (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (cond
+      ((equal op "slice") (lower-strop-slice args env st))
+      ((equal op "from-int") (lower-strop-from-int args env st))
+      (t (lower-strop-generic op args env st))))
+
+  ;; Lower string operations whose operands are all AmVal.
+  (def- lower-strop-generic ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
     (match (lower-args args env st nil)
       ((res/Err ep) (LowErr (car ep) (cdr ep)))
       ((res/Ok pr)
@@ -775,33 +1039,61 @@
                                             (nth 0 ans) ", " (nth 1 ans) ", &err);")))
                    (st4 (emit-err-check st3)))
               (LowOk st4 tn)))
-           ((equal op "slice")
-            ;; str-slice-bytes: BOTH start and end MUST be checked fixnums.
-            (let* ((fr1 (fresh-tmp st2)) (st2a (car fr1)) (an (cdr fr1))
-                   (fr2 (fresh-tmp st2a)) (st2b (car fr2)) (bn (cdr fr2))
-                   (st3 (emit-i64-get (nth 1 ans) an st2b))
-                   (st4 (emit-i64-get (nth 2 ans) bn st3))
-                   (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_str_slice(ctx, "
-                                            (nth 0 ans) ", " an ", " bn ", &err);")))
-                   (st6 (emit-err-check st5)))
-              (LowOk st6 tn)))
-           ((equal op "from-int")
-            ;; int->str: the integer operand MUST be a checked fixnum.
-            (let* ((fr1 (fresh-tmp st2)) (st2a (car fr1)) (xn (cdr fr1))
-                   (st3 (emit-i64-get (nth 0 ans) xn st2a))
-                   (st4 (emit-line st3 (cat "AmVal " tn
-                                            " = am_rt_str_from_int(ctx, " xn ", &err);")))
-                   (st5 (emit-err-check st4)))
-              (LowOk st5 tn)))
            (t
             (let* ((st3 (emit-line st2 (cat "AmVal " tn " = AM_NIL; err = -1;")))
                    (st4 (emit-err-check st3)))
               (LowOk st4 tn))))))))
 
-  ;; Lower primitive operations via am_rt_* or inline predicates.
+  ;; Lower (str-slice-bytes s start end), evaluating all three operands
+  ;; left-to-right before unpacking start/end to match VM trap ordering.
+  (def- lower-strop-slice ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (LowErr c m))
+      ((LowOk st1 sex)
+       (match (eval-int-arg (nth 1 args) env st1)
+         ((res/Err ep) (LowErr (car ep) (cdr ep)))
+         ((res/Ok pr1)
+          (match (eval-int-arg (nth 2 args) env (car pr1))
+            ((res/Err ep) (LowErr (car ep) (cdr ep)))
+            ((res/Ok pr2)
+             (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
+                    (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                    (fr (fresh-tmp (car u2)))
+                    (st2 (car fr))
+                    (tn (cdr fr))
+                    (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_str_slice(ctx, "
+                                             sex ", " (cdr u1) ", " (cdr u2) ", &err);")))
+                    (st4 (emit-err-check st3)))
+               (LowOk st4 tn)))))))))
+
+  ;; Lower (int->str n), keeping literal and unboxed int operands raw.
+  (def- lower-strop-from-int ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (eval-int-arg (nth 0 args) env st)
+      ((res/Err ep) (LowErr (car ep) (cdr ep)))
+      ((res/Ok pr)
+       (let* ((u (unpack-int-arg (cdr pr) (car pr)))
+              (fr (fresh-tmp (car u)))
+              (st1 (car fr))
+              (tn (cdr fr))
+              (st2 (emit-line st1 (cat "AmVal " tn
+                                       " = am_rt_str_from_int(ctx, " (cdr u) ", &err);")))
+              (st3 (emit-err-check st2)))
+         (LowOk st3 tn)))))
+
+  ;; Lower primitive operations via am_rt_* or inline predicates. Primitives
+  ;; with integer operands evaluate all operands left-to-right via eval-int-arg
+  ;; before unpacking any boxed integer operand.
   (def- lower-prim ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
     (cond
       ((equal op "vec") (lower-prim-vec args env st))
+      ((equal op "vec-get") (lower-prim-vec-get args env st))
+      ((equal op "vec-set") (lower-prim-vec-set args env st))
+      ((equal op "vec-slice") (lower-prim-vec-slice args env st))
+      ((equal op "mob-clamp") (box-int-res (eval-int-mob-clamp args env st)))
+      ((equal op "mob-min") (box-int-res (eval-int-mob-mm "<" args env st)))
+      ((equal op "mob-max") (box-int-res (eval-int-mob-mm ">" args env st)))
+      ((equal op "mob-abs") (box-int-res (eval-int-mob-abs args env st)))
+      ((equal op "make-effect") (lower-prim-make-effect args env st))
       (t
        (match (lower-args args env st nil)
          ((res/Err ep) (LowErr (car ep) (cdr ep)))
@@ -818,19 +1110,101 @@
                (let ((st4 (if (prim-no-err? op) st3 (emit-err-check st3))))
                  (LowOk st4 tn))))))))))
 
+  ;; Wrap an IntArg Result into an AmVal LowRes via am_val_from_i59.
+  (def- box-int-res ((r (res/Result (pair EmitSt IntArg) (pair i64 str)))) -> LowRes
+    (match r
+      ((res/Err ep) (LowErr (car ep) (cdr ep)))
+      ((res/Ok pr)
+       (let* ((u (unpack-int-arg (cdr pr) (car pr)))
+              (fr (fresh-tmp (car u)))
+              (st1 (car fr))
+              (tn (cdr fr))
+              (st2 (emit-line st1 (cat "AmVal " tn " = am_val_from_i59(" (cdr u) ");"))))
+         (LowOk st2 tn)))))
+
+  ;; Lower (vec-get v idx), keeping literal/unboxed idx raw.
+  (def- lower-prim-vec-get ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (LowErr c m))
+      ((LowOk st1 vex)
+       (match (eval-int-arg (nth 1 args) env st1)
+         ((res/Err ep) (LowErr (car ep) (cdr ep)))
+         ((res/Ok pr)
+          (let* ((u (unpack-int-arg (cdr pr) (car pr)))
+                 (fr (fresh-tmp (car u)))
+                 (st2 (car fr))
+                 (tn (cdr fr))
+                 (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_vec_get(ctx, "
+                                          vex ", " (cdr u) ", &err);")))
+                 (st4 (emit-err-check st3)))
+            (LowOk st4 tn)))))))
+
+  ;; Lower (vec-set v idx val), evaluating val BEFORE unpacking boxed idx
+  ;; so left-to-right operand trap ordering matches the AMBC VM.
+  (def- lower-prim-vec-set ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (LowErr c m))
+      ((LowOk st1 vex)
+       (match (eval-int-arg (nth 1 args) env st1)
+         ((res/Err ep) (LowErr (car ep) (cdr ep)))
+         ((res/Ok pr)
+          (match (lower-expr (nth 2 args) env (car pr) nil)
+            ((LowErr c m) (LowErr c m))
+            ((LowOk st2 vxex)
+             (let* ((u (unpack-int-arg (cdr pr) st2))
+                    (fr (fresh-tmp (car u)))
+                    (st3 (car fr))
+                    (tn (cdr fr))
+                    (st4 (emit-line st3 (cat "AmVal " tn " = am_rt_vec_set(ctx, "
+                                             vex ", " (cdr u) ", " vxex ", &err);")))
+                    (st5 (emit-err-check st4)))
+               (LowOk st5 tn)))))))))
+
+  ;; Lower (vec-slice v start end), evaluating both bounds before unpacking.
+  (def- lower-prim-vec-slice ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (lower-expr (nth 0 args) env st nil)
+      ((LowErr c m) (LowErr c m))
+      ((LowOk st1 vex)
+       (match (eval-int-arg (nth 1 args) env st1)
+         ((res/Err ep) (LowErr (car ep) (cdr ep)))
+         ((res/Ok pr1)
+          (match (eval-int-arg (nth 2 args) env (car pr1))
+            ((res/Err ep) (LowErr (car ep) (cdr ep)))
+            ((res/Ok pr2)
+             (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
+                    (u2 (unpack-int-arg (cdr pr2) (car u1)))
+                    (fr (fresh-tmp (car u2)))
+                    (st2 (car fr))
+                    (tn (cdr fr))
+                    (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_vec_slice(ctx, "
+                                             vex ", " (cdr u1) ", " (cdr u2) ", &err);")))
+                    (st4 (emit-err-check st3)))
+               (LowOk st4 tn)))))))))
+
+  ;; Lower (make-effect kind payload-str), evaluating payload BEFORE unpacking
+  ;; boxed kind so left-to-right operand trap ordering matches the AMBC VM.
+  (def- lower-prim-make-effect ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (match (eval-int-arg (nth 0 args) env st)
+      ((res/Err ep) (LowErr (car ep) (cdr ep)))
+      ((res/Ok pr)
+       (match (lower-expr (nth 1 args) env (car pr) nil)
+         ((LowErr c m) (LowErr c m))
+         ((LowOk st1 pex)
+          (let* ((u (unpack-int-arg (cdr pr) st1))
+                 (fr (fresh-tmp (car u)))
+                 (st2 (car fr))
+                 (tn (cdr fr))
+                 (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_mk_effect(ctx, "
+                                          (cdr u) ", " pex ", &err);")))
+                 (st4 (emit-err-check st3)))
+            (LowOk st4 tn)))))))
+
   ;; True iff the primitive has no &err side-effect path that needs checking.
   (def- prim-no-err? ((op str)) -> bool
     (or (equal op "nilp") (equal op "pairp") (equal op "vecp")
         (equal op "strp") (equal op "intp") (equal op "structp")))
 
-  ;; Dispatch non-vec primitives. Emits the final `AmVal tn = ...;` line itself
-  ;; (returning the updated EmitSt) so integer-taking primitives can first
-  ;; funnel every fixnum operand through `emit-i64-get`. Non-fixnum operands
-  ;; (raw arena heap pointers, pairs, strings, vecs, structs, bool, nil) now
-  ;; trap AM_ERR_INVALID instead of being silently truncated by am_val_to_i59
-  ;; (Neon C2 + Opus H-1 + M-1 + L-1). mob-abs additionally traps
-  ;; AM_ERR_OVERFLOW on AM_I_MOB_MIN, and mob-clamp traps AM_ERR_INVALID when
-  ;; lo > hi, byte-for-byte matching the AMBC VM's PRIM lowering.
+  ;; Dispatch non-integer-taking primitives over pre-lowered AmVal operands.
   (def- lower-prim-dispatch ((op str) (ans (list str)) (tn str) (st EmitSt)) -> LowRes
     (cond
       ((equal op "cons")
@@ -864,106 +1238,59 @@
        (LowOk (emit-line st (cat "AmVal " tn
                                  " = am_val_from_i59(am_rt_vec_len(ctx, "
                                  (nth 0 ans) ", &err));")) tn))
-      ((equal op "vec-get")
-       (let* ((fr (fresh-tmp st)) (st1 (car fr)) (in (cdr fr))
-              (st2 (emit-i64-get (nth 1 ans) in st1))
-              (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_vec_get(ctx, "
-                                       (nth 0 ans) ", " in ", &err);"))))
-         (LowOk st3 tn)))
-      ((equal op "vec-set")
-       (let* ((fr (fresh-tmp st)) (st1 (car fr)) (in (cdr fr))
-              (st2 (emit-i64-get (nth 1 ans) in st1))
-              (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_vec_set(ctx, "
-                                       (nth 0 ans) ", " in ", "
-                                       (nth 2 ans) ", &err);"))))
-         (LowOk st3 tn)))
       ((equal op "vec-push")
        (LowOk (emit-line st (cat "AmVal " tn " = am_rt_vec_push(ctx, "
                                  (nth 0 ans) ", " (nth 1 ans) ", &err);")) tn))
-      ((equal op "vec-slice")
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (st3 (emit-i64-get (nth 1 ans) an st2))
-              (st4 (emit-i64-get (nth 2 ans) bn st3))
-              (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_vec_slice(ctx, "
-                                       (nth 0 ans) ", " an ", " bn ", &err);"))))
-         (LowOk st5 tn)))
-      ((equal op "mob-clamp")
-       ;; All three operands must be fixnums; trap INVALID if lo > hi.
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (xn (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (lon (cdr fr2))
-              (fr3 (fresh-tmp st2)) (st3 (car fr3)) (hin (cdr fr3))
-              (st4 (emit-i64-get (nth 0 ans) xn st3))
-              (st5 (emit-i64-get (nth 1 ans) lon st4))
-              (st6 (emit-i64-get (nth 2 ans) hin st5))
-              (st7 (emit-line st6 (cat "if (" lon " > " hin ") { err = "
-                                       (d (p/AM-ERR-INVALID))
-                                       "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }")))
-              (st8 (emit-line st7 (cat "AmVal " tn
-                                       " = am_val_from_i59(am_clamp_i64("
-                                       xn ", " lon ", " hin "));"))))
-         (LowOk st8 tn)))
-      ((equal op "mob-min")
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (st3 (emit-i64-get (nth 0 ans) an st2))
-              (st4 (emit-i64-get (nth 1 ans) bn st3))
-              (st5 (emit-line st4 (cat "AmVal " tn " = am_val_from_i59("
-                                       an " < " bn " ? " an " : " bn ");"))))
-         (LowOk st5 tn)))
-      ((equal op "mob-max")
-       (let* ((fr1 (fresh-tmp st)) (st1 (car fr1)) (an (cdr fr1))
-              (fr2 (fresh-tmp st1)) (st2 (car fr2)) (bn (cdr fr2))
-              (st3 (emit-i64-get (nth 0 ans) an st2))
-              (st4 (emit-i64-get (nth 1 ans) bn st3))
-              (st5 (emit-line st4 (cat "AmVal " tn " = am_val_from_i59("
-                                       an " > " bn " ? " an " : " bn ");"))))
-         (LowOk st5 tn)))
-      ((equal op "mob-abs")
-       ;; Evaluate operand ONCE into an int64_t temp. Trap INVALID on
-       ;; non-fixnum, OVERFLOW on AM_I_MOB_MIN, else emit the ternary.
-       (let* ((fr (fresh-tmp st)) (st1 (car fr)) (xn (cdr fr))
-              (st2 (emit-i64-get (nth 0 ans) xn st1))
-              (st3 (emit-line st2 (cat "if (" xn " == AM_I_MOB_MIN) { err = "
-                                       (d (p/AM-ERR-OVERFLOW))
-                                       "; am_ctx_fail(ctx, err); am_rt_leave_fn(ctx); return err; }")))
-              (st4 (emit-line st3 (cat "AmVal " tn " = am_val_from_i59("
-                                       xn " < 0 ? -" xn " : " xn ");"))))
-         (LowOk st4 tn)))
       ((equal op "freeze")
        (LowOk (emit-line st (cat "AmVal " tn " = am_rt_freeze(ctx, "
                                  (nth 0 ans) ", &err);")) tn))
-      ((equal op "make-effect")
-       ;; The effect kind operand MUST be a checked fixnum.
-       (let* ((fr (fresh-tmp st)) (st1 (car fr)) (kn (cdr fr))
-              (st2 (emit-i64-get (nth 0 ans) kn st1))
-              (st3 (emit-line st2 (cat "AmVal " tn " = am_rt_mk_effect(ctx, "
-                                       kn ", " (nth 1 ans) ", &err);"))))
-         (LowOk st3 tn)))
       (t (LowErr (p/AM-ERR-VERIFY) (cat "unknown prim: " op)))))
 
-  ;; Lower (vec a0 a1 ...) into a fixed-size temporary array + am_rt_mk_vec.
+  ;; Lower (vec a0 a1 ...) into a static const (when all constant) or stack
+  ;; AmVal buffer + am_rt_mk_vec.
   (def- lower-prim-vec ((args (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
-    (match (lower-args args env st nil)
-      ((res/Err ep) (LowErr (car ep) (cdr ep)))
-      ((res/Ok pr)
-       (let* ((st1 (car pr))
-              (ans (cdr pr))
-              (n (len ans))
-              (fr (fresh-tmp st1))
-              (st2 (car fr))
-              (tn (cdr fr))
-              (fr2 (fresh-tmp st2))
-              (st3 (car fr2))
-              (an (cdr fr2))
-              (st4 (if (= n 0)
-                     (emit-line st3 (cat "AmVal " tn " = am_rt_mk_vec(ctx, NULL, 0U, &err);"))
-                     (let* ((decl (cat "AmVal " an "[" (d n) "] = { " (join ans ", " nil) " };"))
-                            (st (emit-line st3 decl)))
-                       (emit-line st (cat "AmVal " tn " = am_rt_mk_vec(ctx, " an ", "
-                                          (cu32 n) ", &err);")))))
-              (st5 (emit-err-check st4)))
-         (LowOk st5 tn)))))
+    (let ((n (len args)))
+      (cond
+        ((= n 0)
+         (let* ((fr (fresh-tmp st))
+                (st1 (car fr))
+                (tn (cdr fr))
+                (st2 (emit-line st1 (cat "AmVal " tn " = am_rt_mk_vec(ctx, NULL, 0U, &err);")))
+                (st3 (emit-err-check st2)))
+           (LowOk st3 tn)))
+        (t
+         (match (const-amval-list args nil)
+           ((res/Some cxs)
+            (let* ((fr (fresh-tmp st))
+                   (st1 (car fr))
+                   (tn (cdr fr))
+                   (fr2 (fresh-tmp st1))
+                   (st2 (car fr2))
+                   (an (cdr fr2))
+                   (st3 (emit-line st2 (cat "static const AmVal " an "[" (d n) "] = { "
+                                            (join cxs ", " nil) " };")))
+                   (st4 (emit-line st3 (cat "AmVal " tn " = am_rt_mk_vec(ctx, " an ", "
+                                            (cu32 n) ", &err);")))
+                   (st5 (emit-err-check st4)))
+              (LowOk st5 tn)))
+           ((res/None)
+            (match (lower-args args env st nil)
+              ((res/Err ep) (LowErr (car ep) (cdr ep)))
+              ((res/Ok pr)
+               (let* ((st1 (car pr))
+                      (ans (cdr pr))
+                      (fr (fresh-tmp st1))
+                      (st2 (car fr))
+                      (tn (cdr fr))
+                      (fr2 (fresh-tmp st2))
+                      (st3 (car fr2))
+                      (an (cdr fr2))
+                      (st4 (emit-line st3 (cat "AmVal " an "[" (d n) "] = { "
+                                               (join ans ", " nil) " };")))
+                      (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_mk_vec(ctx, " an ", "
+                                               (cu32 n) ", &err);")))
+                      (st6 (emit-err-check st5)))
+                 (LowOk st6 tn))))))))))
 
   ;; Lower MEMkStruct via am_rt_mk_struct with the computed runtime type_tag.
   ;; Event structs are host-created only: the AMBC VM traps MAKE_STRUCT on
@@ -975,31 +1302,54 @@
       (LowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
       (lower-mk-struct-ok tidx cid args env st)))
 
-  ;; Emit the am_rt_mk_struct call for a constructible (non-Event) struct tag.
+  ;; Emit the am_rt_mk_struct call for a constructible (non-Event) struct tag,
+  ;; placing all-constant field arrays in static const .rodata.
   (def- lower-mk-struct-ok ((tidx i64) (cid i64) (args (list fe/MirExpr))
                             (env (list (pair str str))) (st EmitSt)) -> LowRes
-    (match (lower-args args env st nil)
-      ((res/Err ep) (LowErr (car ep) (cdr ep)))
-      ((res/Ok pr)
-       (let* ((st1 (car pr))
-              (ans (cdr pr))
-              (n (len ans))
-              (tag (runtime-struct-tag tidx cid))
-              (fr (fresh-tmp st1))
-              (st2 (car fr))
-              (tn (cdr fr))
-              (fr2 (fresh-tmp st2))
-              (st3 (car fr2))
-              (an (cdr fr2))
-              (st4 (if (= n 0)
-                     (emit-line st3 (cat "AmVal " tn " = am_rt_mk_struct(ctx, "
-                                         (cu32 tag) ", NULL, 0U, &err);"))
-                     (let* ((decl (cat "AmVal " an "[" (d n) "] = { " (join ans ", " nil) " };"))
-                            (std (emit-line st3 decl)))
-                       (emit-line std (cat "AmVal " tn " = am_rt_mk_struct(ctx, " (cu32 tag)
-                                           ", " an ", " (cu32 n) ", &err);")))))
-              (st5 (emit-err-check st4)))
-         (LowOk st5 tn)))))
+    (let ((n (len args))
+          (tag (runtime-struct-tag tidx cid)))
+      (cond
+        ((= n 0)
+         (let* ((fr (fresh-tmp st))
+                (st1 (car fr))
+                (tn (cdr fr))
+                (st2 (emit-line st1 (cat "AmVal " tn " = am_rt_mk_struct(ctx, "
+                                         (cu32 tag) ", NULL, 0U, &err);")))
+                (st3 (emit-err-check st2)))
+           (LowOk st3 tn)))
+        (t
+         (match (const-amval-list args nil)
+           ((res/Some cxs)
+            (let* ((fr (fresh-tmp st))
+                   (st1 (car fr))
+                   (tn (cdr fr))
+                   (fr2 (fresh-tmp st1))
+                   (st2 (car fr2))
+                   (an (cdr fr2))
+                   (st3 (emit-line st2 (cat "static const AmVal " an "[" (d n) "] = { "
+                                            (join cxs ", " nil) " };")))
+                   (st4 (emit-line st3 (cat "AmVal " tn " = am_rt_mk_struct(ctx, " (cu32 tag)
+                                            ", " an ", " (cu32 n) ", &err);")))
+                   (st5 (emit-err-check st4)))
+              (LowOk st5 tn)))
+           ((res/None)
+            (match (lower-args args env st nil)
+              ((res/Err ep) (LowErr (car ep) (cdr ep)))
+              ((res/Ok pr)
+               (let* ((st1 (car pr))
+                      (ans (cdr pr))
+                      (fr (fresh-tmp st1))
+                      (st2 (car fr))
+                      (tn (cdr fr))
+                      (fr2 (fresh-tmp st2))
+                      (st3 (car fr2))
+                      (an (cdr fr2))
+                      (st4 (emit-line st3 (cat "AmVal " an "[" (d n) "] = { "
+                                               (join ans ", " nil) " };")))
+                      (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_mk_struct(ctx, " (cu32 tag)
+                                               ", " an ", " (cu32 n) ", &err);")))
+                      (st6 (emit-err-check st5)))
+                 (LowOk st6 tn))))))))))
 
   ;; Lower MEStructGet; fidx == 255 extracts the raw type_tag as fixnum.
   (def- lower-struct-get ((obj fe/MirExpr) (fidx i64) (env (list (pair str str))) (st EmitSt)) -> LowRes
@@ -1036,69 +1386,152 @@
               (st3 (emit-line st2 (cat "AmVal " tn " = am_val_from_bool(" cmp ");"))))
          (LowOk st3 tn)))))
 
-  ;; Lower MEMkVNode into a fixed 7-arg AmVal buffer and am_rt_mk_vnode call.
+  ;; True iff e is the literal MENil expression.
+  (def- me-nil? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MENil) t)
+      (_ nil)))
+
+  ;; Trim trailing literal MENil arguments from a MEMkVNode down to minimum 2
+  ;; (kind, key); am_rt_mk_vnode defaults omitted trailing slots to AM_NIL.
+  (def- trim-vnode-args ((kind i64) (key fe/MirExpr) (props fe/MirExpr)
+                         (binds fe/MirExpr) (children fe/MirExpr) (style fe/MirExpr)
+                         (extra fe/MirExpr)) -> (list fe/MirExpr)
+    (let ((ke (fe/MEInt kind)))
+      (cond
+        ((not (me-nil? extra)) (list ke key props binds children style extra))
+        ((not (me-nil? style)) (list ke key props binds children style))
+        ((not (me-nil? children)) (list ke key props binds children))
+        ((not (me-nil? binds)) (list ke key props binds))
+        ((not (me-nil? props)) (list ke key props))
+        (t (list ke key)))))
+
+  ;; Lower MEMkVNode into a trimmed 2..7-arg AmVal buffer and am_rt_mk_vnode,
+  ;; placing all-constant argument buffers in static const .rodata.
   (def- lower-mk-vnode ((kind i64) (key fe/MirExpr) (props fe/MirExpr)
                         (binds fe/MirExpr) (children fe/MirExpr) (style fe/MirExpr)
                         (extra fe/MirExpr) (env (list (pair str str))) (st EmitSt)) -> LowRes
-    (let ((exs (list (fe/MEInt kind) key props binds children style extra)))
-      (match (lower-args exs env st nil)
-        ((res/Err ep) (LowErr (car ep) (cdr ep)))
-        ((res/Ok pr)
-         (let* ((st1 (car pr))
-                (ans (cdr pr))
-                (fr (fresh-tmp st1))
-                (st2 (car fr))
+    (let* ((exs (trim-vnode-args kind key props binds children style extra))
+           (n (len exs)))
+      (match (const-amval-list exs nil)
+        ((res/Some cxs)
+         (let* ((fr (fresh-tmp st))
+                (st1 (car fr))
                 (tn (cdr fr))
-                (fr2 (fresh-tmp st2))
-                (st3 (car fr2))
+                (fr2 (fresh-tmp st1))
+                (st2 (car fr2))
                 (an (cdr fr2))
-                (decl (cat "AmVal " an "[7] = { " (join ans ", " nil) " };"))
-                (st4 (emit-line st3 decl))
-                (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_mk_vnode(ctx, " an ", 7U, &err);")))
-                (st6 (emit-err-check st5)))
-           (LowOk st6 tn))))))
+                (st3 (emit-line st2 (cat "static const AmVal " an "[" (d n) "] = { "
+                                         (join cxs ", " nil) " };")))
+                (st4 (emit-line st3 (cat "AmVal " tn " = am_rt_mk_vnode(ctx, " an ", "
+                                         (cu32 n) ", &err);")))
+                (st5 (emit-err-check st4)))
+           (LowOk st5 tn)))
+        ((res/None)
+         (match (lower-args exs env st nil)
+           ((res/Err ep) (LowErr (car ep) (cdr ep)))
+           ((res/Ok pr)
+            (let* ((st1 (car pr))
+                   (ans (cdr pr))
+                   (fr (fresh-tmp st1))
+                   (st2 (car fr))
+                   (tn (cdr fr))
+                   (fr2 (fresh-tmp st2))
+                   (st3 (car fr2))
+                   (an (cdr fr2))
+                   (st4 (emit-line st3 (cat "AmVal " an "[" (d n) "] = { "
+                                            (join ans ", " nil) " };")))
+                   (st5 (emit-line st4 (cat "AmVal " tn " = am_rt_mk_vnode(ctx, " an ", "
+                                            (cu32 n) ", &err);")))
+                   (st6 (emit-err-check st5)))
+              (LowOk st6 tn))))))))
 
-  ;; Lower MECall: self-tail-calls compile to metered rebinding + goto; others
-  ;; forward to the generated <prefix>_fn_<idx> helper with a bounded AmVal array.
+  ;; Lower MECall: self-tail calls compile to metered parameter rebinding +
+  ;; `continue`, staging any argument that reads a different parameter slot
+  ;; into a fresh `AmVal __tN` temp before rebinding so parallel swaps (e.g.,
+  ;; `(swap b a)`) cannot clobber inputs and pass-through params elide copies.
+  ;; Non-self calls pass arguments directly by value to `<prefix>_fn_<idx>`.
   (def- lower-call ((nm str) (fn-idx i64) (args (list fe/MirExpr)) (is-tail bool)
                     (is-self-tail bool) (env (list (pair str str))) (st EmitSt)
                     (in-tail bool)) -> LowRes
     (match (lower-args args env st nil)
       ((res/Err ep) (LowErr (car ep) (cdr ep)))
       ((res/Ok pr)
-        (let ((st1 (car pr))
-              (ans (cdr pr))
-              (n (len args)))
-          (cond
-            ((and in-tail is-self-tail)
-             ;; self-tail: charge one fuel unit as the backedge tick, rebind the
-             ;; mangled param vars from the computed argument temporaries, and
-             ;; `continue` the enclosing for(;;) loop so the fresh iteration
-             ;; re-evaluates the body against the new bindings.
-             (let* ((st2 (emit-line st1 (cat "if (am_rt_charge_fuel(ctx, 1) != AM_OK) { "
-                                             "am_rt_leave_fn(ctx); return ctx->trap; }")))
-                    (self-fn (lookup-self-fn (emitst-fns st2) (emitst-cur-fn-name st2)))
-                    (st3 (rebind-self-tail-params ans self-fn 0 st2))
-                    (st4 (emit-line st3 "continue;")))
-               (LowOk st4 "AM_NIL")))
-            (t
-             (let* ((pre (emitst-sym-prefix st1))
-                    (callee (cat pre "_fn_" (d fn-idx)))
-                    (fr (fresh-tmp st1))
-                    (st2 (car fr))
-                    (tn (cdr fr))
-                    (fr2 (fresh-tmp st2))
-                    (st3 (car fr2))
-                    (an (cdr fr2))
-                    (decl (if (= n 0)
-                            (cat "AmVal *" an " = NULL;")
-                            (cat "AmVal " an "[" (d n) "] = { " (join ans ", " nil) " };")))
-                    (st4 (emit-line st3 decl))
-                    (st5 (emit-line st4 (cat "AmVal " tn " = AM_NIL;")))
-                    (st6 (emit-line st5 (cat "{ int __rc = " callee "(ctx, " an ", " (cu32 n)
-                                             ", &" tn "); if (__rc != AM_OK) { "
-                                             "am_rt_leave_fn(ctx); return __rc; } }"))))
-               (LowOk st6 tn))))))))
+       (let ((st1 (car pr))
+             (ans (cdr pr))
+             (n (len args)))
+         (cond
+           ((and in-tail is-self-tail)
+            (let* ((self-fn (lookup-self-fn (emitst-fns st1) (emitst-cur-fn-name st1)))
+                   (pnames (self-param-cnames self-fn n))
+                   (staged (stage-self-tail-args ans pnames pnames st1 nil))
+                   (st2 (car staged))
+                   (staged-names (cdr staged))
+                   (st3 (emit-line st2 (cat "if (am_aot_charge_fuel(ctx, 1) != AM_OK) { "
+                                            "am_aot_leave_fn(ctx); return ctx->trap; }")))
+                   (st4 (rebind-self-tail-params staged-names pnames st3))
+                   (st5 (emit-line st4 "continue;")))
+              (LowOk st5 "AM_NIL")))
+           (t
+            (let* ((pre (emitst-sym-prefix st1))
+                   (callee (cat pre "_fn_" (d fn-idx)))
+                   (fr (fresh-tmp st1))
+                   (st2 (car fr))
+                   (tn (cdr fr))
+                   (call-args (if (= n 0)
+                                (cat "ctx, &" tn)
+                                (cat "ctx, " (join ans ", " nil) ", &" tn)))
+                   (st3 (emit-line st2 (cat "AmVal " tn " = AM_NIL;")))
+                   (st4 (emit-line st3 (cat "{ int __rc = " callee "(" call-args
+                                            "); if (__rc != AM_OK) { "
+                                            "am_aot_leave_fn(ctx); return __rc; } }"))))
+              (LowOk st4 tn))))))))
+
+  ;; True iff string x appears in xs.
+  (def- str-in-list? ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (str-in-list? x (cdr xs)))))
+
+  ;; Build ordered parameter C names for a MirFn's parameter list.
+  (def- param-cnames-loop ((ps (list fe/MirParam)) (i i64) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (param-cnames-loop (cdr ps) (+ i 1)
+                         (cons (param-cname (fe/mirparam-name (car ps)) i) acc))))
+
+  ;; Fallback synthetic parameter C names when lookup-self-fn misses.
+  (def- fallback-param-cnames ((i i64) (n i64) (acc (list str))) -> (list str)
+    (if (>= i n)
+      (reverse acc)
+      (fallback-param-cnames (+ i 1) n
+                             (cons (param-cname (cat "__arg_" (d i)) i) acc))))
+
+  ;; Return the ordered list of parameter C names for the current MirFn.
+  (def- self-param-cnames ((sf (res/Option fe/MirFn)) (n i64)) -> (list str)
+    (match sf
+      ((res/Some f) (param-cnames-loop (fe/mirfn-params f) 0 nil))
+      ((res/None) (fallback-param-cnames 0 n nil))))
+
+  ;; Stage any self-tail argument that reads a different parameter slot into a
+  ;; fresh `AmVal __tN` temp before rebinding so parallel swaps cannot clobber
+  ;; inputs. Pass-through params (`av == cn`) and non-param expressions flow
+  ;; through without an extra copy.
+  (def- stage-self-tail-args ((ans (list str)) (targets (list str))
+                              (all-params (list str)) (st EmitSt)
+                              (acc (list str))) -> (pair EmitSt (list str))
+    (if (or (null ans) (null targets))
+      (cons st (reverse acc))
+      (let ((av (car ans))
+            (cn (car targets)))
+        (if (and (not (equal av cn)) (str-in-list? av all-params))
+          (let* ((fr (fresh-tmp st))
+                 (st1 (car fr))
+                 (tn (cdr fr))
+                 (st2 (emit-line st1 (cat "AmVal " tn " = " av ";"))))
+            (stage-self-tail-args (cdr ans) (cdr targets) all-params st2 (cons tn acc)))
+          (stage-self-tail-args (cdr ans) (cdr targets) all-params st (cons av acc))))))
 
   ;; Resolve the current MirFn by its unmangled Alien name.
   (def- lookup-self-fn ((fns (list fe/MirFn)) (name str)) -> (res/Option fe/MirFn)
@@ -1107,22 +1540,53 @@
       ((equal (fe/mirfn-name (car fns)) name) (res/Some (car fns)))
       (t (lookup-self-fn (cdr fns) name))))
 
-  ;; Rebind self-tail-call params by assigning each mangled parameter name to
-  ;; the corresponding pre-evaluated argument temporary (single-shot swap).
-  (def- rebind-self-tail-params ((ans (list str)) (sf (res/Option fe/MirFn))
-                                 (i i64) (st EmitSt)) -> EmitSt
-    (if (null ans)
+  ;; Rebind self-tail-call parameters from their staged argument expressions.
+  ;; Pass-through parameters (`cn == av`) emit no assignment, avoiding
+  ;; `-Wself-assign -Werror` and dead self-copies.
+  (def- rebind-self-tail-params ((ans (list str)) (targets (list str))
+                                 (st EmitSt)) -> EmitSt
+    (if (or (null ans) (null targets))
       st
-      (let* ((pname (match sf
-                      ((res/Some f) (fe/mirparam-name (nth i (fe/mirfn-params f))))
-                      ((res/None) (cat "__arg_" (d i)))))
-             (cn (param-cname pname i))
-             (st1 (emit-line st (cat cn " = " (car ans) ";"))))
-        (rebind-self-tail-params (cdr ans) sf (+ i 1) st1))))
+      (let* ((cn (car targets))
+             (av (car ans))
+             (st1 (if (equal cn av) st (emit-line st (cat cn " = " av ";")))))
+        (rebind-self-tail-params (cdr ans) (cdr targets) st1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Function lowering: emit a static int C function per MirFn
   ;; ---------------------------------------------------------------------------
+
+  ;; True iff any case arm body contains a tail-position self-tail call.
+  (def- case-arms-have-self-tail? ((arms (list fe/MirCaseArm))) -> bool
+    (cond
+      ((null arms) nil)
+      ((expr-has-self-tail? (fe/mircasearm-body (car arms))) t)
+      (t (case-arms-have-self-tail? (cdr arms)))))
+
+  ;; True iff any match arm body contains a tail-position self-tail call.
+  (def- match-arms-have-self-tail? ((arms (list fe/MirMatchArm))) -> bool
+    (cond
+      ((null arms) nil)
+      ((expr-has-self-tail? (fe/mirmatcharm-body (car arms))) t)
+      (t (match-arms-have-self-tail? (cdr arms)))))
+
+  ;; True iff the last expression in a progn contains a tail-position self-tail call.
+  (def- progn-has-self-tail? ((es (list fe/MirExpr))) -> bool
+    (cond
+      ((null es) nil)
+      ((null (cdr es)) (expr-has-self-tail? (car es)))
+      (t (progn-has-self-tail? (cdr es)))))
+
+  ;; True iff e can emit a `continue;` via a tail-position self-tail MECall.
+  (def- expr-has-self-tail? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MELet _ body) (expr-has-self-tail? body))
+      ((fe/MEIf _ te ee) (or (expr-has-self-tail? te) (expr-has-self-tail? ee)))
+      ((fe/MECase _ arms def-e) (or (case-arms-have-self-tail? arms) (expr-has-self-tail? def-e)))
+      ((fe/MEMatch _ arms) (match-arms-have-self-tail? arms))
+      ((fe/MEProgn es) (progn-has-self-tail? es))
+      ((fe/MECall _ _ _ _ is-self-tail) is-self-tail)
+      (_ nil)))
 
   ;; Initialize the environment to (alien-name . c-name) pairs using the
   ;; `param-cname` convention so self-tail rebinding and let*/match shadowing
@@ -1135,45 +1599,41 @@
              (cn (param-cname pname idx)))
         (init-env (cdr ps) (+ idx 1) (cons (cons pname cn) acc)))))
 
-  ;; Emit a single C static function definition from a MirFn.
-  ;; Body is wrapped in a `for (;;) { ... }` loop so self-tail-calls rebind
-  ;; the local param vars and `continue` safely without crossing C variable
-  ;; declaration scopes (goto-into-scope is undefined behavior for VLA).
+  ;; Format the C parameter declaration list for a direct-call user function.
+  (def- fn-param-decls ((env (list (pair str str))) (acc (list str))) -> str
+    (if (null env)
+      (join (reverse (cons "AmVal *out" acc)) ", " nil)
+      (fn-param-decls (cdr env) (cons (cat "AmVal " (cdr (car env))) acc))))
+
+  ;; Emit a single C static function definition from a MirFn. Functions with a
+  ;; self-tail call wrap their body in `for (;;) { ... }` so parameter rebinds
+  ;; can `continue` safely; non-self-tail functions emit a flat body directly.
   (def- emit-fn ((f fe/MirFn) (sym-prefix str) (fns (list fe/MirFn))) -> (res/Result (list str) (pair i64 str))
     (let* ((name (cat sym-prefix "_fn_" (d (fe/mirfn-fn-idx f))))
            (arity (len (fe/mirfn-params f)))
            (env (init-env (fe/mirfn-params f) 0 nil))
+           (has-loop (expr-has-self-tail? (fe/mirfn-body f)))
            (st0 (make-emitst sym-prefix fns nil 0 1 nil (fe/mirfn-name f)))
            (st1 (emit-line st0 (cat "/* " (c-comment-text (fe/mirfn-name f)) "/" (d arity) " */")))
-           (st2 (emit-line st1 "int __rc = am_rt_enter_fn(ctx); if (__rc != AM_OK) return __rc;"))
-           (st3 (emit-line st2 "int err = 0; (void)err; (void)argc; (void)args;"))
-           ;; Declare mutable local param vars ONCE outside the loop; self-tail
-           ;; rebinds them in place before `continue` to avoid re-declaration.
-           (st4 (emit-decl-params env 0 st3))
-           (st4b (emit-void-params env st4))
-           (st5 (emit-line st4b "for (;;) {"))
-           (st6 (indent+1 st5)))
+           (st2 (emit-line st1 "int __rc = am_aot_enter_fn(ctx); if (__rc != AM_OK) return __rc;"))
+           (st3 (emit-line st2 "int err = 0; (void)err;"))
+           (st4 (emit-void-params env st3))
+           (st5 (if has-loop (emit-line st4 "for (;;) {") st4))
+           (st6 (if has-loop (indent+1 st5) st5)))
       (match (lower-expr (fe/mirfn-body f) env st6 t)
         ((LowErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
         ((LowOk st7 result-ex)
-         (let* ((st8 (emit-line st7 "if (ctx->trap != 0) { am_rt_leave_fn(ctx); return ctx->trap; }"))
+         (let* ((st8 (emit-line st7 "if (ctx->trap != 0) { am_aot_leave_fn(ctx); return ctx->trap; }"))
                 (st9 (emit-line st8 (cat "*out = " result-ex ";")))
-                (st10 (emit-line st9 "am_rt_leave_fn(ctx);"))
+                (st10 (emit-line st9 "am_aot_leave_fn(ctx);"))
                 (st11 (emit-line st10 "return AM_OK;"))
-                (st12 (indent-1 st11))
-                (st13 (emit-line st12 "}"))
+                (st12 (if has-loop (indent-1 st11) st11))
+                (st13 (if has-loop (emit-line st12 "}") st12))
                 (body (reverse (emitst-stmts st13)))
-                (sig (cat "static int " name "(AmExecCtx *ctx, AmVal *args, uint32_t argc, AmVal *out) {"))
+                (pdecl (fn-param-decls env (list "AmExecCtx *ctx")))
+                (sig (cat "static int " name "(" pdecl ") {"))
                 (lines (cons sig (append body (list "}" "")))))
            (res/Ok lines))))))
-
-  ;; Declare each stable parameter C identifier once with its args[i] initializer.
-  (def- emit-decl-params ((env (list (pair str str))) (i i64) (st EmitSt)) -> EmitSt
-    (if (null env)
-      st
-      (let* ((cn (cdr (car env)))
-             (st1 (emit-line st (cat "AmVal " cn " = args[" (d i) "];"))))
-        (emit-decl-params (cdr env) (+ i 1) st1))))
 
   ;; Emit explicit `(void)<param>;` for every parameter so unused-parameter
   ;; warnings never fire under `-Wall -Wextra -Werror` when a function body
@@ -1210,32 +1670,29 @@
       (append
         (list
           (cat "static int " sym-prefix "_init(AmExecCtx *ctx, AmVal *out_state) {")
-          (cat "    return " sym-prefix "_fn_" (d e-init) "(ctx, NULL, 0U, out_state);")
+          (cat "    return " sym-prefix "_fn_" (d e-init) "(ctx, out_state);")
           "}"
           ""
           (cat "static int " sym-prefix "_update(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out_pair) {")
-          "    AmVal args[2] = { state, ev };"
-          (cat "    return " sym-prefix "_fn_" (d e-upd) "(ctx, args, 2U, out_pair);")
+          (cat "    return " sym-prefix "_fn_" (d e-upd) "(ctx, state, ev, out_pair);")
           "}"
           ""
           (cat "static int " sym-prefix "_view(AmExecCtx *ctx, AmVal state, AmVal *out_vnode) {")
-          "    AmVal args[1] = { state };"
-          (cat "    return " sym-prefix "_fn_" (d e-view) "(ctx, args, 1U, out_vnode);")
+          (cat "    return " sym-prefix "_fn_" (d e-view) "(ctx, state, out_vnode);")
           "}"
           "")
         (if has-rrow
           (list
             (cat "static int " sym-prefix "_render_row(AmExecCtx *ctx, AmVal state, int64_t list_id, int64_t row_idx, AmVal *out_vnode) {")
-            "    AmVal args[3] = { state, am_val_from_i59(list_id), am_val_from_i59(row_idx) };"
-            (cat "    return " sym-prefix "_fn_" (d e-rrow) "(ctx, args, 3U, out_vnode);")
+            (cat "    return " sym-prefix "_fn_" (d e-rrow)
+                 "(ctx, state, am_val_from_i59(list_id), am_val_from_i59(row_idx), out_vnode);")
             "}"
             "")
           nil)
         (if has-mig
           (list
             (cat "static int " sym-prefix "_migrate(AmExecCtx *ctx, AmVal old_amst, AmVal old_schema_hex, AmVal *out_state) {")
-            "    AmVal args[2] = { old_amst, old_schema_hex };"
-            (cat "    return " sym-prefix "_fn_" (d e-mig) "(ctx, args, 2U, out_state);")
+            (cat "    return " sym-prefix "_fn_" (d e-mig) "(ctx, old_amst, old_schema_hex, out_state);")
             "}"
             "")
           nil))))
@@ -1243,6 +1700,15 @@
   ;; ---------------------------------------------------------------------------
   ;; VTable + schema descriptor emission
   ;; ---------------------------------------------------------------------------
+
+  ;; Emit `(void)<prefix>_fn_<idx>;` lines so dead user helper functions never
+  ;; trip `-Wunused-function -Werror` under portable ISO C11.
+  (def- emit-void-fns ((fns (list fe/MirFn)) (sym-prefix str) (acc (list str))) -> (list str)
+    (if (null fns)
+      (reverse acc)
+      (emit-void-fns (cdr fns) sym-prefix
+                     (cons (cat "    (void)" sym-prefix "_fn_" (d (fe/mirfn-fn-idx (car fns))) ";")
+                           acc))))
 
   ;; Emit the static const schema descriptor and matching AmAotVTable.
   (def- emit-tail-sections ((m fe/MirMod) (sym-prefix str)) -> (list str)
@@ -1255,46 +1721,84 @@
            (desc-arr (cat "static const uint8_t " sym-prefix "_schema_desc["
                           (if (= desc-len 0) "1" (d desc-len)) "] = {"
                           (emit-byte-array desc) "};"))
+           (void-fns (emit-void-fns (fe/mirmod-fns m) sym-prefix nil))
            (vtable-lines
-             (list
-               (cat "static const AmAotVTable " sym-prefix "_vtable_s = {")
-               "    .abi_version = 1U,"
-               (cat "    .cap_mask = " (cu32 cap-mask) ",")
-               (cat "    .schema_hash = " schema-hash-c ",")
-               (cat "    .schema_desc = " sym-prefix "_schema_desc,")
-               (cat "    .schema_desc_len = " (cu32 desc-len) ",")
-               "    ._pad = 0U,"
-               (cat "    .fn_init = " sym-prefix "_init,")
-               (cat "    .fn_update = " sym-prefix "_update,")
-               (cat "    .fn_view = " sym-prefix "_view,")
-               (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
-               (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
-               "};"
-               ""
-               (cat "const AmAotVTable " sym-prefix "_vtable = {")
-               "    .abi_version = 1U,"
-               (cat "    .cap_mask = " (cu32 cap-mask) ",")
-               (cat "    .schema_hash = " schema-hash-c ",")
-               (cat "    .schema_desc = " sym-prefix "_schema_desc,")
-               (cat "    .schema_desc_len = " (cu32 desc-len) ",")
-               "    ._pad = 0U,"
-               (cat "    .fn_init = " sym-prefix "_init,")
-               (cat "    .fn_update = " sym-prefix "_update,")
-               (cat "    .fn_view = " sym-prefix "_view,")
-               (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
-               (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
-               "};"
-               ""
-               (cat "const AmAotVTable *" sym-prefix "_get_vtable(void) {")
-               (cat "    (void)" sym-prefix "_vtable_s;")
-               (cat "    return &" sym-prefix "_vtable;")
-               "}"
-               "")))
+             (append
+               (list
+                 (cat "static const AmAotVTable " sym-prefix "_vtable_s = {")
+                 "    .abi_version = 1U,"
+                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
+                 (cat "    .schema_hash = " schema-hash-c ",")
+                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
+                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
+                 "    ._pad = 0U,"
+                 (cat "    .fn_init = " sym-prefix "_init,")
+                 (cat "    .fn_update = " sym-prefix "_update,")
+                 (cat "    .fn_view = " sym-prefix "_view,")
+                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
+                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
+                 "};"
+                 ""
+                 (cat "const AmAotVTable " sym-prefix "_vtable = {")
+                 "    .abi_version = 1U,"
+                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
+                 (cat "    .schema_hash = " schema-hash-c ",")
+                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
+                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
+                 "    ._pad = 0U,"
+                 (cat "    .fn_init = " sym-prefix "_init,")
+                 (cat "    .fn_update = " sym-prefix "_update,")
+                 (cat "    .fn_view = " sym-prefix "_view,")
+                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
+                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
+                 "};"
+                 ""
+                 (cat "const AmAotVTable *" sym-prefix "_get_vtable(void) {")
+                 (cat "    (void)" sym-prefix "_vtable_s;"))
+               (append void-fns
+                 (list
+                   (cat "    return &" sym-prefix "_vtable;")
+                   "}"
+                   "")))))
       (append (list desc-arr "") vtable-lines)))
 
   ;; ---------------------------------------------------------------------------
   ;; Top-level entrypoints
   ;; ---------------------------------------------------------------------------
+
+  ;; True iff any function in fns contains a tail-position self-tail call.
+  (def- any-fn-has-self-tail? ((fns (list fe/MirFn))) -> bool
+    (cond
+      ((null fns) nil)
+      ((expr-has-self-tail? (fe/mirfn-body (car fns))) t)
+      (t (any-fn-has-self-tail? (cdr fns)))))
+
+  ;; Emit inlined fuel/depth metering helpers matching am_rt_enter_fn /
+  ;; am_rt_leave_fn / am_rt_charge_fuel, omitting unused helpers so
+  ;; `-Wall -Wextra -Werror` never triggers `-Wunused-function` in .c files.
+  (def- emit-metering-helpers ((fns (list fe/MirFn))) -> (list str)
+    (if (null fns)
+      nil
+      (append
+        (list
+          "/* Inlined fuel/depth metering helpers matching am_rt_enter_fn / leave_fn / charge_fuel. */"
+          "static inline int am_aot_enter_fn(AmExecCtx *ctx) {"
+          "    if (--ctx->fuel <= 0) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
+          "    if (++ctx->depth > AM_MAX_CALL_DEPTH) { ctx->depth -= 1U; return am_ctx_fail(ctx, AM_ERR_STACK); }"
+          "    return AM_OK;"
+          "}"
+          "static inline void am_aot_leave_fn(AmExecCtx *ctx) {"
+          "    if (ctx->depth > 0U) ctx->depth -= 1U;"
+          "}")
+        (if (any-fn-has-self-tail? fns)
+          (list
+            "static inline int am_aot_charge_fuel(AmExecCtx *ctx, int64_t units) {"
+            "    if (ctx->fuel <= units) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
+            "    ctx->fuel -= units;"
+            "    return AM_OK;"
+            "}"
+            "")
+          (list "")))))
 
   ;; Emit a freestanding C11 translation unit for the given MirMod + sym-prefix.
   (def aot-emit-c11 ((m fe/MirMod) (sym-prefix str)) -> AotResult
@@ -1302,14 +1806,17 @@
       (AotErr (p/AM-ERR-INVALID) "sym-prefix must be a non-empty C identifier")
       (let* ((fns (fe/mirmod-fns m))
              (header
-               (list
-                 "/* Auto-generated freestanding ISO C11 AOT module (exp.mobile aot_c11.aln). */"
-                 "/* Do not edit: regenerate from source .aln via aot-emit-c11. */"
-                 "#include \"am_aot_rt.h\""
-                 "#include \"am_val.h\""
-                 "#include \"am_mem.h\""
-                 ""
-                 (cat "/* Forward declarations for " (d (len fns)) " user functions. */")))
+               (append
+                 (list
+                   "/* Auto-generated freestanding ISO C11 AOT module (exp.mobile aot_c11.aln). */"
+                   "/* Do not edit: regenerate from source .aln via aot-emit-c11. */"
+                   "#include \"am_aot_rt.h\""
+                   "#include \"am_val.h\""
+                   "#include \"am_mem.h\""
+                   "")
+                 (append
+                   (emit-metering-helpers fns)
+                   (list (cat "/* Forward declarations for " (d (len fns)) " user functions. */")))))
              (forward-decls (emit-forward-decls fns sym-prefix nil)))
         (match (emit-all-fns fns sym-prefix fns nil)
           ((res/Err ep) (AotErr (car ep) (cdr ep)))
@@ -1330,7 +1837,9 @@
       (reverse acc)
       (let* ((f (car fns))
              (nm (cat sym-prefix "_fn_" (d (fe/mirfn-fn-idx f))))
-             (line (cat "static int " nm "(AmExecCtx *ctx, AmVal *args, uint32_t argc, AmVal *out);")))
+             (env (init-env (fe/mirfn-params f) 0 nil))
+             (pdecl (fn-param-decls env (list "AmExecCtx *ctx")))
+             (line (cat "static int " nm "(" pdecl ");")))
         (emit-forward-decls (cdr fns) sym-prefix (cons line acc)))))
 
   ;; True iff s is a valid C identifier (letters, digits, underscore; no leading digit).

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 930 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 931 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2978,6 +2978,14 @@ function xaAirLRtBuiltinLo(hn) {
     return [3n, 3n, "rt_ffi_memcpy", "ffi"];
   } else if (al_equal(hn, "ffi-memset")) {
     return [3n, 3n, "rt_ffi_memset", "ffi"];
+  } else if (al_equal(hn, "ffi-find-json-special")) {
+    return [3n, 3n, "rt_ffi_find_json_special", "ffi"];
+  } else if (al_equal(hn, "ffi-skip-json-ws")) {
+    return [3n, 3n, "rt_ffi_skip_json_ws", "ffi"];
+  } else if (al_equal(hn, "ffi-span-eq")) {
+    return [3n, 3n, "rt_ffi_span_eq", "ffi"];
+  } else if (al_equal(hn, "ffi-copy-at")) {
+    return [5n, 5n, "rt_ffi_copy_at", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec")) {
     return [2n, 2n, "rt_ffi_read_f64_vec", "ffi"];
   } else if (al_equal(hn, "ffi-read-f64-vec-into!")) {
@@ -2996,6 +3004,30 @@ function xaAirLRtBuiltinLo(hn) {
     return [0n, 0n, "rt_b_cli_args", "io"];
   } else if (al_equal(hn, "append-file")) {
     return [2n, 2n, "rt_b_append_file", "fs-rw"];
+  } else if (al_equal(hn, "fd-open")) {
+    return [3n, 3n, "rt_b_fd_open", "fs-rw"];
+  } else if (al_equal(hn, "fd-close")) {
+    return [1n, 1n, "rt_b_fd_close", "fs-rw"];
+  } else if (al_equal(hn, "fd-size")) {
+    return [1n, 1n, "rt_b_fd_size", "fs-ro"];
+  } else if (al_equal(hn, "fd-pread")) {
+    return [3n, 3n, "rt_b_fd_pread", "fs-ro"];
+  } else if (al_equal(hn, "fd-pwrite")) {
+    return [3n, 3n, "rt_b_fd_pwrite", "fs-rw"];
+  } else if (al_equal(hn, "fd-write-append")) {
+    return [2n, 2n, "rt_b_fd_write_append", "fs-rw"];
+  } else if (al_equal(hn, "fd-pread-u8")) {
+    return [3n, 3n, "rt_b_fd_pread_u8", "fs-ro"];
+  } else if (al_equal(hn, "fd-pwrite-u8")) {
+    return [5n, 5n, "rt_b_fd_pwrite_u8", "fs-rw"];
+  } else if (al_equal(hn, "fd-fdatasync")) {
+    return [1n, 1n, "rt_b_fd_fdatasync", "fs-rw"];
+  } else if (al_equal(hn, "fd-ftruncate")) {
+    return [2n, 2n, "rt_b_fd_ftruncate", "fs-rw"];
+  } else if (al_equal(hn, "fd-fsync-dir")) {
+    return [1n, 1n, "rt_b_fd_fsync_dir", "fs-rw"];
+  } else if (al_equal(hn, "fd-flock")) {
+    return [2n, 2n, "rt_b_fd_flock", "fs-rw"];
   } else if (al_equal(hn, "__xa_b_f64")) {
     return [1n, 1n, "rt_b_f64", null];
   } else if (al_equal(hn, "__xa_slice_chk")) {
@@ -4580,7 +4612,7 @@ function xaAirLStepCondClause(cls, env, inTail, wantMv, jblk, jcnt, kstk, st) {
   }
 }
 
-/** Return t when `rt-name` is one of the 5 scalar FFI builtins lowered inline to AIR-L. */
+/** Return t when `rt-name` is one of the 6 scalar FFI builtins lowered inline to AIR-L. */
 function xaAirLFfiInlineP(rtName) {
   return (
     al_equal(rtName, "rt_ffi_ptr_add") ||
@@ -4588,10 +4620,22 @@ function xaAirLFfiInlineP(rtName) {
       al_equal(rtName, "rt_ffi_read_i64") ||
       (
         al_equal(rtName, "rt_ffi_write_i64") ||
-        (al_equal(rtName, "rt_ffi_read_u8") || al_equal(rtName, "rt_ffi_write_u8"))
+        (
+          al_equal(rtName, "rt_ffi_read_u8") ||
+          (al_equal(rtName, "rt_ffi_write_u8") || al_equal(rtName, "rt_ffi_write_f64"))
+        )
       )
     )
   );
+}
+
+/**
+ * Shared helper: convert the fixnum-sum result `(sum . st)` from `xa-air-l-emit-ffi-addr-guard` into a
+ * cap-ffi-tagged raw foreign pointer; returns `(ptr-var . st)` for the open fast block.
+ */
+function xaAirLEmitFfiAddrPtr(gr) {
+  const addr = xaAirLEmit1("ffa", "i64", "l.shr", [[sym("var"), head(gr)], [sym("imm-i"), 3n]], tail(gr));
+  return xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), head(addr)]], [["cap", "ffi"]], tail(addr));
 }
 
 /**
@@ -4706,8 +4750,7 @@ function xaAirLEmitFfiScalar(rtName, vnames, st) {
     return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
   } else if (al_equal(rtName, "rt_ffi_read_i64")) {
     const gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0);
-    const addr = xaAirLEmit1("ffa", "i64", "l.shr", [[sym("var"), head(gr)], [sym("imm-i"), 3n]], tail(gr));
-    const ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), head(addr)]], [["cap", "ffi"]], tail(addr));
+    const ptr = xaAirLEmitFfiAddrPtr(gr);
     const raw = xaAirLEmit1("ffv", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(ptr)], [sym("imm-i"), 0n]], tail(ptr));
     const sh = xaAirLEmit1("ffh", "i64", "l.shl", [[sym("var"), head(raw)], [sym("imm-i"), 3n]], tail(raw));
     const chk = xaAirLEmit1("ffk", "i64", "l.sar", [[sym("var"), head(sh)], [sym("imm-i"), 3n]], tail(sh));
@@ -4725,8 +4768,7 @@ function xaAirLEmitFfiScalar(rtName, vnames, st) {
   } else if (al_equal(rtName, "rt_ffi_write_i64")) {
     const gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0);
     const vr = xaAirLEmitFfiValGuard(nth(2n, vnames), null, bCold, tail(gr));
-    const addr = xaAirLEmit1("ffa", "i64", "l.shr", [[sym("var"), head(gr)], [sym("imm-i"), 3n]], tail(vr));
-    const ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), head(addr)]], [["cap", "ffi"]], tail(addr));
+    const ptr = xaAirLEmitFfiAddrPtr(cons(head(gr), tail(vr)));
     const iv = xaAirLEmit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3n]], tail(ptr));
     const sts = xaAirLEmit0("l.store", [[sym("imm-type"), "i64"], [sym("var"), head(ptr)], [sym("imm-i"), 0n], [sym("var"), head(iv)]], tail(iv));
     const nr = xaAirLEmitNil(sts);
@@ -4734,19 +4776,47 @@ function xaAirLEmitFfiScalar(rtName, vnames, st) {
     return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
   } else if (al_equal(rtName, "rt_ffi_read_u8")) {
     const gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0);
-    const addr = xaAirLEmit1("ffa", "i64", "l.shr", [[sym("var"), head(gr)], [sym("imm-i"), 3n]], tail(gr));
-    const ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), head(addr)]], [["cap", "ffi"]], tail(addr));
+    const ptr = xaAirLEmitFfiAddrPtr(gr);
     const br = xaAirLEmit1("ffb", "i8", "l.load", [[sym("imm-type"), "i8"], [sym("var"), head(ptr)], [sym("imm-i"), 0n]], tail(ptr));
     const zr = xaAirLEmit1("ffz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(br)]], tail(br));
     const sh = xaAirLEmit1("ffh", "i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
     const fwr = xaAirLEmit1Attrs("ffx", "val", "l.fix.word", [[sym("var"), head(sh)]], [["tag0", true]], tail(sh));
     const stf = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), bJoin, [[sym("var"), head(fwr)]]]], null, null), tail(fwr));
     return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
+  } else if (al_equal(rtName, "rt_ffi_write_f64")) {
+    const gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0);
+    const wvr = xaAirLEmit1("fvw", "i64", "l.val.bits", [[sym("var"), nth(2n, vnames)]], tail(gr));
+    const vtg = xaAirLEmit1("fvt", "i64", "l.and", [[sym("var"), head(wvr)], [sym("imm-i"), 7n]], tail(wvr));
+    const vok1 = xaAirLEmit1("fv1", "b1", "l.eq", [[sym("var"), head(vtg)], [sym("imm-i"), 5n]], tail(vtg));
+    const bv1 = xaAirLFreshBlk("ffvf_", tail(vok1));
+    const st1o = xaAirLOpenBlk(head(bv1), null, null, xaAirLCloseBlk(xaAirMkTerm(
+      "br",
+      [[sym("var"), head(vok1)], [sym("blk-ref"), head(bv1), null], [sym("blk-ref"), bCold, null]],
+      null,
+      null
+    ), tail(bv1)));
+    const hoff = xaAirLEmit1("fvo", "i64", "l.sub", [[sym("var"), head(wvr)], [sym("imm-i"), 5n]], st1o);
+    const hp = xaAirLEmit1Attrs("fvhp", "ptr", "l.i64.to.ptr", [[sym("var"), head(hoff)]], [["cap", "ffi"]], tail(hoff));
+    const hdr = xaAirLEmit1("fvh", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(hp)], [sym("imm-i"), 0n]], tail(hp));
+    const sub = xaAirLEmit1("fvs", "i64", "l.and", [[sym("var"), head(hdr)], [sym("imm-i"), 248n]], tail(hdr));
+    const vok2 = xaAirLEmit1("fv2", "b1", "l.eq", [[sym("var"), head(sub)], [sym("imm-i"), 216n]], tail(sub));
+    const bv2 = xaAirLFreshBlk("ffvf2_", tail(vok2));
+    const st2o = xaAirLOpenBlk(head(bv2), null, null, xaAirLCloseBlk(xaAirMkTerm(
+      "br",
+      [[sym("var"), head(vok2)], [sym("blk-ref"), head(bv2), null], [sym("blk-ref"), bCold, null]],
+      null,
+      null
+    ), tail(bv2)));
+    const payld = xaAirLEmit1("fvf", "f64", "l.load", [[sym("imm-type"), "f64"], [sym("var"), head(hp)], [sym("imm-i"), 8n]], st2o);
+    const ptr = xaAirLEmitFfiAddrPtr(cons(head(gr), tail(payld)));
+    const sts = xaAirLEmit0("l.store", [[sym("imm-type"), "f64"], [sym("var"), head(ptr)], [sym("imm-i"), 0n], [sym("var"), head(payld)]], tail(ptr));
+    const nr = xaAirLEmitNil(sts);
+    const stf = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), bJoin, [[sym("var"), head(nr)]]]], null, null), tail(nr));
+    return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
   } else {
     const gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0);
     const vr = xaAirLEmitFfiValGuard(nth(2n, vnames), true, bCold, tail(gr));
-    const addr = xaAirLEmit1("ffa", "i64", "l.shr", [[sym("var"), head(gr)], [sym("imm-i"), 3n]], tail(vr));
-    const ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), head(addr)]], [["cap", "ffi"]], tail(addr));
+    const ptr = xaAirLEmitFfiAddrPtr(cons(head(gr), tail(vr)));
     const iv = xaAirLEmit1("ffi", "i64", "l.shr", [[sym("var"), head(vr)], [sym("imm-i"), 3n]], tail(ptr));
     const bv = xaAirLEmit1("ffb", "i8", "l.trunc", [[sym("imm-type"), "i8"], [sym("var"), head(iv)]], tail(iv));
     const sts = xaAirLEmit0("l.store", [[sym("imm-type"), "i8"], [sym("var"), head(ptr)], [sym("imm-i"), 0n], [sym("var"), head(bv)]], tail(bv));

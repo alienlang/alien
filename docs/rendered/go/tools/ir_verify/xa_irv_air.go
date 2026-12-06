@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1841,9 +1841,13 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"f64p",
 		"f64sqrt",
 		"ffi-alloc-buf",
+		"ffi-copy-at",
+		"ffi-find-json-special",
 		"ffi-free-buf",
 		"ffi-memcpy",
 		"ffi-memset",
+		"ffi-skip-json-ws",
+		"ffi-span-eq",
 		"ffi-null-ptr",
 		"ffi-ptr-add",
 		"ffi-ptr-null?",
@@ -2801,6 +2805,13 @@ func xavAirLMiscTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStr
 				return xavAirOpndInErr(a0, "val", valTy, "l.addr operand")
 			},
 		)
+	} else if alEqual(op, "l.i64.to.ptr") {
+		return alOr(
+			xavAirDst1Err(dsts, "ptr", op),
+			func() any {
+				return xavAirOpndInErr(a0, "i64", valTy, "l.i64.to.ptr operand")
+			},
+		)
 	} else if (alEqual(op, "l.alloc") || alEqual(op, "l.alloc.fill")) {
 		return alOr(
 			xavAirDst1Err(dsts, "ptr", op),
@@ -3406,24 +3417,71 @@ func xavAirPtrOpndsErr(op string, args any, xs any, valTy XaiStrStrMap, i int64)
 
 // Ops that may define a raw ptr destination: l.addr, l.alloc and l.alloc.fill (the privileged producers never
 // verify) and a select or refine of ptrs (each typed above). No call may: xav-air-fn-sig-err bars ptr results.
-func xavAirPtrDstOkP(op string) bool {
+func xavAirPtrDstOkP(op string, ffiI2pP bool) bool {
 	return (alEqual(op, "l.addr") ||
 		alEqual(op, "l.alloc") ||
 		alEqual(op, "l.alloc.fill") ||
 		alEqual(op, "l.select") ||
-		alEqual(op, "h.refine"))
+		alEqual(op, "h.refine") ||
+		alTruthy(ffiI2pP))
 }
 
-// Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege, no
+// True when clause list carries `(cap ffi)` / `(cap "ffi")` / `(attr cap "ffi")` (inline FFI ptr cast).
+func xavAirClausesFfiCapP(cls any) bool {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		c := alHead(cls)
+		h := func() any { if pairp(c) { return xavAirId(alHead(c)) }; return nil }()
+		if (alEqual(h, "cap") && pairp(alTail(c)) && alEqual(xavAirId(nth(1, c)), "ffi")) {
+			return true
+		} else if (alEqual(h, "attr") &&
+			pairp(alTail(c)) &&
+			pairp(alTail(alTail(c))) &&
+			alEqual(xavAirId(nth(1, c)), "cap") &&
+			alEqual(xavAirId(nth(2, c)), "ffi")) {
+			return true
+		} else if (alEqual(h, "attrs") && pairp(alTail(c)) && alTruthy(xavAirClausesFfiCapP(alTail(c)))) {
+			return true
+		} else {
+			return xavAirClausesFfiCapP(alTail(cls))
+		}
+	}
+}
+
+// True when function attrs carry `(caps ... ffi ...)` allowing inline `(cap ffi)` `l.i64.to.ptr`.
+func xavAirFnHasFfiCapP(attrs any) bool {
+	if (!pairp(attrs)) {
+		return nil
+	} else {
+		a := alHead(attrs)
+		h := func() any { if pairp(a) { return xavAirId(alHead(a)) }; return nil }()
+		if (alEqual(h, "caps") && alTruthy(xavAirListHasIdP(alTail(a), "ffi"))) {
+			return true
+		} else {
+			return xavAirFnHasFfiCapP(alTail(attrs))
+		}
+	}
+}
+
+// Check one non-terminator instruction: a known non-terminator op of the right arity needing no privilege
+// (except `(cap ffi)` `l.i64.to.ptr` inside an `ffi`-capable fn, mirroring `src/xa_air_verify.aln`), no
 // (type ptr) operand, valid destination types, its per-op typing, and the raw ptr operand and destination rules;
-// `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set).
+// `env` is (vec op-map sig-map val-ty block-param-types fn-results var-results-p builtin-clo-set fn-ffi-p).
 func xavAirCheckInstTypes(ins any, env []any, pfx string) *string {
 	dsts := nth(0, ins)
 	op := nth(1, ins)
 	args := nth(2, ins)
+	cls := nth(3, ins)
 	valTy := alAt(env, 2)
 	info := alMapGetOr(alAt(env, 0), op, nil)
 	nargs := xavListLen(args)
+	ffiI2pP := alAnd(
+		alEqual(op, "l.i64.to.ptr"),
+		func() any {
+			return alAnd(alAt(env, 7), func() any { return xavAirClausesFfiCapP(cls) })
+		},
+	)
 	e := func() any {
 		if (info == nil) {
 			return alCat("unknown AIR op '", op, "'")
@@ -3431,7 +3489,7 @@ func xavAirCheckInstTypes(ins any, env []any, pfx string) *string {
 			return alCat("terminator '", op, "' used as an instruction")
 		} else if ((nargs < alAt(info, 0)) || ((alAt(info, 1) >= 0) && (nargs > alAt(info, 1)))) {
 			return alCat("AIR op '", op, "' arity mismatch (got ", alStr(nargs), " operands)")
-		} else if alTruthy(alAt(info, 2)) {
+		} else if (alTruthy(alAt(info, 2)) && (!alTruthy(ffiI2pP))) {
 			return alCat("privileged AIR op '", op, "' requires a privileged module")
 		} else if alTruthy(xavAirHasPtrTypeArgP(args)) {
 			return alCat(op, " moves a raw ptr through memory or the TC block, which Rule P1 cannot track")
@@ -3445,7 +3503,7 @@ func xavAirCheckInstTypes(ins any, env []any, pfx string) *string {
 							return alOr(
 								xavAirPtrOpndsErr(op, args, args, valTy, 0),
 								func() any {
-									return func() any { if (alTruthy(xavAirHasPtrDstP(dsts)) && (!alTruthy(xavAirPtrDstOkP(op)))) { return alCat(op, " cannot define a ptr destination") }; return nil }()
+									return func() any { if (alTruthy(xavAirHasPtrDstP(dsts)) && (!(alTruthy(xavAirPtrDstOkP(op, ffiI2pP))))) { return alCat(op, " cannot define a ptr destination") }; return nil }()
 								},
 							)
 						},
@@ -3891,22 +3949,9 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 							} else {
 								domErr := xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName)
 								frets := xavAirResultTys(nth(4, fform), nil)
-								vrP := alAnd(
-									pairp(body0),
-									func() any {
-										return alAnd(
-											pairp(alHead(body0)),
-											func() any {
-												return alAnd(
-													alEqual(xavAirId(alHead(alHead(body0))), "attrs"),
-													func() any {
-														return xavAirListHasIdP(alTail(alHead(body0)), "var-results")
-													},
-												)
-											},
-										)
-									},
-								)
+								fnAttrs := func() any { if (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs")) { return alTail(alHead(body0)) }; return nil }()
+								vrP := xavAirListHasIdP(fnAttrs, "var-results")
+								fnFfiP := xavAirFnHasFfiCapP(fnAttrs)
 								tenv := []any{
 									alAt(menv, 0),
 									alAt(menv, 1),
@@ -3915,6 +3960,7 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 									frets,
 									vrP,
 									alAt(menv, 2),
+									fnFfiP,
 								}
 								tyErr := func() any {
 									if (domErr == nil) {

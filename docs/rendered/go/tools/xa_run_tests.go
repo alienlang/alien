@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 82 effectful]
+// [Alien pure view (go) | 165 fns, 0 structs | 86 effectful]
 // effects: spawn=1
 package alien
 
@@ -1709,6 +1709,8 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_core_str.aln",
 		"src/xa_air_rt_link.aln",
 		"src/xa_air_rt_pal.aln",
+		"src/xa_air_rt_pal_ffi.aln",
+		"src/xa_air_rt_pal_lib.aln",
 		"src/xa_air_rt_pal_win.aln",
 		"src/xa_air_rt_w1_num.aln",
 		"src/xa_air_rt_w1_num_big.aln",
@@ -1720,8 +1722,12 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_w1_data_bytes.aln",
 		"src/xa_air_rt_w1_data_poly.aln",
 		"src/xa_air_rt_w1_sys.aln",
+		"src/xa_air_rt_w1_fd.aln",
 		"src/xa_air_rt_w2_sb.aln",
 		"src/xa_air_rt_w2_par.aln",
+		"src/xa_air_rt_w2_par_lock.aln",
+		"src/xa_air_rt_w2_par_pool.aln",
+		"src/xa_air_rt_w2_par_tcp.aln",
 		"src/xa_air_rt_x64_tmpl.aln",
 		"src/xa_air_rt_x64_tmpl_core.aln",
 		"src/xa_air_rt_x64_tmpl_num.aln",
@@ -1747,6 +1753,9 @@ func xrtCompilerModules() any {
 		"src/xa_comp_traits.aln",
 		"src/xa_comp_types.aln",
 		"src/xa_comp_o2.aln",
+		"src/xa_comp_o2_rewrite.aln",
+		"src/xa_comp_o2_fbip.aln",
+		"src/xa_comp_o2_noalloc.aln",
 		"src/xa_comp_caps.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_acr_driver.aln",
@@ -1754,6 +1763,8 @@ func xrtCompilerModules() any {
 		"src/xa_acr_a64_switch.aln",
 		"src/xa_acr_links.aln",
 		"src/xa_acr_runtime.aln",
+		"src/xa_acr_runtime_core.aln",
+		"src/xa_acr_runtime_sched.aln",
 		"src/xa_acr_dirty_io.aln",
 		"src/xa_acr_dirty_io_pool.aln",
 		"src/xa_acr_reactor.aln",
@@ -2835,18 +2846,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 	)
 }
 
-// Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
-// !caps: !fs-ro
-func xrtWave1Jobs(cfg any, irvLog any) any {
-	repo := alGet(cfg, "repo")
-	needCd := alGet(cfg, "need-cd")
-	wd := func() any { if alTruthy(needCd) { return repo }; return nil }()
-	selfExe := alGet(cfg, "self-exe")
-	augPath := alGet(cfg, "aug-path")
-	scriptPath := alGet(cfg, "script-path")
-	envS := []any{alCons("PATH", scriptPath)}
-	envM5b := []any{alCons("PATH", scriptPath), alCons("FULL_A64_COMPILER", alGet(cfg, "full-a64"))}
-	fmtFiles := xrtFmtCheckFiles(repo)
+// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
+// local
+func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any, envS any, envM5b any) any {
 	return []any{
 		xrtCmdJob(
 			"alien-runner summary-selftest",
@@ -3015,6 +3017,13 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"",
 			[]any{repo, needCd, "air-m6s", xrtAlnScript(repo, "tests/air_m6_selfhost.aln", nil), envS},
 		),
+	}
+}
+
+// Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
+// local
+func xrtWave1ExpJobs(repo any, envS any, wd any) any {
+	return []any{
 		xrtCmdJob(
 			"exp-pkg-test",
 			"",
@@ -3319,6 +3328,13 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			wd,
 			nil,
 		),
+	}
+}
+
+// Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+// local
+func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, scriptPath any, envS any, irvLog any, fmtFiles any) any {
+	return []any{
 		xrtCmdJob("alien-run --self-test", "", []any{"build/alien-run", "--self-test"}, envS, wd, nil),
 		xrtCmdJob(
 			"alien-air-eval --self-test",
@@ -3417,6 +3433,27 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			nil,
 		),
 	}
+}
+
+// Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
+// !caps: !fs-ro
+func xrtWave1Jobs(cfg any, irvLog any) any {
+	repo := alGet(cfg, "repo")
+	needCd := alGet(cfg, "need-cd")
+	wd := func() any { if alTruthy(needCd) { return repo }; return nil }()
+	selfExe := alGet(cfg, "self-exe")
+	augPath := alGet(cfg, "aug-path")
+	scriptPath := alGet(cfg, "script-path")
+	envS := []any{alCons("PATH", scriptPath)}
+	envM5b := []any{alCons("PATH", scriptPath), alCons("FULL_A64_COMPILER", alGet(cfg, "full-a64"))}
+	fmtFiles := xrtFmtCheckFiles(repo)
+	return append(
+		xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
+		append(
+			xrtWave1ExpJobs(repo, envS, wd),
+			xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles),
+		),
+	)
 }
 
 // Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
@@ -3938,43 +3975,192 @@ func xrtStBadCliLoop(selfExe any, cases any, fail any) any {
 	}
 }
 
-// Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
+// Run summary-selftest Cases 1-3 covering serial clean, skip-aware, and failing step accounting.
+// local
+// !caps: (!io !fs !exec !try)
+func xrtStSerialCases(f any) any {
+	s1a := xrtRunSerialStep(
+		xrtNewState(true),
+		xrtCmdJob("fake-clean", "", []any{"/bin/sh", "-c", "echo ok"}, nil, nil, nil),
+	)
+	r1 := xrtSummary(s1a)
+	l1 := s.splitLines(xrtCapturedText(alTail(r1)))
+	f0 := xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", f)
+	f1 := xrtStCheck(
+		xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"),
+		"case1 clean headline",
+		f0,
+	)
+	f2 := xrtStCheck((alHead(r1) == 0), "case1 clean rc", f1)
+	s2a := xrtRunSerialStep(
+		xrtNewState(true),
+		xrtCmdJob(
+			"fake-ir",
+			"",
+			[]any{"/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""},
+			nil,
+			nil,
+			nil,
+		),
+	)
+	s2b := xrtRunSerialStep(
+		s2a,
+		xrtCmdJob(
+			"fake-skip",
+			"",
+			[]any{
+				"/bin/sh",
+				"-c",
+				"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
+			},
+			nil,
+			nil,
+			nil,
+		),
+	)
+	r2 := xrtSummary(s2b)
+	l2 := s.splitLines(xrtCapturedText(alTail(r2)))
+	f3 := xrtStCheck(
+		xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"),
+		"case2 ir skip not PASS",
+		f2,
+	)
+	f4 := xrtStCheck(
+		(!(alTruthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir")))),
+		"case2 ir plain PASS absent",
+		f3,
+	)
+	f5 := xrtStCheck(
+		xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"),
+		"case2 count and tools",
+		f4,
+	)
+	f6 := xrtStCheck(
+		xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
+		"case2 SKIPPED list",
+		f5,
+	)
+	f7 := xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
+	f8 := xrtStCheck(
+		(!(alTruthy(xrtHasPrefixLineP(l2, "all steps passed")))),
+		"case2 no plain all-passed",
+		f7,
+	)
+	f9 := xrtStCheck((alHead(r2) == 0), "case2 skip rc must stay 0", f8)
+	s3a := xrtRunSerialStep(
+		xrtNewState(true),
+		xrtCmdJob("fake-bad", "", []any{"/bin/sh", "-c", "exit 3"}, nil, nil, nil),
+	)
+	r3 := xrtSummary(s3a)
+	l3 := s.splitLines(xrtCapturedText(alTail(r3)))
+	f10 := xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
+	return xrtStCheck((alHead(r3) == 1), "case3 fail rc", f10)
+}
+
+// Run summary-selftest Cases 3b-3e covering dup-defs-check on clean, duplicate, multiline-literal, and unterminated trees.
+// local
+// !caps: (!io !fs)
+func xrtStDupDefsCases(ddRoot any, ddTools any, ddSrc any, f any) any {
+	_m1 := sh.mkdirP(ddTools)
+	_m2 := sh.mkdirP(ddSrc)
+	_w1 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n")
+	_w2 := writeFile(sh.pathJoin(ddSrc, "xa_a.aln"), "(def q () 1)\n")
+	_w3 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
+	_w4 := writeFile(sh.pathJoin(ddSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n")
+	dd1 := xrtDupDefsCheck(ddRoot)
+	f12 := xrtStCheck((alAt(dd1, 0) == 0), "case3b dup_defs_check rejected a clean tree", f)
+	_w5 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
+	dd2 := xrtDupDefsCheck(ddRoot)
+	f13 := xrtStCheck(
+		(!(alAt(dd2, 0) == 0)),
+		"case3b dup_defs_check missed a def/defmacro repeat in tools/",
+		f12,
+	)
+	_w6 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
+	dd2b := xrtDupDefsCheck(ddRoot)
+	f13b := xrtStCheck(
+		(!(alAt(dd2b, 0) == 0)),
+		"case3b dup_defs_check missed generic def / defun-local repeat in tools/",
+		f13,
+	)
+	_w6b := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
+	_w7 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
+	dd3 := xrtDupDefsCheck(ddRoot)
+	f14a := xrtStCheck(
+		(!(alAt(dd3, 0) == 0)),
+		"case3b dup_defs_check missed a cross-module repeat in src/",
+		f13b,
+	)
+	_w7b := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
+	dd3b := xrtDupDefsCheck(ddRoot)
+	f14 := xrtStCheck(
+		(!(alAt(dd3b, 0) == 0)),
+		"case3b dup_defs_check missed a generic cross-module repeat in src/",
+		f14a,
+	)
+	_w7c := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
+	ddEmbed := alCat(";; payload whose column-0 lines are string bytes\n", "(def xa-c-embed () -> str\n", "  \"(def q () 1)\n", "(defun r () \\\"x\\\")\n", "(def s () \\\"(\\\")\")\n", ";; |bar| in a comment: \"quote\n", "(def xa-c-sym () '|a\n", "(def q () 2)|)\n", "(def xa-c-after () 1)\n")
+	_w7d := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
+	dd3c := xrtDupDefsCheck(ddRoot)
+	f14c := xrtStCheck(
+		(alAt(dd3c, 0) == 0),
+		"case3c dup_defs_check counted text inside a multi-line literal",
+		f14,
+	)
+	_w7e := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), alCat(ddEmbed, "(def q () 9)\n"))
+	dd3d := xrtDupDefsCheck(ddRoot)
+	f14d := xrtStCheck(
+		alAnd((!(alAt(dd3d, 0) == 0)), func() any { return s.contains(alAt(dd3d, 1), "\nq\n") }),
+		"case3d dup_defs_check missed a repeat after a multi-line literal",
+		f14c,
+	)
+	_w7f := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
+	dd3e := xrtDupDefsCheck(ddRoot)
+	f14e := xrtStCheck(
+		alAnd(
+			(!(alAt(dd3e, 0) == 0)),
+			func() any {
+				return s.contains(alAt(dd3e, 1), "unterminated string")
+			},
+		),
+		"case3e dup_defs_check accepted a file that ends inside a string literal",
+		f14d,
+	)
+	_w7g := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
+	return f14e
+}
+
+// Run summary-selftest Cases 4-6b covering parallel wave throttling, ordering, LOG_SAVE_PATH, failures, SIGKILL, and mixed actors.
+// local
 // !caps: (!io !fs !exec !actors !try)
-func xrtCmdSummarySelftest(cfg any) any {
-	tdir := sh.mktempDir("alien-sst")
-	if (tdir == nil) {
-		print("[FAIL] summary-selftest: failed to create temp dir")
-		return 1
-	} else {
-		selfExe := alGet(cfg, "self-exe")
-		s1a := xrtRunSerialStep(
-			xrtNewState(true),
-			xrtCmdJob("fake-clean", "", []any{"/bin/sh", "-c", "echo ok"}, nil, nil, nil),
-		)
-		r1 := xrtSummary(s1a)
-		l1 := s.splitLines(xrtCapturedText(alTail(r1)))
-		f0 := xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", 0)
-		f1 := xrtStCheck(
-			xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"),
-			"case1 clean headline",
-			f0,
-		)
-		f2 := xrtStCheck((alHead(r1) == 0), "case1 clean rc", f1)
-		s2a := xrtRunSerialStep(
-			xrtNewState(true),
+func xrtStWaveCases(tdir any, ddRoot any, ddSrc any, f any) any {
+	p4Log := sh.pathJoin(tdir, "p4.log")
+	s4a := xrtRunWave(
+		xrtNewState(true),
+		2,
+		[]any{
 			xrtCmdJob(
-				"fake-ir",
+				"fake-p1",
 				"",
-				[]any{"/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""},
+				[]any{"/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"},
 				nil,
 				nil,
 				nil,
 			),
-		)
-		s2b := xrtRunSerialStep(
-			s2a,
 			xrtCmdJob(
-				"fake-skip",
+				"fake-p2",
+				"",
+				[]any{
+					"/bin/sh",
+					"-c",
+					"sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"",
+				},
+				nil,
+				nil,
+				nil,
+			),
+			xrtCmdJob(
+				"fake-p3",
 				"",
 				[]any{
 					"/bin/sh",
@@ -3985,330 +4171,210 @@ func xrtCmdSummarySelftest(cfg any) any {
 				nil,
 				nil,
 			),
-		)
-		r2 := xrtSummary(s2b)
-		l2 := s.splitLines(xrtCapturedText(alTail(r2)))
-		f3 := xrtStCheck(
-			xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"),
-			"case2 ir skip not PASS",
-			f2,
-		)
-		f4 := xrtStCheck(
-			(!(alTruthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir")))),
-			"case2 ir plain PASS absent",
-			f3,
-		)
-		f5 := xrtStCheck(
-			xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"),
-			"case2 count and tools",
-			f4,
-		)
-		f6 := xrtStCheck(
-			xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
-			"case2 SKIPPED list",
-			f5,
-		)
-		f7 := xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
-		f8 := xrtStCheck(
-			(!(alTruthy(xrtHasPrefixLineP(l2, "all steps passed")))),
-			"case2 no plain all-passed",
-			f7,
-		)
-		f9 := xrtStCheck((alHead(r2) == 0), "case2 skip rc must stay 0", f8)
-		s3a := xrtRunSerialStep(
-			xrtNewState(true),
-			xrtCmdJob("fake-bad", "", []any{"/bin/sh", "-c", "exit 3"}, nil, nil, nil),
-		)
-		r3 := xrtSummary(s3a)
-		l3 := s.splitLines(xrtCapturedText(alTail(r3)))
-		f10 := xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
-		f11 := xrtStCheck((alHead(r3) == 1), "case3 fail rc", f10)
-		ddRoot := sh.pathJoin(tdir, "dd")
-		ddTools := sh.pathJoin(ddRoot, "tools")
-		ddSrc := sh.pathJoin(ddRoot, "src")
-		_m1 := sh.mkdirP(ddTools)
-		_m2 := sh.mkdirP(ddSrc)
-		_w1 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n")
-		_w2 := writeFile(sh.pathJoin(ddSrc, "xa_a.aln"), "(def q () 1)\n")
-		_w3 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
-		_w4 := writeFile(sh.pathJoin(ddSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n")
-		dd1 := xrtDupDefsCheck(ddRoot)
-		f12 := xrtStCheck((alAt(dd1, 0) == 0), "case3b dup_defs_check rejected a clean tree", f11)
-		_w5 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
-		dd2 := xrtDupDefsCheck(ddRoot)
-		f13 := xrtStCheck(
-			(!(alAt(dd2, 0) == 0)),
-			"case3b dup_defs_check missed a def/defmacro repeat in tools/",
-			f12,
-		)
-		_w6 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
-		dd2b := xrtDupDefsCheck(ddRoot)
-		f13b := xrtStCheck(
-			(!(alAt(dd2b, 0) == 0)),
-			"case3b dup_defs_check missed generic def / defun-local repeat in tools/",
-			f13,
-		)
-		_w6b := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
-		_w7 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
-		dd3 := xrtDupDefsCheck(ddRoot)
-		f14a := xrtStCheck(
-			(!(alAt(dd3, 0) == 0)),
-			"case3b dup_defs_check missed a cross-module repeat in src/",
-			f13b,
-		)
-		_w7b := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
-		dd3b := xrtDupDefsCheck(ddRoot)
-		f14 := xrtStCheck(
-			(!(alAt(dd3b, 0) == 0)),
-			"case3b dup_defs_check missed a generic cross-module repeat in src/",
-			f14a,
-		)
-		_w7c := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
-		ddEmbed := alCat(";; payload whose column-0 lines are string bytes\n", "(def xa-c-embed () -> str\n", "  \"(def q () 1)\n", "(defun r () \\\"x\\\")\n", "(def s () \\\"(\\\")\")\n", ";; |bar| in a comment: \"quote\n", "(def xa-c-sym () '|a\n", "(def q () 2)|)\n", "(def xa-c-after () 1)\n")
-		_w7d := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
-		dd3c := xrtDupDefsCheck(ddRoot)
-		f14c := xrtStCheck(
-			(alAt(dd3c, 0) == 0),
-			"case3c dup_defs_check counted text inside a multi-line literal",
-			f14,
-		)
-		_w7e := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), alCat(ddEmbed, "(def q () 9)\n"))
-		dd3d := xrtDupDefsCheck(ddRoot)
-		f14d := xrtStCheck(
-			alAnd((!(alAt(dd3d, 0) == 0)), func() any { return s.contains(alAt(dd3d, 1), "\nq\n") }),
-			"case3d dup_defs_check missed a repeat after a multi-line literal",
-			f14c,
-		)
-		_w7f := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), "(def xa-c-bad () \"never closed\n(def q () 1)\n")
-		dd3e := xrtDupDefsCheck(ddRoot)
-		f14e := xrtStCheck(
-			alAnd(
-				(!(alAt(dd3e, 0) == 0)),
-				func() any {
-					return s.contains(alAt(dd3e, 1), "unterminated string")
-				},
-			),
-			"case3e dup_defs_check accepted a file that ends inside a string literal",
-			f14d,
-		)
-		_w7g := writeFile(sh.pathJoin(ddSrc, "xa_c.aln"), ddEmbed)
-		p4Log := sh.pathJoin(tdir, "p4.log")
-		s4a := xrtRunWave(
-			xrtNewState(true),
-			2,
-			[]any{
-				xrtCmdJob(
-					"fake-p1",
-					"",
-					[]any{"/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"},
-					nil,
-					nil,
-					nil,
-				),
-				xrtCmdJob(
-					"fake-p2",
-					"",
-					[]any{
-						"/bin/sh",
-						"-c",
-						"sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"",
-					},
-					nil,
-					nil,
-					nil,
-				),
-				xrtCmdJob(
-					"fake-p3",
-					"",
-					[]any{
-						"/bin/sh",
-						"-c",
-						"echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"",
-					},
-					nil,
-					nil,
-					nil,
-				),
-				xrtCmdJob("fake-p4", p4Log, []any{"/bin/sh", "-c", "echo saved-line; exit 0"}, nil, nil, nil),
-			},
-		)
-		r4 := xrtSummary(s4a)
-		l4 := s.splitLines(xrtCapturedText(alTail(r4)))
-		i4a := xrtLineIndex(l4, ">>> fake-p1", 0)
-		i4b := xrtLineIndex(l4, ">>> fake-p2", 0)
-		i4c := xrtLineIndex(l4, ">>> fake-p3", 0)
-		i4d := xrtLineIndex(l4, ">>> fake-p4", 0)
-		f15 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14e)
-		f16 := xrtStCheck(
-			xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"),
-			"case4 wave ir skip",
-			f15,
-		)
-		f17 := xrtStCheck(
-			xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"),
-			"case4 wave two skips",
-			f16,
-		)
-		f18 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
-		f19 := xrtStCheck(
-			xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
-			"case4 wave SKIPPED list",
-			f18,
-		)
-		f20 := xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
-		f21 := xrtStCheck(
-			(!(alTruthy(xrtHasPrefixLineP(l4, "all steps passed")))),
-			"case4 wave no plain all-passed",
-			f20,
-		)
-		f22 := xrtStCheck((alHead(r4) == 0), "case4 wave skip rc must stay 0", f21)
-		f23 := xrtStCheck(
-			((i4a >= 0) && (i4b > i4a) && (i4c > i4b) && (i4d > i4c)),
-			"case4 wave ordering broken",
-			f22,
-		)
-		p4Body := sh.readFileOr(p4Log, nil)
-		p4Rc := sh.readFileOr(alCat(p4Log, ".rc"), nil)
-		p4Ok := alAnd(
-			stringp(p4Body),
-			func() any {
-				return alAnd(
-					stringp(p4Rc),
-					func() any {
-						return alAnd(
-							xrtHasExactLineP(s.splitLines(p4Body), "saved-line"),
-							func() any {
-								return alEqual(s.trim(p4Rc), "0")
-							},
-						)
-					},
-				)
-			},
-		)
-		f24 := xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23)
-		s5a := xrtRunWave(
-			xrtNewState(true),
-			3,
-			[]any{
-				xrtCmdJob(
-					"fake-ok1",
-					"",
-					[]any{"/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"},
-					nil,
-					nil,
-					nil,
-				),
-				xrtCmdJob(
-					"fake-bad2",
-					"",
-					[]any{"/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"},
-					nil,
-					nil,
-					nil,
-				),
-				xrtCmdJob("fake-ok3", "", []any{"/bin/sh", "-c", "echo ok3"}, nil, nil, nil),
-			},
-		)
-		r5 := xrtSummary(s5a)
-		l5 := s.splitLines(xrtCapturedText(alTail(r5)))
-		i5a := xrtLineIndex(l5, ">>> fake-ok1", 0)
-		i5b := xrtLineIndex(l5, ">>> fake-bad2", 0)
-		i5c := xrtLineIndex(l5, ">>> fake-ok3", 0)
-		f25 := xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok1"), "case5 ok1", f24)
-		f26 := xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25)
-		f27 := xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26)
-		f28 := xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27)
-		f29 := xrtStCheck((alHead(r5) == 1), "case5 wave fail rc must be 1", f28)
-		f30 := xrtStCheck(((i5a >= 0) && (i5b > i5a) && (i5c > i5b)), "case5 wave ordering broken", f29)
-		s6a := xrtRunWave(
-			xrtNewState(true),
-			0,
-			[]any{
-				xrtCmdJob("fake-killed", "", []any{"/bin/sh", "-c", "kill -9 $$"}, nil, nil, nil),
-				xrtCmdJob("fake-ok6", "", []any{"/bin/sh", "-c", "echo ok6"}, nil, nil, nil),
-			},
-		)
-		r6 := xrtSummary(s6a)
-		l6 := s.splitLines(xrtCapturedText(alTail(r6)))
-		f31 := xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30)
-		f32 := xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31)
-		f33 := xrtStCheck((alHead(r6) == 1), "case6 SIGKILLed job rc must be 1", f32)
-		_w8 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
-		s6b := xrtRunWave(
-			xrtNewState(true),
-			2,
-			[]any{
-				xrtCmdJob(
-					"actor-cmd1",
-					"",
-					[]any{"/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"},
-					nil,
-					nil,
-					nil,
-				),
-				xrtMkJob(alSym("dup-defs"), "actor-dup-clean", "", ddRoot),
-				xrtCmdJob("actor-cmd2", "", []any{"/bin/sh", "-c", "echo a2"}, nil, nil, nil),
-			},
-		)
-		r6b := xrtSummary(s6b)
-		l6b := s.splitLines(xrtCapturedText(alTail(r6b)))
-		i6a := xrtLineIndex(l6b, ">>> actor-cmd1", 0)
-		i6b := xrtLineIndex(l6b, ">>> actor-dup-clean", 0)
-		i6c := xrtLineIndex(l6b, ">>> actor-cmd2", 0)
-		f34 := xrtStCheck(
-			alAnd(
-				(alHead(r6b) == 0),
+			xrtCmdJob("fake-p4", p4Log, []any{"/bin/sh", "-c", "echo saved-line; exit 0"}, nil, nil, nil),
+		},
+	)
+	r4 := xrtSummary(s4a)
+	l4 := s.splitLines(xrtCapturedText(alTail(r4)))
+	i4a := xrtLineIndex(l4, ">>> fake-p1", 0)
+	i4b := xrtLineIndex(l4, ">>> fake-p2", 0)
+	i4c := xrtLineIndex(l4, ">>> fake-p3", 0)
+	i4d := xrtLineIndex(l4, ">>> fake-p4", 0)
+	f15 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f)
+	f16 := xrtStCheck(
+		xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"),
+		"case4 wave ir skip",
+		f15,
+	)
+	f17 := xrtStCheck(
+		xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"),
+		"case4 wave two skips",
+		f16,
+	)
+	f18 := xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
+	f19 := xrtStCheck(
+		xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"),
+		"case4 wave SKIPPED list",
+		f18,
+	)
+	f20 := xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
+	f21 := xrtStCheck(
+		(!(alTruthy(xrtHasPrefixLineP(l4, "all steps passed")))),
+		"case4 wave no plain all-passed",
+		f20,
+	)
+	f22 := xrtStCheck((alHead(r4) == 0), "case4 wave skip rc must stay 0", f21)
+	f23 := xrtStCheck(
+		((i4a >= 0) && (i4b > i4a) && (i4c > i4b) && (i4d > i4c)),
+		"case4 wave ordering broken",
+		f22,
+	)
+	p4Body := sh.readFileOr(p4Log, nil)
+	p4Rc := sh.readFileOr(alCat(p4Log, ".rc"), nil)
+	p4Ok := alAnd(
+		stringp(p4Body),
+		func() any {
+			return alAnd(
+				stringp(p4Rc),
 				func() any {
 					return alAnd(
-						xrtHasPassDurLineP(l6b, "actor-dup-clean"),
+						xrtHasExactLineP(s.splitLines(p4Body), "saved-line"),
 						func() any {
-							return ((i6a >= 0) && (i6b > i6a) && (i6c > i6b))
+							return alEqual(s.trim(p4Rc), "0")
 						},
 					)
 				},
+			)
+		},
+	)
+	f24 := xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23)
+	s5a := xrtRunWave(
+		xrtNewState(true),
+		3,
+		[]any{
+			xrtCmdJob(
+				"fake-ok1",
+				"",
+				[]any{"/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"},
+				nil,
+				nil,
+				nil,
 			),
-			"case6b heterogeneous actor wave",
-			f33,
-		)
-		badCases := []any{
-			alCons("-j ''", []any{"-j", "", "deps"}),
-			alCons("--jobs ''", []any{"--jobs", "", "deps"}),
-			alCons("-j 0", []any{"-j", "0", "deps"}),
-			alCons("-j0", []any{"-j0", "deps"}),
-			alCons("-j abc", []any{"-j", "abc", "deps"}),
-			alCons("-j huge", []any{"-j", "100000000000000000000", "deps"}),
-			alCons("--jobs=", []any{"--jobs=", "deps"}),
-			alCons("--jobs 10000", []any{"--jobs", "10000", "deps"}),
-			alCons("-j missing", []any{"-j"}),
-			alCons("--jobs missing", []any{"--jobs"}),
-			alCons("--gc-size abc", []any{"--gc-size", "abc", "deps"}),
-			alCons("--gc-thresh -1", []any{"--gc-thresh", "-1", "deps"}),
-			alCons("--gc-size=65536", []any{"--gc-size=65536", "deps"}),
-		}
-		f35 := xrtStBadCliLoop(selfExe, badCases, f34)
-		r7Env := sh.execEnv([]any{alCons("ALIEN_TEST_JOBS", "")}, []any{selfExe, "deps"}, "")
-		f36 := xrtStCheck(
-			(alAt(r7Env, 0) == 2),
-			alCat("case7 empty ALIEN_TEST_JOBS must exit 2 (got ", alStr(alAt(r7Env, 0)), ")"),
-			f35,
-		)
-		f37 := xrtStCheck(
-			((xrtCap16(34) == 16) && (xrtCap16(3) == 3) && (xrtCap16(0) == 1) && (xrtCap16(-5) == 1)),
-			"case7 cap16 broken",
-			f36,
-		)
-		probeJobs := []any{xrtCmdJob("expected", "", nil, nil, nil, nil)}
-		probeResults := []any{[]any{"wrong", 0, "", "", 0}}
-		probeState := xrtNewState(true)
-		f38 := xrtStCheck(
-			((alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, nil))) == 1) &&
-				(alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) == 1) &&
-				(alHead(xrtSummary(xrtRecordShResults(probeState, nil, probeResults))) == 1)),
-			"case8 missing, mismatched, or extra results must fail",
-			f37,
-		)
+			xrtCmdJob(
+				"fake-bad2",
+				"",
+				[]any{"/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"},
+				nil,
+				nil,
+				nil,
+			),
+			xrtCmdJob("fake-ok3", "", []any{"/bin/sh", "-c", "echo ok3"}, nil, nil, nil),
+		},
+	)
+	r5 := xrtSummary(s5a)
+	l5 := s.splitLines(xrtCapturedText(alTail(r5)))
+	i5a := xrtLineIndex(l5, ">>> fake-ok1", 0)
+	i5b := xrtLineIndex(l5, ">>> fake-bad2", 0)
+	i5c := xrtLineIndex(l5, ">>> fake-ok3", 0)
+	f25 := xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok1"), "case5 ok1", f24)
+	f26 := xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25)
+	f27 := xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26)
+	f28 := xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27)
+	f29 := xrtStCheck((alHead(r5) == 1), "case5 wave fail rc must be 1", f28)
+	f30 := xrtStCheck(((i5a >= 0) && (i5b > i5a) && (i5c > i5b)), "case5 wave ordering broken", f29)
+	s6a := xrtRunWave(
+		xrtNewState(true),
+		0,
+		[]any{
+			xrtCmdJob("fake-killed", "", []any{"/bin/sh", "-c", "kill -9 $$"}, nil, nil, nil),
+			xrtCmdJob("fake-ok6", "", []any{"/bin/sh", "-c", "echo ok6"}, nil, nil, nil),
+		},
+	)
+	r6 := xrtSummary(s6a)
+	l6 := s.splitLines(xrtCapturedText(alTail(r6)))
+	f31 := xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30)
+	f32 := xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31)
+	f33 := xrtStCheck((alHead(r6) == 1), "case6 SIGKILLed job rc must be 1", f32)
+	_w8 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n")
+	s6b := xrtRunWave(
+		xrtNewState(true),
+		2,
+		[]any{
+			xrtCmdJob(
+				"actor-cmd1",
+				"",
+				[]any{"/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"},
+				nil,
+				nil,
+				nil,
+			),
+			xrtMkJob(alSym("dup-defs"), "actor-dup-clean", "", ddRoot),
+			xrtCmdJob("actor-cmd2", "", []any{"/bin/sh", "-c", "echo a2"}, nil, nil, nil),
+		},
+	)
+	r6b := xrtSummary(s6b)
+	l6b := s.splitLines(xrtCapturedText(alTail(r6b)))
+	i6a := xrtLineIndex(l6b, ">>> actor-cmd1", 0)
+	i6b := xrtLineIndex(l6b, ">>> actor-dup-clean", 0)
+	i6c := xrtLineIndex(l6b, ">>> actor-cmd2", 0)
+	return xrtStCheck(
+		alAnd(
+			(alHead(r6b) == 0),
+			func() any {
+				return alAnd(
+					xrtHasPassDurLineP(l6b, "actor-dup-clean"),
+					func() any {
+						return ((i6a >= 0) && (i6b > i6a) && (i6c > i6b))
+					},
+				)
+			},
+		),
+		"case6b heterogeneous actor wave",
+		f33,
+	)
+}
+
+// Run summary-selftest Cases 7-8 covering invalid CLI flags, empty ALIEN_TEST_JOBS, cap16, and result-list mismatches.
+// local
+// !caps: (!io !fs !exec !try)
+func xrtStCliAndAccountingCases(selfExe any, f any) any {
+	badCases := []any{
+		alCons("-j ''", []any{"-j", "", "deps"}),
+		alCons("--jobs ''", []any{"--jobs", "", "deps"}),
+		alCons("-j 0", []any{"-j", "0", "deps"}),
+		alCons("-j0", []any{"-j0", "deps"}),
+		alCons("-j abc", []any{"-j", "abc", "deps"}),
+		alCons("-j huge", []any{"-j", "100000000000000000000", "deps"}),
+		alCons("--jobs=", []any{"--jobs=", "deps"}),
+		alCons("--jobs 10000", []any{"--jobs", "10000", "deps"}),
+		alCons("-j missing", []any{"-j"}),
+		alCons("--jobs missing", []any{"--jobs"}),
+		alCons("--gc-size abc", []any{"--gc-size", "abc", "deps"}),
+		alCons("--gc-thresh -1", []any{"--gc-thresh", "-1", "deps"}),
+		alCons("--gc-size=65536", []any{"--gc-size=65536", "deps"}),
+	}
+	f35 := xrtStBadCliLoop(selfExe, badCases, f)
+	r7Env := sh.execEnv([]any{alCons("ALIEN_TEST_JOBS", "")}, []any{selfExe, "deps"}, "")
+	f36 := xrtStCheck(
+		(alAt(r7Env, 0) == 2),
+		alCat("case7 empty ALIEN_TEST_JOBS must exit 2 (got ", alStr(alAt(r7Env, 0)), ")"),
+		f35,
+	)
+	f37 := xrtStCheck(
+		((xrtCap16(34) == 16) && (xrtCap16(3) == 3) && (xrtCap16(0) == 1) && (xrtCap16(-5) == 1)),
+		"case7 cap16 broken",
+		f36,
+	)
+	probeJobs := []any{xrtCmdJob("expected", "", nil, nil, nil, nil)}
+	probeResults := []any{[]any{"wrong", 0, "", "", 0}}
+	probeState := xrtNewState(true)
+	return xrtStCheck(
+		((alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, nil))) == 1) &&
+			(alHead(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) == 1) &&
+			(alHead(xrtSummary(xrtRecordShResults(probeState, nil, probeResults))) == 1)),
+		"case8 missing, mismatched, or extra results must fail",
+		f37,
+	)
+}
+
+// Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
+// !caps: (!io !fs !exec !actors !try)
+func xrtCmdSummarySelftest(cfg any) any {
+	tdir := sh.mktempDir("alien-sst")
+	if (tdir == nil) {
+		print("[FAIL] summary-selftest: failed to create temp dir")
+		return 1
+	} else {
+		selfExe := alGet(cfg, "self-exe")
+		ddRoot := sh.pathJoin(tdir, "dd")
+		ddTools := sh.pathJoin(ddRoot, "tools")
+		ddSrc := sh.pathJoin(ddRoot, "src")
+		f1 := xrtStSerialCases(0)
+		f2 := xrtStDupDefsCases(ddRoot, ddTools, ddSrc, f1)
+		f3 := xrtStWaveCases(tdir, ddRoot, ddSrc, f2)
+		f4 := xrtStCliAndAccountingCases(selfExe, f3)
 		sh.rmRf(tdir)
-		if (f38 == 0) {
+		if (f4 == 0) {
 			print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
 			return 0
 		} else {
