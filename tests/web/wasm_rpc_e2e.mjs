@@ -63,4 +63,51 @@ if (!missingHashRejected) {
   process.exit(1);
 }
 
-console.log(`[PASS] wasm32-web live E2E (${inputs.length} concurrent 61-bit RPCs + schema-mismatch 412/17 + missing-hash 412 + i61 OOB reject)`);
+// 5. Persistent HTTP/1.1 keep-alive pool parity across all 61-bit boundary values
+const pool = await cli.createHttpKeepAlivePool(`${baseUrl}/aln-rpc/alien.demo.v1.Math/triple`, schemaHash, inputs.length);
+try {
+  const kaResults = await Promise.all(inputs.map((v, i) => pool.callSlot(i, v)));
+  for (let i = 0; i < inputs.length; i++) {
+    const expected = (inputs[i] * 3n).toString();
+    if (kaResults[i] !== expected) {
+      console.error(`[FAIL] keep-alive input=${inputs[i]} expected=${expected} got=${kaResults[i]}`);
+      process.exit(1);
+    }
+  }
+} finally {
+  pool.close();
+}
+
+// 6. Triple overflow beyond signed 61-bit range must be rejected fail-closed by server
+let ovfRejected = false;
+try {
+  await cli.callHttpUnaryI61(`${baseUrl}/aln-rpc/alien.demo.v1.Math/triple`, 384307168202282326n, schemaHash);
+} catch (err) {
+  if (String(err.message).includes('HTTP 400')) ovfRejected = true;
+}
+if (!ovfRejected) {
+  console.error('[FAIL] 61-bit triple overflow was not rejected with HTTP 400');
+  process.exit(1);
+}
+
+// 7. Malformed ABV1 payload (wrong length or bad top-4 sign-extension bits) must fail closed in Wasm decode
+let badLenRejected = false;
+try {
+  cli.decodeI61Text(new Uint8Array([1, 2, 3, 4]));
+} catch {
+  badLenRejected = true;
+}
+let badSignRejected = false;
+try {
+  cli.decodeI61Text(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0x50]));
+} catch {
+  badSignRejected = true;
+}
+if (!badLenRejected || !badSignRejected) {
+  console.error('[FAIL] decodeI61Text did not fail closed on malformed ABV1 payloads');
+  process.exit(1);
+}
+
+cli.close();
+
+console.log(`[PASS] wasm32-web live E2E (${inputs.length} fetch + ${inputs.length} keep-alive 61-bit RPCs + schema-mismatch 412/17 + missing-hash 412 + i61 OOB/overflow/malformed reject)`);

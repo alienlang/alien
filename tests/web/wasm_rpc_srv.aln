@@ -7,11 +7,17 @@
 (import exp.web.rpc_dsl :as rpc)
 (import exp.web.server :as srv)
 
-;; Multiply a 61-bit i64 ABV1 payload by 3 and return the 8-byte LE result.
+;; Multiply a signed 61-bit i64 ABV1 payload by 3 (rejecting trailing bytes or 61-bit overflow) and return 8-byte LE.
 (def- triple-handler ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
-  (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
-    ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
-    ((res/Ok p1) (res/Ok (bytes-u64 (fx* (car p1) 3))))))
+  (if (not (fx= (len pl) 8))
+    (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "abv1: expected exact 8-byte i61 payload" ""))
+    (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+      ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+      ((res/Ok p1)
+       (let ((v (car p1)))
+         (if (or (fx< v -384307168202282325) (fx> v 384307168202282325))
+           (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "abv1: triple overflows signed 61-bit range" ""))
+           (res/Ok (bytes-u64 (fx* v 3)))))))))
 
 ;; Park server main actor until terminated.
 (def- park () -> i64 !actors
