@@ -36,7 +36,7 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/exp_xlang/d
 
 ## Comparison snapshot
 
-[`results.json`](results.json) records 11 interleaved rounds on one AMD EPYC Genoa CPU, using the same rebuilt compiler for the before library tree at `041fd439` and the guarded candidate libraries. Compact JSON cuts Alien's wall time and RSS and is close to the C and Node arms on wall and CPU. The SHA-256/HMAC wrappers use the runtime dispatch and lead wall and CPU. Base64 and CSV have fewer transient allocations, and DEFLATE has a cheaper chain search with identical compressed output, but all three still have faster comparators. Regex and URL resolution have remaining gaps and unchanged library implementations. In particular, the C URL comparator does not implement all of Alien's validation.
+[`results.json`](results.json) records 11 interleaved rounds on one AMD EPYC Genoa CPU, using the same rebuilt compiler for the library tree at `09f733c1` (the `alien-before` arm) and the candidate libraries, which differ only in `exp.regex`. Compact JSON leads the tested arms on wall and CPU, but not on RSS. The SHA-256/HMAC wrappers use the runtime dispatch and lead wall and CPU. Base64, CSV and DEFLATE still have faster comparators. Regex now leads every arm on wall, CPU and RSS: the lazy DFA engine with literal-prefix skipping takes 2.7 ms of process time (151 ms with the Pike VM engine), against 9.2 ms for Go, 14.6 ms for C, 28.9 ms for Python and 43.4 ms for Node. URL resolution has a remaining gap and an unchanged library implementation; the C URL comparator does not implement all of Alien's validation.
 
 ## Comparators and skips
 
