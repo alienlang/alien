@@ -1758,6 +1758,7 @@ fn xa_be_a64_selftest_encoder_bit_pattern_spot() -> Val {
         panic!("{}", "a64 mixed GPR/FP parcopy selftest failed")
     };
     let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
+    let _p9_peep_check = xa_be_a64_p9_peep_selftest();
     let _rotate_check = xa_be_a64_rotate_selftest();
     let _mmio_check = xa_be_a64_mmio_selftest();
     let _r11_peep_fail = xa_be_a64_r11_peep_edge_selftest();

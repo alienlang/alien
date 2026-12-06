@@ -3588,6 +3588,8 @@ function xaBeA64LowerInstOpG6(st: unknown, opstr: unknown, args: unknown, dsts: 
           const __th_1 = st;
           const __th_2 = xaBeA64LoadOpFprTyped(srcOp, "f32", tx, locMap, vmap, fr, dataMap, __th_1);
           return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_2);
+        } else if ((al_equal(dty, "f64") && al_truthy(xaBeA64F64ImmToFprP(d0Xloc, srcOp)))) {
+          return xaBeA64EmitF64ImmToFpr(d0Xloc, srcOp, st);
         } else if (al_equal(dty, "i32")) {
           const s1 = xaBeA64MoveOpToXloc(d0Xloc, srcOp, locMap, vmap, fr, null, dataMap, st);
           const dg = xaBeA64OpGprId(d0Xloc);

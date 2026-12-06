@@ -1777,6 +1777,7 @@ function xaBeA64SelftestEncoderBitPatternSpot(): unknown {
       : (() => { throw new Error("a64 mixed GPR/FP parcopy selftest failed"); })()
   );
   const _cmp0TstCheck = xaBeA64Cmp0TstSelftest();
+  const _p9PeepCheck = xaBeA64P9PeepSelftest();
   const _rotateCheck = xaBeA64RotateSelftest();
   const _mmioCheck = xaBeA64MmioSelftest();
   const _r11PeepFail = xaBeA64R11PeepEdgeSelftest();

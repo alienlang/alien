@@ -346,15 +346,19 @@
 
 ;; Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 (def xa-obj-a64-compile-fns (funcs fn-lbl-map data-map cmod ra-tgt acc)
+  (xa-obj-a64-compile-fns-nhr funcs fn-lbl-map data-map cmod ra-tgt nil acc))
+
+;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+(def xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr acc)
   (if (null funcs)
     (cons cmod (reverse acc))
-    (let ((res (xa-be-a64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt)))
+    (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt nil nhr)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((pl (cdr res))
                (ir (nth 0 pl))
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
-          (xa-obj-a64-compile-fns (cdr funcs) fn-lbl-map data-map ncmod ra-tgt (cons ir acc)))))))
+          (xa-obj-a64-compile-fns-nhr (cdr funcs) fn-lbl-map data-map ncmod ra-tgt nhr (cons ir acc)))))))
 
 ;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
 (def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
@@ -621,7 +625,8 @@
          ;; One cmod threads through every function; user code compiles first so its quotes reach the init roots.
          (cmod1 cmod0)
          (ra-tgt (xa-air-ra-target-a64))
-         (ur (xa-obj-a64-compile-fns (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt nil))
+         (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod1 ra-tgt
+               (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod) cmod1) nil))
          (cmod2 (car ur))
          (u-irs (cdr ur))
          (extra-roots (xa-obj-a64-jit-roots uses-jit-p

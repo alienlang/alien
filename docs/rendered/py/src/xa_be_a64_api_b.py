@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2093,8 +2093,12 @@ def xa_be_a64_fn_has_vol_p(blks, i, n):
 # spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
 # allocator does neither.
 def xa_be_a64_ra_remat(air_fn0, fast_ra_p, check_p, target, fn_lbl_map):
+    return xa_be_a64_ra_remat_nhr(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None)
+
+# `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
+def xa_be_a64_ra_remat_nhr(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m):
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
-    mir0 = xa_be_a64_build_mir_with_scan(air_fn, target, fn_lbl_map)
+    mir0 = xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m)
     ra0 = (
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
         if al_truthy(fast_ra_p)
@@ -2104,7 +2108,7 @@ def xa_be_a64_ra_remat(air_fn0, fast_ra_p, check_p, target, fn_lbl_map):
     if (fn1 is None):
         return [air_fn, mir0, ra0]
     else:
-        mir1 = xa_be_a64_build_mir_with_scan(fn1, target, fn_lbl_map)
+        mir1 = xa_be_a64_build_mir_with_scan_nhr(fn1, target, fn_lbl_map, nhr_m)
         ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
         if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
             return [fn1, mir1, ra1]
@@ -2145,7 +2149,12 @@ def xa_be_a64_remat_selftest():
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 # RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
 def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
-    rm = xa_be_a64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map)
+    return xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, None)
+
+# `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
+# `xa-be-a64-nhr-resolve`) plus the post-RA peepholes of `src/xa_be_a64_peep.aln`.
+def xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr):
+    rm = xa_be_a64_ra_remat_nhr(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0, cmod, fast_ra_p))
     air_l_fn = nth(0, rm)
     mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
@@ -2189,7 +2198,7 @@ def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             else em0
         )
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
-        ir_peep = xa_be_a64_peephole_core_sv(head(em), safe_slot_min, has_sw, call_use_m, sv_m)
+        ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
         ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
         ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
         ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
@@ -2199,7 +2208,7 @@ def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
-        ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_thr, None, has_vol)
+        ir_pair = xa_be_a64_peep_pair_ldst_ex(xa_be_a64_peep_post(ir_thr), None, has_vol)
         ir_list = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
@@ -2359,10 +2368,14 @@ def xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmod0, fast_ra_p, che
 
 # Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk using optional module `sv-m`.
 def xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst, sv_m):
+    return xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst, sv_m, None)
+
+# `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`).
+def xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst, sv_m, nhr):
     if (funcs is None):
         return xa_air_ok([xa_be_a64_stream_finish_chunk(sst), cmod])
     else:
-        res = xa_be_a64_compile_fn_with_tgt_sv(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m)
+        res = xa_be_a64_compile_fn_with_tgt_sv_nhr(head(funcs), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr)
         if al_truthy(xa_air_err_p(res)):
             return res
         else:
@@ -2370,7 +2383,7 @@ def xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast
             fn_ir = nth(0, payload)
             cmod1 = nth(1, payload)
             sst1 = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
-            return xa_be_a64_compile_fns_packed_loop_sv(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m)
+            return xa_be_a64_compile_fns_packed_loop_nhr(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sst1, sv_m, nhr)
 
 # Compile and immediately stream-assemble functions into one packed `i64-vec` code chunk to bound peak memory.
 def xa_be_a64_compile_fns_packed_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sst):
@@ -2386,8 +2399,9 @@ def xa_be_a64_par_compile_packed_chunk(task):
     fast_ra_p = nth(5, task)
     check_p = nth(6, task)
     sv_m = (nth(7, task) if (xa_list_len(task) > 7) else None)
+    nhr = (nth(8, task) if (xa_list_len(task) > 8) else None)
     m0 = xa_be_a64_cmod_chunk_init(cmod, base_id)
-    return xa_be_a64_compile_fns_packed_loop_sv(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
+    return xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
 
 # Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
 def xa_be_a64_par_merge_packed_res(res_vec, idx, nchunks, cmod, new_id, chunks_rev, syms, symord, strs, strord, bigs, bigord, quos, data):
@@ -2415,10 +2429,14 @@ def xa_be_a64_par_merge_packed_res(res_vec, idx, nchunks, cmod, new_id, chunks_r
 
 # Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 def xa_be_a64_compile_mod_packed_par(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p):
+    return xa_be_a64_compile_mod_packed_par_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, None)
+
+# `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
+def xa_be_a64_compile_mod_packed_par_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, nhr):
     nfuncs = xa_list_len(funcs)
     sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map)
     if (nfuncs < 32):
-        r = xa_be_a64_compile_fns_packed_loop_sv(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
+        r = xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
         if al_truthy(xa_air_err_p(r)):
             return r
         else:
@@ -2429,7 +2447,12 @@ def xa_be_a64_compile_mod_packed_par(funcs, fn_lbl_map, data_map, cmod, fast_ra_
         r = (nfuncs % nworkers)
         id0 = xa_cmod_xcmid(cmod)
         id_step = 10000000
-        tasks = xa_be_a64_par_split_tasks_sv(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, None)
+        tasks = xa_be_a64_par_tasks_add_nhr(
+            xa_be_a64_par_split_tasks_sv(funcs, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, sv_m, None),
+            0,
+            nworkers,
+            nhr
+        )
         res_vec = pmap_vec(xa_be_a64_par_compile_packed_chunk, tasks)
         new_id = (id0 + ((nworkers + 1) * id_step))
         return xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
@@ -3074,7 +3097,7 @@ def xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, funs, top_fn, prof, sv_m,
             if al_truthy(jit1)
             else xa_be_a64_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
         )
-        res = xa_be_a64_compile_fn_with_tgt_sv(afn4, fn_lbl_map, data_map, mod, None, None, target, sv_m)
+        res = xa_be_a64_compile_fn_with_tgt_sv_nhr(afn4, fn_lbl_map, data_map, mod, None, None, target, sv_m, sym("local"))
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:

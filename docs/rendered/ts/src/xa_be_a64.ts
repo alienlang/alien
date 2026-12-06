@@ -2053,6 +2053,10 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64U32((1862329344n | xaBeA64ChkReg31(a1, "rd")));
     }
+    case sym("fmov-di"):
+    {
+      return xaBeA64U32((509612032n | (al_wrap((xaBeA64ChkU(a2, 255n, "fmov imm8") << 13n)) | xaBeA64ChkReg31(a1, "rd"))));
+    }
     case sym("ldr-rq"):
     {
       return xaBeA64LdstRegWord(1021339648n, a1, a2, a3, a4);

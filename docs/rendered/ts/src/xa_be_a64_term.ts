@@ -4080,6 +4080,17 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
         return cons(("invalid NEON movi operand at #" + al_str(idx)), errs);
       }
     }
+    case sym("fmov-di"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkFxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 255n))) {
+        return errs;
+      } else {
+        return cons(("invalid fmov immediate operand at #" + al_str(idx)), errs);
+      }
+    }
     default:
     {
       return cons(("unknown A64 mnemonic at #" + al_str(idx) + ": " + al_str(op)), errs);

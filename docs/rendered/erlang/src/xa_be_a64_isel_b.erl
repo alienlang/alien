@@ -4467,18 +4467,21 @@ end of
                 _Th1_5 = St,
                 _Th2_5 = xa_be_a64_load_op_fpr_typed(SrcOp, "f32", Tx_1, LocMap, Vmap, Fr, DataMap, _Th1_5),
                 xa_be_a64_store_fpr(D0Xloc, Tx_1, Fr, _Th2_5);
-                false -> case (Dty =:= "i32") of
-                    true -> S1 = xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St),
-                    Dg_1 = xa_be_a64_op_gpr_id(D0Xloc),
-                    case (Dg_1 >= 0) of
-                        true -> xa_be_a64_wrap_reg_width(Dg_1, "i32", true, S1);
-                        false ->
-                            _Th1_6 = S1,
-                            _Th2_6 = xa_be_a64_load_gpr(D0Xloc, 16, _Th1_6),
-                            _Th3_4 = xa_be_a64_wrap_reg_width(16, "i32", true, _Th2_6),
-                            xa_be_a64_store_gpr(D0Xloc, 16, _Th3_4)
-                    end;
-                    false -> xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St)
+                false -> case ((Dty =:= "f64") andalso al_truthy(xa_be_a64_f64_imm_to_fpr_p(D0Xloc, SrcOp))) of
+                    true -> xa_be_a64_emit_f64_imm_to_fpr(D0Xloc, SrcOp, St);
+                    false -> case (Dty =:= "i32") of
+                        true -> S1 = xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St),
+                        Dg_1 = xa_be_a64_op_gpr_id(D0Xloc),
+                        case (Dg_1 >= 0) of
+                            true -> xa_be_a64_wrap_reg_width(Dg_1, "i32", true, S1);
+                            false ->
+                                _Th1_6 = S1,
+                                _Th2_6 = xa_be_a64_load_gpr(D0Xloc, 16, _Th1_6),
+                                _Th3_4 = xa_be_a64_wrap_reg_width(16, "i32", true, _Th2_6),
+                                xa_be_a64_store_gpr(D0Xloc, 16, _Th3_4)
+                        end;
+                        false -> xa_be_a64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St)
+                    end
                 end
             end;
             false -> case (Opstr =:= "l.bswap") of

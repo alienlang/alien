@@ -2848,14 +2848,17 @@ export function xaDumpAirA64Insts(insts: unknown): unknown {
   }
 }
 
-/** Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`. */
-export function xaDumpAirA64FnsLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, target: unknown, svM: unknown, acc: unknown): unknown {
+/**
+ * Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
+ * serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+ */
+export function xaDumpAirA64FnsLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, target: unknown, svM: unknown, nhr: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return xaJoinRev(cons(")", acc));
   } else {
     const afn = head(funcs);
     const oldData = xaCmodXcmdata(cmod);
-    const res = xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, null, true, target, svM);
+    const res = xaBeA64CompileFnWithTgtSvNhr(afn, fnLblMap, dataMap, cmod, null, true, target, svM, nhr);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -2875,7 +2878,7 @@ export function xaDumpAirA64FnsLoop(funcs: unknown, fnLblMap: unknown, dataMap: 
         xaDumpAirA64Insts(irList),
         xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n")
       );
-      return xaDumpAirA64FnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, target, svM, cons(entry, acc));
+      return xaDumpAirA64FnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, target, svM, nhr, cons(entry, acc));
     }
   }
 }
@@ -2901,7 +2904,7 @@ export function xaDumpAirA64MirSexpCore(forms: unknown, o2: unknown): unknown {
   const svM = xaBeA64ComputeSvLbls(lfuncs, fnLblMap);
   const sh = xaAirPrintMod(hmod);
   const sl = xaAirPrintMod(lmod);
-  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, xaAirRaTargetA64(), svM, cons("(\n", null));
+  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, xaAirRaTargetA64(), svM, xaBeA64UserNhrFns(lfuncs, cmod0b), cons("(\n", null));
   const modeStr = (al_truthy(o2) ? "\"a64-o2\"" : "\"a64\"");
   return xaCat5(xaCat4("(xa-air-a64-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", (smir + ")\n"));
 }
@@ -2945,7 +2948,7 @@ export function xaDumpAirA64SMirTo(sForms: unknown, outPath: unknown): unknown {
   const _chk = ((head(vr) === null) ? (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, vr), "")); })() : true);
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaDumpAirA64SLbls(routines, new Map());
-  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, new Map(), xaCmodNew(), xaAirRaTargetA64(), null, cons("(\n", null));
+  const smir = xaDumpAirA64FnsLoop(lfuncs, fnLblMap, new Map(), xaCmodNew(), xaAirRaTargetA64(), null, null, cons("(\n", null));
   const src = xaCat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n");
   const _ = writeFile(outPath, src);
   return "OK";
