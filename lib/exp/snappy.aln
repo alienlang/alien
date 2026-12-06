@@ -1,0 +1,153 @@
+;;; Raw Snappy blocks (the format Parquet pages use), not the framed Snappy stream format.
+;;; The decoder validates every tag against the declared size and the caller's cap before writing, and never
+;;; raises; the encoder is a greedy hash-chain matcher whose output any Snappy decoder accepts (an incompressible
+;;; input close to the 64 MiB string limit whose encoding would exceed it is refused with the string-limit error).
+(module exp.snappy
+  (import result :as r)
+  (import exp.columnar_wire :as w)
+  (export decompress decompress-limit decompress-range compress)
+
+  ;; Loads up to four little-endian length or offset bytes whose extent was checked.
+  (def- little ((s str) (p i64) (n i64) (i i64) (a i64)) -> i64
+    (if (fx= i n) a
+      (little s p n (fx+ i 1) (fxor a (fxshl (byte s (fx+ p i)) (fx* i 8))))))
+
+  ;; Returns the literal payload offset and length, or a negative offset for a truncated header.
+  (def- literal ((s str) (p i64) (end i64) (tag i64)) -> (values i64 i64)
+    (let ((c (fxshr tag 2)))
+      (if (fx< c 60) (values p (fx+ c 1))
+        (let ((width (fx- c 59)))
+          (if (fx<= width (fx- end p))
+            (values (fx+ p width) (fx+ (little s p width 0 0) 1))
+            (values -1 0))))))
+
+  ;; Reads a copy tag: (next position, length, offset), including the high offset bits of the 1-byte form.
+  (def- copy-tag ((s str) (p i64) (end i64) (tag i64)) -> (values i64 i64 i64)
+    (let* ((kind (fxand tag 3)) (width (if (fx= kind 3) 4 kind)))
+      (if (fx> width (fx- end p)) (values -1 0 0)
+        (let ((d (little s p width 0 0)))
+          (if (fx= kind 1)
+            (values (fx+ p 1) (fx+ 4 (fxand (fxshr tag 2) 7)) (fx+ d (fxshl (fxand tag 224) 3)))
+            (values (fx+ p width) (fx+ 1 (fxshr tag 2)) d))))))
+
+  ;; Decodes tags into the output builder in one pass: literals are bulk slices of the input and back-references are
+  ;; forward copies inside the builder (overlap repeats the pattern), each checked against the input extent, the
+  ;; bytes produced so far and the declared size n before it is applied. Any violation yields an empty builder, so
+  ;; a result shorter than n (which is positive here) marks a malformed block. Short literals and the 2- and 3-byte
+  ;; copy forms are decoded inline; long literals and 5-byte copies go through slow-tag.
+  (def- replay ((s str) (p i64) (end i64) (out !strbuf) (o i64) (n i64)) -> !strbuf
+    (if (fx= p end) (if (fx= o n) out (strbuf-new 0))
+      (let* ((tag (byte s p)) (kind (fxand tag 3)))
+        (cond
+          ((and (fx= kind 0) (fx< tag 240))
+           (let ((at (fx+ p 1)) (k (fx+ (fxshr tag 2) 1)))
+             (if (or (fx> k (fx- end at)) (fx> k (fx- n o))) (strbuf-new 0)
+               (replay s (fx+ at k) end (strbuf-push-slice! out s at (fx+ at k)) (fx+ o k) n))))
+          ((fx= kind 1)
+           (if (fx< (fx- end p) 2) (strbuf-new 0)
+             (let ((k (fx+ 4 (fxand (fxshr tag 2) 7))) (d (fxor (fxshl (fxand tag 224) 3) (byte s (fx+ p 1)))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
+                 (replay s (fx+ p 2) end (strbuf-push-backref! out d k) (fx+ o k) n)))))
+          ((fx= kind 2)
+           (if (fx< (fx- end p) 3) (strbuf-new 0)
+             (let ((k (fx+ 1 (fxshr tag 2))) (d (fxor (byte s (fx+ p 1)) (fxshl (byte s (fx+ p 2)) 8))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
+                 (replay s (fx+ p 3) end (strbuf-push-backref! out d k) (fx+ o k) n)))))
+          (t (slow-tag s p end out o n tag))))))
+
+  ;; Literals with a 1-4 byte length extension and 5-byte copies, with the same checks as replay, which it resumes.
+  (def- slow-tag ((s str) (p i64) (end i64) (out !strbuf) (o i64) (n i64) (tag i64)) -> !strbuf
+    (if (fx= (fxand tag 3) 0)
+      (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+        (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) (strbuf-new 0)
+          (replay s (fx+ at k) end (strbuf-push-slice! out s at (fx+ at k)) (fx+ o k) n)))
+      (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
+        (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
+          (replay s next end (strbuf-push-backref! out d k) (fx+ o k) n)))))
+
+  ;; Re-walks a block that replay rejected to name the first violation. Returns the tag count, or a negative code:
+  ;; -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
+  (def- check ((s str) (p i64) (end i64) (o i64) (n i64) (tags i64)) -> i64
+    (cond
+      ((fx= p end) (if (fx= o n) tags -3))
+      ((fx= o n) -4)
+      (t (let ((tag (byte s p)))
+           (if (fx= (fxand tag 3) 0)
+             (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+               (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) -1 (check s (fx+ at k) end (fx+ o k) n (fx+ tags 1))))
+             (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
+               (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) -2 (check s next end (fx+ o k) n (fx+ tags 1)))))))))
+
+  ;; Maps a check code to its message.
+  (def- code-error ((code i64)) -> str
+    (case code ((-1) "snappy: invalid literal") ((-2) "snappy: invalid copy offset or length")
+      ((-3) "snappy: output shorter than declared") ((-4) "snappy: trailing bytes after declared output")
+      (else "snappy: corrupt block")))
+
+  ;; Decodes the raw block in s[start, end). Rejects impossible expansion and the caller's cap before allocating;
+  ;; a single literal covering the block is returned as a substring without a copy loop.
+  (def decompress-range ((s str) (start i64) (end i64) (cap i64)) -> (r/Result str str)
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)))) (r/Err "snappy: invalid input extent")
+      (bind ((p i64) (n i64)) (w/read-u32-var s start end)
+        (cond
+          ((fx< p 0) (r/Err "snappy: invalid size"))
+          ((fx> n (w/string-limit)) (r/Err (w/string-limit-error)))
+          ((fx> n cap) (r/Err "snappy: output limit exceeded"))
+          ((fx= n 0) (if (fx= p end) (r/Ok "") (r/Err "snappy: trailing bytes after declared output")))
+          ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (r/Err "snappy: impossible output size"))
+          (t
+           (let ((tag (byte s p)))
+             (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+               (if (and (fx= (fxand tag 3) 0) (fx>= at 0) (fx= k n) (fx= k (fx- end at)))
+                 (r/Ok (sub s at end))
+                 (let ((out (strbuf-to-str (replay s p end (strbuf-new n) 0 n))))
+                   (if (fx= (len out) n) (r/Ok out) (r/Err (code-error (check s p end 0 n 0)))))))))))))
+
+  ;; Decodes a whole string under a caller-supplied output cap.
+  (def decompress-limit ((s str) (cap i64)) -> (r/Result str str) (decompress-range s 0 (len s) cap))
+
+  ;; Decodes up to Alien's hard string limit.
+  (def decompress ((s str)) -> (r/Result str str) (decompress-limit s (w/string-limit)))
+
+  ;; Emits one literal tag (with a 1-4 byte length extension) followed by its payload.
+  (def- emit-literal ((s str) (p i64) (q i64) (b !strbuf)) -> !strbuf
+    (let ((k (fx- (fx- q p) 1)))
+      (cond ((fx<= q p) b)
+            ((fx< k 60) (strbuf-push-slice! (strbuf-push-byte! b (fxshl k 2)) s p q))
+            (t (let ((width (cond ((fx< k 256) 1) ((fx< k 65536) 2) ((fx< k 16777216) 3) (t 4))))
+                 (strbuf-push-slice! (strbuf-push-slice! (strbuf-push-byte! b (fxshl (fx+ 59 width) 2)) (bytes-u32 k) 0 width)
+                                     s p q))))))
+
+  ;; Emits a match as 2-byte-offset copy tags of at most 64 bytes each.
+  (def- emit-copy ((off i64) (k i64) (b !strbuf)) -> !strbuf
+    (if (fx<= k 0) b
+      (let ((n (if (fx> k 64) (if (fx< (fx- k 64) 4) 60 64) k)))
+        (emit-copy off (fx- k n)
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b (fxor 2 (fxshl (fx- n 1) 2)))
+                                                         (fxand off 255))
+                                      (fxshr off 8))))))
+
+  ;; Measures how far a match extends (bounded by the input end).
+  (def- match-len ((s str) (a i64) (c i64) (end i64) (k i64)) -> i64
+    (if (and (fx< (fx+ c k) end) (fx= (byte s (fx+ a k)) (byte s (fx+ c k)))) (match-len s a c end (fx+ k 1)) k))
+
+  ;; Hashes the four bytes at p into a 14-bit table index.
+  (def- hash4 ((s str) (p i64)) -> i64
+    (fxand (fxshr (fx* (bytes-u32-at s p) 506832829) 18) 16383))
+
+  ;; Greedy matcher: lit marks the start of pending literal bytes; table holds position + 1 per hash bucket.
+  (def- scan ((s str) (p i64) (lit i64) (end i64) (table !i64-vec) (b !strbuf)) -> !strbuf
+    (if (fx> (fx+ p 4) end) (emit-literal s lit end b)
+      (let* ((h (hash4 s p)) (cand (fx- (i64-vec-ref table h) 1)) ((t2 !i64-vec) (i64-vec-set table h (fx+ p 1))))
+        (if (and (fx>= cand 0) (fx< (fx- p cand) 65536) (fx= (bytes-u32-at s cand) (bytes-u32-at s p)))
+          (let ((k (match-len s cand p end 4)))
+            (scan s (fx+ p k) (fx+ p k) end t2 (emit-copy (fx- p cand) k (emit-literal s lit p b))))
+          (scan s (fx+ p (fx+ 1 (fxshr (fx- p lit) 5))) lit end t2 b)))))
+
+  ;; Compresses s into one raw Snappy block.
+  (def compress ((s str)) -> (r/Result str str)
+    (let ((n (len s)))
+      (if (fx> n (w/string-limit)) (r/Err (w/string-limit-error))
+        (let* (((b !strbuf) (strbuf-push-str! (strbuf-new (fx+ 16 (fx+ n (fxshr n 5)))) (w/uvar n)))
+               (out (strbuf-to-str (scan s 0 0 n (i64-vec-make 16384 0) b))))
+          (if (fx> (len out) (w/string-limit)) (r/Err (w/string-limit-error)) (r/Ok out)))))))
