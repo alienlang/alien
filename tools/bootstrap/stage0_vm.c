@@ -474,7 +474,30 @@ typedef struct {
     uint32_t fn_sym;
     uint16_t nparams;
     uint8_t dispatched;
+    /* Wave-T15: number of target positions (1 for a Wave-T9C impl) and the type name of each position, up to
+       S0_MAX_TUPLE; `type_sym` holds the interned tuple key of a multi-position impl (its owner identity). */
+    uint8_t ntys;
+    uint32_t tys[8];
 } S0Impl;
+
+#define S0_MAX_TUPLE 8
+
+/* Wave-T15: one declared trait, recorded when its declaration is validated, so a multi-parameter impl's
+   forwarder knows which argument positions determine which trait parameter. `pos_tp[k]` is the index of the
+   trait parameter method parameter k is declared with (bare), or -1. */
+typedef struct {
+    uint32_t method_sym;
+    uint8_t nparams;
+    int8_t pos_tp[64];
+} S0TraitMethod;
+
+typedef struct {
+    uint32_t trait_sym;
+    uint8_t ntps;
+    uint32_t tps[8];
+    S0TraitMethod *methods;
+    size_t nmethods;
+} S0Trait;
 
 typedef struct {
     uint32_t sym_id;
@@ -511,6 +534,9 @@ typedef struct VM {
     S0Impl *impls;
     size_t nimpls;
     size_t impl_cap;
+    S0Trait *traits;
+    size_t ntraits;
+    size_t trait_cap;
 
     /* Heap & GC */
     PairSlab **pair_slabs; /* allocation order; only the last slab can have unused slots */
@@ -3933,6 +3959,8 @@ static Val s0_hdr_tp_bare(Val elem) {
 
 /* Validate the trait-constraint tail of a constrained generic parameter `(a Ord Show)`: at least one constraint,
    each a plain non-reserved, non-effect, unqualified symbol naming a trait. */
+static bool s0_proper_list_p(Val xs);
+
 static void s0_validate_tp_constraints(VM *vm, Val cs, const char *ctx, const char *pname) {
     SpecialSyms *ss = &vm->sp_syms;
     if (!is_pair(cs)) {
@@ -3954,6 +3982,50 @@ static void s0_validate_tp_constraints(VM *vm, Val cs, const char *ctx, const ch
     }
 }
 
+/* True for a keyword symbol `:name` (at least one byte after the colon). */
+static bool s0_kw_sym_p(VM *vm, Val x) {
+    if (!is_sym(x) || is_nil(x)) return false;
+    const SymEntry *se = &vm->syms[sym_id(x)];
+    return se->len > 1 && se->name[0] == ':';
+}
+
+/* True for the Wave-T15 `:where` keyword that starts a generic header's constraint tail. */
+static bool s0_where_sym_p(VM *vm, Val x) {
+    if (!is_sym(x) || is_nil(x)) return false;
+    const SymEntry *se = &vm->syms[sym_id(x)];
+    return se->len == 6 && memcmp(se->name, ":where", 6) == 0;
+}
+
+/* Validate the Wave-T15 `:where` constraint tail of a generic header: at least one constraint, each a proper
+   list `(Trait T ...)` headed by a plain symbol or an equality constraint `(= (Assoc T ...) T)`. Stage-0 checks
+   the shape only; the trait passes of the compiler resolve the constraints. */
+static void s0_validate_where_tail(VM *vm, Val cs, const char *ctx) {
+    if (!is_pair(cs)) {
+        vm_errorf(vm, "Type error: :where needs at least one constraint");
+    }
+    while (is_pair(cs)) {
+        Val c = as_pair(cs)->car;
+        if (!is_pair(c) || !s0_proper_list_p(c) || !is_sym(as_pair(c)->car) || is_nil(as_pair(c)->car) ||
+            !is_pair(as_pair(c)->cdr) || s0_kw_sym_p(vm, as_pair(c)->car)) {
+            vm_errorf(vm, "Malformed :where constraint in %s", ctx);
+        }
+        cs = as_pair(cs)->cdr;
+    }
+    if (!is_nil(cs)) {
+        vm_errorf(vm, "Malformed :where constraint list in %s", ctx);
+    }
+}
+
+/* A trait header or supertrait application takes plain parameters only: `:where` and other keywords belong to
+   definition headers (Wave-T15). */
+static void s0_reject_kw_tparams(VM *vm, Val tps, const char *ctx) {
+    for (Val t = tps; is_pair(t); t = as_pair(t)->cdr) {
+        if (s0_kw_sym_p(vm, as_pair(t)->car)) {
+            vm_errorf(vm, "Type error: keyword %s is not a type parameter of a %s", vm->syms[sym_id(as_pair(t)->car)].name, ctx);
+        }
+    }
+}
+
 static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx, bool allow_eff) {
     SpecialSyms *ss = &vm->sp_syms;
     if (!is_pair(tp_start)) {
@@ -3962,6 +4034,14 @@ static void s0_validate_tparams(VM *vm, Val tp_start, const char *ctx, bool allo
     Val tp = tp_start;
     while (is_pair(tp)) {
         Val raw = as_pair(tp)->car;
+        if (s0_where_sym_p(vm, raw)) {
+            /* Wave-T15: `:where` ends the parameter list; every element after it is a constraint. */
+            s0_validate_where_tail(vm, as_pair(tp)->cdr, ctx);
+            return;
+        }
+        if (s0_kw_sym_p(vm, raw)) {
+            vm_errorf(vm, "Type error: keyword %s is not a type parameter", vm->syms[sym_id(raw)].name);
+        }
         Val elem = s0_hdr_tp_bare(raw);
         if (!is_sym(elem) || sym_id(elem) == ss->t) {
             vm_errorf(vm, "%s type parameter must be non-reserved symbol", ctx);
@@ -8925,6 +9005,129 @@ static void s0_validate_trait_default(VM *vm, Val m) {
     }
 }
 
+/* True for the Wave-T15 `:type` keyword heading an associated type entry of a trait or impl body. */
+static bool s0_type_kw_sym_p(VM *vm, Val x) {
+    if (!is_sym(x) || is_nil(x)) return false;
+    const SymEntry *se = &vm->syms[sym_id(x)];
+    return se->len == 5 && memcmp(se->name, ":type", 5) == 0;
+}
+
+/* True for a plain declared-name symbol: non-nil, not `t`, not a keyword, not space-led. */
+static bool s0_plain_name_sym_p(VM *vm, Val x) {
+    if (!is_sym(x) || is_nil(x) || sym_id(x) == vm->sp_syms.t) return false;
+    const SymEntry *se = &vm->syms[sym_id(x)];
+    return se->len > 0 && se->name[0] != ':' && se->name[0] != ' ';
+}
+
+/* Validate one supertrait specification entry: a bare name or an applied `(Super a ...)` header of any arity. */
+static void s0_validate_super_entry(VM *vm, Val sp) {
+    Val sn = is_pair(sp) ? as_pair(sp)->car : sp;
+    if (!s0_plain_name_sym_p(vm, sn)) {
+        vm_errorf(vm, "Malformed trait supertrait specification");
+    }
+    if (is_pair(sp)) {
+        if (!s0_proper_list_p(sp)) {
+            vm_errorf(vm, "Malformed trait supertrait specification");
+        }
+        s0_reject_kw_tparams(vm, as_pair(sp)->cdr, "trait supertrait");
+        s0_validate_tparams(vm, as_pair(sp)->cdr, "trait supertrait", true);
+    }
+}
+
+/* Validate a Wave-T15 trait entry `(:type Name Bound ...)`: a plain name and plain bound names. Associated types
+   declare no value, so Stage-0 only checks the shape. */
+static void s0_validate_assoc_decl(VM *vm, Val m) {
+    if (!s0_proper_list_p(m) || !is_pair(as_pair(m)->cdr) || !s0_plain_name_sym_p(vm, as_pair(as_pair(m)->cdr)->car)) {
+        vm_errorf(vm, "Malformed associated type declaration: expects (:type Name Bound ...)");
+    }
+    for (Val b = as_pair(as_pair(m)->cdr)->cdr; is_pair(b); b = as_pair(b)->cdr) {
+        if (!s0_plain_name_sym_p(vm, as_pair(b)->car)) {
+            vm_errorf(vm, "Malformed associated type bound in (:type ...)");
+        }
+    }
+}
+
+/* Validate a Wave-T15 impl entry `(:type Name T)`: a plain name and exactly one type. */
+static void s0_validate_assoc_bind(VM *vm, Val m) {
+    if (!s0_proper_list_p(m) || !is_pair(as_pair(m)->cdr) || !s0_plain_name_sym_p(vm, as_pair(as_pair(m)->cdr)->car) ||
+        !is_pair(as_pair(as_pair(m)->cdr)->cdr) || !is_nil(as_pair(as_pair(as_pair(m)->cdr)->cdr)->cdr) ||
+        is_nil(as_pair(as_pair(as_pair(m)->cdr)->cdr)->car)) {
+        vm_errorf(vm, "Malformed associated type binding: expects (:type Name T)");
+    }
+}
+
+/* Index of `sym` among the first `n` trait parameters, or -1. */
+static int s0_tp_index(const uint32_t *tps, uint8_t n, Val ty) {
+    if (!is_sym(ty) || is_nil(ty)) return -1;
+    for (uint8_t i = 0; i < n; i++) {
+        if (tps[i] == sym_id(ty)) return (int)i;
+    }
+    return -1;
+}
+
+/* Record the parameter positions of one method signature `(m ((x a) (y b)) -> R ...)` against the trait's
+   parameters (a default method `(def m ((x a)) ...)` is read through its definition header). */
+static void s0_record_trait_method(VM *vm, S0Trait *tr, Val m) {
+    SpecialSyms *ss = &vm->sp_syms;
+    if (!is_pair(m) || !is_pair(as_pair(m)->cdr)) return;
+    Val nm = as_pair(m)->car;
+    Val plist = as_pair(as_pair(m)->cdr)->car;
+    if (s0_trait_def_head_sym_p(ss, nm)) {
+        Val mrest = as_pair(m)->cdr;
+        if (!is_pair(as_pair(mrest)->cdr)) return;
+        nm = as_pair(mrest)->car;
+        nm = is_pair(nm) ? as_pair(nm)->car : nm;
+        plist = as_pair(as_pair(mrest)->cdr)->car;
+    }
+    if (!is_sym(nm) || is_nil(nm)) return;
+    tr->methods = xrealloc(tr->methods, (tr->nmethods + 1u) * sizeof(S0TraitMethod));
+    S0TraitMethod *tm = &tr->methods[tr->nmethods++];
+    memset(tm, 0, sizeof(*tm));
+    tm->method_sym = sym_id(nm);
+    uint8_t k = 0;
+    for (Val p = plist; is_pair(p) && k < 64; p = as_pair(p)->cdr, k++) {
+        Val e = as_pair(p)->car;
+        Val ty = (is_pair(e) && is_pair(as_pair(e)->cdr)) ? as_pair(as_pair(e)->cdr)->car : VAL_NIL;
+        tm->pos_tp[k] = (int8_t)s0_tp_index(tr->tps, tr->ntps, ty);
+    }
+    tm->nparams = k;
+}
+
+/* Record a validated trait declaration (Wave-T15 forwarder synthesis); a header with more than S0_MAX_TUPLE
+   parameters is not recorded, so its impls get no forwarder. */
+static void s0_record_trait(VM *vm, Val args) {
+    Val hdr = as_pair(args)->car;
+    if (!is_pair(hdr) || !is_sym(as_pair(hdr)->car)) return;
+    S0Trait tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.trait_sym = sym_id(as_pair(hdr)->car);
+    for (Val p = as_pair(hdr)->cdr; is_pair(p); p = as_pair(p)->cdr) {
+        if (tr.ntps >= S0_MAX_TUPLE || !is_sym(as_pair(p)->car)) return;
+        tr.tps[tr.ntps++] = sym_id(as_pair(p)->car);
+    }
+    for (Val ms = as_pair(args)->cdr; is_pair(ms); ms = as_pair(ms)->cdr) {
+        Val m = as_pair(ms)->car;
+        if (is_sym(m) && !is_nil(m) && sym_id(m) == vm->sp_syms.sym_super_kw) {
+            if (is_pair(as_pair(ms)->cdr)) ms = as_pair(ms)->cdr;
+            continue;
+        }
+        if (is_pair(m) && !s0_type_kw_sym_p(vm, as_pair(m)->car)) s0_record_trait_method(vm, &tr, m);
+    }
+    if (vm->ntraits == vm->trait_cap) {
+        vm->trait_cap = vm->trait_cap ? vm->trait_cap * 2u : 8u;
+        vm->traits = xrealloc(vm->traits, vm->trait_cap * sizeof(S0Trait));
+    }
+    vm->traits[vm->ntraits++] = tr;
+}
+
+/* The recorded declaration of a trait, or NULL. */
+static S0Trait *s0_find_trait(VM *vm, uint32_t trait_sym) {
+    for (size_t i = vm->ntraits; i > 0; i--) {
+        if (vm->traits[i - 1].trait_sym == trait_sym) return &vm->traits[i - 1];
+    }
+    return NULL;
+}
+
 /* Validate `(trait (Ord a) :super (Eq a) (cmp ((x a) (y a)) -> i64) (def lt ((x a) (y a)) -> bool ...) ...)`.
    A trait declares no value in Stage-0: the VM only checks the header, the supertrait specifications and the
    method signatures (plus any Wave-T11 default method's own header) so a compiler module that declares a trait
@@ -8940,6 +9143,7 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
         if (!is_sym(tn) || is_nil(tn) || sym_id(tn) == ss->t) {
             vm_errorf(vm, "Malformed trait header");
         }
+        s0_reject_kw_tparams(vm, as_pair(hdr)->cdr, "trait");
         s0_validate_tparams(vm, as_pair(hdr)->cdr, "trait", true);
     } else if (!is_sym(hdr) || is_nil(hdr) || sym_id(hdr) == ss->t) {
         vm_errorf(vm, "Malformed trait header");
@@ -8948,23 +9152,29 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
     while (is_pair(ms)) {
         Val m = as_pair(ms)->car;
         if (is_sym(m) && !is_nil(m) && sym_id(m) == ss->sym_super_kw) {
-            /* `:super <spec>`: the specification is a bare supertrait name or an applied `(Eq a)` header. */
+            /* `:super <spec>`: a bare supertrait name, an applied `(Eq a)` header, or (Wave-T11/T15) a list of
+               applied headers `((Convert a b) (Convert b a))`, each of any arity. */
             Val rest = as_pair(ms)->cdr;
             if (!is_pair(rest)) {
                 vm_errorf(vm, "Malformed trait supertrait specification");
             }
             Val sp = as_pair(rest)->car;
-            Val sn = is_pair(sp) ? as_pair(sp)->car : sp;
-            if (!is_sym(sn) || is_nil(sn) || sym_id(sn) == ss->t) {
-                vm_errorf(vm, "Malformed trait supertrait specification");
-            }
-            if (is_pair(sp)) {
+            if (is_pair(sp) && is_pair(as_pair(sp)->car)) {
                 if (!s0_proper_list_p(sp)) {
                     vm_errorf(vm, "Malformed trait supertrait specification");
                 }
-                s0_validate_tparams(vm, as_pair(sp)->cdr, "trait supertrait", true);
+                for (Val e = sp; is_pair(e); e = as_pair(e)->cdr) {
+                    s0_validate_super_entry(vm, as_pair(e)->car);
+                }
+            } else {
+                s0_validate_super_entry(vm, sp);
             }
             ms = as_pair(rest)->cdr;
+            continue;
+        }
+        if (is_pair(m) && s0_type_kw_sym_p(vm, as_pair(m)->car)) {
+            s0_validate_assoc_decl(vm, m);
+            ms = as_pair(ms)->cdr;
             continue;
         }
         if (!is_pair(m) || !s0_proper_list_p(m)) {
@@ -8995,6 +9205,7 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
     if (!is_nil(ms)) {
         vm_errorf(vm, "Malformed trait declaration");
     }
+    s0_record_trait(vm, args);
 }
 
 /* Count the parameters of an impl method, returning -1 for a `&rest` tail or a malformed entry: a dispatching
@@ -9063,7 +9274,6 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
         if (vm->impls[i].method_sym == method_sym && vm->impls[i].dispatched) owned = true;
     }
     if (!owned && vm->globals[method_sym] != VAL_UNDEF) return;
-
     uint16_t arity = 0;
     bool have_arity = false;
     for (size_t i = 0; i < vm->nimpls; i++) {
@@ -9120,7 +9330,7 @@ static void s0_impl_emit_dispatcher(VM *vm, uint32_t method_sym) {
 
 /* Record one lowered impl method for later dispatcher synthesis. */
 static void s0_impl_record(VM *vm, uint32_t trait_sym, uint32_t type_sym, uint32_t method_sym,
-                           uint32_t fn_sym, int nparams) {
+                           uint32_t fn_sym, int nparams, const uint32_t *tys, uint8_t ntys) {
     for (size_t i = 0; i < vm->nimpls; i++) {
         if (vm->impls[i].fn_sym == fn_sym) {
             vm->impls[i].nparams = (uint16_t)(nparams < 0 ? 0 : nparams);
@@ -9137,13 +9347,248 @@ static void s0_impl_record(VM *vm, uint32_t trait_sym, uint32_t type_sym, uint32
     vm->impls[vm->nimpls].fn_sym = fn_sym;
     vm->impls[vm->nimpls].nparams = (uint16_t)(nparams < 0 ? 0 : nparams);
     vm->impls[vm->nimpls].dispatched = 0;
+    vm->impls[vm->nimpls].ntys = ntys;
+    memcpy(vm->impls[vm->nimpls].tys, tys, (size_t)ntys * sizeof(uint32_t));
     vm->nimpls++;
 }
 
-/* Evaluate `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...)` and the Wave-T11 parameterized
-   `(impl ((a Ord)) (Ord (list a)) (def cmp ...) ...)`: every method becomes a global
-   `__xat_impl_<trait>_<type>_<method>` definition (the Wave-T9C lowering contract), and the bare method name gets a
-   first-argument type dispatcher when the VM can test the impl types at runtime. */
+/* Wave-T15: append one injectively encoded component of a multi-parameter impl helper name: the bytes
+   lowercased, `[a-z0-9]` kept, every other byte written `_` plus two lowercase hex digits, the whole escaped text
+   prefixed by its decimal length and `x` (`m-fast` is `8xm_2dfast`, `m_fast` is `8xm_5ffast`). Returns the new
+   position, or 0 when `cap` would overflow. */
+static size_t s0_impl_enc_part(char *buf, size_t pos, size_t cap, const char *name, size_t len) {
+    char esc[400];
+    size_t e = 0;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch - 'A' + 'a');
+        if (e + 3 >= sizeof(esc)) return 0;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            esc[e++] = (char)ch;
+        } else {
+            esc[e++] = '_';
+            esc[e++] = hex[ch >> 4];
+            esc[e++] = hex[ch & 15];
+        }
+    }
+    int w = snprintf(buf + pos, cap - pos, "%zux", e);
+    if (w < 0 || (size_t)w + e >= cap - pos) return 0;
+    pos += (size_t)w;
+    memcpy(buf + pos, esc, e);
+    return pos + e;
+}
+
+/* Wave-T15: intern the helper name of one method of a multi-parameter impl,
+   `__xat_impl_<trait>__<t1>__<t2>...__<method>` with every component encoded by `s0_impl_enc_part`, and the
+   tuple key symbol (the encoded types alone) that identifies the impl's owner. */
+static uint32_t s0_impl_fn_sym_n(VM *vm, uint32_t trait_sym, const uint32_t *tys, uint8_t n, uint32_t method_sym,
+                                 uint32_t *tuple_key) {
+    char buf[1024];
+    size_t pos = 11u;
+    memcpy(buf, "__xat_impl_", pos);
+    pos = s0_impl_enc_part(buf, pos, sizeof(buf), vm->syms[trait_sym].name, vm->syms[trait_sym].len);
+    size_t kstart = 0;
+    for (uint8_t i = 0; i < n && pos; i++) {
+        if (pos + 2 >= sizeof(buf)) { pos = 0; break; }
+        buf[pos++] = '_';
+        buf[pos++] = '_';
+        if (i == 0) kstart = pos;
+        pos = s0_impl_enc_part(buf, pos, sizeof(buf), vm->syms[tys[i]].name, vm->syms[tys[i]].len);
+    }
+    size_t kend = pos;
+    if (pos && pos + 2 < sizeof(buf)) {
+        buf[pos++] = '_';
+        buf[pos++] = '_';
+        pos = s0_impl_enc_part(buf, pos, sizeof(buf), vm->syms[method_sym].name, vm->syms[method_sym].len);
+    } else {
+        pos = 0;
+    }
+    if (pos == 0) {
+        vm_errorf(vm, "impl method name too long for %s", vm->syms[method_sym].name);
+    }
+    *tuple_key = intern_sym_n(vm, buf + kstart, kend - kstart);
+    return intern_sym_n(vm, buf, pos);
+}
+
+/* Fails before a helper is installed when its name is already owned by a different `(trait, tuple, method)`, so
+   two methods of one impl (or two impls) can never overwrite each other's lowered function. */
+static void s0_impl_chk_owner(VM *vm, uint32_t fn_sym, uint32_t trait_sym, uint32_t type_sym, uint32_t method_sym) {
+    for (size_t i = 0; i < vm->nimpls; i++) {
+        const S0Impl *im = &vm->impls[i];
+        if (im->fn_sym == fn_sym &&
+            (im->trait_sym != trait_sym || im->type_sym != type_sym || im->method_sym != method_sym)) {
+            vm_errorf(vm, "Impl error: Stage-0 helper %s is already owned by another impl method",
+                      vm->syms[fn_sym].name);
+        }
+    }
+}
+
+/* True when `(impl X Y ...)` is parameterized (the Wave-T15 shared rule): `Y` is a proper list headed by a symbol
+   that is none of `def`, `defun`, `def-`, `defun-local` and not a keyword, so `(impl (T i64) (def- m ...))` is a
+   concrete impl. */
+static bool s0_pimpl_form_p(VM *vm, Val args) {
+    SpecialSyms *ss = &vm->sp_syms;
+    if (!is_pair(args) || !is_pair(as_pair(args)->car) || !is_pair(as_pair(args)->cdr)) return false;
+    Val y = as_pair(as_pair(args)->cdr)->car;
+    if (!is_pair(y) || !s0_proper_list_p(y)) return false;
+    Val h = as_pair(y)->car;
+    if (!is_sym(h) || is_nil(h) || s0_kw_sym_p(vm, h)) return false;
+    return !s0_def_head_sym_p(ss, h);
+}
+
+/* Wave-T15: runtime test expression of one impl target position for argument `k`, written into `out` (the
+   `s0_impl_type_test` template with its `__xat_a0` argument renamed), or false when the type has no test. */
+static bool s0_impl_pos_test(const SymEntry *tse, unsigned k, char *out, size_t cap) {
+    const char *t = s0_impl_type_test(tse->name, tse->len);
+    if (!t) return false;
+    size_t o = 0;
+    for (const char *c = t; *c; ) {
+        if (strncmp(c, "__xat_a0", 8) == 0) {
+            int w = snprintf(out + o, cap - o, "__xat_a%u", k);
+            if (w < 0 || (size_t)w >= cap - o) return false;
+            o += (size_t)w;
+            c += 8;
+        } else {
+            if (o + 1 >= cap) return false;
+            out[o++] = *c++;
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
+
+/* True when the runtime tests of two types are known to be disjoint: both have one, they differ, neither is the
+   catch-all `t`, and neither is the `num` test beside an integer or float test (which it covers). */
+static bool s0_tests_disjoint(const SymEntry *a, const SymEntry *b) {
+    const char *ta = s0_impl_type_test(a->name, a->len);
+    const char *tb = s0_impl_type_test(b->name, b->len);
+    if (!ta || !tb || strcmp(ta, tb) == 0 || strcmp(ta, "t") == 0 || strcmp(tb, "t") == 0) return false;
+    bool na = strstr(ta, "(or (numberp") != NULL;
+    bool nb = strstr(tb, "(or (numberp") != NULL;
+    bool numa = strstr(ta, "numberp") != NULL || strstr(ta, "f64p") != NULL;
+    bool numb = strstr(tb, "numberp") != NULL || strstr(tb, "f64p") != NULL;
+    return !((na && numb) || (nb && numa));
+}
+
+/* Unbind a forwarder this VM synthesized for `method_sym` (Wave-T15 incremental withdrawal). */
+static void s0_impl_withdraw(VM *vm, uint32_t method_sym) {
+    bool owned = false;
+    for (size_t i = 0; i < vm->nimpls; i++) {
+        if (vm->impls[i].method_sym == method_sym && vm->impls[i].dispatched) {
+            owned = true;
+            vm->impls[i].dispatched = 0;
+        }
+    }
+    if (owned) vm->globals[method_sym] = VAL_UNDEF;
+}
+
+/* Wave-T15: (re)synthesize the forwarder of a method of a multi-parameter trait, dispatching on every argument
+   position whose declared type is a trait parameter. No forwarder exists when a trait parameter is return-only
+   for the method, when the trait was not recorded, or when two impls' tests are not disjoint on some dispatched
+   position (an earlier forwarder is then withdrawn): calls go through the lowered `__xat_impl_*` names. */
+static void s0_impl_emit_dispatcher_n(VM *vm, uint32_t trait_sym, uint32_t method_sym) {
+    const SymEntry *mse = &vm->syms[method_sym];
+    S0Trait *tr = s0_find_trait(vm, trait_sym);
+    S0TraitMethod *tm = NULL;
+    for (size_t i = 0; tr && i < tr->nmethods; i++) {
+        if (tr->methods[i].method_sym == method_sym) tm = &tr->methods[i];
+    }
+    bool seen[S0_MAX_TUPLE] = { false };
+    for (uint8_t k = 0; tm && k < tm->nparams; k++) {
+        if (tm->pos_tp[k] >= 0) seen[tm->pos_tp[k]] = true;
+    }
+    bool ok = tm != NULL && s0_impl_plain_name_p(mse);
+    for (uint8_t i = 0; ok && i < tr->ntps; i++) ok = seen[i];
+    bool owned = false;
+    for (size_t i = 0; i < vm->nimpls; i++) {
+        if (vm->impls[i].method_sym == method_sym && vm->impls[i].dispatched) owned = true;
+    }
+    if (ok && !owned && vm->globals[method_sym] != VAL_UNDEF) return;
+    /* Every pair of impls of this method must be told apart on some dispatched position. */
+    for (size_t i = 0; ok && i < vm->nimpls; i++) {
+        const S0Impl *a = &vm->impls[i];
+        if (a->method_sym != method_sym || a->trait_sym != trait_sym) continue;
+        for (size_t j = i + 1; ok && j < vm->nimpls; j++) {
+            const S0Impl *b = &vm->impls[j];
+            if (b->method_sym != method_sym || b->trait_sym != trait_sym) continue;
+            bool dis = false;
+            for (uint8_t k = 0; !dis && k < tm->nparams; k++) {
+                int p = tm->pos_tp[k];
+                if (p >= 0 && p < a->ntys && p < b->ntys) dis = s0_tests_disjoint(&vm->syms[a->tys[p]], &vm->syms[b->tys[p]]);
+            }
+            ok = dis;
+        }
+    }
+    if (!ok) {
+        s0_impl_withdraw(vm, method_sym);
+        return;
+    }
+    char src[16384];
+    size_t pos = 0;
+    int w = snprintf(src, sizeof(src), "(def %s (", mse->name);
+    if (w < 0 || (size_t)w >= sizeof(src)) { s0_impl_withdraw(vm, method_sym); return; }
+    pos = (size_t)w;
+    for (uint8_t a = 0; a < tm->nparams; a++) {
+        w = snprintf(src + pos, sizeof(src) - pos, "%s__xat_a%u", a ? " " : "", (unsigned)a);
+        if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, sizeof(src) - pos, ") (cond");
+    if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+    pos += (size_t)w;
+    unsigned arms = 0;
+    for (size_t i = 0; i < vm->nimpls; i++) {
+        const S0Impl *im = &vm->impls[i];
+        if (im->method_sym != method_sym || im->trait_sym != trait_sym) continue;
+        w = snprintf(src + pos, sizeof(src) - pos, " ((and");
+        if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+        pos += (size_t)w;
+        bool tested = true;
+        for (uint8_t k = 0; k < tm->nparams && tested; k++) {
+            int p = tm->pos_tp[k];
+            if (p < 0 || p >= im->ntys) continue;
+            char tbuf[256];
+            tested = s0_impl_pos_test(&vm->syms[im->tys[p]], k, tbuf, sizeof(tbuf));
+            if (!tested) break;
+            w = snprintf(src + pos, sizeof(src) - pos, " %s", tbuf);
+            if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+            pos += (size_t)w;
+        }
+        if (!tested) {
+            s0_impl_withdraw(vm, method_sym);
+            return;
+        }
+        w = snprintf(src + pos, sizeof(src) - pos, ") (%s", vm->syms[im->fn_sym].name);
+        if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+        pos += (size_t)w;
+        for (uint8_t a = 0; a < tm->nparams; a++) {
+            w = snprintf(src + pos, sizeof(src) - pos, " __xat_a%u", (unsigned)a);
+            if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+            pos += (size_t)w;
+        }
+        w = snprintf(src + pos, sizeof(src) - pos, "))");
+        if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+        pos += (size_t)w;
+        arms++;
+    }
+    if (arms == 0) return;
+    w = snprintf(src + pos, sizeof(src) - pos, " (t (error \"No trait impl of %s for these argument types\"))))\n",
+                 mse->name);
+    if (w < 0 || (size_t)w >= sizeof(src) - pos) { s0_impl_withdraw(vm, method_sym); return; }
+    pos += (size_t)w;
+    vm_run_source(vm, src, pos, NULL);
+    for (size_t i = 0; i < vm->nimpls; i++) {
+        if (vm->impls[i].method_sym == method_sym) vm->impls[i].dispatched = 1;
+    }
+}
+
+/* Evaluate `(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 ...) ...)`, the Wave-T11 parameterized
+   `(impl ((a Ord)) (Ord (list a)) (def cmp ...) ...)` and the Wave-T15 multi-parameter forms
+   `(impl (Convert i64 str) ...)` / `(impl (a) (Convert (pair a b) str) ...)`: every method becomes a global
+   lowered helper (the Wave-T9C `__xat_impl_<trait>_<type>_<method>` contract for one target position, the
+   injective `s0_impl_fn_sym_n` encoding for several), `(:type Name T)` entries are validated and skipped, and the
+   bare method name gets a type-dispatching forwarder when the VM can test the impl types at runtime. */
 static void s0_eval_impl_decl(VM *vm, Val args) {
     SpecialSyms *ss = &vm->sp_syms;
     if (!is_pair(args) || !s0_proper_list_p(args)) {
@@ -9151,12 +9596,9 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
     }
     Val hdr = as_pair(args)->car;
     Val body = as_pair(args)->cdr;
-    /* A leading constraint list `((a Ord) ...)` (its first entry is itself a pair) precedes the header. */
-    if (is_pair(hdr) && is_pair(as_pair(hdr)->car)) {
+    /* A leading impl variable list `((a Ord) b ...)` precedes the trait application (Wave-T15 shared rule). */
+    if (s0_pimpl_form_p(vm, args)) {
         s0_validate_tparams(vm, hdr, "impl", true);
-        if (!is_pair(body)) {
-            vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
-        }
         hdr = as_pair(body)->car;
         body = as_pair(body)->cdr;
     }
@@ -9164,22 +9606,35 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
         vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
     }
     Val trait = as_pair(hdr)->car;
-    Val type0 = as_pair(as_pair(hdr)->cdr)->car;
-    Val type = is_pair(type0) ? as_pair(type0)->car : type0;
-    if (!is_sym(trait) || is_nil(trait) || sym_id(trait) == ss->t ||
-        !is_sym(type) || is_nil(type) || sym_id(type) == ss->t) {
+    if (!is_sym(trait) || is_nil(trait) || sym_id(trait) == ss->t) {
         vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
     }
-    Val extra = as_pair(as_pair(hdr)->cdr)->cdr;
-    if (is_pair(extra)) {
-        s0_validate_tparams(vm, extra, "impl", true);
+    uint32_t tys[S0_MAX_TUPLE];
+    uint8_t ntys = 0;
+    size_t ntargets = 0;
+    for (Val tl = as_pair(hdr)->cdr; is_pair(tl); tl = as_pair(tl)->cdr, ntargets++) {
+        Val t0 = as_pair(tl)->car;
+        Val t1 = is_pair(t0) ? as_pair(t0)->car : t0;
+        if (!is_sym(t1) || is_nil(t1) || sym_id(t1) == ss->t || s0_kw_sym_p(vm, t1)) {
+            vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
+        }
+        if (ntys < S0_MAX_TUPLE) tys[ntys++] = sym_id(t1);
     }
+    if (ntargets > S0_MAX_TUPLE) {
+        vm_errorf(vm, "Malformed impl header: more than %d target types", S0_MAX_TUPLE);
+    }
+    bool multi = ntys > 1;
 
     size_t rsave = vm->root_top;
     root_push(vm, args);
     Val ms = body;
     while (is_pair(ms)) {
         Val m = as_pair(ms)->car;
+        if (is_pair(m) && s0_type_kw_sym_p(vm, as_pair(m)->car)) {
+            s0_validate_assoc_bind(vm, m);
+            ms = as_pair(ms)->cdr;
+            continue;
+        }
         if (!is_pair(m) || !is_sym(as_pair(m)->car) || !s0_proper_list_p(m)) {
             vm->root_top = rsave;
             vm_errorf(vm, "Malformed impl method: expects (def name (params) body...)");
@@ -9200,7 +9655,10 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
             vm->root_top = rsave;
             vm_errorf(vm, "Malformed impl method name");
         }
-        uint32_t fn_sym = s0_impl_fn_sym(vm, sym_id(trait), sym_id(type), sym_id(mname));
+        uint32_t type_sym = tys[0];
+        uint32_t fn_sym = multi ? s0_impl_fn_sym_n(vm, sym_id(trait), tys, ntys, sym_id(mname), &type_sym)
+                                : s0_impl_fn_sym(vm, sym_id(trait), tys[0], sym_id(mname));
+        s0_impl_chk_owner(vm, fn_sym, sym_id(trait), type_sym, sym_id(mname));
         int nparams = s0_impl_param_count(vm, as_pair(as_pair(mrest)->cdr)->car);
 
         /* Rebuild the method as a top-level def of its lowered name, keeping any generic header tail,
@@ -9216,8 +9674,12 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
         vm_eval_top(vm, lowered);
         vm->root_top = msave;
 
-        s0_impl_record(vm, sym_id(trait), sym_id(type), sym_id(mname), fn_sym, nparams);
-        if (nparams > 0) s0_impl_emit_dispatcher(vm, sym_id(mname));
+        s0_impl_record(vm, sym_id(trait), type_sym, sym_id(mname), fn_sym, nparams, tys, ntys);
+        if (multi) {
+            s0_impl_emit_dispatcher_n(vm, sym_id(trait), sym_id(mname));
+        } else if (nparams > 0) {
+            s0_impl_emit_dispatcher(vm, sym_id(mname));
+        }
         ms = as_pair(ms)->cdr;
     }
     vm->root_top = rsave;
@@ -9531,6 +9993,8 @@ static void vm_destroy(VM *vm) {
     free(vm->builtin_names);
     free(vm->macros);
     free(vm->impls);
+    for (size_t i = 0; i < vm->ntraits; i++) free(vm->traits[i].methods);
+    free(vm->traits);
     free(vm->expand_lex);
     for (size_t i = 0; i < vm->npair_slabs; i++) free(vm->pair_slabs[i]);
     free(vm->pair_slabs);
@@ -11917,7 +12381,8 @@ static int run_self_test(bool gc_stress) {
             { "(trait T9CBad (1 ()))", "Malformed trait method name" },
             { "(impl)", "Malformed impl declaration" },
             { "(impl (T9COnly))", "Malformed impl header" },
-            { "(impl (T9CT i64) (foo 1))", "Malformed impl method" },
+            { "(impl (T9CT i64) (foo 1))", "Malformed impl header" },
+            { "(impl (T9CT i64) (:foo 1))", "Malformed impl method" },
             { "(impl (T9CT i64) (def m))", "Malformed impl method" },
             { "(def (t9c-f (a)) ((x a)) x)", "requires at least one trait constraint" },
             { "(def (t9c-f (a !io)) ((x a)) x)", "Invalid trait constraint !io in def" },
@@ -11941,6 +12406,77 @@ static int run_self_test(bool gc_stress) {
             }
             vm_trap_pop(&tvm4, &ttf4);
             vm_destroy(&tvm4);
+        }
+        /* Wave-T15: multi-parameter traits, `:where` tails and associated types (docs/WAVE-T15-DESIGN.md
+           Section 6.4). The mangling contract is frozen for a one-position impl (Wave-T9C folding, unchanged), a
+           two-position impl and a parameterized impl (injective length-prefixed components), an impl defining both
+           `m-fast` and `m_fast` keeps two helpers, argument-determined calls go through a forwarder, and a later
+           impl whose runtime tests are not disjoint withdraws it. */
+        {
+            static const char *const t15_src =
+                "(trait (T15Ord a) (t15cmp ((x a) (y a)) -> i64))\n"
+                "(impl (T15Ord i64) (def t15cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
+                "(trait (T15Conv a b) (t15conv ((x a)) -> b))\n"
+                "(impl (T15Conv i64 str) (def t15conv ((x i64)) -> str \"s\"))\n"
+                "(trait (T15Show a) (:type T15Elem) (t15shw ((v a)) -> str))\n"
+                "(impl (a) (T15Conv (list a) str) (:type T15Unused a) (def t15conv ((x (list a))) -> str \"l\"))\n"
+                "(trait (T15Speed a b) (m-fast ((x a) (y b)) -> i64) (m_fast ((x a) (y b)) -> i64))\n"
+                "(impl (T15Speed i64 str) (def m-fast ((x i64) (y str)) -> i64 1) (def m_fast ((x i64) (y str)) -> i64 2))\n"
+                "(impl (T15Speed str i64) (def m-fast ((x str) (y i64)) -> i64 3) (def m_fast ((x str) (y i64)) -> i64 4))\n"
+                "(def (t15-g a b :where (T15Conv a b) (= (T15Elem a) i64)) ((x a)) -> a x)\n"
+                "(list (__xat_impl_t15ord_i64_t15cmp 5 2)\n"
+                "      (__xat_impl_7xt15conv__3xi64__3xstr__7xt15conv 1)\n"
+                "      (__xat_impl_7xt15conv__4xlist__3xstr__7xt15conv (list 1))\n"
+                "      (__xat_impl_8xt15speed__3xi64__3xstr__8xm_2dfast 1 \"a\")\n"
+                "      (__xat_impl_8xt15speed__3xi64__3xstr__8xm_5ffast 1 \"a\")\n"
+                "      (m-fast \"b\" 1) (m_fast 1 \"b\") (t15-g 9))\n";
+            VM tvm5;
+            vm_init(&tvm5, gc_stress);
+            Val r15 = vm_run_source(&tvm5, t15_src, strlen(t15_src), NULL);
+            Val f15 = format_sexp_val(&tvm5, r15);
+            if (strcmp(((ObjStr *)as_obj(f15))->data, "(3 \"s\" \"l\" 1 2 3 2 9)") != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T15 multi-parameter trait block FAILED: %s\n",
+                        ((ObjStr *)as_obj(f15))->data);
+                ok3 = false;
+            }
+            vm_destroy(&tvm5);
+        }
+        static const struct { const char *src; const char *want; } t15_rej[] = {
+            { "(def (t15-f a :where) ((x a)) x)", "Type error: :where needs at least one constraint" },
+            { "(def (t15-f a :foo) ((x a)) x)", "Type error: keyword :foo is not a type parameter" },
+            { "(def (t15-f a :where 5) ((x a)) x)", "Malformed :where constraint" },
+            { "(trait (T15W a :where (Show a)) (bm ((x a)) -> i64))", "is not a type parameter of a trait" },
+            { "(trait (T15B a) (:type))", "Malformed associated type declaration" },
+            { "(trait (T15B a) (:type 5))", "Malformed associated type declaration" },
+            { "(impl (T15B i64) (:type E))", "Malformed associated type binding" },
+            { "(impl (T15B i64) (:type E i64 str))", "Malformed associated type binding" },
+            { "(trait (T15B a b) (m-x ((v a) (w b)) -> i64) (m_x ((v a) (w b)) -> i64))\n"
+              "(impl (T15B i64 i64) (def m-x ((v i64) (w i64)) -> i64 1) (def m-x ((v i64) (w i64)) -> i64 2))\n"
+              "(impl (T15B i64 i64) (def m_x ((v i64) (w i64)) -> i64 3))\n"
+              "(trait (T15C a) (m-y ((v a)) -> i64) (m_y ((v a)) -> i64))\n"
+              "(impl (T15C i64) (def m-y ((v i64)) -> i64 1) (def m_y ((v i64)) -> i64 2))",
+              "is already owned by another impl method" },
+            { "(trait (T15P a b) (t15pp ((x a) (y b)) -> i64))\n"
+              "(impl (T15P i64 str) (def t15pp ((x i64) (y str)) -> i64 1))\n"
+              "(impl (T15P int str) (def t15pp ((x int) (y str)) -> i64 2))\n"
+              "(t15pp 1 \"a\")", "t15pp" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t15_rej) / sizeof(t15_rej[0]); ti++) {
+            VM tvm6;
+            vm_init(&tvm6, gc_stress);
+            TrapFrame ttf6;
+            vm_trap_push(&tvm6, &ttf6);
+            if (setjmp(ttf6.env) == 0) {
+                vm_run_source(&tvm6, t15_rej[ti].src, strlen(t15_rej[ti].src), NULL);
+                fprintf(stderr, "[stage0_vm --self-test] T15 expected error for: %s\n", t15_rej[ti].src);
+                ok3 = false;
+            } else if (!strstr(tvm6.err_msg, t15_rej[ti].want)) {
+                fprintf(stderr, "[stage0_vm --self-test] T15 msg mismatch for %s: got '%s', want '%s'\n",
+                        t15_rej[ti].src, tvm6.err_msg, t15_rej[ti].want);
+                ok3 = false;
+            }
+            vm_trap_pop(&tvm6, &ttf6);
+            vm_destroy(&tvm6);
         }
         /* Wave-T9C: a user macro or def named `trait`/`impl` keeps its own meaning, exactly as for `type`. */
         {

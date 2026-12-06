@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: cannot determine type parameter b of trait convert at call to convert; annotate the expected result type

@@ -271,7 +271,8 @@
       (xal-st-sigs-cache)
       (xal-st-sigs-unique)
       (xal-st-sigs-effects)
-      (xal-run-self-test-t14-tgen)))
+      (xal-run-self-test-t14-tgen)
+      (xal-run-self-test-t15)))
 
 ;;; Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
 (def xal-run-self-test-xif ()
@@ -1345,10 +1346,18 @@
                 "(__xa_tgen_none \"m/sort\" \"\")"
                 "(__XA_TGEN_RETRY)"))
          (inst "xfn:m/sort__xat_i64")
-         (o1 (xal-st-dup-obj "o11111111_" (list inst "xfn:m/a") (put (map) "m/sort__xat_i64" 1)))
-         (o2 (xal-st-dup-obj "o22222222_" (list inst "xfn:m/b") (put (map) "m/sort__xat_i64" 1)))
+         (gid (put (put (map) "m/sort__xat_i64" 1) "__xat_gid:m/sort__xat_i64" 77))
+         (o1 (xal-st-dup-obj "o11111111_" (list inst "xfn:m/a") gid))
+         (o2 (xal-st-dup-obj "o22222222_" (list inst "xfn:m/b") gid))
          (o3 (xal-st-dup-obj "o33333333_" (list inst) (map)))
-         (o4 (xal-st-dup-obj "o44444444_" (list "xfn:m/a") (map))))
+         (o4 (xal-st-dup-obj "o44444444_" (list "xfn:m/a") (map)))
+         ;; Wave-T15 (Section 3.6): a differing or missing generated-body identity is a link error, never a fold,
+         ;; for a function symbol and for a closure symbol alike.
+         (o5 (xal-st-dup-obj "o55555555_" (list inst) (put gid "__xat_gid:m/sort__xat_i64" 78)))
+         (o6 (xal-st-dup-obj "o66666666_" (list inst) (put (map) "m/sort__xat_i64" 1)))
+         (clo "xclo:m/sort__xat_str")
+         (o7 (xal-st-dup-obj "o77777777_" (list clo) (put (map) "__xat_gid:m/sort__xat_str" 5)))
+         (o8 (xal-st-dup-obj "o88888888_" (list clo) (put (map) "__xat_gid:m/sort__xat_str" 6))))
     (cond
       ((not (and (xal-xif-valid-meta-p rec-ok) (xal-xif-valid-meta-p rec-caps) (xal-xif-valid-meta-p none-ok)
                  (xal-xif-valid-meta-p "(__xa_tgen_retry)")))
@@ -1363,6 +1372,12 @@
        "Self-test failed: template instances with different exports were folded")
       ((not (xal-st-has-p (xal-check-dup-syms (list (cons 0 o1) (cons 1 o4))) "is defined by both units"))
        "Self-test failed: an ordinary symbol defined by two units was accepted")
+      ((not (xal-st-has-p (xal-check-dup-syms (list (cons 0 o1) (cons 1 o5))) "differs between"))
+       "Self-test failed: generated instances with different body identities were folded (t15c_comdat_assoc_mismatch_rej)")
+      ((not (xal-st-has-p (xal-check-dup-syms (list (cons 0 o1) (cons 1 o6))) "differs between"))
+       "Self-test failed: a generated instance without a body identity was folded")
+      ((not (xal-st-has-p (xal-check-dup-syms (list (cons 0 o7) (cons 1 o8))) "differs between"))
+       "Self-test failed: generated closures with different body identities were folded (t15c_comdat_closure_mismatch_rej)")
       ((not (and (xal-comdat-sym-p inst) (xal-comdat-sym-p "xclo:m/sort__xat_str")
                  (not (xal-comdat-sym-p "xfn:m/sort")) (not (xal-comdat-sym-p "xa_top_x__xat_i64"))))
        "Self-test failed: COMDAT symbol classification")
