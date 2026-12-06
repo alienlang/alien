@@ -715,11 +715,22 @@
        (cons x (cdr xs)))
       (t (cons (car xs) (insert-bind-sorted x (cdr xs))))))
 
-  ;; Return sorted copy of EventBind list.
+  ;; Return sorted copy of EventBind list without its handler-0 entries: am_rt_mk_vnode drops those, so they never
+  ;; reach the snapshot or emit OP_BIND_EVENT.
   (def- sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (insert-bind-sorted (car xs) (sort-binds (cdr xs)))))
+    (cond
+      ((null xs) nil)
+      ((= (ui/eventbind-handler-id (car xs)) 0) (sort-binds (cdr xs)))
+      ((null (cdr xs)) xs)
+      (t (insert-bind-sorted (car xs) (sort-binds (cdr xs))))))
+
+  ;; The comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits (am_rt_mk_vnode stores -1 and
+  ;; 4294967295 as one i32), so respelling one never emits a SET_PROP_I32; every other prop compares as is.
+  (def- prop-i32-bits ((pid i64) (v i64)) -> i64
+    (if (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA)) (= pid (p/AM-PROP-BORDER-RGBA))
+            (= pid (p/AM-PROP-FIELD-ID)))
+      (cod/u32-bits v)
+      v))
 
   ;; Diff two sorted PropI32 lists in ascending prop-id order (never unsetting TEXT_REV on TEXT_FIELD).
   (def- diff-props-i32 ((nid i64) (is-tf bool) (old (list ui/PropI32)) (cur (list ui/PropI32))
@@ -743,7 +754,7 @@
               (cpid (ui/propi32-prop-id c)))
          (cond
            ((= opid cpid)
-            (let ((nacc (if (= (ui/propi32-val o) (ui/propi32-val c))
+            (let ((nacc (if (= (prop-i32-bits cpid (ui/propi32-val o)) (prop-i32-bits cpid (ui/propi32-val c)))
                           acc
                           (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))
               (diff-props-i32 nid is-tf (cdr old) (cdr cur) nacc)))
