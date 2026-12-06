@@ -1535,6 +1535,49 @@
     (and fn (fx= (xa-air-opt-st-count-op fn "call") calls)
          (or (fx= calls 1) (car (xa-air-verify-mod (cdr r)))))))
 
+;; Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+;; into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+(def- xa-air-opt-st-ffi-cap-isolated-p ()
+  (let* ((src (cat "(air-module t (attrs)
+"
+                   "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))
+"
+                   "      (ret r)))
+"
+                   "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r)))
+"
+                   "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r))))
+"))
+         (p (xa-air-parse-str src))
+         (m (if (xa-air-err-p p) nil (xa-air-opt-h-inline-mod (cdr p))))
+         (fp (if (null m) nil (xa-air-opt-st-find-fn m "pure_caller")))
+         (ff (if (null m) nil (xa-air-opt-st-find-fn m "ffi_caller"))))
+    (and fp ff (fx= (xa-air-opt-st-count-op fp "call") 1)
+         (fx= (xa-air-opt-st-count-op ff "call") 0)
+         (fx= (xa-air-opt-st-count-op ff "call.rt") 1))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -1542,6 +1585,19 @@
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "" 1) "ffi-guards-clean-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.ge" "" 1) "ffi-guards-nonnegative")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_sandbox_tick))" 2) "ffi-guard-call-diamond")
+        ;; Pure `b1` predicates (`l.gt x 0`) survive whitelisted calls; raw `i64` `l.tc.load:sandbox` is
+        ;; deliberately cleared across call barriers to uphold AIR MIR rule R1 (loads=2).
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_ffi_find_json_special) x x x)" 2) "ffi-guard-leaf-rt-call-diamond")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.load:var:0:i64:p") "gvn-mem-l-load")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.loadx:var:0:i64:p") "gvn-mem-l-loadx")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.tc.load:sandbox") "gvn-mem-tc-load")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.gt:i0:wp")) "gvn-pure-l-gt")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.and:7:wp")) "gvn-pure-l-and")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.load.imm:data:0:val:cst")) "gvn-pure-l-load-imm")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-cap-isolated-p) "ffi-inline-cap-isolated")
+        (xa-air-opt-st-check (xa-air-opt-h-inline-leaf-rt-p "rt_ffi_find_json_special") "h-inline-leaf-rt-ffi")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_sandbox_tick")) "h-inline-leaf-rt-not-tick")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_b_char_code_at")) "h-inline-leaf-rt-not-non-ffi")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 2) "ffi-guard-store-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2)
           "ffi-guard-tc-store-diamond")
