@@ -304,6 +304,7 @@
     (xa-ws4-data-u64-is v1 8 202050057 269422093 "unrelocated __data bytes 8..15 must be preserved")
     (xa-ws4-data-u64-is v1 16 4 0 "dreloc at 16 must store its addend 4")
     (xa-ws4-test-subsections)
+    (xa-ws4-test-unaligned-text)
     "drelocs_ok"))
 
 ;; Verify MH_SUBSECTIONS_VIA_SYMBOLS atom partitioning, N_ALT_ENTRY on intra-function labels,
@@ -337,6 +338,48 @@
     (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 54)) 0) "subsections: _fn_live must be primary atom (n_desc == 0)")
     (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 70)) 0) "subsections: _fn_helper must be primary atom (n_desc == 0)")
     (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 86)) 0) "subsections: _fn_dead must be primary atom (n_desc == 0)")
+    t))
+
+;; Verify fail-closed MH_SUBSECTIONS_VIA_SYMBOLS handling when any text symbol or __text size is not 4-byte aligned,
+;; and verify BC.cond (bit 4 set) merges atoms across its target (Stage-0 runnable).
+(def xa-ws4-test-unaligned-text ()
+  (let* (;; 1. Exact reproducer: NOP, NOP, NOP, RET, RET with globals at 0, 6, 8, 12, 16.
+         ;; Unaligned offset 6 must fail closed: only offset 0 is primary, 6/8/12/16 are all N_ALT_ENTRY, 0 BRANCH26.
+         (code1 (list 31 32 3 213 31 32 3 213 31 32 3 213 192 3 95 214 192 3 95 214))
+         (globs1 (list (xa-obj-mk-sym "g0" 'text 0 4 'func)
+                       (xa-obj-mk-sym "g6" 'text 6 2 'func)
+                       (xa-obj-mk-sym "g8" 'text 8 4 'func)
+                       (xa-obj-mk-sym "g12" 'text 12 4 'func)
+                       (xa-obj-mk-sym "g16" 'text 16 4 'func)))
+         (b1 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code1 nil 0 nil nil nil globs1 nil))
+         (v1 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b1) nil))
+         (s1 (xa-ws4-u32 v1 376))
+         ;; 2. Unaligned __text length (5 bytes: RET + 1 trailing byte) with globals at 0 and 4.
+         (code2 (list 192 3 95 214 0))
+         (globs2 (list (xa-obj-mk-sym "u0" 'text 0 4 'func)
+                       (xa-obj-mk-sym "u4" 'text 4 1 'func)))
+         (b2 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code2 nil 0 nil nil nil globs2 nil))
+         (v2 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b2) nil))
+         (s2 (xa-ws4-u32 v2 376))
+         ;; 3. BC.eq +8 (0x54000050), RET, RET with globals at 0 and 8: BC.cond must merge offset 8 into root 0.
+         (code3 (list 80 0 0 84 192 3 95 214 192 3 95 214))
+         (globs3 (list (xa-obj-mk-sym "bc0" 'text 0 8 'func)
+                       (xa-obj-mk-sym "bc8" 'text 8 4 'func)))
+         (b3 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code3 nil 0 nil nil nil globs3 nil))
+         (v3 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b3) nil))
+         (s3 (xa-ws4-u32 v3 376)))
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 164) 0) "unaligned sym: must emit 0 BRANCH26 relocs")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 380) 5) "unaligned sym: expected 5 symbols")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 6)) 0) "unaligned sym: offset 0 must be primary (n_desc == 0)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 22)) 512) "unaligned sym: offset 6 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 38)) 512) "unaligned sym: offset 8 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 54)) 512) "unaligned sym: offset 12 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 70)) 512) "unaligned sym: offset 16 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v2 164) 0) "unaligned text_sz: must emit 0 BRANCH26 relocs")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v2 (fx+ s2 6)) 0) "unaligned text_sz: offset 0 must be primary")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v2 (fx+ s2 22)) 512) "unaligned text_sz: offset 4 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v3 (fx+ s3 6)) 0) "bc.cond: offset 0 must be primary")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v3 (fx+ s3 22)) 512) "bc.cond: target at offset 8 must be merged as N_ALT_ENTRY")
     t))
 
 ;; Test AArch64 call.ext & call.ext.raw lowering (Darwin variadic stack vs Linux regs, 0B alloc when argc==nfixed,

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 74 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -562,7 +562,7 @@ function xaMachoDecodePcrel(w, pos) {
   if (((op6 === 335544320n) || (op6 === 2483027968n))) {
     const tgt = al_wrap((pos + al_wrap((xaMachoSext((w & 67108863n), 33554432n, 67108864n) * 4n))));
     return cons(sym("b26"), cons(tgt, al_bool((op6 === 2483027968n))));
-  } else if ((((w & 4278190096n) === 1409286144n) ||
+  } else if ((((w & 4278190080n) === 1409286144n) ||
     ((w & 2113929216n) === 872415232n) ||
     ((w & 989855744n) === 402653184n))) {
     return cons(
@@ -681,10 +681,28 @@ function xaMachoResolveB26(b26s, roots, c2r, offSym, patchesAcc, relsAcc) {
   }
 }
 
-/** Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates. */
+/** Return true if any text-section symbol definition has a non-4-byte-aligned offset. */
+function xaMachoHasUnalignedTextP(defs) {
+  if ((defs === null)) {
+    return null;
+  } else if ((al_eq(xaObjSymSec(head(defs)), sym("text")) && (!((xaObjSymOff(head(defs)) & 3n) === 0n)))) {
+    return true;
+  } else {
+    return xaMachoHasUnalignedTextP(tail(defs));
+  }
+}
+
+/**
+ * Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+ * Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
+ */
 function xaMachoAnalyzeText(textStr, textSz, locals, globals, trelocs) {
   if ((textSz <= 0n)) {
     return [null, new Map(), new Map(), null];
+  } else if (((!((textSz & 3n) === 0n)) ||
+    al_truthy(xaMachoHasUnalignedTextP(locals)) ||
+    al_truthy(xaMachoHasUnalignedTextP(globals)))) {
+    return [[0n], mapPut(new Map(), 0n, true), new Map(), null];
   } else {
     const c0 = xaMachoCollectTextCands(locals, textSz, xaMachoCollectTextCands(globals, textSz, [0n]));
     const cands = xaMachoSortIntsAsc(c0);

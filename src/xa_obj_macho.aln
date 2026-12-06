@@ -337,7 +337,7 @@
       ((or (fx= op6 335544320) (fx= op6 2483027968))
        (let ((tgt (fx+ pos (fx* (xa-macho-sext (fxand w 67108863) 33554432 67108864) 4))))
          (cons 'b26 (cons tgt (fx= op6 2483027968)))))
-      ((or (fx= (fxand w 4278190096) 1409286144)
+      ((or (fx= (fxand w 4278190080) 1409286144)
            (fx= (fxand w 2113929216) 872415232)
            (fx= (fxand w 989855744) 402653184))
        (cons 'fix (fx+ pos (fx* (xa-macho-sext (fxand (fxshr w 5) 524287) 262144 524288) 4))))
@@ -430,21 +430,36 @@
             (cons (cons pos w0) patches-acc)
             (cons (cons pos (xa-macho-reloc-word1 sidx 1 2 1 2)) rels-acc)))))))
 
+;; Return true if any text-section symbol definition has a non-4-byte-aligned offset.
+(def xa-macho-has-unaligned-text-p (defs)
+  (cond
+    ((null defs) nil)
+    ((and (eq (xa-obj-sym-sec (car defs)) 'text)
+          (not (fx= (fxand (xa-obj-sym-off (car defs)) 3) 0)))
+     t)
+    (t (xa-macho-has-unaligned-text-p (cdr defs)))))
+
 ;; Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+;; Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 (def xa-macho-analyze-text (text-str text-sz locals globals trelocs)
-  (if (fx<= text-sz 0)
-    (list nil (map) (map) nil)
-    (let* ((c0 (xa-macho-collect-text-cands locals text-sz
-                 (xa-macho-collect-text-cands globals text-sz (list 0))))
-           (cands (xa-macho-sort-ints-asc c0))
-           (cand-set (xa-macho-make-int-set cands (map)))
-           (trel-set (xa-macho-treloc-pos-set trelocs (map)))
-           (c-next (if (pairp (cdr cands)) (cadr cands) text-sz))
-           (scan (xa-macho-scan-text text-str 0 text-sz (cdr cands) 0 c-next trel-set cand-set 0 nil nil))
-           (spans (xa-macho-sort-spans-asc (car scan)))
-           (b26s (cdr scan))
-           (sw (xa-macho-sweep-roots cands spans -1 0 nil (map) (map))))
-      (list (nth 0 sw) (nth 1 sw) (nth 2 sw) b26s))))
+  (cond
+    ((fx<= text-sz 0) (list nil (map) (map) nil))
+    ((or (not (fx= (fxand text-sz 3) 0))
+         (xa-macho-has-unaligned-text-p locals)
+         (xa-macho-has-unaligned-text-p globals))
+     (list (list 0) (put (map) 0 t) (map) nil))
+    (t
+     (let* ((c0 (xa-macho-collect-text-cands locals text-sz
+                  (xa-macho-collect-text-cands globals text-sz (list 0))))
+            (cands (xa-macho-sort-ints-asc c0))
+            (cand-set (xa-macho-make-int-set cands (map)))
+            (trel-set (xa-macho-treloc-pos-set trelocs (map)))
+            (c-next (if (pairp (cdr cands)) (cadr cands) text-sz))
+            (scan (xa-macho-scan-text text-str 0 text-sz (cdr cands) 0 c-next trel-set cand-set 0 nil nil))
+            (spans (xa-macho-sort-spans-asc (car scan)))
+            (b26s (cdr scan))
+            (sw (xa-macho-sweep-roots cands spans -1 0 nil (map) (map))))
+       (list (nth 0 sw) (nth 1 sw) (nth 2 sw) b26s)))))
 
 ;; Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
 (def xa-macho-pos-key (ord off)
