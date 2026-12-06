@@ -1497,6 +1497,8 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 1, 1, 0, 0]
     elif al_equal(op, "l.fma"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "l.fmsub"):
+        return ["l", "op", 3, 3, 0, 0]
     elif al_equal(op, "l.fcmp"):
         return ["l", "op", 2, 3, 0, 0]
     elif al_equal(op, "l.fence"):

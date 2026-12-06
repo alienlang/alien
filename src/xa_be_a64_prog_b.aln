@@ -686,7 +686,8 @@
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t))
+  (let* ((cmod0 (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+                  (xa-be-a64-cli-lse-p)))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -1458,22 +1459,28 @@
       (cons (list 'bcond "lo" fail-lbl))
       (cons (list 'lbl ok-lbl)))))
 
-;; Clear the TC's pending error and release-decrement the aggregate only on
-;; its 1 -> 0 transition. Use baseline Armv8 exclusives, not optional LSE.
-(def xa-be-a64-tramp-clear-err-onto (lib-p done retry acc)
+;; Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
+;; Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
+(def xa-be-a64-tramp-clear-err-onto (lib-p lse-p done retry acc)
   (if (not lib-p)
     (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17 acc)
-    (->> acc
-      (xa-be-a64-emit-load-off-onto 'x 16 28 70048 17)
-      (cons (list 'cbz 16 done))
-      (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17)
-      (cons '(adr-lbl 17 "rt_lib_err_active"))
-      (cons (list 'lbl retry))
-      (cons '(ldaxr-x 16 17))
-      (cons '(sub-i 16 16 1))
-      (cons '(stlxr-x 9 16 17))
-      (cons (list 'cbnz 9 retry))
-      (cons (list 'lbl done)))))
+    (let ((a0 (->> acc
+                (xa-be-a64-emit-load-off-onto 'x 16 28 70048 17)
+                (cons (list 'cbz 16 done))
+                (xa-be-a64-emit-store-off-onto 'x 31 28 70048 17)
+                (cons '(adr-lbl 17 "rt_lib_err_active")))))
+      (if lse-p
+        (->> a0
+          (cons '(movn 16 0 0))
+          (cons '(ldaddal-x 16 31 17))
+          (cons (list 'lbl done)))
+        (->> a0
+          (cons (list 'lbl retry))
+          (cons '(ldaxr-x 16 17))
+          (cons '(sub-i 16 16 1))
+          (cons '(stlxr-x 9 16 17))
+          (cons (list 'cbnz 9 retry))
+          (cons (list 'lbl done)))))))
 
 ;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
 ;; Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
@@ -1516,7 +1523,7 @@
          ;; 3. Save reentrant TC state, clear ffi-last-err (keeping rt_lib_err_active balanced), increment ffi-depth
          (a7 (->> a6
                (xa-be-a64-tramp-save-tc-loop tc-specs base)
-               (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
+               (xa-be-a64-tramp-clear-err-onto lib-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)) (cat ".Ltramp_clre_" c-sym) (cat ".Ltramp_retre_" c-sym))
                (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                (cons (list 'add-i 16 16 1))
                (xa-be-a64-emit-store-off-onto 'x 16 28 70040 17)))
@@ -1579,7 +1586,7 @@
                 (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
                 (cons (list 'bl "rt_ffi_cleanup_unwind"))
                 (xa-be-a64-tramp-restore-tc-loop tc-specs base)
-                (xa-be-a64-tramp-clear-err-onto lib-p (cat ".Ltramp_clrx_" c-sym) (cat ".Ltramp_retrx_" c-sym))
+                (xa-be-a64-tramp-clear-err-onto lib-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)) (cat ".Ltramp_clrx_" c-sym) (cat ".Ltramp_retrx_" c-sym))
                 (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
                 (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
                 (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)

@@ -984,7 +984,10 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val) -> V
         if (nth(0, ver)).is_none() {
             panic!("{}", concat("acr-compile-a64: optional AIR verification failed: ", xa_be_a64_join_errs(nth(1, ver))));
         } else {
-            let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b);
+            let cmod0p = xa_be_a64_cmod_with_lse(
+                xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
+                xa_be_a64_cli_lse_p()
+            );
             let f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
             let ra_tgt = xa_air_ra_target_a64();
             let sv_m = xa_be_a64_compute_sv_lbls(user_lfuncs, fn_lbl_map);
@@ -1198,7 +1201,7 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
         true,
         true,
         o2_p,
-        xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None)
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td1, true, lib_p1, pfx, None, None), xa_be_a64_cli_lse_p())
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);

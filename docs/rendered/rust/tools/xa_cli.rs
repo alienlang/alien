@@ -1758,6 +1758,7 @@ pub fn xac_print_help() -> i64 {
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
     print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)");
+    print("  --a64-lse                 Enable ARMv8.1-A LSE atomics on Linux/Android AArch64 (auto-ON on Apple Silicon)");
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),");
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),");
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),");
@@ -2513,6 +2514,8 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_parse_args_loop(rest, map_put(opts, "no-actor-fastpath", true))
         } else if (a == "--target") {
             xac_take_target(rest, opts)
+        } else if (a == "--a64-lse") {
+            xac_parse_args_loop(rest, map_put(opts, "a64-lse", true))
         } else if ((a == "--bin") || (a == "--out-elf")) {
             xac_take_str(a, rest, opts, "bin")
         } else if (a == "--out-obj") {
@@ -4619,7 +4622,12 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         } else {
             vec!["--out-elf", bin_path]
         };
-        let tail_2 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
+        let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
+        let tail_2 = if (al_truthy(&(is_a64)) && al_truthy(&(opts.get("a64-lse")))) {
+            append(tail1, vec!["--", "--a64-lse"])
+        } else {
+            tail1
+        };
         let cmd = (if (al_truthy(&(opts.get("acr"))) && opts.get("acr-fastpath").is_none()) { {
             let coop = opts.get("acr-coop");
             let o2 = opts.get("o2");
@@ -5001,11 +5009,12 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     let r8 = (if al_truthy(&(opts.get("no-typecheck"))) { cons("--no-typecheck", r7) } else { (if al_truthy(&(opts.get("strict-types"))) { cons("--strict-types", r7) } else { r7 }) });
     let r9 = cons((if al_truthy(&(opts.get("no-shake"))) { "--no-shake" } else { "--shake" }), r8);
     let r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"));
+    let r10a = xac_push_opt_flag(r10, "--a64-lse", (!opts.get("a64-lse").is_none()));
     let man = opts.get("manifest");
     let r11 = if (!man.is_none()) {
-        xac_push_opt_kv(r10, "--aln-manifest", man)
+        xac_push_opt_kv(r10a, "--aln-manifest", man)
     } else {
-        xac_push_opt_kv(r10, "--file", opts.get("file"))
+        xac_push_opt_kv(r10a, "--file", opts.get("file"))
     };
     reverse(r11)
 }
@@ -14371,7 +14380,12 @@ pub fn xa_cli_main() -> i64 {
             } else {
                 xac_err(e)
             }
-        ), (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))), {
+        ), (opts00(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts00.get("args")))), {
+            let opts0 = if (opts00.get("a64-lse").is_none() && (xac_getenv("ALIEN_A64_LSE") == "1")) {
+                map_put(opts00, "a64-lse", true)
+            } else {
+                opts00
+            };
             let source_output_err = xac_source_output_conflict_err(opts0);
             let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if (al_truthy(&(opts0.get("native"))) &&
                 opts0.get("verify").is_none() &&

@@ -3547,7 +3547,7 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid stlxr operand at #", alStr(idx)), errs)
 			}
-		case alSym("add-r"), alSym("adds-r"), alSym("sub-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"):
+		case alSym("add-r"), alSym("adds-r"), alSym("sub-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(3, ins)))) {
@@ -3576,7 +3576,7 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid shifted cmp/tst operand at #", alStr(idx)), errs)
 			}
-		case alSym("msub"), alSym("madd"), alSym("fmadd-d"), alSym("fmadd-s"):
+		case alSym("msub"), alSym("madd"), alSym("fmadd-d"), alSym("fmadd-s"), alSym("fmsub-d"), alSym("fmsub-s"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(2, ins))) &&
 				alTruthy(xaBeA64ChkReg31P(nth(3, ins))) &&

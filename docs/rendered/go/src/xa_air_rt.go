@@ -1689,6 +1689,14 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 			[]any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))},
 			st,
 		)
+	} else if alEqual(kind, alSym("fmsub")) {
+		return xaAirRtEmit1(
+			"fms_",
+			extra,
+			"l.fmsub",
+			[]any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))},
+			st,
+		)
 	} else if alEqual(kind, alSym("s-byte-at")) {
 		return xaAirRtSByteAt(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
 	} else if alEqual(kind, alSym("s-load-u64")) {
@@ -2892,6 +2900,24 @@ func xaAirRtStepExprAlu(hd any, form any, kstk any, st any) any {
 	} else if alEqual(hd, "f32-fma") {
 		return xaAirRtEvalArgs(
 			alSym("fma"),
+			"f32",
+			[]any{nth(1, form), nth(2, form), nth(3, form)},
+			nil,
+			kstk,
+			st,
+		)
+	} else if alEqual(hd, "fmsub") {
+		return xaAirRtEvalArgs(
+			alSym("fmsub"),
+			"f64",
+			[]any{nth(1, form), nth(2, form), nth(3, form)},
+			nil,
+			kstk,
+			st,
+		)
+	} else if alEqual(hd, "f32-fmsub") {
+		return xaAirRtEvalArgs(
+			alSym("fmsub"),
 			"f32",
 			[]any{nth(1, form), nth(2, form), nth(3, form)},
 			nil,

@@ -21454,7 +21454,7 @@ export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outOb
       : true
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const mtOpts = xaMtOptsMk(td, true, libP, pfx, minos, sdk);
+  const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
   const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
@@ -21579,6 +21579,8 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(rest, mapPut(opts, "contracts", true));
     } else if (al_equal(a, "--eval-host")) {
       return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
+    } else if (al_equal(a, "--a64-lse")) {
+      return xaObjCliParse(rest, mapPut(opts, "a64-lse", true));
     } else if (al_equal(a, "--file")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {

@@ -1392,6 +1392,42 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     } else if __xar_case_k == sym("str-rq") {
         xa_be_a64_ldst_reg_word(1017145344, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("casal-x") {
+        xa_be_a64_dproc2_word(3370187776, a2, a3, a1)
+    } else if __xar_case_k == sym("casal-w") {
+        xa_be_a64_dproc2_word(2296445952, a2, a3, a1)
+    } else if __xar_case_k == sym("casal-h") {
+        xa_be_a64_dproc2_word(1222704128, a2, a3, a1)
+    } else if __xar_case_k == sym("casal-b") {
+        xa_be_a64_dproc2_word(148962304, a2, a3, a1)
+    } else if __xar_case_k == sym("ldaddal-x") {
+        xa_be_a64_dproc2_word(4175429632, a2, a3, a1)
+    } else if __xar_case_k == sym("ldaddal-w") {
+        xa_be_a64_dproc2_word(3101687808, a2, a3, a1)
+    } else if __xar_case_k == sym("ldaddal-h") {
+        xa_be_a64_dproc2_word(2027945984, a2, a3, a1)
+    } else if __xar_case_k == sym("ldaddal-b") {
+        xa_be_a64_dproc2_word(954204160, a2, a3, a1)
+    } else if __xar_case_k == sym("swpal-x") {
+        xa_be_a64_dproc2_word(4175462400, a2, a3, a1)
+    } else if __xar_case_k == sym("swpal-w") {
+        xa_be_a64_dproc2_word(3101720576, a2, a3, a1)
+    } else if __xar_case_k == sym("swpal-h") {
+        xa_be_a64_dproc2_word(2027978752, a2, a3, a1)
+    } else if __xar_case_k == sym("swpal-b") {
+        xa_be_a64_dproc2_word(954236928, a2, a3, a1)
+    } else if __xar_case_k == sym("ldsetal-x") {
+        xa_be_a64_dproc2_word(4175441920, a2, a3, a1)
+    } else if __xar_case_k == sym("ldsetal-w") {
+        xa_be_a64_dproc2_word(3101700096, a2, a3, a1)
+    } else if __xar_case_k == sym("ldclral-x") {
+        xa_be_a64_dproc2_word(4175433728, a2, a3, a1)
+    } else if __xar_case_k == sym("ldclral-w") {
+        xa_be_a64_dproc2_word(3101691904, a2, a3, a1)
+    } else if __xar_case_k == sym("fmsub-d") {
+        xa_be_a64_dproc3_word(524320768, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("fmsub-s") {
+        xa_be_a64_dproc3_word(520126464, a1, a2, a3, a4)
     } else {
         panic!("{}", concat("Unknown AArch64 opcode: ", op.to_string()));
     }

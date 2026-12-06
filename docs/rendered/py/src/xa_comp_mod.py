@@ -18823,7 +18823,7 @@ def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx,
         else True
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
-    mt_opts = xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk)
+    mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p())
     cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
@@ -18950,6 +18950,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
         elif al_equal(a, "--eval-host"):
             return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
+        elif al_equal(a, "--a64-lse"):
+            return xa_obj_cli_parse(rest, map_put(opts, "a64-lse", True))
         elif al_equal(a, "--file"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "file", head(rest)))
         elif al_equal(a, "--aln-manifest"):
