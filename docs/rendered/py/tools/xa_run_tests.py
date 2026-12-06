@@ -2360,7 +2360,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/vision/vision_alien.aln",
         "bench/vision/run.aln",
         "bench/pathfind/driver.aln",
-        "bench/pathfind/run.aln"
+        "bench/pathfind/run.aln",
+        "bench/cas/run.aln",
+        "bench/cas/bench_cas.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2566,7 +2568,11 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_vision_hostile_test.aln",
         "tests/exp_vision_oracle_test.aln",
         "tests/exp_pathfind_test.aln",
-        "tests/exp_pathfind_hostile_test.aln"
+        "tests/exp_pathfind_hostile_test.aln",
+        "tests/exp_cas_test.aln",
+        "tests/exp_cas_hostile_test.aln",
+        "tests/exp_cas_oracle_test.aln",
+        "tests/exp_cas_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2721,7 +2727,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None),
         xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), env_s, wd, None),
         xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["vision"]), env_s, wd, None),
-        xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), env_s, wd, None)
+        xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), env_s, wd, None),
+        xrt_cmd_job("exp-cas-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cas"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

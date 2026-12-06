@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -203,12 +203,41 @@ def xa_acr_p_val_dsts_p(dsts):
 def xa_acr_p_val_rets_p(rets):
     return ((xa_acr_p_val_type_p(head(rets)) if (tail(rets) is None) else None) if pairp(rets) else None)
 
-# Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
-# a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
-# rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+# Runtime capabilities required by hook triple hk under a module `--caps` allowlist: TCP/TCP6/UDP hooks
+# perform socket I/O and require `net` in addition to the stub's declared `!io` / `!fs-ro` capabilities.
+# local
+def xa_acr_p_hook_mod_caps(hk):
+    rt = nth(0, hk)
+    sc = nth(1, hk)
+    if al_equal(rt, "rt_acr_tcp_sendfile"):
+        return ["io", "net", "fs-ro"]
+    elif (al_truthy(xa_acr_p_starts_with_p(rt, "rt_acr_tcp")) or
+        al_truthy(xa_acr_p_starts_with_p(rt, "rt_acr_udp"))):
+        return ["io", "net"]
+    elif pairp(sc):
+        return sc
+    else:
+        return [sc]
+
+# First capability in cs not permitted by `--caps` allowlist allowed, or nil when every capability holds.
+# local
+def xa_acr_p_first_missing_cap(cs, allowed):
+    if (cs is None):
+        return None
+    elif (xa_cap_allowed_p(head(cs), allowed) is None):
+        return head(cs)
+    else:
+        return xa_acr_p_first_missing_cap(tail(cs), allowed)
+
+# Fail closed unless a direct call/tailcall of hook hk passes the module `--caps` allowlist, passes exactly
+# hk's arity of `val` operands and (for a call) binds at most one `val` (for a tailcall dsts-ok-p says the
+# caller returns one `val`), so the rt_acr_* routine never bypasses `--caps`, reads an unset argument register,
+# or returns into the wrong register class.
 # local
 def xa_acr_p_check_hook_site(hk, tgt, ops, dsts_ok_p, valtbl, fn_name, opstr):
-    if (not al_num_eq(xa_list_len(ops), nth(2, hk))):
+    if pairp(tail(tail(tail(hk)))):
+        raise RuntimeError(("Capability error in " + fn_name + ": " + tgt + " requires capability " + nth(3, hk)))
+    elif (not al_num_eq(xa_list_len(ops), nth(2, hk))):
         raise RuntimeError(("acr-pass: hook stub " + tgt + " called with " + str(xa_list_len(ops)) + " argument(s) in " + fn_name + " (" + opstr + "), expected " + str(nth(2, hk))))
     elif (not al_truthy(xa_acr_p_all_val_ops_p(ops, valtbl))):
         raise RuntimeError(("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fn_name + " (" + opstr + ")"))
@@ -853,10 +882,10 @@ def xa_acr_p_check_hook_stub(fn, hk):
         return True
 
 # Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
-# supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+# supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once
 # xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 # local
-def xa_acr_p_fn_name_set(fns, acc):
+def xa_acr_p_fn_name_set(fns, mod_caps, acc):
     if (fns is None):
         return acc
     else:
@@ -864,10 +893,16 @@ def xa_acr_p_fn_name_set(fns, acc):
         nm = xa_air_fn_name(fn)
         hk = xa_acr_p_hook_info(nm)
         if (hk is None):
-            return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, True, acc))
+            return xa_acr_p_fn_name_set(tail(fns), mod_caps, xa_sb_put(nm, True, acc))
         else:
             _ok = xa_acr_p_check_hook_stub(fn, hk)
-            return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(nm, hk, acc))
+            miss = (
+                None
+                if (mod_caps is None)
+                else xa_acr_p_first_missing_cap(xa_acr_p_hook_mod_caps(hk), tail(mod_caps))
+            )
+            entry = (hk if (miss is None) else [nth(0, hk), nth(1, hk), nth(2, hk), miss])
+            return xa_acr_p_fn_name_set(tail(fns), mod_caps, xa_sb_put(nm, entry, acc))
 
 # Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
 # local
@@ -1389,7 +1424,8 @@ def xa_acr_audit_and_rewrite_mod(lmod, cmod0b, bclo_refs0, preempt_p):
     )
     bclo_new = xa_acr_p_filter_bclo_refs(bclo_refs0, None)
     fns0 = xa_air_mod_funcs(lmod)
-    user_fns = xa_acr_p_fn_name_set(fns0, {})
+    mod_caps = (None if (cmod0b is None) else xa_cmod_caps(cmod0b))
+    user_fns = xa_acr_p_fn_name_set(fns0, mod_caps, {})
     poll_inst = xa_acr_p_mk_poll_inst()
     pr = xa_acr_p_proc_fns_par(fns0, user_fns, preempt_p, poll_inst)
     fns1 = xa_air_l_fix_effects_opts(nth(0, pr), None)
