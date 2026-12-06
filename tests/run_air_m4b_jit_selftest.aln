@@ -677,7 +677,7 @@
          (_c5 (sh/chmod "700" (sh/path-join ad "sub")))
          (q-anc (sh/path-join ad "sub/q_anc"))
          (_w4 (bytes-write-file "#!/bin/sh\nexit 0\n" q-anc 493))
-         (probe (list (ctx-comp ctx) "--jit-aln" "tools/xa_cli.aln" "--call" "xac-jit-safe-exec-p" "--args")))
+         (probe (list (ctx-comp ctx) "--jit-aln" "build/xa_cli_all.aln" "--call" "xac-jit-safe-exec-p" "--args")))
     (run-checks
       (list
         (list "W6-4 safe user-owned exec accepted" (append probe (list (args-lit q-ok))) 'eq "t")
