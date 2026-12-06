@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -119,6 +119,25 @@ function xaAlign16Pad(n) {
   return (al_wrap((0n - n)) & 15n);
 }
 
+/** Compute bytes (0..31) needed to align an offset up to a 32-byte boundary. */
+/** @param {bigint} n @returns {bigint} */
+function xaAlign32Pad(n) {
+  return (al_wrap((0n - n)) & 31n);
+}
+
+/**
+ * Padding of an `align32` (191): the explicit byte count a relaxer recorded as `(191 n)`, else the pad of pos. Pass 1
+ * sizes against the chunk or stream offset and relaxation fixes n, so every later pass emits exactly those bytes.
+ */
+/** @param {bigint} pos @returns {bigint} */
+function xaAlign32OpPad(ins, pos) {
+  if (pairp(tail(ins))) {
+    return nth(1n, ins);
+  } else {
+    return xaAlign32Pad(pos);
+  }
+}
+
 /** Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw). */
 function xaInstSize(ins, pos) {
   switch (head(ins)) {
@@ -237,6 +256,10 @@ function xaInstSize(ins, pos) {
     {
       return 4n;
     }
+    case 189n:
+    {
+      return 5n;
+    }
     case 38n:
     {
       return al_wrap((3n + xaMemTailLen(nth(2n, ins), nth(3n, ins))));
@@ -248,11 +271,14 @@ function xaInstSize(ins, pos) {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       return al_wrap((2n + xaIdxDispTailLen(nth(1n, ins), xaIdxDisp(ins))));
     }
     case 42n:
     case 44n:
+    case 187n:
     {
       return al_wrap((2n + xaIdxDispTailLen(nth(2n, ins), xaIdxDisp(ins))));
     }
@@ -276,6 +302,10 @@ function xaInstSize(ins, pos) {
     case 51n:
     {
       return xaAlign16Pad(pos);
+    }
+    case 191n:
+    {
+      return xaAlign32OpPad(ins, pos);
     }
     case 59n:
     case 60n:
@@ -1510,6 +1540,26 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEncFenceRaw(nth(1n, ins), acc);
     }
+    case 187n:
+    {
+      return xaEncIdxopDispRaw(1n, 139n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 188n:
+    {
+      return xaEncIdxopDispRaw(1n, 137n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 189n:
+    {
+      return xaEncTzcntRaw(nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 191n:
+    {
+      return xaPushNopsRaw(xaAlign32OpPad(ins, vaddr), acc);
+    }
+    case 190n:
+    {
+      return xaEncIdxopDispRaw(1n, xaAluRrOpcode(nth(5n, ins)), nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, nth(4n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
@@ -1775,6 +1825,16 @@ function xaEncBsfRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk4(rex, 15n, 188n, mrm), acc);
+}
+
+/**
+ * Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
+ * so the backend only selects it for an `l.ctz` operand proven nonzero.
+ */
+function xaEncTzcntRaw(dst, src, acc) {
+  const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
+  const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
+  return cons(xaPk5(243n, rex, 15n, 188n, mrm), acc);
 }
 
 /** Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ. */
@@ -2655,6 +2715,8 @@ function xaPass1AlignLoop(insts, pos, vbase, acnt, tbl) {
       const sz = xaInstSize(ins, pos);
       if (((op === 51n) || (op === 50n))) {
         return xaPass1AlignLoop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 1n)), tbl);
+      } else if (((op === 191n) && (tail(ins) === null))) {
+        return xaPass1AlignLoop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 3n)), tbl);
       } else {
         return xaPass1AlignLoop(tail(insts), al_wrap((pos + sz)), vbase, acnt, tbl);
       }
@@ -2664,7 +2726,7 @@ function xaPass1AlignLoop(insts, pos, vbase, acnt, tbl) {
 
 /**
  * Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
- * Intervening instructions never grow; each alignment directive can add at most 15 bytes.
+ * Intervening instructions never grow; each alignment directive can add at most 15 bytes (an align32 counts as 3).
  */
 // local
 function xaRel8SpanP(dst, pos, aligns, nearSize) {
@@ -2700,6 +2762,10 @@ function xaRelaxPass1Loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
       return xaRelaxP1Align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc);
     } else if ((op === 50n)) {
       return xaRelaxP1Align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc);
+    } else if (((op === 191n) && (tail(ins) === null))) {
+      const osz = xaAlign32Pad(oldp);
+      const nsz = xaAlign32Pad(newp);
+      return xaRelaxPass1Loop(tail(insts), al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 3n)), tbla, tbl1, cons([191n, nsz], acc));
     } else {
       const va = al_wrap((vbase + oldp));
       if (((op === 5n) && al_truthy(xaCanShortBrP(nth(2n, ins), va, acnt, tbla, 6n)))) {
@@ -3070,7 +3136,10 @@ function xaStreamPass1AlignCursor(insts, pos, origin, evts, meta) {
       }
       default:
       {
-        if (numberp(op)) {
+        if (((op === 191n) && (tail(ins) === null))) {
+          const next = al_wrap((pos + xaAlign32Pad(pos)));
+          return xaStreamPass1AlignCursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6n)) | 31n), evts), al_wrap((meta + 6n)));
+        } else if (numberp(op)) {
           return xaStreamPass1AlignCursor(rest, al_wrap((pos + xaInstSize(ins, pos))), origin, evts, meta);
         } else {
           return null;
@@ -3191,6 +3260,8 @@ function xaRelaxFnEvents(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags) {
       const p0 = al_wrap((newp + (ev >> 6n)));
       if ((op === 51n)) {
         return xaRelaxFnEvents(rest, al_wrap((p0 + xaAlign16Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags);
+      } else if ((op === 31n)) {
+        return xaRelaxFnEvents(rest, al_wrap((p0 + xaAlign32Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags);
       } else {
         return xaRelaxFnEvents(rest, al_wrap((p0 + xaAlign8Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags);
       }
@@ -3553,6 +3624,11 @@ function xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc) {
     const op = head(ins);
     const va = al_wrap((vbase + pos));
     switch (op) {
+      case 191n:
+      {
+        const pad = xaAlign32OpPad(ins, pos);
+        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xaPushNopsRaw(pad, acc));
+      }
       case 5n:
       {
         const t1 = tail(ins);
@@ -3587,9 +3663,25 @@ function xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc) {
   }
 }
 
-/** Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback. */
+/** True when insts hold an `align32` (191). */
+function xaHasAlign32P(insts) {
+  if ((insts === null)) {
+    return null;
+  } else if ((head(head(insts)) === 191n)) {
+    return true;
+  } else {
+    return xaHasAlign32P(tail(insts));
+  }
+}
+
+/**
+ * Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback. Pass 1
+ * pads align32 against the stream offset; the fast path pads against vaddr, so it needs a 32-byte aligned base when
+ * the function holds an align32, and the fallback pads an align32 against the offset itself (align8/align16 keep
+ * their vaddr padding there, so only 16-byte aligned bases are exact for them).
+ */
 function xaStreamFnPass2(insts, pos, vbase, gtbl, ltbl, brflags, acc) {
-  if (((vbase & 15n) === 0n)) {
+  if ((((vbase & 15n) === 0n) && (((vbase & 31n) === 0n) || (!al_truthy(xaHasAlign32P(insts)))))) {
     return xaStreamFnPass2Loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc);
   } else {
     return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc);
@@ -4754,6 +4846,7 @@ function xaObjX64UnwPreOkP(ins) {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 52n:
     case 56n:
     case 57n:
@@ -4769,6 +4862,7 @@ function xaObjX64UnwPreOkP(ins) {
     case 70n:
     case 77n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:

@@ -278,16 +278,17 @@
 
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 ;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-;; I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+;; I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+;; probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 186) (fx= op 146) (fx= op 147) (fx= op 149)
-              (fx= op 182) (fx= op 184) (fx= op 185))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..186: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 191) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182)
+              (fx= op 184) (fx= op 185))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..191: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -307,7 +308,7 @@
           ((172 174 175 176)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
-          ((40 42 44 120)
+          ((40 42 44 187 120)
            (cond
              ((not (and (or (fx= alen 4) (fx= alen 5))
                         (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
@@ -316,7 +317,7 @@
              ((fx= (xav-i3 ins) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
              (t nil)))
-          ((41 43 45)
+          ((41 43 45 188)
            (cond
              ((not (and (or (fx= alen 4) (fx= alen 5))
                         (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
@@ -383,6 +384,23 @@
           (186
            (if (and (fx= alen 2) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 2))
              nil (cat fn-name "@" (str idx) ": fence kind out of 0..2 in op 186")))
+;; 190: (190 base idx src disp alu) -- alu qword [base+idx+disp], src for alu add/sub/or/and/xor (23..27)
+          (190
+           (cond
+             ((not (and (fx= alen 6) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
+                        (xav-i32-ok-p (xav-i4 ins)) (fixnump (xav-i5 ins)) (fx>= (xav-i5 ins) 23) (fx<= (xav-i5 ins) 27)))
+              (cat fn-name "@" (str idx) ": invalid SIB read-modify-write operand in op 190"))
+             ((fx= (xav-i2 ins) 4)
+              (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op 190"))
+             (t nil)))
+          ;; 191: (191) or relaxed (191 pad) -- align32 code padding of 0..31 bytes
+          (191
+           (if (or (fx= alen 1) (and (fx= alen 2) (fixnump (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 31)))
+             nil (cat fn-name "@" (str idx) ": invalid align32 operand in op 191")))
+          ;; 189: (189 dst src) -- tzcnt r64, r64 (bsf before BMI1; the backend selects it for a proven-nonzero source)
+          (189
+           (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
+             nil (cat fn-name "@" (str idx) ": invalid tzcnt-rr operands")))
           (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds via O(1) `case op` dispatch.
@@ -1136,7 +1154,7 @@
            ((numberp be) t)
            ((xav-tc-raw-load-p (xav-fpm-tc-prov fpm base) off) t)
            (t (xav-amir-hdr-has-p aux1 (nth 1 ins))))))
-      ((fx= op 44)
+      ((or (fx= op 44) (fx= op 187))
        (or (not (null (xav-fp-base-ea (nth 2 ins) rsp framed fpm)))
            (not (null (xav-fp-base-ea (nth 3 ins) rsp framed fpm)))
            (not (null (xav-fpm-tc-prov fpm (nth 2 ins))))
@@ -1362,7 +1380,7 @@
 ;; GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 (def xav-amir-escape-src ((ins list)) -> i64
   (case (car ins)
-    ((3 39 41 43 45 72 73 74 136 144) (xav-i3 ins))
+    ((3 39 41 43 45 188 190 72 73 74 136 144) (xav-i3 ins))
     ((17 71 79 92) (xav-i2 ins))
     (18 (xav-i1 ins))
     (else -1)))
@@ -1899,7 +1917,7 @@
                           (xav-tc-handler-load-p (xav-fpm-tc-prov fpm (nth 2 ins)) (nth 3 ins) w))
                     (fxor m0 b)
                     (fxand m0 (fxand (fxxor b 65535) 65535)))))
-               ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120))
+               ((or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 120))
                 (let ((b (xav-bit (nth 1 ins))))
                   (if (or (xav-amir-llbl-reg-p fpm (nth 2 ins))
                           (xav-amir-llbl-reg-p fpm (nth 3 ins))
@@ -1949,7 +1967,7 @@
 ;; marked address itself with rcx = 0, touching no memory), so a marked rcx, rsi or rdi marks all three key 36, nor
 ;; `lock cmpxchg` (74), which keeps rax when the memory word equals it (xav-amir-elbl-step keeps rax's own mark).
 (def- xav-amir-addr-read-op-p ((op i64)) -> bool
-  (or (fx= op 2) (fx= op 16) (fx= op 19) (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 53) (fx= op 70)
+  (or (fx= op 2) (fx= op 16) (fx= op 19) (fx= op 38) (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 187) (fx= op 53) (fx= op 70)
       (fx= op 72) (fx= op 73) (fx= op 120) (fx= op 135) (fx= op 143)))
 
 ;; True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the

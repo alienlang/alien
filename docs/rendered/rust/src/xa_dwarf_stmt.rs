@@ -696,12 +696,19 @@ pub fn xa_dws_dbg_label_p(ins: Val) -> Val {
     }
 }
 
-/// True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label).
+/// True when function IR `insts` carries `-g` statement labels (the marker label right after its entry label, which
+/// may follow an entry align16/align32).
 pub fn xa_dws_ir_marked_p(insts: Val) -> Val {
-    if pairp(insts) {
-        (if pairp(tail(insts)) { xa_dws_dbg_label_p(head(tail(insts))) } else { None })
+    if (pairp(insts) &&
+        pairp(head(insts)) &&
+        ((head(insts) == vec![51]) || (head(insts) == vec![191]))) {
+        xa_dws_ir_marked_p(tail(insts))
     } else {
-        None
+        if pairp(insts) {
+            (if pairp(tail(insts)) { xa_dws_dbg_label_p(head(tail(insts))) } else { None })
+        } else {
+            None
+        }
     }
 }
 

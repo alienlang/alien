@@ -3867,10 +3867,10 @@ func xaBeX64SelftestC7(s any) any {
 																																xaBeX64IrHasOpP(sxRsp, 34),
 																																func() any {
 																																	return alAnd(
-																																		(!(alTruthy(xaBeX64IrHasOpP(sxR12, 44)))),
+																																		xaBeX64IrHasExactOpP(sxR12, []any{44, 2, 0, 12}),
 																																		func() any {
 																																			return alAnd(
-																																				xaBeX64IrHasOpP(sxR12, 34),
+																																				(xaListLen(sxR12) == 1),
 																																				func() any {
 																																					return alAnd(
 																																						xaBeX64IrHasExactOpP(sxD16, []any{44, 2, 0, 1, 16}),
@@ -10637,7 +10637,7 @@ func xaBeX64SelftestC19(s any) any {
 					alSym("rsp"),
 					[]any{(!(alTruthy(xaBeX64IrHasOpP(sxRsp, 44)))), xaBeX64IrHasOpP(sxRsp, 34)},
 					alSym("r12"),
-					[]any{(!(alTruthy(xaBeX64IrHasOpP(sxR12, 44)))), xaBeX64IrHasOpP(sxR12, 34)},
+					[]any{xaBeX64IrHasExactOpP(sxR12, []any{44, 2, 0, 12}), xaListLen(sxR12)},
 					alSym("d16"),
 					xaBeX64IrHasExactOpP(sxD16, []any{44, 2, 0, 1, 16}),
 					alSym("sd16"),

@@ -2259,7 +2259,7 @@ function xaAcrCfgSplit(xs: unknown, bid: unknown, icnt: unknown, jst: unknown, l
       } else {
         return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, coldMap, decB);
       }
-    } else if (((op === 50n) || (op === 51n))) {
+    } else if (((op === 50n) || (op === 51n) || (op === 191n))) {
       return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc, coldMap, decB);
     } else if ((op === 9n)) {
       const tgt = nth(1n, ins);

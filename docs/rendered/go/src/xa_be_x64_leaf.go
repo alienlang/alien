@@ -562,7 +562,7 @@ func xaBeX64LeafMinsOkP(ins any, lm any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!numberp(op)) {
 		return nil
-	} else if ((op == 0) || (op == 21) || (op == 51)) {
+	} else if ((op == 0) || (op == 21) || (op == 51) || (op == 191)) {
 		return true
 	} else if ((op == 5) || (op == 6)) {
 		return (stringp(nth(1, ins)) && alHas(lm, nth(2, ins)))
@@ -570,7 +570,7 @@ func xaBeX64LeafMinsOkP(ins any, lm any) any {
 		return alHas(lm, nth(1, ins))
 	} else if alTruthy(xaBeX64LeafInP(
 		op,
-		[]any{1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163},
+		[]any{1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163},
 	)) {
 		return alAnd(xaBeX64LeafRegOkP(nth(1, ins)), func() any { return xaBeX64LeafRegOkP(nth(2, ins)) })
 	} else if alTruthy(xaBeX64LeafInP(
@@ -730,6 +730,7 @@ func xaBeX64LeafFlagsDeadP(xs any, live any, tails any, seen any) any {
 			36,
 			37,
 			51,
+			191,
 			56,
 			57,
 			58,
@@ -739,6 +740,7 @@ func xaBeX64LeafFlagsDeadP(xs any, live any, tails any, seen any) any {
 			69,
 			77,
 			78,
+			189,
 			137,
 			183,
 			138,
@@ -764,7 +766,7 @@ func xaBeX64LeafFlagsDeadP(xs any, live any, tails any, seen any) any {
 // of read-modify-write ALU ops, cmov and setcc; rcx for shifts by cl. Unmodelled ops count as reading every operand.
 func xaBeX64LeafReadsRegP(ins any, r any) any {
 	op := alHead(ins)
-	if alTruthy(xaBeX64LeafInP(op, []any{0, 4, 5, 6, 7, 8, 16, 21, 51})) {
+	if alTruthy(xaBeX64LeafInP(op, []any{0, 4, 5, 6, 7, 8, 16, 21, 51, 191})) {
 		return nil
 	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 14, 56, 77})) {
 		return alEqual(nth(2, ins), r)
@@ -1049,7 +1051,7 @@ func xaBeX64LeafEmitInsts(xs any, lm any, conv any, dead any, acc any) any {
 				lm,
 				conv,
 				true,
-				func() any { if alEqual(ins, []any{51}) { return alCons(ins, acc) }; return acc }(),
+				func() any { if (alEqual(ins, []any{51}) || alEqual(ins, []any{191})) { return alCons(ins, acc) }; return acc }(),
 			)
 		} else if (!(alTruthy(xaBeX64LeafMinsOkP(ins, lm)))) {
 			return alSym("fail")
@@ -1099,7 +1101,7 @@ func xaBeX64LeafEmitBlks(blks any, seen any, lm any, conv any, acc any) any {
 func xaBeX64LeafEndsP(racc any) any {
 	if (racc == nil) {
 		return nil
-	} else if alEqual(alHead(racc), []any{51}) {
+	} else if (alEqual(alHead(racc), []any{51}) || alEqual(alHead(racc), []any{191})) {
 		return xaBeX64LeafEndsP(alTail(racc))
 	} else {
 		return (pairp(alHead(racc)) && (alEqual(alHead(alHead(racc)), 21) || alEqual(alHead(alHead(racc)), 7)))

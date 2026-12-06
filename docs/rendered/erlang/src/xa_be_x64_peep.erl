@@ -294,8 +294,8 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                     PredM,
                     nil
                 );
-                51 -> xa_be_x64_peep_label_info_bs(Rest, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, PrevIns);
-                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8 -> Jcc = (Op =< 6),
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191 -> xa_be_x64_peep_label_info_bs(Rest, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, PrevIns);
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8 -> Jcc = (Op =< 6),
                 L_1 = case al_truthy(Jcc) of
                     true -> al_nth(2, Ins);
                     false -> al_car(al_cdr(Ins))
@@ -334,7 +334,7 @@ xa_be_x64_peep_label_info_bs(Xs, RefM, FlagM, Sb, Lo, Hi, Seen, BackM, PredM, Pr
                     Pred1,
                     nil
                 );
-                AlCase_2 when AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 17; AlCase_2 =:= 47 -> L_2 = case (Op =< 16) of
+                AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17; AlCase_3 =:= 47 -> L_2 = case (Op =< 16) of
                     true -> al_nth(2, Ins);
                     false -> al_car(al_cdr(Ins))
                 end,
@@ -384,8 +384,8 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                     PredM,
                     nil
                 );
-                51 -> xa_be_x64_peep_label_info_m(Rest, RefM, FlagM, Seen, BackM, PredM, PrevIns);
-                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8 -> Jcc = (Op =< 6),
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191 -> xa_be_x64_peep_label_info_m(Rest, RefM, FlagM, Seen, BackM, PredM, PrevIns);
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8 -> Jcc = (Op =< 6),
                 L_1 = case al_truthy(Jcc) of
                     true -> al_nth(2, Ins);
                     false -> al_car(al_cdr(Ins))
@@ -417,7 +417,7 @@ xa_be_x64_peep_label_info_m(Xs, RefM, FlagM, Seen, BackM, PredM, PrevIns) ->
                     Pred1,
                     nil
                 );
-                AlCase_2 when AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 17; AlCase_2 =:= 47 -> L_2 = case (Op =< 16) of
+                AlCase_3 when AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 17; AlCase_3 =:= 47 -> L_2 = case (Op =< 16) of
                     true -> al_nth(2, Ins);
                     false -> al_car(al_cdr(Ins))
                 end,
@@ -529,7 +529,7 @@ xa_be_x64_peep_subst_ins(Ins, CopyM) ->
                     true -> Ins;
                     false -> [148, al_nth(1, Ins), B1_3, I1, al_nth(4, Ins), al_nth(5, Ins)]
                 end;
-                AlCase_5 when AlCase_5 =:= 40; AlCase_5 =:= 42; AlCase_5 =:= 44; AlCase_5 =:= 120 -> B_4 = al_nth(2, Ins),
+                AlCase_5 when AlCase_5 =:= 40; AlCase_5 =:= 42; AlCase_5 =:= 44; AlCase_5 =:= 187; AlCase_5 =:= 120 -> B_4 = al_nth(2, Ins),
                 Idx_1 = al_nth(3, Ins),
                 B1_4 = case (B_4 =:= 5) of
                     true -> 5;
@@ -549,7 +549,7 @@ xa_be_x64_peep_subst_ins(Ins, CopyM) ->
                             false -> [Op, al_nth(1, Ins), B1_4, I1_1]
                         end
                 end;
-                AlCase_6 when AlCase_6 =:= 41; AlCase_6 =:= 43; AlCase_6 =:= 45 -> B_5 = al_nth(1, Ins),
+                AlCase_6 when AlCase_6 =:= 41; AlCase_6 =:= 43; AlCase_6 =:= 45; AlCase_6 =:= 188 -> B_5 = al_nth(1, Ins),
                 Idx_2 = al_nth(2, Ins),
                 V_1 = al_nth(3, Ins),
                 B1_5 = case (B_5 =:= 5) of
@@ -571,7 +571,7 @@ xa_be_x64_peep_subst_ins(Ins, CopyM) ->
                             false -> [Op, B1_5, I1_2, V1_1]
                         end
                 end;
-                AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 25; AlCase_7 =:= 26; AlCase_7 =:= 27; AlCase_7 =:= 37; AlCase_7 =:= 56; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 79; AlCase_7 =:= 92; AlCase_7 =:= 139 -> D_1 = al_nth(1, Ins),
+                AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 25; AlCase_7 =:= 26; AlCase_7 =:= 27; AlCase_7 =:= 37; AlCase_7 =:= 56; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 189; AlCase_7 =:= 79; AlCase_7 =:= 92; AlCase_7 =:= 139 -> D_1 = al_nth(1, Ins),
                 S_1 = al_nth(2, Ins),
                 case ((Op =:= 27) andalso (D_1 =:= S_1)) of
                     true -> Ins;
@@ -879,7 +879,7 @@ xa_be_x64_peep_flag_sink_p(Op) ->
 %% Allow straight-line copies and address calculations between a zero and its flag overwrite.
 xa_be_x64_peep_flag_transp_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 20; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 39; AlCase_1 =:= 40; AlCase_1 =:= 41; AlCase_1 =:= 42; AlCase_1 =:= 43; AlCase_1 =:= 44; AlCase_1 =:= 45; AlCase_1 =:= 51; AlCase_1 =:= 56; AlCase_1 =:= 70; AlCase_1 =:= 71; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 136; AlCase_1 =:= 141; AlCase_1 =:= 142; AlCase_1 =:= 143; AlCase_1 =:= 144; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 150; AlCase_1 =:= 151; AlCase_1 =:= 152; AlCase_1 =:= 168; AlCase_1 =:= 180; AlCase_1 =:= 181 -> true;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 20; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 39; AlCase_1 =:= 40; AlCase_1 =:= 41; AlCase_1 =:= 42; AlCase_1 =:= 43; AlCase_1 =:= 44; AlCase_1 =:= 187; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 56; AlCase_1 =:= 70; AlCase_1 =:= 71; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 136; AlCase_1 =:= 141; AlCase_1 =:= 142; AlCase_1 =:= 143; AlCase_1 =:= 144; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 150; AlCase_1 =:= 151; AlCase_1 =:= 152; AlCase_1 =:= 168; AlCase_1 =:= 180; AlCase_1 =:= 181 -> true;
         _ -> nil
     end.
 
@@ -916,7 +916,7 @@ xa_be_x64_peep_leading_lbl_p(Xs, TargetLbl) ->
                     true -> true;
                     false -> xa_be_x64_peep_leading_lbl_p(al_cdr(Xs), TargetLbl)
                 end;
-                false -> case (Op =:= 51) of
+                false -> case ((Op =:= 51) orelse (Op =:= 191)) of
                     true -> xa_be_x64_peep_leading_lbl_p(al_cdr(Xs), TargetLbl);
                     false -> nil
                 end
@@ -969,7 +969,7 @@ xa_be_x64_peep_trim_acc_lbl(Acc, Lbl) ->
 %% Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
 xa_be_x64_peep_single_gpr_def_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 148 -> true;
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 187; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 148 -> true;
         _ -> nil
     end.
 
@@ -992,7 +992,7 @@ xa_be_x64_peep_fold_lea_load(Ins, Ins1) ->
     Base = al_nth(2, Ins),
     Disp = al_nth(3, Ins),
     Op1 = al_car(Ins1),
-    case (((Op1 =:= 40) orelse (Op1 =:= 42) orelse (Op1 =:= 44) orelse (Op1 =:= 120)) andalso
+    case (((Op1 =:= 40) orelse (Op1 =:= 42) orelse (Op1 =:= 44) orelse (Op1 =:= 187) orelse (Op1 =:= 120)) andalso
         (al_nth(1, Ins1) =:= R) andalso
         (al_nth(2, Ins1) =:= R) andalso
         (not (al_nth(3, Ins1) =:= R)) andalso
@@ -1205,11 +1205,14 @@ xa_be_x64_peep_fold_leasib_load(Ins, Ins1) ->
     Op1 = al_car(Ins1),
     Sop = case ((Op1 =:= 2) andalso (Sc =:= 3)) of
         true -> 44;
-        false -> case ((Op1 =:= 135) andalso (Sc =:= 2)) of
-            true -> 42;
-            false -> case ((Op1 =:= 38) andalso (Sc =:= 0)) of
-                true -> 40;
-                false -> 0
+        false -> case ((Op1 =:= 2) andalso (Sc =:= 0)) of
+            true -> 187;
+            false -> case ((Op1 =:= 135) andalso (Sc =:= 2)) of
+                true -> 42;
+                false -> case ((Op1 =:= 38) andalso (Sc =:= 0)) of
+                    true -> 40;
+                    false -> 0
+                end
             end
         end
     end,
@@ -1291,7 +1294,7 @@ xa_be_x64_peep_run_ex(Xs, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, Const
                     EdgeCm,
                     Acc
                 );
-                51 -> xa_be_x64_peep_run_ex(
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191 -> xa_be_x64_peep_run_ex(
                     R1,
                     RefM,
                     SafeSlotMin,
@@ -2315,7 +2318,7 @@ xa_be_x64_peep_run_ex_tail_b(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, An
             EdgeCm,
             al_cons(Ins, Acc)
         );
-        AlCase_2 when AlCase_2 =:= 41; AlCase_2 =:= 43; AlCase_2 =:= 45 -> Km1_6 = case (ConstM =:= nil orelse ConstM =:= []) of
+        AlCase_2 when AlCase_2 =:= 41; AlCase_2 =:= 43; AlCase_2 =:= 45; AlCase_2 =:= 188 -> Km1_6 = case (ConstM =:= nil orelse ConstM =:= []) of
             true -> nil;
             false -> xa_be_x64_peep_al_del_const(-1, ConstM, nil)
         end,
@@ -2501,7 +2504,7 @@ xa_be_x64_peep_run_ex_tail_b(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, An
             EdgeCm,
             Acc
         );
-        AlCase_6 when AlCase_6 =:= 16; AlCase_6 =:= 38; AlCase_6 =:= 40; AlCase_6 =:= 42; AlCase_6 =:= 44; AlCase_6 =:= 56; AlCase_6 =:= 70; AlCase_6 =:= 80; AlCase_6 =:= 84; AlCase_6 =:= 93; AlCase_6 =:= 120; AlCase_6 =:= 132; AlCase_6 =:= 135; AlCase_6 =:= 141; AlCase_6 =:= 143 -> D_3 = al_car(al_cdr(Ins)),
+        AlCase_6 when AlCase_6 =:= 16; AlCase_6 =:= 38; AlCase_6 =:= 40; AlCase_6 =:= 42; AlCase_6 =:= 44; AlCase_6 =:= 187; AlCase_6 =:= 56; AlCase_6 =:= 70; AlCase_6 =:= 80; AlCase_6 =:= 84; AlCase_6 =:= 93; AlCase_6 =:= 120; AlCase_6 =:= 132; AlCase_6 =:= 135; AlCase_6 =:= 141; AlCase_6 =:= 143 -> D_3 = al_car(al_cdr(Ins)),
         Cm1_4 = case (CopyM =:= nil orelse CopyM =:= []) of
             true -> nil;
             false -> xa_be_x64_peep_al_del_copy(D_3, CopyM, nil)
@@ -2593,7 +2596,7 @@ xa_be_x64_peep_run_ex_tail_b(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, An
                     al_cons(Ins, Acc)
                 )
         end;
-        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 29; AlCase_7 =:= 30; AlCase_7 =:= 34; AlCase_7 =:= 35; AlCase_7 =:= 36; AlCase_7 =:= 37; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 67; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 137; AlCase_7 =:= 183; AlCase_7 =:= 138; AlCase_7 =:= 139; AlCase_7 =:= 163 -> D_5 = al_car(al_cdr(Ins)),
+        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 29; AlCase_7 =:= 30; AlCase_7 =:= 34; AlCase_7 =:= 35; AlCase_7 =:= 36; AlCase_7 =:= 37; AlCase_7 =:= 57; AlCase_7 =:= 58; AlCase_7 =:= 61; AlCase_7 =:= 62; AlCase_7 =:= 67; AlCase_7 =:= 69; AlCase_7 =:= 78; AlCase_7 =:= 189; AlCase_7 =:= 137; AlCase_7 =:= 183; AlCase_7 =:= 138; AlCase_7 =:= 139; AlCase_7 =:= 163 -> D_5 = al_car(al_cdr(Ins)),
         Cm1_6 = case (CopyM =:= nil orelse CopyM =:= []) of
             true -> nil;
             false -> xa_be_x64_peep_al_del_copy(D_5, CopyM, nil)

@@ -2125,7 +2125,7 @@ pub fn xa_o2_thread_inst(ins: Val, ftbl: Val) -> Val {
 /// forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
 pub fn xa_peep_fwd_dst(x: Val) -> Val {
     match head(x) {
-        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 | 163 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 | 187 | 163 => {
             nth(1, x)
         }
         10 | 13 | 22 | 28 => {
@@ -2241,10 +2241,10 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 139 | 141 | 143 | 148 | 163 | 177 => {
             (nth(1, ins) == reg)
         }
         76 | 140 | 145 => {
@@ -2282,13 +2282,13 @@ pub fn xa_peep_eflags_dead_p(xs: Val, depth: Val) -> Val {
         let op = head(ins);
         if al_truthy(&(xa_peep_nop_p(ins))) {
             xa_peep_eflags_dead_p(tail(xs), depth)
-        } else if ((op == 50) || (op == 51)) {
+        } else if ((op == 50) || (op == 51) || (op == 191)) {
             xa_peep_eflags_dead_p(tail(xs), depth)
         } else if al_truthy(&(xa_peep_eflags_safe_next_p(ins))) {
             true
         } else {
             match op {
-                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
                     xa_peep_eflags_dead_p(tail(xs), al_wrap((depth - 1)))
                 }
                 _ => {
@@ -2307,7 +2307,7 @@ pub fn xa_peep_next_real_ins(xs: Val) -> Val {
         xa_peep_next_real_ins(tail(xs))
     } else if al_truthy(&({
         let op = head(head(xs));
-        (al_eq(op, 50) || al_eq(op, 51))
+        (al_eq(op, 50) || (al_eq(op, 51) || al_eq(op, 191)))
     })) {
         xa_peep_next_real_ins(tail(xs))
     } else {
@@ -2745,7 +2745,7 @@ pub fn xa_peep_o2_emit_lbl(ins: Val, acc: Val, rem: Val) -> Val {
     let prev = head(acc);
     if al_truthy(&(xa_o2_branch_to_p(prev, lbl))) {
         xa_peep_o2_emit(ins, tail(acc), rem)
-    } else if ((head(prev) == 51) &&
+    } else if (((head(prev) == 51) || (head(prev) == 191)) &&
         (!tail(acc).is_none()) &&
         al_truthy(&(xa_o2_branch_to_p(head(tail(acc)), lbl)))) {
         xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), rem)
@@ -2877,7 +2877,7 @@ fn xa_peep_o2_loop(xs: Val, acc: Val, ftbl: Val, dead: Val, chg: Val) -> Val {
                 } else {
                     (!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))
                 })
-            } else if ((op0 >= 46) && (op0 <= 51)) {
+            } else if (((op0 >= 46) && (op0 <= 51)) || (op0 == 191)) {
                 xa_peep_o2_loop(r1, cons(orig, acc), ftbl, true, chg)
             } else {
                 xa_peep_o2_loop(r1, acc, ftbl, true, true)
@@ -3145,10 +3145,10 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
         14 => {
             vec![nth(2, ins), nth(3, ins), 0, 4]
         }
-        40 | 42 | 44 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 120 | 148 => {
             vec![nth(2, ins), None, None, 5]
         }
-        41 | 43 | 45 => {
+        41 | 43 | 45 | 188 | 190 => {
             vec![nth(1, ins), None, None, 5]
         }
         _ => {
@@ -3160,10 +3160,10 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 pub fn xa_gcd_regpos(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 => {
             None
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
             vec![1, 2]
         }
         4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 141 | 177 | 178 => {
@@ -3178,10 +3178,10 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         17 | 71 | 79 | 92 | 140 => {
             vec![2]
         }
-        40 | 42 | 44 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 120 | 148 => {
             vec![1, 3]
         }
-        41 | 43 | 45 => {
+        41 | 43 | 45 | 188 | 190 => {
             vec![2, 3]
         }
         76 | 145 => {
@@ -3505,7 +3505,7 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
                     xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
                 }
             }
-            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 139 | 163 => {
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
                 if (al_eq(head(tail(ins)), 5) || al_eq(head(tail(tail(ins))), 5) || (!st[5].is_none())) {
                     xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
                 } else {
@@ -4415,6 +4415,25 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         183 => {
             xa_cat5("  ror ", xa_reg_name(nth(1, ins)), ", ", (nth(2, ins)).to_string(), "\n")
+        }
+        187 => {
+            xa_gas_rx_disp("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr ", nth(2, ins), nth(3, ins), 1, xa_idx_disp(ins))
+        }
+        188 => {
+            xa_gas_xr_disp("  mov qword ptr ", nth(1, ins), nth(2, ins), 1, xa_idx_disp(ins), xa_reg_name(nth(3, ins)))
+        }
+        191 => {
+            if pairp(tail(ins)) {
+                concat("  .skip ", (nth(1, ins)).to_string(), ", 0x90\n")
+            } else {
+                "  .p2align 5\n"
+            }
+        }
+        189 => {
+            xa_cat5("  tzcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+        }
+        190 => {
+            xa_gas_xr_disp(concat("  ", xa_gas_alu_op(nth(5, ins)), " qword ptr "), nth(1, ins), nth(2, ins), 1, nth(4, ins), xa_reg_name(nth(3, ins)))
         }
         138 => {
             xa_cat3("  bswap ", xa_reg32_name(nth(1, ins)), "\n")

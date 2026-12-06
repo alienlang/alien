@@ -484,13 +484,16 @@ xa_be_x64_leaf_mins_ok_p(Ins, Lm) ->
     end,
     case (not is_number(Op)) of
         true -> nil;
-        false -> case ((Op =:= 0) orelse (Op =:= 21) orelse (Op =:= 51)) of
+        false -> case ((Op =:= 0) orelse (Op =:= 21) orelse (Op =:= 51) orelse (Op =:= 191)) of
             true -> true;
             false -> case ((Op =:= 5) orelse (Op =:= 6)) of
                 true -> (is_list(al_nth(1, Ins)) andalso maps:is_key(al_nth(2, Ins), Lm));
                 false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                     true -> maps:is_key(al_nth(1, Ins), Lm);
-                    false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 139, 163])) of
+                    false -> case al_truthy(xa_be_x64_leaf_in_p(
+                        Op,
+                        [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163]
+                    )) of
                         true -> case al_truthy(xa_be_x64_leaf_reg_ok_p(al_nth(1, Ins))) of
                             true ->
                                 xa_be_x64_leaf_reg_ok_p(al_nth(2, Ins));
@@ -675,6 +678,7 @@ xa_be_x64_leaf_flags_dead_p(Xs, Live, Tails, Seen) ->
                                     36,
                                     37,
                                     51,
+                                    191,
                                     56,
                                     57,
                                     58,
@@ -684,6 +688,7 @@ xa_be_x64_leaf_flags_dead_p(Xs, Live, Tails, Seen) ->
                                     69,
                                     77,
                                     78,
+                                    189,
                                     137,
                                     183,
                                     138,
@@ -713,7 +718,7 @@ xa_be_x64_leaf_flags_dead_p(Xs, Live, Tails, Seen) ->
 %% of read-modify-write ALU ops, cmov and setcc; rcx for shifts by cl. Unmodelled ops count as reading every operand.
 xa_be_x64_leaf_reads_reg_p(Ins, R) ->
     Op = al_car(Ins),
-    case al_truthy(xa_be_x64_leaf_in_p(Op, [0, 4, 5, 6, 7, 8, 16, 21, 51])) of
+    case al_truthy(xa_be_x64_leaf_in_p(Op, [0, 4, 5, 6, 7, 8, 16, 21, 51, 191])) of
         true -> nil;
         false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [1, 14, 56, 77])) of
             true -> (al_nth(2, Ins) =:= R);
@@ -1004,7 +1009,7 @@ xa_be_x64_leaf_emit_insts(Xs, Lm, Conv, Dead, Acc) ->
                     Lm,
                     Conv,
                     true,
-                    case (Ins =:= [51]) of
+                    case ((Ins =:= [51]) orelse (Ins =:= [191])) of
                         true -> al_cons(Ins, Acc);
                         false -> Acc
                     end
@@ -1063,7 +1068,7 @@ xa_be_x64_leaf_emit_blks(Blks, Seen, Lm, Conv, Acc) ->
 xa_be_x64_leaf_ends_p(Racc) ->
     case (Racc =:= nil orelse Racc =:= []) of
         true -> nil;
-        false -> case (al_car(Racc) =:= [51]) of
+        false -> case ((al_car(Racc) =:= [51]) orelse (al_car(Racc) =:= [191])) of
             true -> xa_be_x64_leaf_ends_p(al_cdr(Racc));
             false -> (al_pairp(al_car(Racc)) andalso
                 ((al_car(al_car(Racc)) =:= 21) orelse (al_car(al_car(Racc)) =:= 7)))

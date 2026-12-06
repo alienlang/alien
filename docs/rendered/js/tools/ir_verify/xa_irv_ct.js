@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 104 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 105 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -817,7 +817,7 @@ function xcbStepUnary(c, st, ins, idx) {
   } else if ((op === 69n)) {
     const a = xcbReg(st, nth(2n, ins));
     return [c, xcbSetFlags(xcbSet(st, nth(1n, ins), xctMk(xctS(a), 65408n, 0n, true, true, null, null)), xctS(a), null), 0n, null];
-  } else if (((op === 78n) || (op === 139n))) {
+  } else if (((op === 78n) || (op === 189n) || (op === 139n))) {
     const a = xcbReg(st, nth(2n, ins));
     const old = xcbReg(st, nth(1n, ins));
     const r = (
@@ -860,7 +860,7 @@ function xcbStepMem(c, st, ins, idx) {
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 1n, null);
   } else if ((op === 42n)) {
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 4n, null);
-  } else if ((op === 44n)) {
+  } else if (((op === 44n) || (op === 187n))) {
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 8n, null);
   } else if ((op === 120n)) {
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 4n, true);
@@ -880,12 +880,34 @@ function xcbStepMem(c, st, ins, idx) {
     return xcbSt(c, st, idx, nth(1n, ins), nth(2n, ins), xcbIdxDisp(ins), 1n, xcbReg(st, nth(3n, ins)));
   } else if ((op === 43n)) {
     return xcbSt(c, st, idx, nth(1n, ins), nth(2n, ins), xcbIdxDisp(ins), 4n, xcbReg(st, nth(3n, ins)));
-  } else if ((op === 45n)) {
+  } else if (((op === 45n) || (op === 188n))) {
     return xcbSt(c, st, idx, nth(1n, ins), nth(2n, ins), xcbIdxDisp(ins), 8n, xcbReg(st, nth(3n, ins)));
   } else if (al_truthy(xcbXmmStoreW(op))) {
     return xcbSt(c, st, idx, nth(1n, ins), -1n, nth(2n, ins), xcbXmmStoreW(op), xcbReg(st, al_wrap((16n + nth(3n, ins)))));
+  } else if ((op === 190n)) {
+    return xcbStepRmw(c, st, ins, idx);
   } else {
     return xcbStepStack(c, st, ins, idx);
+  }
+}
+
+/**
+ * `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
+ * add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
+ */
+/** @param {XaiCfgMap} c @param {bigint} idx */
+function xcbStepRmw(c, st, ins, idx) {
+  if ((!(al_truthy(fixnump(nth(5n, ins))) && (nth(5n, ins) >= 23n) && (nth(5n, ins) <= 27n)))) {
+    return [xctViol(
+      c,
+      (xcbWhere(c, idx) + ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)")
+    ), st, 3n, null];
+  } else {
+    const [c2, av] = xcbLoad(c, st, nth(1n, ins), nth(2n, ins), nth(4n, ins), 8n, null, idx);
+    const b = xcbReg(st, nth(3n, ins));
+    const [r, src] = xcbAlu(nth(5n, ins), av, b);
+    const [c3, st3] = xcbStore(c2, st, nth(1n, ins), nth(2n, ins), nth(4n, ins), 8n, r, idx);
+    return [c3, xcbSetFlags(st3, al_or(xctS(av), () => xctS(b)), src), 0n, null];
   }
 }
 
@@ -1523,7 +1545,7 @@ function xcbStep(c, st, ins, idx) {
     ((x) => {
       return al_bool((x === op));
     }),
-    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 69n, 77n, 78n, 137n, 138n, 139n]
+    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 69n, 77n, 78n, 189n, 137n, 138n, 139n]
   ))) {
     return xcbStepUnary(c, st, ins, idx);
   } else if (al_truthy(xavListAnyP(
@@ -1543,7 +1565,10 @@ function xcbStep(c, st, ins, idx) {
       42n,
       43n,
       44n,
+      187n,
       45n,
+      188n,
+      190n,
       81n,
       95n,
       96n,
@@ -1589,7 +1614,7 @@ function xcbStep(c, st, ins, idx) {
     [7n, 8n, 21n, 59n, 60n]
   ))) {
     return xcbStepJmp(c, st, ins, idx);
-  } else if (((op === 75n) || (op === 105n))) {
+  } else if (((op === 75n) || (op === 105n) || (op === 51n) || (op === 191n))) {
     return [c, st, 0n, null];
   } else if (al_truthy(xcbSimdOpP(op))) {
     return xcbStepSimd(c, st, ins, idx);

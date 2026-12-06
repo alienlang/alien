@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 67 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2164,6 +2164,13 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 	}
 }
 
+// True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
+// local
+func xavAmirJtblLripP(lrip []any, r int64) bool {
+	ent := xavAmirLripEnt(lrip, r)
+	return (pairp(ent) && stringp(nth(1, ent)) && alTruthy(xavAmirUserNsP(nth(1, ent), "xjtbl_")))
+}
+
 // Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 // still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
 // transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
@@ -2181,6 +2188,10 @@ func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip 
 		} else {
 			return ""
 		}
+	} else if ((op == 187) &&
+		(!(lrip == nil)) &&
+		(alTruthy(xavAmirJtblLripP(lrip, xavI2(ins))) || alTruthy(xavAmirJtblLripP(lrip, xavI3(ins))))) {
+		return alCat(fnName, "@", alStr(idx), ": unscaled SIB load from a jump table")
 	} else if (((op == 7) || (op == 8) || (op == 9)) &&
 		alEqual(xavI1(ins), "rt_tail_guard") &&
 		(!(xavCdDead(alAt(st, 13)) == 0))) {
@@ -3273,7 +3284,7 @@ func xavAmirJtblsShapeErr(jtbls any, fnName string) any {
 
 // AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 // nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-// instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+// instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 func xavAmirShapeErr(fents any) any {
 	if (!pairp(fents)) {
 		return nil
@@ -3288,7 +3299,7 @@ func xavAmirShapeErr(fents any) any {
 			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
 				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
 			} else {
-				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 186)
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 191)
 				if (!(ie == nil)) {
 					return ie
 				} else if (flen == 6) {

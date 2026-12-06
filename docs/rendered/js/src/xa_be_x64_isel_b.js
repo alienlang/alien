@@ -3375,7 +3375,11 @@ function xaBeX64LowerInstOpLc(ins, ipos, airFn, ctx, st, opstr, c0, c2, args, ds
         ? tail(ldnR)
         : xaBeX64LoadOpGpr(opA, 11n, locMap, vmap, fr, null, dataMap, tail(ldnR))
     );
-    if (((!(rD === 11n)) && (!(srcR === 11n)))) {
+    if (al_truthy(xaBeX64NzCtzP(ctx, d0))) {
+      const __th_1 = ((rD === srcR) ? st0 : xaBeX64Emit([163n, rD, rD], st0));
+      const __th_2 = xaBeX64Emit([189n, rD, srcR], __th_1);
+      return xaBeX64StoreGpr(d0Xloc, rD, __th_2);
+    } else if (((!(rD === 11n)) && (!(srcR === 11n)))) {
       const __th_1 = st0;
       const __th_2 = xaBeX64Emit([4n, 11n, 64n], __th_1);
       const __th_3 = xaBeX64Emit([78n, rD, srcR], __th_2);

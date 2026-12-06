@@ -441,7 +441,7 @@ func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, h
 				predM,
 				nil,
 			)
-		case 51:
+		case 51, 191:
 			return xaBeX64PeepLabelInfoBs(rest, refM, flagM, sb, lo, hi, seen, backM, predM, prevIns)
 		case 5, 6, 7, 8:
 			jcc := (op <= 6)
@@ -513,7 +513,7 @@ func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, pre
 				predM,
 				nil,
 			)
-		case 51:
+		case 51, 191:
 			return xaBeX64PeepLabelInfoM(rest, refM, flagM, seen, backM, predM, prevIns)
 		case 5, 6, 7, 8:
 			jcc := (op <= 6)
@@ -649,7 +649,7 @@ func xaBeX64PeepSubstIns(ins any, copyM any) any {
 			} else {
 				return []any{148, nth(1, ins), b1, i1, nth(4, ins), nth(5, ins)}
 			}
-		case 40, 42, 44, 120:
+		case 40, 42, 44, 187, 120:
 			b := nth(2, ins)
 			idx := nth(3, ins)
 			b1 := func() any { if (b == 5) { return 5 }; return xaBeX64PeepCopyRoot(b, copyM, 4) }()
@@ -665,7 +665,7 @@ func xaBeX64PeepSubstIns(ins any, copyM any) any {
 					return []any{op, nth(1, ins), b1, i1}
 				}
 			}
-		case 41, 43, 45:
+		case 41, 43, 45, 188:
 			b := nth(1, ins)
 			idx := nth(2, ins)
 			v := nth(3, ins)
@@ -683,7 +683,7 @@ func xaBeX64PeepSubstIns(ins any, copyM any) any {
 					return []any{op, b1, i1, v1}
 				}
 			}
-		case 23, 24, 25, 26, 27, 37, 56, 69, 78, 79, 92, 139:
+		case 23, 24, 25, 26, 27, 37, 56, 69, 78, 189, 79, 92, 139:
 			d := nth(1, ins)
 			s := nth(2, ins)
 			if ((op == 27) && (d == s)) {
@@ -1001,7 +1001,7 @@ func xaBeX64PeepFlagSinkP(op any) any {
 func xaBeX64PeepFlagTranspP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 45, 51, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181:
+	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 51, 191, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181:
 		return true
 	default:
 		return nil
@@ -1041,7 +1041,7 @@ func xaBeX64PeepLeadingLblP(xs any, targetLbl any) any {
 			} else {
 				return xaBeX64PeepLeadingLblP(alTail(xs), targetLbl)
 			}
-		} else if (op == 51) {
+		} else if ((op == 51) || (op == 191)) {
 			return xaBeX64PeepLeadingLblP(alTail(xs), targetLbl)
 		} else {
 			return nil
@@ -1094,7 +1094,7 @@ func xaBeX64PeepTrimAccLbl(acc any, lbl any) any {
 func xaBeX64PeepSingleGprDefP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148:
 		return true
 	default:
 		return nil
@@ -1117,7 +1117,7 @@ func xaBeX64PeepFoldLeaLoad(ins any, ins1 any) any {
 	base := nth(2, ins)
 	disp := nth(3, ins)
 	op1 := alHead(ins1)
-	if (((op1 == 40) || (op1 == 42) || (op1 == 44) || (op1 == 120)) &&
+	if (((op1 == 40) || (op1 == 42) || (op1 == 44) || (op1 == 187) || (op1 == 120)) &&
 		(nth(1, ins1) == r) &&
 		(nth(2, ins1) == r) &&
 		(!(nth(3, ins1) == r)) &&
@@ -1360,6 +1360,8 @@ func xaBeX64PeepFoldLeasibLoad(ins any, ins1 any) any {
 	sop := func() any {
 		if ((op1 == 2) && (sc == 3)) {
 			return 44
+		} else if ((op1 == 2) && (sc == 0)) {
+			return 187
 		} else if ((op1 == 135) && (sc == 2)) {
 			return 42
 		} else if ((op1 == 38) && (sc == 0)) {
@@ -1447,7 +1449,7 @@ func xaBeX64PeepRunEx(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any
 				edgeCm,
 				acc,
 			)
-		case 51:
+		case 51, 191:
 			return xaBeX64PeepRunEx(
 				r1,
 				refM,
@@ -2348,7 +2350,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			alCons(ins, acc),
 		)
-	case 41, 43, 45:
+	case 41, 43, 45, 188:
 		km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(-1, constM, nil) }()
 		if ((alHead(alTail(ins)) == 5) || (nth(2, ins) == 5)) {
 			return xaBeX64PeepRunEx(
@@ -2504,7 +2506,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			acc,
 		)
-	case 16, 38, 40, 42, 44, 56, 70, 80, 84, 93, 120, 132, 135, 141, 143:
+	case 16, 38, 40, 42, 44, 187, 56, 70, 80, 84, 93, 120, 132, 135, 141, 143:
 		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
@@ -2576,7 +2578,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 				alCons(ins, acc),
 			)
 		}
-	case 23, 24, 29, 30, 34, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 137, 183, 138, 139, 163:
+	case 23, 24, 29, 30, 34, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 189, 137, 183, 138, 139, 163:
 		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()

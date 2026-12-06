@@ -919,7 +919,8 @@ function xavAmirRtDataLblP(lbl) {
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
- * I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+ * I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+ * probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
  */
 /** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
 function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP) {
@@ -930,14 +931,14 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 186n) ||
+      (op > 191n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n) ||
       (op === 184n) ||
       (op === 185n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..186: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..191: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1008,6 +1009,7 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         case 40n:
         case 42n:
         case 44n:
+        case 187n:
         case 120n:
         {
           if ((!(((alen === 4n) || (alen === 5n)) &&
@@ -1025,6 +1027,7 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         case 41n:
         case 43n:
         case 45n:
+        case 188n:
         {
           if ((!(((alen === 4n) || (alen === 5n)) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1211,6 +1214,40 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
             return null;
           } else {
             return (fnName + "@" + al_str(idx) + ": fence kind out of 0..2 in op 186");
+          }
+        }
+        case 190n:
+        {
+          if ((!((alen === 6n) &&
+            al_truthy(xavRegOkP(xavI1(ins))) &&
+            al_truthy(xavRegOkP(xavI2(ins))) &&
+            al_truthy(xavRegOkP(xavI3(ins))) &&
+            al_truthy(xavI32OkP(xavI4(ins))) &&
+            al_truthy(fixnump(xavI5(ins))) &&
+            (xavI5(ins) >= 23n) &&
+            (xavI5(ins) <= 27n)))) {
+            return (fnName + "@" + al_str(idx) + ": invalid SIB read-modify-write operand in op 190");
+          } else if ((xavI2(ins) === 4n)) {
+            return (fnName + "@" + al_str(idx) + ": forbidden rsp (reg 4) as SIB index in op 190");
+          } else {
+            return null;
+          }
+        }
+        case 191n:
+        {
+          if (((alen === 1n) ||
+            ((alen === 2n) && al_truthy(fixnump(xavI1(ins))) && (xavI1(ins) >= 0n) && (xavI1(ins) <= 31n)))) {
+            return null;
+          } else {
+            return (fnName + "@" + al_str(idx) + ": invalid align32 operand in op 191");
+          }
+        }
+        case 189n:
+        {
+          if (((alen === 3n) && al_truthy(xavRegOkP(xavI1(ins))) && al_truthy(xavRegOkP(xavI2(ins))))) {
+            return null;
+          } else {
+            return (fnName + "@" + al_str(idx) + ": invalid tzcnt-rr operands");
           }
         }
         default:
@@ -2520,7 +2557,7 @@ function xavAmirRawLoadP(ins, rsp, framed, rcFrame, rslots, aux1, fpm) {
     } else {
       return xavAmirHdrHasP(aux1, nth(1n, ins));
     }
-  } else if ((op === 44n)) {
+  } else if (((op === 44n) || (op === 187n))) {
     return (
       al_bool((!(xavFpBaseEa(nth(2n, ins), rsp, framed, fpm) === null))) ||
       (
@@ -3055,6 +3092,8 @@ function xavAmirEscapeSrc(ins) {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     case 72n:
     case 73n:
     case 74n:
@@ -4036,7 +4075,7 @@ function xavAmirLlblStep(ins, prevIns, fpm, fpm1, l2b, rmask, wmask, codeLbls) {
     } else {
       return (m0 & ((b ^ 65535n) & 65535n));
     }
-  })() : (((op === 40n) || (op === 42n) || (op === 44n) || (op === 120n)) ? (() => {
+  })() : (((op === 40n) || (op === 42n) || (op === 44n) || (op === 187n) || (op === 120n)) ? (() => {
     const b = xavBit(nth(1n, ins));
     if ((al_truthy(xavAmirLlblRegP(fpm, nth(2n, ins))) ||
       al_truthy(xavAmirLlblRegP(fpm, nth(3n, ins))) ||
@@ -4122,14 +4161,17 @@ function xavAmirAddrReadOpP(op) {
               (
                 al_bool((op === 44n)) ||
                 (
-                  al_bool((op === 53n)) ||
+                  al_bool((op === 187n)) ||
                   (
-                    al_bool((op === 70n)) ||
+                    al_bool((op === 53n)) ||
                     (
-                      al_bool((op === 72n)) ||
+                      al_bool((op === 70n)) ||
                       (
-                        al_bool((op === 73n)) ||
-                        (al_bool((op === 120n)) || (al_bool((op === 135n)) || al_bool((op === 143n))))
+                        al_bool((op === 72n)) ||
+                        (
+                          al_bool((op === 73n)) ||
+                          (al_bool((op === 120n)) || (al_bool((op === 135n)) || al_bool((op === 143n))))
+                        )
                       )
                     )
                   )

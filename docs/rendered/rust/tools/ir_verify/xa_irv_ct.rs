@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -733,7 +733,7 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)
-    } else if ((op == 78) || (op == 139)) {
+    } else if ((op == 78) || (op == 189) || (op == 139)) {
         let a = xcb_reg(st, nth(2, ins));
         let old = xcb_reg(st, nth(1, ins));
         let r = if (xct_ko(a) == 0) {
@@ -774,7 +774,7 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 1, None)
     } else if (op == 42) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, None)
-    } else if (op == 44) {
+    } else if ((op == 44) || (op == 187)) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     } else if (op == 120) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, true)
@@ -794,12 +794,31 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 1, xcb_reg(st, nth(3, ins)))
     } else if (op == 43) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
-    } else if (op == 45) {
+    } else if ((op == 45) || (op == 188)) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
     } else if al_truthy(&(xcb_xmm_store_w(op))) {
         xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), xcb_xmm_store_w(op), xcb_reg(st, al_wrap((16 + nth(3, ins)))))
+    } else if (op == 190) {
+        xcb_step_rmw(c, st, ins, idx)
     } else {
         xcb_step_stack(c, st, ins, idx)
+    }
+}
+
+/// `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
+/// add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
+pub fn xcb_step_rmw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    if (!(al_truthy(&(fixnump(nth(5, ins)))) && (nth(5, ins) >= 23) && (nth(5, ins) <= 27))) {
+        (xct_viol(
+            c,
+            concat(xcb_where(c, idx), ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)")
+        ), st, 3, None)
+    } else {
+        let (c2, av) = xcb_load(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, None, idx);
+        let b = xcb_reg(st, nth(3, ins));
+        let (r, src) = xcb_alu(nth(5, ins), av, b);
+        let (c3, st3) = xcb_store(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx);
+        (c3, xcb_set_flags(st3, al_or(xct_s(av), || xct_s(b)), src), 0, None)
     }
 }
 
@@ -1402,7 +1421,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 137, 138, 139]
+        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
     ))) {
         xcb_step_unary(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(
@@ -1422,7 +1441,10 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             42,
             43,
             44,
+            187,
             45,
+            188,
+            190,
             81,
             95,
             96,
@@ -1468,7 +1490,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         vec![7, 8, 21, 59, 60]
     ))) {
         xcb_step_jmp(c, st, ins, idx)
-    } else if ((op == 75) || (op == 105)) {
+    } else if ((op == 75) || (op == 105) || (op == 51) || (op == 191)) {
         (c, st, 0, None)
     } else if al_truthy(&(xcb_simd_op_p(op))) {
         xcb_step_simd(c, st, ins, idx)

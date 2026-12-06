@@ -2151,12 +2151,22 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
     __xar_case_k = op
     if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105):
         return acc
+    elif al_equal(__xar_case_k, 191):
+        if ((tail(ins) is None) or
+            ((tail(tail(ins)) is None) and
+                numberp(nth(1, ins)) and
+                (not f64p(nth(1, ins))) and
+                (nth(1, ins) >= 0) and
+                (nth(1, ins) <= 31))):
+            return acc
+        else:
+            return xa_lean_push_invalid(191, acc)
     elif al_equal(__xar_case_k, 47):
         if (not al_truthy(xa_sb_has_p(nth(1, ins), tbl))):
             return xa_lean_push_invalid(47, acc)
         else:
             return acc
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168):
         return xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
         return xa_lean_push_regmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -2204,6 +2214,15 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_sib(44, nth(1, ins), nth(2, ins), nth(3, ins), 3, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 45):
         return xa_lean_push_sib(45, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 187):
+        return xa_lean_push_sib(187, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 188):
+        return xa_lean_push_sib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 190):
+        if al_truthy(xa_be_x64_rmw_alu_p(nth(5, ins))):
+            return xa_lean_push_sib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
+        else:
+            return xa_lean_push_invalid(190, acc)
     elif al_equal(__xar_case_k, 71):
         return xa_lean_push_aluimm(71, nth(2, ins), nth(1, ins), acc)
     elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 145):
@@ -2250,7 +2269,10 @@ def xa_lean_collect_rt_vex_loop(insts, pos, vbase, tbl, acc):
         if (((op >= 106) and (op <= 135)) or
             al_num_eq(op, 142) or
             ((op >= 151) and (op <= 163)) or
-            ((op >= 40) and (op <= 45))):
+            ((op >= 40) and (op <= 45)) or
+            al_num_eq(op, 187) or
+            al_num_eq(op, 188) or
+            al_num_eq(op, 190)):
             va = al_wrap((vbase + pos))
             nacc = xa_lean_inst_checks(ins, va, tbl, acc)
             return xa_lean_collect_rt_vex_loop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)

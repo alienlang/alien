@@ -1307,7 +1307,7 @@ func xaObjElfEmit(bundle any) any {
 	shdrRev := func() any {
 		__th_1 := nil
 		__th_2 := xaObjElfPushShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, __th_1)
-		__th_3 := xaObjElfPushShdr(1, 1, 6, 0, textOff, textSz, 0, 0, 16, 0, __th_2)
+		__th_3 := xaObjElfPushShdr(1, 1, 6, 0, textOff, textSz, 0, 0, 32, 0, __th_2)
 		__th_4 := xaObjElfPushShdr(7, 1, 3, 0, dataOff, dataSz, 0, 0, 16, 0, __th_3)
 		__th_5 := xaObjElfPushShdr(13, 8, 3, 0, bssOff, bssSz, 0, 0, 16, 0, __th_4)
 		__th_6 := xaObjElfPushShdr(18, 4, 64, 0, rtOff, rtSz, 6, 1, 8, 24, __th_5)

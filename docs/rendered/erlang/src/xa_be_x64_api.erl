@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 212 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 240 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_any_key_p/2, xa_be_x64_sh_put_keys/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_emit_fn_body_sv/19, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
+-export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_any_key_p/2, xa_be_x64_sh_put_keys/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_emit_fn_body_sv/19, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_emit_fn_body/17, xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
 
 %% Classify a hoistable stub move as `(list kind dst read-key)`: kind 'reg (GPR destination) or 'slot (8-byte
 %% `[rbp + off]` destination below the GC count header), read-key the GPR id or slot offset it reads (nil for an
@@ -121,11 +121,11 @@ xa_be_x64_sh_slot_touch(Ins, Off, Groot) ->
             true -> use;
             false -> nil
         end;
-        AlCase_4 when AlCase_4 =:= 148; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 120 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
+        AlCase_4 when AlCase_4 =:= 148; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 187; AlCase_4 =:= 120 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
             true -> use;
             false -> nil
         end;
-        AlCase_5 when AlCase_5 =:= 41; AlCase_5 =:= 43; AlCase_5 =:= 45 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+        AlCase_5 when AlCase_5 =:= 41; AlCase_5 =:= 43; AlCase_5 =:= 45; AlCase_5 =:= 188; AlCase_5 =:= 190 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
             true -> use;
             false -> nil
         end;
@@ -227,8 +227,8 @@ xa_be_x64_sh_dead_walk(Iv, N, LblPos, Kind, Dst, CallArityM, I, Wl, Seen, Budget
                             B1
                         )
                 end;
-                51 -> xa_be_x64_sh_dead_walk(Iv, N, LblPos, Kind, Dst, CallArityM, al_wrap((I + 1)), Wl, Seen, B1);
-                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6 -> Tgt = al_nth(2, Ins),
+                AlCase_1 when AlCase_1 =:= 51; AlCase_1 =:= 191 -> xa_be_x64_sh_dead_walk(Iv, N, LblPos, Kind, Dst, CallArityM, al_wrap((I + 1)), Wl, Seen, B1);
+                AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6 -> Tgt = al_nth(2, Ins),
                 Ti = maps:get(Tgt, LblPos, nil),
                 case (not (Ti =:= nil orelse Ti =:= [])) of
                     true -> xa_be_x64_sh_dead_walk(
@@ -261,7 +261,7 @@ xa_be_x64_sh_dead_walk(Iv, N, LblPos, Kind, Dst, CallArityM, I, Wl, Seen, Budget
                         end
                     end
                 end;
-                AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8 -> Tgt_1 = al_nth(1, Ins),
+                AlCase_3 when AlCase_3 =:= 7; AlCase_3 =:= 8 -> Tgt_1 = al_nth(1, Ins),
                 Ti_1 = maps:get(Tgt_1, LblPos, nil),
                 case (not (Ti_1 =:= nil orelse Ti_1 =:= [])) of
                     true -> xa_be_x64_sh_dead_p(Iv, N, LblPos, Kind, Dst, CallArityM, al_cons(Ti_1, Wl), Seen, B1);
@@ -1212,7 +1212,7 @@ xa_be_x64_sh_rbp_escape_p(Ins) ->
         14 -> (al_nth(2, Ins) =:= 5);
         148 -> ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5));
         1 -> ((al_nth(2, Ins) =:= 5) andalso (not (al_nth(1, Ins) =:= 4)));
-        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 76; AlCase_1 =:= 136; AlCase_1 =:= 144; AlCase_1 =:= 145 -> (al_nth(3, Ins) =:= 5);
+        AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74; AlCase_1 =:= 76; AlCase_1 =:= 136; AlCase_1 =:= 144; AlCase_1 =:= 145 -> (al_nth(3, Ins) =:= 5);
         AlCase_2 when AlCase_2 =:= 17; AlCase_2 =:= 56; AlCase_2 =:= 71; AlCase_2 =:= 79 -> (al_nth(2, Ins) =:= 5);
         _ -> nil
     end.
@@ -1300,7 +1300,7 @@ xa_be_x64_gs_grow_p(Ins) ->
         11 -> ((al_nth(1, Ins) =:= 4) andalso (not (is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) >= 0))));
         AlCase_2 when AlCase_2 =:= 72; AlCase_2 =:= 73 -> (al_nth(3, Ins) =:= 4);
         AlCase_3 when AlCase_3 =:= 76; AlCase_3 =:= 140; AlCase_3 =:= 145 -> (al_nth(2, Ins) =:= 4);
-        AlCase_4 when AlCase_4 =:= 1; AlCase_4 =:= 2; AlCase_4 =:= 4; AlCase_4 =:= 14; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 19; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 29; AlCase_4 =:= 30; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 37; AlCase_4 =:= 38; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 56; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 67; AlCase_4 =:= 69; AlCase_4 =:= 70; AlCase_4 =:= 77; AlCase_4 =:= 78; AlCase_4 =:= 80; AlCase_4 =:= 84; AlCase_4 =:= 93; AlCase_4 =:= 120; AlCase_4 =:= 132; AlCase_4 =:= 135; AlCase_4 =:= 137; AlCase_4 =:= 183; AlCase_4 =:= 138; AlCase_4 =:= 139; AlCase_4 =:= 141; AlCase_4 =:= 143; AlCase_4 =:= 148; AlCase_4 =:= 163; AlCase_4 =:= 177 -> (al_nth(1, Ins) =:= 4);
+        AlCase_4 when AlCase_4 =:= 1; AlCase_4 =:= 2; AlCase_4 =:= 4; AlCase_4 =:= 14; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 19; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 29; AlCase_4 =:= 30; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 37; AlCase_4 =:= 38; AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 187; AlCase_4 =:= 56; AlCase_4 =:= 57; AlCase_4 =:= 58; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 67; AlCase_4 =:= 69; AlCase_4 =:= 70; AlCase_4 =:= 77; AlCase_4 =:= 78; AlCase_4 =:= 189; AlCase_4 =:= 80; AlCase_4 =:= 84; AlCase_4 =:= 93; AlCase_4 =:= 120; AlCase_4 =:= 132; AlCase_4 =:= 135; AlCase_4 =:= 137; AlCase_4 =:= 183; AlCase_4 =:= 138; AlCase_4 =:= 139; AlCase_4 =:= 141; AlCase_4 =:= 143; AlCase_4 =:= 148; AlCase_4 =:= 163; AlCase_4 =:= 177 -> (al_nth(1, Ins) =:= 4);
         _ -> nil
     end.
 
@@ -1433,7 +1433,7 @@ xa_be_x64_gs_flags_walk(Iv, N, LblPos, I, Wl, Seen, Budget) ->
                     true -> xa_be_x64_gs_flags_dead_p(Iv, N, LblPos, Wl, Seen, B1);
                     false -> xa_be_x64_gs_flags_walk(Iv, N, LblPos, al_wrap((I + 1)), Wl, al_put(Seen, I, true), B1)
                 end;
-                false -> case (Op =:= 51) of
+                false -> case ((Op =:= 51) orelse (Op =:= 191)) of
                     true -> xa_be_x64_gs_flags_walk(Iv, N, LblPos, al_wrap((I + 1)), Wl, Seen, B1);
                     false -> case ((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 60)) of
                         true -> nil;
@@ -1494,7 +1494,7 @@ xa_be_x64_gs_local_clobber(Iv, I, N, R11Done, FlDone, K) ->
             Ins = al_at(Iv, I),
             Op = al_car(Ins),
             case al_truthy(case Op of
-                AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 21; AlCase_1 =:= 51; AlCase_1 =:= 60; AlCase_1 =:= 75 -> true;
+                AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 21; AlCase_1 =:= 51; AlCase_1 =:= 191; AlCase_1 =:= 60; AlCase_1 =:= 75 -> true;
                 _ -> nil
             end) of
                 true -> unknown;
@@ -1710,7 +1710,602 @@ xa_be_x64_guard_sink_cfg(Ir) ->
             end
     end.
 
-%% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
+%% Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
+%% reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
+% local
+xa_be_x64_nzc_refs(Stk, M) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> M;
+        false -> case (not al_pairp(al_car(Stk))) of
+            true -> xa_be_x64_nzc_refs(al_cdr(Stk), M);
+            false -> case ((al_car(al_car(Stk)) =:= 'blk-ref') andalso al_pairp(al_cdr(al_car(Stk)))) of
+                true -> Nm = al_nth(1, al_car(Stk)),
+                xa_be_x64_nzc_refs(
+                    al_cons(al_cdr(al_cdr(al_car(Stk))), al_cdr(Stk)),
+                    al_put(M, Nm, al_wrap((case maps:is_key(Nm, M) of
+                        true -> maps:get(Nm, M, nil);
+                        false -> 0
+                    end + 1)))
+                );
+                false -> xa_be_x64_nzc_refs([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], M)
+            end
+        end
+    end.
+
+%% Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+% local
+xa_be_x64_nzc_all_forms(Blks, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            B = xa_air_v_blk_at(Blks, I),
+            Insts = xa_air_blk_insts(B),
+            Acc1 = xa_be_x64_nzc_insts_forms(Insts, 0, xa_air_v_ninsts(Insts), al_cons(xa_air_blk_term(B), Acc)),
+            xa_be_x64_nzc_all_forms(Blks, al_wrap((I + 1)), N, Acc1)
+    end.
+
+%% Pushes the instructions i..n-1 of one block onto acc.
+% local
+xa_be_x64_nzc_insts_forms(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xa_be_x64_nzc_insts_forms(Insts, al_wrap((I + 1)), N, al_cons(xa_air_v_inst_at(Insts, I), Acc))
+    end.
+
+%% Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
+% local
+xa_be_x64_nzc_defs(Blks, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+            xa_be_x64_nzc_defs(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                xa_be_x64_nzc_defs_insts(Insts, 0, xa_air_v_ninsts(Insts), M)
+            )
+    end.
+
+%% Adds the single-destination definitions of instructions i..n-1 to m.
+% local
+xa_be_x64_nzc_defs_insts(Insts, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            xa_be_x64_nzc_defs_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                    true -> al_put(M, xa_air_v_dst_name(al_car(Ds)), Ins);
+                    false -> M
+                end
+            )
+    end.
+
+%% Splits an `l.ne`/`l.eq` of an i64 variable and an integer immediate (either order) into (var-name . k), else nil.
+% local
+xa_be_x64_nzc_var_imm(Args, Valtbl) ->
+    A = al_nth(0, Args),
+    B = al_nth(1, Args),
+    case ((xa_air_v_op_tag(A) =:= var) andalso
+        (xa_air_v_op_tag(B) =:= 'imm-i') andalso
+        (al_str(xa_air_v_op_type(A, Valtbl)) =:= "i64")) of
+        true -> al_cons(xa_air_v_op_arg1(A), xa_air_v_op_arg1(B));
+        false -> case ((xa_air_v_op_tag(B) =:= var) andalso
+            (xa_air_v_op_tag(A) =:= 'imm-i') andalso
+            (al_str(xa_air_v_op_type(B, Valtbl)) =:= "i64")) of
+            true -> al_cons(xa_air_v_op_arg1(B), xa_air_v_op_arg1(A));
+            false -> nil
+        end
+    end.
+
+%% True when i64 instruction `ins` computes zero exactly when var v equals k: `v ^ k`, `v - k`, `v + (-k)` or
+%% `~v` for k = -1, so it is nonzero wherever v != k is known.
+% local
+xa_be_x64_nzc_diff_p(Ins, V, K) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    A = al_nth(0, Args),
+    B = al_nth(1, Args),
+    AV = ((xa_air_v_op_tag(A) =:= var) andalso (xa_air_v_op_arg1(A) =:= V)),
+    BV = ((xa_air_v_op_tag(B) =:= var) andalso (xa_air_v_op_arg1(B) =:= V)),
+    AK = ((xa_air_v_op_tag(A) =:= 'imm-i') andalso (xa_air_v_op_arg1(A) == K)),
+    BK = ((xa_air_v_op_tag(B) =:= 'imm-i') andalso (xa_air_v_op_arg1(B) == K)),
+    case (not (al_str(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins)))) =:= "i64")) of
+        true -> nil;
+        false -> case (Op =:= "l.xor") of
+            true -> case case al_truthy(AV) of true -> BK; false -> nil end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(BV) of true -> AK; false -> nil end
+            end;
+            false -> case (Op =:= "l.sub") of
+                true -> case al_truthy(AV) of true -> BK; false -> nil end;
+                false -> case (Op =:= "l.add") of
+                    true -> case case al_truthy(AV) of
+                        true ->
+                            ((xa_air_v_op_tag(B) =:= 'imm-i') andalso ((xa_air_v_op_arg1(B) + K) == 0));
+                        false -> nil
+                    end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case al_truthy(BV) of
+                                true ->
+                                    ((xa_air_v_op_tag(A) =:= 'imm-i') andalso ((xa_air_v_op_arg1(A) + K) == 0));
+                                false -> nil
+                            end
+                    end;
+                    false -> case (Op =:= "l.not") of
+                        true -> case al_truthy(AV) of true -> (K == -1); false -> nil end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Scans the instructions of a single-entry block in which v != k holds, adding to res the destination of each i64
+%% `l.ctz` whose operand is v (k = 0) or an earlier value of the block that is zero only when v = k.
+% local
+xa_be_x64_nzc_scan(Insts, I, N, V, K, Nzs, Res) ->
+    case (I >= N) of
+        true -> Res;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            D = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> al_car(Ds);
+                false -> nil
+            end,
+            Args = xa_air_inst_args(Ins),
+            A = case (is_list(Args) andalso Args =/= []) of
+                true -> al_car(Args);
+                false -> nil
+            end,
+            case (D =:= nil orelse D =:= []) of
+                true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, Res);
+                false -> case ((al_str(xa_air_inst_op(Ins)) =:= "l.ctz") andalso
+                    (xa_air_v_op_tag(A) =:= var) andalso
+                    (al_str(xa_air_v_dst_type(D)) =:= "i64") andalso
+                    maps:is_key(xa_air_v_op_arg1(A), Nzs)) of
+                    true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, al_put(Res, xa_air_v_dst_name(D), true));
+                    false -> case al_truthy(xa_be_x64_nzc_diff_p(Ins, V, K)) of
+                        true -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, al_put(Nzs, xa_air_v_dst_name(D), true), Res);
+                        false -> xa_be_x64_nzc_scan(Insts, al_wrap((I + 1)), N, V, K, Nzs, Res)
+                    end
+                end
+            end
+    end.
+
+%% For block i ending in `br c T F` with c = `v != k` (or `v == k`), scans the arm where v != k when that arm is not
+%% the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
+% local
+xa_be_x64_nzc_blk(Blks, I, Defs, Refs, Valtbl, Entry, Res) ->
+    Tm = xa_air_blk_term(xa_air_v_blk_at(Blks, I)),
+    Targs = case (is_list(Tm) andalso Tm =/= []) of
+        true -> xa_air_term_args(Tm);
+        false -> nil
+    end,
+    C = case (is_list(Targs) andalso Targs =/= []) of
+        true -> al_car(Targs);
+        false -> nil
+    end,
+    Cdef = case ((is_list(Tm) andalso Tm =/= []) andalso
+        (al_str(xa_air_term_op(Tm)) =:= "br") andalso
+        (xa_air_v_op_tag(C) =:= var) andalso
+        maps:is_key(xa_air_v_op_arg1(C), Defs)) of
+        true -> maps:get(xa_air_v_op_arg1(C), Defs, nil);
+        false -> nil
+    end,
+    Cop = case (Cdef =:= nil orelse Cdef =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Cdef))
+    end,
+    Vk = case ((Cop =:= "l.ne") orelse (Cop =:= "l.eq")) of
+        true -> xa_be_x64_nzc_var_imm(xa_air_inst_args(Cdef), Valtbl);
+        false -> nil
+    end,
+    Tn = case (Vk =:= nil orelse Vk =:= []) of
+        true -> nil;
+        false -> xa_air_v_op_arg1(al_nth(1, Targs))
+    end,
+    Fn = case (Vk =:= nil orelse Vk =:= []) of
+        true -> nil;
+        false -> xa_air_v_op_arg1(al_nth(2, Targs))
+    end,
+    Sn = case (Cop =:= "l.ne") of
+        true -> Tn;
+        false -> Fn
+    end,
+    case ((Vk =:= nil orelse Vk =:= []) orelse
+        (not is_list(Tn)) orelse
+        (not is_list(Fn)) orelse
+        (Tn =:= Fn) orelse
+        (Sn =:= Entry) orelse
+        (not maps:is_key(Sn, Refs)) orelse
+        (not (maps:get(Sn, Refs, nil) =:= 1))) of
+        true -> Res;
+        false -> xa_be_x64_nzc_target(Blks, 0, xa_air_v_nblks(Blks), Sn, al_car(Vk), al_cdr(Vk), Res)
+    end.
+
+%% Finds block sn and scans it with v != k known (an initial nonzero set {v} when k = 0).
+% local
+xa_be_x64_nzc_target(Blks, J, N, Sn, V, K, Res) ->
+    case (J >= N) of
+        true -> Res;
+        false -> case (xa_air_blk_name(xa_air_v_blk_at(Blks, J)) =:= Sn) of
+            true -> Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, J)),
+            xa_be_x64_nzc_scan(
+                Insts,
+                0,
+                xa_air_v_ninsts(Insts),
+                V,
+                K,
+                case (K == 0) of
+                    true -> al_put(#{}, V, true);
+                    false -> #{}
+                end,
+                Res
+            );
+            false -> xa_be_x64_nzc_target(Blks, al_wrap((J + 1)), N, Sn, V, K, Res)
+        end
+    end.
+
+%% Applies xa-be-x64-nzc-blk to blocks i..n-1.
+% local
+xa_be_x64_nzc_blks(Blks, I, N, Defs, Refs, Valtbl, Entry, Res) ->
+    case (I >= N) of
+        true -> Res;
+        false ->
+            xa_be_x64_nzc_blks(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                Defs,
+                Refs,
+                Valtbl,
+                Entry,
+                xa_be_x64_nzc_blk(Blks, I, Defs, Refs, Valtbl, Entry, Res)
+            )
+    end.
+
+%% True when some instruction of blocks i..n-1 is an `l.ctz` (so functions without one skip the analysis).
+% local
+xa_be_x64_nzc_has_ctz_p(Blks, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_nzc_insts_ctz_p(
+            xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+            0,
+            xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(Blks, I)))
+        )) of
+            true -> true;
+            false -> xa_be_x64_nzc_has_ctz_p(Blks, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when one of instructions i..n-1 is an `l.ctz`.
+% local
+xa_be_x64_nzc_insts_ctz_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))) =:= "l.ctz") of
+            true -> true;
+            false -> xa_be_x64_nzc_insts_ctz_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
+%% reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
+%% Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+xa_be_x64_nz_ctz_map(AirFn) ->
+    Blks = xa_air_fn_blocks(AirFn),
+    N = xa_air_v_nblks(Blks),
+    case ((N =:= 0) orelse (not al_truthy(xa_be_x64_nzc_has_ctz_p(Blks, 0, N)))) of
+        true -> nil;
+        false ->
+            Refs = xa_be_x64_nzc_refs(xa_be_x64_nzc_all_forms(Blks, 0, N, nil), #{}),
+            Defs = xa_be_x64_nzc_defs(Blks, 0, N, #{}),
+            xa_be_x64_nzc_blks(
+                Blks,
+                0,
+                N,
+                Defs,
+                Refs,
+                xa_air_fn_valtbl(AirFn),
+                xa_air_blk_name(xa_air_v_blk_at(Blks, 0)),
+                #{}
+            )
+    end.
+
+%% True when ctx (slot 14, xa-be-x64-nz-ctz-map) proves the source of the `l.ctz` with destination d0 nonzero.
+xa_be_x64_nz_ctz_p(Ctx, D0) ->
+    M = case (al_len(Ctx) > 14) of
+        true -> al_at(Ctx, 14);
+        false -> nil
+    end,
+    ((not (M =:= nil orelse M =:= [])) andalso maps:is_key(xa_air_v_dst_name(D0), M)).
+
+%% MIR ALU opcode (23 add, 24 sub, 25 or, 26 and, 27 xor) of an i64 combine whose one operand is var w (the left
+%% one for sub), or 0.
+% local
+xa_be_x64_rmw_op(Ins, W) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    A = al_nth(0, Args),
+    B = al_nth(1, Args),
+    AW = ((xa_air_v_op_tag(A) =:= var) andalso (xa_air_v_op_arg1(A) =:= W)),
+    BW = ((xa_air_v_op_tag(B) =:= var) andalso (xa_air_v_op_arg1(B) =:= W)),
+    Code = case (Op =:= "l.add") of
+        true -> 23;
+        false -> case (Op =:= "l.sub") of
+            true -> 24;
+            false -> case (Op =:= "l.or") of
+                true -> 25;
+                false -> case (Op =:= "l.and") of
+                    true -> 26;
+                    false -> case (Op =:= "l.xor") of
+                        true -> 27;
+                        false -> 0
+                    end
+                end
+            end
+        end
+    end,
+    case ((Code =:= 0) orelse (al_truthy(AW) andalso al_truthy(BW))) of
+        true -> 0;
+        false -> case (Code =:= 24) of
+            true -> case al_truthy(AW) of
+                true -> 24;
+                false -> 0
+            end;
+            false -> case (al_truthy(AW) orelse al_truthy(BW)) of
+                true -> Code;
+                false -> 0
+            end
+        end
+    end.
+
+%% True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
+%% store or call, so delaying the load past them changes nothing.
+% local
+xa_be_x64_rmw_pure_p(Ins) ->
+    xa_air_rt_in_list_p(
+        al_str(xa_air_inst_op(Ins)),
+        [
+            "l.add",
+            "l.sub",
+            "l.mul",
+            "l.and",
+            "l.or",
+            "l.xor",
+            "l.shl",
+            "l.shr",
+            "l.sar",
+            "l.not",
+            "l.neg",
+            "l.ctz",
+            "l.clz",
+            "l.popcnt",
+            "l.eq",
+            "l.ne",
+            "l.lt",
+            "l.le",
+            "l.gt",
+            "l.ge",
+            "l.ult",
+            "l.ule",
+            "l.ugt",
+            "l.uge",
+            "l.zext",
+            "l.sext",
+            "l.trunc"
+        ]
+    ).
+
+%% Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
+% local
+xa_be_x64_rmw_find_op(Insts, K, N, W, Fuel) ->
+    case ((K >= N) orelse (Fuel =< 0)) of
+        true -> -1;
+        false -> case (xa_be_x64_rmw_op(xa_air_v_inst_at(Insts, K), W) > 0) of
+            true -> K;
+            false -> case al_truthy(xa_be_x64_rmw_pure_p(xa_air_v_inst_at(Insts, K))) of
+                true -> xa_be_x64_rmw_find_op(Insts, al_wrap((K + 1)), N, W, al_wrap((Fuel - 1)));
+                false -> -1
+            end
+        end
+    end.
+
+%% GPR of var operand o under the function's allocation, or -1 when it is not a register-resident var.
+% local
+xa_be_x64_rmw_gpr(O, Ctx) ->
+    case (xa_air_v_op_tag(O) =:= var) of
+        true -> xa_be_x64_op_gpr_id(xa_be_x64_vreg_loc(xa_air_v_op_arg1(O), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)));
+        false -> -1
+    end.
+
+%% True when `ins` is a plain i64 `l.load`/`l.store` whose first two non-type operands are vars named p and o.
+% local
+xa_be_x64_rmw_mem_p(Ins, Opname, P, O) ->
+    Args = xa_air_inst_args(Ins),
+    ((al_str(xa_air_inst_op(Ins)) =:= Opname) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type') andalso
+        (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "i64") andalso
+        (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+        (xa_air_v_op_tag(al_nth(2, Args)) =:= var) andalso
+        ((P =:= nil orelse P =:= []) orelse
+            ((xa_air_v_op_arg1(al_nth(1, Args)) =:= P) andalso (xa_air_v_op_arg1(al_nth(2, Args)) =:= O)))).
+
+%% Records one fusible triple starting at load index i of a block in m: the load and combine are skipped and the
+%% store becomes `(op [b+i], x)`. Requires single-use i64 results, the combine directly before the store, the same
+%% register-resident base/offset vars on both memory ops, and only pure ops between load and combine.
+% local
+xa_be_x64_rmw_at(Insts, I, N, Ctx, M) ->
+    Ld = xa_air_v_inst_at(Insts, I),
+    Ds = xa_air_inst_dsts(Ld),
+    case (not ((is_list(Ds) andalso Ds =/= []) andalso
+        al_null(al_cdr(Ds)) andalso
+        (al_str(xa_air_v_dst_type(al_car(Ds))) =:= "i64") andalso
+        al_truthy(xa_be_x64_rmw_mem_p(Ld, "l.load", nil, nil)))) of
+        true -> M;
+        false ->
+            W = xa_air_v_dst_name(al_car(Ds)),
+            Args = xa_air_inst_args(Ld),
+            P = xa_air_v_op_arg1(al_nth(1, Args)),
+            O = xa_air_v_op_arg1(al_nth(2, Args)),
+            K = case (xa_be_x64_use_cnt(al_at(Ctx, 8), W) =:= 1) of
+                true -> xa_be_x64_rmw_find_op(Insts, al_wrap((I + 1)), N, W, 8);
+                false -> -1
+            end,
+            A = case (K >= 0) of
+                true -> xa_air_v_inst_at(Insts, K);
+                false -> nil
+            end,
+            Ads = case (A =:= nil orelse A =:= []) of
+                true -> nil;
+                false -> xa_air_inst_dsts(A)
+            end,
+            Nw = case ((is_list(Ads) andalso Ads =/= []) andalso
+                al_null(al_cdr(Ads)) andalso
+                (al_str(xa_air_v_dst_type(al_car(Ads))) =:= "i64")) of
+                true -> xa_air_v_dst_name(al_car(Ads));
+                false -> nil
+            end,
+            S = case ((not (Nw =:= nil orelse Nw =:= [])) andalso (al_wrap((K + 1)) < N)) of
+                true -> xa_air_v_inst_at(Insts, al_wrap((K + 1)));
+                false -> nil
+            end,
+            Sv = case (S =:= nil orelse S =:= []) of
+                true -> nil;
+                false -> al_nth(3, xa_air_inst_args(S))
+            end,
+            Bg = xa_be_x64_rmw_gpr(al_nth(1, Args), Ctx),
+            Ig = xa_be_x64_rmw_gpr(al_nth(2, Args), Ctx),
+            case (not ((not (S =:= nil orelse S =:= [])) andalso
+                al_truthy(xa_be_x64_rmw_mem_p(S, "l.store", P, O)) andalso
+                (xa_air_v_op_tag(Sv) =:= var) andalso
+                (xa_air_v_op_arg1(Sv) =:= Nw) andalso
+                (xa_be_x64_use_cnt(al_at(Ctx, 8), Nw) =:= 1) andalso
+                (al_truthy(xa_be_x64_sib_regs_ok_p(Bg, Ig)) orelse al_truthy(xa_be_x64_sib_regs_ok_p(Ig, Bg))))) of
+                true -> M;
+                false ->
+                    Aargs = xa_air_inst_args(A),
+                    X = case ((xa_air_v_op_tag(al_car(Aargs)) =:= var) andalso (xa_air_v_op_arg1(al_car(Aargs)) =:= W)) of
+                        true -> al_nth(1, Aargs);
+                        false -> al_car(Aargs)
+                    end,
+                    Swap = (not al_truthy(xa_be_x64_sib_regs_ok_p(Bg, Ig))),
+                    case (not ((xa_air_v_op_tag(X) =:= var) orelse
+                        ((xa_air_v_op_tag(X) =:= 'imm-i') andalso al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(X)))))) of
+                        true -> M;
+                        false ->
+                            al_put(al_put(al_put(M, ("s:" ++ W), true), ("s:" ++ Nw), true), ("r:" ++ Nw), [
+    case al_truthy(Swap) of
+        true -> Ig;
+        false -> Bg
+    end,
+    case al_truthy(Swap) of
+        true -> Bg;
+        false -> Ig
+    end,
+    X,
+    xa_be_x64_rmw_op(A, W)
+])
+                    end
+            end
+    end.
+
+%% Scans instructions i..n-1 of one block for fusible read-modify-write triples.
+% local
+xa_be_x64_rmw_insts(Insts, I, N, Ctx, M) ->
+    case (I >= N) of
+        true -> M;
+        false -> xa_be_x64_rmw_insts(Insts, al_wrap((I + 1)), N, Ctx, xa_be_x64_rmw_at(Insts, I, N, Ctx, M))
+    end.
+
+%% Scans blocks i..n-1.
+% local
+xa_be_x64_rmw_blks(Blks, I, N, Ctx, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+            xa_be_x64_rmw_blks(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                Ctx,
+                xa_be_x64_rmw_insts(Insts, 0, xa_air_v_ninsts(Insts), Ctx, M)
+            )
+    end.
+
+%% Map of the fused read-modify-write triples of a function (keys "s:<load or combine dst>" are skipped,
+%% "r:<combine dst>" gives the store's `(base-gpr idx-gpr x-operand alu-op)`), or nil when there is none.
+xa_be_x64_rmw_map(AirFn, Ctx) ->
+    Blks = xa_air_fn_blocks(AirFn),
+    M = xa_be_x64_rmw_blks(Blks, 0, xa_air_v_nblks(Blks), Ctx, #{}),
+    case (al_len(M) =:= 0) of
+        true -> nil;
+        false -> M
+    end.
+
+%% True for the ALU opcodes a read-modify-write (190) may name.
+xa_be_x64_rmw_alu_p(Op) ->
+    (is_number(Op) andalso (not is_float(Op)) andalso (Op >= 23) andalso (Op =< 27)).
+
+%% The fusion entry of AIR instruction ins (ctx slot 15): 'skip for a fused load or combine, the store's entry for a
+%% fused store, else nil.
+xa_be_x64_rmw_entry(Ctx, Ins) ->
+    M = case (al_len(Ctx) > 15) of
+        true -> al_at(Ctx, 15);
+        false -> nil
+    end,
+    case (M =:= nil orelse M =:= []) of
+        true -> nil;
+        false ->
+            Ds = xa_air_inst_dsts(Ins),
+            case ((is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                maps:is_key(("s:" ++ xa_air_v_dst_name(al_car(Ds))), M)) of
+                true -> skip;
+                false -> case ((Ds =:= nil orelse Ds =:= []) andalso
+                    (al_str(xa_air_inst_op(Ins)) =:= "l.store") andalso
+                    al_pairp(al_cdr(al_cdr(al_cdr(xa_air_inst_args(Ins))))) andalso
+                    (xa_air_v_op_tag(al_nth(3, xa_air_inst_args(Ins))) =:= var)) of
+                    true -> maps:get(("r:" ++ xa_air_v_op_arg1(al_nth(3, xa_air_inst_args(Ins)))), M, nil);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when one of instructions i..j-1 (below n) belongs to a fused read-modify-write triple, so no lookahead
+%% fusion may consume it (its load or combine is skipped and its store reads the operands' registers).
+xa_be_x64_rmw_near_p(Ctx, Insts, I, J, N) ->
+    case ((I >= J) orelse (I >= N) orelse (not (al_len(Ctx) > 15)) orelse al_null(al_at(Ctx, 15))) of
+        true -> nil;
+        false -> case (not al_null(xa_be_x64_rmw_entry(Ctx, xa_air_v_inst_at(Insts, I)))) of
+            true -> true;
+            false -> xa_be_x64_rmw_near_p(Ctx, Insts, al_wrap((I + 1)), J, N)
+        end
+    end.
+
+%% Emits a fused store `(190 b i x 0 op)`, loading an immediate or spilled combine operand into r11 first.
+xa_be_x64_emit_rmw(E, Ctx, St) ->
+    X = al_nth(2, E),
+    Xg = xa_be_x64_rmw_gpr(X, Ctx),
+    case (Xg >= 0) of
+        true -> xa_be_x64_emit([190, al_nth(0, E), al_nth(1, E), Xg, 0, al_nth(3, E)], St);
+        false ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_load_op_gpr(X, 11, al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4), nil, al_at(Ctx, 1), _Th1),
+            xa_be_x64_emit([190, al_nth(0, E), al_nth(1, E), 11, 0, al_nth(3, E)], _Th2)
+    end.
+
 %% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 %% `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 xa_be_x64_emit_fn_body_sv_td(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap, FnLbl, EntryAliases, NoguardP, BlkLblMap, Bmap, UseCntM, BjoinM, EmitOrd, Target, CloSelfVids, Cmod1, SvM, Td) ->
@@ -1757,7 +2352,7 @@ xa_be_x64_emit_fn_body_sv_td(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap,
     JtblBlkM = al_car(JblRes),
     Cmod2 = al_cdr(JblRes),
     Layout = xa_air_opt_loop_layout(EmitOrd, Blks, Bmap, nil, nil),
-    Ctx = al_vec([
+    Ctx0 = al_vec([
         FnLblMap,
         DataMap,
         LocMap,
@@ -1771,8 +2366,11 @@ xa_be_x64_emit_fn_body_sv_td(AirLFn, RaRes, LocMap, Vmap, Fr, FnLblMap, DataMap,
         al_cdr(Layout),
         xa_be_x64_save_plan_map(xa_air_ra_res_save_plan(RaRes), #{}),
         JtblBlkM,
-        Td
+        Td,
+        xa_be_x64_nz_ctz_map(AirLFn),
+        nil
     ]),
+    Ctx = vec_set(Ctx0, 15, xa_be_x64_rmw_map(AirLFn, Ctx0)),
     St0 = [nil, nil, xa_dws_x64_reset(Cmod2)],
     St1 = xa_be_x64_emit_prologue_opts(FnLbl, EntryAliases, NoguardP, Fr, St0),
     St2 = xa_be_x64_emit_entry_params(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St1),
@@ -3599,12 +4197,12 @@ xa_be_x64_compile_mod_loop_facts(Funcs, FnLblMap, DataMap, Cmod, FastRaP, CheckP
             end
     end.
 
-%% Starts each raw module leaf that other module functions call on a 16-byte boundary, as C compilers align
-%% function entries; entry points called only from outside the module keep the packed layout.
+%% Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
+%% leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
 xa_be_x64_ipra_align(Ipra, Fn, Ir) ->
     case ((Ipra =:= nil orelse Ipra =:= []) orelse (not maps:is_key(xa_air_fn_name(Fn), al_at(Ipra, 3)))) of
         true -> Ir;
-        false -> al_cons([51], Ir)
+        false -> al_cons([191], Ir)
     end.
 
 %% Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.

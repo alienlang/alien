@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -979,7 +979,7 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 			xctS(a),
 			nil,
 		), 0, nil)
-	} else if ((op == 78) || (op == 139)) {
+	} else if ((op == 78) || (op == 189) || (op == 139)) {
 		a := xcbReg(st, nth(2, ins))
 		old := xcbReg(st, nth(1, ins))
 		r := func() any { if (xctKo(a) == 0) { return xctJoin(old, xctMk(xctS(a), 65408, 0, true, true, nil, nil)) }; return xctMk(xctS(a), 65408, 0, true, true, nil, nil) }()
@@ -1020,7 +1020,7 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 1, nil)
 	} else if (op == 42) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 4, nil)
-	} else if (op == 44) {
+	} else if ((op == 44) || (op == 187)) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 8, nil)
 	} else if (op == 120) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 4, true)
@@ -1040,7 +1040,7 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 1, xcbReg(st, nth(3, ins)))
 	} else if (op == 43) {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 4, xcbReg(st, nth(3, ins)))
-	} else if (op == 45) {
+	} else if ((op == 45) || (op == 188)) {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 8, xcbReg(st, nth(3, ins)))
 	} else if alTruthy(xcbXmmStoreW(op)) {
 		return xcbSt(
@@ -1053,8 +1053,27 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 			xcbXmmStoreW(op),
 			xcbReg(st, alWrap((16 + nth(3, ins)))),
 		)
+	} else if (op == 190) {
+		return xcbStepRmw(c, st, ins, idx)
 	} else {
 		return xcbStepStack(c, st, ins, idx)
+	}
+}
+
+// `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
+// add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
+func xcbStepRmw(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+	if (!(alTruthy(fixnump(nth(5, ins))) && (nth(5, ins) >= 23) && (nth(5, ins) <= 27))) {
+		return xctViol(
+			c,
+			alCat(xcbWhere(c, idx), ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)"),
+		), st, 3, nil
+	} else {
+		c2, av := xcbLoad(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, nil, idx)
+		b := xcbReg(st, nth(3, ins))
+		r, src := xcbAlu(nth(5, ins), av, b)
+		c3, st3 := xcbStore(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx)
+		return c3, xcbSetFlags(st3, alOr(xctS(av), func() any { return xctS(b) }), src), 0, nil
 	}
 }
 
@@ -1688,7 +1707,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 137, 138, 139},
+		[]any{52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139},
 	)) {
 		return xcbStepUnary(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(
@@ -1708,7 +1727,10 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 			42,
 			43,
 			44,
+			187,
 			45,
+			188,
+			190,
 			81,
 			95,
 			96,
@@ -1754,7 +1776,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		[]any{7, 8, 21, 59, 60},
 	)) {
 		return xcbStepJmp(c, st, ins, idx)
-	} else if ((op == 75) || (op == 105)) {
+	} else if ((op == 75) || (op == 105) || (op == 51) || (op == 191)) {
 		return alValues(c, st, 0, nil)
 	} else if alTruthy(xcbSimdOpP(op)) {
 		return xcbStepSimd(c, st, ins, idx)

@@ -1371,6 +1371,21 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
             let __th_3 = xa_be_x64_wrap_reg_width(rd, "i8", true, __th_2);
             xa_be_x64_store_gpr(dst_xloc, rd, __th_3)
         }
+    } else if (al_truthy(&(xa_be_x64_w64_p(mty))) &&
+        (al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og))) || al_truthy(&(xa_be_x64_sib_regs_ok_p(og, bg))))) {
+        let swap_bo = (!(al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og)))));
+        let rd = (if (dg >= 0) { dg } else { 11 });
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit(
+            vec![
+                187,
+                rd,
+                (if al_truthy(&(swap_bo)) { og } else { bg }),
+                (if al_truthy(&(swap_bo)) { bg } else { og })
+            ],
+            __th_1
+        );
+        xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
     } else {
         let use_t0 = ((dg < 0) && ((!(mty == "f64")) && (!(mty == "f32"))));
         let areg = (if al_truthy(&(use_t0)) { xa_be_x64_pick_gpr_temp(None) } else { 11 });
@@ -1637,6 +1652,19 @@ pub fn xa_be_x64_emit_store(args: Val, sc_p: Val, loc_map: Val, vmap: Val, fr: V
             xa_be_x64_emit(vec![41, sb, si, 11], __th_2)
         }
     } else if ((!al_truthy(&(sc_p))) &&
+        al_truthy(&(xa_be_x64_w64_p(mty))) &&
+        (al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og))) || al_truthy(&(xa_be_x64_sib_regs_ok_p(og, bg))))) {
+        let swap_bo = (!(al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og)))));
+        let sb = (if al_truthy(&(swap_bo)) { og } else { bg });
+        let si = (if al_truthy(&(swap_bo)) { bg } else { og });
+        if (vg >= 0) {
+            xa_be_x64_emit(vec![188, sb, si, vg], st)
+        } else {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_load_op_gpr(op_val, 11, loc_map, vmap, fr, None, data_map, __th_1);
+            xa_be_x64_emit(vec![188, sb, si, 11], __th_2)
+        }
+    } else if ((!al_truthy(&(sc_p))) &&
         (!(mty == "b1")) &&
         ((vg >= 0) ||
             (al_truthy(&(xa_be_x64_w64_p(mty))) &&
@@ -1753,9 +1781,9 @@ pub fn xa_be_x64_imm_scale(op_sc: Val) -> Val {
     }
 }
 
-/// Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and rsp/r12 index).
+/// Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and an rsp index).
 pub fn xa_be_x64_sib_regs_ok_p(bg: Val, ig: Val) -> Val {
-    ((bg >= 0) && ((!(bg == 11)) && ((ig >= 0) && ((!(ig == 11)) && (!((ig & 7) == 4))))))
+    ((bg >= 0) && ((!(bg == 11)) && ((ig >= 0) && ((!(ig == 11)) && (!(ig == 4))))))
 }
 
 /// Whether an immediate index scale has a register-only address form in xa-be-x64-emit-lea-scaled.
@@ -1834,6 +1862,19 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
                 vec![44, rd, sib_b, sib_i]
             } else {
                 vec![44, rd, sib_b, sib_i, disp_val]
+            },
+            __th_1
+        );
+        xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
+    } else if (al_truthy(&(sib_ok)) && (sc_val == 1) && al_truthy(&(xa_be_x64_w64_p(mty)))) {
+        let rd = (if (dg >= 0) { dg } else { 11 });
+        let st0 = (if al_truthy(&(sib_load_idx)) { xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) } else { (if al_truthy(&(sib_load_base)) { xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) } else { st }) });
+        let __th_1 = st0;
+        let __th_2 = xa_be_x64_emit(
+            if (disp_val == 0) {
+                vec![187, rd, sib_b, sib_i]
+            } else {
+                vec![187, rd, sib_b, sib_i, disp_val]
             },
             __th_1
         );
@@ -1985,7 +2026,7 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
     } else {
         None
     };
-    let sib_op = (if (al_truthy(&(sib_ok)) && (sc_val == 8) && ((mty == "i64") || (mty == "val") || (mty == "ptr"))) { 45 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 4) && (mty == "i32")) { 43 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i8")) { 41 } else { 0 }) }) });
+    let sib_op = (if (al_truthy(&(sib_ok)) && (sc_val == 8) && ((mty == "i64") || (mty == "val") || (mty == "ptr"))) { 45 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 188 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 4) && (mty == "i32")) { 43 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i8")) { 41 } else { 0 }) }) }) });
     if (sib_op > 0) {
         if al_truthy(&(sib_load_idx)) {
             let __th_1 = st;

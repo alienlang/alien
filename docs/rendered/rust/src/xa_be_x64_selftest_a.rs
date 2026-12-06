@@ -3948,8 +3948,8 @@ pub fn xa_be_x64_selftest_c7(s: Val) -> Val {
                                                         if al_truthy(&(xa_be_x64_ir_has_exact_op_p(sx_r13, vec![44, 2, 13, 1]))) {
                                                             if (!(al_truthy(&(xa_be_x64_ir_has_op_p(sx_rsp, 44))))) {
                                                                 if al_truthy(&(xa_be_x64_ir_has_op_p(sx_rsp, 34))) {
-                                                                    if (!(al_truthy(&(xa_be_x64_ir_has_op_p(sx_r12, 44))))) {
-                                                                        if al_truthy(&(xa_be_x64_ir_has_op_p(sx_r12, 34))) {
+                                                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(sx_r12, vec![44, 2, 0, 12]))) {
+                                                                        if (xa_list_len(sx_r12) == 1) {
                                                                             if al_truthy(&(xa_be_x64_ir_has_exact_op_p(sx_d16, vec![44, 2, 0, 1, 16]))) {
                                                                                 if al_truthy(&(xa_be_x64_ir_has_exact_op_p(sx_sd16, vec![45, 0, 1, 2, 16]))) {
                                                                                     if al_truthy(&(head(xa_be_x64_check_ir_opts(
@@ -10517,7 +10517,7 @@ pub fn xa_be_x64_selftest_c19(s: Val) -> Val {
                     sym("rsp"),
                     vec![(!(al_truthy(&(xa_be_x64_ir_has_op_p(sx_rsp, 44))))), xa_be_x64_ir_has_op_p(sx_rsp, 34)],
                     sym("r12"),
-                    vec![(!(al_truthy(&(xa_be_x64_ir_has_op_p(sx_r12, 44))))), xa_be_x64_ir_has_op_p(sx_r12, 34)],
+                    vec![xa_be_x64_ir_has_exact_op_p(sx_r12, vec![44, 2, 0, 12]), xa_list_len(sx_r12)],
                     sym("d16"),
                     xa_be_x64_ir_has_exact_op_p(sx_d16, vec![44, 2, 0, 1, 16]),
                     sym("sd16"),

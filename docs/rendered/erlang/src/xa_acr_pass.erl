@@ -2346,7 +2346,7 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                 DecB
                             )
                     end;
-                    false -> case ((Op =:= 50) orelse (Op =:= 51)) of
+                    false -> case ((Op =:= 50) orelse (Op =:= 51) orelse (Op =:= 191)) of
                         true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB);
                         false -> case (Op =:= 9) of
                             true -> Tgt = al_nth(1, Ins),

@@ -3878,10 +3878,10 @@ def xa_be_x64_selftest_c7(s):
                                                                                 if al_truthy(xa_be_x64_ir_has_exact_op_p(sx_d16, [44, 2, 0, 1, 16]))
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(xa_be_x64_ir_has_op_p(sx_r12, 34))
+                                                                            if al_num_eq(xa_list_len(sx_r12), 1)
                                                                             else None
                                                                         )
-                                                                        if (not al_truthy(xa_be_x64_ir_has_op_p(sx_r12, 44)))
+                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(sx_r12, [44, 2, 0, 12]))
                                                                         else None
                                                                     )
                                                                     if al_truthy(xa_be_x64_ir_has_op_p(sx_rsp, 34))
@@ -10191,7 +10191,7 @@ def xa_be_x64_selftest_c19(s):
                     sym("rsp"),
                     [al_bool((not al_truthy(xa_be_x64_ir_has_op_p(sx_rsp, 44)))), xa_be_x64_ir_has_op_p(sx_rsp, 34)],
                     sym("r12"),
-                    [al_bool((not al_truthy(xa_be_x64_ir_has_op_p(sx_r12, 44)))), xa_be_x64_ir_has_op_p(sx_r12, 34)],
+                    [xa_be_x64_ir_has_exact_op_p(sx_r12, [44, 2, 0, 12]), xa_list_len(sx_r12)],
                     sym("d16"),
                     xa_be_x64_ir_has_exact_op_p(sx_d16, [44, 2, 0, 1, 16]),
                     sym("sd16"),

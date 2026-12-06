@@ -231,10 +231,13 @@
     (or (fx= id 50) (fx= id 51))))
 
 ;; Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
-;; Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk.
+;; Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk;
+;; an align32 (191) would need a 32-byte start, so a runtime routine holding one fails closed.
 (def xa-air-m4b-tmpl-align-p (ir)
   (cond
     ((null ir) nil)
+    ((and (numberp (car (car ir))) (fx= (car (car ir)) 191))
+     (error "xa-air-m4b-tmpl-align-p: align32 (191) is unsupported in runtime routines"))
     ((xa-air-m4b-tmpl-align-op-p (car (car ir))) t)
     (t (xa-air-m4b-tmpl-align-p (cdr ir)))))
 

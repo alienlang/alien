@@ -347,11 +347,14 @@ export function xaAirM4bTmplAlignOpP(op: unknown): unknown {
 
 /**
  * Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
- * Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk.
+ * Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk;
+ * an align32 (191) would need a 32-byte start, so a runtime routine holding one fails closed.
  */
 export function xaAirM4bTmplAlignP(ir: unknown): unknown {
   if ((ir === null)) {
     return null;
+  } else if ((numberp(head(head(ir))) && (head(head(ir)) === 191n))) {
+    throw new Error("xa-air-m4b-tmpl-align-p: align32 (191) is unsupported in runtime routines");
   } else if (al_truthy(xaAirM4bTmplAlignOpP(head(head(ir))))) {
     return true;
   } else {
