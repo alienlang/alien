@@ -16,12 +16,22 @@
   (export
     DwGpuCtx dwgpuctx-grid-blocks dwgpuctx-dev-id
     DwGpuCol dwgpucol-nrows dwgpucol-dtype
+    DwGpuTopnOut dwgputopnout-total dwgputopnout-vals dwgputopnout-idxs
+    DwGpuTopnHandles
     dw-gpu-build-daemon
     dw-gpu-open dw-gpu-close
-    dw-gpu-alloc-i32 dw-gpu-alloc-f32 dw-gpu-alloc-f64
+    dw-gpu-alloc-i32 dw-gpu-alloc-i64 dw-gpu-alloc-f32 dw-gpu-alloc-f64
     dw-gpu-upload-i32 dw-gpu-upload-f32 dw-gpu-upload-f64 dw-gpu-free
-    dw-gpu-synth-sf10-vram
-    dw-gpu-q6-exec dw-gpu-q1-exec dw-gpu-group-sum-f32-exec dw-gpu-join-agg-exec)
+    dw-gpu-synth-sf10-vram dw-gpu-synth-shard-vram
+    dw-gpu-synth-shard-launch dw-gpu-sync
+    dw-gpu-ht-build
+    dw-gpu-q6-exec dw-gpu-q6-launch dw-gpu-q6-collect
+    dw-gpu-q1-exec dw-gpu-q1-launch dw-gpu-q1-collect
+    dw-gpu-group-sum-f32-exec dw-gpu-group-sum-f32-launch dw-gpu-group-sum-f32-collect
+    dw-gpu-join-agg-exec
+    dw-gpu-hash-join-agg-exec dw-gpu-hash-join-launch dw-gpu-hash-join-collect
+    dw-gpu-radix-hist-i32-exec dw-gpu-radix-hist-launch dw-gpu-radix-hist-collect
+    dw-gpu-topn-filter-i32-exec dw-gpu-topn-filter-launch dw-gpu-topn-filter-collect)
 
   (import result :as res)
   (import exp.ml.gpu_ir)
@@ -29,7 +39,7 @@
   (import exp.dw.schema :as s)
   (import exp.dw.gpu_kernels :as gk)
 
-  ;; Opaque single-owner handle to a running GPU OLAP engine with 5 pre-JIT'd verified PTX kernels & VRAM scratch.
+  ;; Opaque single-owner handle to a running GPU OLAP engine with 9 pre-JIT'd verified PTX kernels & VRAM scratch.
   (struct DwGpuCtx
     (sess rt/RtSession)
     (dev-id i64)
@@ -39,6 +49,10 @@
     (k-grp i64)
     (k-join i64)
     (k-synth i64)
+    (k-synth-sh i64)
+    (k-hjoin i64)
+    (k-rhist i64)
+    (k-topn i64)
     (h-out-f64 i64)
     (h-q1-rev i64)
     (h-q1-cnt i64))
@@ -48,6 +62,19 @@
     (handle i64)
     (nrows i64)
     (dtype sym))
+
+  ;; Typed result from GPU threshold Top-N filter kernel.
+  (struct DwGpuTopnOut
+    (total i64)
+    (vals i32-vec)
+    (idxs i64-vec))
+
+  ;; Opaque temp VRAM handle triplet + max-out returned by `dw-gpu-topn-filter-launch`.
+  (struct DwGpuTopnHandles
+    (hv i64)
+    (hi i64)
+    (hc i64)
+    (max-out i64))
 
   ;; Return true iff `x` fits losslessly in signed 32-bit integer range [-2^31, 2^31 - 1].
   (def- i32-in-range-p ((x i64)) -> bool
@@ -107,17 +134,29 @@
                          (match (load-dw-kernel sess (gk/dw-gpu-synth-sf10-kernel) "synth")
                            ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
                            ((res/Ok ksynth)
-                            (match (rt-ok-i64 (rt/rt-fill sess 'f64 grid-blocks 0.0) "alloc out_f64")
+                            (match (load-dw-kernel sess (gk/dw-gpu-synth-shard-kernel) "synth_sh")
                               ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
-                              ((res/Ok hout)
-                               (match (rt-ok-i64 (rt/rt-fill sess 'f64 (fx* grid-blocks 6) 0.0) "alloc q1_rev")
+                              ((res/Ok ksh)
+                               (match (load-dw-kernel sess (gk/dw-gpu-hash-join-agg-kernel) "hjoin")
                                  ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
-                                 ((res/Ok hrev)
-                                  (match (rt-ok-i64 (rt/rt-fill sess 'i64 (fx* grid-blocks 6) 0) "alloc q1_cnt")
+                                 ((res/Ok khj)
+                                  (match (load-dw-kernel sess (gk/dw-gpu-radix-hist-i32-kernel) "rhist")
                                     ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
-                                    ((res/Ok hcnt)
-                                     (res/Ok (make-dwgpuctx sess dev-id grid-blocks kq6 kq1 kgrp kjoin ksynth
-                                                            hout hrev hcnt))))))))))))))))))))))))
+                                    ((res/Ok krh)
+                                     (match (load-dw-kernel sess (gk/dw-gpu-topn-filter-i32-kernel) "topn")
+                                       ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
+                                       ((res/Ok ktn)
+                                        (match (rt-ok-i64 (rt/rt-fill sess 'f64 grid-blocks 0.0) "alloc out_f64")
+                                          ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
+                                          ((res/Ok hout)
+                                           (match (rt-ok-i64 (rt/rt-fill sess 'f64 (fx* grid-blocks 6) 0.0) "alloc q1_rev")
+                                             ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
+                                             ((res/Ok hrev)
+                                              (match (rt-ok-i64 (rt/rt-fill sess 'i64 (fx* grid-blocks 6) 0) "alloc q1_cnt")
+                                                ((res/Err e) (progn (rt/rt-stop sess) (res/Err e)))
+                                                ((res/Ok hcnt)
+                                                 (res/Ok (make-dwgpuctx sess dev-id grid-blocks kq6 kq1 kgrp kjoin ksynth
+                                                                        ksh khj krh ktn hout hrev hcnt))))))))))))))))))))))))))))))))
 
   ;; Stop the GPU OLAP runtime session and release all VRAM buffers cleanly, propagating teardown errors.
   (def dw-gpu-close ((ctx DwGpuCtx)) -> (res/Result bool s/DwErr) (!io !net !exec !try)
@@ -133,6 +172,14 @@
       (match (rt-ok-i64 (rt/rt-fill (dwgpuctx-sess ctx) 'i32 n 0) "alloc i32")
         ((res/Err e) (res/Err e))
         ((res/Ok h) (res/Ok (make-dwgpucol h n 'i32))))))
+
+  ;; Allocate a zero-initialized typed i64 column directly in GPU VRAM.
+  (def dw-gpu-alloc-i64 ((ctx DwGpuCtx) (n i64)) -> (res/Result DwGpuCol s/DwErr) (!io !net !try)
+    (if (fx<= n 0)
+      (res/Err (s/DwErrInvalidArg "dw-gpu-alloc-i64: n must be > 0"))
+      (match (rt-ok-i64 (rt/rt-fill (dwgpuctx-sess ctx) 'i64 n 0) "alloc i64")
+        ((res/Err e) (res/Err e))
+        ((res/Ok h) (res/Ok (make-dwgpucol h n 'i64))))))
 
   ;; Allocate a zero-initialized typed f32 column directly in GPU VRAM.
   (def dw-gpu-alloc-f32 ((ctx DwGpuCtx) (n i64)) -> (res/Result DwGpuCol s/DwErr) (!io !net !try)
@@ -356,4 +403,417 @@
                    (let ((pv (cdr dr)))
                      (if (fx< (f64-vec-len pv) gb)
                        (res/Err (s/DwErrIo "dw-gpu-join-agg-exec: short partial download"))
-                       (res/Ok (sum-f64-all pv 0 gb 0.0))))))))))))))
+                       (res/Ok (sum-f64-all pv 0 gb 0.0)))))))))))))
+
+  ;; Populate deterministic row shard [row-offset .. row-offset + n) directly inside GPU VRAM.
+  (def dw-gpu-synth-shard-vram ((ctx DwGpuCtx) (sd DwGpuCol) (qty DwGpuCol) (rf DwGpuCol) (ls DwGpuCol)
+                                (fk DwGpuCol) (gk DwGpuCol) (ep DwGpuCol) (dc DwGpuCol) (fv DwGpuCol)
+                                (n i64) (row-offset i64)) -> (res/Result bool s/DwErr) (!io !fs !net !try)
+    (cond
+      ((or (fx< n 0) (fx< row-offset 0))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-synth-shard-vram: n and row-offset must be >= 0")))
+      ((not (and (col-ok-p sd 'i32 n) (col-ok-p qty 'i32 n) (col-ok-p rf 'i32 n) (col-ok-p ls 'i32 n)
+                 (col-ok-p fk 'i32 n) (col-ok-p gk 'i32 n) (col-ok-p ep 'f64 n) (col-ok-p dc 'f64 n)
+                 (col-ok-p fv 'f32 n)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-synth-shard-vram: column dtype mismatch or n exceeds VRAM length")))
+      ((fx= n 0) (res/Ok t))
+      (t
+       (let* ((sess (dwgpuctx-sess ctx))
+              (lr (rt/rt-kernel-launch sess (dwgpuctx-k-synth-sh ctx) (list (dwgpuctx-grid-blocks ctx))
+                    (list (gk/DW-GPU-BLOCK-SIZE)) t
+                    (list (list 'w 'i32 (dwgpucol-handle sd)) (list 'w 'i32 (dwgpucol-handle qty))
+                          (list 'w 'i32 (dwgpucol-handle rf)) (list 'w 'i32 (dwgpucol-handle ls))
+                          (list 'w 'i32 (dwgpucol-handle fk)) (list 'w 'i32 (dwgpucol-handle gk))
+                          (list 'w 'f64 (dwgpucol-handle ep)) (list 'w 'f64 (dwgpucol-handle dc))
+                          (list 'w 'f32 (dwgpucol-handle fv)) (list 's 'i64 n) (list 's 'i64 row-offset)))))
+         (if (eq (car lr) 'err)
+           (res/Err (s/DwErrIo (cat "dw-gpu-synth-shard-vram launch failed: " (str (cdr lr)))))
+           (let ((sr (rt/rt-sync sess)))
+             (if (eq (car sr) 'err)
+               (res/Err (s/DwErrIo (cat "dw-gpu-synth-shard-vram sync failed: " (str (cdr sr)))))
+               (res/Ok t))))))))
+
+  ;; True iff x is a positive power of two (x > 0 and (x & (x - 1)) == 0).
+  (def- pow2-p ((x i64)) -> bool (and (fx> x 0) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; Loop probing and inserting build keys[i..n) and mults[i..n) into GPU open-addressing hash table in-place.
+  (def- ht-probe-lp ((ks i32-vec) (ms f64-vec) (i i64) (n i64) (mask i64)
+                     (k i64) (mv f64) (slot i64) (steps i64) (hk !i32-vec) (hm !f64-vec))
+                    -> (res/Result (pair i32-vec f64-vec) s/DwErr)
+    (if (fx>= steps 64)
+      (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: probe chain exceeded GPU limit 64; increase table capacity"))
+      (let ((cur (i32-vec-ref hk slot)))
+        (cond
+          ((fx= cur -1)
+           (ht-build-lp ks ms (fx+ i 1) n mask (i32-vec-set hk slot k) (f64-vec-set hm slot mv)))
+          ((fx= cur k)
+           (ht-build-lp ks ms (fx+ i 1) n mask hk (f64-vec-set hm slot (f64+ (f64-vec-ref hm slot) mv))))
+          (t (ht-probe-lp ks ms i n mask k mv (fxand (fx+ slot 1) mask) (fx+ steps 1) hk hm))))))
+
+  ;; Loop inserting build keys[i..n) and mults[i..n) into GPU open-addressing hash table in-place.
+  (def- ht-build-lp ((ks i32-vec) (ms f64-vec) (i i64) (n i64) (mask i64) (hk !i32-vec) (hm !f64-vec))
+                    -> (res/Result (pair i32-vec f64-vec) s/DwErr)
+    (if (fx>= i n)
+      (res/Ok (cons hk hm))
+      (let ((k (i32-vec-ref ks i)))
+        (if (fx= k -1)
+          (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: key -1 is reserved as empty slot sentinel"))
+          (ht-probe-lp ks ms i n mask k (f64-vec-ref ms i) (fxand (fx* k 1640531527) mask) 0 hk hm)))))
+
+  ;; Build an open-addressing GPU hash table of power-of-2 capacity `cap` (rejecting key -1 and probe chains >= 64).
+  (def dw-gpu-ht-build ((keys i32-vec) (mults f64-vec) (cap i64)) -> (res/Result (pair i32-vec f64-vec) s/DwErr)
+    (let ((n (i32-vec-len keys)))
+      (cond
+        ((not (fx= n (f64-vec-len mults)))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: keys and mults length mismatch")))
+        ((or (not (pow2-p cap)) (fx< cap 16) (fx> cap 16777216))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: cap must be power of 2 in 16..16777216")))
+        ((fx> (fx* n 2) cap)
+         (res/Err (s/DwErrInvalidArg "dw-gpu-ht-build: load factor must be <= 0.5")))
+        (t (ht-build-lp keys mults 0 n (fx- cap 1) (i32-vec-make cap -1) (f64-vec-make cap 0.0))))))
+
+  ;; Execute GPU open-addressing hash-join probe + f64 revenue aggregation on typed VRAM columns.
+  (def dw-gpu-hash-join-agg-exec ((ctx DwGpuCtx) (fk DwGpuCol) (ep DwGpuCol) (disc DwGpuCol)
+                                  (ht-keys DwGpuCol) (ht-mult DwGpuCol) (n i64))
+                                 -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (let ((cap (dwgpucol-nrows ht-keys)))
+      (cond
+        ((fx< n 0) (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-agg-exec: n must be >= 0")))
+        ((not (pow2-p cap)) (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-agg-exec: ht capacity must be power of 2")))
+        ((not (and (col-ok-p fk 'i32 n) (col-ok-p ep 'f64 n) (col-ok-p disc 'f64 n)
+                   (col-ok-p ht-keys 'i32 cap) (col-ok-p ht-mult 'f64 cap)))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-agg-exec: column dtype mismatch or bounds error")))
+        ((fx= n 0) (res/Ok 0.0))
+        (t
+         (let* ((sess (dwgpuctx-sess ctx))
+                (gb (dwgpuctx-grid-blocks ctx))
+                (hout (dwgpuctx-h-out-f64 ctx))
+                (lr (rt/rt-kernel-launch sess (dwgpuctx-k-hjoin ctx) (list gb) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                      (list (list 'r 'i32 (dwgpucol-handle fk)) (list 'r 'f64 (dwgpucol-handle ep))
+                            (list 'r 'f64 (dwgpucol-handle disc)) (list 'r 'i32 (dwgpucol-handle ht-keys))
+                            (list 'r 'f64 (dwgpucol-handle ht-mult)) (list 'w 'f64 hout)
+                            (list 's 'i64 n) (list 's 'i64 (fx- cap 1))))))
+           (if (eq (car lr) 'err)
+             (res/Err (s/DwErrIo (cat "dw-gpu-hash-join-agg-exec launch failed: " (str (cdr lr)))))
+             (let ((sr (rt/rt-sync sess)))
+               (if (eq (car sr) 'err)
+                 (res/Err (s/DwErrIo (cat "dw-gpu-hash-join-agg-exec sync failed: " (str (cdr sr)))))
+                 (let ((dr (rt/rt-download-f64 sess hout)))
+                   (if (eq (car dr) 'err)
+                     (res/Err (s/DwErrIo (cat "dw-gpu-hash-join-agg-exec download failed: " (str (cdr dr)))))
+                     (let ((pv (cdr dr)))
+                       (if (fx< (f64-vec-len pv) gb)
+                         (res/Err (s/DwErrIo "dw-gpu-hash-join-agg-exec: short partial download"))
+                         (res/Ok (sum-f64-all pv 0 gb 0.0))))))))))))))
+
+  ;; Fold 64-way bank-striped histogram (16,384 i32 slots) into a single 256-bin i32-vec.
+  (def- fold-hist-stripes ((raw i32-vec) (s i64) (b i64) (dst !i32-vec)) -> i32-vec
+    (cond
+      ((fx>= s 64) dst)
+      ((fx>= b 256) (fold-hist-stripes raw (fx+ s 1) 0 dst))
+      (t (let ((v (fx+ (i32-vec-ref dst b) (i32-vec-ref raw (fx+ (fx* s 256) b)))))
+           (fold-hist-stripes raw s (fx+ b 1) (i32-vec-set dst b v))))))
+
+  ;; Execute GPU 64-way striped 256-bin radix histogram on i32 keys in [lo-val..hi-val] shifted by `shift` bits.
+  (def dw-gpu-radix-hist-i32-exec ((ctx DwGpuCtx) (keys DwGpuCol) (n i64) (shift i64) (lo-val i64) (hi-val i64))
+                                  -> (res/Result i32-vec s/DwErr) (!io !fs-ro !net !try)
+    (match (dw-gpu-radix-hist-launch ctx keys n shift lo-val hi-val)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hh) (dw-gpu-radix-hist-collect ctx hh))))
+
+  ;; Execute GPU bounded-range Top-N candidate compaction (`lo-val <= v <= hi-val`), returning DwGpuTopnOut.
+  (def dw-gpu-topn-filter-i32-exec ((ctx DwGpuCtx) (keys DwGpuCol) (n i64) (row-offset i64)
+                                    (lo-val i64) (hi-val i64) (max-out i64))
+                                   -> (res/Result DwGpuTopnOut s/DwErr) (!io !fs-ro !net !try)
+    (match (dw-gpu-topn-filter-launch ctx keys n row-offset lo-val hi-val max-out)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hs) (dw-gpu-topn-filter-collect ctx hs))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Async Multi-GPU Fan-Out Launch & Sync/Collect Primitives (Overlap All GPUs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synchronize all pending async CUDA work on `ctx`.
+  (def dw-gpu-sync ((ctx DwGpuCtx)) -> (res/Result bool s/DwErr) (!io !net !try)
+    (let ((sr (rt/rt-sync (dwgpuctx-sess ctx))))
+      (if (eq (car sr) 'err)
+        (res/Err (s/DwErrIo (cat "dw-gpu-sync failed: " (str (cdr sr)))))
+        (res/Ok t))))
+
+  ;; Asynchronously launch shard synthesizer kernel without waiting for completion.
+  (def dw-gpu-synth-shard-launch ((ctx DwGpuCtx) (sd DwGpuCol) (qty DwGpuCol) (rf DwGpuCol) (ls DwGpuCol)
+                                  (fk DwGpuCol) (gk DwGpuCol) (ep DwGpuCol) (dc DwGpuCol) (fv DwGpuCol)
+                                  (n i64) (row-offset i64)) -> (res/Result bool s/DwErr) (!io !fs !net !try)
+    (cond
+      ((or (fx< n 0) (fx< row-offset 0))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-synth-shard-launch: n and row-offset must be >= 0")))
+      ((not (and (col-ok-p sd 'i32 n) (col-ok-p qty 'i32 n) (col-ok-p rf 'i32 n) (col-ok-p ls 'i32 n)
+                 (col-ok-p fk 'i32 n) (col-ok-p gk 'i32 n) (col-ok-p ep 'f64 n) (col-ok-p dc 'f64 n)
+                 (col-ok-p fv 'f32 n)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-synth-shard-launch: column dtype/bounds mismatch")))
+      ((fx= n 0) (res/Ok t))
+      (t
+       (let ((lr (rt/rt-kernel-launch (dwgpuctx-sess ctx) (dwgpuctx-k-synth-sh ctx)
+                   (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                   (list (list 'w 'i32 (dwgpucol-handle sd)) (list 'w 'i32 (dwgpucol-handle qty))
+                         (list 'w 'i32 (dwgpucol-handle rf)) (list 'w 'i32 (dwgpucol-handle ls))
+                         (list 'w 'i32 (dwgpucol-handle fk)) (list 'w 'i32 (dwgpucol-handle gk))
+                         (list 'w 'f64 (dwgpucol-handle ep)) (list 'w 'f64 (dwgpucol-handle dc))
+                         (list 'w 'f32 (dwgpucol-handle fv)) (list 's 'i64 n) (list 's 'i64 row-offset)))))
+         (if (eq (car lr) 'err)
+           (res/Err (s/DwErrIo (cat "dw-gpu-synth-shard-launch failed: " (str (cdr lr)))))
+           (res/Ok t))))))
+
+  ;; Asynchronously launch GPU Q6 kernel (call `dw-gpu-q6-collect` after fanning out across all GPUs).
+  (def dw-gpu-q6-launch ((ctx DwGpuCtx) (sd DwGpuCol) (qty DwGpuCol) (ep DwGpuCol) (disc DwGpuCol)
+                         (n i64) (sd-lo i64) (sd-hi i64) (qty-hi i64) (d-lo f64) (d-hi f64))
+                        -> (res/Result bool s/DwErr) (!io !fs-ro !net !try)
+    (cond
+      ((fx< n 0) (res/Err (s/DwErrInvalidArg "dw-gpu-q6-launch: n must be >= 0")))
+      ((or (not (i32-in-range-p sd-lo)) (not (i32-in-range-p sd-hi)) (not (i32-in-range-p qty-hi)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-q6-launch: scalar bound out of i32 range")))
+      ((not (and (col-ok-p sd 'i32 n) (col-ok-p qty 'i32 n) (col-ok-p ep 'f64 n) (col-ok-p disc 'f64 n)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-q6-launch: column dtype/bounds mismatch")))
+      ((fx= n 0) (res/Ok nil))
+      (t
+       (let ((lr (rt/rt-kernel-launch (dwgpuctx-sess ctx) (dwgpuctx-k-q6 ctx)
+                   (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                   (list (list 'r 'i32 (dwgpucol-handle sd)) (list 'r 'i32 (dwgpucol-handle qty))
+                         (list 'r 'f64 (dwgpucol-handle ep)) (list 'r 'f64 (dwgpucol-handle disc))
+                         (list 'w 'f64 (dwgpuctx-h-out-f64 ctx)) (list 's 'i64 n) (list 's 'i32 sd-lo)
+                         (list 's 'i32 sd-hi) (list 's 'i32 qty-hi) (list 's 'f64 d-lo) (list 's 'f64 d-hi)))))
+         (if (eq (car lr) 'err)
+           (res/Err (s/DwErrIo (cat "dw-gpu-q6-launch failed: " (str (cdr lr)))))
+           (res/Ok t))))))
+
+  ;; Sync and reduce GPU Q6 (or hash-join) block partials from `ctx`.
+  (def dw-gpu-q6-collect ((ctx DwGpuCtx) (launched bool)) -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (if (not launched)
+      (res/Ok 0.0)
+      (match (dw-gpu-sync ctx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((dr (rt/rt-download-f64 (dwgpuctx-sess ctx) (dwgpuctx-h-out-f64 ctx)))
+               (gb (dwgpuctx-grid-blocks ctx)))
+           (if (eq (car dr) 'err)
+             (res/Err (s/DwErrIo (cat "dw-gpu-q6-collect download failed: " (str (cdr dr)))))
+             (let ((pv (cdr dr)))
+               (if (fx< (f64-vec-len pv) gb)
+                 (res/Err (s/DwErrIo "dw-gpu-q6-collect: short partial download"))
+                 (res/Ok (sum-f64-all pv 0 gb 0.0))))))))))
+
+  ;; Asynchronously launch GPU Q1 6-bucket kernel.
+  (def dw-gpu-q1-launch ((ctx DwGpuCtx) (sd DwGpuCol) (rf DwGpuCol) (ls DwGpuCol) (ep DwGpuCol) (disc DwGpuCol)
+                         (n i64) (sd-hi i64)) -> (res/Result bool s/DwErr) (!io !fs-ro !net !try)
+    (cond
+      ((fx< n 0) (res/Err (s/DwErrInvalidArg "dw-gpu-q1-launch: n must be >= 0")))
+      ((not (i32-in-range-p sd-hi)) (res/Err (s/DwErrInvalidArg "dw-gpu-q1-launch: sd-hi out of i32 range")))
+      ((not (and (col-ok-p sd 'i32 n) (col-ok-p rf 'i32 n) (col-ok-p ls 'i32 n)
+                 (col-ok-p ep 'f64 n) (col-ok-p disc 'f64 n)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-q1-launch: column dtype/bounds mismatch")))
+      ((fx= n 0) (res/Ok nil))
+      (t
+       (let ((lr (rt/rt-kernel-launch (dwgpuctx-sess ctx) (dwgpuctx-k-q1 ctx)
+                   (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                   (list (list 'r 'i32 (dwgpucol-handle sd)) (list 'r 'i32 (dwgpucol-handle rf))
+                         (list 'r 'i32 (dwgpucol-handle ls)) (list 'r 'f64 (dwgpucol-handle ep))
+                         (list 'r 'f64 (dwgpucol-handle disc)) (list 'w 'f64 (dwgpuctx-h-q1-rev ctx))
+                         (list 'w 'i64 (dwgpuctx-h-q1-cnt ctx)) (list 's 'i64 n) (list 's 'i32 sd-hi)))))
+         (if (eq (car lr) 'err)
+           (res/Err (s/DwErrIo (cat "dw-gpu-q1-launch failed: " (str (cdr lr)))))
+           (res/Ok t))))))
+
+  ;; Sync and reduce GPU Q1 6-bucket partials from `ctx`.
+  (def dw-gpu-q1-collect ((ctx DwGpuCtx) (launched bool)) -> (res/Result (pair i64-vec f64-vec) s/DwErr) (!io !fs-ro !net !try)
+    (if (not launched)
+      (res/Ok (cons (i64-vec-make 6 0) (s/dw-make-f64-vec-mut 6 0.0)))
+      (match (dw-gpu-sync ctx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((sess (dwgpuctx-sess ctx))
+                (gb (dwgpuctx-grid-blocks ctx))
+                (dr (rt/rt-download-f64 sess (dwgpuctx-h-q1-rev ctx)))
+                (dc (rt/rt-download-i64 sess (dwgpuctx-h-q1-cnt ctx))))
+           (if (or (eq (car dr) 'err) (eq (car dc) 'err))
+             (res/Err (s/DwErrIo "dw-gpu-q1-collect download failed"))
+             (let ((rv (cdr dr)) (cv (cdr dc)) (need (fx* gb 6)))
+               (if (or (fx< (f64-vec-len rv) need) (fx< (i64-vec-len cv) need))
+                 (res/Err (s/DwErrIo "dw-gpu-q1-collect: short partial download"))
+                 (res/Ok (reduce-q1-buckets rv cv 0 gb
+                           (s/dw-make-f64-vec-mut 6 0.0) (i64-vec-make 6 0)))))))))))
+
+  ;; Asynchronously launch GPU high-cardinality f32 atomic GROUP BY returning temp output handle.
+  (def dw-gpu-group-sum-f32-launch ((ctx DwGpuCtx) (keys DwGpuCol) (vals DwGpuCol) (n i64) (n-groups i64))
+                                   -> (res/Result i64 s/DwErr) (!io !fs-ro !net !try)
+    (cond
+      ((fx< n 0) (res/Err (s/DwErrInvalidArg "dw-gpu-group-sum-f32-launch: n must be >= 0")))
+      ((or (fx<= n-groups 0) (fx> n-groups 16777216))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-group-sum-f32-launch: n-groups must be in 1..16777216")))
+      ((not (and (col-ok-p keys 'i32 n) (col-ok-p vals 'f32 n)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-group-sum-f32-launch: column dtype/bounds mismatch")))
+      ((fx= n 0) (res/Ok -1))
+      (t
+       (let ((sess (dwgpuctx-sess ctx)))
+         (match (rt-ok-i64 (rt/rt-fill sess 'f32 n-groups 0.0) "alloc grp_out")
+           ((res/Err e) (res/Err e))
+           ((res/Ok hout)
+            (let ((lr (rt/rt-kernel-launch sess (dwgpuctx-k-grp ctx)
+                        (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                        (list (list 'r 'i32 (dwgpucol-handle keys)) (list 'r 'f32 (dwgpucol-handle vals))
+                              (list 'w 'f32 hout) (list 's 'i64 n) (list 's 'i64 n-groups)))))
+              (if (eq (car lr) 'err)
+                (progn (rt/rt-free sess hout)
+                       (res/Err (s/DwErrIo (cat "dw-gpu-group-sum-f32-launch failed: " (str (cdr lr))))))
+                (res/Ok hout)))))))))
+
+  ;; Sync, download, and free temp buffer from `dw-gpu-group-sum-f32-launch`.
+  (def dw-gpu-group-sum-f32-collect ((ctx DwGpuCtx) (hout i64) (n-groups i64))
+                                    -> (res/Result f32-vec s/DwErr) (!io !fs-ro !net !try)
+    (if (fx< hout 0)
+      (res/Ok (f32-vec-make n-groups 0.0))
+      (let* ((sess (dwgpuctx-sess ctx))
+             (out (match (dw-gpu-sync ctx)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (let ((dr (rt/rt-download-f32 sess hout)))
+                       (if (eq (car dr) 'err)
+                         (res/Err (s/DwErrIo (cat "dw-gpu-group-sum-f32-collect failed: " (str (cdr dr)))))
+                         (res/Ok (cdr dr)))))))
+             (_fr (rt/rt-free sess hout)))
+        out)))
+
+  ;; Asynchronously launch GPU open-addressing hash-join probe + f64 aggregation kernel.
+  (def dw-gpu-hash-join-launch ((ctx DwGpuCtx) (fk DwGpuCol) (ep DwGpuCol) (disc DwGpuCol)
+                                (ht-keys DwGpuCol) (ht-mult DwGpuCol) (n i64))
+                               -> (res/Result bool s/DwErr) (!io !fs-ro !net !try)
+    (let ((cap (dwgpucol-nrows ht-keys)))
+      (cond
+        ((fx< n 0) (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-launch: n must be >= 0")))
+        ((not (pow2-p cap)) (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-launch: ht capacity must be power of 2")))
+        ((not (and (col-ok-p fk 'i32 n) (col-ok-p ep 'f64 n) (col-ok-p disc 'f64 n)
+                   (col-ok-p ht-keys 'i32 cap) (col-ok-p ht-mult 'f64 cap)))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-hash-join-launch: column dtype/bounds mismatch")))
+        ((fx= n 0) (res/Ok nil))
+        (t
+         (let ((lr (rt/rt-kernel-launch (dwgpuctx-sess ctx) (dwgpuctx-k-hjoin ctx)
+                     (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                     (list (list 'r 'i32 (dwgpucol-handle fk)) (list 'r 'f64 (dwgpucol-handle ep))
+                           (list 'r 'f64 (dwgpucol-handle disc)) (list 'r 'i32 (dwgpucol-handle ht-keys))
+                           (list 'r 'f64 (dwgpucol-handle ht-mult)) (list 'w 'f64 (dwgpuctx-h-out-f64 ctx))
+                           (list 's 'i64 n) (list 's 'i64 (fx- cap 1))))))
+           (if (eq (car lr) 'err)
+             (res/Err (s/DwErrIo (cat "dw-gpu-hash-join-launch failed: " (str (cdr lr)))))
+             (res/Ok t)))))))
+
+  ;; Sync and collect hash-join f64 sum from `ctx`.
+  (def dw-gpu-hash-join-collect ((ctx DwGpuCtx) (launched bool)) -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (dw-gpu-q6-collect ctx launched))
+
+  ;; Asynchronously launch GPU 64-way striped 256-bin radix histogram returning temp handle (16,384 i32 slots).
+  (def dw-gpu-radix-hist-launch ((ctx DwGpuCtx) (keys DwGpuCol) (n i64) (shift i64) (lo-val i64) (hi-val i64))
+                                -> (res/Result i64 s/DwErr) (!io !fs-ro !net !try)
+    (cond
+      ((or (fx< n 0) (fx> n 250000000))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-radix-hist-launch: n must be in 0..250000000")))
+      ((or (fx< shift 0) (fx> shift 24))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-radix-hist-launch: shift must be in 0..24")))
+      ((or (not (i32-in-range-p lo-val)) (not (i32-in-range-p hi-val)))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-radix-hist-launch: lo/hi out of i32 range")))
+      ((not (col-ok-p keys 'i32 n))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-radix-hist-launch: keys dtype/length mismatch")))
+      ((fx= n 0) (res/Ok -1))
+      (t
+       (let ((sess (dwgpuctx-sess ctx)))
+         (match (rt-ok-i64 (rt/rt-fill sess 'i32 16384 0) "alloc rhist")
+           ((res/Err e) (res/Err e))
+           ((res/Ok hh)
+            (let ((lr (rt/rt-kernel-launch sess (dwgpuctx-k-rhist ctx)
+                        (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                        (list (list 'r 'i32 (dwgpucol-handle keys)) (list 'w 'i32 hh)
+                              (list 's 'i64 n) (list 's 'i32 shift) (list 's 'i32 lo-val) (list 's 'i32 hi-val)))))
+              (if (eq (car lr) 'err)
+                (progn (rt/rt-free sess hh)
+                       (res/Err (s/DwErrIo (cat "dw-gpu-radix-hist-launch failed: " (str (cdr lr))))))
+                (res/Ok hh)))))))))
+
+  ;; Sync, download, fold 64 stripes -> 256 bins, and free temp histogram handle.
+  (def dw-gpu-radix-hist-collect ((ctx DwGpuCtx) (hh i64)) -> (res/Result i32-vec s/DwErr) (!io !fs-ro !net !try)
+    (if (fx< hh 0)
+      (res/Ok (i32-vec-make 256 0))
+      (let* ((sess (dwgpuctx-sess ctx))
+             (out (match (dw-gpu-sync ctx)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (let ((dr (rt/rt-download-i32 sess hh)))
+                       (if (eq (car dr) 'err)
+                         (res/Err (s/DwErrIo (cat "dw-gpu-radix-hist-collect failed: " (str (cdr dr)))))
+                         (let ((raw (cdr dr)))
+                           (if (fx< (i32-vec-len raw) 16384)
+                             (res/Err (s/DwErrIo "dw-gpu-radix-hist-collect: short download"))
+                             (res/Ok (fold-hist-stripes raw 0 0 (i32-vec-make 256 0))))))))))
+             (_fr (rt/rt-free sess hh)))
+        out)))
+
+  ;; Asynchronously launch GPU range Top-N filter (`lo-val <= v <= hi-val`) returning opaque `DwGpuTopnHandles`.
+  (def dw-gpu-topn-filter-launch ((ctx DwGpuCtx) (keys DwGpuCol) (n i64) (row-offset i64)
+                                  (lo-val i64) (hi-val i64) (max-out i64))
+                                 -> (res/Result DwGpuTopnHandles s/DwErr) (!io !fs-ro !net !try)
+    (cond
+      ((or (fx< n 0) (fx> n 250000000) (fx< row-offset 0))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-topn-filter-launch: invalid n or row-offset")))
+      ((or (not (i32-in-range-p lo-val)) (not (i32-in-range-p hi-val)) (fx> lo-val hi-val)
+           (fx<= max-out 0) (fx> max-out 1048576))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-topn-filter-launch: invalid lo/hi or max-out")))
+      ((not (col-ok-p keys 'i32 n))
+       (res/Err (s/DwErrInvalidArg "dw-gpu-topn-filter-launch: keys dtype/length mismatch")))
+      ((fx= n 0) (res/Ok (make-dwgputopnhandles -1 -1 -1 0)))
+      (t
+       (let ((sess (dwgpuctx-sess ctx)))
+         (match (rt-ok-i64 (rt/rt-fill sess 'i32 max-out 0) "alloc topn_val")
+           ((res/Err e) (res/Err e))
+           ((res/Ok hv)
+            (match (rt-ok-i64 (rt/rt-fill sess 'i64 max-out 0) "alloc topn_idx")
+              ((res/Err e) (progn (rt/rt-free sess hv) (res/Err e)))
+              ((res/Ok hi)
+               (match (rt-ok-i64 (rt/rt-fill sess 'i32 1 0) "alloc topn_cnt")
+                 ((res/Err e) (progn (rt/rt-free sess hv) (rt/rt-free sess hi) (res/Err e)))
+                 ((res/Ok hc)
+                  (let ((lr (rt/rt-kernel-launch sess (dwgpuctx-k-topn ctx)
+                              (list (dwgpuctx-grid-blocks ctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                              (list (list 'r 'i32 (dwgpucol-handle keys)) (list 'w 'i32 hv)
+                                    (list 'w 'i64 hi) (list 'w 'i32 hc)
+                                    (list 's 'i64 n) (list 's 'i64 row-offset)
+                                    (list 's 'i32 lo-val) (list 's 'i32 hi-val) (list 's 'i32 max-out)))))
+                    (if (eq (car lr) 'err)
+                      (progn (rt/rt-free sess hc) (rt/rt-free sess hi) (rt/rt-free sess hv)
+                             (res/Err (s/DwErrIo (cat "dw-gpu-topn-filter-launch failed: " (str (cdr lr))))))
+                      (res/Ok (make-dwgputopnhandles hv hi hc max-out))))))))))))))
+
+  ;; Sync, download (with strict length checks), and free temp handles from `dw-gpu-topn-filter-launch`.
+  (def dw-gpu-topn-filter-collect ((ctx DwGpuCtx) (hs DwGpuTopnHandles))
+                                  -> (res/Result DwGpuTopnOut s/DwErr) (!io !fs-ro !net !try)
+    (let ((hv (dwgputopnhandles-hv hs)) (hi (dwgputopnhandles-hi hs))
+          (hc (dwgputopnhandles-hc hs)) (mo (dwgputopnhandles-max-out hs)))
+      (if (fx< hv 0)
+        (res/Ok (make-dwgputopnout 0 (i32-vec-make 0 0) (i64-vec-make 0 0)))
+        (let* ((sess (dwgpuctx-sess ctx))
+               (out (match (dw-gpu-sync ctx)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _)
+                       (let ((dc (rt/rt-download-i32 sess hc)))
+                         (if (or (eq (car dc) 'err) (fx< (i32-vec-len (cdr dc)) 1))
+                           (res/Err (s/DwErrIo "dw-gpu-topn-filter-collect cnt download failed"))
+                           (let* ((tot (i32-vec-ref (cdr dc) 0))
+                                  (kept (if (fx> tot mo) mo tot))
+                                  (dv (rt/rt-download-i32 sess hv))
+                                  (di (rt/rt-download-i64 sess hi)))
+                             (cond
+                               ((or (eq (car dv) 'err) (eq (car di) 'err))
+                                (res/Err (s/DwErrIo "dw-gpu-topn-filter-collect data failed")))
+                               ((or (fx< (i32-vec-len (cdr dv)) kept) (fx< (i64-vec-len (cdr di)) kept))
+                                (res/Err (s/DwErrIo "dw-gpu-topn-filter-collect: short candidate download")))
+                               (t (res/Ok (make-dwgputopnout tot (cdr dv) (cdr di)))))))))))
+               (_f1 (rt/rt-free sess hc))
+               (_f2 (rt/rt-free sess hi))
+               (_f3 (rt/rt-free sess hv)))
+          out)))))

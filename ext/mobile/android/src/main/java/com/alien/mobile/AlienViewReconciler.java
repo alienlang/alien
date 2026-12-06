@@ -1795,7 +1795,7 @@ public final class AlienViewReconciler {
             if (deferredPresent != null) {
                 AlienViewBackend.PresentationEntry[] entries =
                     (AlienViewBackend.PresentationEntry[]) deferredPresent.aux;
-                if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+                if (profile == AmProtocol.PROFILE_WAVE3_V1 || profile == AmProtocol.PROFILE_UI_V1) {
                     int enteringTrans = 0;
                     int departingTrans = 0;
                     int oldLen = committedPresentStack.size();

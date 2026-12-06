@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 43 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -81,6 +81,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 func xaBeX64TrampNilSlots(idx any, m any, acc any) any {
@@ -1953,6 +1954,60 @@ func xaBeX64RotateSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: 64-bit rotate idiom (ror r64) regression")
+	}
+}
+
+// Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+// local
+func xaBeX64StNhrIns(op any, callee any) any {
+	return xaAirMkInst(
+		nil,
+		op,
+		func() any { if (callee == nil) { return nil }; return []any{[]any{alSym("imm-sym"), callee}} }(),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+// local
+func xaBeX64StNhrFn(name any, insts any) any {
+	return xaAirMkFn(
+		name,
+		nil,
+		nil,
+		nil,
+		nil,
+		[]any{xaAirMkBlk(nil, nil, nil, insts, xaAirMkTerm(alSym("ret"), nil, nil, nil), nil)},
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+func xaBeX64NhrHardenSelftest() any {
+	fnPure := xaBeX64StNhrFn("nhr_pure", nil)
+	fnOkcall := xaBeX64StNhrFn("nhr_okcall", []any{xaBeX64StNhrIns(alSym("call"), "nhr_pure")})
+	fnSbuf := xaBeX64StNhrFn("nhr_sbuf", []any{xaBeX64StNhrIns(alSym("call.rt"), "rt_w1d_strbuf_writable")})
+	fnEq := xaBeX64StNhrFn("nhr_eq", []any{xaBeX64StNhrIns(alSym("call.rt"), "rt_b_equal")})
+	fnMap := xaBeX64StNhrFn("nhr_map", []any{xaBeX64StNhrIns(alSym("call.rt"), "rt_b_map_get")})
+	fnAr := xaBeX64StNhrFn("nhr_ar", []any{xaBeX64StNhrIns(alSym("l.arena.enter"), nil)})
+	fnBadcall := xaBeX64StNhrFn("nhr_badcall", []any{xaBeX64StNhrIns(alSym("call"), "nhr_eq")})
+	m := xaBeX64ComputeNhrFns([]any{fnPure, fnOkcall, fnSbuf, fnEq, fnMap, fnAr, fnBadcall})
+	if (alTruthy(m) &&
+		alHas(m, "nhr_pure") &&
+		alHas(m, "nhr_okcall") &&
+		(!(alHas(m, "nhr_sbuf"))) &&
+		(!(alHas(m, "nhr_eq"))) &&
+		(!(alHas(m, "nhr_map"))) &&
+		(!(alHas(m, "nhr_ar"))) &&
+		(!(alHas(m, "nhr_badcall")))) {
+		return true
+	} else {
+		panic("x64 selftest: no-heap-regs hardening regression")
 	}
 }
 

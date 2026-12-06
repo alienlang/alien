@@ -310,6 +310,7 @@
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
         (progn
           (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl -1)
+          (call-void "rt_acr_old_pool_trim_idle" w wseq_s dl -1)
           (ret)))
       (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
@@ -415,8 +416,9 @@
                       (set! tail (load i64 (i64->ptr (+ tail 122952)) 0)))
                     (store i64 (i64->ptr (+ tail 122952)) 0 tb))))
               (call-void "rt_spin_unlock" tlk))))
-        ;; 4. Trim excess idle nodes from the ACR message-node pool down to the 1 MiB warm floor.
-        (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl epfd)))))
+        ;; 4. Trim excess idle nodes from the ACR message-node pool (1 MiB warm floor) and old-gen slab pool (4 MiB global floor).
+        (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl epfd)
+        (call-void "rt_acr_old_pool_trim_idle" w wseq_s dl epfd)))))
 
 ;; Emit batch and TC acquisition plus cold-page advice.
 (def- xa-acr-rt-core-tc-pool-get ()
@@ -572,20 +574,24 @@
         (ret tc)))
 
     ;; Count every TC checked out of the pool and preserve its demand-zero freshness flag.
+    ;; Clears any pooled-TC cold-batch marker (+122992) on reused TCs before handing them to an actor.
     (routine "rt_acr_tc_alloc_ex" () -> (i64 i64)
       (attrs noguard)
       (let-mv ((tc i64) (fresh i64)) (call "rt_acr_tc_get_ex")
         (if (!= tc 0)
-          (let ((mslot i64 (call "rt_acr_mag_slot" 124088)))
-            (if (and (!= mslot 0) (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 64))
-              (let* ((dp ptr (i64->ptr (+ mslot 24)))
-                     (d i64 (+ (load i64 dp 0) 1)))
-                (if (>= d 16)
-                  (progn
-                    (store i64 dp 0 0)
-                    (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
-                  (store i64 dp 0 d)))
-              (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 1))))
+          (progn
+            (if (== fresh 0)
+              (store i64 (i64->ptr (+ tc 122992)) 0 0))
+            (let ((mslot i64 (call "rt_acr_mag_slot" 124088)))
+              (if (and (!= mslot 0) (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 64))
+                (let* ((dp ptr (i64->ptr (+ mslot 24)))
+                       (d i64 (+ (load i64 dp 0) 1)))
+                  (if (>= d 16)
+                    (progn
+                      (store i64 dp 0 0)
+                      (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
+                    (store i64 dp 0 d)))
+                (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 1)))))
         (ret tc fresh)))
 
     ;; Count every TC checked out of the pool, including reuse from a magazine or global batch.
@@ -613,7 +619,8 @@
         (ret (if (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
                      (!= (load i64 tp 400) 0) (!= (load i64 tp 65472) 0) (!= (load i64 tp 65496) 0)
                      (!= (load i64 tp 69632) 0) (!= (load i64 tp 70040) 0)
-                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0) (!= (load i64 tp 122984) 0)) 0 1))))
+                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0)
+                     (!= (load i64 tp 122984) 0)) 0 1))))
 
     ;; Save or restore the five live TC ranges (same as rt_acr_clear_tc, except the base word).
     ;; HP/HL and stack roots remain on the suspended actor's stack; pointed-to heap mappings do not move.
@@ -1061,16 +1068,21 @@
         (if (== (and (load i64 (i64->ptr (+ s (shl (shr idx 6) 3))) 0) (shl 1 (and idx 63))) 0) (ret 0))
         (ret (load i64 (i64->ptr q) 0))))
 
-    ;; Release what a stack-detached actor that can never run again still owns: its old generation (TC+40/+48 in the
-    ;; sparse snapshot, bits 18/19; rt_acr_park_evac admitted no grown nursery, remset, old-alt, futures or shared
-    ;; binaries) and its compact block.
+    ;; Release what a stack-detached actor that can never run again still owns: its old generation (TC+40/+48/+56/+184
+    ;; in the sparse snapshot, bits 18/19/20/36; rt_acr_park_evac admitted no grown nursery, remset, old-alt, futures
+    ;; or shared binaries) and its compact block.
     (routine "rt_acr_stk_drop" ((act i64)) -> ()
       (attrs noguard)
       (let* ((blk i64 (load i64 (i64->ptr act) 248))
              (sn i64 (+ blk (load i64 (i64->ptr blk) 48)))
              (os i64 (call "rt_acr_snap_word" sn 18))
-             (oe i64 (call "rt_acr_snap_word" sn 19)))
-        (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
+             (oe i64 (call "rt_acr_snap_word" sn 19))
+             (ob i64 (call "rt_acr_snap_word" sn 20))
+             (os_split i64 (call "rt_acr_snap_word" sn 36)))
+        (if (and (!= os 0) (u> oe os))
+          (if (!= os_split 0)
+            (sys-void munmap os (- oe os))
+            (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os)))))
         (store i64 (i64->ptr act) 248 0)
         (call-void "rt_acr_cblk_free" blk)))
 
@@ -2140,6 +2152,9 @@
               (let* ((mdef i64 (if (== (arch-id) 1) 1024 4096))
                      (mcap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_msg_pool_cap")) 23 mdef 0 65536)))
                 (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ mcap 1))))
+            (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0) 0)
+              (let ((ocap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824)))
+                (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ ocap 1))))
             (ret act)))))
 
     ;; Return current AcrActor* (TC+122888 for green actors, lazy main descriptor for native main).
@@ -2402,6 +2417,213 @@
                   (tailcall "rt_w2p_copy_capture" clo dst_tc)))
               (ret (i64->val ncw) blk (load i64 (i64->ptr bump_slot) 0) end_lim))))))))
 
+;; Emit byte-capped power-of-2 ACR old-gen slab pool allocation and release (buckets: 64K, 128K, 256K, 512K).
+(def- xa-acr-rt-core-old-pool ()
+  '(
+    ;; Map exact power-of-2 old-gen slab sizes {64K, 128K, 256K, 512K} to bucket index 0..3, else -1.
+    (routine "rt_acr_old_bucket" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (if (== sz 65536) (ret 0))
+      (if (== sz 131072) (ret 1))
+      (if (== sz 262144) (ret 2))
+      (if (== sz 524288) (ret 3))
+      (ret -1))
+
+    ;; Atomically reserve sz bytes in acr_old_pool_bytes without exceeding cap; returns 1 on success, 0 if full.
+    (routine "rt_acr_old_pool_reserve" ((sz i64) (cap i64)) -> (i64)
+      (attrs noguard)
+      (let ((bp ptr (i64->ptr (sym-addr "acr_old_pool_bytes"))))
+        (while (== 1 1)
+          (let ((cur i64 (load-acq i64 bp 0)))
+            (if (or (< cur 0) (u> (+ cur sz) cap)) (ret 0))
+            (let-mv ((_old i64) (ok b1)) (cas i64 bp 0 cur (+ cur sz))
+              (if ok (ret 1)))))))
+
+    ;; Allocate a zero-filled old-gen slab of sz bytes from the worker magazine or global bucket pool, else mmap.
+    (routine "rt_acr_old_alloc" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let* ((b i64 (call "rt_acr_old_bucket" sz))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+        (if (and (>= b 0) (> cap 0))
+          (progn
+            (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4)))))
+              (if (!= mslot 0)
+                (let ((hd i64 (load i64 (i64->ptr mslot) 0)))
+                  (if (!= hd 0)
+                    (progn
+                      (store i64 (i64->ptr mslot) 0 (load i64 (i64->ptr hd) 0))
+                      (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                      (store i64 (i64->ptr hd) 0 0)
+                      (xadd i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 (- 0 sz))
+                      (xadd i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 1)
+                      (ret hd))))))
+            (let* ((lk i64 (sym-addr "acr_old_pool_lock"))
+                   (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                   (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3))))
+              (if (!= (load-acq i64 (i64->ptr fp) 0) 0)
+                (progn
+                  (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                    (call-void "rt_spin_lock" lk))
+                  (let ((hd i64 (load i64 (i64->ptr fp) 0)))
+                    (if (!= hd 0)
+                      (progn
+                        (store i64 (i64->ptr fp) 0 (load i64 (i64->ptr hd) 0))
+                        (store i64 (i64->ptr cp) 0 (- (load i64 (i64->ptr cp) 0) 1))
+                        (store-rel i64 (i64->ptr lk) 0 0)
+                        (store i64 (i64->ptr hd) 0 0)
+                        (xadd i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 (- 0 sz))
+                        (xadd i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 1)
+                        (ret hd))))
+                  (store-rel i64 (i64->ptr lk) 0 0))))
+            (xadd i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 1)))
+        (ret (sys mmap 0 sz 3 34 -1 0))))
+
+    ;; Return a clean (non-ring, non-VMA-split) old-gen slab to the pool, delegating pgz capture blocks to cap_release.
+    ;; Zeroes only the used prefix [p, p + used) rounded up to 8 B (or full sz when used < 0 or > sz) so untouched
+    ;; demand-zero tail pages stay unfaulted.
+    (routine "rt_acr_old_free" ((p i64) (sz i64) (used i64)) -> ()
+      (attrs noguard)
+      (if (or (== p 0) (<= sz 0)) (ret))
+      (if (== sz (call "rt_acr_cap_pgz"))
+        (tailcall "rt_acr_cap_release" p sz))
+      (let* ((b i64 (call "rt_acr_old_bucket" sz))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+        (if (and (>= b 0) (> cap 0))
+          (if (!= (call "rt_acr_old_pool_reserve" sz cap) 0)
+            (progn
+              (let ((zlen i64 (if (or (< used 0) (u> used sz)) sz (and (+ used 7) -8))))
+                (if (u> zlen sz) (set! zlen sz))
+                (if (> zlen 0)
+                  (memset (i64->ptr p) (trunc i8 0) zlen)))
+              (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4))))
+                    (wcap i64 (shr 8 b)))
+                (if (!= mslot 0)
+                  (let ((cnt i64 (load i64 (i64->ptr mslot) 8)))
+                    (if (< cnt wcap)
+                      (progn
+                        (store i64 (i64->ptr p) 0 (load i64 (i64->ptr mslot) 0))
+                        (store i64 (i64->ptr mslot) 0 p)
+                        (store i64 (i64->ptr mslot) 8 (+ cnt 1))
+                        (ret))))))
+              (let* ((lk i64 (sym-addr "acr_old_pool_lock"))
+                     (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                     (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3))))
+                (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                  (call-void "rt_spin_lock" lk))
+                (store i64 (i64->ptr p) 0 (load i64 (i64->ptr fp) 0))
+                (store i64 (i64->ptr fp) 0 p)
+                (store i64 (i64->ptr cp) 0 (+ (load i64 (i64->ptr cp) 0) 1))
+                (store-rel i64 (i64->ptr lk) 0 0)
+                (ret))))))
+      (sys-void munmap p sz)
+      (ret))))
+
+;; Emit ACR old-gen slab pool idle trimmer and no-TC shutdown drain (for --acr --lib 0-byte teardown).
+(def- xa-acr-rt-core-old-pool-maint ()
+  '(
+    ;; Trim excess idle slabs from acr_old_pool_free down to a 4 MiB global warm floor (1 MiB when cap < 4 MiB, 0 under
+    ;; low cap), evicting largest buckets first while yielding to worker wakes, timers, or ready epoll events.
+    (routine "rt_acr_old_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
+      (attrs noguard)
+      (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864)))
+             (keep_b i64 (if (<= pcap 16) 0 (if (<= cap 1048576) 0 (if (< cap 4194304) 1048576 4194304))))
+             (ba i64 (sym-addr "acr_old_pool_bytes"))
+             (lk i64 (sym-addr "acr_old_pool_lock"))
+             (done i64 0))
+        (if (and (!= w 0) (== keep_b 0))
+          (let ((b i64 0))
+            (while (< b 4)
+              (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) (+ 127536 (shl b 4))))
+                    (sz i64 (shl 65536 b)))
+                (while (and (!= (load i64 (i64->ptr mslot) 0) 0)
+                            (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+                  (let* ((hd i64 (load i64 (i64->ptr mslot) 0))
+                         (nx i64 (load i64 (i64->ptr hd) 0)))
+                    (store i64 (i64->ptr mslot) 0 nx)
+                    (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                    (xadd i64 (i64->ptr ba) 0 (- 0 sz))
+                    (sys-void munmap hd sz))))
+              (set! b (+ b 1)))))
+        (while (> (load-acq i64 (i64->ptr ba) 0) keep_b)
+          (if (and (== w 0) (>= done 16)) (ret))
+          (if (and (!= w 0) (!= (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+            (ret))
+          (let ((b i64 3)
+                (popped i64 0))
+            (while (>= b 0)
+              (let* ((sz i64 (shl 65536 b))
+                     (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                     (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3)))
+                     (batch i64 0)
+                     (n i64 0))
+                (if (!= (load-acq i64 (i64->ptr fp) 0) 0)
+                  (progn
+                    (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                      (call-void "rt_spin_lock" lk))
+                    (let ((cur_b i64 (load-acq i64 (i64->ptr ba) 0))
+                          (cur i64 (load i64 (i64->ptr fp) 0))
+                          (cnt i64 (load i64 (i64->ptr cp) 0)))
+                      (if (or (== w 0) (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                        (while (and (> cur_b keep_b) (!= cur 0) (< n 4))
+                          (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                            (store i64 (i64->ptr cur) 0 batch)
+                            (set! batch cur)
+                            (set! cur nx)
+                            (set! cnt (- cnt 1))
+                            (set! cur_b (- cur_b sz))
+                            (set! n (+ n 1)))))
+                      (store i64 (i64->ptr fp) 0 cur)
+                      (store i64 (i64->ptr cp) 0 cnt))
+                    (store-rel i64 (i64->ptr lk) 0 0)
+                    (if (> n 0)
+                      (progn
+                        (xadd i64 (i64->ptr ba) 0 (- 0 (* n sz)))
+                        (set! done (+ done n))
+                        (set! popped (+ popped n))
+                        (while (!= batch 0)
+                          (let ((nx i64 (load i64 (i64->ptr batch) 0)))
+                            (sys-void munmap batch sz)
+                            (set! batch nx))))))))
+              (set! b (- b 1)))
+            (if (== popped 0) (ret))))))
+
+    ;; Drain every global bucket of acr_old_pool_free on --acr --lib shutdown and reset all pool counters. No-TC.
+    (routine "rt_acr_old_pool_drain" () -> ()
+      (attrs noguard no-tc)
+      (let* ((lp i64 (sym-addr "acr_old_pool_lock"))
+             (fbase i64 (sym-addr "acr_old_pool_free"))
+             (cbase i64 (sym-addr "acr_old_pool_cnt"))
+             (hds i64 (ptr->i64 (alloca 32)))
+             (b i64 0))
+        (while (!= (xchg i64 (i64->ptr lp) 0 1) 0)
+          (while (!= (load-acq i64 (i64->ptr lp) 0) 0)
+            (spin-hint)))
+        (while (< b 4)
+          (storex i64 (i64->ptr hds) b 8 0 (load i64 (i64->ptr (+ fbase (shl b 3))) 0))
+          (store i64 (i64->ptr (+ fbase (shl b 3))) 0 0)
+          (store i64 (i64->ptr (+ cbase (shl b 3))) 0 0)
+          (set! b (+ b 1)))
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 0)
+        ;; Mark pool disabled (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 -1)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 0)
+        (store-rel i64 (i64->ptr lp) 0 0)
+        (set! b 0)
+        (while (< b 4)
+          (let ((cur i64 (loadx i64 (i64->ptr hds) b 8 0))
+                (sz i64 (shl 65536 b)))
+            (while (!= cur 0)
+              (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                (call-void "rt_pal_munmap_raw" cur sz)
+                (set! cur nx))))
+          (set! b (+ b 1)))
+        (ret)))))
+
 ;; Return Alien-S v2 routines for env config parsing, the refcounted descriptor pool,
 ;; 65536-bucket actor hash table, runqueue helpers, and lazy main actor setup.
 (def xa-acr-rt-core-routines ()
@@ -2414,6 +2636,8 @@
     ,@(xa-acr-rt-core-tc-pool-state)
     ,@(xa-acr-rt-core-cap-pool)
     ,@(xa-acr-rt-core-cap-copy)
+    ,@(xa-acr-rt-core-old-pool)
+    ,@(xa-acr-rt-core-old-pool-maint)
     ,@(xa-acr-rt-core-compact-blocks)
     ,@(xa-acr-rt-core-msg-pool)
     ,@(xa-acr-rt-core-msg-pool-maint)

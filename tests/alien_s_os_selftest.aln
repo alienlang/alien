@@ -57,6 +57,8 @@
       (cond
         ((not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
          (error (cat "Alien-S S1: missing noguard on " (xa-air-fn-name fn))))
+        ((not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "no-tc"))
+         (error (cat "Alien-S S1: missing no-tc on " (xa-air-fn-name fn))))
         ((not (fx= (fxand (xa-air-fn-effects fn) 28) 0))
          (error (cat "Alien-S S1: GC/alloc/io effect bits on " (xa-air-fn-name fn))))
         ((not (fx= (xa-air-fn-caps fn) 0))
@@ -157,6 +159,11 @@
       (if (!= (umulh -1 2) 1) (return 13))
       (if (!= (mulh -2 3) -1) (return 14))
       (if (!= (umulh a b) 0) (return 15))
+      (if (!= (shl 1 -1) -9223372036854775808) (return 16))
+      (if (!= (shl a (+ b 56)) 14) (return 17))
+      (if (!= (if (< a b) 0 (shl 1 63)) 0) (return 18))
+      (if (!= (if (> a b) 0 (shl 1 63)) -9223372036854775808) (return 19))
+      (if (!= (if (> a b) 47 98) 98) (return 58))
       (return 0))
 
     ;; 64-bit PTE encoder: packs 52-bit physical frame addr, R/W/U flags, and bit-63 NX.
@@ -402,20 +409,17 @@
          (labels (xa-os-s-build-labels routines (map)))
          (data (list (list 0 "os_buf") (list 49 256)
                      (list 0 "os_objs") (list 49 128)
-                     (list 0 "os_caps") (list 49 256)
-                     (list 50) (list 0 "test_tc") (list 49 512)))
+                     (list 0 "os_caps") (list 49 256)))
+         ;; Deliberately leave x86 GS unset and clear x28 on AArch64. Raw leaves must not need an Alien TC.
          (entry-x64 (reverse (xa-asm nil
                                (label "_start")
-                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
-                               (test-rr 0 0) (jcc "ne" "fail_tc")
                                (lea-rip 7 "os_buf") (mov-ri 6 256)
                                (lea-rip 2 "os_objs") (mov-ri 1 128)
                                (lea-rip 8 "os_caps") (mov-ri 9 256)
                                (call "os_kernel_e2e")
-                               (mov-rr 7 0) (mov-ri 0 60) (syscall)
-                               (label "fail_tc") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+                               (mov-rr 7 0) (mov-ri 0 60) (syscall))))
          (entry-a64 '((lbl "_start")
-                      (adr-lbl 28 "test_tc")
+                      (movz 28 0 0)
                       (adr-lbl 0 "os_buf") (movz 1 256 0)
                       (adr-lbl 2 "os_objs") (movz 3 128 0)
                       (adr-lbl 4 "os_caps") (movz 5 256 0)
@@ -428,6 +432,7 @@
   (let* ((routines (xa-air-rt-s-expand-mod
                      '((struct-layout Pair64 (a u64) (b u64))
                        (def read_b ((buf (slice u8)) (base i64)) -> i64
+                         (if (< (len buf) (sizeof Pair64)) (return 7))
                          (return (field-get Pair64 b buf base))))))
          (m (xa-os-s-lower-and-verify routines target))
          (labels (xa-os-s-build-labels routines (map)))

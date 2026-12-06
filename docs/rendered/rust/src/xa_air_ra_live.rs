@@ -2022,7 +2022,8 @@ fn xa_air_ra_iv_walk_inst_full(minsts: Vec<Val>, i: i64, n: i64, blk_start: i64,
     let defs = mi[2];
     let tcall_p = (if ((fl & 3) == 0) { None } else { xa_air_v_tailcall_op_p(mi[0]) });
     let sp_p = ((!al_truthy(&(tcall_p))) && ((!((fl & 1) == 0)) && ((fl & 256) == 0)));
-    let call_p = ((!al_truthy(&(tcall_p))) && (!((fl & 2) == 0)));
+    let rcall_p = ((!al_truthy(&(tcall_p))) && (!((fl & 2) == 0)));
+    let call_p = (if al_truthy(&(rcall_p)) { ((fl & 256) == 0) } else { None });
     let fdef_p = (!((fl & 4) == 0));
     let fuse_p = (!((fl & 8) == 0));
     let aenter_p = (!((fl & 16) == 0));
@@ -2030,7 +2031,7 @@ fn xa_air_ra_iv_walk_inst_full(minsts: Vec<Val>, i: i64, n: i64, blk_start: i64,
     let fclob_acc1 = if ((!flag_open.is_none()) &&
             (!al_truthy(&(fuse_p))) &&
             (al_truthy(&(fdef_p)) ||
-                al_truthy(&(call_p)) ||
+                al_truthy(&(rcall_p)) ||
                 (pairp(clobs) && al_truthy(&(xa_air_ra_in_list_p("flags", clobs)))))) {
         cons(ipos, fclob_acc)
     } else {

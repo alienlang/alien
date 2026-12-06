@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -238,6 +238,23 @@ func xaBeWasmGAct() any {
 // Global index of the innermost suspended host import record ($imp_rec, i64 shadow-stack address, 0 = none).
 func xaBeWasmGImpRec() any {
 	return 20
+}
+
+// Per-width limit globals ($memlim4k - nb for nb = 1, 2, 4, 8, 16) of the inline bounds check, or nil for other widths.
+func xaBeWasmGLim(nb any) any {
+	if (nb == 1) {
+		return 21
+	} else if (nb == 2) {
+		return 22
+	} else if (nb == 4) {
+		return 23
+	} else if (nb == 8) {
+		return 24
+	} else if (nb == 16) {
+		return 25
+	} else {
+		return nil
+	}
 }
 
 // Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
@@ -527,13 +544,14 @@ func xaBeWasmAddr32(lbl any, addend any, acc any) any {
 	return alCons([]any{alSym("a32"), lbl, addend}, acc)
 }
 
-// Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`.
+// Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`; other
+// placeholders (the `(tbr)` trap branches) pass through to the post-pass of xa-obj-wasm-pp-body.
 func xaBeWasmResolveBody(rev any, amap any, out any) any {
 	if (rev == nil) {
 		return out
 	} else {
 		x := alHead(rev)
-		if pairp(x) {
+		if (pairp(x) && (alEq(alHead(x), alSym("a64")) || alEq(alHead(x), alSym("a32")))) {
 			lbl := nth(1, x)
 			a := alGet(amap, lbl)
 			_ = func() any { if (a == nil) { return func() any { panic(alCat("xa-be-wasm: unresolved data label ", alStr(lbl))) }() }; return true }()
@@ -1159,11 +1177,15 @@ func xaBeWasmRtNogcP(nm any) any {
 	)
 }
 
-// Classify whether an instruction is a GC safepoint (may allocate or move objects).
-func xaBeWasmSafepointP(ins any) any {
+// Classify whether an instruction is a GC safepoint (may allocate or move objects). A direct call to a function in
+// the no-collection set ng (xa-be-wasm-nogc-set) is not a safepoint.
+func xaBeWasmSafepointP(ins any, ng any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
-	if (alEqual(op, "call") ||
+	if ((alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) &&
+		(!(alGet(ng, xaAirVCalleeName(args)) == nil))) {
+		return nil
+	} else if (alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.clo") ||
 		alEqual(op, "h.mv.call") ||
@@ -1181,6 +1203,162 @@ func xaBeWasmSafepointP(ins any) any {
 	} else {
 		return nil
 	}
+}
+
+// Collection summary of one AIR function for xa-be-wasm-nogc-set: (gc-p . callees). gc-p is set by any safepoint
+// that is not a direct call to a function in known; callees lists the known functions it calls or tail-calls.
+func xaBeWasmGcScanFn(f any, known any) any {
+	blks := xaAirFnBlocks(f)
+	return xaBeWasmGcScanBlks(blks, 0, xaAirVNblks(blks), known, nil, nil)
+}
+
+// Scan blocks i..n-1 (instructions and terminators) for xa-be-wasm-gc-scan-fn.
+func xaBeWasmGcScanBlks(blks any, i any, n any, known any, gc any, cs any) any {
+	if (i >= n) {
+		return alCons(gc, cs)
+	} else {
+		b := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(b)
+		r := xaBeWasmGcScanInsts(insts, 0, xaAirVNinsts(insts), known, gc, cs)
+		tr := xaBeWasmGcScanTerm(xaAirBlkTerm(b), known, alHead(r), alTail(r))
+		return xaBeWasmGcScanBlks(blks, alWrap((i + 1)), n, known, alHead(tr), alTail(tr))
+	}
+}
+
+// Classify one direct call of nm (rt-p for call.rt / tailcall.rt): (gc-p . callees) after it.
+func xaBeWasmGcCall(nm any, rtP any, known any, gc any, cs any) any {
+	if (!stringp(nm)) {
+		return alCons(true, cs)
+	} else if (alTruthy(rtP) && alTruthy(xaBeWasmRtNogcP(nm))) {
+		return alCons(gc, cs)
+	} else if (!(alGet(known, nm) == nil)) {
+		return alCons(gc, alCons(nm, cs))
+	} else {
+		return alCons(true, cs)
+	}
+}
+
+// Scan instructions i..n-1 of a block for xa-be-wasm-gc-scan-fn.
+func xaBeWasmGcScanInsts(insts any, i any, n any, known any, gc any, cs any) any {
+	if (i >= n) {
+		return alCons(gc, cs)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		r := func() any {
+			if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
+				return xaBeWasmGcCall(xaAirVCalleeName(xaAirInstArgs(ins)), alEqual(op, "call.rt"), known, gc, cs)
+			} else if alTruthy(xaBeWasmSafepointP(ins, map[any]any{})) {
+				return alCons(true, cs)
+			} else {
+				return alCons(gc, cs)
+			}
+		}()
+		return xaBeWasmGcScanInsts(insts, alWrap((i + 1)), n, known, alHead(r), alTail(r))
+	}
+}
+
+// Classify a terminator: direct tail calls are call edges (a return guard may collect), closure tail calls collect;
+// returns, branches and traps (which never resume a wasm caller frame) do not.
+func xaBeWasmGcScanTerm(tm any, known any, gc any, cs any) any {
+	op := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+	if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
+		r := xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), alEqual(op, "tailcall.rt"), known, gc, cs)
+		return alCons(alOr(alHead(r), func() any { return (!(xaBeWasmRetguard(xaAirTermAttrs(tm)) == nil)) }), alTail(r))
+	} else if (alEqual(op, "br") ||
+		alEqual(op, "br.cond") ||
+		alEqual(op, "switch") ||
+		alEqual(op, "trap") ||
+		alEqual(op, "unreachable")) {
+		return alCons(gc, cs)
+	} else if (alEqual(op, "ret") || alEqual(op, "ret.u")) {
+		return alCons(alOr(gc, func() any { return (!(xaBeWasmRetguard(xaAirTermAttrs(tm)) == nil)) }), cs)
+	} else {
+		return alCons(true, cs)
+	}
+}
+
+// Name -> t map of the given AIR functions.
+func xaBeWasmFnNameSet(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		return xaBeWasmFnNameSet(alTail(fns), alPut(m, xaAirFnName(alHead(fns)), true))
+	}
+}
+
+// Scan every function: (seed-gc-names . callee->callers map).
+func xaBeWasmGcSummaries(fns any, known any, seeds any, rev any) any {
+	if (fns == nil) {
+		return alCons(seeds, rev)
+	} else {
+		nm := xaAirFnName(alHead(fns))
+		r := xaBeWasmGcScanFn(alHead(fns), known)
+		return xaBeWasmGcSummaries(
+			alTail(fns),
+			known,
+			func() any { if alTruthy(alHead(r)) { return alCons(nm, seeds) }; return seeds }(),
+			xaBeWasmGcAddCallers(alTail(r), nm, rev),
+		)
+	}
+}
+
+// List stored under key k of map m (nil when absent).
+func xaBeWasmMgList(m any, k any) any {
+	v := alGet(m, k)
+	if (v == nil) {
+		return nil
+	} else {
+		return v
+	}
+}
+
+// Record nm as a caller of each callee in cs.
+func xaBeWasmGcAddCallers(cs any, nm any, rev any) any {
+	if (cs == nil) {
+		return rev
+	} else {
+		return xaBeWasmGcAddCallers(
+			alTail(cs),
+			nm,
+			alPut(rev, alHead(cs), alCons(nm, xaBeWasmMgList(rev, alHead(cs)))),
+		)
+	}
+}
+
+// Mark the worklist names and, transitively, all their callers as able to collect.
+func xaBeWasmGcClose(work any, rev any, gcs any) any {
+	if (work == nil) {
+		return gcs
+	} else if (!(alGet(gcs, alHead(work)) == nil)) {
+		return xaBeWasmGcClose(alTail(work), rev, gcs)
+	} else {
+		return xaBeWasmGcClose(
+			xaAppendFast(xaBeWasmMgList(rev, alHead(work)), alTail(work)),
+			rev,
+			alPut(gcs, alHead(work), true),
+		)
+	}
+}
+
+// Known functions outside the collecting set.
+func xaBeWasmGcComplement(fns any, gcs any, m any) any {
+	if (fns == nil) {
+		return m
+	} else if (!(alGet(gcs, xaAirFnName(alHead(fns))) == nil)) {
+		return xaBeWasmGcComplement(alTail(fns), gcs, m)
+	} else {
+		return xaBeWasmGcComplement(alTail(fns), gcs, alPut(m, xaAirFnName(alHead(fns)), true))
+	}
+}
+
+// Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
+// path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
+// a function outside the set). Calls to such functions need no shadow-stack spill and reload around them.
+func xaBeWasmNogcSet(fns any) any {
+	known := xaBeWasmFnNameSet(fns, map[any]any{})
+	sm := xaBeWasmGcSummaries(fns, known, nil, map[any]any{})
+	return xaBeWasmGcComplement(fns, xaBeWasmGcClose(alHead(sm), alTail(sm), map[any]any{}), map[any]any{})
 }
 
 // Val operands that must survive (be reloaded after) a safepoint because the op consumes them after allocating.
@@ -1384,7 +1562,7 @@ func xaBeWasmLiveFix(infos any, livein any, n any) any {
 }
 
 // Backward walk over one block recording, for each safepoint instruction, the val names live across it.
-func xaBeWasmAcrossBlk(insts any, i any, live any, valtbl any, bi any, acc any) any {
+func xaBeWasmAcrossBlk(insts any, i any, live any, valtbl any, bi any, ng any, acc any) any {
 	if (i < 0) {
 		return acc
 	} else {
@@ -1392,7 +1570,7 @@ func xaBeWasmAcrossBlk(insts any, i any, live any, valtbl any, bi any, acc any) 
 		dn := xaBeWasmDstNames(xaAirInstDsts(ins), nil)
 		after := xaBeWasmSetDelList(dn, live)
 		acc1 := func() any {
-			if alTruthy(xaBeWasmSafepointP(ins)) {
+			if alTruthy(xaBeWasmSafepointP(ins, ng)) {
 				xs := xaBeWasmSetAddList(xaBeWasmPostUses(ins, valtbl), after)
 				return alPut(acc, alWrap((alWrap((bi * 100000)) + i)), mapKeys(xs))
 			} else {
@@ -1401,12 +1579,12 @@ func xaBeWasmAcrossBlk(insts any, i any, live any, valtbl any, bi any, acc any) 
 		}()
 		uses := xaBeWasmFilterVals(xaBeWasmOpsVars(xaAirInstArgs(ins), nil), valtbl, nil)
 		before := xaBeWasmSetAddList(uses, after)
-		return xaBeWasmAcrossBlk(insts, alWrap((i - 1)), before, valtbl, bi, acc1)
+		return xaBeWasmAcrossBlk(insts, alWrap((i - 1)), before, valtbl, bi, ng, acc1)
 	}
 }
 
 // Compute the across map (key bi*100000+ii -> val names) over all blocks.
-func xaBeWasmAcrossAll(blks any, infos any, livein any, i any, n any, valtbl any, acc any) any {
+func xaBeWasmAcrossAll(blks any, infos any, livein any, i any, n any, valtbl any, ng any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
@@ -1424,7 +1602,8 @@ func xaBeWasmAcrossAll(blks any, infos any, livein any, i any, n any, valtbl any
 			alWrap((i + 1)),
 			n,
 			valtbl,
-			xaBeWasmAcrossBlk(insts, alWrap((xaAirVNinsts(insts) - 1)), live, valtbl, i, acc),
+			ng,
+			xaBeWasmAcrossBlk(insts, alWrap((xaAirVNinsts(insts) - 1)), live, valtbl, i, ng, acc),
 		)
 	}
 }
@@ -1953,7 +2132,7 @@ func xaBeWasmCallVectorBody(mc any) any {
 			op(124),
 			gget(xaBeWasmGMemlim()),
 			op(86),
-			trapIf("rt_wasm_oob_trap", mc),
+			xaBeWasmOobBr(),
 			xaBeWasmPro(fx_2, mc),
 			lget(alGet(fx_2, "tsb")),
 			lget(vec),
@@ -2007,9 +2186,31 @@ func xaBeWasmWasiFdIo(scr any, wasiFn any, mc any, pre any) any {
 	}
 }
 
-// Refresh the checked-access memory limit global from the current page count (top of stack: i64 pages).
+// Refresh the checked-access memory limit global and its per-width limits from the current page count (top of
+// stack: i64 pages).
 func xaBeWasmSyncMemlim(acc any) any {
-	return xaBeWasmAsm(acc, i64(16), op(134), i64(4096), op(125), gset(xaBeWasmGMemlim()))
+	return xaBeWasmSyncLims(
+		[]any{1, 2, 4, 8, 16},
+		xaBeWasmAsm(acc, i64(16), op(134), i64(4096), op(125), gset(xaBeWasmGMemlim())),
+	)
+}
+
+// Set each per-width limit global of widths nbs to $memlim4k - nb.
+func xaBeWasmSyncLims(nbs any, acc any) any {
+	if (nbs == nil) {
+		return acc
+	} else {
+		return xaBeWasmSyncLims(
+			alTail(nbs),
+			xaBeWasmAsm(
+				acc,
+				gget(xaBeWasmGMemlim()),
+				i64(alHead(nbs)),
+				op(125),
+				gset(xaBeWasmGLim(alHead(nbs))),
+			),
+		)
+	}
 }
 
 // Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
@@ -3822,21 +4023,74 @@ func xaBeWasmTypeIdx(pv any, rv any, mc any) any {
 	}
 }
 
-// Turn compiled records (name pv rv locals body-rev) into encoder funcs with resolved bodies and type indices.
+// Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
+// resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
 func xaBeWasmFinishFuncs(recs any, amap any, mc any, acc any, names any) any {
 	if (recs == nil) {
 		return []any{reverse(acc), mc, reverse(names)}
 	} else {
 		r := alHead(recs)
 		tr := xaBeWasmTypeIdx(nth(1, r), nth(2, r), mc)
-		body := xaBeWasmResolveBody(nth(4, r), amap, nil)
+		pp := xaObjWasmPpBody(
+			xaBeWasmResolveBody(nth(4, r), amap, nil),
+			xaObjWasmLen(nth(1, r)),
+			nth(3, r),
+			nth(2, r),
+			xaBeWasmFidx("rt_wasm_oob_trap", mc),
+		)
 		return xaBeWasmFinishFuncs(
 			alTail(recs),
 			amap,
 			alTail(tr),
-			alCons([]any{alHead(tr), nth(3, r), body}, acc),
+			alCons([]any{alHead(tr), nth(2, pp), nth(0, pp), nth(1, pp), nth(3, pp)}, acc),
 			alCons(nth(0, r), names),
 		)
+	}
+}
+
+// Keep the names of the functions that survive xa-obj-wasm-pp-shake (those with an entry in remap).
+func xaBeWasmKeepNames(names any, i any, remap any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else if (alGet(remap, i) == nil) {
+		return xaBeWasmKeepNames(alTail(names), alWrap((i + 1)), remap, acc)
+	} else {
+		return xaBeWasmKeepNames(alTail(names), alWrap((i + 1)), remap, alCons(alHead(names), acc))
+	}
+}
+
+// Renumber function export entries (name kind index) through remap.
+func xaBeWasmRemapExports(es any, remap any, acc any) any {
+	if (es == nil) {
+		return reverse(acc)
+	} else if (nth(1, alHead(es)) == 0) {
+		return xaBeWasmRemapExports(
+			alTail(es),
+			remap,
+			alCons([]any{nth(0, alHead(es)), 0, alGet(remap, nth(2, alHead(es)))}, acc),
+		)
+	} else {
+		return xaBeWasmRemapExports(alTail(es), remap, alCons(alHead(es), acc))
+	}
+}
+
+// Renumber a list of function indices through remap.
+func xaBeWasmRemapIdxs(xs any, remap any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeWasmRemapIdxs(alTail(xs), remap, alCons(alGet(remap, alHead(xs)), acc))
+	}
+}
+
+// Function indices of the function exports (name kind index).
+func xaBeWasmExportFidxs(es any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else if (nth(1, alHead(es)) == 0) {
+		return xaBeWasmExportFidxs(alTail(es), alCons(nth(2, alHead(es)), acc))
+	} else {
+		return xaBeWasmExportFidxs(alTail(es), acc)
 	}
 }
 
@@ -3942,6 +4196,20 @@ func xaBeWasmRtData(bcloRefs any) any {
 	return xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, nil), xaAirM4bRtDataPal())
 }
 
+// WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
+func xaBeWasmWasiImports(wasi any) any {
+	if alTruthy(wasi) {
+		return []any{
+			[]any{"wasi_snapshot_preview1", "fd_write", []any{127, 127, 127, 127}, []any{127}},
+			[]any{"wasi_snapshot_preview1", "fd_read", []any{127, 127, 127, 127}, []any{127}},
+			[]any{"wasi_snapshot_preview1", "clock_time_get", []any{127, 126, 127}, []any{127}},
+			[]any{"wasi_snapshot_preview1", "proc_exit", []any{127}, nil},
+		}
+	} else {
+		return nil
+	}
+}
+
 // Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
 func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	check := xaAirVerifyModOpts(lmod, true)
@@ -4005,18 +4273,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	ovr := xaBeWasmOverrideNames()
 	ufns := xaAirModFuncs(lmod)
 	rfns := xaBeWasmDropOverridden(xaAirModFuncs(rtMod), ovr, nil)
-	wasiImps := func() any {
-		if alTruthy(wasi) {
-			return []any{
-				[]any{"wasi_snapshot_preview1", "fd_write", []any{127, 127, 127, 127}, []any{127}},
-				[]any{"wasi_snapshot_preview1", "fd_read", []any{127, 127, 127, 127}, []any{127}},
-				[]any{"wasi_snapshot_preview1", "clock_time_get", []any{127, 126, 127}, []any{127}},
-				[]any{"wasi_snapshot_preview1", "proc_exit", []any{127}, nil},
-			}
-		} else {
-			return nil
-		}
-	}()
+	wasiImps := xaBeWasmWasiImports(wasi)
 	nwi := xaListLen(wasiImps)
 	ei := xaBeWasmExtImports(exts, nwi, nil, map[any]any{})
 	imports := xaAppendFast(wasiImps, nth(0, ei))
@@ -4065,7 +4322,8 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			return mc0
 		}
 	}()
-	r1 := xaBeWasmRegAir(ufns, nimp, mc0b)
+	mc0c := alPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))))
+	r1 := xaBeWasmRegAir(ufns, nimp, mc0c)
 	r2 := xaBeWasmRegAir(rfns, alTail(r1), alHead(r1))
 	r3 := xaBeWasmRegAir(ownFns, alTail(r2), alHead(r2))
 	stubSpecs := xaBeWasmStubSpecs()
@@ -4155,20 +4413,24 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	initPages := func() any { if (imagePages > 128) { return imagePages }; return 128 }()
 	nthunk := alGet(mc6, "nthunk")
 	genNames := xaBeWasmRecNames(xaAppendFast(gens, helpers), nil)
-	exports := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
+	exports0 := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
+	tslots := xaBeWasmIotaFrom(thunkBase, nthunk, nil)
+	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, xaBeWasmExportFidxs(exports0, nil)))
+	remap := alTail(shk)
+	exports := xaBeWasmRemapExports(exports0, remap, nil)
 	spec := []any{
 		alCons(alSym("types"), reverse(alGet(mc6, "typelist"))),
 		alCons(alSym("imports"), alHead(impR)),
-		alCons(alSym("funcs"), nth(0, fin)),
+		alCons(alSym("funcs"), alHead(shk)),
 		alCons(alSym("table"), []any{alWrap((nthunk + 1)), alWrap((nthunk + 1))}),
 		alCons(alSym("memory"), []any{initPages, xaBeWasmMaxPages()}),
 		alCons(alSym("tags"), []any{xaBeWasmVoidType(), xaBeWasmVoidType()}),
 		alCons(alSym("globals"), xaBeWasmGlobals(((initPages * 65536) - 4096), ffiBase, ffiLimit)),
 		alCons(alSym("exports"), exports),
 		alCons(alSym("start"), nil),
-		alCons(alSym("elems"), func() any { if (nthunk == 0) { return nil }; return []any{[]any{1, xaBeWasmIotaFrom(thunkBase, nthunk, nil)}} }()),
+		alCons(alSym("elems"), func() any { if (nthunk == 0) { return nil }; return []any{[]any{1, xaBeWasmRemapIdxs(tslots, remap, nil)}} }()),
 		alCons(alSym("datas"), segs),
-		alCons(alSym("names"), xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))),
+		alCons(alSym("names"), xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin)), 0, remap, nil)),
 	}
 	if (initPages >= xaBeWasmMaxPages()) {
 		panic("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
@@ -4236,6 +4498,11 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any) any {
 		[]any{126, true, z64},
 		[]any{127, true, z32},
 		[]any{126, true, z64},
+		[]any{126, true, reverse(xaObjWasmI64Const((memlim - 1), nil))},
+		[]any{126, true, reverse(xaObjWasmI64Const((memlim - 2), nil))},
+		[]any{126, true, reverse(xaObjWasmI64Const((memlim - 4), nil))},
+		[]any{126, true, reverse(xaObjWasmI64Const((memlim - 8), nil))},
+		[]any{126, true, reverse(xaObjWasmI64Const((memlim - 16), nil))},
 	}
 }
 

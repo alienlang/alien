@@ -372,6 +372,26 @@ func xaAcrRtDataSharedIr(acc any) any {
 		quadData(0),
 		label("acr_cap_cnt"),
 		quadData(0),
+		label("acr_old_pool_lock"),
+		quadData(0),
+		label("acr_old_pool_free"),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		label("acr_old_pool_cnt"),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		label("acr_old_pool_cap"),
+		quadData(0),
+		label("acr_old_pool_bytes"),
+		quadData(0),
+		label("acr_old_pool_hits"),
+		quadData(0),
+		label("acr_old_pool_misses"),
+		quadData(0),
 		label("acr_vdso_clock_fn"),
 		quadData(0),
 		label("acr_vdso_clock_clo"),
@@ -493,6 +513,13 @@ func xaAcrRtDataLabels() any {
 		"acr_cap_lock",
 		"acr_cap_free",
 		"acr_cap_cnt",
+		"acr_old_pool_lock",
+		"acr_old_pool_free",
+		"acr_old_pool_cnt",
+		"acr_old_pool_cap",
+		"acr_old_pool_bytes",
+		"acr_old_pool_hits",
+		"acr_old_pool_misses",
 		"acr_vdso_clock_fn",
 		"acr_vdso_clock_clo",
 		"acr_apply_list_clo",
@@ -689,6 +716,7 @@ func xaAcrRtDataForms() any {
 		[]any{alSym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="},
 		[]any{alSym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="},
 		[]any{alSym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="},
+		[]any{alSym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="},
 		[]any{alSym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="},
 		[]any{alSym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"},
 		[]any{alSym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"},
@@ -2385,7 +2413,11 @@ func xaAcrRtAbiMailboxEmpty() any {
 											[]any{alSym("<"), alSym("dl_ns"), 0},
 											[]any{alSym(">="), []any{alSym("-"), alSym("dl_ns"), alSym("now")}, 50000000},
 										},
-										[]any{alSym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1},
+											[]any{alSym("call-void"), "rt_acr_old_pool_trim_idle", 0, 0, 0, -1},
+										},
 									},
 									[]any{alSym("xchg"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 120, 1},
 									[]any{
@@ -3421,6 +3453,26 @@ func xaAcrRtAbiMoveDetach() any {
 									},
 									[]any{alSym("call-void"), "rt_acr_madvise_inward", alSym("a"), alSym("b")},
 								},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("!="), alSym("os"), 0},
+										[]any{alSym("u>="), alSym("obj"), alSym("os")},
+										[]any{
+											alSym("u<="),
+											[]any{alSym("+"), alSym("obj"), alSym("totb")},
+											[]any{alSym("tc-load"), alSym("old-bump")},
+										},
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 184}},
+										0,
+										1,
+									},
+								},
 							},
 							[]any{
 								alSym("memcpy"),
@@ -4128,7 +4180,17 @@ func xaAcrRtAbiMoveAdopt() any {
 							[]any{
 								alSym("if"),
 								[]any{alSym("=="), alSym("rc"), alSym("dst")},
-								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("m")}, 24, 0},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+										0,
+										1,
+									},
+									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("m")}, 24, 0},
+								},
 								[]any{
 									alSym("progn"),
 									[]any{
@@ -4148,6 +4210,13 @@ func xaAcrRtAbiMoveAdopt() any {
 													alSym("i64"),
 													[]any{alSym("sys"), alSym("mmap"), alSym("dst"), alSym("len"), 3, 1048610, -1, 0},
 												},
+											},
+											[]any{
+												alSym("store"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 184}},
+												0,
+												1,
 											},
 											[]any{
 												alSym("if"),
@@ -5649,11 +5718,12 @@ func xaAcrRtForms() any {
 			xaAcrRtSchedRoutines(),
 			xaAcrRtAbiRoutines(),
 			xaAcrLinksRoutines(),
+			[]any{xaAirRtW1sRtGcRunFormFor(true)},
 		},
 	)
 }
 
-// Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+// Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 // local
 func xaAcrRtExpectedSigsW9b() any {
 	return []any{
@@ -5669,6 +5739,13 @@ func xaAcrRtExpectedSigsW9b() any {
 			[]any{"i64"},
 		},
 		[]any{"rt_acr_copy_capture", []any{"val", "i64"}, []any{"val", "i64", "i64", "i64"}},
+		[]any{"rt_acr_old_bucket", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_old_pool_reserve", []any{"i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_old_alloc", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_old_free", []any{"i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_old_pool_trim_idle", []any{"i64", "i64", "i64", "i64"}, nil},
+		[]any{"rt_acr_old_pool_drain", nil, nil},
+		[]any{"rt_acr_gc_run", nil, nil},
 		[]any{"rt_acr_auxv_ehdr", nil, []any{"i64"}},
 		[]any{"rt_acr_vdso_cstr_eq", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_vdso_gnu_nsyms", []any{"i64"}, []any{"i64"}},

@@ -1,4 +1,3 @@
-// Native registry, flat JSON scanner, https_url validator and standard services (§2.2.E, §5.3).
 import { isKindId, parseNativePayload, utf8Len } from "./am_web_codec.mjs";
 
 const ERR_FAIL = -26, ERR_POLICY = -25, ERR_UNAVAIL = -31, ERR_CANCEL = -30;
