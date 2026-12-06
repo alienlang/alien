@@ -82,7 +82,9 @@
       (let ((r (fx/fx-run live inputs)))
         (if (eq (car r) 'err) r
           (let ((v (fx/fx-verify p (cdr r) (cdr gold))))
-            (if (eq (car v) 'ok) (print "Golden parity: PASS (atol=1e-4, rtol=1e-5, relative L2 <= 1e-5, Pearson >= 0.99999 when applicable)"))
+            (if (eq (car v) 'ok)
+              (print (cat "Golden parity: PASS (per-output atol=max(1e-4, 1e-5 * max|ref|), rtol=1e-5, "
+                          "relative L2 <= 1e-5, centered Pearson >= 0.99999 when applicable)")))
             v))))))
 
 ;; Exercises the opened plan and always attempts to close it, even after an unexpected failure.

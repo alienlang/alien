@@ -417,8 +417,14 @@ class LargeLinearModel(nn.Module):
 def large_linear_model():
     torch.manual_seed(1)
     return LargeLinearModel(), (torch.randn(4, 64),)
+def wide_linear_model(k, scale, seed):
+    """Reproduce FP32 cancellation at standard hidden widths with batch 8."""
+    torch.manual_seed(seed)
+    return nn.Sequential(nn.Linear(k, 256)), (torch.randn(8, k) * scale,)
 FIXTURES = {"swish": swish_model, "dense": dense_model, "sparse": sparse_model, "dot": dot_model,
-            "large_linear": large_linear_model}
+            "large_linear": large_linear_model,
+            "wide_linear_4096": lambda: wide_linear_model(4096, 1000, 3),
+            "wide_linear_8192": lambda: wide_linear_model(8192, 100, 11)}
 def main(argv=None):
     p = argparse.ArgumentParser(prog="export_fx_graph.py"); sub = p.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fixture"); f.add_argument("name", choices=list(FIXTURES)); f.add_argument("dir")
