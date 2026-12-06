@@ -1566,6 +1566,31 @@
       (ck "r55 LOW-2 IS TRUE value context BETWEEN NULL still evaluates upper bound" "ERR: sql: ESCAPE expression must be a single character"
           (q (cat t1 "SELECT (2 BETWEEN NULL AND ('A' LIKE NULL ESCAPE '')) IS TRUE"))))))
 
+;; Adversarial review regressions for r16 optimizations: ROUND precision near printf correction boundary,
+;; syntax error text before ';', single-table/join WHERE pushdown error preservation, and -0.0 REAL normalization.
+(def- t-review-r16 ((tl Tally)) -> Tally
+  (let* ((st-semi (sql/sql-exec-each (sql/sql-open) "SELECT 1; SELECT 1 +;"))
+         (negz (match (sql/sql-query (sql/sql-open) "CREATE TABLE nz (r REAL); INSERT INTO nz VALUES (-0.0); SELECT r FROM nz")
+                 ((r/Ok res) (match (at (car (sql/sqlresult-rows res)) 0) ((sql/SqlReal x) (f64> (f64/ 1.0 x) 0.0)) (_ nil)))
+                 ((r/Err _e) nil))))
+    (->> tl
+      (ck "r16 HIGH-1 round printf correction boundary"
+          "9471643.39461, 7762768.621782, 947164339.461, 392791567.5245, 123456789.123457"
+          (q "SELECT round(9471643.394604998,5), round(7762768.621781499,6), round(947164339.4604999,3), round(392791567.5244499,4), round(123456789.12345648,6)"))
+      (ck "r16 MEDIUM-1 syntax error before semicolon binary" "ERR: sql: near \";\": syntax error"
+          (q "SELECT 1 +; SELECT 2"))
+      (ck "r16 MEDIUM-1 syntax error before semicolon paren" "ERR: sql: near \";\": syntax error"
+          (q "SELECT (1;"))
+      (ck "r16 MEDIUM-1 exec-each syntax error before semicolon" "sql: near \";\": syntax error"
+          (sql/sqlsteps-error st-semi))
+      (ck "r16 MEDIUM-2 single-table WHERE pushdown preserves abs overflow" "ERR: sql: integer overflow"
+          (q "CREATE TABLE t (a, b); INSERT INTO t VALUES (-9223372036854775808, 0); SELECT * FROM t WHERE abs(a) > 0 AND b = 1"))
+      (ck "r16 MEDIUM-2 single-table WHERE pushdown preserves div by zero" "ERR: sql: division by zero"
+          (q "CREATE TABLE t (a, b); INSERT INTO t VALUES (1, 0); SELECT * FROM t WHERE a / b > 0 AND a = 2"))
+      (ck "r16 MEDIUM-2 join right-filter pushdown preserves ON error" "ERR: sql: integer overflow"
+          (q "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER); CREATE TABLE b (id INTEGER PRIMARY KEY, y INTEGER); INSERT INTO a VALUES (1, -9223372036854775808); INSERT INTO b VALUES (1, 0); SELECT * FROM a INNER JOIN b ON a.id = b.id AND abs(a.x) > 0 AND b.y = 1"))
+      (ckb "r16 LOW fast literal INSERT normalizes -0.0 to +0.0 in REAL column" negz))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry
 ;; ---------------------------------------------------------------------------
@@ -1613,7 +1638,8 @@
               (t-audit-r55-eval)
               (t-hashjoin)
               (t-sqlite-limits)
-              (t-compound-rows))))
+              (t-compound-rows)
+              (t-review-r16))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

@@ -31,6 +31,8 @@
   (import exp.jsonpath_text :as text)
   (import exp.jsonpath_diff :as diff)
   (import exp.jsonpath_ast :as ast)
+  (import exp.jsonpath_codec :as jcodec)
+  (import exp.jsonpath_parse :as jparse)
 
   ;; ---------------------------------------------------------------------------
   ;; JSON value model
@@ -168,20 +170,30 @@
         ((res/Err e) (res/Err e))
         ((res/Ok x) (to-raw-map m (cdr keys) depth (put acc (car keys) x))))))
 
-  ;; Parses RFC 8259 JSON text with exp.json (a repeated member name keeps its last value) into a JVal.
+  ;; Wraps a decoded fixnum as JInt for the direct JSON-to-JVal codec.
+  (def- mk-jint ((n i64)) -> JVal (JInt n))
+  ;; Wraps decoded canonical big-integer digits as JBig for the direct JSON-to-JVal codec.
+  (def- mk-jbig ((d str)) -> JVal (JBig d))
+  ;; Wraps a decoded finite binary64 as JFloat for the direct JSON-to-JVal codec.
+  (def- mk-jfloat ((x f64)) -> JVal (JFloat x))
+  ;; Wraps a decoded UTF-8 string as JStr for the direct JSON-to-JVal codec.
+  (def- mk-jstr ((s str)) -> JVal (JStr s))
+  ;; Wraps a decoded element vector as JArr for the direct JSON-to-JVal codec.
+  (def- mk-jarr ((xs (vec JVal))) -> JVal (JArr xs))
+  ;; Wraps a decoded member map as JObj for the direct JSON-to-JVal codec.
+  (def- mk-jobj ((m (map str JVal))) -> JVal (JObj m))
+
+  ;; Builds the JCodec descriptor for direct JVal parsing.
+  (def- jval-codec () -> (jcodec/JCodec JVal)
+    (jcodec/make-jcodec (JNull) (JBool t) (JBool nil) mk-jint mk-jbig mk-jfloat mk-jstr mk-jarr mk-jobj))
+
+  ;; Parses RFC 8259 JSON text directly into a JVal (a repeated member name keeps its last value).
   (def jval-parse ((text str)) -> (res/Result JVal str)
-    (from-parsed (json/parse text)))
+    (jcodec/parse-jval (jval-codec) text nil))
 
-  ;; Parses JSON text into a JVal, rejecting duplicate member names at any depth.
+  ;; Parses JSON text directly into a JVal, rejecting duplicate member names at any depth.
   (def jval-parse-unique ((text str)) -> (res/Result JVal str)
-    (from-parsed (json/parse-unique text)))
-
-  ;; Converts an exp.json (ok . value-or-message) parse result.
-  (def- (from-parsed a) ((pr (pair bool a))) -> (res/Result JVal str)
-    (if (car pr)
-      (from-raw (cdr pr) 0)
-      (let ((e (cast (cdr pr))))
-        (res/Err (cat "jsonpath: invalid JSON: " (if (stringp e) e "parse error"))))))
+    (jcodec/parse-jval (jval-codec) text t))
 
   ;; Serializes v as compact JSON text (members in bytewise name order). The exact size is computed first, so values
   ;; whose text would pass 64 MiB, nest past 128 levels, hold non-finite numbers, malformed JBig digits or strings that
@@ -196,6 +208,20 @@
         ((or (fx< n 0) (fx> n (text/max-text-bytes))) (res/Err "jsonpath: JSON text exceeds 64 MiB"))
         (t (res/Ok (strbuf-to-str (emit-json v (strbuf-new n))))))))
 
+  ;; Decimal digit count of a non-negative fixnum (zero allocation).
+  (def- udec-len ((u i64)) -> i64
+    (cond
+      ((fx< u 10) 1) ((fx< u 100) 2) ((fx< u 1000) 3) ((fx< u 10000) 4) ((fx< u 100000) 5)
+      ((fx< u 1000000) 6) ((fx< u 10000000) 7) ((fx< u 100000000) 8) ((fx< u 1000000000) 9)
+      (t (fx+ 9 (udec-len (fx/ u 1000000000))))))
+
+  ;; Decimal byte length of a signed 61-bit fixnum (zero allocation).
+  (def- i64-dec-len ((n i64)) -> i64
+    (cond
+      ((fx>= n 0) (udec-len n))
+      ((fx= n -1152921504606846976) 20)
+      (t (fx+ 1 (udec-len (fx- 0 n))))))
+
   ;; JSON text size of v added to acc, or -1 (nesting), -2 (non-finite), -3 (bad JBig), -4 (bad UTF-8), -5 (> 64 MiB).
   (def- json-size ((v JVal) (depth i64) (acc i64)) -> i64
     (if (fx> acc (text/max-text-bytes))
@@ -203,7 +229,7 @@
       (match v
         ((JNull) (fx+ acc 4))
         ((JBool b) (fx+ acc (if b 4 5)))
-        ((JInt n) (fx+ acc (len (str n))))
+        ((JInt n) (fx+ acc (i64-dec-len n)))
         ((JBig d) (if (lex/big-text-ok? d) (fx+ acc (len d)) -3))
         ((JFloat x) (if (lex/f64-finite? x) (fx+ acc (len (f64->str x))) -2))
         ((JStr x) (text/str-size x acc))
@@ -234,7 +260,7 @@
     (match v
       ((JNull) (strbuf-push-str! out "null"))
       ((JBool b) (strbuf-push-str! out (if b "true" "false")))
-      ((JInt n) (strbuf-push-str! out (str n)))
+      ((JInt n) (strbuf-push-i64! out n))
       ((JBig d) (strbuf-push-str! out d))
       ((JFloat x) (strbuf-push-str! out (f64->str x)))
       ((JStr x) (text/emit-str x out))
@@ -1039,102 +1065,10 @@
                     (lex/clamp-opt (jpathopts-max-nodes o) 10000000) (lex/clamp-opt (jpathopts-max-steps o) 1000000000)))
 
   ;; ---------------------------------------------------------------------------
-  ;; RFC 9535 parser
+  ;; RFC 9535 parser bridge
   ;; ---------------------------------------------------------------------------
 
-  ;; Parses a whole query: "$" and segments, with nothing (not even blanks) after them.
-  (def- parse-root ((s str) (n i64) (md i64)) -> (lex/Pr (ast/JpQuery JVal))
-    (if (not (byte-is? s 0 n 36))
-      (lex/PFail "query must start with '$'" 0)
-      (match (parse-segs s 1 n 0 md nil t)
-        ((lex/PFail m p) (lex/PFail m p))
-        ((lex/POk qs p) (if (fx= p n) (lex/POk (ast/make-jpquery nil (car qs) (cdr qs)) p) (lex/PFail "unexpected character" p))))))
-
-  ;; Parses blank-separated segments from i onto acc, returning them with their singular flag and the position after
-  ;; the last one.
-  (def- parse-segs ((s str) (i i64) (n i64) (d i64) (md i64) (acc (list (ast/JpSeg JVal))) (sing bool)) -> (lex/Pr (pair (list (ast/JpSeg JVal)) bool))
-    (let ((j (bytes-skip-ws s i)))
-      (if (or (byte-is? s j n 46) (byte-is? s j n 91))
-        (match (parse-seg s j n d md)
-          ((lex/PFail m p) (lex/PFail m p))
-          ((lex/POk seg p) (parse-segs s p n d md (cons seg acc) (and sing (ast/seg-singular? seg s j p)))))
-        (lex/POk (cons (reverse acc) sing) i))))
-
-  ;; Parses one segment at j ('.' or '[').
-  (def- parse-seg ((s str) (j i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpSeg JVal))
-    (cond
-      ((byte-is? s j n 91)
-       (match (parse-bracket s j n d md)
-         ((lex/PFail m p) (lex/PFail m p))
-         ((lex/POk sels p) (lex/POk (ast/SegChild sels) p))))
-      ((byte-is? s (fx+ j 1) n 46)
-       (let ((k (fx+ j 2)))
-         (cond
-           ((byte-is? s k n 91)
-            (match (parse-bracket s k n d md)
-              ((lex/PFail m p) (lex/PFail m p))
-              ((lex/POk sels p) (lex/POk (ast/SegDesc sels) p))))
-           ((byte-is? s k n 42) (lex/POk (ast/SegDesc (list (ast/SelWild))) (fx+ k 1)))
-           (t
-            (match (ast/parse-shorthand s k n)
-              ((lex/PFail m p) (lex/PFail m p))
-              ((lex/POk sel p) (lex/POk (ast/SegDesc (list sel)) p)))))))
-      ((byte-is? s (fx+ j 1) n 42) (lex/POk (ast/SegChild (list (ast/SelWild))) (fx+ j 2)))
-      (t
-       (match (ast/parse-shorthand s (fx+ j 1) n)
-         ((lex/PFail m p) (lex/PFail m p))
-         ((lex/POk sel p) (lex/POk (ast/SegChild (list sel)) p))))))
-
-  ;; Parses a bracketed selection at j ('['): selectors separated by commas, blanks allowed around each.
-  (def- parse-bracket ((s str) (j i64) (n i64) (d i64) (md i64)) -> (lex/Pr (list (ast/JpSel JVal)))
-    (parse-sel-list s (bytes-skip-ws s (fx+ j 1)) n d md nil))
-
-  ;; True when byte i of s exists and lies in [lo, hi].
-  (def- byte-in? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
-
-  ;; True when byte i of s is b.
-  (def- byte-is? ((s str) (i i64) (n i64) (b i64)) -> bool
-    (and (fx< i n) (fx= (byte s i) b)))
-
-
-  ;; Parses a selector at i, then a ',' (continuing) or the closing ']'.
-  (def- parse-sel-list ((s str) (i i64) (n i64) (d i64) (md i64) (acc (list (ast/JpSel JVal)))) -> (lex/Pr (list (ast/JpSel JVal)))
-    (match (parse-selector s i n d md)
-      ((lex/PFail m p) (lex/PFail m p))
-      ((lex/POk sel p)
-       (let ((q (bytes-skip-ws s p)))
-         (cond
-           ((byte-is? s q n 44) (parse-sel-list s (bytes-skip-ws s (fx+ q 1)) n d md (cons sel acc)))
-           ((byte-is? s q n 93) (lex/POk (reverse (cons sel acc)) (fx+ q 1)))
-           (t (lex/PFail "expected ',' or ']'" q)))))))
-
-  ;; Parses one selector: string name, '*', index, slice or '?' filter.
-  (def- parse-selector ((s str) (i i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpSel JVal))
-    (if (fx>= i n)
-      (lex/PFail "expected a selector" i)
-      (let ((c (byte s i)))
-        (cond
-          ((or (fx= c 39) (fx= c 34))
-           (match (lex/parse-string s i n)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk name p) (lex/POk (ast/SelName name) p))))
-          ((fx= c 42) (lex/POk (ast/SelWild) (fx+ i 1)))
-          ((fx= c 63)
-           (match (parse-or s (bytes-skip-ws s (fx+ i 1)) n (fx+ d 1) md)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk e p) (lex/POk (fold-filter e) p))))
-          ((fx= c 58) (ast/parse-slice-rest s i n (lex/slice-none)))
-          ((or (fx= c 45) (lex/digit? c))
-           (match (lex/parse-int s i n)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk v p)
-              (let ((q (bytes-skip-ws s p)))
-                (if (byte-is? s q n 58) (ast/parse-slice-rest s q n v) (lex/POk (ast/SelIndex v) p))))))
-          (t (lex/PFail "expected a selector" i))))))
-
-  ;; Compiles a filter whose expression reads no query (its value is the same for every node) to SelWild or SelNone;
-  ;; other filters stay SelFilter.
+  ;; Compiles a filter whose expression reads no query to SelWild or SelNone; other filters stay SelFilter.
   (def- fold-filter ((e (ast/JpExpr JVal))) -> (ast/JpSel JVal)
     (if (ast/const-expr? e)
       (bind ((b bool) (st i64)) (eval-logic e (make-jpnode (JNull) nil 0) (make-ctx (JNull) 1000000 1 1 nil) 0)
@@ -1144,165 +1078,9 @@
           (t (ast/SelNone))))
       (ast/SelFilter e)))
 
-  ;; Turns a checked number token into JInt/JBig or a finite JFloat without changing the scanner's error position.
-  (def- parse-number ((s str) (i i64) (n i64)) -> (lex/Pr JVal)
-    (bind ((end i64) (float? bool) (err (? str))) (lex/scan-number s i n)
-      (cond
-        ((not (null err)) (lex/PFail err end))
-        (float?
-         (let ((x (f64 (sub s i end))))
-           (if (lex/f64-finite? x) (lex/POk (JFloat x) end) (lex/PFail "number literal out of range" i))))
-        (t (lex/POk (int-val (int (sub s i end))) end)))))
-
-  ;; Parses a disjunction of conjunctions at i.
-  (def- parse-or ((s str) (i i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpExpr JVal))
-    (match (parse-and s i n d md)
-      ((lex/PFail m p) (lex/PFail m p))
-      ((lex/POk e p) (logic-rest s p n d md 124 (list e)))))
-
-  ;; Parses a conjunction of basic expressions at i.
-  (def- parse-and ((s str) (i i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpExpr JVal))
-    (match (parse-basic s i n d md)
-      ((lex/PFail m p) (lex/PFail m p))
-      ((lex/POk e p) (logic-rest s p n d md 38 (list e)))))
-
-  ;; Extends a logical chain at the given precedence: '|' parses conjunctions and '&' parses basic expressions.
-  (def- logic-rest ((s str) (p i64) (n i64) (d i64) (md i64) (op i64) (acc (list (ast/JpExpr JVal)))) -> (lex/Pr (ast/JpExpr JVal))
-    (let ((q (bytes-skip-ws s p)))
-      (if (and (byte-is? s q n op) (byte-is? s (fx+ q 1) n op))
-        (let ((next (bytes-skip-ws s (fx+ q 2))))
-          (match (if (fx= op 124) (parse-and s next n d md) (parse-basic s next n d md))
-            ((lex/PFail m p2) (lex/PFail m p2))
-            ((lex/POk e p2) (logic-rest s p2 n d md op (cons e acc)))))
-        (lex/POk (if (null (cdr acc)) (car acc)
-                   (let ((xs (reverse acc))) (if (fx= op 124) (ast/ExOr xs) (ast/ExAnd xs)))) p))))
-
-  ;; Parses a basic expression: '!' before a parenthesized or test expression, a parenthesized expression, a
-  ;; comparison, or a test expression; d counts nesting against md.
-  (def- parse-basic ((s str) (i i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpExpr JVal))
-    (cond
-      ((fx> d md) (lex/PFail "expression nesting exceeds max-depth" i))
-      ((byte-is? s i n 33)
-       (let ((j (bytes-skip-ws s (fx+ i 1))))
-         (if (byte-is? s j n 40)
-           (match (parse-paren s j n d md)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk e p) (lex/POk (ast/ExNot e) p)))
-           (match (parse-primary s j n d md)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk pr p)
-              (match (ast/prim-test pr j)
-                ((lex/PFail m p2) (lex/PFail m p2))
-                ((lex/POk e _) (lex/POk (ast/ExNot e) p))))))))
-      ((byte-is? s i n 40) (parse-paren s i n d md))
-      (t
-       (match (parse-primary s i n d md)
-         ((lex/PFail m p) (lex/PFail m p))
-         ((lex/POk pr p) (cmp-or-test s pr i p n d md))))))
-
-  ;; Parses a parenthesized expression at j ('(').
-  (def- parse-paren ((s str) (j i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpExpr JVal))
-    (match (parse-or s (bytes-skip-ws s (fx+ j 1)) n (fx+ d 1) md)
-      ((lex/PFail m p) (lex/PFail m p))
-      ((lex/POk e p)
-       (let ((q (bytes-skip-ws s p)))
-         (if (byte-is? s q n 41) (lex/POk e (fx+ q 1)) (lex/PFail "expected ')'" q))))))
-
-  ;; Finishes a primary parsed at i (ending at p) as a comparison when an operator follows, else as a test.
-  (def- cmp-or-test ((s str) (pr (ast/Prim JVal)) (i i64) (p i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/JpExpr JVal))
-    (let ((q (bytes-skip-ws s p)))
-      (bind ((op i64) (ol i64)) (lex/cmp-op-at s q n)
-        (if (fx< op 0)
-          (match (ast/prim-test pr i)
-            ((lex/PFail m p2) (lex/PFail m p2))
-            ((lex/POk e _) (lex/POk e p)))
-          (let ((r (bytes-skip-ws s (fx+ q ol))))
-            (match (parse-primary s r n d md)
-              ((lex/PFail m p2) (lex/PFail m p2))
-              ((lex/POk pr2 p2)
-               (match (ast/prim-cmp pr i)
-                 ((lex/PFail m p3) (lex/PFail m p3))
-                 ((lex/POk l _)
-                  (match (ast/prim-cmp pr2 r)
-                    ((lex/PFail m p3) (lex/PFail m p3))
-                    ((lex/POk rr _) (lex/POk (ast/ExCmp op l rr) p2))))))))))))
-
-  ;; Parses a primary at i: query, string, number, true/false/null or function call.
-  (def- parse-primary ((s str) (i i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/Prim JVal))
-    (if (fx>= i n)
-      (lex/PFail "expected an expression" i)
-      (let ((c (byte s i)))
-        (cond
-          ((or (fx= c 64) (fx= c 36))
-           (match (parse-segs s (fx+ i 1) n d md nil t)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk qs p) (lex/POk (ast/PrQuery (ast/make-jpquery (fx= c 64) (car qs) (cdr qs))) p))))
-          ((or (fx= c 39) (fx= c 34))
-           (match (lex/parse-string s i n)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk v p) (lex/POk (ast/PrLit (JStr v)) p))))
-          ((or (fx= c 45) (lex/digit? c))
-           (match (parse-number s i n)
-             ((lex/PFail m p) (lex/PFail m p))
-             ((lex/POk v p) (lex/POk (ast/PrLit v) p))))
-          ((byte-in? s i n 97 122) (parse-word s i (lex/fn-name-end s (fx+ i 1) n) n d md))
-          (t (lex/PFail "expected an expression" i))))))
-
-  ;; Resolves the lowercase word s[i, e): a function call when '(' follows at once, else true, false or null.
-  (def- parse-word ((s str) (i i64) (e i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/Prim JVal))
-    (let ((w (sub s i e)))
-      (cond
-        ((byte-is? s e n 40) (parse-call s w i (bytes-skip-ws s (fx+ e 1)) n d md))
-        ((equal w "true") (lex/POk (ast/PrLit (JBool t)) e))
-        ((equal w "false") (lex/POk (ast/PrLit (JBool nil)) e))
-        ((equal w "null") (lex/POk (ast/PrLit (JNull)) e))
-        (t (lex/PFail "unknown name (functions need '(' right after the name)" i)))))
-
-  ;; Parses the arguments of function w (named at i) from j and type-checks the call.
-  (def- parse-call ((s str) (w str) (i i64) (j i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/Prim JVal))
-    (let ((id (lex/fn-id w)))
-      (cond
-        ((fx< id 0) (lex/PFail (cat "unknown function " (text/qtok w)) i))
-        ((fx>= d md) (lex/PFail "expression nesting exceeds max-depth" i))
-        ((byte-is? s j n 41) (ast/check-call id nil i (fx+ j 1)))
-        (t (call-args s id i j n (fx+ d 1) md nil)))))
-
-  ;; Parses arguments from j until ')'.
-  (def- call-args ((s str) (id i64) (i i64) (j i64) (n i64) (d i64) (md i64) (acc (list (ast/ArgP JVal)))) -> (lex/Pr (ast/Prim JVal))
-    (match (parse-arg s j n d md)
-      ((lex/PFail m p) (lex/PFail m p))
-      ((lex/POk a p)
-       (let ((q (bytes-skip-ws s p)))
-         (cond
-           ((byte-is? s q n 44) (call-args s id i (bytes-skip-ws s (fx+ q 1)) n d md (cons a acc)))
-           ((byte-is? s q n 41) (ast/check-call id (reverse (cons a acc)) i (fx+ q 1)))
-           (t (lex/PFail "expected ',' or ')' in function call" q)))))))
-
-  ;; Parses one argument: a lone primary stays bare (typed later by its parameter), anything with operators becomes a
-  ;; logical expression.
-  (def- parse-arg ((s str) (j i64) (n i64) (d i64) (md i64)) -> (lex/Pr (ast/ArgP JVal))
-    (if (or (byte-is? s j n 33) (byte-is? s j n 40))
-      (match (parse-or s j n d md)
-        ((lex/PFail m p) (lex/PFail m p))
-        ((lex/POk e p) (lex/POk (ast/AExpr e) p)))
-      (match (parse-primary s j n d md)
-        ((lex/PFail m p) (lex/PFail m p))
-        ((lex/POk pr p)
-         (let ((q (bytes-skip-ws s p)))
-           (bind ((op i64) (_ol i64)) (lex/cmp-op-at s q n)
-             (if (and (fx< op 0)
-                      (not (and (byte-is? s q n 38) (byte-is? s (fx+ q 1) n 38)))
-                      (not (and (byte-is? s q n 124) (byte-is? s (fx+ q 1) n 124))))
-               (lex/POk (ast/APrim pr) p)
-               (match (cmp-or-test s pr j p n d md)
-                 ((lex/PFail m p2) (lex/PFail m p2))
-                 ((lex/POk e p2)
-                  (match (logic-rest s p2 n d md 38 (list e))
-                    ((lex/PFail m p3) (lex/PFail m p3))
-                    ((lex/POk e2 p3)
-                     (match (logic-rest s p3 n d md 124 (list e2))
-                       ((lex/PFail m p4) (lex/PFail m p4))
-                       ((lex/POk e3 p4) (lex/POk (ast/AExpr e3) p4))))))))))))))
+  ;; Parses a whole RFC 9535 query using the shared jsonpath_parse module.
+  (def- parse-root ((s str) (n i64) (md i64)) -> (lex/Pr (ast/JpQuery JVal))
+    (jparse/parse-root (jval-codec) fold-filter s n md))
 
   ;; ---------------------------------------------------------------------------
   ;; RFC 9535 evaluator
@@ -1340,7 +1118,6 @@
       ((fx>= steps (ctx-max-steps cx)) (values acc -1 steps))
       (t (values (cons (make-jpnode v (child-path path k cx) (fx+ depth 1)) acc) (fx+ cnt 1) (fx+ steps 1)))))
 
-
   ;; Charges k emits from a node at depth exactly as emit does, failing at the first one that would break a cap.
   (def- count-emits ((k i64) (depth i64) (cnt i64) (steps i64) (cx Ctx)) -> (values i64 i64)
     (cond
@@ -1353,7 +1130,6 @@
            ((and (fx<= k rn) (fx<= k rs)) (values (fx+ cnt k) (fx+ steps k)))
            ((fx<= rn rs) (values -2 steps))
            (t (values -1 steps)))))))
-
 
   ;; Emits elements i, i+step, ... of xs while below hi (step > 0) or above hi (step < 0).
   (def- emit-range ((path (list JStep)) (depth i64) (xs (vec JVal)) (i i64) (hi i64) (step i64) (acc (list JpNode)) (cnt i64) (steps i64)
@@ -1377,13 +1153,11 @@
     (bind ((step i64) (from i64) (to i64)) (lex/slice-norm (len xs) st en sp)
       (if (fx= step 0) (values acc cnt steps) (emit-range path depth xs from to step acc cnt steps cx))))
 
-
   ;; Total rendered size of the nodes' normalized paths added to acc, stopping once it passes cap.
   (def- paths-bytes ((nodes (list JpNode)) (acc i64) (cap i64)) -> i64
     (if (or (null nodes) (fx> acc cap))
       acc
       (paths-bytes (cdr nodes) (text/steps-bytes (jpnode-path (car nodes)) (fx+ acc 1) cap) cap)))
-
 
   ;; Values of nodes, in order.
   (def- node-vals ((nodes (list JpNode)) (acc (list JVal))) -> (list JVal)
@@ -1396,26 +1170,156 @@
       (let ((nd (car nodes)))
         (node-paths (cdr nodes) (cons (cons (text/path-join (reverse (jpnode-path nd))) (jpnode-val nd)) acc)))))
 
-
   ;; Evaluates query q from the root ($) or from cur (@); the nodelist comes back in document order.
   (def- eval-query ((q (ast/JpQuery JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 i64)
     (if (fx< (ctx-max-nodes cx) 1)
       (values nil -2 steps)
       (eval-segs (ast/jpquery-segs q) (list (if (ast/jpquery-rel q) cur (make-jpnode (ctx-root cx) nil 0))) 1 cx steps)))
 
-  ;; Applies segments in turn to a nodelist (in order, cnt nodes). A filter-free segment over several nodes is first
-  ;; simulated without building anything, so combinatorial bombs fail before allocating their nodelists.
+  ;; True when a child segment has a single non-amplifying selector (SelName or SelIndex, output <= input).
+  (def- single-nonamp-child? ((desc bool) (sels (list (ast/JpSel JVal)))) -> bool
+    (and (not desc) (pairp sels) (null (cdr sels))
+         (match (car sels) ((ast/SelName _) t) ((ast/SelIndex _) t) (_ nil))))
+
+  ;; Applies segments in turn to a nodelist (in order, cnt nodes). A filter-free amplifying segment over several nodes
+  ;; is first simulated without building anything, so combinatorial bombs fail before allocating their nodelists.
   (def- eval-segs ((segs (list (ast/JpSeg JVal))) (nodes (list JpNode)) (cnt i64) (cx Ctx) (steps i64)) -> (values (list JpNode) i64 i64)
     (if (null segs)
       (values nodes cnt steps)
       (let* ((seg (car segs))
              (desc (match seg ((ast/SegDesc _) t) (_ nil)))
-             (sels (match seg ((ast/SegChild xs) xs) ((ast/SegDesc xs) xs))))
-        (bind ((pc i64) (_ps i64)) (if (and (fx> cnt 1) (ast/countable? sels)) (count-seg desc sels nodes 0 steps cx) (values 0 steps))
+             (sels (match seg ((ast/SegChild xs) xs) ((ast/SegDesc xs) xs)))
+             (need-cnt (and (fx> cnt 1) (not (single-nonamp-child? desc sels)) (ast/countable? sels))))
+        (bind ((pc i64) (_ps i64))
+          (if need-cnt (count-seg desc sels nodes 0 steps cx) (values 0 steps))
           (if (fx< pc 0)
             (values nil pc steps)
-            (bind ((acc (list JpNode)) (c2 i64) (s2 i64)) (if desc (desc-seg sels nodes nil 0 steps cx) (child-seg sels nodes nil 0 steps cx))
+            (bind ((acc (list JpNode)) (c2 i64) (s2 i64))
+              (cond
+                ((and (pairp sels) (null (cdr sels)))
+                 (match (car sels)
+                   ((ast/SelName k)
+                    (let ((kcost (text/text-cost (len k))))
+                      (if desc
+                        (desc-seg-name k kcost nodes nil 0 steps cx)
+                        (child-seg-name k kcost nodes nil 0 steps cx))))
+                   ((ast/SelIndex idx)
+                    (if desc
+                      (desc-seg sels nodes nil 0 steps cx)
+                      (child-seg-index idx nodes nil 0 steps cx)))
+                   (_ (if desc (desc-seg sels nodes nil 0 steps cx) (child-seg sels nodes nil 0 steps cx)))))
+                (desc (desc-seg sels nodes nil 0 steps cx))
+                (t (child-seg sels nodes nil 0 steps cx)))
               (if (fx< c2 0) (values acc c2 s2) (eval-segs (cdr segs) (reverse acc) c2 cx s2))))))))
+
+  ;; Fast single-SelName child segment loop: precomputed key cost, zero apply-sels/apply-sel dispatch.
+  (def- child-seg-name ((k str) (kcost i64) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
+                        -> (values (list JpNode) i64 i64)
+    (if (null nodes)
+      (values acc cnt steps)
+      (let ((lim (ctx-max-steps cx)))
+        (if (fx>= steps lim)
+          (values acc -1 steps)
+          (let* ((nd (car nodes))
+                 (s1 (fx+ steps 1)))
+            (match (jpnode-val nd)
+              ((JObj m)
+               (let ((s2 (fx+ s1 kcost)))
+                 (cond
+                   ((fx> s2 lim) (values acc -1 s2))
+                   ((has m k)
+                    (bind ((a2 (list JpNode)) (c2 i64) (s3 i64))
+                          (emit (jpnode-path nd) (jpnode-depth nd) (get m k) k acc cnt s2 cx)
+                      (if (fx< c2 0) (values a2 c2 s3) (child-seg-name k kcost (cdr nodes) a2 c2 s3 cx))))
+                   (t (child-seg-name k kcost (cdr nodes) acc cnt s2 cx)))))
+              (_ (child-seg-name k kcost (cdr nodes) acc cnt s1 cx))))))))
+
+  ;; Fast single-SelIndex child segment loop: zero apply-sels/apply-sel dispatch.
+  (def- child-seg-index ((idx i64) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
+    (cond
+      ((null nodes) (values acc cnt steps))
+      ((fx>= steps (ctx-max-steps cx)) (values acc -1 steps))
+      (t
+       (let* ((nd (car nodes))
+              (s1 (fx+ steps 1)))
+         (match (jpnode-val nd)
+           ((JArr xs)
+            (let ((j (if (fx< idx 0) (fx+ (len xs) idx) idx)))
+              (if (and (fx>= j 0) (fx< j (len xs)))
+                (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
+                      (emit (jpnode-path nd) (jpnode-depth nd) (at xs j) j acc cnt s1 cx)
+                  (if (fx< c2 0) (values a2 c2 s2) (child-seg-index idx (cdr nodes) a2 c2 s2 cx)))
+                (child-seg-index idx (cdr nodes) acc cnt s1 cx))))
+           (_ (child-seg-index idx (cdr nodes) acc cnt s1 cx)))))))
+
+  ;; Fast single-SelName descendant segment entry.
+  (def- desc-seg-name ((k str) (kcost i64) (nodes (list JpNode)) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
+                       -> (values (list JpNode) i64 i64)
+    (if (null nodes)
+      (values acc cnt steps)
+      (let ((nd (car nodes)))
+        (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
+              (visit-name k kcost (jpnode-val nd) (jpnode-path nd) (jpnode-depth nd) acc cnt steps cx)
+          (if (fx< c2 0) (values a2 c2 s2) (desc-seg-name k kcost (cdr nodes) a2 c2 s2 cx))))))
+
+  ;; Specialized recursive descent for a single SelName k: charges exact steps inline on leaf primitives without recursing.
+  (def- visit-name ((k str) (kcost i64) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64) (steps i64)
+                    (cx Ctx)) -> (values (list JpNode) i64 i64)
+    (let ((lim (ctx-max-steps cx))
+          (s2 (fx+ steps 2)))
+      (if (fx> s2 lim)
+        (values acc -1 (if (fx>= steps lim) steps (fx+ steps 1)))
+        (match v
+          ((JObj m)
+           (let ((s3 (fx+ s2 kcost)))
+             (if (fx> s3 lim)
+               (values acc -1 s3)
+               (bind ((a2 (list JpNode)) (c2 i64) (s4 i64))
+                     (if (has m k) (emit path depth (get m k) k acc cnt s3 cx) (values acc cnt s3))
+                 (cond
+                   ((fx< c2 0) (values a2 c2 s4))
+                   ((fx= (len m) 0) (values a2 c2 s4))
+                   ((fx>= depth (ctx-max-depth cx)) (values a2 -3 s4))
+                   (t (let* ((ks (map-keys m))
+                             (s5 (fx+ s4 (text/text-cost (text/key-bytes ks 0)))))
+                        (if (fx> s5 lim) (values a2 -1 s5) (visit-name-obj k kcost m ks path depth a2 c2 s5 cx)))))))))
+          ((JArr xs)
+           (cond
+             ((fx= (len xs) 0) (values acc cnt s2))
+             ((fx>= depth (ctx-max-depth cx)) (values acc -3 s2))
+             (t (visit-name-arr k kcost xs 0 (len xs) path depth acc cnt s2 cx))))
+          (_ (values acc cnt s2))))))
+
+  ;; Specialized array child scan for single-SelName descent: handles leaf elements inline in O(1).
+  (def- visit-name-arr ((k str) (kcost i64) (xs (vec JVal)) (i i64) (n i64) (path (list JStep)) (depth i64)
+                        (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
+    (if (fx>= i n)
+      (values acc cnt steps)
+      (let ((cv (at xs i)))
+        (if (jval-container? cv)
+          (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
+                (visit-name k kcost cv (if (ctx-paths cx) (cons i path) nil) (fx+ depth 1) acc cnt steps cx)
+            (if (fx< c2 0) (values a2 c2 s2) (visit-name-arr k kcost xs (fx+ i 1) n path depth a2 c2 s2 cx)))
+          (let ((s2 (fx+ steps 2)))
+            (if (fx> s2 (ctx-max-steps cx))
+              (values acc -1 steps)
+              (visit-name-arr k kcost xs (fx+ i 1) n path depth acc cnt s2 cx)))))))
+
+  ;; Specialized object child scan for single-SelName descent: handles leaf member values inline in O(1).
+  (def- visit-name-obj ((k str) (kcost i64) (m (map str JVal)) (keys (list str)) (path (list JStep)) (depth i64)
+                        (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
+    (if (null keys)
+      (values acc cnt steps)
+      (let* ((mk (car keys))
+             (cv (get m mk)))
+        (if (jval-container? cv)
+          (bind ((a2 (list JpNode)) (c2 i64) (s2 i64))
+                (visit-name k kcost cv (if (ctx-paths cx) (cons mk path) nil) (fx+ depth 1) acc cnt steps cx)
+            (if (fx< c2 0) (values a2 c2 s2) (visit-name-obj k kcost m (cdr keys) path depth a2 c2 s2 cx)))
+          (let ((s2 (fx+ steps 2)))
+            (if (fx> s2 (ctx-max-steps cx))
+              (values acc -1 steps)
+              (visit-name-obj k kcost m (cdr keys) path depth acc cnt s2 cx)))))))
 
   ;; Simulates a filter-free segment over nodes with the same cap checks, in the same order, as the real evaluation,
   ;; returning (values cnt steps) or a negative error code.
@@ -1663,6 +1567,62 @@
             ((fx>= s2 (ctx-max-steps cx)) (values acc -1 s2))
             (t (values (cons node acc) (fx+ cnt 1) (fx+ s2 1))))))))
 
+  ;; Extracts the field name when c is a 1-segment relative singular field query @.k, else nil.
+  (def- rel-field-name ((c (ast/JpCmp JVal))) -> (? str)
+    (match c
+      ((ast/CmpQuery q)
+       (if (and (ast/jpquery-rel q) (ast/jpquery-singular q))
+         (let ((segs (ast/jpquery-segs q)))
+           (if (and (pairp segs) (null (cdr segs)))
+             (match (car segs)
+               ((ast/SegChild sels)
+                (if (and (pairp sels) (null (cdr sels)))
+                  (match (car sels) ((ast/SelName k) k) (_ nil))
+                  nil))
+               (_ nil))
+             nil))
+         nil))
+      (_ nil)))
+
+  ;; Direct scalar less-than on JVal without Option wrapping.
+  (def- val-less? ((x JVal) (y JVal)) -> bool
+    (match x
+      ((JInt a) (match y ((JInt b) (fx< a b)) ((JFloat b) (f64< (f64 a) b)) (_ (fx= (num-cmp x y) -1))))
+      ((JFloat a) (match y ((JFloat b) (f64< a b)) ((JInt b) (f64< a (f64 b))) (_ (fx= (num-cmp x y) -1))))
+      ((JStr p) (match y ((JStr q) (fx< (text/str-cmp p q) 0)) (_ nil)))
+      (_ (fx= (num-cmp x y) -1))))
+
+  ;; Fast direct evaluation of @.k <op> lit without Option allocation or follow-segs recursion; preserves exact step count.
+  (def- eval-cmp-field-lit ((op i64) (k str) (lit JVal) (v JVal) (steps0 i64) (cx Ctx)) -> (values bool i64)
+    (let ((lim (ctx-max-steps cx))
+          (s1 (fx+ steps0 1)))
+      (if (fx>= s1 lim)
+        (values nil -1)
+        (match v
+          ((JObj m)
+            (let ((s2 (fx+ (fx+ s1 1) (text/text-cost (len k)))))
+              (cond
+                ((fx> s2 lim) (values nil -1))
+                ((not (has m k)) (values (fx= op 1) s2))
+                (t
+                 (let* ((val (get m k))
+                        (sc (scalar-cost val lit))
+                        (s3 (fx+ s2 sc)))
+                   (cond
+                     ((fx> s3 lim) (values nil -1))
+                     ((fx= op 2) (values (val-less? val lit) s3))
+                     ((fx= op 4) (values (val-less? lit val) s3))
+                     ((and (fx= op 3) (val-less? val lit)) (values t s3))
+                     ((and (fx= op 5) (val-less? lit val)) (values t s3))
+                     ((or (jval-container? val) (jval-container? lit))
+                      (compare-at op (res/Some val) (res/Some lit) s3 cx))
+                     (t (let ((s4 (fx+ (fx+ s3 1) sc)))
+                          (if (fx> s4 lim)
+                            (values nil -1)
+                            (let ((eqv (scalar-eq? val lit nil)))
+                              (values (if (fx= op 1) (not eqv) eqv) s4)))))))))))
+          (_ (values (fx= op 1) (fx+ s1 1)))))))
+
   ;; Evaluates a filter expression for the current node cur.
   (def- eval-logic ((e (ast/JpExpr JVal)) (cur JpNode) (cx Ctx) (steps i64)) -> (values bool i64)
     (if (fx>= steps (ctx-max-steps cx))
@@ -1681,11 +1641,20 @@
              (if (fx< c2 0) (values nil c2) (values (pairp acc) s2)))))
         ((ast/ExFn _) (values nil -1))
         ((ast/ExCmp op l r)
-         (bind ((a (res/Option JVal)) (s2 i64)) (eval-cmp l cur cx (fx+ steps 1))
-           (if (fx< s2 0)
-             (values nil s2)
-             (bind ((b (res/Option JVal)) (s3 i64)) (eval-cmp r cur cx s2)
-               (if (fx< s3 0) (values nil s3) (compare op a b s3 cx)))))))))
+         (let ((fk (rel-field-name l)))
+           (if fk
+             (match r
+               ((ast/CmpLit lit) (eval-cmp-field-lit op fk lit (jpnode-val cur) steps cx))
+               (_ (bind ((a (res/Option JVal)) (s2 i64)) (eval-cmp l cur cx (fx+ steps 1))
+                    (if (fx< s2 0)
+                      (values nil s2)
+                      (bind ((b (res/Option JVal)) (s3 i64)) (eval-cmp r cur cx s2)
+                        (if (fx< s3 0) (values nil s3) (compare op a b s3 cx)))))))
+             (bind ((a (res/Option JVal)) (s2 i64)) (eval-cmp l cur cx (fx+ steps 1))
+               (if (fx< s2 0)
+                 (values nil s2)
+                 (bind ((b (res/Option JVal)) (s3 i64)) (eval-cmp r cur cx s2)
+                   (if (fx< s3 0) (values nil s3) (compare op a b s3 cx)))))))))))
 
   ;; Evaluates a logical chain left to right until an error or the short-circuit value is seen.
   (def- eval-chain ((xs (list (ast/JpExpr JVal))) (cur JpNode) (cx Ctx) (steps i64) (stop-on bool))
@@ -1894,6 +1863,4 @@
   (def jpath-format-path ((steps (list JStep))) -> (res/Result str str)
     (if (fx> (text/steps-bytes steps 1 (text/max-path-bytes)) (text/max-path-bytes))
       (res/Err "jsonpath: normalized path exceeds 64 MiB")
-      (res/Ok (text/path-join steps))))
-
-)
+      (res/Ok (text/path-join steps)))))
