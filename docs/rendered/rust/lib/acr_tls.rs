@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 3 structs | 69 effectful]
+// [Alien pure view (rust) | 178 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -114,7 +114,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
-    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
     use acr_net::*;
 
@@ -2822,13 +2822,17 @@ pub mod acr_tls {
                         if (word64_be(tlsconnection_c_seq(al_at(b, 0))) == word64_be(make_word64(0, 1))) {
                             if (!b2.is_none()) {
                                 if ((al_at(b2, 2)).len() == 1) {
-                                    if (!al_truthy(&(tls_tx_at_limit(cc)))) {
-                                        if al_truthy(&(tls_tx_at_limit(tls_update_seq(cc, true, make_word64(15, 4294967295))))) {
-                                            if al_truthy(&(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), k))) {
-                                                (
-                                                    (!(al_truthy(&(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), k))))) &&
-                                                    (!(al_truthy(&(tls_rx_budget_ok(make_word64(16, 0), ck)))))
-                                                )
+                                    if al_truthy(&(tls_scrubbed_p(acr_tls_scrub(conn)))) {
+                                        if (!al_truthy(&(tls_tx_at_limit(cc)))) {
+                                            if al_truthy(&(tls_tx_at_limit(tls_update_seq(cc, true, make_word64(15, 4294967295))))) {
+                                                if al_truthy(&(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), k))) {
+                                                    (
+                                                        (!(al_truthy(&(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), k))))) &&
+                                                        (!(al_truthy(&(tls_rx_budget_ok(make_word64(16, 0), ck)))))
+                                                    )
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }
@@ -3322,6 +3326,60 @@ pub mod acr_tls {
             tls_send_close(c);
             acr_tcp_close(tlsconnection_fd(c))
         }
+    }
+
+    /// Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
+    /// fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+    pub fn acr_tls_scrub(conn: TLSConnection) -> TLSConnection {
+        let m = tlsconnection_meta(conn);
+        make_tlsconnection(
+            -1,
+            tlsconnection_client(conn),
+            "",
+            "",
+            "",
+            "",
+            tls_seq_zero(),
+            tls_seq_zero(),
+            "",
+            "",
+            make_tlsconnmeta(
+                None,
+                tlsconnmeta_cipher(m),
+                tlsconnmeta_alpn(m),
+                tlsconnmeta_peer_cert(m),
+                "",
+                0,
+                -1,
+                0,
+                tlsconnmeta_resumed(m),
+                "",
+                "",
+                "",
+                0,
+                0
+            )
+        )
+    }
+
+    /// True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
+    // local
+    fn tls_scrubbed_p(c: TLSConnection) -> bool {
+        let m = tlsconnection_meta(c);
+        (
+            (tlsconnection_fd(c) == -1) &&
+            (
+                (tlsconnmeta_epoch(m) == -1) &&
+                (concat(tlsconnection_c_key(c), tlsconnection_c_iv(c), tlsconnection_s_key(c), tlsconnection_s_iv(c), tlsconnection_c_secret(c), tlsconnection_s_secret(c), tlsconnmeta_res_secret(m), tlsconnmeta_ticket(m), tlsconnmeta_rbuf(m)) == "")
+            )
+        )
+    }
+
+    /// acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
+    // !caps: !io
+    pub fn acr_tls_close_scrub(conn: TLSConnection) -> TLSConnection {
+        let _c = acr_tls_close(conn);
+        acr_tls_scrub(conn)
     }
 
     /// Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or
