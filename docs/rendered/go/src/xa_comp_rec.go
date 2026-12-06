@@ -1506,6 +1506,8 @@ func xaRecStripRef(typ any, tnames any, tpset any) any {
 func xaRecStripRefCore(typ any, tnames any, tpset any) any {
 	if alTruthy(xaRecTypeP(typ)) {
 		return alCons(alHead(typ), xaRecStripRefItems(alTail(typ), tnames, tpset, nil))
+	} else if (!(xaRefCtrParts(typ, tnames) == nil)) {
+		return xaRefCtrStrip(typ, tnames, tpset)
 	} else if alEqual(xaRefSpecKind(typ, tnames, tpset), 2) {
 		return alHead(typ)
 	} else {

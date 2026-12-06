@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 233 fns, 0 structs | 47 effectful]
+% [Alien pure view (erlang) | 246 fns, 0 structs | 47 effectful]
 % effects: sys-exec=5, spawn=3
 -module(alien_mod).
--export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1, xal_xif_rec_seen_p/2, xal_xif_rec_items_ok_p/2, xal_xif_rec_push_types/2, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_tgen_retry_p/1, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_meta_dup_key/1, xal_xif_meta_dup_key_1/1, xal_xif_dup_kind_msg/1, xal_xif_dup_metas/4, xal_xif_trait_methods_of/2, xal_xif_trait_meth_names/3, xal_top_ord_names/4, xal_xif_add_owners/3, xal_xif_sig_names/2, xal_xif_owner_map/5, xal_xif_other_owner/2, xal_xif_trait_collide_unit/7, xal_xif_trait_collide_check_with/7, xal_xif_trait_collide_check/5, xal_xif_trait_collide_loop/8, xal_xif_any_trait_p/3, xal_macro_names_loop/2, xal_src_macro_names/1, xal_merge_owner_map/2, xal_parse_xme_meta/1, xal_prelude_macro_owners_loop/3, xal_prelude_macro_owners/3, xal_macro_owner_map/3, xal_xif_mod_exps_of/2, xal_imap_mod_exports/4, xal_pre_mod_entries/2, xal_prelude_mod_exports_loop/2, xal_prelude_mod_exports/2, xal_sym_names_lower/2, xal_str_prepend/2, xal_import_opts/4, xal_mod_import_names/3, xal_imported_descs/3, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_syms_loop/2, xal_xif_syms_str_loop/2, xal_xif_meta_trig_syms/1, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_metas/3, xal_xif_impl_names_of/3, xal_xif_impl_names_loop/3, xal_xif_impl_names/3, xal_xif_names_bin/2, xal_xif_mods_for/5, xal_xif_union_keys/2, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_text_of/3, xal_xif_drop_self/3, xal_collect_global_decls_h16/3]).
+-export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1, xal_xif_rec_seen_p/2, xal_xif_rec_items_ok_p/2, xal_xif_rec_push_types/2, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/7, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_push_tok/2, xal_iface_hdr_loop/8, xal_iface_header_key/2, xal_xif_collect_loop_with/12, xal_xif_load_all/4, xal_xif_str_in_list/2, xal_xif_has_sib_idx/2, xal_xif_syms_hit_sib/4, xal_xif_last_slash/4, xal_xif_struct_ctor_name/1, xal_xif_find_ctor2_stub/2, xal_xif_one_field_hit_sib/5, xal_xif_sd_meta_needs_p/4, xal_xif_sd_needs_refine_loop/4, xal_xif_sd_needs_refine_p/3, xal_dbase_hash/4, xal_dbase_alloc/3, xal_dbase_meta_nb/1, xal_dbase_unit/4, xal_dbase_pins_loop/5, xal_dbase_pins/2, xal_xif_items_with_pins/2, xal_xif_with_pins/2, xal_xif_pin_for/2, xal_xif_refine_plan/18, xal_xif_tgen_retry_p/1, xal_xif_refine_load/4, xal_xif_refine_round/16, xal_xif_refine_fp/17, xal_xif_refine/13, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_meta_dup_key/1, xal_xif_meta_dup_key_1/1, xal_xif_dup_kind_msg/1, xal_xif_dup_metas/4, xal_xif_trait_methods_of/2, xal_xif_trait_meth_names/3, xal_top_ord_names/4, xal_xif_add_owners/3, xal_xif_sig_names/2, xal_xif_owner_map/5, xal_xif_other_owner/2, xal_xif_trait_collide_unit/7, xal_xif_trait_collide_check_with/7, xal_xif_trait_collide_check/5, xal_xif_trait_collide_loop/8, xal_xif_any_trait_p/3, xal_macro_names_loop/2, xal_src_macro_names/1, xal_merge_owner_map/2, xal_parse_xme_meta/1, xal_prelude_macro_owners_loop/3, xal_prelude_macro_owners/3, xal_macro_owner_map/3, xal_xif_mod_exps_of/2, xal_imap_mod_exports/4, xal_pre_mod_entries/2, xal_prelude_mod_exports_loop/2, xal_prelude_mod_exports/2, xal_sym_names_lower/2, xal_str_prepend/2, xal_import_opts/4, xal_mod_import_names/3, xal_imported_descs/3, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/3, xal_stdlib_overrides/3, xal_stdlib_overrides_bin/5, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_trig_idxs/2, xal_xif_scan_cands/7, xal_xif_scan_meta_trigs/6, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_syms_loop/2, xal_xif_syms_str_loop/2, xal_xif_meta_trig_syms/1, xal_xif_closure_seed/5, xal_xif_closure_idxs/5, xal_xif_closure_add/5, xal_xif_meta_closure/4, xal_xif_ustd_scan/5, xal_xif_ustd_items/2, xal_xif_mods_metas/3, xal_xif_impl_names_of/3, xal_xif_impl_names_loop/3, xal_xif_impl_names/3, xal_xif_names_bin/2, xal_xif_mods_for/5, xal_xif_mark_sig_names/3, xal_xif_union_keys/2, xal_xif_meta_text_for/5, xal_xif_text_for/5, xal_xif_text_of/3, xal_xif_drop_self/3, xal_collect_global_decls_h16/3]).
 
 %% Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 % !caps: !actors
@@ -1955,7 +1955,9 @@ xal_xif_valid_meta_p(M) ->
                                                                             (al_nth(2, F) < 6401000) andalso
                                                                             (al_mod(al_wrap((al_nth(2, F) - 1000)), 64) =:= 0));
                                                                         false -> case (H =:= "__xa_type_meta") of
-                                                                            true -> case ((xal_list_len(F) =:= 5) orelse ((xal_list_len(F) =:= 6) andalso (al_nth(5, F) =:= true))) of
+                                                                            true -> case ((xal_list_len(F) =:= 5) orelse
+                                                                                ((xal_list_len(F) =:= 6) andalso
+                                                                                    ((al_nth(5, F) =:= true) orelse al_truthy(xal_xif_ref_mark_p(al_nth(5, F)))))) of
                                                                                 true ->
                                                                                     case is_list(al_nth(1, F)) of
                                                                                         true ->
@@ -2200,6 +2202,246 @@ xal_xif_hdr_tparam_list_p(Xs) ->
             true -> xal_xif_hdr_tparam_list_p(al_cdr(Xs));
             false -> nil
         end
+    end.
+
+%% True when the worklist holds no symbol in the reserved `__xa_` namespace, no improper tail, and at most 4096
+%% nodes: a serialized refinement predicate may only name user code and builtins (float and vector literals are data).
+% local
+% -spec xal_xif_mark_clean_p(list(), integer()) -> boolean().
+xal_xif_mark_clean_p(Stk, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false -> case (N > 4096) of
+            true -> nil;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> case al_truthy(xal_xif_proper_list_p(al_car(Stk))) of
+                    true -> xal_xif_mark_clean_p((al_car(Stk) ++ al_cdr(Stk)), al_wrap((N + 1)));
+                    false -> nil
+                end;
+                false -> case (is_atom(al_car(Stk)) andalso
+                    (not al_null(al_car(Stk))) andalso
+                    al_truthy(begin
+                        S = string:lowercase(al_str(al_car(Stk))),
+                        ((al_len(S) >= 5) andalso (al_sub(S, 0, 5) =:= "__xa_"))
+                    end)) of
+                    true -> nil;
+                    false -> xal_xif_mark_clean_p(al_cdr(Stk), al_wrap((N + 1)))
+                end
+            end
+        end
+    end.
+
+%% True for a refinement binder symbol, exactly as the compiler's `xa-ref-binder-sym-p`: not nil, `t`, `_`, a keyword,
+%% a `!` effect token or a module-qualified `a/b` name (the reserved `__xa_` space is rejected by the clean check).
+% local
+% -spec xal_xif_binder_p(any()) -> boolean().
+xal_xif_binder_p(B) ->
+    case is_atom(B) of
+        true ->
+            case (not (B =:= nil orelse B =:= [])) of
+                true ->
+                    case (not (B =:= true)) of
+                        true ->
+                            begin
+                                S = string:lowercase(al_str(B)),
+                                ((al_len(S) > 0) andalso
+                                    (not (al_at(S, 0) =:= 58)) andalso
+                                    (not (al_at(S, 0) =:= 33)) andalso
+                                    (not (S =:= "t")) andalso
+                                    (not (S =:= "nil")) andalso
+                                    (not (S =:= "_")) andalso
+                                    (string_find(S, "/", 0) < 0))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every element of `ps` is a call-shaped predicate `(head ...)` with a symbol head.
+% local
+% -spec xal_xif_preds_p(any()) -> boolean().
+xal_xif_preds_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case ((is_list(Ps) andalso Ps =/= []) andalso
+            al_pairp(al_car(Ps)) andalso
+            is_atom(al_car(al_car(Ps))) andalso
+            (not al_null(al_car(al_car(Ps))))) of
+            true -> xal_xif_preds_p(al_cdr(Ps));
+            false -> nil
+        end
+    end.
+
+%% True when every chain level is `(binder pred ...)` with at least one predicate.
+% local
+% -spec xal_xif_levels_p(any()) -> boolean().
+xal_xif_levels_p(Lvs) ->
+    case (Lvs =:= nil orelse Lvs =:= []) of
+        true -> true;
+        false -> case ((is_list(Lvs) andalso Lvs =/= []) andalso
+            al_pairp(al_car(Lvs)) andalso
+            al_truthy(xal_xif_binder_p(al_car(al_car(Lvs)))) andalso
+            al_pairp(al_cdr(al_car(Lvs))) andalso
+            al_truthy(xal_xif_preds_p(al_cdr(al_car(Lvs))))) of
+            true -> xal_xif_levels_p(al_cdr(Lvs));
+            false -> nil
+        end
+    end.
+
+%% Head of a container type node of a `(ctr T)` mark (`list`, `vec`, `vector`, `pvec`, `map`), or "".
+% local
+% -spec xal_xif_ctr_head(any()) -> string().
+xal_xif_ctr_head(X) ->
+    case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso (not al_null(al_car(X)))) of
+        true ->
+            H = string:lowercase(al_str(al_car(X))),
+            N = xal_list_len(X),
+            case ((N =:= 2) andalso
+                ((H =:= "list") orelse (H =:= "vec") orelse (H =:= "vector") orelse (H =:= "pvec"))) of
+                true -> H;
+                false -> case ((N =:= 3) andalso
+                    ((H =:= "vec") orelse (H =:= "vector")) andalso
+                    (is_atom(al_nth(2, X)) orelse (is_number(al_nth(2, X)) andalso (not is_float(al_nth(2, X)))))) of
+                    true -> H;
+                    false -> case ((N =:= 3) andalso (H =:= "map")) of
+                        true -> H;
+                        false -> ""
+                    end
+                end
+            end;
+        false -> ""
+    end.
+
+%% True for a record type node `(record item ...)`.
+% local
+% -spec xal_xif_rec_p(any()) -> boolean().
+xal_xif_rec_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        is_atom(al_car(X)) andalso
+        (string:lowercase(al_str(al_car(X))) =:= "record")).
+
+%% True for a nullable type node `(? T)`.
+% local
+% -spec xal_xif_opt_p(any()) -> boolean().
+xal_xif_opt_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        is_atom(al_car(X)) andalso
+        (al_str(al_car(X)) =:= "?") andalso
+        (xal_list_len(X) =:= 2)).
+
+%% True for the top of a `(ctr T)` mark: a container, a nullable container or alias name `(? Name)`, or a record.
+% local
+% -spec xal_xif_ctr_top_p(any()) -> boolean().
+xal_xif_ctr_top_p(X) ->
+    T0 = case al_truthy(xal_xif_opt_p(X)) of
+        true -> al_nth(1, X);
+        false -> X
+    end,
+    case xal_xif_rec_p(T0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (not (xal_xif_ctr_head(T0) =:= "")) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case al_truthy(xal_xif_opt_p(X)) of
+                        true ->
+                            (is_atom(T0) andalso (not (T0 =:= nil orelse T0 =:= [])) andalso (not (T0 =:= true)));
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Field types of a record's items `(:k T)` / `(:k :opt T)` pushed onto `stk`; `&open` and its row stay out.
+% local
+% -spec xal_xif_rec_items(any(), list()) -> list().
+xal_xif_rec_items(Items, Stk) ->
+    case (not (is_list(Items) andalso Items =/= [])) of
+        true -> Stk;
+        false -> case (al_pairp(al_car(Items)) andalso (xal_list_len(al_car(Items)) >= 2)) of
+            true -> xal_xif_rec_items(al_cdr(Items), al_cons(al_car(lists:reverse(al_car(Items))), Stk));
+            false -> xal_xif_rec_items(al_cdr(Items), Stk)
+        end
+    end.
+
+%% Validates every type node of a `(ctr T)` mark: names, length indices, containers, `(? T)`, record forms, and
+%% inline refinement specs `(Base binder pred ...)` with a valid binder and call-shaped predicates.
+% local
+% -spec xal_xif_ctr_types_p(list(), integer()) -> boolean().
+xal_xif_ctr_types_p(Stk, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false -> case (N > 4096) of
+            true -> nil;
+            false -> case (is_atom(al_car(Stk)) orelse (is_number(al_car(Stk)) andalso (not is_float(al_car(Stk))))) of
+                true -> xal_xif_ctr_types_p(al_cdr(Stk), al_wrap((N + 1)));
+                false -> case (not (al_pairp(al_car(Stk)) andalso al_truthy(xal_xif_proper_list_p(al_car(Stk))))) of
+                    true -> nil;
+                    false -> case (not (xal_xif_ctr_head(al_car(Stk)) =:= "")) of
+                        true -> xal_xif_ctr_types_p((al_cdr(al_car(Stk)) ++ al_cdr(Stk)), al_wrap((N + 1)));
+                        false -> case al_truthy(xal_xif_opt_p(al_car(Stk))) of
+                            true -> xal_xif_ctr_types_p(al_cons(al_nth(1, al_car(Stk)), al_cdr(Stk)), al_wrap((N + 1)));
+                            false -> case al_truthy(xal_xif_rec_p(al_car(Stk))) of
+                                true -> xal_xif_ctr_types_p(xal_xif_rec_items(al_cdr(al_car(Stk)), al_cdr(Stk)), al_wrap((N + 1)));
+                                false -> case ((xal_list_len(al_car(Stk)) >= 3) andalso
+                                    is_atom(al_car(al_car(Stk))) andalso
+                                    al_truthy(xal_xif_binder_p(al_nth(1, al_car(Stk)))) andalso
+                                    al_truthy(xal_xif_preds_p(al_cdr(al_cdr(al_car(Stk)))))) of
+                                    true -> xal_xif_ctr_types_p(al_cdr(Stk), al_wrap((N + 1)));
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Strict check of slot 5 of a `__xa_type_meta` record: `(refine (binder pred ...) ...)`, the base-first chain
+%% levels of a refined alias, or `(ctr T)`, the raw container, nullable container or record target of an alias that
+%% carries a refinement inside.
+% local
+% -spec xal_xif_ref_mark_p(any()) -> boolean().
+xal_xif_ref_mark_p(M) ->
+    case (is_list(M) andalso M =/= []) of
+        true ->
+            case al_truthy(xal_xif_proper_list_p(M)) of
+                true ->
+                    case is_atom(al_car(M)) of
+                        true ->
+                            case al_pairp(al_cdr(M)) of
+                                true ->
+                                    case al_truthy(xal_xif_mark_clean_p([M], 0)) of
+                                        true ->
+                                            begin
+                                                H = string:lowercase(al_str(al_car(M))),
+                                                case (H =:= "refine") of
+                                                    true -> xal_xif_levels_p(al_cdr(M));
+                                                    false -> case (H =:= "ctr") of
+                                                        true -> case al_null(al_cdr(al_cdr(M))) of
+                                                            true ->
+                                                                case al_truthy(xal_xif_ctr_top_p(al_nth(1, M))) of
+                                                                    true ->
+                                                                        xal_xif_ctr_types_p([al_nth(1, M)], 0);
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
@@ -5212,8 +5454,8 @@ xal_xif_names_bin(Names, Acc) ->
 
 %% Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 %% the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-%% names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-%% declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+%% names those units publish plus every name a pulled Wave-T14 template mentions or a pulled refinement mark calls
+%% (Wave-T18D), and the externs its link lists declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 %% helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 %% those names are added here or the direct dispatch would reach an undeclared symbol.
 % -spec xal_xif_mods_for(integer(), string(), string(), string(), list()) -> list().
@@ -5239,7 +5481,12 @@ xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx) ->
         xal_tgen_bin_names(Pbin, 0, al_len(Pbin), #{})
     ),
     Mods = al_at(Tg, 0),
-    Snames2 = xal_sort_str_list(maps:keys(al_at(Tg, 1))),
+    Mk = xal_xif_mark_sig_names(
+        xal_xif_mods_metas(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil),
+        al_at(Ictx, 2),
+        #{}
+    ),
+    Snames2 = xal_sort_str_list(maps:keys(xal_xif_union_keys(maps:keys(Mk), al_at(Tg, 1)))),
     Impls = xal_sort_str_list(
         maps:keys(xal_xif_impl_names(
             xal_xif_mods_metas(xal_xif_sort_fx(maps:keys(Mods)), al_at(Ictx, 0), nil),
@@ -5247,7 +5494,7 @@ xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx) ->
             #{}
         ))
     ),
-    Xnames = xal_sort_str_list(maps:keys(xal_xif_union_keys(Impls, al_at(Tg, 2)))),
+    Xnames = xal_sort_str_list(maps:keys(xal_xif_union_keys(Impls, xal_xif_union_keys(maps:keys(Mk), al_at(Tg, 2))))),
     al_vec([
         Mods,
         case (Impls =:= nil orelse Impls =:= []) of
@@ -5260,6 +5507,55 @@ xal_xif_mods_for(Self, Cbin, Pbin, Ibin, Ictx) ->
         end,
         xal_tgen_link_map(al_at(Tg, 3), #{})
     ]).
+
+%% Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
+%% `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring
+%% unit also receives that helper's stub.
+% -spec xal_xif_mark_sig_names(xal_strlist(), xal_vecmap(), xal_strset()) -> xal_strset().
+xal_xif_mark_sig_names(Metas, Smap, Acc) ->
+    case (Metas =:= nil orelse Metas =:= []) of
+        true -> Acc;
+        false ->
+            xal_xif_mark_sig_names(
+                al_cdr(Metas),
+                Smap,
+                case al_truthy(string_eq_at(al_car(Metas), 0, "(__xa_type_meta")) of
+                    true ->
+                        R = al_try_parse_lisp(al_car(Metas)),
+                        case ((al_at(R, 0) =:= ok) andalso
+                            al_pairp(al_at(R, 1)) andalso
+                            al_pairp(al_car(al_at(R, 1))) andalso
+                            (xal_list_len(al_car(al_at(R, 1))) =:= 6) andalso
+                            al_pairp(al_nth(5, al_car(al_at(R, 1))))) of
+                            true -> xal_xif_mark_syms([al_nth(5, al_car(al_at(R, 1)))], Smap, Acc, 0);
+                            false -> Acc
+                        end;
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Worklist worker of `xal-xif-mark-sig-names` over one mark's nodes (bounded by the mark node budget).
+% local
+% -spec xal_xif_mark_syms(list(), xal_vecmap(), xal_strset(), integer()) -> xal_strset().
+xal_xif_mark_syms(Stk, Smap, Acc, N) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (N > 4096)) of
+        true -> Acc;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> xal_xif_mark_syms(
+                [al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))],
+                Smap,
+                Acc,
+                al_wrap((N + 1))
+            );
+            false -> case (is_atom(al_car(Stk)) andalso
+                (not al_null(al_car(Stk))) andalso
+                maps:is_key(al_str(al_car(Stk)), Smap)) of
+                true -> xal_xif_mark_syms(al_cdr(Stk), Smap, al_put(Acc, al_str(al_car(Stk)), true), al_wrap((N + 1)));
+                false -> xal_xif_mark_syms(al_cdr(Stk), Smap, Acc, al_wrap((N + 1)))
+            end
+        end
+    end.
 
 %% A name set holding a list's names and a set's keys.
 % -spec xal_xif_union_keys(xal_strlist(), xal_strset()) -> xal_strset().

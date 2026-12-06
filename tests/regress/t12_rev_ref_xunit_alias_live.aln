@@ -1,12 +1,11 @@
 ;; regress: modes=o1,noa64
 ;; Wave-T12 merge review Core-H6 cross-unit live gate: the regress harness builds one unit at a time, so
 ;; this case drives `./build/alien --aln-manifest` itself. A refined alias used to cross a compilation-unit
-;; boundary as its BARE BASE TYPE: XIF1 serializes an alias name, arity, type parameters and target, but not
-;; the predicate, so a sibling unit writing `-> Port` got an unchecked `i64` and the contract vanished with
-;; no diagnostic. The alias now rides out with a marker in slot 5 of its `__xa_type_meta` record (both the
-;; compiler's `xa-ta-valid-meta-p` and the linker's `xal-xif-valid-meta-p` accept 5 or 6 slots, as
-;; `__xa_trait_meta` already does) and naming it from another unit fails closed. The declaring unit itself,
-;; a sibling that never names the alias, and every PLAIN cross-unit alias are untouched.
+;; boundary as its BARE BASE TYPE; Wave-T12 made naming it from another unit fail closed, and Wave-T18D now
+;; serializes the predicate itself into slot 5 of its `__xa_type_meta` record (`(refine (p pred) ...)`), so a
+;; sibling unit naming `Port` compiles and keeps the predicate (`--xao-cache` builds have no `--check-contracts`,
+;; so only always-on checks such as `lambda` binders fire; `t18d_xunit_refine_live` covers those). The declaring
+;; unit itself, a sibling that never names the alias, and every PLAIN cross-unit alias are untouched.
 (def- t12x-dir () -> str (!io !fs)
   (let ((d (cat "/tmp/alien_t12_rev_xunit_" (str (sys-time-ns)))))
     (progn (sys-mkdir d) d)))
@@ -57,6 +56,6 @@
                         (cons "p2.aln" "(def inc-score ((s Score)) -> Score (+ s 1))\n")
                         (cons "p3.aln" "(def main () -> i64 (inc-score 41))\n"))))
          (_rm (xa-try (lambda () (sys-exec (list "/bin/sh" "-c" (cat "rm -rf -- " root)) "")))))
-    (list (t12x-has named "refined type alias port is declared in another compilation unit")
+    (list (t12x-has named "70000")
           (t12x-has unnamed "81")
           (t12x-has plain "42"))))

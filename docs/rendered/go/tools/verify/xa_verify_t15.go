@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 334 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 332 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -321,7 +321,7 @@ func xanT15FieldRefine(ty any, refs any, aliases any, depth int64) any {
 	if (depth > 32) {
 		return nil
 	} else if (symbolp(ty) && (!(ty == nil)) && alHas(aliases, stringDowncase(alStr(ty)))) {
-		r := xanT15RefineShape(alGet(aliases, stringDowncase(alStr(ty))))
+		r := xanT18RecFollowRefine(ty, aliases, 0)
 		if (r == nil) {
 			return nil
 		} else {
@@ -414,9 +414,7 @@ func xanT15NestedT12P(ty any, aliases any, top bool, depth int64) bool {
 	if (depth > 64) {
 		return true
 	} else if (symbolp(ty) && (!(ty == nil))) {
-		return ((!alTruthy(top)) &&
-			alHas(aliases, stringDowncase(alStr(ty))) &&
-			(!(xanT15RefineShape(alGet(aliases, stringDowncase(alStr(ty)))) == nil)))
+		return ((!alTruthy(top)) && (!(xanT18RecFollowRefine(ty, aliases, 0) == nil)))
 	} else if (!(pairp(ty) && alTruthy(xanProperListP(ty)))) {
 		return nil
 	} else if alEq(alHead(ty), alSym("quote")) {
@@ -843,7 +841,7 @@ func xanT15RwTypes(e any, rc any) any {
 // Struct declaration of one record shape: a value field per key and a presence flag per optional key.
 // local
 func xanT15StructDecl(ri any) any {
-	return alCons(alSym("struct"), alCons(alSym(alAt(ri, 0)), xanT15StructFields(alAt(ri, 2), nil)))
+	return alCons(alSym("struct"), alCons(alSym(alAt(ri, 0)), xanT18RecOpenStructFields(ri, xanT15StructFields(alAt(ri, 2), nil))))
 }
 
 // Field list of xan-t15-struct-decl.
@@ -1261,7 +1259,19 @@ func xanT15RwTails(xs any, wenv any, want any, allTails bool, acc any, ks any) a
 		return []any{true, reverse(acc), xanT15JoinKinds(ks)}
 	} else {
 		tailP := alOr(allTails, func() any { return (alTail(xs) == nil) })
-		r := xanT15RwExpr(alHead(xs), wenv, func() any { if alTruthy(tailP) { return want }; return nil }())
+		r0 := xanT15RwExpr(alHead(xs), wenv, func() any { if alTruthy(tailP) { return want }; return nil }())
+		co := func() any {
+			if (alTruthy(tailP) &&
+				alTruthy(alAt(r0, 0)) &&
+				stringp(want) &&
+				stringp(alAt(r0, 2)) &&
+				(!(alEqual(alAt(r0, 2), want)))) {
+				return xanT18RecCoerceOpen(alAt(r0, 1), alAt(r0, 2), want, alAt(wenv, 1))
+			} else {
+				return nil
+			}
+		}()
+		r := func() any { if (co == nil) { return r0 }; return co }()
 		if (alAt(r, 0) == nil) {
 			return r
 		} else if ((!alTruthy(tailP)) && stringp(alAt(r, 2))) {
@@ -1353,8 +1363,12 @@ func xanT15BindOne(b any, wenv any, initR any) any {
 	typed := pairp(alHead(b))
 	nm := func() any { if alTruthy(typed) { return alHead(alHead(b)) }; return alHead(b) }()
 	want := func() any { if alTruthy(typed) { return xanT15TyRec(alHead(alTail(alHead(b))), alAt(wenv, 1)) }; return nil }()
-	k := alAt(initR, 2)
-	if alEq(k, alSym("mixed")) {
+	co := func() any { if (stringp(want) && stringp(alAt(initR, 2)) && (!(alEqual(want, alAt(initR, 2))))) { return xanT18RecCoerceOpen(alAt(initR, 1), alAt(initR, 2), want, alAt(wenv, 1)) }; return nil }()
+	ir := func() any { if (co == nil) { return initR }; return co }()
+	k := alAt(ir, 2)
+	if (alAt(ir, 0) == nil) {
+		return ir
+	} else if alEq(k, alSym("mixed")) {
 		return xanT15Bad("Unmodelled record operation: record value with an ambiguous shape")
 	} else if (stringp(want) && (!(alEqual(want, k)))) {
 		return xanT15Bad(alCat("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it", " through a typed function parameter"))
@@ -1362,7 +1376,7 @@ func xanT15BindOne(b any, wenv any, initR any) any {
 		return xanT15Bad(alCat("Unmodelled record operation: record bound to ", alStr(nm), " at another type"))
 	} else {
 		return xanT15Ok(
-			[]any{alHead(b), alAt(initR, 1)},
+			[]any{alHead(b), alAt(ir, 1)},
 			func() any {
 				if stringp(k) {
 					return k
@@ -1523,7 +1537,18 @@ func xanT15RwCallArgs(as any, pts any, wenv any, f any, i int64, acc any) any {
 		return []any{true, reverse(acc), nil}
 	} else {
 		want := xanT15TyRec(alHead(pts), alAt(wenv, 1))
-		r := xanT15RwExpr(alHead(as), wenv, want)
+		r0 := xanT15RwExpr(alHead(as), wenv, want)
+		co := func() any {
+			if (alTruthy(alAt(r0, 0)) &&
+				stringp(want) &&
+				stringp(alAt(r0, 2)) &&
+				(!(alEqual(alAt(r0, 2), want)))) {
+				return xanT18RecCoerceOpen(alAt(r0, 1), alAt(r0, 2), want, alAt(wenv, 1))
+			} else {
+				return nil
+			}
+		}()
+		r := func() any { if (co == nil) { return r0 }; return co }()
 		k := alAt(r, 2)
 		if (alAt(r, 0) == nil) {
 			return r
@@ -1557,7 +1582,23 @@ func xanT15LitLoop(xs any, ri any, wenv any, i int64, binds any, got any, seen m
 		} else if ((f == nil) && alTruthy(alAt(ri, 1))) {
 			return xanT15Bad(alCat("Type error: closed record does not accept key ", k))
 		} else if (f == nil) {
-			return xanT15Bad(alCat("Unmodelled record operation: undeclared key ", k, " in an open record literal"))
+			r := xanT15RwExpr(alHead(alTail(xs)), wenv, nil)
+			tmp := alSym(alCat("__xan_m", alStr(i)))
+			if (alAt(r, 0) == nil) {
+				return r
+			} else if alTruthy(xanT15ReckP(alAt(r, 2))) {
+				return xanT15Bad(alCat("Unmodelled record operation: record value in extra key ", k))
+			} else {
+				return xanT15LitLoop(
+					alTail(alTail(xs)),
+					ri,
+					wenv,
+					alWrap((i + 1)),
+					alCons([]any{tmp, alAt(r, 1)}, binds),
+					got,
+					alPut(seen, k, true),
+				)
+			}
 		} else {
 			want := xanT15TyRec(alAt(f, 2), alAt(wenv, 1))
 			r := xanT15RwExpr(alHead(alTail(xs)), wenv, want)
@@ -1596,7 +1637,11 @@ func xanT15LitFinish(ri any, binds any, got any) any {
 		return xanT15Bad(alCat("Type error: record is missing required key ", args))
 	} else {
 		return xanT15Ok(
-			[]any{alSym("let*"), binds, alCons(alSym(alCat("make-", stringDowncase(alAt(ri, 0)))), args)},
+			[]any{
+				alSym("let*"),
+				binds,
+				alCons(alSym(alCat("make-", stringDowncase(alAt(ri, 0)))), xanT18RecOpenLitArgs(ri, args)),
+			},
 			alAt(ri, 0),
 		)
 	}
@@ -2104,36 +2149,7 @@ func xanT15MergeArgs(fs any, ri any, rj any, acc any) any {
 // record, its predicates over the field read, guarded by the presence flag for an optional key.
 // local
 func xanT15RefClauses(head any, ri any, subj any, acc any) any {
-	return xanT15RefClausesLoop(alAt(ri, 2), head, ri, subj, acc)
-}
-
-// Loop of xan-t15-ref-clauses.
-// local
-func xanT15RefClausesLoop(fs any, head any, ri any, subj any, acc any) any {
-	if (fs == nil) {
-		return acc
-	} else {
-		f := alHead(fs)
-		return xanT15RefClausesLoop(
-			alTail(fs),
-			head,
-			ri,
-			subj,
-			xanT15RefPreds(alAt(f, 5), head, ri, f, subj, acc),
-		)
-	}
-}
-
-// One contract clause per predicate of one field.
-// local
-func xanT15RefPreds(ps any, head any, ri any, f any, subj any, acc any) any {
-	if (ps == nil) {
-		return acc
-	} else {
-		p := xanT15SubstSym(alHead(ps), alSym("__xan_fld"), []any{xanT15Kacc(ri, f), subj})
-		g := func() any { if alTruthy(alAt(f, 1)) { return p }; return []any{alSym("or"), []any{alSym("not"), []any{xanT15Hacc(ri, f), subj}}, p} }()
-		return xanT15RefPreds(alTail(ps), head, ri, f, subj, alCons([]any{head, g}, acc))
-	}
+	return xanT18RecRefClauses(head, ri, subj, acc)
 }
 
 // `requires` clauses for every record parameter with refined fields.

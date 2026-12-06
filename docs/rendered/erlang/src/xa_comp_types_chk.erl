@@ -3501,13 +3501,16 @@ xa_strict_check_body_loop(Stk, St0, Fn) ->
             end
     end.
 
-%% Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`.
+%% Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
+%% reserved element binder `__xa_re` of a generated element-refinement check is exempt (user code cannot bind it).
 xa_strict_check_typed_binders(Bs, St0, Fn, What) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> true;
         false ->
             B = al_car(Bs),
-            case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+            case ((is_list(B) andalso B =/= []) andalso
+                al_pairp(al_cdr(B)) andalso
+                (not (al_car(B) =:= '__xa_re'))) of
                 true ->
                     _Ok = xa_strict_check_raw_type_loop([al_nth(1, B)], St0, Fn, (What ++ (" " ++ al_str(al_car(B))))),
                     xa_strict_check_typed_binders(al_cdr(Bs), St0, Fn, What);

@@ -98,7 +98,7 @@
   (cond
     ((fx> depth 32) nil)
     ((and (symbolp ty) (not (null ty)) (has aliases (string-downcase (str ty))))
-     (let ((r (xan-t15-refine-shape (get aliases (string-downcase (str ty))))))
+     (let ((r (xan-t18-rec-follow-refine ty aliases 0)))
        (if (null r) nil (xan-t15-refine-merge r refs aliases depth))))
     (t (let ((r (xan-t15-refine-shape ty)))
          (if (null r) nil (xan-t15-refine-merge r refs aliases depth))))))
@@ -148,8 +148,7 @@
   (cond
     ((fx> depth 64) t)
     ((and (symbolp ty) (not (null ty)))
-     (and (not top) (has aliases (string-downcase (str ty)))
-          (not (null (xan-t15-refine-shape (get aliases (string-downcase (str ty))))))))
+     (and (not top) (not (null (xan-t18-rec-follow-refine ty aliases 0)))))
     ((not (and (pairp ty) (xan-proper-list-p ty))) nil)
     ((eq (car ty) 'quote) (not top))
     ((and (not top) (not (null (xan-t15-refine-shape ty)))) t)
@@ -373,7 +372,7 @@
 
 ;; Struct declaration of one record shape: a value field per key and a presence flag per optional key.
 (def- xan-t15-struct-decl (ri)
-  (cons 'struct (cons (sym (at ri 0)) (xan-t15-struct-fields (at ri 2) nil))))
+  (cons 'struct (cons (sym (at ri 0)) (xan-t18-rec-open-struct-fields ri (xan-t15-struct-fields (at ri 2) nil)))))
 
 ;; Field list of xan-t15-struct-decl.
 (def- xan-t15-struct-fields (fs acc)
@@ -588,7 +587,11 @@
   (if (not (pairp xs))
     (vec t (reverse acc) (xan-t15-join-kinds ks))
     (let* ((tail-p (or all-tails (null (cdr xs))))
-           (r (xan-t15-rw-expr (car xs) wenv (if tail-p want nil))))
+           (r0 (xan-t15-rw-expr (car xs) wenv (if tail-p want nil)))
+           (co (if (and tail-p (at r0 0) (stringp want) (stringp (at r0 2)) (not (equal (at r0 2) want)))
+                 (xan-t18-rec-coerce-open (at r0 1) (at r0 2) want (at wenv 1))
+                 nil))
+           (r (if (null co) r0 co)))
       (cond
         ((null (at r 0)) r)
         ((and (not tail-p) (stringp (at r 2))) (xan-t15-bad "Unmodelled record operation: discarded record value"))
@@ -630,15 +633,20 @@
   (let* ((typed (pairp (car b)))
          (nm (if typed (car (car b)) (car b)))
          (want (if typed (xan-t15-ty-rec (cadr (car b)) (at wenv 1)) nil))
-         (k (at init-r 2)))
+         (co (if (and (stringp want) (stringp (at init-r 2)) (not (equal want (at init-r 2))))
+               (xan-t18-rec-coerce-open (at init-r 1) (at init-r 2) want (at wenv 1))
+               nil))
+         (ir (if (null co) init-r co))
+         (k (at ir 2)))
     (cond
+      ((null (at ir 0)) ir)
       ((eq k 'mixed) (xan-t15-bad "Unmodelled record operation: record value with an ambiguous shape"))
       ((and (stringp want) (not (equal want k)))
        (xan-t15-bad (cat "Type error: cannot cast an untyped value into (record ...) at a let binder; pass it"
                          " through a typed function parameter")))
       ((and typed (stringp k) (not (equal want k)))
        (xan-t15-bad (cat "Unmodelled record operation: record bound to " (str nm) " at another type")))
-      (t (xan-t15-ok (list (car b) (at init-r 1))
+      (t (xan-t15-ok (list (car b) (at ir 1))
                      (cond ((stringp k) k) ((eq k 'clo) 'clo) (t 'none)))))))
 
 ;; Rewrite let/let* bindings: `seq` threads the environment through the initializers (let*), otherwise every
@@ -710,7 +718,11 @@
   (if (not (pairp as))
     (vec t (reverse acc) nil)
     (let* ((want (xan-t15-ty-rec (car pts) (at wenv 1)))
-           (r (xan-t15-rw-expr (car as) wenv want))
+           (r0 (xan-t15-rw-expr (car as) wenv want))
+           (co (if (and (at r0 0) (stringp want) (stringp (at r0 2)) (not (equal (at r0 2) want)))
+                 (xan-t18-rec-coerce-open (at r0 1) (at r0 2) want (at wenv 1))
+                 nil))
+           (r (if (null co) r0 co))
            (k (at r 2)))
       (cond
         ((null (at r 0)) r)
@@ -736,7 +748,15 @@
       (cond
         ((has seen k) (xan-t15-bad (cat "Type error: duplicate record key " k)))
         ((and (null f) (at ri 1)) (xan-t15-bad (cat "Type error: closed record does not accept key " k)))
-        ((null f) (xan-t15-bad (cat "Unmodelled record operation: undeclared key " k " in an open record literal")))
+        ((null f)
+         (let ((r (xan-t15-rw-expr (cadr xs) wenv nil))
+               (tmp (sym (cat "__xan_m" (str i)))))
+           (cond
+             ((null (at r 0)) r)
+             ((xan-t15-reck-p (at r 2))
+              (xan-t15-bad (cat "Unmodelled record operation: record value in extra key " k)))
+             (t (xan-t15-lit-loop (cddr xs) ri wenv (fx+ i 1) (cons (list tmp (at r 1)) binds)
+                  got (put seen k t))))))
         (t
          (let* ((want (xan-t15-ty-rec (at f 2) (at wenv 1)))
                 (r (xan-t15-rw-expr (cadr xs) wenv want))
@@ -753,7 +773,9 @@
   (let ((args (xan-t15-lit-args (at ri 2) (if (null got) (map) got) nil)))
     (if (stringp args)
       (xan-t15-bad (cat "Type error: record is missing required key " args))
-      (xan-t15-ok (list 'let* binds (cons (sym (cat "make-" (string-downcase (at ri 0)))) args)) (at ri 0)))))
+      (xan-t15-ok (list 'let* binds (cons (sym (cat "make-" (string-downcase (at ri 0))))
+                                          (xan-t18-rec-open-lit-args ri args)))
+                  (at ri 0)))))
 
 ;; Constructor arguments in struct field order: a required key's temporary, an optional key's temporary and `t`
 ;; when present or `nil nil` when absent; the first missing required key is returned as a string instead.
@@ -1003,23 +1025,7 @@
 ;; Contract clauses binding a refined record field at a boundary (design 4.7): for each refined field of `subj`'s
 ;; record, its predicates over the field read, guarded by the presence flag for an optional key.
 (def- xan-t15-ref-clauses (head ri subj acc)
-  (xan-t15-ref-clauses-loop (at ri 2) head ri subj acc))
-
-;; Loop of xan-t15-ref-clauses.
-(def- xan-t15-ref-clauses-loop (fs head ri subj acc)
-  (if (null fs)
-    acc
-    (let ((f (car fs)))
-      (xan-t15-ref-clauses-loop (cdr fs) head ri subj
-        (xan-t15-ref-preds (at f 5) head ri f subj acc)))))
-
-;; One contract clause per predicate of one field.
-(def- xan-t15-ref-preds (ps head ri f subj acc)
-  (if (null ps)
-    acc
-    (let* ((p (xan-t15-subst-sym (car ps) '__xan_fld (list (xan-t15-kacc ri f) subj)))
-           (g (if (at f 1) p (list 'or (list 'not (list (xan-t15-hacc ri f) subj)) p))))
-      (xan-t15-ref-preds (cdr ps) head ri f subj (cons (list head g) acc)))))
+  (xan-t18-rec-ref-clauses head ri subj acc))
 
 ;; `requires` clauses for every record parameter with refined fields.
 (def- xan-t15-param-ref-reqs (ps rc acc)

@@ -156,11 +156,22 @@ def xal_t12_forward_pass(forms: Any, acc: dict[Any, Any]) -> dict[Any, Any]:
             al_num_eq(xal_proper_list_len(f), 3) and
             symbolp(head(tail(f))) and
             (not (head(tail(f)) is None)) and
+            (not (head(tail(f)) in acc)) and
             symbolp(nth(2, f)) and
             (not (nth(2, f) is None)) and
-            (nth(2, f) in acc) and
-            (not (head(tail(f)) in acc))):
+            (nth(2, f) in acc)):
             return xal_t12_forward_pass(tail(forms), map_put(acc, head(tail(f)), acc.get(nth(2, f))))
+        elif (al_equal(xal_t12_head_name(f), "type") and
+            al_num_eq(xal_proper_list_len(f), 3) and
+            symbolp(head(tail(f))) and
+            (not (head(tail(f)) is None)) and
+            (not (head(tail(f)) in acc)) and
+            pairp(nth(2, f)) and
+            al_truthy(xal_proper_list_p(nth(2, f))) and
+            symbolp(head(nth(2, f))) and
+            al_truthy(xal_t18_compound_ctr_head_p(xal_unbang_type_str(head(nth(2, f))))) and
+            al_truthy(xal_t18_has_ref_anywhere_p(nth(2, f), acc, None, 16))):
+            return xal_t12_forward_pass(tail(forms), map_put(acc, head(tail(f)), cons(sym("ctr"), nth(2, f))))
         else:
             return xal_t12_forward_pass(tail(forms), acc)
 
@@ -246,6 +257,12 @@ def xal_t12_rw_type(ty: Any, subject: Any, amap: dict[Any, Any], tmap: Any, sref
         return [None, serr]
     elif ((not (al is None)) and al_eq(head(al), sym("symset"))):
         return xal_t12_sym_subject(tail(al), subject)
+    elif ((not (al is None)) and al_eq(head(al), sym("ctr"))):
+        cr = xal_t18_rw_container(tail(al), subject, amap, tmap)
+        if al_eq(al_at(cr, 0), sym("none")):
+            return [sym("ok"), ty, None]
+        else:
+            return cr
     elif (not (al is None)):
         r = xal_t12_resolve_refine(tail(al), amap, tmap, map_put({}, ty, True), 32)
         if (head(r) is None):
@@ -291,7 +308,11 @@ def xal_t12_rw_type(ty: Any, subject: Any, amap: dict[Any, Any], tmap: Any, sref
     elif (not (xal_t12_struct_invariant(ty, subject, srefs) is None)):
         return [sym("ok"), ty, xal_t12_struct_invariant(ty, subject, srefs)]
     else:
-        return [sym("ok"), ty, None]
+        cr = xal_t18_rw_container(ty, subject, amap, tmap)
+        if al_eq(al_at(cr, 0), sym("none")):
+            return [sym("ok"), ty, None]
+        else:
+            return cr
 
 # Keeps a closed singleton symbol union as a type and pairs it with its membership disjunction.
 # local
@@ -344,6 +365,11 @@ def xal_t12_rw_field_type(ty: Any, amap: dict[Any, Any], tmap: Any) -> list[Any]
             b,
             [xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(tail(al))), b, None)]
         ]
+    elif ((not (al is None)) and al_eq(head(al), sym("ctr"))):
+        return [
+            None,
+            ("Lean verify error: refined container " + str(ty) + " is only modelled at function parameter and return boundaries")
+        ]
     elif (not (al is None)):
         r = xal_t12_resolve_refine(tail(al), amap, tmap, map_put({}, ty, True), 32)
         if (head(r) is None):
@@ -388,6 +414,8 @@ def xal_t12_rw_field_type(ty: Any, amap: dict[Any, Any], tmap: Any) -> list[Any]
             return [sym("ok"), head(tail(r)), head(tail(ty)), tail(tail(r))]
     elif al_truthy(xal_t12_refine_zero_pred_p(ty, tmap)):
         return [None, ("Type error: refined field declares a binder but no predicate: " + format_sexp(ty))]
+    elif (not (xal_t18_check_field_ctr(ty, amap, tmap) is None)):
+        return [None, xal_t18_check_field_ctr(ty, amap, tmap)]
     else:
         return [sym("ok"), ty, None, None]
 
@@ -1498,6 +1526,16 @@ def xal_t12_pass_defuns(forms: Any, amap: dict[Any, Any], tmap: Any, srefs: dict
                 return xal_t12_err(al_at(r, 1))
             else:
                 return xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), xal_t14_ref_type(al_at(r, 1), al_at(r, 2), al_at(r, 3))], acc))
+        elif (al_equal(xal_t12_head_name(f), "type") and
+            al_num_eq(xal_proper_list_len(f), 3) and
+            symbolp(head(tail(f))) and
+            (head(tail(f)) in amap) and
+            al_eq(head(amap.get(head(tail(f)))), sym("ctr"))):
+            cr = xal_t18_rw_container(tail(amap.get(head(tail(f)))), sym("__xal_a"), amap, tmap)
+            if al_eq(al_at(cr, 0), sym("ok")):
+                return xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons([sym("type"), head(tail(f)), al_at(cr, 1)], acc))
+            else:
+                return xal_t12_err(al_at(cr, 1))
         elif al_truthy(xal_t12_defun_form_p(f)):
             r = xal_t12_rw_defun(f, amap, tmap, srefs, crefs, decls, lvsigs)
             if (head(r) is None):

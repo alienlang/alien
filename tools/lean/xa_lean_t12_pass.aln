@@ -98,12 +98,18 @@
   (if (not (pairp forms))
     acc
     (let ((f (car forms)))
-      (if (and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
-               (symbolp (cadr f)) (not (null (cadr f)))
-               (symbolp (nth 2 f)) (not (null (nth 2 f)))
-               (has acc (nth 2 f)) (not (has acc (cadr f))))
-        (xal-t12-forward-pass (cdr forms) (put acc (cadr f) (get acc (nth 2 f))))
-        (xal-t12-forward-pass (cdr forms) acc)))))
+      (cond
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (not (null (cadr f))) (not (has acc (cadr f)))
+              (symbolp (nth 2 f)) (not (null (nth 2 f))) (has acc (nth 2 f)))
+         (xal-t12-forward-pass (cdr forms) (put acc (cadr f) (get acc (nth 2 f)))))
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (not (null (cadr f))) (not (has acc (cadr f)))
+              (pairp (nth 2 f)) (xal-proper-list-p (nth 2 f)) (symbolp (car (nth 2 f)))
+              (xal-t18-compound-ctr-head-p (xal-unbang-type-str (car (nth 2 f))))
+              (xal-t18-has-ref-anywhere-p (nth 2 f) acc nil 16))
+         (xal-t12-forward-pass (cdr forms) (put acc (cadr f) (cons 'ctr (nth 2 f)))))
+        (t (xal-t12-forward-pass (cdr forms) acc))))))
 
 ;; Resolves every declared refinement alias eagerly, so a direct or mutual cycle is rejected even
 ;; when nothing in the program ever uses the alias.
@@ -182,6 +188,9 @@
       ((not (null serr)) (vec nil serr))
       ((and (not (null al)) (eq (car al) 'symset))
        (xal-t12-sym-subject (cdr al) subject))
+      ((and (not (null al)) (eq (car al) 'ctr))
+       (let ((cr (xal-t18-rw-container (cdr al) subject amap tmap)))
+         (if (eq (at cr 0) 'none) (vec 'ok ty nil) cr)))
       ((not (null al))
        (let ((r (xal-t12-resolve-refine (cdr al) amap tmap (put (map) ty t) 32)))
          (if (null (car r))
@@ -211,7 +220,9 @@
                      (format-sexp ty))))
       ((not (null (xal-t12-struct-invariant ty subject srefs)))
        (vec 'ok ty (xal-t12-struct-invariant ty subject srefs)))
-      (t (vec 'ok ty nil)))))
+      (t
+       (let ((cr (xal-t18-rw-container ty subject amap tmap)))
+         (if (eq (at cr 0) 'none) (vec 'ok ty nil) cr))))))
 
 ;; Keeps a closed singleton symbol union as a type and pairs it with its membership disjunction.
 (def- xal-t12-sym-subject ((ty any) (subject any)) -> (vec any)
@@ -260,6 +271,9 @@
       ((and (not (null al)) (eq (car al) 'symset))
        (vec 'ok (cdr al) b (list (xal-t12-symset-fact
                                    (xal-t12-symset-members (xal-t12-symset-kind (cdr al))) b nil))))
+      ((and (not (null al)) (eq (car al) 'ctr))
+       (vec nil (cat "Lean verify error: refined container " (str ty)
+                     " is only modelled at function parameter and return boundaries")))
       ((not (null al))
        (let ((r (xal-t12-resolve-refine (cdr al) amap tmap (put (map) ty t) 32)))
          (if (null (car r))
@@ -297,6 +311,8 @@
       ((xal-t12-refine-zero-pred-p ty tmap)
        (vec nil (cat "Type error: refined field declares a binder but no predicate: "
                      (format-sexp ty))))
+      ((not (null (xal-t18-check-field-ctr ty amap tmap)))
+       (vec nil (xal-t18-check-field-ctr ty amap tmap)))
       (t (vec 'ok ty nil nil)))))
 
 ;; Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
@@ -1239,6 +1255,14 @@
               (xal-t12-err (at r 1))
               (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
                 (cons (list 'type (cadr f) (xal-t14-ref-type (at r 1) (at r 2) (at r 3))) acc)))))
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (has amap (cadr f))
+              (eq (car (get amap (cadr f))) 'ctr))
+         (let ((cr (xal-t18-rw-container (cdr (get amap (cadr f))) '__xal_a amap tmap)))
+           (if (eq (at cr 0) 'ok)
+             (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
+               (cons (list 'type (cadr f) (at cr 1)) acc))
+             (xal-t12-err (at cr 1)))))
         ((xal-t12-defun-form-p f)
          (let ((r (xal-t12-rw-defun f amap tmap srefs crefs decls lvsigs)))
            (if (null (car r))

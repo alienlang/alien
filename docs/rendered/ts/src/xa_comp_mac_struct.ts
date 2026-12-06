@@ -1518,7 +1518,8 @@ export function xaMacTopNeedsP(forms: unknown): unknown {
           al_truthy(xaMacHasMatchLoop(nth(4n, sig))) ||
           al_truthy(nth(2n, sig)) ||
           al_truthy(xaMacParamsNeedP(nth(2n, f))) ||
-          al_truthy(xaMacRetNeedsP(head(sig), nth(1n, sig))))) {
+          al_truthy(xaMacRetNeedsP(head(sig), nth(1n, sig))) ||
+          al_truthy(xaRefNeedsP([f])))) {
           return true;
         } else {
           return xaMacTopNeedsP(tail(forms));

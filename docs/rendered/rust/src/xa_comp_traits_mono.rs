@@ -3513,7 +3513,13 @@ pub fn xa_fe_scan_defun(hn: Val, args: Val, rem: Val, flags: Val) -> Val {
         };
         let sig = xa_split_defun_sig(rest);
         let _cok = (if (nth(3, sig)).is_none() { true } else { xa_chk_decl_loop(vec![nth(3, sig)]) });
-        let f1 = xa_fe_flag_set(f0, 4, al_or(nth(2, sig), || xa_mac_ret_needs_p(head(sig), nth(1, sig))));
+        let f1 = xa_fe_flag_set(f0, 4, al_or(
+            nth(2, sig),
+            || al_or(
+                xa_mac_ret_needs_p(head(sig), nth(1, sig)),
+                || xa_ref_needs_top_p(vec![cons(sym("defun"), args)])
+            )
+        ));
         let f2 = xa_fe_flag_set(f1, 1, (if ((f1 & 1) == 0) { xa_nvl_has_vec(vec![nth(1, args), nth(1, sig)]) } else { None }));
         let fntps = if al_truthy(&(isgen)) {
             xa_str_list_to_avl(nth(2, xa_parse_fn_hdr(head(args), "Function error")), None)
@@ -3672,11 +3678,12 @@ pub fn xa_fe_scan_form_b(hd: Val, hn: Val, args: Val, istop: Val, rem: Val, flag
         xa_fe_scan_loop(xa_chk_recv_cls(args, rem), __th_3)
     } else if (hn == "lambda") {
         if pairp(args) {
-            let _idok = xa_pure_id_chk(head(args));
+            let _idok = xa_pure_id_chk(xa_ref_lam_strip_preds(head(args)));
             let _pok = xa_chk_typed_params(head(args));
             let lh = xa_parse_lambda_hdr(args);
             let _rok = (if al_truthy(&(nth(2, lh))) { xa_chk_decl_loop(vec![nth(3, lh)]) } else { true });
-            let f1 = xa_fe_flag_set(flags, 1, (if ((flags & 1) == 0) { xa_nvl_has_vec(vec![nth(0, lh), nth(3, lh)]) } else { None }));
+            let f0 = xa_fe_flag_set(flags, 4, xa_ref_lam_binders_need_p(head(args)));
+            let f1 = xa_fe_flag_set(f0, 1, (if ((f0 & 1) == 0) { xa_nvl_has_vec(vec![nth(0, lh), nth(3, lh)]) } else { None }));
             xa_fe_scan_loop(xa_chk_push_exprs(nth(4, lh), None, rem), f1)
         } else {
             xa_fe_scan_loop(xa_chk_push_exprs(args, None, rem), flags)

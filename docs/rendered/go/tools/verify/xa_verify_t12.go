@@ -1752,7 +1752,12 @@ func xanT12CheckRefinePosIn(ty any, tmap any, normAmap any, tpSet any, ctx any, 
 					return alOr(
 						(!(xanT12OptTypeRefineIn(ty, normAmap, tpSet) == nil)),
 						func() any {
-							return xanT12DataRefAppP(ty, tmap, normAmap, tpSet)
+							return alOr(
+								xanT12DataRefAppP(ty, tmap, normAmap, tpSet),
+								func() any {
+									return xanT18RefContainerAppP(ty, normAmap, tpSet)
+								},
+							)
 						},
 					)
 				},
@@ -1803,6 +1808,8 @@ func xanT12ExpandType(ty any, tmap any, normAmap any, tpSet any, allowTop any) a
 			(eargs(xanT12ExpandDataArgs(alTail(ty), normAmap, tpSet, nil)))(),
 			alCons(true, alCons(alHead(ty), eargs)),
 		)
+	} else if (alTruthy(allowTop) && alTruthy(xanT18RefContainerAppP(ty, normAmap, tpSet))) {
+		return xanT18ExpandContainerType(ty, normAmap, tpSet)
 	} else {
 		return xanExpandType(ty, normAmap, tpSet)
 	}
@@ -2869,7 +2876,9 @@ func xanT14KindInvInP(stk any, invSet any) any {
 		return nil
 	} else {
 		k := xanStripUtd(alHead(stk))
-		if (alTruthy(xanT12RefKP(k)) || alTruthy(xanT12SymsetKP(k))) {
+		if (alTruthy(xanT12RefKP(k)) ||
+			alTruthy(xanT12SymsetKP(k)) ||
+			alTruthy(xanT18RefContainerKindP(k))) {
 			return true
 		} else if (!(pairp(k) && alTruthy(xanProperListP(k)))) {
 			return xanT14KindInvInP(alTail(stk), invSet)
@@ -2890,6 +2899,8 @@ func xanT14SlotInvP(k any, invSet any) any {
 	kk := xanStripUtd(k)
 	if (!pairp(kk)) {
 		return nil
+	} else if alTruthy(xanT18RefContainerKindP(kk)) {
+		return true
 	} else if ((alEq(alHead(kk), alSym("struct")) || alEq(alHead(kk), alSym("data"))) && pairp(alTail(kk))) {
 		return alOr(
 			alHas(invSet, alHead(alTail(kk))),

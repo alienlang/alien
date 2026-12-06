@@ -619,7 +619,7 @@
     (null t) (not t) (pairp t) (numberp t) (symbolp t) (stringp t) (fixnump t)
     (vecp t) (pvecp t) (mapp t) (pidp t) (f64p t) (slicep t) (functionp t)
     (i64-vecp t) (f64-vecp t) (f32-vecp t) (i32-vecp t) (u8-vecp t)
-    (vec t) (vec-ref t) (vec-set t) (vec-len t) (vec-get-or t)
+    (vec t) (vec-make t) (vec-ref t) (vec-set t) (vec-len t) (vec-get-or t)
     (pvec-empty t) (pvec-len t) (pvec-ref t) (pvec-set t) (pvec-push t) (pvec-get-or t)
     (list-head-or t) (try-parse-lisp t)
     (i64-vec-make t) (i64-vec-from-list t) (i64-vec-len t)

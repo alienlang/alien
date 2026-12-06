@@ -700,14 +700,14 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
                 return None
             elif (al_equal(s, "!vec") and
                 (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_t12_tylen_slot_k_p(head(tail(args))))))):
-                ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
+                ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg)
                 if (ek is None):
                     return None
                 else:
                     return cons(sym("vec"), ek)
             elif (al_equal(s, "!map") and al_num_eq(n, 2)):
                 kk = xan_type_kind_in(nth(0, args), smap, dmap, tp_bind, True)
-                vk = xan_type_kind_in(nth(1, args), smap, dmap, tp_bind, True)
+                vk = xan_t18_type_kind_container_elem(nth(1, args), smap, dmap, tp_bind, intarg)
                 if ((kk is None) or (vk is None)):
                     return None
                 else:
@@ -761,27 +761,27 @@ def xan_type_kind_in(expr, smap, dmap, tp_bind, intarg):
         elif al_equal(s, "future"):
             return None
         elif (al_equal(s, "list") and al_num_eq(n, 1)):
-            ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
+            ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg)
             if (ek is None):
                 return None
             else:
                 return cons(sym("list"), ek)
         elif (al_equal(s, "vec") and
             (al_num_eq(n, 1) or (al_num_eq(n, 2) and al_truthy(xan_t12_tylen_slot_k_p(head(tail(args))))))):
-            ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
+            ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg)
             if (ek is None):
                 return None
             else:
                 return cons(sym("vec"), ek)
         elif (al_equal(s, "pvec") and al_num_eq(n, 1)):
-            ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, True)
+            ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg)
             if (ek is None):
                 return None
             else:
                 return cons(sym("pvec"), ek)
         elif (al_equal(s, "map") and al_num_eq(n, 2)):
             kk = xan_type_kind_in(nth(0, args), smap, dmap, tp_bind, True)
-            vk = xan_type_kind_in(nth(1, args), smap, dmap, tp_bind, True)
+            vk = xan_t18_type_kind_container_elem(nth(1, args), smap, dmap, tp_bind, intarg)
             if ((kk is None) or (vk is None)):
                 return None
             else:
@@ -1114,6 +1114,8 @@ def xan_kind_compat_p(actual, expected):
         pairp(expected) and
         al_eq(head(expected), sym("fn-eff"))):
         return al_equal(tail(actual), tail(tail(expected)))
+    elif al_truthy(xan_t18_container_widen_compat_p(actual, expected)):
+        return True
     else:
         return None
 
@@ -1200,7 +1202,9 @@ def xan_kind_guard_compat_p(actual, expected, allow_bool):
         return xan_kind_guard_compat_p(actual, head(tail(expected)), allow_bool)
     elif (al_truthy(xan_utd_p(actual)) and (not al_truthy(xan_utd_p(expected)))):
         inner = tail(actual)
-        if al_truthy(xan_tuple_kind_p(inner)):
+        if al_truthy(xan_t18_ref_container_kind_p(expected)):
+            return None
+        elif al_truthy(xan_tuple_kind_p(inner)):
             return None
         elif al_truthy(xan_opt_kind_p(expected)):
             return (

@@ -1378,6 +1378,8 @@ export function xaRecStripRef(typ: unknown, tnames: unknown, tpset: unknown): un
 export function xaRecStripRefCore(typ: unknown, tnames: unknown, tpset: unknown): unknown {
   if (al_truthy(xaRecTypeP(typ))) {
     return cons(head(typ), xaRecStripRefItems(tail(typ), tnames, tpset, null));
+  } else if ((!(xaRefCtrParts(typ, tnames) === null))) {
+    return xaRefCtrStrip(typ, tnames, tpset);
   } else if (al_equal(xaRefSpecKind(typ, tnames, tpset), 2n)) {
     return head(typ);
   } else {

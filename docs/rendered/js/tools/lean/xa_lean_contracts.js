@@ -1050,6 +1050,8 @@ function xalContractTermControl(hd, args, len_2, vt, tsigs, tenv, expectedK, vma
       return cons(sym("bool"), ("(" + tail(r) + ").isEmpty"));
     } else if (al_truthy(xalOptKindP(head(r)))) {
       return cons(sym("bool"), ("(" + tail(r) + ").isNone"));
+    } else if ((pairp(head(r)) && al_eq(head(head(r)), sym("rlist")))) {
+      return cons(sym("bool"), ("(decide (" + tail(r) + " = AVal.nil))"));
     } else {
       return null;
     }
@@ -1069,6 +1071,8 @@ function xalContractTermControl(hd, args, len_2, vt, tsigs, tenv, expectedK, vma
     } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
       (al_eq(hd, sym("len")) && al_truthy(xalTypedVecLenKindP(head(r)))))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
+    } else if (al_truthy(xalT18AvalKindP(head(r)))) {
+      return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, null, expectedK, true);
     } else {
       return null;
     }
@@ -1173,7 +1177,7 @@ function xalContractTermCall(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, 
       );
     }
   } else {
-    return null;
+    return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, null, expectedK, true);
   }
 }
 
@@ -1186,6 +1190,8 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
   } else if ((expr === null)) {
     if (al_truthy(xalOptKindP(expectedK))) {
       return cons(expectedK, ("(none : " + xalKindLeanType(expectedK) + ")"));
+    } else if ((pairp(expectedK) && al_eq(head(expectedK), sym("rlist")))) {
+      return cons(expectedK, "AVal.nil");
     } else {
       return cons(sym("bool"), "false");
     }
@@ -1423,7 +1429,24 @@ function xalContractProp(expr, vt, tsigs, tenv) {
     const args = tail(expr);
     const len_2 = xalProperListLen(args);
     const cop = xalContractCmpPropOp(hd);
-    if ((!(cop === null))) {
+    if (al_eq(hd, sym("__xal_t18_all"))) {
+      return xalT18AllProp(args, vt, tsigs, tenv);
+    } else if (al_eq(hd, sym("__xal_t18_rec"))) {
+      return xalT18RecProp(args, vt, tsigs, tenv);
+    } else if ((al_eq(hd, sym("null")) && (len_2 === 1n))) {
+      const r = xalContractTerm(head(args), vt, tsigs, tenv, null);
+      if ((r === null)) {
+        return null;
+      } else if ((pairp(head(r)) && al_eq(head(head(r)), sym("rlist")))) {
+        return ("(" + tail(r) + " = AVal.nil)");
+      } else if (al_truthy(xalListKindP(head(r)))) {
+        return ("(" + tail(r) + ").isEmpty = true");
+      } else if (al_truthy(xalOptKindP(head(r)))) {
+        return ("(" + tail(r) + ").isNone = true");
+      } else {
+        return null;
+      }
+    } else if ((!(cop === null))) {
       if (((!(len_2 === 2n)) ||
         (al_truthy(xalFxCmpOpP(hd)) && (!(al_truthy(xalFix61ExprListP(args, vt))))))) {
         return null;
@@ -1577,10 +1600,7 @@ function xalRecReqBinders(reqs, idx, vt, tsigs, tenv, acc) {
     if ((p === null)) {
       return cons(null, null);
     } else {
-      return xalRecReqBinders(tail(reqs), al_wrap((idx + 1n)), xalVtAddNzFromPred(head(reqs), vt), tsigs, tenv, cons(
-        ("(_h_req" + al_str(idx) + " : " + p + " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"),
-        acc
-      ));
+      return xalRecReqBinders(tail(reqs), al_wrap((idx + 1n)), xalVtAddNzFromPred(head(reqs), vt), tsigs, tenv, cons(("(_h_req" + al_str(idx) + " : " + p + " := " + xalT18ReqTac(tenv) + ")"), acc));
     }
   }
 }
@@ -1716,8 +1736,8 @@ function xalFix61SpecBinders(params, ptypes, idx, acc) {
   }
 }
 
-/** Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses. */
-function xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts, reqs, ens, retK, vt0, tsigs, tenv, cg, nf, isRec, hasReqs) {
+/** Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses. */
+function xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts, rfacts, reqs, ens, retK, vt0, tsigs, tenv, cg, nf, isRec, hasReqs) {
   if ((ens === null)) {
     return "";
   } else {
@@ -1737,17 +1757,20 @@ function xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts,
         const ensProp = ((tail(eprops) === null) ? head(eprops) : xalFoldInfix("∧", tail(eprops), head(eprops)));
         const tpstr = xalFmtTypedParamsLoop(params, pkinds, null);
         const vlstrs = xalVlenSpecBinders(vfacts, 0n, null);
+        const rcstrs = xalT18RecSpecBinders(rfacts, 0n, null);
         const fixstrs = (
-          al_truthy(xalWidensI64ToIntP(ptypes, retTy))
+          (al_truthy(xalWidensI64ToIntP(ptypes, retTy)) ||
+            al_truthy(xalT18NeedsFix61P(ptypes, retTy, xalTenvRmap(tenv))))
             ? xalFix61SpecBinders(params, ptypes, 0n, null)
             : null
         );
-        const rstrs = xalAppendFast(vlstrs, xalAppendFast(tail(rparams), fixstrs));
+        const rstrs = xalAppendFast(vlstrs, xalAppendFast(rcstrs, xalAppendFast(tail(rparams), fixstrs)));
         const allBinders = ((rstrs === null) ? tpstr : ((al_len(tpstr) === 0n) ? xalJoin(rstrs, " ") : (tpstr + " " + xalJoin(rstrs, " "))));
         const pnames = xalFmtParamNames(params, null);
         const vlnames = xalVlenArgNames(vfacts, 0n, null);
+        const rcnames = xalT18RecArgNames(rfacts, 0n, null);
         const reqnames = (al_truthy(hasReqs) ? xalRecReqNames(reqs, 0n, null) : null);
-        const rnames = xalJoin(xalAppendFast(vlnames, reqnames), " ");
+        const rnames = xalJoin(xalAppendFast(vlnames, xalAppendFast(rcnames, reqnames)), " ");
         const callArgs = (((al_len(pnames) === 0n) && (al_len(rnames) === 0n)) ? "" : ((al_len(pnames) === 0n) ? rnames : ((al_len(rnames) === 0n) ? pnames : (pnames + " " + rnames))));
         const callRhs = ((al_len(callArgs) === 0n) ? (lname + "_typed") : (lname + "_typed " + callArgs));
         const sigBinders = ((al_len(allBinders) === 0n) ? "" : (" " + allBinders));
@@ -1759,10 +1782,11 @@ function xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts,
               return xalCollectTypedCalleesLoop(xalAppendFast((cg.get(nm) ?? null), cExtra), cg, nf, tsigs, mapPut(new Map(), nm, true), [(lname + "_typed")]);
             })()
         );
+        const gargs = xalT18GrindArgs(tenv);
         const proofTac = (
           al_truthy(isRec)
-            ? ("  fun_induction " + callRhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
-            : ("  " + xalFmtTryUnfolds(unfoldCallees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n" + "    | grind (splits := 32)\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
+            ? ("  fun_induction " + callRhs + " <;> (try simp_all +zetaDelta) <;>\n" + "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" + gargs + "]));\n" + "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [" + gargs + "])\n")
+            : ("  " + xalFmtTryUnfolds(unfoldCallees, "") + "\n" + "    first\n" + "    | rfl\n" + "    | omega\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n" + "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n" + "    | grind (splits := 32)\n" + "    | grind [" + gargs + "]\n" + "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" + gargs + "]));\n" + "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [" + gargs + "]))\n")
         );
         return ("set_option linter.unusedSimpArgs false in\n" + "theorem " + lname + "_spec" + sigBinders + " :\n" + "    let " + letBinder + " := " + callRhs + "\n" + "    " + ensProp + " := by\n" + proofTac + "#print axioms " + lname + "_spec\n\n");
       }
@@ -1945,7 +1969,11 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
   const failMsg = ("Lean verify error: cannot extract contract for " + al_str(nm));
   const smap = xalMapDelSyms(xalTenvSmap(tenv), fnTparams);
   const dmap = xalMapDelSyms(xalTenvDmap(tenv), fnTparams);
-  const tenv1 = ((fnTparams === null) ? tenv : [smap, dmap, xalTenvVmap(tenv), xalTenvSop(tenv)]);
+  const tenv1 = (
+    (fnTparams === null)
+      ? tenv
+      : [smap, dmap, xalTenvVmap(tenv), xalTenvSop(tenv), null, xalTenvRmap(tenv)]
+  );
   const retK = (((!(fnTparams === null)) && (!al_truthy(hasContract))) ? null : xalTypeKind(retTy, smap, dmap));
   if (((retK === null) || (body === null) || (al_truthy(isRec) && al_truthy(inMutual)))) {
     if (al_truthy(hasContract)) {
@@ -1973,6 +2001,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
       } else {
         const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
         const vfacts = xalVlenParamFacts(params, ptypes, null);
+        const rfacts = xalT18RecParamFacts(params, ptypes, xalTenvRmap(tenv1), null);
         const paramVlens = xalParamVlensList(ptypes, null);
         const retVlen = xalPackedVecTypeLen(retTy);
         const fnVlens = ((tsigs === null) ? new Map() : xalTsigsRetVlensLoop(mapKeys(tsigs), tsigs, new Map()));
@@ -2016,11 +2045,53 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
             } else {
               const tpstr = xalFmtTypedParamsLoop(params, pkinds, null);
               const vlstrs = xalVlenTypedBinders(vfacts, 0n, null);
-              const rrstrs = xalAppendFast(vlstrs, tail(rrRes));
+              const rcstrs = xalT18RecTypedBinders(rfacts, 0n, tenv1, null);
+              const rrstrs = xalAppendFast(vlstrs, xalAppendFast(rcstrs, tail(rrRes)));
               const allPstr = ((rrstrs === null) ? tpstr : ((al_len(tpstr) === 0n) ? xalJoin(rrstrs, " ") : (tpstr + " " + xalJoin(rrstrs, " "))));
               const rstr = xalKindLeanType(retK);
               const emitBody = tail(bres);
-              const tsimpAttr = (((!al_truthy(isRec)) && (al_len(emitBody) < 512n)) ? "@[simp] " : "");
+              const mens = xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, null);
+              const specEns = xalAppendFast(ens, mens);
+              const singleInv = (
+                (mens === null)
+                  ? (
+                    (xalProperListLen(ens) === 1n)
+                      ? (pairp(head(ens)) ? xalT18ContractHeadP(head(head(ens))) : null)
+                      : null
+                  )
+                  : null
+              );
+              const invThm = (
+                ((!al_truthy(isRec)) &&
+                  (!(al_truthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
+                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))))
+                  ? xalT18EmitInvTheorem(
+                    lname,
+                    params,
+                    pkinds,
+                    ptypes,
+                    retTy,
+                    retK,
+                    vfacts,
+                    rfacts,
+                    reqs,
+                    vt0,
+                    tsigsBody,
+                    tenv1,
+                    hasReqs,
+                    singleInv
+                  )
+                  : ""
+              );
+              const tsimpAttr = (
+                ((!al_truthy(isRec)) &&
+                  (al_len(emitBody) < 512n) &&
+                  (al_len(invThm) === 0n) &&
+                  (!(al_truthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
+                  (!(al_truthy(xalStrContainsP(emitBody, "aMapPutChecked")))))
+                  ? "@[simp] "
+                  : ""
+              );
               const tdef = (
                 (al_len(allPstr) === 0n)
                   ? (tsimpAttr + "def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n")
@@ -2031,9 +2102,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
                   ? xalTryEmitVlenTheorem(lname, nm, params, pkinds, vfacts, reqs, retVlen, vt0, tsigsBody, tenv1, cg, nf, hasReqs)
                   : ""
               );
-              const mens = xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, null);
-              const specEns = xalAppendFast(ens, mens);
-              const specThm = xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts, reqs, specEns, retK, vt0, tsigsBody, tenv1, cg, nf, isRec, hasReqs);
+              const specThm = xalTryEmitSpecTheorem(lname, nm, params, pkinds, ptypes, retTy, vfacts, rfacts, reqs, specEns, retK, vt0, tsigsBody, tenv1, cg, nf, isRec, hasReqs);
               const tsigsOut = (
                 ((!(retVlen === null)) && (al_len(vlenThm) === 0n))
                   ? mapPut(tsigs, nm, [retK, pkinds, paramVlens, null])
@@ -2042,7 +2111,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
               if (((!(specEns === null)) && (al_len(specThm) === 0n))) {
                 return [null, failMsg, tsigs];
               } else {
-                return [true, (tdef + vlenThm + specThm), tsigsOut];
+                return [true, (tdef + vlenThm + specThm + invThm), tsigsOut];
               }
             }
           }
@@ -2057,7 +2126,7 @@ function xalTenvWithTparams(tenv, tps) {
   if ((tenv === null)) {
     return null;
   } else {
-    return [al_at(tenv, 0n), al_at(tenv, 1n), al_at(tenv, 2n), al_at(tenv, 3n), tps];
+    return [al_at(tenv, 0n), al_at(tenv, 1n), al_at(tenv, 2n), al_at(tenv, 3n), tps, xalTenvRmap(tenv)];
   }
 }
 

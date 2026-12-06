@@ -3802,7 +3802,17 @@ func xaFeScanDefun(hn any, args any, rem any, flags any) any {
 		f1 := xaFeFlagSet(
 			f0,
 			4,
-			alOr(nth(2, sig), func() any { return xaMacRetNeedsP(alHead(sig), nth(1, sig)) }),
+			alOr(
+				nth(2, sig),
+				func() any {
+					return alOr(
+						xaMacRetNeedsP(alHead(sig), nth(1, sig)),
+						func() any {
+							return xaRefNeedsTopP([]any{alCons(alSym("defun"), args)})
+						},
+					)
+				},
+			),
 		)
 		f2 := xaFeFlagSet(
 			f1,
@@ -3972,14 +3982,15 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 		return xaFeScanLoop(xaChkRecvCls(args, rem), __th_3)
 	} else if alEqual(hn, "lambda") {
 		if pairp(args) {
-			_idok := xaPureIdChk(alHead(args))
+			_idok := xaPureIdChk(xaRefLamStripPreds(alHead(args)))
 			_pok := xaChkTypedParams(alHead(args))
 			lh := xaParseLambdaHdr(args)
 			_rok := func() any { if alTruthy(nth(2, lh)) { return xaChkDeclLoop([]any{nth(3, lh)}) }; return true }()
+			f0 := xaFeFlagSet(flags, 4, xaRefLamBindersNeedP(alHead(args)))
 			f1 := xaFeFlagSet(
-				flags,
+				f0,
 				1,
-				alAnd(alEqual((flags & 1), 0), func() any { return xaNvlHasVec([]any{nth(0, lh), nth(3, lh)}) }),
+				alAnd(alEqual((f0 & 1), 0), func() any { return xaNvlHasVec([]any{nth(0, lh), nth(3, lh)}) }),
 			)
 			return xaFeScanLoop(xaChkPushExprs(nth(4, lh), nil, rem), f1)
 		} else {

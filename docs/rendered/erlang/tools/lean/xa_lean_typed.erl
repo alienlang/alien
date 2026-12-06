@@ -238,38 +238,41 @@ xal_vt_add_nz_from_pred(Pred, Vt) ->
                             Ilen = xal_proper_list_len(al_cdr(Inner)),
                             case ((Ihd =:= 'not') andalso (Ilen =:= 1)) of
                                 true -> xal_vt_add_nz_from_pred(al_car(Iargs), Vt);
-                                false -> case (Ihd =:= 'or') of
-                                    true -> xal_vt_add_nz_from_not_or(Iargs, Vt);
-                                    false -> case (((Ihd =:= eq) orelse (Ihd =:= equal)) andalso (Ilen =:= 2)) of
-                                        true -> xal_t12_vt_narrow_sym_eq(al_nth(0, Iargs), al_nth(1, Iargs), nil, Vt);
-                                        false -> case (((Ihd =:= '=') orelse (Ihd =:= 'fx=')) andalso (Ilen =:= 2)) of
-                                            true -> A = al_nth(0, Iargs),
-                                            B = al_nth(1, Iargs),
-                                            IsFx = (Ihd =:= 'fx='),
-                                            case (is_atom(A) andalso al_truthy(xal_zero_lit_p(B, IsFx))) of
-                                                true -> xal_vt_mark_nz(Vt, A, IsFx);
-                                                false -> case (is_atom(B) andalso al_truthy(xal_zero_lit_p(A, IsFx))) of
-                                                    true -> xal_vt_mark_nz(Vt, B, IsFx);
-                                                    false -> Vt
-                                                end
-                                            end;
-                                            false -> case ((Ihd =:= '<=') andalso (Ilen =:= 2)) of
-                                                true -> xal_vt_add_nz_from_pred(['>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                false -> case ((Ihd =:= 'fx<=') andalso (Ilen =:= 2)) of
-                                                    true -> xal_vt_add_nz_from_pred(['fx>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                    false -> case ((Ihd =:= '>=') andalso (Ilen =:= 2)) of
-                                                        true -> xal_vt_add_nz_from_pred(['<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                        false -> case ((Ihd =:= 'fx>=') andalso (Ilen =:= 2)) of
-                                                            true -> xal_vt_add_nz_from_pred(['fx<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                            false -> case ((Ihd =:= '<') andalso (Ilen =:= 2)) of
-                                                                true -> xal_vt_add_nz_from_pred(['>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                false -> case ((Ihd =:= 'fx<') andalso (Ilen =:= 2)) of
-                                                                    true -> xal_vt_add_nz_from_pred(['fx>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                    false -> case ((Ihd =:= '>') andalso (Ilen =:= 2)) of
-                                                                        true -> xal_vt_add_nz_from_pred(['<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                        false -> case ((Ihd =:= 'fx>') andalso (Ilen =:= 2)) of
-                                                                            true -> xal_vt_add_nz_from_pred(['fx<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
-                                                                            false -> Vt
+                                false -> case ((Ihd =:= null) andalso (Ilen =:= 1) andalso is_atom(al_car(Iargs))) of
+                                    true -> xal_t18_vt_mark_nonnull(Vt, al_car(Iargs));
+                                    false -> case (Ihd =:= 'or') of
+                                        true -> xal_vt_add_nz_from_not_or(Iargs, Vt);
+                                        false -> case (((Ihd =:= eq) orelse (Ihd =:= equal)) andalso (Ilen =:= 2)) of
+                                            true -> xal_t12_vt_narrow_sym_eq(al_nth(0, Iargs), al_nth(1, Iargs), nil, Vt);
+                                            false -> case (((Ihd =:= '=') orelse (Ihd =:= 'fx=')) andalso (Ilen =:= 2)) of
+                                                true -> A = al_nth(0, Iargs),
+                                                B = al_nth(1, Iargs),
+                                                IsFx = (Ihd =:= 'fx='),
+                                                case (is_atom(A) andalso al_truthy(xal_zero_lit_p(B, IsFx))) of
+                                                    true -> xal_vt_mark_nz(Vt, A, IsFx);
+                                                    false -> case (is_atom(B) andalso al_truthy(xal_zero_lit_p(A, IsFx))) of
+                                                        true -> xal_vt_mark_nz(Vt, B, IsFx);
+                                                        false -> Vt
+                                                    end
+                                                end;
+                                                false -> case ((Ihd =:= '<=') andalso (Ilen =:= 2)) of
+                                                    true -> xal_vt_add_nz_from_pred(['>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                    false -> case ((Ihd =:= 'fx<=') andalso (Ilen =:= 2)) of
+                                                        true -> xal_vt_add_nz_from_pred(['fx>', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                        false -> case ((Ihd =:= '>=') andalso (Ilen =:= 2)) of
+                                                            true -> xal_vt_add_nz_from_pred(['<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                            false -> case ((Ihd =:= 'fx>=') andalso (Ilen =:= 2)) of
+                                                                true -> xal_vt_add_nz_from_pred(['fx<', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                false -> case ((Ihd =:= '<') andalso (Ilen =:= 2)) of
+                                                                    true -> xal_vt_add_nz_from_pred(['>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                    false -> case ((Ihd =:= 'fx<') andalso (Ilen =:= 2)) of
+                                                                        true -> xal_vt_add_nz_from_pred(['fx>=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                        false -> case ((Ihd =:= '>') andalso (Ilen =:= 2)) of
+                                                                            true -> xal_vt_add_nz_from_pred(['<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                            false -> case ((Ihd =:= 'fx>') andalso (Ilen =:= 2)) of
+                                                                                true -> xal_vt_add_nz_from_pred(['fx<=', al_nth(0, Iargs), al_nth(1, Iargs)], Vt);
+                                                                                false -> Vt
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -329,7 +332,10 @@ xal_vt_add_nz_from_pred(Pred, Vt) ->
                                             end;
                                             false -> case ((Hd =:= eq) orelse (Hd =:= equal)) of
                                                 true -> xal_t12_vt_narrow_sym_eq(A_1, B_1, true, Vt);
-                                                false -> Vt
+                                                false -> case ((Hd =:= has) orelse (Hd =:= 'map-has')) of
+                                                    true -> xal_t18_vt_mark_has(Vt, A_1, B_1);
+                                                    false -> Vt
+                                                end
                                             end
                                         end
                                     end
@@ -1037,7 +1043,11 @@ xal_kind_boundary_ok_p(Actual, Expected, AllowTbool) ->
                     end of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xal_t12_symset_flow_ok_p(xal_strip_utd(Actual), Expected)
+                            case xal_t12_symset_flow_ok_p(xal_strip_utd(Actual), Expected) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xal_t18_kind_flow_ok_p(xal_strip_utd(Actual), Expected)
+                            end
                     end
             end
     end.
@@ -1053,7 +1063,10 @@ xal_kind_join(A, B) ->
                 true -> B;
                 false -> case (al_truthy(xal_t12_symset_kind_p(A)) andalso al_truthy(xal_t12_symset_kind_p(B))) of
                     true -> xal_t12_symset_join(A, B);
-                    false -> nil
+                    false -> case al_truthy(xal_t18_kind_flow_ok_p(A, B)) of
+                        true -> A;
+                        false -> nil
+                    end
                 end
             end
         end
@@ -1141,6 +1154,8 @@ xal_real_bool_head_p(Hd, Tsigs) ->
                 'not',
                 null,
                 pairp,
+                has,
+                'map-has',
                 'and',
                 'or',
                 'if',
@@ -4201,7 +4216,14 @@ end);
     true -> (Em_1 ++ " = true");
     false -> Em_1
 end);
-                    false -> nil
+                    false -> case (al_pairp(al_car(R)) andalso (al_car(al_car(R)) =:= rlist)) of
+                        true -> Em_2 = ("(" ++ al_cdr(R) ++ " = AVal.nil)"),
+                        al_cons(bool, case al_truthy(PropCtx) of
+    true -> Em_2;
+    false -> ("(decide " ++ Em_2 ++ ")")
+end);
+                        false -> nil
+                    end
                 end
             end
         end;
@@ -4217,7 +4239,10 @@ end);
                         false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_1)))) orelse
                             ((Hd =:= len) andalso al_truthy(xal_typed_vec_len_kind_p(al_car(R_1))))) of
                             true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
-                            false -> nil
+                            false -> case al_truthy(xal_t18_aval_kind_p(al_car(R_1))) of
+                                true -> xal_t18_expr_dispatch(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, nil);
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -4355,7 +4380,7 @@ end);
                                                     end
                                                 end
                                             );
-                                            false -> xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, Dmap)
+                                            false -> xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vmap, Sop, Smap, Dmap)
                                         end
                                     end
                                 end
@@ -4367,9 +4392,9 @@ end);
         end
     end.
 
-%% Resolve a constructor, structure operation, or declared function signature.
+%% Resolve a constructor, structure operation, declared function signature, or Wave-T18 container/record op.
 % local
-xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, Dmap) ->
+xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vmap, Sop, Smap, Dmap) ->
     case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) of
         true -> xal_typed_expr_adt(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Smap, Dmap);
         false -> case ((not (Sop =:= nil orelse Sop =:= [])) andalso maps:is_key(Hd, Sop)) of
@@ -4394,7 +4419,7 @@ xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Sop, Smap, 
                             end
                         )
                 end;
-                false -> nil
+                false -> xal_t18_expr_dispatch(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, nil)
             end
         end
     end.
@@ -4408,7 +4433,10 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
             false -> case (Expr =:= nil orelse Expr =:= []) of
                 true -> case al_truthy(xal_opt_kind_p(ExpectedK)) of
                     true -> al_cons(ExpectedK, ("(none : " ++ xal_kind_lean_type(ExpectedK) ++ ")"));
-                    false -> al_cons(bool, "false")
+                    false -> case ((is_list(ExpectedK) andalso ExpectedK =/= []) andalso (al_car(ExpectedK) =:= rlist)) of
+                        true -> al_cons(ExpectedK, "AVal.nil");
+                        false -> al_cons(bool, "false")
+                    end
                 end;
                 false -> case is_list(Expr) of
                     true -> al_cons(str, xal_lean_bytes(Expr));

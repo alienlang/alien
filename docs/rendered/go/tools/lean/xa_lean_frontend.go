@@ -2016,6 +2016,7 @@ func xalCheckPureRegularCall(hd any, expr any, bnd any, rem any, ctx any, allowe
 		return alCons(nil, xalBuiltinArityProblem(hd, alTail(expr)))
 	} else if (alTruthy(xalPureSpecialP(hd)) ||
 		alTruthy(xalPureBuiltinP(hd)) ||
+		alTruthy(xalT18ContractHeadP(hd)) ||
 		((!(allowed == nil)) && alHas(allowed, hd))) {
 		if alTruthy(xalProperListP(alTail(expr))) {
 			return xalCheckExprPureLoop(
@@ -3065,6 +3066,8 @@ func xalEffArgsPureP(targs any, allParams any) any {
 func xalTypeExprPWithEff(expr any, tmap any, epset any, allowBang any, inArg any) any {
 	if alTruthy(xalT14RefTypeP(expr)) {
 		return xalTypeExprPWithEff(alHead(alTail(expr)), tmap, epset, nil, nil)
+	} else if alTruthy(xalT18CtrTypeP(expr)) {
+		return true
 	} else if (expr == nil) {
 		return (inArg == nil)
 	} else if symbolp(expr) {

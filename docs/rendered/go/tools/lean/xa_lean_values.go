@@ -1085,7 +1085,9 @@ func xalAvalTypePredFn(ty any, tenv any) any {
 		hd := alHead(ty)
 		args := alTail(ty)
 		s := xalUnbangTypeStr(alHead(ty))
-		if alEqual(s, "?") {
+		if alTruthy(xalT18CtrTypeP(ty)) {
+			return xalT18CtrAvalPred(ty)
+		} else if alEqual(s, "?") {
 			ip := xalAvalTypePredFn(alHead(args), tenv)
 			if (ip == nil) {
 				return nil
@@ -1216,7 +1218,14 @@ func xalAvalWrapValGuard(ty any, valExpr any, bodyExpr any, tenv any, allowBig a
 		hd := alHead(inner)
 		args := alTail(inner)
 		s := xalUnbangTypeStr(alHead(inner))
-		if (!(xalT12SymlitName(inner) == nil)) {
+		if alTruthy(xalT18CtrTypeP(inner)) {
+			p := xalT18CtrAvalPred(inner)
+			if alTruthy(isOpt) {
+				return alCat("(aGuardTy (aIsOpt ", p, " ", valExpr, ") ", valExpr, " ", bodyExpr, ")")
+			} else {
+				return alCat("(aGuardTy (", p, " ", valExpr, ") ", valExpr, " ", bodyExpr, ")")
+			}
+		} else if (!(xalT12SymlitName(inner) == nil)) {
 			p := xalAvalTypePredFn(inner, tenv)
 			if alTruthy(isOpt) {
 				return alCat("(aGuardTy (aIsOpt ", p, " ", valExpr, ") ", valExpr, " ", bodyExpr, ")")
@@ -2203,7 +2212,9 @@ func xalDarecAllParams(darec any) any {
 
 // Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
-	if alTruthy(xalT14RefTypeP(ty)) {
+	if alTruthy(xalT18CtrTypeP(ty)) {
+		return xalT18CtrKind(ty)
+	} else if alTruthy(xalT14RefTypeP(ty)) {
 		return alOr(
 			xalT14RefKind(ty, tpEnv, smap, dmap),
 			func() any {
@@ -2225,7 +2236,9 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 				return sk
 			} else {
 				s := xalUnbangTypeStr(ty)
-				if alEqual(s, "i64-vec") {
+				if alTruthy(xalT15RecSymOkP(s)) {
+					return []any{alSym("rec"), s}
+				} else if alEqual(s, "i64-vec") {
 					return alSym("i64vec")
 				} else if alEqual(s, "f64-vec") {
 					return alSym("f64vec")
@@ -3556,10 +3569,11 @@ func xalVtClearNz(vt any, sym any) any {
 	vt11 := func() any { if alHas(m11, sym) { return alPut(vt10, 11, alDel(m11, sym)) }; return vt10 }()
 	vt12 := func() any { if (l12 == nil) { return vt11 }; return alPut(vt11, 12, xalAlistDropSym(l12, sym, nil)) }()
 	vt13 := func() any { if (mapKeys(m13) == nil) { return vt12 }; return alPut(vt12, 13, xalMapDropVlenSymVal(mapKeys(m13), m13, sym, map[any]any{})) }()
-	if alHas(vt13, sym) {
-		return alDel(vt13, sym)
+	vt14 := xalT18VtClear(vt13, sym)
+	if alHas(vt14, sym) {
+		return alDel(vt14, sym)
 	} else {
-		return vt13
+		return vt14
 	}
 }
 
@@ -3607,6 +3621,14 @@ func xalVecBaseSym(vexpr any, vt any) any {
 					alEq(hd, alSym("u8-vec-set")) ||
 					alEq(hd, alSym("f32-vec-set"))) &&
 				(alen == 4)) ||
+			(alEq(hd, alSym("vec-set")) &&
+				(alen == 4) &&
+				alTruthy(func() any {
+					b := xalVecBaseSym(nth(1, vexpr), vt)
+					return ((!(b == nil)) &&
+						pairp(alMapGetOr(vt, b, nil)) &&
+						alEq(alHead(alMapGetOr(vt, b, nil)), alSym("rvec")))
+				}())) ||
 			((alEq(hd, alSym("i32-vec-add")) ||
 					alEq(hd, alSym("f32-vec-add")) ||
 					alEq(hd, alSym("f32-vec-scale"))) &&

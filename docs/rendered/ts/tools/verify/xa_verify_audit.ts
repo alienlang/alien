@@ -773,7 +773,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
         return null;
       } else if ((al_equal(s, "!vec") &&
         ((n === 1n) || ((n === 2n) && al_truthy(xanT12TylenSlotKP(head(tail(args)))))))) {
-        const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+        const ek = xanT18TypeKindContainerElem(head(args), smap, dmap, tpBind, intarg);
         if ((ek === null)) {
           return null;
         } else {
@@ -781,7 +781,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
         }
       } else if ((al_equal(s, "!map") && (n === 2n))) {
         const kk = xanTypeKindIn(nth(0n, args), smap, dmap, tpBind, true);
-        const vk = xanTypeKindIn(nth(1n, args), smap, dmap, tpBind, true);
+        const vk = xanT18TypeKindContainerElem(nth(1n, args), smap, dmap, tpBind, intarg);
         if (((kk === null) || (vk === null))) {
           return null;
         } else {
@@ -841,7 +841,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
     } else if (al_equal(s, "future")) {
       return null;
     } else if ((al_equal(s, "list") && (n === 1n))) {
-      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      const ek = xanT18TypeKindContainerElem(head(args), smap, dmap, tpBind, intarg);
       if ((ek === null)) {
         return null;
       } else {
@@ -849,14 +849,14 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
       }
     } else if ((al_equal(s, "vec") &&
       ((n === 1n) || ((n === 2n) && al_truthy(xanT12TylenSlotKP(head(tail(args)))))))) {
-      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      const ek = xanT18TypeKindContainerElem(head(args), smap, dmap, tpBind, intarg);
       if ((ek === null)) {
         return null;
       } else {
         return cons(sym("vec"), ek);
       }
     } else if ((al_equal(s, "pvec") && (n === 1n))) {
-      const ek = xanTypeKindIn(head(args), smap, dmap, tpBind, true);
+      const ek = xanT18TypeKindContainerElem(head(args), smap, dmap, tpBind, intarg);
       if ((ek === null)) {
         return null;
       } else {
@@ -864,7 +864,7 @@ export function xanTypeKindIn(expr: unknown, smap: unknown, dmap: unknown, tpBin
       }
     } else if ((al_equal(s, "map") && (n === 2n))) {
       const kk = xanTypeKindIn(nth(0n, args), smap, dmap, tpBind, true);
-      const vk = xanTypeKindIn(nth(1n, args), smap, dmap, tpBind, true);
+      const vk = xanT18TypeKindContainerElem(nth(1n, args), smap, dmap, tpBind, intarg);
       if (((kk === null) || (vk === null))) {
         return null;
       } else {
@@ -1257,6 +1257,8 @@ export function xanKindCompatP(actual: unknown, expected: unknown): unknown {
     pairp(expected) &&
     al_eq(head(expected), sym("fn-eff")))) {
     return al_equal(tail(actual), tail(tail(expected)));
+  } else if (al_truthy(xanT18ContainerWidenCompatP(actual, expected))) {
+    return true;
   } else {
     return null;
   }
@@ -1357,7 +1359,9 @@ export function xanKindGuardCompatP(actual: unknown, expected: unknown, allowBoo
     return xanKindGuardCompatP(actual, head(tail(expected)), allowBool);
   } else if ((al_truthy(xanUtdP(actual)) && (!al_truthy(xanUtdP(expected))))) {
     const inner = tail(actual);
-    if (al_truthy(xanTupleKindP(inner))) {
+    if (al_truthy(xanT18RefContainerKindP(expected))) {
+      return null;
+    } else if (al_truthy(xanTupleKindP(inner))) {
       return null;
     } else if (al_truthy(xanOptKindP(expected))) {
       return (

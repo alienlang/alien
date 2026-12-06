@@ -989,6 +989,8 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
             cons(sym("bool"), concat("(", tail(r), ").isEmpty"))
         } else if al_truthy(&(xal_opt_kind_p(head(r)))) {
             cons(sym("bool"), concat("(", tail(r), ").isNone"))
+        } else if (pairp(head(r)) && al_eq(head(head(r)), sym("rlist"))) {
+            cons(sym("bool"), concat("(decide (", tail(r), " = AVal.nil))"))
         } else {
             None
         }
@@ -1008,6 +1010,8 @@ fn xal_contract_term_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
         } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
             (al_eq(hd, sym("len")) && al_truthy(&(xal_typed_vec_len_kind_p(head(r)))))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
+        } else if al_truthy(&(xal_t18_aval_kind_p(head(r)))) {
+            xal_t18_expr_dispatch(hd, args, len_2, vt, tsigs, tenv, None, expected_k, true)
         } else {
             None
         }
@@ -1112,7 +1116,7 @@ fn xal_contract_term_call(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
             )
         }
     } else {
-        None
+        xal_t18_expr_dispatch(hd, args, len_2, vt, tsigs, tenv, None, expected_k, true)
     }
 }
 
@@ -1125,6 +1129,8 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
     } else if expr.is_none() {
         if al_truthy(&(xal_opt_kind_p(expected_k))) {
             cons(expected_k, concat("(none : ", xal_kind_lean_type(expected_k), ")"))
+        } else if (pairp(expected_k) && al_eq(head(expected_k), sym("rlist"))) {
+            cons(expected_k, "AVal.nil")
         } else {
             cons(sym("bool"), "false")
         }
@@ -1366,7 +1372,24 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
         let args = tail(expr);
         let len_2 = xal_proper_list_len(args);
         let cop = xal_contract_cmp_prop_op(hd);
-        if (!cop.is_none()) {
+        if al_eq(hd, sym("__xal_t18_all")) {
+            xal_t18_all_prop(args, vt, tsigs, tenv)
+        } else if al_eq(hd, sym("__xal_t18_rec")) {
+            xal_t18_rec_prop(args, vt, tsigs, tenv)
+        } else if (al_eq(hd, sym("null")) && (len_2 == 1)) {
+            let r = xal_contract_term(head(args), vt, tsigs, tenv, None);
+            if r.is_none() {
+                None
+            } else if (pairp(head(r)) && al_eq(head(head(r)), sym("rlist"))) {
+                concat("(", tail(r), " = AVal.nil)")
+            } else if al_truthy(&(xal_list_kind_p(head(r)))) {
+                concat("(", tail(r), ").isEmpty = true")
+            } else if al_truthy(&(xal_opt_kind_p(head(r)))) {
+                concat("(", tail(r), ").isNone = true")
+            } else {
+                None
+            }
+        } else if (!cop.is_none()) {
             if ((!(len_2 == 2)) ||
                 (al_truthy(&(xal_fx_cmp_op_p(hd))) && (!(al_truthy(&(xal_fix61_expr_list_p(args, vt))))))) {
                 None
@@ -1520,10 +1543,7 @@ pub fn xal_rec_req_binders(reqs: Val, idx: Val, vt: Val, tsigs: Val, tenv: Val, 
         if p.is_none() {
             cons(None, None)
         } else {
-            xal_rec_req_binders(tail(reqs), al_wrap((idx + 1)), xal_vt_add_nz_from_pred(head(reqs), vt), tsigs, tenv, cons(
-                concat("(_h_req", idx.to_string(), " : ", p, " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"),
-                acc
-            ))
+            xal_rec_req_binders(tail(reqs), al_wrap((idx + 1)), xal_vt_add_nz_from_pred(head(reqs), vt), tsigs, tenv, cons(concat("(_h_req", idx.to_string(), " : ", p, " := ", xal_t18_req_tac(tenv), ")"), acc))
         }
     }
 }
@@ -1656,8 +1676,8 @@ pub fn xal_fix61_spec_binders(params: Val, ptypes: Val, idx: Val, acc: Val) -> V
     }
 }
 
-/// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
-pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, ptypes: Val, ret_ty: Val, vfacts: Val, reqs: Val, ens: Val, ret_k: Val, vt0: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val, is_rec: Val, has_reqs: Val) -> Val {
+/// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses.
+pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, ptypes: Val, ret_ty: Val, vfacts: Val, rfacts: Val, reqs: Val, ens: Val, ret_k: Val, vt0: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val, is_rec: Val, has_reqs: Val) -> Val {
     if ens.is_none() {
         ""
     } else {
@@ -1681,17 +1701,20 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                 };
                 let tpstr = xal_fmt_typed_params_loop(params, pkinds, None);
                 let vlstrs = xal_vlen_spec_binders(vfacts, 0, None);
-                let fixstrs = if al_truthy(&(xal_widens_i64_to_int_p(ptypes, ret_ty))) {
+                let rcstrs = xal_t18_rec_spec_binders(rfacts, 0, None);
+                let fixstrs = if (al_truthy(&(xal_widens_i64_to_int_p(ptypes, ret_ty))) ||
+                        al_truthy(&(xal_t18_needs_fix61_p(ptypes, ret_ty, xal_tenv_rmap(tenv))))) {
                     xal_fix61_spec_binders(params, ptypes, 0, None)
                 } else {
                     None
                 };
-                let rstrs = xal_append_fast(vlstrs, xal_append_fast(tail(rparams), fixstrs));
+                let rstrs = xal_append_fast(vlstrs, xal_append_fast(rcstrs, xal_append_fast(tail(rparams), fixstrs)));
                 let all_binders = (if rstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rstrs, " ") } else { concat(tpstr, " ", xal_join(rstrs, " ")) }) });
                 let pnames = xal_fmt_param_names(params, None);
                 let vlnames = xal_vlen_arg_names(vfacts, 0, None);
+                let rcnames = xal_t18_rec_arg_names(rfacts, 0, None);
                 let reqnames = (if al_truthy(&(has_reqs)) { xal_rec_req_names(reqs, 0, None) } else { None });
-                let rnames = xal_join(xal_append_fast(vlnames, reqnames), " ");
+                let rnames = xal_join(xal_append_fast(vlnames, xal_append_fast(rcnames, reqnames)), " ");
                 let call_args = (if ((pnames.len() == 0) && (rnames.len() == 0)) { "" } else { (if (pnames.len() == 0) { rnames } else { (if (rnames.len() == 0) { pnames } else { concat(pnames, " ", rnames) }) }) });
                 let call_rhs = if (call_args.len() == 0) {
                     concat(lname, "_typed")
@@ -1707,10 +1730,11 @@ pub fn xal_try_emit_spec_theorem(lname: Val, nm: Val, params: Val, pkinds: Val, 
                         xal_collect_typed_callees_loop(xal_append_fast(cg.get(nm), c_extra), cg, nf, tsigs, map_put(HashMap::new(), nm, true), vec![concat(lname, "_typed")])
                     }
                 };
+                let gargs = xal_t18_grind_args(tenv);
                 let proof_tac = if al_truthy(&(is_rec)) {
-                    concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n")
+                    concat("  fun_induction ", call_rhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [", gargs, "]));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [", gargs, "])\n")
                 } else {
-                    concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n")
+                    concat("  ", xal_fmt_try_unfolds(unfold_callees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n", "    | grind (splits := 32)\n", "    | grind [", gargs, "]\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [", gargs, "]));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [", gargs, "]))\n")
                 };
                 concat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sig_binders, " :\n", "    let ", let_binder, " := ", call_rhs, "\n", "    ", ens_prop, " := by\n", proof_tac, "#print axioms ", lname, "_spec\n\n")
             }
@@ -1906,7 +1930,7 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
     let tenv1 = if fn_tparams.is_none() {
         tenv
     } else {
-        vec![smap, dmap, xal_tenv_vmap(tenv), xal_tenv_sop(tenv)]
+        vec![smap, dmap, xal_tenv_vmap(tenv), xal_tenv_sop(tenv), None, xal_tenv_rmap(tenv)]
     };
     let ret_k = if ((!fn_tparams.is_none()) && (!al_truthy(&(has_contract)))) {
         None
@@ -1943,6 +1967,7 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
             } else {
                 let allow_big = (if pairp(ret_k) { xaln_tag_p(ret_k, sym("struct")) } else { None });
                 let vfacts = xal_vlen_param_facts(params, ptypes, None);
+                let rfacts = xal_t18_rec_param_facts(params, ptypes, xal_tenv_rmap(tenv1), None);
                 let param_vlens = xal_param_vlens_list(ptypes, None);
                 let ret_vlen = xal_packed_vec_type_len(ret_ty);
                 let fn_vlens = if tsigs.is_none() {
@@ -1997,11 +2022,53 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                         } else {
                             let tpstr = xal_fmt_typed_params_loop(params, pkinds, None);
                             let vlstrs = xal_vlen_typed_binders(vfacts, 0, None);
-                            let rrstrs = xal_append_fast(vlstrs, tail(rr_res));
+                            let rcstrs = xal_t18_rec_typed_binders(rfacts, 0, tenv1, None);
+                            let rrstrs = xal_append_fast(vlstrs, xal_append_fast(rcstrs, tail(rr_res)));
                             let all_pstr = (if rrstrs.is_none() { tpstr } else { (if (tpstr.len() == 0) { xal_join(rrstrs, " ") } else { concat(tpstr, " ", xal_join(rrstrs, " ")) }) });
                             let rstr = xal_kind_lean_type(ret_k);
                             let emit_body = tail(bres);
-                            let tsimp_attr = (if ((!al_truthy(&(is_rec))) && (emit_body.len() < 512)) { "@[simp] " } else { "" });
+                            let mens = xal_dec_nonneg_obligations(decs, vt0, tsigs_body, tenv1, None);
+                            let spec_ens = xal_append_fast(ens, mens);
+                            let single_inv = if mens.is_none() {
+                                if (xal_proper_list_len(ens) == 1) {
+                                    (if pairp(head(ens)) { xal_t18_contract_head_p(head(head(ens))) } else { None })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let inv_thm = if ((!al_truthy(&(is_rec))) &&
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aVecSetChecked"))))) &&
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked")))))) {
+                                xal_t18_emit_inv_theorem(
+                                    lname,
+                                    params,
+                                    pkinds,
+                                    ptypes,
+                                    ret_ty,
+                                    ret_k,
+                                    vfacts,
+                                    rfacts,
+                                    reqs,
+                                    vt0,
+                                    tsigs_body,
+                                    tenv1,
+                                    has_reqs,
+                                    single_inv
+                                )
+                            } else {
+                                ""
+                            };
+                            let tsimp_attr = if ((!al_truthy(&(is_rec))) &&
+                                    (emit_body.len() < 512) &&
+                                    (inv_thm.len() == 0) &&
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aVecSetChecked"))))) &&
+                                    (!(al_truthy(&(xal_str_contains_p(emit_body, "aMapPutChecked")))))) {
+                                "@[simp] "
+                            } else {
+                                ""
+                            };
                             let tdef = if (all_pstr.len() == 0) {
                                 concat(tsimp_attr, "def ", lname, "_typed : ", rstr, " :=\n  ", emit_body, term_str, "\n\n")
                             } else {
@@ -2012,9 +2079,7 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                             } else {
                                 ""
                             };
-                            let mens = xal_dec_nonneg_obligations(decs, vt0, tsigs_body, tenv1, None);
-                            let spec_ens = xal_append_fast(ens, mens);
-                            let spec_thm = xal_try_emit_spec_theorem(lname, nm, params, pkinds, ptypes, ret_ty, vfacts, reqs, spec_ens, ret_k, vt0, tsigs_body, tenv1, cg, nf, is_rec, has_reqs);
+                            let spec_thm = xal_try_emit_spec_theorem(lname, nm, params, pkinds, ptypes, ret_ty, vfacts, rfacts, reqs, spec_ens, ret_k, vt0, tsigs_body, tenv1, cg, nf, is_rec, has_reqs);
                             let tsigs_out = if ((!ret_vlen.is_none()) && (vlen_thm.len() == 0)) {
                                 map_put(tsigs, nm, vec![ret_k, pkinds, param_vlens, None])
                             } else {
@@ -2023,7 +2088,7 @@ pub fn xal_try_emit_typed_defun(d: Val, tsigs: Val, tenv: Val, cg: Val, nf: Val,
                             if ((!spec_ens.is_none()) && (spec_thm.len() == 0)) {
                                 vec![None, fail_msg, tsigs]
                             } else {
-                                vec![true, concat(tdef, vlen_thm, spec_thm), tsigs_out]
+                                vec![true, concat(tdef, vlen_thm, spec_thm, inv_thm), tsigs_out]
                             }
                         }
                     }
@@ -2038,7 +2103,7 @@ pub fn xal_tenv_with_tparams(tenv: Val, tps: Val) -> Val {
     if tenv.is_none() {
         None
     } else {
-        vec![al_at(tenv, 0), al_at(tenv, 1), al_at(tenv, 2), al_at(tenv, 3), tps]
+        vec![al_at(tenv, 0), al_at(tenv, 1), al_at(tenv, 2), al_at(tenv, 3), tps, xal_tenv_rmap(tenv)]
     }
 }
 

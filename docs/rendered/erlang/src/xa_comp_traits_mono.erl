@@ -3939,7 +3939,11 @@ xa_fe_scan_defun(Hn, Args, Rem, Flags) ->
                 case al_nth(2, Sig) of
                     AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                     _ ->
-                        xa_mac_ret_needs_p(al_car(Sig), al_nth(1, Sig))
+                        case xa_mac_ret_needs_p(al_car(Sig), al_nth(1, Sig)) of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                xa_ref_needs_top_p([al_cons(defun, Args)])
+                        end
                 end
             ),
             F2 = xa_fe_flag_set(
@@ -3975,10 +3979,10 @@ xa_fe_scan_defun(Hn, Args, Rem, Flags) ->
                         F0,
                         4,
                         case al_nth(2, Sig_1) of
-                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                             _ ->
                                 case xa_mac_params_need_p(al_nth(1, Args)) of
-                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                     _ ->
                                         xa_mac_ret_needs_p(al_car(Sig_1), al_nth(1, Sig_1))
                                 end
@@ -4163,17 +4167,18 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                                                     false -> case (Hn =:= "lambda") of
                                                                                         true -> case (is_list(Args) andalso Args =/= []) of
                                                                                             true ->
-                                                                                                _Idok = xa_pure_id_chk(al_car(Args)),
+                                                                                                _Idok = xa_pure_id_chk(xa_ref_lam_strip_preds(al_car(Args))),
                                                                                                 _Pok_1 = xa_chk_typed_params(al_car(Args)),
                                                                                                 Lh = xa_parse_lambda_hdr(Args),
                                                                                                 _Rok = case al_truthy(al_nth(2, Lh)) of
                                                                                                     true -> xa_chk_decl_loop([al_nth(3, Lh)]);
                                                                                                     false -> true
                                                                                                 end,
+                                                                                                F0 = xa_fe_flag_set(Flags, 4, xa_ref_lam_binders_need_p(al_car(Args))),
                                                                                                 F1_12 = xa_fe_flag_set(
-                                                                                                    Flags,
+                                                                                                    F0,
                                                                                                     1,
-                                                                                                    case ((Flags band 1) =:= 0) of
+                                                                                                    case ((F0 band 1) =:= 0) of
                                                                                                         true ->
                                                                                                             xa_nvl_has_vec([al_nth(0, Lh), al_nth(3, Lh)]);
                                                                                                         false -> nil

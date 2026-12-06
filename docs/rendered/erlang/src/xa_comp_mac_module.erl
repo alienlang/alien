@@ -2757,7 +2757,9 @@ xa_ta_valid_meta_p(M) ->
         true ->
             case al_truthy(xa_proper_list_p(M)) of
                 true ->
-                    case ((xa_list_len(M) =:= 5) orelse ((xa_list_len(M) =:= 6) andalso (al_nth(5, M) =:= true))) of
+                    case ((xa_list_len(M) =:= 5) orelse
+                        ((xa_list_len(M) =:= 6) andalso
+                            ((al_nth(5, M) =:= true) orelse al_truthy(xa_ref_mark_shape_p(al_nth(5, M)))))) of
                         true ->
                             case is_atom(al_car(M)) of
                                 true ->
@@ -2828,7 +2830,7 @@ xa_ta_seed_metas(Ifm, Sdmap, Tamap) ->
                         false ->
                             Nm = string:lowercase(al_nth(1, M)),
                             Ent = case (xa_list_len(M) =:= 6) of
-                                true -> [al_nth(2, M), al_nth(3, M), al_nth(4, M), true];
+                                true -> [al_nth(2, M), al_nth(3, M), al_nth(4, M), al_nth(5, M)];
                                 false -> [al_nth(2, M), al_nth(3, M), al_nth(4, M)]
                             end,
                             Prev = xa_avl_get(Nm, Tamap),
@@ -3870,7 +3872,7 @@ xa_expand_type_aliases_if(Forms, Ifm) ->
 %% Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
 %% after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 xa_expand_type_aliases_lim(Forms, Ifm, Nodelim) ->
-    xa_ta_expand_lim_d(xa_ref_desugar(Forms), Ifm, Nodelim).
+    xa_ta_expand_lim_d(xa_ref_desugar_if(Forms, Ifm), Ifm, Nodelim).
 
 %% Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
 xa_ta_expand_lim_d(Forms, Ifm, Nodelim) ->
@@ -3889,22 +3891,21 @@ xa_ta_expand_lim_d(Forms, Ifm, Nodelim) ->
             xa_append_fast(Tmetas, xa_ta_rw_top_loop(Forms, Sdmap, Dst1, Tamap, Tlim, nil))
     end.
 
-%% Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
-%% serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
-%% expanding the name here would hand this unit the bare base type and silently drop the contract the
-%% declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
-%% named at the use site instead of compiling into an unchecked value.
+%% Fails closed when a type alias seeded from ANOTHER compilation unit carries the legacy bare `t` refinement
+%% marker in slot 5 of its `__xa_type_meta` record (an interface that names a refined alias without serializing
+%% its predicate). A `(refine ...)` / `(ctr ...)` mark carries the predicate itself; the refinement pass seeded with
+%% the same metas (`xa-ref-desugar-if`) has validated it and lowered every use, so expansion proceeds.
 xa_ta_chk_foreign_refined(Low, Ent) ->
     case ((is_list(Ent) andalso Ent =/= []) andalso
         (xa_list_len(Ent) =:= 4) andalso
-        (not al_null(al_nth(3, Ent)))) of
+        (not al_null(al_nth(3, Ent))) andalso
+        al_null(xa_ref_mark_shape_p(al_nth(3, Ent)))) of
         true -> error(("Type error: refined type alias " ++ (Low ++ " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
         false -> true
     end.
 
-%% Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
-%% sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
-%% bare base type.
+%% Appends to each `__xa_type_meta` whose alias name has a refinement mark in `names` (`xa-ref-export-marks`) that
+%% mark as slot 5, so a sibling unit importing the alias keeps its predicate instead of reading the bare base type.
 xa_ta_mark_refined_metas(Metas, Names, Acc) ->
     case (Metas =:= nil orelse Metas =:= []) of
         true -> lists:reverse(Acc);
@@ -3917,8 +3918,8 @@ xa_ta_mark_refined_metas(Metas, Names, Acc) ->
                     al_truthy(xa_proper_list_p(M)) andalso
                     (xa_list_len(M) =:= 5) andalso
                     is_list(al_nth(1, M)) andalso
-                    (not al_null(xa_sb_has_p(string:lowercase(al_nth(1, M)), Names)))) of
-                    true -> xa_append_fast(M, [true]);
+                    (not al_null(xa_sb_get_val(string:lowercase(al_nth(1, M)), Names)))) of
+                    true -> xa_append_fast(M, [xa_sb_get_val(string:lowercase(al_nth(1, M)), Names)]);
                     false -> M
                 end, Acc)
             )
@@ -3928,8 +3929,8 @@ xa_ta_mark_refined_metas(Metas, Names, Acc) ->
 %% or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 xa_ta_own_metas(Forms0, Ifm) ->
     xa_ta_mark_refined_metas(
-        xa_ta_own_metas_d(xa_ref_desugar(Forms0), Ifm),
-        xa_str_list_to_avl(xa_ref_refined_names(Forms0), nil),
+        xa_ta_own_metas_d(xa_ref_desugar_if(Forms0, Ifm), Ifm),
+        xa_ref_export_marks(Forms0, Ifm),
         nil
     ).
 
@@ -3947,10 +3948,10 @@ xa_ta_own_metas_d(Forms, Ifm) ->
 
 %% `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 %% take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
-%% each refined one carrying the marker that makes a sibling's use of it fail closed.
+%% each refined one carrying its serialized refinement mark.
 xa_ta_xif_expand_if(Forms0, Ifm) ->
-    R = xa_ta_xif_expand_d(xa_ref_desugar(Forms0), Ifm),
-    al_cons(al_car(R), xa_ta_mark_refined_metas(al_cdr(R), xa_str_list_to_avl(xa_ref_refined_names(Forms0), nil), nil)).
+    R = xa_ta_xif_expand_d(xa_ref_desugar_if(Forms0, Ifm), Ifm),
+    al_cons(al_car(R), xa_ta_mark_refined_metas(al_cdr(R), xa_ref_export_marks(Forms0, Ifm), nil)).
 
 %% Desugared worker of `xa-ta-xif-expand-if`.
 xa_ta_xif_expand_d(Forms, Ifm) ->

@@ -3705,7 +3705,10 @@ export function xaFeScanDefun(hn: unknown, args: unknown, rem: unknown, flags: u
     const _rok = (al_truthy(xaDefunHasRetP(rest)) ? xaChkDeclLoop([nth(1n, rest)]) : true);
     const sig = xaSplitDefunSig(rest);
     const _cok = ((nth(3n, sig) === null) ? true : xaChkDeclLoop([nth(3n, sig)]));
-    const f1 = xaFeFlagSet(f0, 4n, al_or(nth(2n, sig), () => xaMacRetNeedsP(head(sig), nth(1n, sig))));
+    const f1 = xaFeFlagSet(f0, 4n, al_or(
+      nth(2n, sig),
+      () => al_or(xaMacRetNeedsP(head(sig), nth(1n, sig)), () => xaRefNeedsTopP([cons(sym("defun"), args)]))
+    ));
     const f2 = xaFeFlagSet(f1, 1n, (al_equal((f1 & 1n), 0n) ? xaNvlHasVec([nth(1n, args), nth(1n, sig)]) : null));
     const fntps = (
       al_truthy(isgen)
@@ -3866,11 +3869,12 @@ export function xaFeScanFormB(hd: unknown, hn: unknown, args: unknown, istop: un
     return xaFeScanLoop(xaChkRecvCls(args, rem), __th_3);
   } else if (al_equal(hn, "lambda")) {
     if (pairp(args)) {
-      const _idok = xaPureIdChk(head(args));
+      const _idok = xaPureIdChk(xaRefLamStripPreds(head(args)));
       const _pok = xaChkTypedParams(head(args));
       const lh = xaParseLambdaHdr(args);
       const _rok = (al_truthy(nth(2n, lh)) ? xaChkDeclLoop([nth(3n, lh)]) : true);
-      const f1 = xaFeFlagSet(flags, 1n, (al_equal((flags & 1n), 0n) ? xaNvlHasVec([nth(0n, lh), nth(3n, lh)]) : null));
+      const f0 = xaFeFlagSet(flags, 4n, xaRefLamBindersNeedP(head(args)));
+      const f1 = xaFeFlagSet(f0, 1n, (al_equal((f0 & 1n), 0n) ? xaNvlHasVec([nth(0n, lh), nth(3n, lh)]) : null));
       return xaFeScanLoop(xaChkPushExprs(nth(4n, lh), null, rem), f1);
     } else {
       return xaFeScanLoop(xaChkPushExprs(args, null, rem), flags);

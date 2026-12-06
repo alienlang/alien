@@ -1278,9 +1278,12 @@ xa_rec_strip_ref(Typ, Tnames, Tpset) ->
 xa_rec_strip_ref_core(Typ, Tnames, Tpset) ->
     case al_truthy(xa_rec_type_p(Typ)) of
         true -> al_cons(al_car(Typ), xa_rec_strip_ref_items(al_cdr(Typ), Tnames, Tpset, nil));
-        false -> case (xa_ref_spec_kind(Typ, Tnames, Tpset) =:= 2) of
-            true -> al_car(Typ);
-            false -> Typ
+        false -> case (not al_null(xa_ref_ctr_parts(Typ, Tnames))) of
+            true -> xa_ref_ctr_strip(Typ, Tnames, Tpset);
+            false -> case (xa_ref_spec_kind(Typ, Tnames, Tpset) =:= 2) of
+                true -> al_car(Typ);
+                false -> Typ
+            end
         end
     end.
 

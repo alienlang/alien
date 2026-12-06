@@ -573,7 +573,7 @@ def xan_vc_eval_vec_ctor_brs(brs, mode, target_k, acc):
                                         )((xan_utd_kind(target_k) if al_truthy(xan_any_utd_p(aks)) else target_k))
                                 )(xan_st_assume_tuple_len(tail(ar), tid, target_k))
                         )(head(ar))
-                )(xan_st_app(s1, "tuple", sym("tuple"), aids, target_k))
+                )(xan_st_app(xan_t12_add_utd_facts(s1, aids, aks), "tuple", sym("tuple"), aids, target_k))
             )
         elif al_eq(mode, sym("pvec-typed")):
             ek = tail(target_k)
@@ -582,7 +582,7 @@ def xan_vc_eval_vec_ctor_brs(brs, mode, target_k, acc):
                 (
                     lambda ar:
                         xan_vc_eval_vec_ctor_brs(tail(brs), mode, target_k, cons([head(ar), target_k, xan_st_assume_vlen(tail(ar), head(ar), n)], acc))
-                )(xan_st_app(s1, "vec", sym("vec"), aids, target_k))
+                )(xan_st_app(xan_t12_add_utd_facts(s1, aids, aks), "vec", sym("vec"), aids, target_k))
             )
         elif al_eq(mode, sym("raw-vec")):
             ar = xan_st_alloc_fresh(st, [sym("var"), "__vec", sym("vec")])
@@ -610,7 +610,7 @@ def xan_vc_eval_vec_ctor_brs(brs, mode, target_k, acc):
                                                                     )((xan_utd_kind(tup_k) if al_truthy(has_utd) else tup_k))
                                                             )(xan_st_assume_tuple_len(tail(ar), tid, tup_k))
                                                     )(head(ar))
-                                            )(xan_st_app(s1, "tuple", sym("tuple"), aids, tup_k))
+                                            )(xan_st_app(xan_t12_add_utd_facts(s1, aids, aks), "tuple", sym("tuple"), aids, tup_k))
                                         )
                                 )(cons(sym("tuple"), eks))
                         )(tail(ir))
@@ -631,10 +631,13 @@ def xan_vc_eval_vec_ctor(args, env, st, genv, exp_k):
                 xan_vc_eval_vec_ctor_brs(ar, sym("tuple"), inner_ek, None)
             )
     elif (pairp(inner_ek) and al_eq(head(inner_ek), sym("vec"))):
-        return xan_let_ok(
-            (ar(xan_vc_eval_args_typed(args, xan_repeat_kind(alen, tail(inner_ek), None), env, st, genv)))(),
-            xan_vc_eval_vec_ctor_brs(ar, sym("pvec-typed"), inner_ek, None)
-        )
+        if al_truthy(xan_t18_ref_container_kind_p(inner_ek)):
+            return xan_t18_eval_vec_ctor_ref(args, env, st, genv, inner_ek)
+        else:
+            return xan_let_ok(
+                (ar(xan_vc_eval_args_typed(args, xan_repeat_kind(alen, tail(inner_ek), None), env, st, genv)))(),
+                xan_vc_eval_vec_ctor_brs(ar, sym("pvec-typed"), inner_ek, None)
+            )
     elif (al_eq(inner_ek, sym("vec")) or al_num_eq(alen, 0)):
         return xan_let_ok(
             (ar(xan_vc_eval_args(args, env, st, genv)))(),
@@ -1313,7 +1316,12 @@ def xan_vc_eval(expr, env, st, genv, exp_k):
         s2 = xan_st_add_eq_int(tail(lr), xan_lin_add(xan_lin_var(head(lr)), xan_lin_const((0 - al_len(expr)))))
         return cons(True, [[head(ar), sym("str"), s2]])
     elif vecp(expr):
-        return xan_vc_eval_vec_lit_typed(st, xan_vec_to_list(expr), exp_k)
+        if (pairp(exp_k) and
+            al_eq(head(exp_k), sym("vec")) and
+            al_truthy(xan_t18_ref_container_kind_p(exp_k))):
+            return xan_t18_eval_vec_lit_ref(st, xan_vec_to_list(expr), exp_k, genv)
+        else:
+            return xan_vc_eval_vec_lit_typed(st, xan_vec_to_list(expr), exp_k)
     elif symbolp(expr):
         if (expr in env):
             bk = env.get(expr)
@@ -1412,7 +1420,12 @@ def xan_vc_eval_app(hd, args, alen, expr, env, st, genv, exp_k):
         else:
             return cons(None, "Unsupported quoted literal in verified contract")
     elif al_eq(hd, sym("__xa_vec_lit")):
-        return xan_vc_eval_vec_lit_typed(st, args, exp_k)
+        if (pairp(exp_k) and
+            al_eq(head(exp_k), sym("vec")) and
+            al_truthy(xan_t18_ref_container_kind_p(exp_k))):
+            return xan_t18_eval_vec_lit_ref(st, args, exp_k, genv)
+        else:
+            return xan_vc_eval_vec_lit_typed(st, args, exp_k)
     elif al_eq(hd, sym("and")):
         return xan_vc_eval_and(args, env, st, genv, exp_k)
     elif al_eq(hd, sym("or")):
@@ -1537,11 +1550,11 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
         return xan_vc_eval_progn(args, env, st, genv, exp_k)
     elif (al_eq(hd, sym("cons")) and al_num_eq(alen, 2)):
         is_pair = (pairp(exp_k) and al_eq(head(exp_k), sym("pair")))
-        head_ek = (head(tail(exp_k)) if al_truthy(is_pair) else (tail(exp_k) if (pairp(exp_k) and al_eq(head(exp_k), sym("list"))) else None))
+        head_ek = (head(tail(exp_k)) if al_truthy(is_pair) else ((xan_t12_ref_k_base(tail(exp_k)) if al_truthy(xan_t12_ref_k_p(tail(exp_k))) else tail(exp_k)) if (pairp(exp_k) and al_eq(head(exp_k), sym("list"))) else None))
         tail_ek = (tail(tail(exp_k)) if al_truthy(is_pair) else (exp_k if ((not (exp_k is None)) and al_truthy(xan_list_kind_p(exp_k))) else sym("empty-list")))
         return xan_let_ok(
             (ar(xan_vc_eval_args_typed(args, [head_ek, tail_ek], env, st, genv)))(),
-            xan_vc_eval_cons_brs(ar, exp_k, None)
+            xan_t18_eval_cons_brs(ar, exp_k, genv, None)
         )
     elif al_eq(hd, sym("list")):
         if (args is None):
@@ -1575,10 +1588,32 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
         al_eq(hd, sym("i32-vec-sum")) or
         al_eq(hd, sym("u8-vec-sum")) or
         al_eq(hd, sym("vec-len")) or
-        al_eq(hd, sym("vec-ref")) or
         al_eq(hd, sym("len")) or
         al_eq(hd, sym("length"))):
         return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_vec_op(hd, ar, None))
+    elif (al_eq(hd, sym("vec-ref")) or
+        al_eq(hd, sym("at")) or
+        al_eq(hd, sym("vec-make")) or
+        al_eq(hd, sym("vec-set")) or
+        al_eq(hd, sym("car")) or
+        al_eq(hd, sym("cdr")) or
+        al_eq(hd, sym("nth")) or
+        al_eq(hd, sym("pvec-empty")) or
+        al_eq(hd, sym("pvec-len")) or
+        al_eq(hd, sym("pvec-ref")) or
+        al_eq(hd, sym("pvec-set")) or
+        al_eq(hd, sym("pvec-push")) or
+        al_eq(hd, sym("make-map")) or
+        al_eq(hd, sym("map")) or
+        al_eq(hd, sym("has")) or
+        al_eq(hd, sym("map-has")) or
+        al_eq(hd, sym("get")) or
+        al_eq(hd, sym("map-get")) or
+        al_eq(hd, sym("put")) or
+        al_eq(hd, sym("map-put")) or
+        al_eq(hd, sym("del")) or
+        al_eq(hd, sym("map-del"))):
+        return xan_t18_eval_op(hd, args, alen, env, st, genv, exp_k)
     elif ((al_eq(hd, sym("has")) or al_eq(hd, sym("map-has"))) and al_num_eq(alen, 2)):
         return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_map_membership(ar, None))
     elif (al_eq(hd, sym("map-get-or")) or
@@ -1587,12 +1622,12 @@ def xan_vc_eval_app_b(hd, args, alen, expr, env, st, genv, exp_k):
         al_eq(hd, sym("pvec-get-or"))):
         return xan_let_ok(
             (ar(xan_vc_eval_args_typed(args, [None, None, exp_k], env, st, genv)))(),
-            xan_vc_eval_safe_stdlib(hd, ar, None)
+            xan_t18_eval_get_or_ref(hd, ar, genv, None)
         )
     elif al_eq(hd, sym("list-head-or")):
         return xan_let_ok(
             (ar(xan_vc_eval_args_typed(args, [sym("empty-list"), exp_k], env, st, genv)))(),
-            xan_vc_eval_safe_stdlib(hd, ar, None)
+            xan_t18_eval_get_or_ref(hd, ar, genv, None)
         )
     elif al_eq(hd, sym("try-parse-lisp")):
         return xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_safe_stdlib(hd, ar, None))
@@ -2136,7 +2171,11 @@ def xan_vc_eval_struct_op(sinfo, brs, genv, exp_k, acc):
         srec = al_at(sinfo, 2)
         tps = al_at(srec, 0)
         fspecs = al_at(srec, 1)
-        is_raw = xan_struct_is_raw_i64_p(srec, xan_ge_smap(genv), xan_ge_dmap(genv))
+        is_raw = (
+            xan_struct_is_raw_i64_p(srec, xan_ge_smap(genv), xan_ge_dmap(genv))
+            if (not al_truthy(string_eq_at(string_downcase(str(sn)), 0, xan_t15_rec_pfx())))
+            else None
+        )
         int_lo = (xan_i64_raw_min() if al_truthy(is_raw) else xan_fx_min())
         int_hi = (xan_i64_raw_max() if al_truthy(is_raw) else xan_fx_max())
         if al_truthy(xan_type_mentions_future_p(sn, xan_ge_smap(genv), xan_ge_dmap(genv), {})):
@@ -2276,7 +2315,7 @@ def xan_vc_eval_struct_op(sinfo, brs, genv, exp_k, acc):
                                                         xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(asts, gid, rk, None), acc))
                                                     )
                                             )((
-                                                    xan_st_add_teq(s1b, gid, nth(fidx, al_at(sd, 2)))
+                                                    xan_t18_link_opt_smake(s1b, gid, nth(fidx, al_at(sd, 2)), fk)
                                                     if (al_eq(al_at(sd, 0), sym("app")) and
                                                         pairp(al_at(sd, 1)) and
                                                         al_eq(head(al_at(sd, 1)), sym("smake")) and
@@ -2481,124 +2520,130 @@ def xan_vc_eval_fn_call(fname, brs, genv, exp_k, acc):
                                                                                     (
                                                                                         lambda out_k:
                                                                                             xan_let_ok(
-                                                                                                (tchk(xan_vc_check_arg_kinds(aks, pkinds, fname)))(
-                                                                                                    _ul(
-                                                                                                        xan_t14_utd_inv_args(
-                                                                                                            aks,
-                                                                                                            aids,
-                                                                                                            st0,
-                                                                                                            pkinds,
-                                                                                                            xan_ge_smap(genv),
-                                                                                                            xan_ge_dmap(genv),
-                                                                                                            ("call to " + str(fname))
-                                                                                                        )
-                                                                                                    ),
-                                                                                                    cchk(
-                                                                                                        (
-                                                                                                            xan_vc_contract_guard_check(aks, pkinds, xan_sig_param_guarded_p(sig), fname)
-                                                                                                            if al_truthy(in_contract)
-                                                                                                            else cons(True, None)
-                                                                                                        )
-                                                                                                    ),
-                                                                                                    st_a0(
-                                                                                                        xan_vc_guard_int_args(
-                                                                                                            aids,
-                                                                                                            aks,
-                                                                                                            pkinds,
-                                                                                                            gs,
-                                                                                                            xan_fx_min(),
-                                                                                                            xan_fx_max(),
-                                                                                                            st0,
-                                                                                                            ("call to " + str(fname) + " i64 arg fix61")
-                                                                                                        )
-                                                                                                    ),
-                                                                                                    st_a(
-                                                                                                        (
-                                                                                                            cons(True, st_a0)
-                                                                                                            if (inst_tp_bind is None)
-                                                                                                            else xan_t12_prove_symset_args(aids, aks, pkinds, st_a0, g_call, fname)
-                                                                                                        )
-                                                                                                    )
-                                                                                                ),
+                                                                                                (c_ar(xan_t18_check_container_args(aids, aks, pkinds, st0, g_call, fname, None)))(),
                                                                                                 (
-                                                                                                    lambda cenv:
+                                                                                                    lambda st0_2, aks_2:
                                                                                                         xan_let_ok(
-                                                                                                            (st1r(xan_vc_prove_preds_on_st(reqs, cenv, xan_st_ev_off(st_a), g_call, ("requires of " + str(fname)))))(),
+                                                                                                            (tchk(xan_vc_check_arg_kinds(aks_2, pkinds, fname)))(
+                                                                                                                _ul(
+                                                                                                                    xan_t14_utd_inv_args(
+                                                                                                                        aks_2,
+                                                                                                                        aids,
+                                                                                                                        st0_2,
+                                                                                                                        pkinds,
+                                                                                                                        xan_ge_smap(genv),
+                                                                                                                        xan_ge_dmap(genv),
+                                                                                                                        ("call to " + str(fname))
+                                                                                                                    )
+                                                                                                                ),
+                                                                                                                cchk(
+                                                                                                                    (
+                                                                                                                        xan_vc_contract_guard_check(aks_2, pkinds, xan_sig_param_guarded_p(sig), fname)
+                                                                                                                        if al_truthy(in_contract)
+                                                                                                                        else cons(True, None)
+                                                                                                                    )
+                                                                                                                ),
+                                                                                                                st_a0(
+                                                                                                                    xan_vc_guard_int_args(
+                                                                                                                        aids,
+                                                                                                                        aks_2,
+                                                                                                                        pkinds,
+                                                                                                                        gs,
+                                                                                                                        xan_fx_min(),
+                                                                                                                        xan_fx_max(),
+                                                                                                                        st0_2,
+                                                                                                                        ("call to " + str(fname) + " i64 arg fix61")
+                                                                                                                    )
+                                                                                                                ),
+                                                                                                                st_a(
+                                                                                                                    (
+                                                                                                                        cons(True, st_a0)
+                                                                                                                        if (inst_tp_bind is None)
+                                                                                                                        else xan_t12_prove_symset_args(aids, aks_2, pkinds, st_a0, g_call, fname)
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            ),
                                                                                                             (
-                                                                                                                lambda st1:
-                                                                                                                    (xan_let_ok(
-                                                                                                                        (s3r(
-                                                                                                                            (
-                                                                                                                                xan_let_ok(
-                                                                                                                                    (mr(xan_vc_eval_measures(decs, cenv, xan_st_ev_off(st1), g_call, None)))(),
-                                                                                                                                    (
-                                                                                                                                        lambda arg_decs:
-                                                                                                                                            (
-                                                                                                                                                lambda s2:
-                                                                                                                                                    xan_let_ok(
-                                                                                                                                                        (nn1(xan_vc_prove_all_nonneg(xan_ge_cur_decs(genv), s2, "decreases current")))(nn2(xan_vc_prove_all_nonneg(arg_decs, nn1, "decreases recursive"))),
-                                                                                                                                                        xan_vc_prove_lex_dec(xan_ge_cur_decs(genv), arg_decs, nn2)
-                                                                                                                                                    )
-                                                                                                                                            )(tail(mr))
-                                                                                                                                    )(head(mr))
-                                                                                                                                )
-                                                                                                                                if (not (xan_ge_cur_decs(genv) is None))
-                                                                                                                                else xan_vc_prove_adt_dec(xan_ge_cur_adts(genv), aids, st1)
-                                                                                                                            )
-                                                                                                                        ))(),
+                                                                                                                lambda cenv:
+                                                                                                                    xan_let_ok(
+                                                                                                                        (st1r(xan_vc_prove_preds_on_st(reqs, cenv, xan_st_ev_off(st_a), g_call, ("requires of " + str(fname)))))(),
                                                                                                                         (
-                                                                                                                            lambda s3:
-                                                                                                                                (
+                                                                                                                            lambda st1:
+                                                                                                                                (xan_let_ok(
+                                                                                                                                    (s3r(
+                                                                                                                                        (
+                                                                                                                                            xan_let_ok(
+                                                                                                                                                (mr(xan_vc_eval_measures(decs, cenv, xan_st_ev_off(st1), g_call, None)))(),
+                                                                                                                                                (
+                                                                                                                                                    lambda arg_decs:
+                                                                                                                                                        (
+                                                                                                                                                            lambda s2:
+                                                                                                                                                                xan_let_ok(
+                                                                                                                                                                    (nn1(xan_vc_prove_all_nonneg(xan_ge_cur_decs(genv), s2, "decreases current")))(nn2(xan_vc_prove_all_nonneg(arg_decs, nn1, "decreases recursive"))),
+                                                                                                                                                                    xan_vc_prove_lex_dec(xan_ge_cur_decs(genv), arg_decs, nn2)
+                                                                                                                                                                )
+                                                                                                                                                        )(tail(mr))
+                                                                                                                                                )(head(mr))
+                                                                                                                                            )
+                                                                                                                                            if (not (xan_ge_cur_decs(genv) is None))
+                                                                                                                                            else xan_vc_prove_adt_dec(xan_ge_cur_adts(genv), aids, st1)
+                                                                                                                                        )
+                                                                                                                                    ))(),
+                                                                                                                                    (
+                                                                                                                                        lambda s3:
+                                                                                                                                            (
+                                                                                                                                                lambda ar:
+                                                                                                                                                    (
+                                                                                                                                                        lambda rid:
+                                                                                                                                                            xan_let_ok(
+                                                                                                                                                                (s4e(xan_st_event(tail(ar), cons(sym("call"), str(fname)), aids)))(),
+                                                                                                                                                                (
+                                                                                                                                                                    lambda s4:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda ih_env:
+                                                                                                                                                                                xan_let_ok(
+                                                                                                                                                                                    (ihr(xan_vc_assume_preds((None if al_truthy(in_contract) else ens), ih_env, [xan_st_ev_off(s4)], g_call)))(),
+                                                                                                                                                                                    xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(xan_st_ev_restore_list(ihr, s4, None), rid, out_k, None), acc))
+                                                                                                                                                                                )
+                                                                                                                                                                        )(map_put(cenv, sym("result"), cons(rid, res_k)))
+                                                                                                                                                                )((s4e if al_truthy(in_contract) else (xan_st_assume_range(s4e, rid, xan_fx_min(), xan_fx_max()) if al_eq(xan_unwrap_single_val(formal_ret_k), sym("int")) else (xan_st_assume_tuple_len(s4e, rid, res_k) if (al_truthy(ret_guarded) and al_truthy(xan_tuple_kind_p(res_k))) else s4e))))
+                                                                                                                                                            )
+                                                                                                                                                    )(head(ar))
+                                                                                                                                            )(xan_st_app(s3, ("fn:" + str(fname)), cons(sym("fn"), fname), aids, ret_k))
+                                                                                                                                    )(xan_st_ev_restore(s3r, st1))
+                                                                                                                                ) if al_eq(fname, xan_ge_cur_fn(genv)) else ((
+                                                                                                                                    lambda d:
+                                                                                                                                        (
+                                                                                                                                            lambda genv_in:
+                                                                                                                                                xan_let_ok(
+                                                                                                                                                    (ir(xan_vc_eval_progn(al_at(d, 9), cenv, st1, genv_in, ret_k)))(gr(xan_vc_guard_ret_brs(ir, ret_k, ret_guarded, None))),
+                                                                                                                                                    xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(gr, acc))
+                                                                                                                                                )
+                                                                                                                                        )(xan_ge_with_inline(g_call, al_wrap((xan_ge_idepth(genv) + 1)), xan_ge_tctx(g_call)))
+                                                                                                                                )(xan_ge_fnmap(genv).get(fname)) if ((not al_truthy(is_rec)) and (xan_ge_idepth(genv) < 4) and (fname in xan_ge_fnmap(genv))) else (
                                                                                                                                     lambda ar:
                                                                                                                                         (
                                                                                                                                             lambda rid:
                                                                                                                                                 xan_let_ok(
-                                                                                                                                                    (s4e(xan_st_event(tail(ar), cons(sym("call"), str(fname)), aids)))(),
+                                                                                                                                                    (s2e(xan_st_event(tail(ar), cons(sym("call"), str(fname)), aids)))(),
                                                                                                                                                     (
-                                                                                                                                                        lambda s4:
+                                                                                                                                                        lambda s2:
                                                                                                                                                             (
-                                                                                                                                                                lambda ih_env:
+                                                                                                                                                                lambda e_env:
                                                                                                                                                                     xan_let_ok(
-                                                                                                                                                                        (ihr(xan_vc_assume_preds((None if al_truthy(in_contract) else ens), ih_env, [xan_st_ev_off(s4)], g_call)))(),
-                                                                                                                                                                        xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(xan_st_ev_restore_list(ihr, s4, None), rid, out_k, None), acc))
+                                                                                                                                                                        (er(xan_vc_assume_preds((None if al_truthy(in_contract) else ens), e_env, [xan_st_ev_off(s2)], g_call)))(),
+                                                                                                                                                                        xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(xan_st_ev_restore_list(er, s2, None), rid, out_k, None), acc))
                                                                                                                                                                     )
                                                                                                                                                             )(map_put(cenv, sym("result"), cons(rid, res_k)))
-                                                                                                                                                    )((s4e if al_truthy(in_contract) else (xan_st_assume_range(s4e, rid, xan_fx_min(), xan_fx_max()) if al_eq(xan_unwrap_single_val(formal_ret_k), sym("int")) else (xan_st_assume_tuple_len(s4e, rid, res_k) if (al_truthy(ret_guarded) and al_truthy(xan_tuple_kind_p(res_k))) else s4e))))
+                                                                                                                                                    )((s2e if al_truthy(in_contract) else (xan_st_assume_range(s2e, rid, xan_fx_min(), xan_fx_max()) if al_eq(xan_unwrap_single_val(formal_ret_k), sym("int")) else (xan_st_assume_tuple_len(s2e, rid, res_k) if (al_truthy(ret_guarded) and al_truthy(xan_tuple_kind_p(res_k))) else s2e))))
                                                                                                                                                 )
                                                                                                                                         )(head(ar))
-                                                                                                                                )(xan_st_app(s3, ("fn:" + str(fname)), cons(sym("fn"), fname), aids, ret_k))
-                                                                                                                        )(xan_st_ev_restore(s3r, st1))
-                                                                                                                    ) if al_eq(fname, xan_ge_cur_fn(genv)) else ((
-                                                                                                                        lambda d:
-                                                                                                                            (
-                                                                                                                                lambda genv_in:
-                                                                                                                                    xan_let_ok(
-                                                                                                                                        (ir(xan_vc_eval_progn(al_at(d, 9), cenv, st1, genv_in, ret_k)))(gr(xan_vc_guard_ret_brs(ir, ret_k, ret_guarded, None))),
-                                                                                                                                        xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(gr, acc))
-                                                                                                                                    )
-                                                                                                                            )(xan_ge_with_inline(g_call, al_wrap((xan_ge_idepth(genv) + 1)), xan_ge_tctx(g_call)))
-                                                                                                                    )(xan_ge_fnmap(genv).get(fname)) if ((not al_truthy(is_rec)) and (xan_ge_idepth(genv) < 4) and (fname in xan_ge_fnmap(genv))) else (
-                                                                                                                        lambda ar:
-                                                                                                                            (
-                                                                                                                                lambda rid:
-                                                                                                                                    xan_let_ok(
-                                                                                                                                        (s2e(xan_st_event(tail(ar), cons(sym("call"), str(fname)), aids)))(),
-                                                                                                                                        (
-                                                                                                                                            lambda s2:
-                                                                                                                                                (
-                                                                                                                                                    lambda e_env:
-                                                                                                                                                        xan_let_ok(
-                                                                                                                                                            (er(xan_vc_assume_preds((None if al_truthy(in_contract) else ens), e_env, [xan_st_ev_off(s2)], g_call)))(),
-                                                                                                                                                            xan_vc_eval_fn_call(fname, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(xan_st_ev_restore_list(er, s2, None), rid, out_k, None), acc))
-                                                                                                                                                        )
-                                                                                                                                                )(map_put(cenv, sym("result"), cons(rid, res_k)))
-                                                                                                                                        )((s2e if al_truthy(in_contract) else (xan_st_assume_range(s2e, rid, xan_fx_min(), xan_fx_max()) if al_eq(xan_unwrap_single_val(formal_ret_k), sym("int")) else (xan_st_assume_tuple_len(s2e, rid, res_k) if (al_truthy(ret_guarded) and al_truthy(xan_tuple_kind_p(res_k))) else s2e))))
-                                                                                                                                    )
-                                                                                                                            )(head(ar))
-                                                                                                                    )(xan_st_app(st1, ("fn:" + str(fname)), cons(sym("fn"), fname), aids, ret_k))))
-                                                                                                            )(xan_st_ev_restore(st1r, st_a))
+                                                                                                                                )(xan_st_app(st1, ("fn:" + str(fname)), cons(sym("fn"), fname), aids, ret_k))))
+                                                                                                                        )(xan_st_ev_restore(st1r, st_a))
+                                                                                                                    )
+                                                                                                            )(xan_vc_bind_call_env(pnames, aids, aks_2, pkinds, gs, {}))
                                                                                                         )
-                                                                                                )(xan_vc_bind_call_env(pnames, aids, aks, pkinds, gs, {}))
+                                                                                                )(head(c_ar), tail(c_ar))
                                                                                             )
                                                                                     )((
                                                                                             xan_utd_kind(res_k)
@@ -2713,7 +2758,7 @@ def xan_vc_check_ensures_on_brs(brs, ret_k, ens, base_env, genv, nm, vc_acc, cer
         eff_ret = xan_unwrap_single_val(ret_k)
         guarded_ret_p = al_bool((not al_truthy(xan_values_kind_p(ret_k))))
         return xan_let_ok(
-            (st_r(xan_vc_check_ret_value(rid, rk, ret_k, guarded_ret_p, st, str(nm))))(),
+            (c_rr(xan_t18_check_container_ret(rid, rk, ret_k, st, genv, str(nm))))(st_r(xan_vc_check_ret_value(rid, tail(c_rr), ret_k, guarded_ret_p, head(c_rr), str(nm)))),
             (xan_vc_check_ensures_on_brs(tail(brs), ret_k, ens, base_env, genv, nm, al_wrap((vc_acc + al_at(st_r, 6))), al_wrap((cert_acc + al_at(st_r, 7)))) if (ens is None) else (cons(
                 None,
                 ("Verification error in " + str(nm) + ": ensures is not supported on multi-value (values ...) return")

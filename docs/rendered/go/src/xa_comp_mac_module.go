@@ -2777,7 +2777,17 @@ func xaTaValidMetaP(m any) any {
 				xaProperListP(m),
 				func() any {
 					return alAnd(
-						(alEqual(xaListLen(m), 5) || (alEqual(xaListLen(m), 6) && alEq(nth(5, m), true))),
+						alOr(
+							alEqual(xaListLen(m), 5),
+							func() any {
+								return alAnd(
+									alEqual(xaListLen(m), 6),
+									func() any {
+										return alOr(alEq(nth(5, m), true), func() any { return xaRefMarkShapeP(nth(5, m)) })
+									},
+								)
+							},
+						),
 						func() any {
 							return alAnd(
 								symbolp(alHead(m)),
@@ -2850,7 +2860,7 @@ func xaTaSeedMetas(ifm any, sdmap any, tamap any) any {
 				panic("Type error: malformed __xa_type_meta record")
 			} else {
 				nm := stringDowncase(nth(1, m))
-				ent := func() any { if alEqual(xaListLen(m), 6) { return []any{nth(2, m), nth(3, m), nth(4, m), true} }; return []any{nth(2, m), nth(3, m), nth(4, m)} }()
+				ent := func() any { if alEqual(xaListLen(m), 6) { return []any{nth(2, m), nth(3, m), nth(4, m), nth(5, m)} }; return []any{nth(2, m), nth(3, m), nth(4, m)} }()
 				prev := xaAvlGet(nm, tamap)
 				if (!(xaSbHasP(nm, sdmap) == nil)) {
 					panic(alCat("Type error: type alias ", alCat(nm, " conflicts with struct/data definition")))
@@ -3876,7 +3886,7 @@ func xaExpandTypeAliasesIf(forms any, ifm any) any {
 // Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
 // after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 func xaExpandTypeAliasesLim(forms any, ifm any, nodelim any) any {
-	return xaTaExpandLimD(xaRefDesugar(forms), ifm, nodelim)
+	return xaTaExpandLimD(xaRefDesugarIf(forms, ifm), ifm, nodelim)
 }
 
 // Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
@@ -3897,22 +3907,23 @@ func xaTaExpandLimD(forms any, ifm any, nodelim any) any {
 	}
 }
 
-// Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
-// serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
-// expanding the name here would hand this unit the bare base type and silently drop the contract the
-// declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
-// named at the use site instead of compiling into an unchecked value.
+// Fails closed when a type alias seeded from ANOTHER compilation unit carries the legacy bare `t` refinement
+// marker in slot 5 of its `__xa_type_meta` record (an interface that names a refined alias without serializing
+// its predicate). A `(refine ...)` / `(ctr ...)` mark carries the predicate itself; the refinement pass seeded with
+// the same metas (`xa-ref-desugar-if`) has validated it and lowered every use, so expansion proceeds.
 func xaTaChkForeignRefined(low any, ent any) any {
-	if (pairp(ent) && alEqual(xaListLen(ent), 4) && (!(nth(3, ent) == nil))) {
+	if (pairp(ent) &&
+		alEqual(xaListLen(ent), 4) &&
+		(!(nth(3, ent) == nil)) &&
+		(xaRefMarkShapeP(nth(3, ent)) == nil)) {
 		panic(alCat("Type error: refined type alias ", alCat(low, " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")))
 	} else {
 		return true
 	}
 }
 
-// Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
-// sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
-// bare base type.
+// Appends to each `__xa_type_meta` whose alias name has a refinement mark in `names` (`xa-ref-export-marks`) that
+// mark as slot 5, so a sibling unit importing the alias keeps its predicate instead of reading the bare base type.
 func xaTaMarkRefinedMetas(metas any, names any, acc any) any {
 	if (metas == nil) {
 		return reverse(acc)
@@ -3926,8 +3937,8 @@ func xaTaMarkRefinedMetas(metas any, names any, acc any) any {
 					alTruthy(xaProperListP(m)) &&
 					alEqual(xaListLen(m), 5) &&
 					stringp(nth(1, m)) &&
-					(!(xaSbHasP(stringDowncase(nth(1, m)), names) == nil))) {
-					return xaAppendFast(m, []any{true})
+					(!(xaSbGetVal(stringDowncase(nth(1, m)), names) == nil))) {
+					return xaAppendFast(m, []any{xaSbGetVal(stringDowncase(nth(1, m)), names)})
 				} else {
 					return m
 				}
@@ -3940,8 +3951,8 @@ func xaTaMarkRefinedMetas(metas any, names any, acc any) any {
 // or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 func xaTaOwnMetas(forms0 any, ifm any) any {
 	return xaTaMarkRefinedMetas(
-		xaTaOwnMetasD(xaRefDesugar(forms0), ifm),
-		xaStrListToAvl(xaRefRefinedNames(forms0), nil),
+		xaTaOwnMetasD(xaRefDesugarIf(forms0, ifm), ifm),
+		xaRefExportMarks(forms0, ifm),
 		nil,
 	)
 }
@@ -3961,10 +3972,10 @@ func xaTaOwnMetasD(forms any, ifm any) any {
 
 // `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 // take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
-// each refined one carrying the marker that makes a sibling's use of it fail closed.
+// each refined one carrying its serialized refinement mark.
 func xaTaXifExpandIf(forms0 any, ifm any) any {
-	r := xaTaXifExpandD(xaRefDesugar(forms0), ifm)
-	return alCons(alHead(r), xaTaMarkRefinedMetas(alTail(r), xaStrListToAvl(xaRefRefinedNames(forms0), nil), nil))
+	r := xaTaXifExpandD(xaRefDesugarIf(forms0, ifm), ifm)
+	return alCons(alHead(r), xaTaMarkRefinedMetas(alTail(r), xaRefExportMarks(forms0, ifm), nil))
 }
 
 // Desugared worker of `xa-ta-xif-expand-if`.

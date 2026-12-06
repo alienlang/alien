@@ -2095,6 +2095,7 @@ fn xal_check_pure_regular_call(hd: Val, expr: Val, bnd: Val, rem: Val, ctx: Val,
         cons(None, xal_builtin_arity_problem(hd, tail(expr)))
     } else if (al_truthy(&(xal_pure_special_p(hd))) ||
         al_truthy(&(xal_pure_builtin_p(hd))) ||
+        al_truthy(&(xal_t18_contract_head_p(hd))) ||
         ((!allowed.is_none()) && allowed.contains_key(hd))) {
         if al_truthy(&(xal_proper_list_p(tail(expr)))) {
             xal_check_expr_pure_loop(xal_pure_push(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset)
@@ -3089,6 +3090,8 @@ fn xal_eff_args_pure_p(targs: Val, all_params: Val) -> Val {
 pub fn xal_type_expr_p_with_eff(expr: Val, tmap: Val, epset: Val, allow_bang: Val, in_arg: Val) -> Val {
     if al_truthy(&(xal_t14_ref_type_p(expr))) {
         xal_type_expr_p_with_eff(head(tail(expr)), tmap, epset, None, None)
+    } else if al_truthy(&(xal_t18_ctr_type_p(expr))) {
+        true
     } else if expr.is_none() {
         in_arg.is_none()
     } else if symbolp(expr) {

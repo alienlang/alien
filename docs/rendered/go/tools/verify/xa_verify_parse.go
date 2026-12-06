@@ -1389,6 +1389,8 @@ func xanPureBuiltinP(op any) any {
 		return true
 	case alSym("vec"):
 		return true
+	case alSym("vec-make"):
+		return true
 	case alSym("vec-ref"):
 		return true
 	case alSym("vec-set"):

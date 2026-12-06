@@ -1,0 +1,118 @@
+;; regress: modes=o1,noa64
+;; Wave-T18D container-element refinements live gate: the regress harness cannot pass `--check-contracts`, so this
+;; case drives `./build/alien` itself. Under `--check-contracts` every element of a `(list Port)`, `(vec Port)`,
+;; `(pvec Port)` or `(map K Port)` parameter (keys too), of a container alias, a nested or nullable container, an
+;; inline element spec, a refined-element return, struct field and record field is checked by the generated
+;; tail-recursive `__xa_ref_all_*` loops, and writes (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`) into a
+;; statically refined container check the written element, at -O1, -O2, GC64K and AArch64 alike.
+
+;; One program with one entry per case; `ok` runs every satisfying call.
+(def- t18d-src () -> str
+  (string-join
+    (list
+      "(type Port (i64 p (and (>= p 1) (<= p 65535))))"
+      "(type Ports (vec Port))"
+      "(struct Svc (name str) (ports (vec Port)))"
+      "(def l-len ((xs (list Port))) -> i64 (len xs))"
+      "(def v-len ((xs (vec Port))) -> i64 (len xs))"
+      "(def p-len ((xs (pvec Port))) -> i64 (pvec-len xs))"
+      "(def mv-len ((m (map str Port))) -> i64 (len (map-keys m)))"
+      "(def mk-len ((m (map Port str))) -> i64 (len (map-keys m)))"
+      "(def a-len ((xs Ports)) -> i64 (len xs))"
+      "(def n-len ((xs (vec (list Port)))) -> i64 (len xs))"
+      "(def o-len ((xs (? (list (? Port))))) -> i64 (if (null xs) 0 (len xs)))"
+      "(def i-len ((xs (list (i64 q (> q 10))))) -> i64 (len xs))"
+      "(def r-len ((c (record (:host str) (:ports (list Port))))) -> i64 (len (get c ':ports)))"
+      "(def mk ((n i64)) -> (list Port) (list 1 n))"
+      "(def w-vs ((xs (vec Port)) (v i64)) -> (vec i64) (vec-set xs 0 v))"
+      "(def w-put ((m (map str Port)) (v i64)) -> (map str i64) (put m \"a\" v))"
+      "(def w-mput ((m (map Port str)) (k i64)) -> (map i64 str) (map-put m k \"x\"))"
+      "(def w-pset ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-set xs 0 v))"
+      "(def w-push ((xs (pvec Port)) (v i64)) -> (pvec i64) (pvec-push xs v))"
+      "(def w-let ((v i64)) -> (vec i64) (let (((ys (vec Port)) (vec 1 2))) (vec-set ys 0 v)))"
+      "(def w-shadow ((xs (vec Port)) (v i64)) -> (vec i64) (let ((xs (vec 1 2))) (vec-set xs 0 v)))"
+      "(def pv1 ((n i64)) -> (pvec i64) (pvec-push (pvec-empty) n))"
+      "(def ok () -> (list any)"
+      "  (list (l-len (list 1 2)) (v-len (vec 3)) (p-len (pv1 4)) (mv-len (map \"a\" 5)) (mk-len (map 6 \"a\"))"
+      "    (a-len (vec 7)) (n-len (vec (list 8))) (o-len (list nil 9)) (i-len (list 11))"
+      "    (r-len (map ':host \"h\" ':ports (list 12))) (len (mk 13)) (len (svc-ports (make-svc \"s\" (vec 14))))"
+      "    (w-vs (vec 1) 15) (len (w-put (map) 16)) (len (w-mput (map) 17)) (pvec-len (w-pset (pv1 1) 18))"
+      "    (pvec-len (w-push (pv1 1) 19)) (w-let 20) (w-shadow (vec 1) 0)))"
+      "(def bad-list () -> any (l-len (list 1 0)))"
+      "(def bad-vec () -> any (v-len (vec 70000)))"
+      "(def bad-pvec () -> any (p-len (pv1 0)))"
+      "(def bad-mval () -> any (mv-len (map \"a\" 0)))"
+      "(def bad-mkey () -> any (mk-len (map 0 \"a\")))"
+      "(def bad-alias () -> any (a-len (vec -1)))"
+      "(def bad-nested () -> any (n-len (vec (list 1) (list 0))))"
+      "(def bad-opt () -> any (o-len (list nil 0)))"
+      "(def bad-inline () -> any (i-len (list 10)))"
+      "(def bad-rec () -> any (r-len (map ':host \"h\" ':ports (list 0))))"
+      "(def bad-ret () -> any (mk 0))"
+      "(def bad-field () -> any (make-svc \"s\" (vec 0)))"
+      "(def bad-vs () -> any (w-vs (vec 1) 0))"
+      "(def bad-put () -> any (w-put (map) 0))"
+      "(def bad-mput () -> any (w-mput (map) 0))"
+      "(def bad-pset () -> any (w-pset (pv1 1) 0))"
+      "(def bad-push () -> any (w-push (pv1 1) 0))"
+      "(def bad-let () -> any (w-let 0))")
+    "\n"))
+
+;; stdout plus stderr of one `./build/alien --file <path> <tier...> --run <fn>` build and run.
+(def- t18d-run ((path str) (extra (list str)) (fn str)) -> str (!io !fs !exec)
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--run" fn))) "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t18d-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when entry `fn` traps with contract message `msg` at this tier.
+(def- t18d-traps-p ((path str) (tier (list str)) (fn str) (msg str)) -> bool (!io !fs !exec)
+  (t18d-has (t18d-run path (append tier (list "--check-contracts")) fn) (cat "Contract violation: " msg)))
+
+;; True when every satisfying call runs at this tier.
+(def- t18d-ok-p ((path str) (tier (list str))) -> bool (!io !fs !exec)
+  (t18d-has (t18d-run path (append tier (list "--check-contracts")) "ok")
+    "(2 1 1 1 1 1 1 2 1 1 2 1 #(15) 1 1 1 2 #(20 2) #(0 2))"))
+
+;; True when `qemu-aarch64` is on the host.
+(def- t18d-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Every case at the primary tier.
+(def- t18d-tier-all ((path str) (tier (list str))) -> (list bool) (!io !fs !exec)
+  (list (t18d-traps-p path tier "bad-list" "requires in l-len") (t18d-traps-p path tier "bad-vec" "requires in v-len")
+    (t18d-traps-p path tier "bad-pvec" "requires in p-len") (t18d-traps-p path tier "bad-mval" "requires in mv-len")
+    (t18d-traps-p path tier "bad-mkey" "requires in mk-len") (t18d-traps-p path tier "bad-alias" "requires in a-len")
+    (t18d-traps-p path tier "bad-nested" "requires in n-len") (t18d-traps-p path tier "bad-opt" "requires in o-len")
+    (t18d-traps-p path tier "bad-inline" "requires in i-len") (t18d-traps-p path tier "bad-rec" "requires in r-len")
+    (t18d-traps-p path tier "bad-ret" "ensures in mk") (t18d-traps-p path tier "bad-field" "requires in make-svc")
+    (t18d-traps-p path tier "bad-vs" "vec-set element written into xs")
+    (t18d-traps-p path tier "bad-put" "put element written into m")
+    (t18d-traps-p path tier "bad-mput" "map-put element written into m")
+    (t18d-traps-p path tier "bad-pset" "pvec-set element written into xs")
+    (t18d-traps-p path tier "bad-push" "pvec-push element written into xs")
+    (t18d-traps-p path tier "bad-let" "vec-set element written into ys")
+    (t18d-ok-p path tier)))
+
+;; A representative parameter, return and write case at a secondary tier.
+(def- t18d-tier-some ((path str) (tier (list str))) -> (list bool) (!io !fs !exec)
+  (list (t18d-traps-p path tier "bad-list" "requires in l-len") (t18d-traps-p path tier "bad-ret" "ensures in mk")
+    (t18d-traps-p path tier "bad-vs" "vec-set element written into xs") (t18d-ok-p path tier)))
+
+;; Writes the program once and checks every case at -O1, a representative set at -O2, GC64K and AArch64 under
+;; qemu, and that an unchecked build lets the violating calls through.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((path (cat "/tmp/alien_t18d_ctr_live_" (cat (str (sys-time-ns)) ".aln")))
+         (_w (write-file path (t18d-src)))
+         (q (t18d-qemu-p))
+         (_sk (if q t (print "[SKIP] t18d_ctr_elem_live AArch64 tier: qemu-aarch64 not found")))
+         (res (append (t18d-tier-all path nil)
+                (append (t18d-tier-some path (list "-O2"))
+                  (append (t18d-tier-some path (list "--gc-size" "65536"))
+                    (append (if q (t18d-tier-some path (list "--target" "aarch64-linux" "-O2")) (list t t t t))
+                      (list (t18d-has (t18d-run path nil "bad-list") "2")
+                        (t18d-has (t18d-run path nil "bad-vs") "#(0)")))))))
+         (_rm (xa-try (lambda () (sys-unlink path)))))
+    res))

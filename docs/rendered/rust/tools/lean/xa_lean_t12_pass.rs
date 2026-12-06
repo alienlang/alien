@@ -154,11 +154,22 @@ fn xal_t12_forward_pass(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val>
             (xal_proper_list_len(f) == 3) &&
             symbolp(head(tail(f))) &&
             (!head(tail(f)).is_none()) &&
+            (!acc.contains_key(head(tail(f)))) &&
             symbolp(nth(2, f)) &&
             (!(nth(2, f)).is_none()) &&
-            acc.contains_key(nth(2, f)) &&
-            (!acc.contains_key(head(tail(f))))) {
+            acc.contains_key(nth(2, f))) {
             xal_t12_forward_pass(tail(forms), map_put(acc, head(tail(f)), acc.get(nth(2, f))))
+        } else if ((xal_t12_head_name(f) == "type") &&
+            (xal_proper_list_len(f) == 3) &&
+            symbolp(head(tail(f))) &&
+            (!head(tail(f)).is_none()) &&
+            (!acc.contains_key(head(tail(f)))) &&
+            pairp(nth(2, f)) &&
+            al_truthy(&(xal_proper_list_p(nth(2, f)))) &&
+            symbolp(head(nth(2, f))) &&
+            al_truthy(&(xal_t18_compound_ctr_head_p(xal_unbang_type_str(head(nth(2, f)))))) &&
+            al_truthy(&(xal_t18_has_ref_anywhere_p(nth(2, f), acc, None, 16)))) {
+            xal_t12_forward_pass(tail(forms), map_put(acc, head(tail(f)), cons(sym("ctr"), nth(2, f))))
         } else {
             xal_t12_forward_pass(tail(forms), acc)
         }
@@ -259,6 +270,13 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
         vec![None, serr]
     } else if ((!al.is_none()) && al_eq(head(al), sym("symset"))) {
         xal_t12_sym_subject(tail(al), subject)
+    } else if ((!al.is_none()) && al_eq(head(al), sym("ctr"))) {
+        let cr = xal_t18_rw_container(tail(al), subject, amap, tmap);
+        if al_eq(al_at(cr, 0), sym("none")) {
+            vec![sym("ok"), ty, None]
+        } else {
+            cr
+        }
     } else if (!al.is_none()) {
         let r = xal_t12_resolve_refine(tail(al), amap, tmap, map_put(HashMap::new(), ty, true), 32);
         if head(r).is_none() {
@@ -309,7 +327,12 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
     } else if (!(xal_t12_struct_invariant(ty, subject, srefs)).is_none()) {
         vec![sym("ok"), ty, xal_t12_struct_invariant(ty, subject, srefs)]
     } else {
-        vec![sym("ok"), ty, None]
+        let cr = xal_t18_rw_container(ty, subject, amap, tmap);
+        if al_eq(al_at(cr, 0), sym("none")) {
+            vec![sym("ok"), ty, None]
+        } else {
+            cr
+        }
     }
 }
 
@@ -371,6 +394,11 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
             b,
             vec![xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(tail(al))), b, None)]
         ]
+    } else if ((!al.is_none()) && al_eq(head(al), sym("ctr"))) {
+        vec![
+            None,
+            concat("Lean verify error: refined container ", ty.to_string(), " is only modelled at function parameter and return boundaries")
+        ]
     } else if (!al.is_none()) {
         let r = xal_t12_resolve_refine(tail(al), amap, tmap, map_put(HashMap::new(), ty, true), 32);
         if head(r).is_none() {
@@ -426,6 +454,8 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
             None,
             concat("Type error: refined field declares a binder but no predicate: ", format_sexp(ty))
         ]
+    } else if (!(xal_t18_check_field_ctr(ty, amap, tmap)).is_none()) {
+        vec![None, xal_t18_check_field_ctr(ty, amap, tmap)]
     } else {
         vec![sym("ok"), ty, None, None]
     }
@@ -1754,6 +1784,17 @@ fn xal_t12_pass_defuns(forms: Val, amap: HashMap<Val, Val>, tmap: Val, srefs: Ha
                 xal_t12_err(al_at(r, 1))
             } else {
                 xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(vec![sym("type"), head(tail(f)), xal_t14_ref_type(al_at(r, 1), al_at(r, 2), al_at(r, 3))], acc))
+            }
+        } else if ((xal_t12_head_name(f) == "type") &&
+            (xal_proper_list_len(f) == 3) &&
+            symbolp(head(tail(f))) &&
+            amap.contains_key(head(tail(f))) &&
+            al_eq(head(amap.get(head(tail(f)))), sym("ctr"))) {
+            let cr = xal_t18_rw_container(tail(amap.get(head(tail(f)))), sym("__xal_a"), amap, tmap);
+            if al_eq(al_at(cr, 0), sym("ok")) {
+                xal_t12_pass_defuns(tail(forms), amap, tmap, srefs, crefs, decls, lvsigs, cons(vec![sym("type"), head(tail(f)), al_at(cr, 1)], acc))
+            } else {
+                xal_t12_err(al_at(cr, 1))
             }
         } else if al_truthy(&(xal_t12_defun_form_p(f))) {
             let r = xal_t12_rw_defun(f, amap, tmap, srefs, crefs, decls, lvsigs);

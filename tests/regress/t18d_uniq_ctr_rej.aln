@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18D: a refined element type inside a unique `!vec` / `!map` fails closed: the generated all-elements check
+;; would read a linear value outside its single owner, so the predicate is refused rather than silently dropped.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def fill ((xs (!vec Port))) -> i64 (len xs))
+(def main () -> i64 0)

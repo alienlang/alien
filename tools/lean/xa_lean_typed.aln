@@ -135,6 +135,8 @@
                (cond
                  ((and (eq ihd 'not) (fx= ilen 1))
                   (xal-vt-add-nz-from-pred (car iargs) vt))
+                 ((and (eq ihd 'null) (fx= ilen 1) (symbolp (car iargs)))
+                  (xal-t18-vt-mark-nonnull vt (car iargs)))
                  ((eq ihd 'or)
                   (xal-vt-add-nz-from-not-or iargs vt))
                  ((and (or (eq ihd 'eq) (eq ihd 'equal)) (fx= ilen 2))
@@ -188,6 +190,8 @@
                           (t vt)))
                        ((or (eq hd 'eq) (eq hd 'equal))
                         (xal-t12-vt-narrow-sym-eq a b t vt))
+                       ((or (eq hd 'has) (eq hd 'map-has))
+                        (xal-t18-vt-mark-has vt a b))
                        (t vt))))
            (xal-vt-add-cmp-bounds hd a b is-fx vt1)))
         (t vt)))))
@@ -589,7 +593,8 @@
   (or (equal actual expected)
       (and (xal-utd-p actual) (equal (cdr actual) expected) (not (eq expected 'bool)))
       (and allow-tbool (eq actual 'tbool) (eq expected 'bool))
-      (xal-t12-symset-flow-ok-p (xal-strip-utd actual) expected)))
+      (xal-t12-symset-flow-ok-p (xal-strip-utd actual) expected)
+      (xal-t18-kind-flow-ok-p (xal-strip-utd actual) expected)))
 
 ;; Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
 ;; closed symbol unions; nil otherwise.
@@ -599,6 +604,7 @@
     ((and (xal-utd-p a) (equal (cdr a) b)) a)
     ((and (xal-utd-p b) (equal (cdr b) a)) b)
     ((and (xal-t12-symset-kind-p a) (xal-t12-symset-kind-p b)) (xal-t12-symset-join a b))
+    ((xal-t18-kind-flow-ok-p a b) a)
     (t nil)))
 
 ;; Are two operand kinds admissible for an int arithmetic op or comparison? Both validated ints, or exactly one
@@ -643,7 +649,7 @@
 ;; Lists operators and typed user functions guaranteed to return canonical runtime booleans (`t`/`nil`).
 (def xal-real-bool-head-p (hd tsigs)
   (or (and (not (null tsigs)) (has tsigs hd))
-      (not (null (member hd (list 'eq 'equal 'not 'null 'pairp 'and 'or 'if 'cond 'case 'match
+      (not (null (member hd (list 'eq 'equal 'not 'null 'pairp 'has 'map-has 'and 'or 'if 'cond 'case 'match
                                   'progn 'with-arena 'let 'par-let 'let* '->>
                                   '< '<= '> '>= '= 'fx< 'fx<= 'fx> 'fx>= 'fx=))))))
 
@@ -2455,6 +2461,9 @@
          ((xal-opt-kind-p (car r))
           (let ((em (cat "(" (cdr r) ").isNone")))
             (cons 'bool (if prop-ctx (cat em " = true") em))))
+         ((and (pairp (car r)) (eq (car (car r)) 'rlist))
+          (let ((em (cat "(" (cdr r) " = AVal.nil)")))
+            (cons 'bool (if prop-ctx em (cat "(decide " em ")")))))
          (t nil))))
     ((and (or (eq hd 'length) (eq hd 'len) (eq hd 'string-length) (eq hd 'vec-len)) (fx= len 1))
      (let ((r (xal-typed-expr (car args) vt tsigs tenv nil nil)))
@@ -2468,6 +2477,8 @@
          ((or (and (or (eq hd 'length) (eq hd 'len)) (xal-list-kind-p (car r)))
               (and (eq hd 'len) (xal-typed-vec-len-kind-p (car r))))
           (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
+         ((xal-t18-aval-kind-p (car r))
+          (xal-t18-expr-dispatch hd args len vt tsigs tenv prop-ctx expected-k nil))
          (t nil))))
     ((eq hd 'and)
      (cond
@@ -2563,10 +2574,10 @@
               (cons (car rbody) (xal-typed-let-star-emit pnames vstrs (cdr rbody))))
              (t
               (cons (car rbody) (xal-emit-par-let-temps pnames vstrs (cdr rbody) 0 nil))))))))
-    (t (xal-typed-expr-call hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+    (t (xal-typed-expr-call hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap))))
 
-;; Resolve a constructor, structure operation, or declared function signature.
-(def- xal-typed-expr-call (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+;; Resolve a constructor, structure operation, declared function signature, or Wave-T18 container/record op.
+(def- xal-typed-expr-call (hd args len vt tsigs tenv prop-ctx expected-k vmap sop smap dmap)
   (cond
     ((and (not (null vmap)) (has vmap hd))
      (xal-typed-expr-adt hd args len vt tsigs tenv expected-k vmap smap dmap))
@@ -2585,7 +2596,7 @@
              (cons rk (if (null astrs)
                         cname
                         (cat "(" cname " " (xal-join astrs " ") ")"))))))))
-    (t nil)))
+    (t (xal-t18-expr-dispatch hd args len vt tsigs tenv prop-ctx expected-k nil))))
 
 ;; Core native typed translator lowering scalars, structs, ADTs, typed vectors, and control flow to Lean terms.
 (def xal-typed-expr-core (expr vt tsigs tenv prop-ctx expected-k)
@@ -2593,9 +2604,12 @@
     ((numberp expr) (cons 'int (xal-lean-int expr)))
     ((eq expr t) (cons 'bool "true"))
     ((null expr)
-     (if (xal-opt-kind-p expected-k)
-       (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")"))
-       (cons 'bool "false")))
+     (cond
+       ((xal-opt-kind-p expected-k)
+        (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")")))
+       ((and (pairp expected-k) (eq (car expected-k) 'rlist))
+        (cons expected-k "AVal.nil"))
+       (t (cons 'bool "false"))))
     ((stringp expr) (cons 'str (xal-lean-bytes expr)))
     ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
     ((not (null (xal-t12-symlit-name expr)))

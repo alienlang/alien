@@ -1470,7 +1470,8 @@ xa_mac_top_needs_p(Forms) ->
                                 al_truthy(xa_mac_has_match_loop(al_nth(4, Sig))) orelse
                                 al_truthy(al_nth(2, Sig)) orelse
                                 al_truthy(xa_mac_params_need_p(al_nth(2, F))) orelse
-                                al_truthy(xa_mac_ret_needs_p(al_car(Sig), al_nth(1, Sig)))) of
+                                al_truthy(xa_mac_ret_needs_p(al_car(Sig), al_nth(1, Sig))) orelse
+                                al_truthy(xa_ref_needs_p([F]))) of
                                 true -> true;
                                 false -> xa_mac_top_needs_p(al_cdr(Forms))
                             end;

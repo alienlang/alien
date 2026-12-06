@@ -841,7 +841,9 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
         let hd = head(ty);
         let args = tail(ty);
         let s = xal_unbang_type_str(head(ty));
-        if (s == "?") {
+        if al_truthy(&(xal_t18_ctr_type_p(ty))) {
+            xal_t18_ctr_aval_pred(ty)
+        } else if (s == "?") {
             let ip = xal_aval_type_pred_fn(head(args), tenv);
             if ip.is_none() {
                 None
@@ -972,7 +974,14 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
         let hd = head(inner);
         let args = tail(inner);
         let s = xal_unbang_type_str(head(inner));
-        if (!xal_t12_symlit_name(inner).is_none()) {
+        if al_truthy(&(xal_t18_ctr_type_p(inner))) {
+            let p = xal_t18_ctr_aval_pred(inner);
+            if al_truthy(&(is_opt)) {
+                concat("(aGuardTy (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
+            } else {
+                concat("(aGuardTy (", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
+            }
+        } else if (!xal_t12_symlit_name(inner).is_none()) {
             let p = xal_aval_type_pred_fn(inner, tenv);
             if al_truthy(&(is_opt)) {
                 concat("(aGuardTy (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
@@ -1959,7 +1968,9 @@ fn xal_darec_all_params(darec: Val) -> Val {
 
 /// Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: Val) -> Val {
-    if al_truthy(&(xal_t14_ref_type_p(ty))) {
+    if al_truthy(&(xal_t18_ctr_type_p(ty))) {
+        xal_t18_ctr_kind(ty)
+    } else if al_truthy(&(xal_t14_ref_type_p(ty))) {
         al_or(
             xal_t14_ref_kind(ty, tp_env, smap, dmap),
             || xal_type_kind_in(head(tail(ty)), tp_env, smap, dmap, allow_aval)
@@ -1979,7 +1990,9 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
                 sk
             } else {
                 let s = xal_unbang_type_str(ty);
-                if (s == "i64-vec") {
+                if al_truthy(&(xal_t15_rec_sym_ok_p(s))) {
+                    vec![sym("rec"), s]
+                } else if (s == "i64-vec") {
                     sym("i64vec")
                 } else if (s == "f64-vec") {
                     sym("f64vec")
@@ -3262,10 +3275,11 @@ pub fn xal_vt_clear_nz(vt: Val, sym_2: Val) -> Val {
     } else {
         map_put(vt12, 13, xal_map_drop_vlen_sym_val(map_keys(m13), m13, sym_2, HashMap::new()))
     };
-    if vt13.contains_key(sym_2) {
-        map_del(vt13, sym_2)
+    let vt14 = xal_t18_vt_clear(vt13, sym_2);
+    if vt14.contains_key(sym_2) {
+        map_del(vt14, sym_2)
     } else {
-        vt13
+        vt14
     }
 }
 
@@ -3313,6 +3327,15 @@ pub fn xal_vec_base_sym(vexpr: Val, vt: Val) -> Val {
                     al_eq(hd, sym("u8-vec-set")) ||
                     al_eq(hd, sym("f32-vec-set"))) &&
                 (alen == 4)) ||
+            (al_eq(hd, sym("vec-set")) &&
+                (alen == 4) &&
+                al_truthy(&({
+                    let b = xal_vec_base_sym(nth(1, vexpr), vt);
+                    (
+                        (!b.is_none()) &&
+                        (pairp(al_map_get_or(vt, b, None)) && al_eq(head(al_map_get_or(vt, b, None)), sym("rvec")))
+                    )
+                }))) ||
             ((al_eq(hd, sym("i32-vec-add")) ||
                     al_eq(hd, sym("f32-vec-add")) ||
                     al_eq(hd, sym("f32-vec-scale"))) &&
