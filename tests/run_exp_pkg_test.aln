@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid] ...
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
@@ -9,6 +9,7 @@
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
+;;;   multigrid Pure geometric and algebraic solvers, Galerkin audits and wide-int validation.
 ;;;   sparse_direct Pure AMD/RCM/etree/counts, sparse Cholesky/LDL^T/LU, and Lanczos eigsh/svds oracles with pinned SHA-256 parity across all modes + AArch64, plus 52,000 hostile/wide-int trials at -O2, GC64K, and AArch64.
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
@@ -4575,6 +4576,40 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_nurbs 64,000 trials -O2 GC64K" "main" marker limits))
       (progn (print "[FAIL] exp_nurbs edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Runs the review suite with gradual callers so it can intentionally forge private records.
+(def- run-multigrid-review ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((suite "tests/exp_multigrid_review_test.aln") (marker "MULTIGRID_REVIEW_OK H1 H2 H3 H4 M1")
+         (flags (list "--caps" "none")) (qemu (sh/find-qemu-aarch64))
+         (native (run-modes repo-dir alien "exp.multigrid review regressions" suite flags marker (all-modes) tally)))
+    (if (null qemu) (progn (print "[SKIP] exp.multigrid review AArch64: qemu-aarch64 not found") native)
+      (let* ((bin (sh/path-join tmp-dir "multigrid_review_a64"))
+             (built (run-marker-check repo-dir "exp.multigrid review build AArch64 -O2"
+                      (list alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--lib-dir" "lib" "--file" suite "--bin" bin)
+                      nil nil native)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp.multigrid review AArch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil marker built)
+          built)))))
+
+;; Section multigrid: certified residuals, sparse Galerkin/SGS audits, and portable edge validation.
+(def- run-multigrid ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((flags (list "--strict-types" "--caps" "none"))
+        (marker "MULTIGRID_OK SHA256=3e4c6be5fad9b7fb6a7325cd8946b22ee7d0ee6f0aa020e25b677772bb8aa914")
+        (edge "MULTIGRID_EDGE_OK trials=52000"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir (list "multigrid_gmg" "multigrid_amg" "multigrid"))
+      (run-reject-check repo-dir alien tmp-dir "multigrid-opaque-limits.aln" "exp.multigrid raw limits constructor is private"
+        "(import exp.multigrid_gmg :as mg)\n(def main () (mg/make-multigridlimits 1 1 1))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "multigrid-opaque-hierarchy.aln" "exp.multigrid raw hierarchy constructor is private"
+        "(import exp.multigrid_amg :as mg)\n(def main () (mg/make-amghierarchy nil 0.0))\n" "not exported")
+      (run-modes repo-dir alien "exp.multigrid manufactured solutions and Galerkin audits"
+        "tests/exp_multigrid_test.aln" flags marker (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_multigrid" "tests/exp_multigrid_test.aln" marker)
+      (run-peak-live-modes repo-dir alien "exp.multigrid 52,000 malformed and wide-int trials"
+        "tests/exp_multigrid_edge_test.aln" flags edge 67108864 (list 'o2 'o2gc))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_multigrid_edge" "tests/exp_multigrid_edge_test.aln" edge)
+      (run-multigrid-review repo-dir alien tmp-dir))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -4582,7 +4617,8 @@
          (ctrl (if (or all-p (equal section "control")) (run-control repo-dir alien tmp-dir nurbs) nurbs))
          (gp (if (or all-p (equal section "gp_bo")) (run-gp-bo repo-dir alien tmp-dir ctrl) ctrl))
          (sde (if (or all-p (equal section "sparse_direct")) (run-sparse-direct repo-dir alien tmp-dir gp) gp))
-         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir sde) sde))
+         (mg (if (or all-p (equal section "multigrid")) (run-multigrid repo-dir alien tmp-dir sde) sde))
+         (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir mg) mg))
          (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir spice) spice))
          (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir bio) bio))
          (smt-t (if (or all-p (equal section "smt")) (run-smt repo-dir alien tmp-dir cp-t) cp-t))
@@ -5015,7 +5051,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "sparse_direct" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet"))
+        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -5087,7 +5123,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
