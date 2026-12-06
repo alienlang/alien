@@ -713,16 +713,60 @@
         ((not (and (dc/dsp-finite-p thr) (f64> thr 0.0) (f64< thr 1.0))) "dsp: threshold must be in (0, 1)")
         (t ""))))
 
-  ;; Pitch of the frame x[o .. o + span) (span = w + nt) with lags [lo, hi]: Hz, or 0.0 when no dip is found.
-  (def- yin-frame ((x f64-vec) (o i64) (w i64) (lo i64) (hi i64) (k i64) (sr f64) (thr f64)) -> f64
-    (let* ((nt (fx+ (fx+ hi k) 2))
-           (d (diff-fn x o w (f64-vec-make nt 0.0) 0 nt))
+  ;; Largest |x[i]| over [i, end), used to scale extreme-amplitude YIN frames without overflow or underflow.
+  (def- slice-max-abs ((x f64-vec) (i i64) (end i64) (m f64)) -> f64
+    (if (fx>= i end)
+      m
+      (let ((a (dc/dsp-fabs (f64-vec-ref x i))))
+        (slice-max-abs x (fx+ i 1) end (if (f64> a m) a m)))))
+
+  ;; Copies and scales x[o .. o + n) by sc into a fresh buffer.
+  (def- scale-slice ((x f64-vec) (o i64) (i i64) (n i64) (sc f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (scale-slice x o (fx+ i 1) n sc (f64-vec-set out i (f64* (f64-vec-ref x (fx+ o i)) sc)))))
+
+  ;; Sum of d[i .. end), used to verify every lag up to a YIN dip stayed finite without cumulative overflow.
+  (def- sum-d ((d f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (sum-d d (fx+ i 1) end (f64+ acc (f64-vec-ref d i)))))
+
+  ;; Converts a validated YIN dip tau into Hz via band-limited refinement when tau >= 3.
+  (def- yin-finish ((x f64-vec) (o i64) (w i64) (d f64-vec) (tau i64) (k i64) (sr f64)) -> f64
+    (cond
+      ((fx< tau 0) 0.0)
+      ((fx< tau 3) (f64/ sr (f64 tau)))
+      (t (let ((p (refine x o w d tau k))) (if (f64> p 0.0) (f64/ sr p) 0.0)))))
+
+  ;; Evaluates YIN on x[o .. o + w + nt); when allow-fallback is true (huge peak > 1e100), retries on a power-of-two
+  ;; scaled copy of the frame if unscaled lags overflow or miss a finite dip.
+  (def- yin-frame-core ((x f64-vec) (o i64) (w i64) (lo i64) (hi i64) (k i64) (nt i64) (sr f64) (thr f64)
+                        (pk f64) (allow-fallback bool)) -> f64
+    (let* ((d (diff-fn x o w (f64-vec-make nt 0.0) 0 nt))
            (c (cmnd d (f64-vec-make nt 1.0) 1 nt 0.0))
            (tau (dip c lo hi thr)))
-      (cond
-        ((fx< tau 0) 0.0)
-        ((fx< tau 3) (f64/ sr (f64 tau)))
-        (t (let ((p (refine x o w d tau k))) (if (f64> p 0.0) (f64/ sr p) 0.0))))))
+      (if allow-fallback
+        (let* ((span (fx+ w nt))
+               (need (let ((m (if (fx< tau 3) (fx+ tau 2) (fx+ tau 3)))) (if (fx< m nt) m nt)))
+               (use-end (if (fx< (fx+ w need) span) (fx+ o (fx+ w need)) (fx+ o span))))
+          (if (and (fx>= tau 0)
+                   (dc/dsp-finite-p (sum-d d 1 need 0.0))
+                   (or (fx< tau 3) (not (f64> (slice-max-abs x o use-end 0.0) 1.0e145))))
+            (yin-finish x o w d tau k sr)
+            (let ((sx (scale-slice x o 0 span (dc/dsp-pow2-norm pk) (f64-vec-make span 0.0))))
+              (yin-frame-core sx 0 w lo hi k nt sr thr 1.0 nil))))
+        (yin-finish x o w d tau k sr))))
+
+  ;; Pitch of the frame x[o .. o + span) (span = w + nt) with lags [lo, hi]: Hz, or 0.0 when no dip is found.
+  ;; Tiny frames (< 1e-100) scale up losslessly; huge frames (> 1e100) try unscaled lags first so an outlier in
+  ;; the lag tail never perturbs earlier lags, falling back to a power-of-two scaled copy on overflow or miss.
+  (def- yin-frame ((x f64-vec) (o i64) (w i64) (lo i64) (hi i64) (k i64) (sr f64) (thr f64)) -> f64
+    (let* ((nt (fx+ (fx+ hi k) 2))
+           (span (fx+ w nt))
+           (pk (slice-max-abs x o (fx+ o span) 0.0)))
+      (if (and (f64> pk 0.0) (f64< pk 1.0e-100))
+        (let ((sx (scale-slice x o 0 span (dc/dsp-pow2-norm pk) (f64-vec-make span 0.0))))
+          (yin-frame-core sx 0 w lo hi k nt sr thr 1.0 nil))
+        (yin-frame-core x o w lo hi k nt sr thr pk (f64> pk 1.0e100)))))
 
   ;; Half width (taps) of the fractional-delay interpolator used by the sub-sample refinement.
   (def- yin-k () -> i64 16)
