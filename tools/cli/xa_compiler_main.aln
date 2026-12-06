@@ -79,7 +79,8 @@
         (cons "xa-gcd-run" 7)
         (cons "xa-be-x64-stub-hoist" 4)
         (cons "xa-peephole-o2" 1)
-        (cons "xa-peep-op-modifies-reg-p" 2)))
+        (cons "xa-peep-op-modifies-reg-p" 2)
+        (cons "xa-qs-min-cells" 0)))
 
 ;; Find the entry named `name`, or nil when `--call` names a function outside the table.
 (def- xacm-find ((es (list any)) (name str)) -> any
@@ -306,6 +307,7 @@
     ((equal name "xa-be-x64-stub-hoist") (xa-be-x64-stub-hoist (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)))
     ((equal name "xa-peephole-o2") (xa-peephole-o2 (nth 0 xs)))
     ((equal name "xa-peep-op-modifies-reg-p") (xa-peep-op-modifies-reg-p (nth 0 xs) (nth 1 xs)))
+    ((equal name "xa-qs-min-cells") (xa-qs-min-cells))
     (t (error (cat "alien-compiler: no dispatch for " name)))))
 
 ;; C `main` of object-built compilers: dispatch `--call <fn>` with the packed ELF runtime's argument conventions.
