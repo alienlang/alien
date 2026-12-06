@@ -341,11 +341,53 @@ static void rt_gemm_epi_pool_task(void *ctx, int tid, int nthreads) {
     rt_gemm_epi_run_block_tiled(c, m0, m1, n0, n1);
 }
 
+/* Epilogue operands handed to a packed product's per-column-block hook. */
+typedef struct {
+    const float *bias;
+    const float *res;
+    float *c;
+    int64_t n;
+    RtGemmEpiAct act;
+} RtGemmEpiWpHook;
+
+/* RtWpEpiFn for GEMM_EPI: the same lane-wise tile pass the unpacked engine runs, on rows [0, m)
+ * and columns [c0, c1) just after the packed kernel stored them. */
+static void rt_gemm_epi_wp_hook(const void *ctx, int64_t m, int64_t c0, int64_t c1) {
+    const RtGemmEpiWpHook *h = (const RtGemmEpiWpHook *)ctx;
+    rt_gemm_epi_apply_tile(h->c, h->bias, h->res, h->n, 0, m, c0, c1, h->act);
+}
+
+/* Runs GEMM_EPI on b's CPU_WPACK pack when one is registered for this [N, K] weight and the
+ * product has the packed layout (A row-major, B^T): bf16 packs at every M (decode GEMV and
+ * prefill), f32 packs from 2 rows up (one f32 row keeps the column-sharded GEMV, as plain GEMM
+ * does in rt_wpack_gemm_try). The output then carries exactly the bits of the packed GEMM followed
+ * by the unfused add / act ops. Returns false with C untouched when no pack applies. */
+static bool rt_gemm_epi_wpack_try(RtState *st, const RtSlot *b, const float *ap,
+                                  const float *biasp, const float *resp, float *cp,
+                                  int64_t M, int64_t N, int64_t K,
+                                  bool trans_a, bool trans_b, RtGemmEpiAct act) {
+    if (trans_a || !trans_b || M <= 0 || N <= 0 || K <= 0) return false;
+    int fmt = 0;
+    const uint8_t *wp = rt_wpack_lookup(st, b, 0, N, K, NULL, &fmt);
+    if (!wp) return false;
+    RtGemmEpiWpHook h = { biasp, resp, cp, N, act };
+    if (fmt == RT_WPACK_BF16)
+        return rt_wp_bf16_gemm_epi(st, ap, wp, cp, M, N, K, rt_gemm_epi_wp_hook, &h);
+#if defined(__AVX512F__)
+    if (fmt == RT_WPACK_F32 && M > 1) {
+        rt_wp_f32_gemm_epi(st, ap, (const float *)(const void *)wp, cp, M, N, K, rt_gemm_epi_wp_hook, &h);
+        return true;
+    }
+#endif
+    return false;
+}
+
 /* Executes f32 GEMM + fused cache-hot epilogue:
  *   act != RT_EPI_RELU_BWD: C = act(A @ B (+ bias[j]) (+ res[i,j]))
  *   act == RT_EPI_RELU_BWD: C = where(res[i,j] <= 0.0f, 0.0f, A @ B)
  * Reuses rt_gemm_f32_tile / rt_gemv_f32_nrange and matches unfused GEMM -> add -> act
- * bit-for-bit across all shapes (M, N, K) and thread counts. */
+ * bit-for-bit across all shapes (M, N, K) and thread counts. A B weight registered with
+ * CPU_WPACK runs on its pack (rt_gemm_epi_wpack_try), matching the packed GEMM the same way. */
 static bool rt_op_gemm_epi(RtState *st, const char *act_str,
                            const RtSlot *a, const RtSlot *b,
                            const RtSlot *bias, const RtSlot *res,
@@ -391,6 +433,9 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
         rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, M, 0, N, act);
         return true;
     }
+
+    if (b->numel == kn && rt_gemm_epi_wpack_try(st, b, ap, biasp, resp, cp, M, N, K, trans_a, trans_b, act))
+        return true;
 
     RtGemmEpiPoolCtx gctx = {
         ap, bp, biasp, resp, cp, M, N, K, trans_a, trans_b, 0, act
