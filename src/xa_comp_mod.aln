@@ -1825,6 +1825,13 @@
          (pk (xa-pk3-u32 rex opc mrm 0)))
     (xa-xao-text-loop rem (+ pos 7) tbl (cons pk chs) defs (cons (cons (+ pos 3) lbl) rels))))
 
+;; Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
+(def xa-xao-text-movdqu-xrip (xmm lbl pos rem tbl chs defs rels)
+  (let ((sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
+    (if (not (xa-sb-has-p lbl tbl))
+      (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-ext xmm chs) defs (cons (cons (+ pos (- sz 4)) lbl) rels))
+      (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-raw xmm lbl pos tbl chs) defs rels))))
+
 ;; Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
 (def xa-xao-text-loop (insts pos tbl chs defs rels)
   (if (null insts)
@@ -1846,6 +1853,7 @@
          (xa-xao-text-ripop 139 (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
         ((equal op 17)
          (xa-xao-text-ripop 137 (nth 2 ins) (nth 1 ins) pos rem tbl chs defs rels))
+        ((equal op 180) (xa-xao-text-movdqu-xrip (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
         (t
          (let* ((sz (xa-inst-size ins pos))
                 (nchs (xa-enc-inst-raw ins pos tbl chs)))
