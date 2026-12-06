@@ -14,6 +14,7 @@
 ;;;    WAL, a first open that fails before its meta write leaves a database the next open formats, and a failed
 ;;;    io_uring_enter no longer leaves published SQEs that the next ring batch ran with stale buffers in place of its
 ;;;    own pages.
+;;; Cases 5-10 (round 94) and 11-12 (round 96: dual-meta fallback repair) are described at their definitions below.
 ;;; Round 94 (the R93 review of round 92):
 ;;; 5. A flipped top bit in byte 7 or 15 of a meta slot was read as a BigInt before any CRC check and pager-open
 ;;;    raised "Expected integer" with both fds and the flock leaked; it must use the other slot or fail closed.
@@ -208,7 +209,7 @@
     (r92-chk (cat "strace " mode " (" inj "): " out) (and (= (car r) 0) (>= (string-find out "r92 child ok" 0) 0)))))
 
 ;; Case 4 parent: builds the databases the children open, then reruns this compiled script under strace (and runs
-;; the round 94 strace sweeps of case 10).
+;; the strace sweeps of cases 10 and 11).
 (def- r92-strace ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((strace "/usr/bin/strace")
          (self (car (sys-argv)))
@@ -218,7 +219,7 @@
                                  ""))
                   1)))
     (if (not (= probe 0))
-      (progn (print "[SKIP] r92_pager_fault_test cases 4 and 10: strace not found or cannot trace") t)
+      (progn (print "[SKIP] r92_pager_fault_test cases 4, 10 and 11: strace not found or cannot trace") t)
       (let* ((dm (cat root "/cmeta"))
              (rcm (r92-make dm 64 5000))
              (dw (cat root "/cwal"))
@@ -229,8 +230,9 @@
                       (r92-run-child self "inject=pread64:error=EIO:when=3" "wal" dw)
                       (r92-run-child self "inject=fdatasync:error=EIO:when=1" "format" (cat root "/cfmt"))
                       (r92-run-child self "inject=io_uring_enter:error=EIO:when=1" "ring" (cat root "/cring"))))
-             (c10 (r94-strace self root)))
-        (and c4 c10)))))
+             (c10 (r94-strace self root))
+             (c11 (r96-strace self root)))
+        (and c4 c10 c11)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Round 94: cases 5-10
@@ -515,7 +517,202 @@
          (e (r94-saw-io "fmt-short" (r94-sweep self root "us" "inject=pread64:retval=0" 1 1 2 0 "1"))))
     (and a b c d e)))
 
-;; Runs every case in a private scratch directory (or a case 4 or case 10 child) and returns the process exit code.
+;; ---------------------------------------------------------------------------
+;; Round 96: cases 11 and 12 (dual-meta fallback recovery)
+;; ---------------------------------------------------------------------------
+
+;; Puts keys k..hi-1 with value 3k + 1 + d, committing every 1,000.
+(def- r96-put ((st !i64-vec) (k i64) (hi i64) (d i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    st
+    (let (((s1 !i64-vec) (pg/pager-put st k (fx+ (fx* k 3) (fx+ 1 d)))))
+      (r96-put (if (fx= (fxmod k 1000) 999) (pg/pager-commit s1) s1) (fx+ k 1) hi d))))
+
+;; Counts the keys of [k, hi) that are present (with value 3k + 1 + d, any value when d < 0) into the scan-n register.
+(def- r96-count ((st !i64-vec) (k i64) (hi i64) (d i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k hi)
+    (i64-vec-set st (pg/pager-ix-scan-n) n)
+    (let* (((s1 !i64-vec) (pg/pager-get st k))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1)
+                    (or (fx< d 0) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx+ (fx* k 3) (fx+ 1 d)))))))
+      (r96-count s1 (fx+ k 1) hi d (if ok (fx+ n 1) n)))))
+
+;; Builds a case 11 template in dir with one meta slot rotted, so every open recovers through the dual-meta
+;; fallback. Kind 3: keys 0..2,999 checkpointed, all updated (+5) and keys 0..9 deleted, checkpointed again and closed
+;; (empty WAL), then the newest slot rotted: recovery uses the older slot, whose LSN and row count are stale. Kind 4:
+;; 100 keys checkpointed, then 20,000 more committed to the WAL only (a 512-frame pool, so nothing is evicted and
+;; replay grows pager.db from 3 to 83 pages), crash-closed, then the older slot rotted. Returns 0 on success.
+(def- r96-build ((kind i64) (dir str)) -> i64 (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir (if (fx= kind 4) 512 64) 0))
+         ((s1 !i64-vec) (pg/pager-checkpoint (r96-put s0 0 (if (fx= kind 4) 100 3000) 0)))
+         ((s2 !i64-vec) (if (fx= kind 4)
+                          (pg/pager-commit (r96-put s1 100 20100 0))
+                          (pg/pager-checkpoint (r94-del (r96-put s1 0 3000 5) 0 10))))
+         (newest (i64-vec-ref s2 25))
+         (ev (i64-vec-ref s2 (pg/pager-ix-evicts)))
+         (e (pg/pager-crash-close s2))
+         (slot (if (fx= kind 4) (fx- 1 newest) newest))
+         (f (r94-flip (cat dir "/pager.db") (fx+ (fx* slot 4096) 200) 1)))
+    (if (and (fx= e 0) (fx= ev 0) (fx= f 1)) 0 1)))
+
+;; Case 11 and 12 child: one pager-open of dir with a pool of cap frames; prints its error code as "r94 e0=<code>.".
+(def- r96-child-open ((dir str) (cap i64)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (pg/pager-open dir cap 0))
+         (e0 (pg/pager-crash-close s0)))
+    (progn (print (cat "r94 e0=" (str e0) ".")) 0)))
+
+;; The two meta slots (the first 8,192 bytes) of the pager.db at path, or "" when it cannot be read.
+(def- r96-metas ((path str)) -> str (!fs !fs-ro)
+  (let* ((fd (fd-open path 0 0))
+         (s (if (fx>= fd 0) (fd-pread fd 8192 0) ""))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    s))
+
+;; Reopens a case 11 database of kind 3 or 4 without faults and checks its rows, then commits 500 updates (+99) to its
+;; highest keys, crash-closes and reopens it: "<open error> <rows register> <live keys> <deleted keys found>
+;; <crash-close error> <updates kept> <close error>", which r96-want gives for a correct recovery.
+(def- r96-verify ((dir str) (kind i64)) -> str (!fs !fs-ro !try)
+  (let* ((cap (if (fx= kind 4) 512 64))
+         (lo (if (fx= kind 4) 0 10))
+         (hi (if (fx= kind 4) 20100 3000))
+         ((s0 !i64-vec) (pg/pager-open dir cap 0))
+         (e0 (i64-vec-ref s0 (pg/pager-ix-err)))
+         (rows (i64-vec-ref s0 (pg/pager-ix-rows)))
+         ((s1 !i64-vec) (r96-count s0 lo hi (if (fx= kind 4) 0 5) 0))
+         (live (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         ((s2 !i64-vec) (r96-count s1 0 lo -1 0))
+         (dead (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (e2 (pg/pager-crash-close (pg/pager-commit (r96-put s2 (fx- hi 500) hi 99))))
+         ((s3 !i64-vec) (pg/pager-open dir cap 0))
+         ((s4 !i64-vec) (r96-count s3 (fx- hi 500) hi 99 0))
+         (kept (i64-vec-ref s4 (pg/pager-ix-scan-n)))
+         (e4 (pg/pager-close s4)))
+    (cat (str e0) " " (str rows) " " (str live) " " (str dead) " " (str e2) " " (str kept) " " (str e4))))
+
+;; What r96-verify returns for a database of kind 3 (2,990 live rows) or kind 4 (20,100) that recovered correctly.
+(def- r96-want ((kind i64)) -> str (if (fx= kind 4) "0 20100 20100 0 0 500 0" "0 2990 2990 0 0 500 0"))
+
+;; One case 11 point: a fresh copy dir of template tmpl (kind 3 or 4) is opened in a strace child under injection
+;; inj. It holds when the child's error code is one of the digits in allowed, a failed open wrote no meta slot and
+;; left the WAL as it was (it may have written replayed pages), and r96-verify then gives r96-want. Returns the
+;; child's error code when every check holds, else -1.
+(def- r96-fault ((self str) (inj str) (tmpl str) (dir str) (kind i64) (allowed str)) -> i64
+  (!io !fs !fs-ro !try !exec)
+  (let* ((cp (sh/copy-tree tmpl dir))
+         (db (cat dir "/pager.db"))
+         (m0 (r96-metas db))
+         (w0 (r92-size (cat dir "/pager.wal")))
+         (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" inj self "--r96-open" dir
+                            (if (fx= kind 4) "512" "64"))
+                      ""))
+         (out (cat (nth 1 r) (nth 2 r)))
+         (e0 (r94-child-code out 0))
+         (same (and (fx= (len m0) 8192) (equal m0 (r96-metas db)) (fx= w0 (r92-size (cat dir "/pager.wal")))))
+         (v (r96-verify dir kind))
+         (ok (r92-chk (cat "fallback strace kind " (str kind) " " inj ": child error " (str e0) " (allowed " allowed
+                           "), metas and WAL " (if same "kept" "changed") ", reopen " v " (want " (r96-want kind) ")"
+                           (if (fx< e0 0) (cat ": " out) ""))
+                      (and cp (fx>= e0 0) (>= (string-find allowed (str e0) 0) 0) (or (fx= e0 0) same)
+                           (equal v (r96-want kind))))))
+    (if ok e0 -1)))
+
+;; Runs r96-fault for each injection spec of injs, each on its own copy of tmpl (dirs <tag>i, <tag>i+1, ...): the
+;; bitmask of the children's error codes (bit 2^code), plus 2^20 when any point failed a check.
+(def- r96-points ((self str) (root str) (tag str) (tmpl str) (kind i64) (injs (list str)) (i i64)) -> i64
+  (!io !fs !fs-ro !try !exec)
+  (if (null injs)
+    0
+    (let* ((e (r96-fault self (car injs) tmpl (cat root "/" tag (str i)) kind "014"))
+           (rest (r96-points self root tag tmpl kind (cdr injs) (fx+ i 1))))
+      (fxor rest (if (fx< e 0) 1048576 (fxshl 1 e))))))
+
+;; An EIO and a zero-byte short read for each of the pread64 calls whose strace call numbers are ks, onto acc.
+(def- r96-injs ((ks (list i64)) (acc (list str))) -> (list str)
+  (if (null ks)
+    acc
+    (r96-injs (cdr ks) (cons (cat "inject=pread64:error=EIO:when=" (str (car ks)))
+                             (cons (cat "inject=pread64:retval=0:when=" (str (car ks))) acc)))))
+
+;; The integers k..n, onto acc.
+(def- r96-range ((k i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> k n) acc (r96-range k (fx- n 1) (cons n acc))))
+
+;; Occurrences of pat in s starting in [i, end), plus n.
+(def- r96-occ ((s str) (pat str) (i i64) (end i64) (n i64)) -> i64
+  (let ((j (string-find s pat i)))
+    (if (or (fx< j 0) (fx>= j end)) n (r96-occ s pat (fx+ j 1) end (fx+ n 1)))))
+
+;; Traces the pread64 calls of one fault-free child open of a fresh copy dir of tmpl: (strace call number of the
+;; first 64-page fallback scan read at page 2, or -1 . number of pread64 calls).
+(def- r96-preads ((self str) (tmpl str) (dir str) (cap str)) -> (pair i64 i64) (!fs !fs-ro !exec)
+  (let* ((cp (sh/copy-tree tmpl dir))
+         (path (cat dir ".trace"))
+         (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-s" "0" "-e" "trace=pread64" "-o" path self "--r96-open" dir
+                            cap)
+                      ""))
+         (fd (fd-open path 0 0))
+         (tr (if (and cp (fx>= fd 0)) (fd-pread fd (fd-size fd) 0) ""))
+         (_c (if (fx>= fd 0) (fd-close fd) 0))
+         (j (string-find tr ", 262144, 8192)" 0)))
+    (cons (if (fx< j 0) -1 (r96-occ tr "pread64(" 0 j 0)) (r96-occ tr "pread64(" 0 (len tr) 0))))
+
+;; Case 11: every pread64 of a stale-meta fallback open (kind 3), and the fallback scan and leaf-chain reads of an open
+;; whose replay grows pager.db past 64 pages (kind 4), fail with EIO or come up short in turn (for kind 4 also every
+;; read from the first or second scan read on). Each open recovers fully, or fails having written no meta slot and
+;; kept the WAL, and the next open is exact (rows, and an LSN floor that lets later commits survive a crash).
+(def- r96-strace ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((t3 (cat root "/t3"))
+         (t4 (cat root "/t4"))
+         (b3 (r96-build 3 t3))
+         (b4 (r96-build 4 t4))
+         (p3 (r96-preads self t3 (cat root "/x3") "64"))
+         (p4 (r96-preads self t4 (cat root "/x4") "512"))
+         (k1 (car p4))
+         (n4 (cdr p4))
+         (ok (r92-chk (cat "fallback strace: setup " (str b3) " " (str b4) ", pread64 calls " (str p3) " " (str p4))
+                      (and (fx= b3 0) (fx= b4 0) (fx>= (cdr p3) 4) (fx> k1 0) (fx>= n4 (fx+ k1 66)))))
+         (m3 (if ok (r96-points self root "f3-" t3 3 (r96-injs (r96-range 1 (cdr p3) nil) nil) 0) 1048576))
+         (ks (list k1 (fx+ k1 1) (fx+ k1 2) (fx+ k1 3) (fx/ (fx+ k1 n4) 2) n4))
+         (i4 (cons (cat "inject=pread64:retval=0:when=" (str (fx+ k1 1)) "+")
+                   (cons (cat "inject=pread64:error=EIO:when=" (str k1) "+") (r96-injs ks nil))))
+         (m4 (if ok (r96-points self root "f4-" t4 4 i4 0) 1048576))
+         (_p (print (cat "  fallback strace: kind 3 " (str (cdr p3)) " pread64 calls, kind 4 first scan read " (str k1)
+                         " of " (str n4) ", code masks " (str m3) " " (str m4)))))
+    (and ok (r94-saw-io "fallback-stale" m3) (r94-saw-io "fallback-grow" m4))))
+
+;; Rewrites meta slot slot of the pager.db at db with page count np and a fresh CRC32C (a crafted but valid slot);
+;; returns the bytes written (4,096).
+(def- r96-forge-np ((db str) (slot i64) (np i64)) -> i64 (!fs !fs-ro)
+  (let* ((fd (fd-open db 2 0))
+         (m (if (fx>= fd 0) (fd-pread fd 4096 (fx* slot 4096)) ""))
+         (p (if (fx= (len m) 4096) (cat (sub m 0 32) (bytes-u64 np) (sub m 40 4096)) ""))
+         (rc (if (fx= (len p) 4096)
+               (fd-pwrite fd (bytes-patch-u32 p 56 (crc32c-str (crc32c-str 0 p 0 56) p 64 4032)) (fx* slot 4096))
+               -1))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    rc))
+
+;; Case 12: a CRC-valid newest meta slot claiming 2^40 pages (the most a meta slot may hold) over a 3-page database,
+;; with the other slot rotted, opens at once in a child under a 60-second timeout: the fallback scan stops at the
+;; file's last page instead of reading past it 64 pages at a time for hours.
+(def- r96-huge-np ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((self (car (sys-argv)))
+         (dir (cat root "/hnp"))
+         (db (cat dir "/pager.db"))
+         (slot (r94-make-ckpt dir 100))
+         (f1 (if (fx>= slot 0) (r96-forge-np db slot 1099511627776) -1))
+         (f2 (r94-flip db (fx+ (fx* (fx- 1 slot) 4096) 200) 1)))
+    (if (or (null (sys-stat "/usr/bin/timeout")) (null (sys-stat self)))
+      (progn (print "[SKIP] r92_pager_fault_test case 12: /usr/bin/timeout not found") t)
+      (let* ((r (sys-exec (list "/usr/bin/timeout" "60" self "--r96-open" dir "64") ""))
+             (e0 (r94-child-code (cat (nth 1 r) (nth 2 r)) 0))
+             (o (if (= (car r) 0) (r92-open-count dir 64 100) (cons -1 -1))))
+        (and (r92-chk "huge-np: setup" (and (fx>= slot 0) (fx= f1 4096) (fx= f2 1)))
+             (r92-chk (cat "huge-np: the open finishes (exit " (str (car r)) ", error " (str e0) ") with every row "
+                           (str o))
+                      (and (= (car r) 0) (fx= e0 0) (fx= (car o) 0) (fx= (cdr o) 100))))))))
+
+;; Runs every case in a private scratch directory (or a case 4, 10, 11 or 12 child) and returns the process exit code.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((args (cdr (sys-argv))))
     (cond
@@ -523,6 +720,8 @@
       ((and (not (null args)) (equal (car args) "--r92-child") (fx>= (len args) 3))
        (r92-child (nth 1 args) (nth 2 args)))
       ((and (not (null args)) (equal (car args) "--r94-open") (fx>= (len args) 2)) (r94-child-open (nth 1 args)))
+      ((and (not (null args)) (equal (car args) "--r96-open") (fx>= (len args) 3))
+       (r96-child-open (nth 1 args) (int (nth 2 args))))
       (t
        (let ((ok (sh/with-temp-dir "alien_r92_pager"
                    (lambda ((root str)) -> bool
@@ -534,10 +733,11 @@
                             (c7 (r94-wal root))
                             (c8 (r94-flush-stop root))
                             (c9 (r94-unformatted-lsn root))
+                            (c12 (r96-huge-np root))
                             (c4 (r92-strace root)))
-                       (and c1 c2 c3 c4 c5 c6 c7 c8 c9))))))
+                       (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c12))))))
          (if ok
            (progn (print (cat "[PASS] r92_pager_fault_test: read errors fence, interrupted format, meta rot, strace "
-                              "faults, BigInt words, flush stop, statx and short reads"))
+                              "faults, BigInt words, flush stop, statx and short reads, dual-meta fallback repair"))
                   0)
            (progn (print "[FAIL] r92_pager_fault_test") 1)))))))
