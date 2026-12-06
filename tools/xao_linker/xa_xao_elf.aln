@@ -1044,8 +1044,7 @@
       (bytes-u64 memsz)
       (bytes-u64 palign))))
 
-;; Register packed definitions into the symbol map, preserving wire order and offset diagnostics; a COMDAT template
-;; instance keeps its first definition (`xal-check-dup-syms` already verified every duplicate agrees).
+;; Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 (def xal-reg-defs-loop ((defs-bin str) (pos i64) (n i64) (base-va i64) (sec-len i64) (obj-id str) (kind str) (sym-va xal-IntMap)) -> vec
   (cond
     ((fx>= pos n) (vec sym-va nil))
@@ -1060,8 +1059,7 @@
          (let ((sym (sub defs-bin s0 s1)))
            (if (fx> def-off sec-len)
              (vec nil (bytes-concat (list "Object " obj-id ": " kind " " sym " offset " (str def-off) " out of range")))
-             (xal-reg-defs-loop defs-bin s1 n base-va sec-len obj-id kind
-               (if (and (xal-comdat-sym-p sym) (has sym-va sym)) sym-va (put sym-va sym (fx+ base-va def-off)))))))))))
+             (xal-reg-defs-loop defs-bin s1 n base-va sec-len obj-id kind (put sym-va sym (fx+ base-va def-off))))))))))
 
 ;; Register a section's packed global definitions into the global symbol-to-VA map.
 (def xal-reg-defs ((defs-bin str) (base-va i64) (sec-len i64) (meta vec) (sym-va xal-IntMap))
@@ -1593,8 +1591,7 @@
         t
         (xal-has-xclo-sym (cdr syms))))))
 
-;;; Scan xclo-defs-bin in forward object order (last-defun-wins, except first-wins for a COMDAT template instance),
-;;; inserting ONLY syms needed in need-map!
+;;; Scan xclo-defs-bin in forward object order (last-defun-wins), inserting ONLY syms needed in need-map!
 (def xal-scan-xclo-defs-loop ((xbin str) (pos i64) (n i64) (cva i64) (cdata-len i64) (need-map xal-StrSet) (sym-va xal-IntMap)) -> xal-IntMap
   (if (fx>= pos n)
     sym-va
@@ -1606,7 +1603,7 @@
       (cond
         ((or (fx< off 0) (fx> (fx+ off 16) cdata-len))
          (error "xclo def offset out of range"))
-        ((and (get need-map sym) (not (and (xal-comdat-sym-p sym) (has sym-va sym))))
+        ((get need-map sym)
          (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map (put sym-va sym (fx+ cva off))))
         (t (xal-scan-xclo-defs-loop xbin s1 n cva cdata-len need-map sym-va))))))
 
@@ -2281,12 +2278,10 @@
       (t nil))))
 
 ;; Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
-(def xal-check-one-uniq ((kind sym) (fn str) (oi i64) (obj-uchk xal-IntMap) (all-uexp xal-OwnerMaskMap) (own-uexp xal-IntMap))
+(def xal-check-one-uniq ((kind sym) (fn str) (oi i64) (obj-uchk xal-IntMap) (all-uexp xal-OwnerMaskMap))
   (let ((exp (get all-uexp fn)))
     (cond
       ((null exp) nil)
-      ;; A COMDAT template instance this object defines itself (every definer exports the same mask).
-      ((and (fx>= (string-find fn "__xat_" 0) 0) (has own-uexp fn) (not (eq kind 'clo))) nil)
       ((eq kind 'clo)
        (cat "Link error: !unique function " fn " cannot escape as closure across .xao2"))
       ((not (fx= (car exp) oi))
@@ -2298,21 +2293,21 @@
       (t nil))))
 
 ;; Enforce that no !unique function escapes as a cross-unit closure and that every cross-unit caller matches UNIQ_EXPORT.
-(def xal-check-obj-uniq-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj-uchk xal-IntMap) (all-uexp xal-OwnerMaskMap) (own-uexp xal-IntMap))
+(def xal-check-obj-uniq-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj-uchk xal-IntMap) (all-uexp xal-OwnerMaskMap))
   (if (fx>= pos n)
     nil
     (bind (sym npos) (xal-read-str-at rbin pos)
       (let ((parsed (xal-parse-rel-sym sym)))
         (if (null parsed)
-          (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp own-uexp)
+          (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp)
           (let* ((kind (at parsed 0))
                  (raw (at parsed 1))
                  (alt (at parsed 2))
-                 (e1 (xal-check-one-uniq kind raw oi obj-uchk all-uexp own-uexp)))
+                 (e1 (xal-check-one-uniq kind raw oi obj-uchk all-uexp)))
             (if e1
               e1
-              (let ((e2 (if alt (xal-check-one-uniq kind alt oi obj-uchk all-uexp own-uexp) nil)))
-                (if e2 e2 (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp own-uexp))))))))))
+              (let ((e2 (if alt (xal-check-one-uniq kind alt oi obj-uchk all-uexp) nil)))
+                (if e2 e2 (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp))))))))))
 
 ;; Verify !unique contract consistency for every object's external relocations.
 (def xal-verify-uniq-links-loop ((iobjs (list xal-IdxObjPair)) (all-uexp xal-OwnerMaskMap))
@@ -2326,7 +2321,7 @@
       (if (fx= rlen 0)
         (xal-verify-uniq-links-loop (cdr iobjs) all-uexp)
         (let* ((obj-uchk (xal-unpack-u64-map (at obj 17)))
-               (err (xal-check-obj-uniq-rels rbin 0 rlen oi obj-uchk all-uexp (xal-unpack-u64-map (at obj 16)))))
+               (err (xal-check-obj-uniq-rels rbin 0 rlen oi obj-uchk all-uexp)))
           (if err err (xal-verify-uniq-links-loop (cdr iobjs) all-uexp)))))))
 
 ;; Run cross-unit !unique contract and non-escaping closure verification across all linked XaoObjects.
@@ -2359,16 +2354,13 @@
 ;; direct call (the callee flags any escape of it), so it needs neither EFF_ESCAPE nor !dyn, exactly as in a
 ;; whole-program build. An effectful closure taken without a CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted
 ;; escape and fails closed.
-(def xal-check-one-cap ((kind sym) (fn str) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap) (own-cexp xal-IntMap))
+(def xal-check-one-cap ((kind sym) (fn str) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap))
   (let ((exp (get all-cexp fn))
         (raw (get obj-cchk fn)))
     (cond
       ((and (not (null raw)) (not (xal-cchk-mask-valid-p raw)))
        (cat "Link error: invalid CAP_CHECKED mask for " fn))
       ((or (null exp) (fx= (car exp) oi)) nil)
-      ;; A COMDAT template instance this object defines itself is its own symbol, whichever definer the map kept
-      ;; (`xal-check-dup-syms` verified every definer exports the same mask).
-      ((and (fx>= (string-find fn "__xat_" 0) 0) (has own-cexp fn)) nil)
       (t
        (let ((cmask (cdr exp))
              (got (if (null raw) nil (fxand raw 65535))))
@@ -2379,21 +2371,21 @@
            (t (cat "Link error: cross-unit capability mismatch for " fn))))))))
 
 ;; Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
-(def xal-check-obj-cap-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap) (own-cexp xal-IntMap))
+(def xal-check-obj-cap-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj-ee bool) (obj-cchk xal-IntMap) (all-cexp xal-OwnerMaskMap))
   (if (fx>= pos n)
     nil
     (bind (sym npos) (xal-read-str-at rbin pos)
       (let ((parsed (xal-parse-rel-sym sym)))
         (if (null parsed)
-          (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp own-cexp)
+          (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp)
           (let* ((kind (at parsed 0))
                  (raw (at parsed 1))
                  (alt (at parsed 2))
-                 (e1 (xal-check-one-cap kind raw oi obj-ee obj-cchk all-cexp own-cexp)))
+                 (e1 (xal-check-one-cap kind raw oi obj-ee obj-cchk all-cexp)))
             (if e1
               e1
-              (let ((e2 (if alt (xal-check-one-cap kind alt oi obj-ee obj-cchk all-cexp own-cexp) nil)))
-                (if e2 e2 (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp own-cexp))))))))))
+              (let ((e2 (if alt (xal-check-one-cap kind alt oi obj-ee obj-cchk all-cexp) nil)))
+                (if e2 e2 (xal-check-obj-cap-rels rbin npos n oi obj-ee obj-cchk all-cexp))))))))))
 
 ;; Verify capability contract consistency for every object's external relocations.
 (def xal-verify-cap-links-loop ((iobjs (list xal-IdxObjPair)) (all-cexp xal-OwnerMaskMap))
@@ -2408,7 +2400,7 @@
         (xal-verify-cap-links-loop (cdr iobjs) all-cexp)
         (let* ((obj-ee (at obj 20))
                (obj-cchk (xal-unpack-u64-map (at obj 19)))
-               (err (xal-check-obj-cap-rels rbin 0 rlen oi obj-ee obj-cchk all-cexp (xal-unpack-u64-map (at obj 18)))))
+               (err (xal-check-obj-cap-rels rbin 0 rlen oi obj-ee obj-cchk all-cexp)))
           (if err err (xal-verify-cap-links-loop (cdr iobjs) all-cexp)))))))
 
 ;; Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures.
@@ -2438,7 +2430,7 @@
      (xal-let-chain (values nil)
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))
           (iobjs (xal-idx-list objs 0 nil))
-          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-cap-links iobjs)))
+          (fail-if (or (xal-verify-uniq-links iobjs) (xal-verify-cap-links iobjs)))
           ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT
           (tlay (xal-p1-layout-text iobjs is-a64 veneer-thresh))
           (fail-if (at tlay 12))

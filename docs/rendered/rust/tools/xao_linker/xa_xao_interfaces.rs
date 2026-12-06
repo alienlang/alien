@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 47 effectful]
 // effects: sys-exec=5, spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1807,8 +1807,7 @@ pub fn xal_xif_impl_methods_p(ms: Val) -> bool {
     }
 }
 
-/// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, __xa_mod_meta,
-/// Wave-T9C trait/impl, or Wave-T14 __xa_tgen_meta (`xal-tgen-valid-p`) / __xa_tgen_none / __xa_tgen_retry form.
+/// Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
 /// A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 /// 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
 /// reaching the compiler's own interface validation.
@@ -2008,24 +2007,6 @@ pub fn xal_xif_valid_meta_p(m: String) -> bool {
                                                     } else {
                                                         None
                                                     }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else if (h == "__xa_tgen_meta") {
-                                        (if al_truthy(&(string_eq_at(m, 0, "(__xa_tgen_meta "))) { xal_tgen_valid_p(f) } else { None })
-                                    } else if (h == "__xa_tgen_retry") {
-                                        ((m == "(__xa_tgen_retry)") && (xal_list_len(f) == 1))
-                                    } else if (h == "__xa_tgen_none") {
-                                        if al_truthy(&(string_eq_at(m, 0, "(__xa_tgen_none "))) {
-                                            if (xal_list_len(f) == 3) {
-                                                if al_truthy(&(xal_tgen_name_p(nth(1, f)))) {
-                                                    (stringp(nth(2, f)) && ((nth(2, f)).len() > 0))
                                                 } else {
                                                     None
                                                 }
@@ -3140,10 +3121,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
             if al_truthy(&(rec)) {
                 al_or(
                     xal_xif_sd_needs_refine_p(idx, rec, ictx),
-                    || al_or(
-                        (if al_truthy(&(has_iface)) { ((al_at(sum_2, 6)).len() > 0) } else { None }),
-                        || xal_xif_tgen_retry_p(al_at(rec, 1))
-                    )
+                    || (if al_truthy(&(has_iface)) { ((al_at(sum_2, 6)).len() > 0) } else { None })
                 )
             } else {
                 None
@@ -3190,18 +3168,6 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
                 ), cons(cons(idx, cons(sym("miss"), xp)), plan))
             }
         }
-    }
-}
-
-/// Whether a unit's interface carries the Wave-T14 `(__xa_tgen_retry)` marker: its templates could not expand without
-/// sibling metas, so its interface is re-derived with them like any other sibling-dependent unit.
-pub fn xal_xif_tgen_retry_p(metas: XalStrlist) -> bool {
-    if metas.is_none() {
-        None
-    } else if al_truthy(&(string_eq_at(head(metas), 0, "(__xa_tgen_retry"))) {
-        true
-    } else {
-        xal_xif_tgen_retry_p(tail(metas))
     }
 }
 
@@ -3342,9 +3308,6 @@ pub fn xal_xif_meta_dup_key(m: String) -> Val {
         let nm = xal_xif_meta_name(m);
         if nm.is_none() {
             None
-        } else if (al_truthy(&(string_eq_at(m, 0, "(__xa_tgen_meta"))) ||
-            al_truthy(&(string_eq_at(m, 0, "(__xa_tgen_none")))) {
-            cons("tgen", nm)
         } else {
             cons((if al_truthy(&(string_eq_at(m, 0, "(__xa_mod_meta"))) { "mod" } else { "typ" }), nm)
         }
@@ -3357,8 +3320,6 @@ pub fn xal_xif_dup_kind_msg(kind: String) -> String {
         "Link error: duplicate module "
     } else if (kind == "impl") {
         "Link error: duplicate impl of trait "
-    } else if (kind == "tgen") {
-        "Link error: duplicate constrained generic template "
     } else {
         "Link error: duplicate struct/data type "
     }
@@ -4009,13 +3970,11 @@ pub fn xal_xif_meta_items(idxs: XalIntlist, imap: XalIdxvecmap, acc: XalStrlist)
     }
 }
 
-/// Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base
-/// reservations and the Wave-T14 __xa_tgen_retry marker.
+/// Wrap each public raw metadata S-expression from one sibling unit in an '(xif-meta ...)' form, skipping linker-only private __xa_data_base reservations.
 pub fn xal_xif_meta_items_one(metas: XalStrlist, acc: XalStrlist) -> XalStrlist {
     if metas.is_none() {
         acc
-    } else if (al_truthy(&(string_eq_at(head(metas), 0, "(__xa_data_base"))) ||
-        al_truthy(&(string_eq_at(head(metas), 0, "(__xa_tgen_retry")))) {
+    } else if al_truthy(&(string_eq_at(head(metas), 0, "(__xa_data_base"))) {
         xal_xif_meta_items_one(tail(metas), acc)
     } else {
         xal_xif_meta_items_one(tail(metas), cons(concat("(xif-meta ", head(metas), ")\n"), acc))
@@ -4231,9 +4190,8 @@ pub fn xal_xif_names_bin(names: XalStrlist, acc: XalStrlist) -> String {
 }
 
 /// Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
-/// the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-/// names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-/// declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+/// the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
+/// names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
 /// helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 /// those names are added here or the direct dispatch would reach an undeclared symbol.
 pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ictx: Vec<Val>) -> Vec<Val> {
@@ -4250,34 +4208,13 @@ pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
     };
     let snames = xal_sort_str_list(map_keys(al_at(r2, 1)));
     let seed = xal_xif_closure_seed(snames, al_at(ictx, 2), map_keys(al_at(r2, 0)), al_at(ictx, 0), None);
-    let tg = xal_tgen_extend(
-        self_,
-        ictx,
-        xal_xif_meta_closure(seed, self_, ictx, al_at(r2, 0)),
-        al_at(r2, 1),
-        HashMap::new(),
-        0,
-        xal_tgen_bin_names(pbin, 0, pbin.len(), HashMap::new())
-    );
-    let mods = al_at(tg, 0);
-    let snames2 = xal_sort_str_list(map_keys(al_at(tg, 1)));
+    let mods = xal_xif_meta_closure(seed, self_, ictx, al_at(r2, 0));
     let impls = xal_sort_str_list(map_keys(xal_xif_impl_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), HashMap::new())));
-    let xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, al_at(tg, 2))));
     vec![
         mods,
-        (if impls.is_none() { snames2 } else { xal_sort_str_list(append(impls, snames2)) }),
-        (if xnames.is_none() { "" } else { xal_xif_names_bin(xnames, None) }),
-        xal_tgen_link_map(al_at(tg, 3), HashMap::new())
+        (if impls.is_none() { snames } else { xal_sort_str_list(append(impls, snames)) }),
+        (if impls.is_none() { "" } else { xal_xif_names_bin(impls, None) })
     ]
-}
-
-/// A name set holding a list's names and a set's keys.
-pub fn xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset {
-    if xs.is_none() {
-        set_2
-    } else {
-        xal_xif_union_keys(tail(xs), map_put(set_2, head(xs), true))
-    }
 }
 
 /// Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.

@@ -1001,16 +1001,12 @@
         (xa-filter-export-names (cdr names) eset (cons nm acc))
         (xa-filter-export-names (cdr names) eset acc)))))
 
-;; Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
-;; leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
-;; template instances, never names a host or sandbox may resolve.
+;; Determine the list of externally visible exported function names (explicit exports, or all non-private functions).
 (def xa-export-names-for (mod)
-  (let* ((exps (xa-cmod-xcmexports mod))
-         (names (if (null (null exps))
-                  (xa-filter-export-names (xa-cmod-xcmfunord mod) (xa-build-name-set exps nil) nil)
-                  (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil)))
-         (tgx (xa-tgx-marked mod)))
-    (if (null tgx) names (xa-tgx-drop-names names (xa-tgx-union tgx nil) nil))))
+  (let ((exps (xa-cmod-xcmexports mod)))
+    (if (null (null exps))
+      (xa-filter-export-names (xa-cmod-xcmfunord mod) (xa-build-name-set exps nil) nil)
+      (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil))))
 
 ;; Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
 (def xa-jit-export-uniq-loop (names utbl)
