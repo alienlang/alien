@@ -277,19 +277,31 @@
            ((sb1 !strbuf) (sb-u32 sb lo)))
       (sb-u32 sb1 hi)))
 
-  ;; Validate presentation stack entries and compute their encoded byte length.
-  (def- check-bp-pres-entries ((es (list BpPresentEntry)) (acc i64)) -> (res/Result i64 i64)
+  ;; True iff an earlier presentation entry in prev already uses screen id sid or root node id rid.
+  (def- bp-pres-dup? ((prev (list BpPresentEntry)) (sid i64) (rid i64)) -> bool
+    (cond
+      ((null prev) nil)
+      ((or (= (bppresententry-screen-id (car prev)) sid) (= (bppresententry-root-node-id (car prev)) rid)) t)
+      (t (bp-pres-dup? (cdr prev) sid rid))))
+
+  ;; Validate presentation stack entries as am_ambp_next_op does (a NAV/SHEET/ALERT kind, u32 ids with a nonzero root,
+  ;; no screen id or root shared with an earlier entry in prev: else INVALID) and compute their encoded byte length.
+  (def- check-bp-pres-entries ((es (list BpPresentEntry)) (prev (list BpPresentEntry)) (acc i64)) -> (res/Result i64 i64)
     (if (null es)
       (res/Ok acc)
       (let* ((e (car es))
              (title (bppresententry-title e))
              (tlen (len title))
-             (pk (bppresententry-pres-kind e)))
+             (pk (bppresententry-pres-kind e))
+             (sid (bppresententry-screen-id e))
+             (rid (bppresententry-root-node-id e)))
         (cond
           ((or (< pk 1) (> pk 3)) (res/Err (p/AM-ERR-INVALID)))
+          ((or (not (u32-in-range? sid)) (not (u32-in-range? rid)) (= rid 0)) (res/Err (p/AM-ERR-INVALID)))
+          ((bp-pres-dup? prev sid rid) (res/Err (p/AM-ERR-INVALID)))
           ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           ((not (utf8-valid? title)) (res/Err (p/AM-ERR-UTF8)))
-          (t (check-bp-pres-entries (cdr es) (+ acc 11 tlen)))))))
+          (t (check-bp-pres-entries (cdr es) (cons e prev) (+ acc 11 tlen)))))))
 
   ;; Write already-validated presentation stack entries directly into a unique strbuf.
   (def- sb-pres-entries ((sb !strbuf) (es (list BpPresentEntry))) -> !strbuf
@@ -362,7 +374,7 @@
            (let ((d (len entries)))
              (if (> d (p/AM-MAX-PRESENT-DEPTH))
                (res/Err (p/AM-ERR-INVALID))
-               (match (check-bp-pres-entries entries 2)
+               (match (check-bp-pres-entries entries nil 2)
                  ((res/Err e) (res/Err e))
                  ((res/Ok plen)
                   (if (> (+ cur-len plen) 4194304)
@@ -490,7 +502,8 @@
                 ((sb6 !strbuf) (sb-u32 sb5 n)))
            (enc-bp-ops-sb ops sb6))))))
 
-  ;; Decode count presentation entries from buf starting at pos.
+  ;; Decode count presentation entries from buf starting at pos, rejecting like am_ambp_next_op a bad kind, a zero root
+  ;; or a screen id or root already used by an earlier entry in acc (INVALID) before reading the entry's title.
   (def- dec-bp-pres-loop ((buf str) (pos i64) (blen i64) (rem i64)
                           (acc (list BpPresentEntry))) -> (res/Result (pair (list BpPresentEntry) i64) i64)
     (cond
@@ -503,7 +516,8 @@
               (tlen (rd-u16 buf (+ pos 9)))
               (end (+ pos 11 tlen)))
          (cond
-           ((or (< pk 1) (> pk 3)) (res/Err (p/AM-ERR-INVALID)))
+           ((or (< pk 1) (> pk 3) (= rnid 0)) (res/Err (p/AM-ERR-INVALID)))
+           ((bp-pres-dup? acc sid rnid) (res/Err (p/AM-ERR-INVALID)))
            ((> end blen) (res/Err (p/AM-ERR-INVALID)))
            (t
             (let ((title (sub buf (+ pos 11) end)))
