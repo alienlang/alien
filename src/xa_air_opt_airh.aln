@@ -1813,8 +1813,7 @@
 
 ;; Indexes each module function name to its declared AIR return-type list.
 (def- xa-air-opt-h-inline-build-rets-map (fns acc)
-  (if (null fns)
-    acc
+  (if (null fns) acc
     (let ((fn (car fns)))
       (xa-air-opt-h-inline-build-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
 
@@ -1822,11 +1821,9 @@
 ;; signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
 ;; enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
 (def- xa-air-opt-h-inline-tc-rets-match-p (blocks b nb fn-rets rets-map)
-  (if (fx>= b nb)
-    t
+  (if (fx>= b nb) t
     (let ((term (xa-air-blk-term (vec-ref blocks b))))
-      (if (null term)
-        nil
+      (if (null term) nil
         (let ((opstr (str (xa-air-term-op term)))
               (targs (xa-air-term-args term)))
           (if (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
@@ -1839,8 +1836,7 @@
 
 ;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
 (def- xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
-  (if (null fns)
-    acc
+  (if (null fns) acc
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
            (ok (and (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
@@ -1996,15 +1992,13 @@
 
 ;; Sums instruction counts across a callee's blocks to enforce the per-caller 200-inst inlining budget.
 (def xa-air-opt-h-inline-count-insts-blks (blocks b nb acc)
-  (if (fx>= b nb)
-    acc
+  (if (fx>= b nb) acc
     (xa-air-opt-h-inline-count-insts-blks blocks (fx+ b 1) nb
       (fx+ acc (vec-len (xa-air-blk-insts (vec-ref blocks b)))))))
 
 ;; Seeds the caller's used-block-name set so cloned callee blocks and split continuations never collide.
 (def xa-air-opt-h-inline-seed-bnames (blocks b nb acc)
-  (if (fx>= b nb)
-    acc
+  (if (fx>= b nb) acc
     (xa-air-opt-h-inline-seed-bnames blocks (fx+ b 1) nb
       (put acc (xa-air-blk-name (vec-ref blocks b)) t))))
 
@@ -2315,8 +2309,7 @@
 ;; bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
 ;; function whose matching slot is not proven fix.
 (def xa-air-opt-h-fn-slot-fix-fp (funcs prev iter maxi)
-  (if (fx>= iter maxi)
-    (map)
+  (if (fx>= iter maxi) (map)
     (let ((r (xa-air-opt-h-fn-slot-fix-iter funcs (map) nil prev)))
       (if (not (cdr r)) (car r) (xa-air-opt-h-fn-slot-fix-fp funcs (car r) (fx+ iter 1) maxi)))))
 
@@ -2326,8 +2319,7 @@
 
 ;; Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
 (def xa-air-opt-h-inline-mv-slot-facts (fix-bs dsts acc)
-  (if (null dsts)
-    (reverse acc)
+  (if (null dsts) (reverse acc)
     (xa-air-opt-h-inline-mv-slot-facts
       (if (pairp fix-bs) (cdr fix-bs) nil) (cdr dsts)
       (cons (if (and (pairp fix-bs) (car fix-bs)) (list "fix") nil) acc))))
@@ -2344,8 +2336,7 @@
 ;; order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
 ;; `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
 (def xa-air-opt-h-inline-post-params (dsts per-slot-facts acc)
-  (if (null dsts)
-    (reverse acc)
+  (if (null dsts) (reverse acc)
     (let ((d0 (car dsts))
           (sf (if (pairp per-slot-facts) (car per-slot-facts) nil)))
       (xa-air-opt-h-inline-post-params (cdr dsts)
@@ -2515,8 +2506,7 @@
 
 ;; Converts a block vector into a reversed list for O(N) appending of newly cloned inline blocks.
 (def xa-air-opt-vec-to-rev-list (v i n acc)
-  (if (fx>= i n)
-    acc
+  (if (fx>= i n) acc
     (xa-air-opt-vec-to-rev-list v (fx+ i 1) n (cons (vec-ref v i) acc))))
 
 ;; Appends newly cloned callee and continuation blocks in ID order onto the caller's block vector.
