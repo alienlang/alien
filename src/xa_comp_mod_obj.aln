@@ -663,8 +663,8 @@
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) rt-data-pal)))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs jit-syms) rt-data-pal)
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil apple-p) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms apple-p) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))

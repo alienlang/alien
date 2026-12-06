@@ -1362,7 +1362,7 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
         null
       );
       const rtSplit = xaRtBssSplit(
-        xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, null), xaBeA64RtDataPal(appleP)),
+        xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefsF, null, appleP), xaBeA64RtDataPal(appleP)),
         sym("lbl"),
         sym("zeros")
       );
