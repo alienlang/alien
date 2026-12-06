@@ -818,8 +818,7 @@ fn xa_be_a64_parse_major_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
-// local
-fn xa_be_a64_minos_major(v: Val) -> Val {
+pub fn xa_be_a64_minos_major(v: Val) -> Val {
     if v.is_none() {
         17
     } else if numberp(v) {

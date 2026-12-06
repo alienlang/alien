@@ -828,8 +828,7 @@ function xaBeA64ParseMajorLoop(s: unknown, i: unknown, n: unknown, acc: unknown)
 }
 
 /** Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17). */
-// local
-function xaBeA64MinosMajor(v: unknown): unknown {
+export function xaBeA64MinosMajor(v: unknown): unknown {
   if ((v === null)) {
     return 17n;
   } else if (numberp(v)) {
