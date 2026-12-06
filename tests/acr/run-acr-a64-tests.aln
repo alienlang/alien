@@ -703,10 +703,15 @@
               (t119 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t118 acr-comp alien-cli qemu "t_w9e_tls_perf" "4" 240 verbose
                         (list "--strict-types"))
-                      (record-skip t118 "t_w9e_tls_perf [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t119 0))
-                     " FAIL=" (str (at t119 1)) " SKIP=" (str (at t119 2)) " ==="))
-         (if (fx= (at t119 1) 0) 0 1))))))
+                      (record-skip t118 "t_w9e_tls_perf [aarch64]: build/alien CLI not found")))
+              ;; Completion-based io_uring stream I/O (multishot RECV + provided buffers, batched SEND).
+              (t120 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags-env t119 acr-comp alien-cli qemu "t60_acr_uring_pbuf" "4" 240
+                        verbose nil (list (cons "ALIEN_ACR_IO_URING" "1")) " io_uring=1")
+                      (record-skip t119 "t60_acr_uring_pbuf [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t120 0))
+                     " FAIL=" (str (at t120 1)) " SKIP=" (str (at t120 2)) " ==="))
+         (if (fx= (at t120 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
