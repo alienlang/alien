@@ -1014,12 +1014,15 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		return 7
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
+	} else if ((argc == 6) && (alEqual(bn, "u8-vec-hamming-rows") || alEqual(bn, "u8-vec-adc-rows"))) {
+		return 5
 	} else if (((argc == 4) && alEqual(bn, "f64-beam-reset")) ||
 		((argc == 7) && alEqual(bn, "f64-beam-merge")) ||
 		((argc == 2) && alEqual(bn, "f64-beam-pop")) ||
 		((argc == 3) && alEqual(bn, "f64-beam-sort")) ||
 		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
-		((argc == 10) && alEqual(bn, "f32-beam-step"))) {
+		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
+		((argc == 10) && alEqual(bn, "f32-beam-search"))) {
 		return 0
 	} else {
 		return -1
