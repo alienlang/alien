@@ -510,9 +510,11 @@
 (def (xav-build-mask-map-loop k v) ((xs (list k)) (mask v) (m (map k v))) -> (map k v)
   (xav-list-fold (lambda ((acc (map k v)) (x k)) -> (map k v) (put acc x mask)) m xs))
 
-;; Identifies the checked signed integer unboxers whose result stays raw in rax.
+;; Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+;; in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`).
 (def xav-rt-i64-unbox-p (tgt)
-  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")))
+  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
+      (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable")))
 
 ;; Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 (def xav-rt-strict-noalloc-set () -> xai-str-set
@@ -531,6 +533,8 @@
       "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge" "rt_b_fx_eq"
       "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr"
       "rt_b_bytes_skip_ws" "rt_b_bytes_scan_atom" "rt_b_bytes_find_byte" "rt_b_bytes_u32_at"
+      "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
+      "rt_w1d_strbuf_writable"
       "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
       "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
       "rt_b_map_get_raw" "rt_b_map_has_raw" "rt_b_map_has_sym_raw" "rt_map_get_str_range"
@@ -601,6 +605,8 @@
       "rt_b_symbol_to_string" "rt_b_sym"
       "rt_b_bytes_byte" "rt_b_bytes_concat" "rt_b_bytes_scan_atom"
       "rt_b_bytes_u32" "rt_b_bytes_u32_at" "rt_b_bytes_u64" "rt_b_bytes_u64_at"
+      "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
+      "rt_w1d_strbuf_writable"
       "rt_b_bytes_i64_at" "rt_b_bytes_patch_u32" "rt_b_bytes_write_file"
       ;; Symbol-only / non-equal map helpers (rt_b_map_keys tail-calls stdlib sort/format -> clobbers XMM)
       "rt_b_make_map" "rt_b_map_get_sym_raw"

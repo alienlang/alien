@@ -784,9 +784,13 @@ xav_build_set_loop(Xs, M) ->
 xav_build_mask_map_loop(Xs, Mask, M) ->
     xav_list_fold(fun(Acc, X) -> al_put(Acc, X, Mask) end, M, Xs).
 
-%% Identifies the checked signed integer unboxers whose result stays raw in rax.
+%% Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+%% in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`).
 xav_rt_i64_unbox_p(Tgt) ->
-    ((Tgt =:= "rt_val_to_i64") orelse (Tgt =:= "rt_val_to_raw_i64")).
+    ((Tgt =:= "rt_val_to_i64") orelse
+        (Tgt =:= "rt_val_to_raw_i64") orelse
+        (Tgt =:= "rt_w1d_in_nursery") orelse
+        (Tgt =:= "rt_w1d_strbuf_writable")).
 
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 % -spec xav_rt_strict_noalloc_set() -> xai_str_set().
@@ -856,6 +860,12 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_bytes_scan_atom",
             "rt_b_bytes_find_byte",
             "rt_b_bytes_u32_at",
+            "rt_b_bytes_u16_at",
+            "rt_b_bytes_u56_at",
+            "rt_b_bytes_u16be_at",
+            "rt_b_bytes_u32be_at",
+            "rt_b_fxmulhi",
+            "rt_w1d_strbuf_writable",
             "rt_b_i32_vec_ref",
             "rt_b_u8_vec_ref",
             "rt_b_u8_vec_find",
@@ -1067,6 +1077,12 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_bytes_u32_at",
             "rt_b_bytes_u64",
             "rt_b_bytes_u64_at",
+            "rt_b_bytes_u16_at",
+            "rt_b_bytes_u56_at",
+            "rt_b_bytes_u16be_at",
+            "rt_b_bytes_u32be_at",
+            "rt_b_fxmulhi",
+            "rt_w1d_strbuf_writable",
             "rt_b_bytes_i64_at",
             "rt_b_bytes_patch_u32",
             "rt_b_bytes_write_file",

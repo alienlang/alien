@@ -1147,6 +1147,7 @@ function xatCompilerModules() {
     "xa_comp_refine",
     "xa_comp_mod",
     "xa_comp_modscope",
+    "xa_comp_word",
     "xa_dwarf_cfi",
     "xa_dwarf",
     "xa_dwarf_obj",

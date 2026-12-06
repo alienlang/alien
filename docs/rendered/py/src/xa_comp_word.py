@@ -1,0 +1,442 @@
+# [Alien pure view (python) | 19 fns, 0 structs | 0 effectful]
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
+# entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
+def xa_word_builtin_info(name):
+    if al_equal(name, "bytes-u16-at"):
+        return [2, "rt_b_bytes_u16_at", "rt_clo_bytes_u16_at"]
+    elif al_equal(name, "bytes-u56-at"):
+        return [2, "rt_b_bytes_u56_at", "rt_clo_bytes_u56_at"]
+    elif al_equal(name, "bytes-u16be-at"):
+        return [2, "rt_b_bytes_u16be_at", "rt_clo_bytes_u16be_at"]
+    elif al_equal(name, "bytes-u32be-at"):
+        return [2, "rt_b_bytes_u32be_at", "rt_clo_bytes_u32be_at"]
+    elif al_equal(name, "fxmulhi"):
+        return [2, "rt_b_fxmulhi", "rt_clo_fxmulhi"]
+    elif al_equal(name, "strbuf-push-u16!"):
+        return [2, "rt_b_strbuf_push_u16", "rt_clo_strbuf_push_u16"]
+    elif al_equal(name, "strbuf-push-u32!"):
+        return [2, "rt_b_strbuf_push_u32", "rt_clo_strbuf_push_u32"]
+    elif al_equal(name, "strbuf-push-u56!"):
+        return [2, "rt_b_strbuf_push_u56", "rt_clo_strbuf_push_u56"]
+    elif al_equal(name, "strbuf-push-u64!"):
+        return [2, "rt_b_strbuf_push_u64", "rt_clo_strbuf_push_u64"]
+    else:
+        return None
+
+# The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
+def xa_word_push_p(hn):
+    return xa_str_in(hn, "strbuf-push-u16!", "strbuf-push-u32!", "strbuf-push-u56!", "strbuf-push-u64!")
+
+# Pure two-argument word builtins (the existing `bytes-u32-at` included) that never allocate and always return a
+# fixnum (static type `i64`).
+def xa_word_pure2_p(hn):
+    return xa_str_in(
+        hn,
+        "bytes-u16-at",
+        "bytes-u32-at",
+        "bytes-u56-at",
+        "bytes-u16be-at",
+        "bytes-u32be-at",
+        "fxmulhi"
+    )
+
+# Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
+def xa_word_rt_fix_p(rtn):
+    return xa_str_in(
+        rtn,
+        "rt_b_bytes_u16_at",
+        "rt_b_bytes_u32_at",
+        "rt_b_bytes_u56_at",
+        "rt_b_bytes_u16be_at",
+        "rt_b_bytes_u32be_at",
+        "rt_b_fxmulhi"
+    )
+
+# Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
+# in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+def xa_word_rt_nogc_p(rtn):
+    return al_or(xa_word_rt_fix_p(rtn), lambda: al_equal(rtn, "rt_w1d_strbuf_writable"))
+
+# Runtime labels of the word builtins and their affine appends, all of fixed arity two (AArch64 ABI descriptor).
+def xa_word_rt_arity2_p(rtn):
+    return al_or(xa_word_rt_fix_p(rtn), lambda: al_bool((xa_word_push_rt_width(rtn) > 0)))
+
+# Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
+def xa_word_push_rt_width(rtn):
+    if al_truthy(xa_str_in(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16")):
+        return 2
+    elif al_truthy(xa_str_in(rtn, "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32")):
+        return 4
+    elif al_truthy(xa_str_in(rtn, "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56")):
+        return 7
+    elif al_truthy(xa_str_in(rtn, "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64")):
+        return 8
+    else:
+        return 0
+
+# Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label.
+def xa_word_load_rt_kind(rtn):
+    if al_equal(rtn, "rt_b_bytes_u32_at"):
+        return "i32"
+    elif al_equal(rtn, "rt_b_bytes_u16_at"):
+        return "i16"
+    elif al_equal(rtn, "rt_b_bytes_u56_at"):
+        return "u56"
+    elif al_equal(rtn, "rt_b_bytes_u16be_at"):
+        return "be16"
+    elif al_equal(rtn, "rt_b_bytes_u32be_at"):
+        return "be32"
+    else:
+        return None
+
+# Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
+# an affine append (`rt_fbip_strbuf_push_uN`) and `fxmulhi`, each with two tagged `val` arguments.
+def xa_air_h2l_word_p(cname, args, orig_args, ak1, kmap, valtbl, dst):
+    return (
+        (
+            (
+                (xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "string") if (not (xa_word_load_rt_kind(cname) is None)) else (al_bool((not (dst is None))) if al_equal(cname, "rt_b_fxmulhi") else ((
+                    (al_bool((not (dst is None))) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))
+                    if al_truthy(string_eq_at(cname, 0, "rt_fbip_"))
+                    else None
+                ) if (xa_word_push_rt_width(cname) > 0) else None)))
+                if al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")
+                else None
+            )
+            if al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")
+            else None
+        )
+        if al_num_eq(xa_list_len(args), 3)
+        else None
+    )
+
+# Lowers a call accepted by xa-air-h2l-word-p. A constant or proven-fixnum operand drops its tag check.
+def xa_air_h2l_word_emit(cname, args, orig_args, ak1, ak2, kmap, valtbl, blocks, dst, st):
+    a1 = nth(1, args)
+    a2 = nth(2, args)
+    c2 = xa_air_h2l_const_fixnum(a2, valtbl, blocks)
+    kf2 = (
+        True
+        if al_equal(ak2, "fix")
+        else al_or(
+            xa_air_h2l_op_is_kind_p(a2, kmap, "fix"),
+            lambda: xa_air_h2l_op_known_fix_p(a2, valtbl, blocks)
+        )
+    )
+    lk = xa_word_load_rt_kind(cname)
+    if (not (lk is None)):
+        ck = xa_air_h2l_const_nonneg_idx(a2, None, c2, 268435450)
+        return xa_air_h2l_emit_str_word(a1, a2, None, True, kf2, ck, lk, cname, dst, st)
+    elif al_equal(cname, "rt_b_fxmulhi"):
+        c1 = xa_air_h2l_const_fixnum(a1, valtbl, blocks)
+        return xa_air_h2l_word_emit_mulhi(a1, a2, (
+            True
+            if (not (c1 is None))
+            else xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
+        ), (True if (not (c2 is None)) else kf2), c1, c2, dst, st)
+    else:
+        return xa_air_h2l_word_emit_push(args, xa_word_push_rt_width(cname), kf2, dst, st)
+
+# `fxmulhi`: the signed high word of the tagged product is floor(a * b / 2^58); doubling it and clearing the low
+# three bits gives the tagged floor(a * b / 2^60), wrapping only for a = b = -2^60. The final `and -8` (not the
+# equal `(H & -4) << 1`) lets alien-ir-verify prove a tagged fixnum live across safepoints. Non-fixnums trap.
+def xa_air_h2l_word_emit_mulhi(a_op, b_op, a_fix, b_fix, a_const, b_const, dst, st):
+    gr = xa_air_h2l_guard_fx2(a_op, b_op, a_fix, b_fix, a_const, b_const, st)
+    hr = xa_air_h2l_emit_fresh("i64", "l.mulh", [nth(0, gr), nth(1, gr)], nth(2, gr))
+    sr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(hr)], [sym("imm-i"), 1]], tail(hr))
+    mr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(sr)], [sym("imm-i"), -8]], tail(sr))
+    return xa_air_h2l_emit_dst(dst, "val", "l.fix.word", [[sym("var"), head(mr)]], [["tag0", True]], tail(mr))
+
+# Continue in a fresh block when the `b1` comparison `cmp` holds, else branch to `fail`.
+def xa_air_h2l_word_guard(cmp, args, fail, src, st):
+    test = xa_air_h2l_emit_fresh("b1", cmp, args, st)
+    next = xa_air_h2l_fresh_blk(tail(test))
+    __th_1 = tail(next)
+    __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(test), head(next), None, fail, None, src), __th_1)
+    return xa_air_h2l_open_blk(head(next), None, None, __th_2)
+
+# Store the low `k` bytes of raw word `raw` at the builder's length `n`: one exact-width store for 2, 4 or 8 bytes,
+# one 8-byte store for 7 (the guard reserved 8 bytes; the extra byte lies past the new length and is never read).
+def xa_air_h2l_word_push_store(sb_op, n_op, raw_op, k, st):
+    sty = ("i16" if al_num_eq(k, 2) else ("i32" if al_num_eq(k, 4) else "i64"))
+    vr = (
+        cons(raw_op, st)
+        if al_equal(sty, "i64")
+        else (
+            lambda tr:
+                cons([sym("var"), head(tr)], tail(tr))
+        )(xa_air_h2l_emit_fresh(sty, "l.trunc", [[sym("imm-type"), sty], raw_op], st))
+    )
+    return xa_air_h2l_emit_facts(
+        None,
+        "l.storex",
+        [[sym("imm-type"), sty], sb_op, n_op, [sym("imm-i"), 1], [sym("imm-i"), 19], head(vr)],
+        None,
+        None,
+        tail(vr)
+    )
+
+# Inline an affine strbuf integer append into a writable builder with room for the store (rt_w1d_strbuf_writable:
+# the nursery or current arena, or old space outside arenas, so large builders stay inline): length and capacity
+# loads, the store and a length bump. Sandbox mode 2, a non-builder, a frozen or short builder and a non-fixnum
+# value (BigInts included) branch to the cold `rt_fbip_strbuf_push_uN` routine, which owns those cases.
+def xa_air_h2l_word_emit_push(args, k, kf, dst, st):
+    sb_op = nth(1, args)
+    x_op = nth(2, args)
+    src = xa_air_h2l_st_src(st)
+    slow = xa_air_h2l_fresh_blk(st)
+    fail = head(slow)
+    join = xa_air_h2l_fresh_blk(tail(slow))
+    sbm = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.tc.load",
+        [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+        tail(join)
+    )
+    s0 = xa_air_h2l_word_guard("l.ne", [[sym("var"), head(sbm)], [sym("imm-i"), 2]], fail, src, tail(sbm))
+    s1 = xa_air_h2l_emit_subtag_guard(sb_op, 208, fail, src, s0)
+    s2 = (s1 if al_truthy(kf) else xa_air_h2l_emit_fix_guard(x_op, fail, src, s1))
+    owner = xa_air_h2l_emit_fresh("i64", "call.rt", [[sym("imm-sym"), "rt_w1d_strbuf_writable"], sb_op], s2)
+    s3 = xa_air_h2l_word_guard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0]], fail, src, tail(owner))
+    nr = xa_air_h2l_emit_fresh("i64", "l.load", [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3]], s3)
+    capr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 11]],
+        tail(nr)
+    )
+    endr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.add",
+        [[sym("var"), head(nr)], [sym("imm-i"), (8 if al_num_eq(k, 7) else k)]],
+        tail(capr)
+    )
+    s4 = xa_air_h2l_word_guard("l.ule", [[sym("var"), head(endr)], [sym("var"), head(capr)]], fail, src, tail(endr))
+    xw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x_op], s4)
+    raw = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(xw)], [sym("imm-i"), 3]], tail(xw))
+    s5 = xa_air_h2l_word_push_store(sb_op, [sym("var"), head(nr)], [sym("var"), head(raw)], k, tail(raw))
+    n1 = xa_air_h2l_emit_fresh("i64", "l.add", [[sym("var"), head(nr)], [sym("imm-i"), k]], s5)
+    s6 = xa_air_h2l_emit_facts(
+        None,
+        "l.store",
+        [[sym("imm-type"), "i64"], sb_op, [sym("imm-i"), 3], [sym("var"), head(n1)]],
+        None,
+        None,
+        tail(n1)
+    )
+    s7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(sb_op)], src), s6)
+    s8 = xa_air_h2l_open_blk(fail, None, ["cold"], s7)
+    ret = xa_air_h2l_emit_fresh("val", "call.rt", args, s8)
+    s9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
+    return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s9)
+
+# Bytes spanned by a string word load kind (see xa-air-h2l-emit-str-word).
+def xa_air_h2l_word_span(ty):
+    if al_equal(ty, "i8"):
+        return 1
+    elif al_truthy(xa_str_in(ty, "i16", "be16")):
+        return 2
+    elif al_equal(ty, "u56"):
+        return 7
+    else:
+        return 4
+
+# `(memory-type . payload-displacement)` of a string word load kind. The payload starts at +14 from the tagged
+# pointer; `be16` reads the 32-bit word ending at offset + 2 and `u56` the 64-bit word ending at offset + 7, so
+# neither touches a byte past the string (both stay inside the length word at offset 0).
+def xa_air_h2l_word_mem(ty):
+    if al_equal(ty, "u56"):
+        return cons("i64", 13)
+    elif al_equal(ty, "be16"):
+        return cons("i32", 12)
+    elif al_equal(ty, "be32"):
+        return cons("i32", 14)
+    else:
+        return cons(ty, 14)
+
+# Turn the loaded `mty` word `wv` into the zero-extended unsigned value of load kind `ty`: `(var . state)`.
+def xa_air_h2l_word_value(ty, mty, wv, st):
+    if al_equal(ty, "u56"):
+        return xa_air_h2l_emit_fresh("i64", "l.shr", [[sym("var"), wv], [sym("imm-i"), 8]], st)
+    elif al_truthy(xa_str_in(ty, "be16", "be32")):
+        sw = xa_air_h2l_emit_fresh(mty, "l.bswap", [[sym("var"), wv]], st)
+        zr = xa_air_h2l_emit_fresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(sw)]], tail(sw))
+        if al_equal(ty, "be32"):
+            return zr
+        else:
+            return xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(zr)], [sym("imm-i"), 65535]], tail(zr))
+    else:
+        return xa_air_h2l_emit_fresh("i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), wv]], st)
+
+# Emit the string tag and fixnum index checks of a word load (each skipped when proven) and return the state
+# positioned in the block where both passed; a failed check branches to `sblk`.
+def xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, sblk, src, st1):
+    if (al_truthy(known_str) and al_truthy(idx_known)):
+        return st1
+    elif al_truthy(known_str):
+        brl = xa_air_h2l_fresh_blk(st1)
+        lblk = head(brl)
+        wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx_op], tail(brl))
+        itr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wir)], [sym("imm-i"), 7]], tail(wir))
+        ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(itr)], [sym("imm-i"), 0]], tail(itr))
+        s0 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), lblk, None, sblk, None, src), tail(ifr))
+        return xa_air_h2l_open_blk(lblk, None, None, s0)
+    else:
+        brl = xa_air_h2l_fresh_blk(st1)
+        lblk = head(brl)
+        wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [s_op], tail(brl))
+        tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
+        i2r = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 2]], tail(tgr))
+        s0 = (
+            xa_air_h2l_close_blk(xa_air_h2l_br_term(head(i2r), lblk, None, sblk, None, src), tail(i2r))
+            if al_truthy(idx_known)
+            else (
+                lambda brix:
+                    (
+                        lambda ixblk:
+                            (
+                                lambda s0a:
+                                    (
+                                        lambda s0b:
+                                            (
+                                                lambda wir:
+                                                    (
+                                                        lambda itr:
+                                                            (
+                                                                lambda ifr:
+                                                                    xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), lblk, None, sblk, None, src), tail(ifr))
+                                                            )(xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(itr)], [sym("imm-i"), 0]], tail(itr)))
+                                                    )(xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wir)], [sym("imm-i"), 7]], tail(wir)))
+                                            )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx_op], s0b))
+                                    )(xa_air_h2l_open_blk(ixblk, None, None, s0a))
+                            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(i2r), ixblk, None, sblk, None, src), tail(brix)))
+                    )(head(brix))
+            )(xa_air_h2l_fresh_blk(tail(i2r)))
+        )
+        return xa_air_h2l_open_blk(lblk, None, None, s0)
+
+# Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
+# "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
+# index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+def xa_air_h2l_emit_str_word(s_op, idx_op, is_i64_idx, known_str, known_fix_idx, const_k, ty, rtn, dst, st):
+    src = xa_air_h2l_st_src(st)
+    has_const_k = al_bool((not (const_k is None)))
+    span = xa_air_h2l_word_span(ty)
+    mem = xa_air_h2l_word_mem(ty)
+    brf = xa_air_h2l_fresh_blk(st)
+    fblk = head(brf)
+    brs = xa_air_h2l_fresh_blk(tail(brf))
+    sblk = head(brs)
+    brj = xa_air_h2l_fresh_blk(tail(brs))
+    jblk = head(brj)
+    st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, (
+        is_i64_idx
+        if al_truthy(is_i64_idx)
+        else (known_fix_idx if al_truthy(known_fix_idx) else has_const_k)
+    ), sblk, src, tail(brj))
+    uir = (cons([sym("imm-i"), const_k], st4) if al_truthy(has_const_k) else (cons(idx_op, st4) if al_truthy(is_i64_idx) else (
+        lambda wir:
+            (
+                lambda sr:
+                    cons([sym("var"), head(sr)], tail(sr))
+            )(xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir)))
+    )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx_op], st4))))
+    ui_op = head(uir)
+    lr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        [[sym("imm-type"), "i64"], s_op, [sym("imm-i"), 6]],
+        tail(uir)
+    )
+    bndr = (
+        xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr))
+        if al_num_eq(span, 1)
+        else (
+            lambda first:
+                (
+                    lambda more:
+                        (
+                            lambda sb:
+                                (
+                                    lambda last:
+                                        xa_air_h2l_emit_fresh("b1", "l.ult", [[sym("var"), head(last)], [sym("var"), head(lr)]], tail(last))
+                                )(xa_air_h2l_emit_fresh("i64", "l.add", [ui_op, [sym("imm-i"), al_wrap((span - 1))]], sb))
+                        )((
+                                lambda __th_1:
+                                    (
+                                        lambda __th_2:
+                                            xa_air_h2l_open_blk(head(more), None, None, __th_2)
+                                    )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(first), head(more), None, sblk, None, src), __th_1))
+                            )(tail(more)))
+                )(xa_air_h2l_fresh_blk(tail(first)))
+        )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr)))
+    )
+    st6 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(fblk, None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), fblk, None, sblk, None, src), __th_1))
+    )(tail(bndr))
+    b8r = (
+        xa_air_h2l_emit_fresh(
+            head(mem),
+            "l.load",
+            [[sym("imm-type"), head(mem)], s_op, [sym("imm-i"), (tail(mem) + const_k)]],
+            st6
+        )
+        if al_truthy(has_const_k)
+        else xa_air_h2l_emit_fresh(
+            head(mem),
+            "l.loadx",
+            [[sym("imm-type"), head(mem)], s_op, ui_op, [sym("imm-i"), 1], [sym("imm-i"), tail(mem)]],
+            st6
+        )
+    )
+    zr = xa_air_h2l_word_value(ty, head(mem), head(b8r), tail(b8r))
+    shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3]], tail(zr))
+    fwr = xa_air_h2l_emit_fresh_attrs(
+        "val",
+        "l.fix.word",
+        [[sym("var"), head(shr)]],
+        [["tag0", True]],
+        tail(shr)
+    )
+    st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fwr)], src), tail(fwr))
+    st8 = xa_air_h2l_open_blk(sblk, None, ["cold"], st7)
+    boxr = (xa_air_h2l_box_i64_idx(idx_op, st8) if al_truthy(is_i64_idx) else cons(idx_op, st8))
+    svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rtn], s_op, head(boxr)], tail(boxr))
+    st9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr))
+    return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st9)
+

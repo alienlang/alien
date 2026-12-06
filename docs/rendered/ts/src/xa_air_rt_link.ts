@@ -603,7 +603,18 @@ export function xaAirRtBcloTable(): unknown {
     ["uring_batch_pwrite_sync", 4n],
     ["uring_batch_pread_u8", 3n]
   ], m2);
-  return m3;
+  const m4 = xaAirRtBcloAddSpecs([
+    ["bytes_u16_at", 2n],
+    ["bytes_u56_at", 2n],
+    ["bytes_u16be_at", 2n],
+    ["bytes_u32be_at", 2n],
+    ["fxmulhi", 2n],
+    ["strbuf_push_u16", 2n],
+    ["strbuf_push_u32", 2n],
+    ["strbuf_push_u56", 2n],
+    ["strbuf_push_u64", 2n]
+  ], m3);
+  return m4;
 }
 
 /** Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing). */

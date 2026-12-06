@@ -1548,7 +1548,10 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
 pub fn xa_strbuf_update_p(hn: Val, argc: Val) -> Val {
     al_or(
         if (argc == 2) {
-            xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+            al_or(
+                xa_str_in(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
+                || xa_word_push_p(hn)
+            )
         } else {
             None
         },
@@ -1584,7 +1587,8 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                             "fxor",
                             "fxxor",
                             "fxshl",
-                            "fxshr"
+                            "fxshr",
+                            "fxmulhi"
                         ))))) {
                     1
                 } else if (((argc == 1) && al_truthy(&(xa_str_in(hn, "f64sqrt", "f64->int", "f64->str")))) ||
@@ -1666,7 +1670,11 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     } else if ((idx == 1) && al_truthy(&(xa_str_in(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
                         "str"
                     } else {
-                        1
+                        if al_truthy(&(xa_word_push_p(hn))) {
+                            "int"
+                        } else {
+                            1
+                        }
                     }
                 } else if (((argc == 4) && (hn == "bytes-find-byte-in")) ||
                     ((argc == 3) && al_truthy(&(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
