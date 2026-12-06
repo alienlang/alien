@@ -1633,8 +1633,9 @@ def acr_tls_asn1__decimal_at(s: str, off: int, v: int) -> int:
             return v
 
 # Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-# /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
-# 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+# /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
+# 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
+# unsynced or local-time hardware RTCs).
 # !caps: !fs-ro
 def acr_tls_asn1__x509_now_seconds() -> int:
     stat = read_file("/proc/stat")
@@ -1651,7 +1652,8 @@ def acr_tls_asn1__x509_now_seconds() -> int:
         rtc_s = read_file("/sys/class/rtc/rtc0/since_epoch")
         if ((al_len(rtc_s) > 0) and (al_at(rtc_s, 0) >= 48) and (al_at(rtc_s, 0) <= 57)):
             rtc = acr_tls_asn1__decimal_at(rtc_s, 0, 0)
-            if ((rtc >= proc_now) and (al_wrap((rtc - proc_now)) <= 2)):
+            diff = al_wrap((rtc - proc_now))
+            if ((diff >= -1) and (diff <= 3)):
                 return rtc
             else:
                 return proc_now

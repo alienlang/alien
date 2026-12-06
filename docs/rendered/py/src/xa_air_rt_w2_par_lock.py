@@ -2503,6 +2503,11 @@ def xa_air_rt_w2p_lock_part_10():
                 ],
                 [
                     sym("if"),
+                    [sym("=="), sym("ab"), 1],
+                    [sym("tailcall"), "rt_w2p_poa_unref", [sym("load"), sym("i64"), sym("mp"), 0]]
+                ],
+                [
+                    sym("if"),
                     [sym("=="), sym("ab"), 256],
                     [
                         sym("let"),

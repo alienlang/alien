@@ -1808,8 +1808,9 @@ func decimalAt(s string, off int64, v int64) int64 {
 }
 
 // Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-// /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
-// 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+// /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
+// 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
+// unsynced or local-time hardware RTCs).
 // !caps: !fs-ro
 func x509NowSeconds() int64 {
 	stat := readFile("/proc/stat")
@@ -1822,7 +1823,8 @@ func x509NowSeconds() int64 {
 		rtcS := readFile("/sys/class/rtc/rtc0/since_epoch")
 		if ((alLen(rtcS) > 0) && (alAt(rtcS, 0) >= 48) && (alAt(rtcS, 0) <= 57)) {
 			rtc := decimalAt(rtcS, 0, 0)
-			if ((rtc >= procNow) && (alWrap((rtc - procNow)) <= 2)) {
+			diff := alWrap((rtc - procNow))
+			if ((diff >= -1) && (diff <= 3)) {
 				return rtc
 			} else {
 				return procNow

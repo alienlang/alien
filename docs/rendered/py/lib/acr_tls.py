@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 3 structs | 67 effectful]
+# [Alien pure view (python) | 170 fns, 3 structs | 67 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -746,7 +746,8 @@ def acr_tls__acr_tls_self_signed_cert() -> tuple[str, str]:
     return cons(cert, seed)
 
 # Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
-# single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket).
+# single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
+# scope, and anchored wall-clock second + monotonic nanosecond base).
 @dataclass(frozen=True)
 class AcrTls__TLSConnMeta:
     update_owed: bool
@@ -762,6 +763,7 @@ class AcrTls__TLSConnMeta:
     ticket: str
     ticket_scope: str
     ticket_epoch: int
+    ticket_base_ns: int
 
 # Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
 # both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
@@ -1135,11 +1137,22 @@ def acr_tls__tls_build_cv(key: str, kind: str, th: str, client: bool) -> str | N
 def acr_tls__tls_client_ticket_scope(host: str, port: int, cfg: Tlsclientcfg) -> str:
     return sha256(("alien-tls13-client-scope-v1" + sha256(host) + sha256(str(port)) + sha256(tlsclientcfg_sni(cfg)) + sha256(tlsclientcfg_pin(cfg)) + sha256(tlsclientcfg_ca_pem(cfg)) + sha256(tlsclientcfg_key(cfg)) + sha256(tls_alpn_wire(tlsclientcfg_alpn(cfg), None)) + sha256(tls_build_cert(tlsclientcfg_cert_chain(cfg))) + sha256(("1" if al_truthy(tlsclientcfg_insecure(cfg)) else "0")) + sha256(format_sexp(tlsclientcfg_groups(cfg)))))
 
+# Advance an anchored wall-clock second base by whole elapsed monotonic seconds without phase-rollover skew:
+# floor(W0) + floor(t1 - t0) <= floor(W0 + (t1 - t0)) = floor(W1) always holds for monotonic wall clocks.
+# local
+def acr_tls__tls_anchored_now_sec(base_sec: int, base_ns: int, now_ns: int) -> int:
+    if (base_sec <= 0):
+        return 0
+    else:
+        dt = al_wrap((now_ns - base_ns))
+        return al_wrap((base_sec + (0 if (dt < 0) else al_wrap((dt // 1000000000)))))
+
 # Install the wall-clock anchor once, leaving application reads in the !io capability.
 # local
-def acr_tls__tls_client_install_ticket_context(c: AcrTls__TLSConnection, scope: str, epoch: int) -> AcrTls__TLSConnection:
-    meta = acr_tls__tlsconnmeta_with_ticket_scope(acr_tls__tlsconnection_meta(c), scope)
-    return acr_tls__tlsconnection_with_meta(c, acr_tls__tlsconnmeta_with_ticket_epoch(meta, epoch))
+def acr_tls__tls_client_install_ticket_context(c: AcrTls__TLSConnection, scope: str, base_sec: int, base_ns: int) -> AcrTls__TLSConnection:
+    m1 = acr_tls__tlsconnmeta_with_ticket_scope(acr_tls__tlsconnection_meta(c), scope)
+    m2 = acr_tls__tlsconnmeta_with_ticket_epoch(m1, base_sec)
+    return acr_tls__tlsconnection_with_meta(c, acr_tls__tlsconnmeta_with_ticket_base_ns(m2, base_ns))
 
 # One key share per configured group, reusing X25519 scalar priv inside X25519MLKEM768; nil if a share fails.
 # local
@@ -1169,7 +1182,7 @@ def acr_tls__tls_client_shared(group: int, priv: str, kseed: str, share: str) ->
 # Fails closed before connecting unless tls-client-trust-ok holds.
 # local
 # !caps: (!io !fs-ro)
-def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int, tkt: Tlsclientticket | None, scope: str, epoch: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int, tkt: Tlsclientticket | None, scope: str, base_sec: int, base_ns: int) -> AcrTls__TLSConnection | None:
     if (not al_truthy(tls_client_trust_ok(cfg))):
         return None
     else:
@@ -1193,11 +1206,12 @@ def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeo
                     tlsclientcfg_alpn(cfg)
                 )
             )
-            now = al_wrap((epoch + al_wrap((sys_time_ns() // 1000000000))))
+            now = acr_tls__tls_anchored_now_sec(base_sec, base_ns, sys_time_ns())
             ch = (
                 tls_psk_append_ch_ext(ch0, tkt, now, "")
                 if ((not (shares is None)) and
                     (not (tkt is None)) and
+                    (now > 0) and
                     al_truthy(tls_psk_client_fresh_p(tkt, now)) and
                     al_truthy(i64_member(tlsclientticket_cipher(tkt), tlsclientcfg_ciphers(cfg))))
                 else ch0
@@ -1239,13 +1253,13 @@ def acr_tls__tls_connect_psk_impl(host: str, port: int, cfg: Tlsclientcfg, timeo
                         if (conn is None):
                             return None
                         else:
-                            return acr_tls__tls_client_install_ticket_context(conn, scope, epoch)
+                            return acr_tls__tls_client_install_ticket_context(conn, scope, base_sec, base_ns)
 
 # Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
 # local
 # !caps: (!io !fs-ro)
 def acr_tls__tls_connect_impl(host: str, port: int, cfg: Tlsclientcfg, timeout_ms: int) -> AcrTls__TLSConnection | None:
-    return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0)
+    return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout_ms, None, "", 0, 0)
 
 # Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
 # Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -1328,15 +1342,16 @@ def acr_tls__acr_tls_connect_opts(host: str, port: int, sni: str, opts: dict[str
         )
         scope = acr_tls__tls_client_ticket_scope(host, port, cfg)
         now = x509_now_seconds()
-        epoch = (0 if (now < 0) else al_wrap((now - al_wrap((sys_time_ns() // 1000000000)))))
+        base_ns = sys_time_ns()
+        base_sec = (now if (now > 0) else 0)
         tkt = (
-            tls_psk_decode_client_ticket(al_sub(tkt_raw, 32, al_len(tkt_raw)), now)
-            if ((not al_num_eq(epoch, 0)) and
+            tls_psk_decode_client_ticket(al_sub(tkt_raw, 32, al_len(tkt_raw)), base_sec)
+            if ((base_sec > 0) and
                 (al_len(tkt_raw) > 32) and
                 al_truthy(bytes_ct_eq(al_sub(tkt_raw, 0, 32), scope)))
             else None
         )
-        return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, epoch)
+        return acr_tls__tls_connect_psk_impl(host, port, cfg, timeout, tkt, scope, base_sec, base_ns)
 
 # Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
 def acr_tls__acr_tls_cert_pubkey(cert_der: str) -> str | None:
@@ -1638,7 +1653,7 @@ def acr_tls__tls_app_connection(fd: int, ak: dict[str, str], client: bool, ciphe
         tls_seq_zero(),
         ak.get(sym("c-ap")),
         ak.get(sym("s-ap")),
-        acr_tls__make_tlsconnmeta(None, cipher, alpn, peer, "", 0, 0, 0, resumed, res_secret, "", "", 0)
+        acr_tls__make_tlsconnmeta(None, cipher, alpn, peer, "", 0, 0, 0, resumed, res_secret, "", "", 0, 0)
     )
 
 # Send the client's second flight, then install application keys derived from the transcript through
@@ -2322,7 +2337,7 @@ def acr_tls__tls_limit_self_check() -> bool:
         tls_seq_zero(),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0)
+        acr_tls__make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
     )
     b = acr_tls__tls_seal_batch(conn, "hi", 0, None, 0)
     recs = (None if (b is None) else reverse(al_at(b, 2)))
@@ -2344,7 +2359,7 @@ def acr_tls__tls_limit_self_check() -> bool:
         tls_seq_zero(),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0)
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
     )
     return (
         (
@@ -2404,7 +2419,7 @@ def acr_tls__acr_tls_record_limit(key_len: int, rx: bool) -> int:
 
 # Capture a validated NewSessionTicket into client connection metadata (rejecting lifetime > 604800).
 # local
-def acr_tls__tls_ph_capture_ticket(c: AcrTls__TLSConnection, m: str, now_sec: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_ph_capture_ticket(c: AcrTls__TLSConnection, m: str, now_ns: int) -> AcrTls__TLSConnection | None:
     if (not al_truthy(tls_ticket_ok(m))):
         return None
     else:
@@ -2414,7 +2429,8 @@ def acr_tls__tls_ph_capture_ticket(c: AcrTls__TLSConnection, m: str, now_sec: in
         else:
             meta = acr_tls__tlsconnection_meta(c)
             rms = acr_tls__tlsconnmeta_res_secret(meta)
-            if (al_equal(rms, "") or al_num_eq(acr_tls__tlsconnmeta_ticket_epoch(meta), 0)):
+            recv_sec = acr_tls__tls_anchored_now_sec(acr_tls__tlsconnmeta_ticket_epoch(meta), acr_tls__tlsconnmeta_ticket_base_ns(meta), now_ns)
+            if (al_equal(rms, "") or (recv_sec <= 0)):
                 return c
             else:
                 tkt = tls_psk_parse_nst(
@@ -2423,7 +2439,7 @@ def acr_tls__tls_ph_capture_ticket(c: AcrTls__TLSConnection, m: str, now_sec: in
                     acr_tls__tlsconnmeta_cipher(meta),
                     acr_tls__tlsconnmeta_alpn(meta),
                     acr_tls__tlsconnmeta_peer_cert(meta),
-                    al_wrap((now_sec + acr_tls__tlsconnmeta_ticket_epoch(meta)))
+                    recv_sec
                 )
                 if (tkt is None):
                     return c
@@ -2439,17 +2455,17 @@ def acr_tls__tls_ph_capture_ticket(c: AcrTls__TLSConnection, m: str, now_sec: in
 # Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
 # with nothing held (it changes keys); NewSessionTicket is validated and captured for PSK resumption.
 # local
-def acr_tls__tls_ph_apply(c: AcrTls__TLSConnection, msgs: list[str], aligned: bool, now_sec: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_ph_apply(c: AcrTls__TLSConnection, msgs: list[str], aligned: bool, now_ns: int) -> AcrTls__TLSConnection | None:
     if (msgs is None):
         return c
     else:
         m = head(msgs)
         if al_num_eq(al_at(m, 0), 4):
-            c1 = acr_tls__tls_ph_capture_ticket(c, m, now_sec)
+            c1 = acr_tls__tls_ph_capture_ticket(c, m, now_ns)
             if (c1 is None):
                 return None
             else:
-                return acr_tls__tls_ph_apply(c1, tail(msgs), aligned, now_sec)
+                return acr_tls__tls_ph_apply(c1, tail(msgs), aligned, now_ns)
         elif (al_num_eq(al_at(m, 0), 24) and
             al_truthy(aligned) and
             (tail(msgs) is None) and
@@ -2505,7 +2521,7 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
                 if (sp is None):
                     return None
                 else:
-                    c2 = acr_tls__tls_ph_apply(next, al_at(sp, 0), al_bool(al_num_eq(al_at(sp, 2), 0)), al_wrap((sys_time_ns() // 1000000000)))
+                    c2 = acr_tls__tls_ph_apply(next, al_at(sp, 0), al_bool(al_num_eq(al_at(sp, 2), 0)), sys_time_ns())
                     if (c2 is None):
                         return None
                     else:
@@ -2612,7 +2628,7 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         make_word64(0, 7),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0)
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
     )
     ku = (bytes_byte(24) + bytes_u24_be(1) + bytes_byte(1))
     nst = (bytes_byte(4) + bytes_u24_be(15) + bytes_u32_be(3600) + bytes_u32_be(0) + bytes_byte(1) + "a" + bytes_u16_be(1) + "b" + bytes_u16_be(0))
@@ -2629,6 +2645,23 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         else tls_ph_split(al_sub(ku, 2, 5), 0, al_at(half, 1), al_at(half, 2), al_at(half, 3), None, True)
     )
     late = tls_ph_split((ku + nst), 0, None, 0, -1, None, True)
+    anc = acr_tls__tls_client_install_ticket_context(acr_tls__make_tlsconnection(
+        -1,
+        True,
+        sec,
+        iv,
+        sec,
+        iv,
+        tls_seq_zero(),
+        tls_seq_zero(),
+        sec,
+        sec,
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, sec, "", "", 0, 0)
+    ), sec, 1796577727, 27842997000000)
+    cap0 = acr_tls__tls_ph_apply(anc, [nst], True, 27843017000000)
+    tkt0 = ("" if (cap0 is None) else acr_tls__acr_tls_take_ticket(cap0))
+    cap1 = acr_tls__tls_ph_apply(anc, [nst], True, 27844017000000)
+    tkt1 = ("" if (cap1 is None) else acr_tls__acr_tls_take_ticket(cap1))
     return (
         (
             (
@@ -2638,28 +2671,43 @@ def acr_tls__tls_post_hs_self_check() -> bool:
                     (
                         al_equal(acr_tls__tlsconnection_c_secret(rot), sec) and
                         (
-                            al_bool((not (half is None))) and
+                            al_bool((al_len(tkt0) > 32)) and
                             (
-                                al_bool((al_at(half, 0) is None)) and
+                                al_bool((not (tls_psk_decode_client_ticket(al_sub(tkt0, 32, al_len(tkt0)), 1796577727) is None))) and
                                 (
-                                    al_bool(al_num_eq(al_at(half, 2), 2)) and
+                                    al_bool((al_len(tkt1) > 32)) and
                                     (
-                                        al_bool((not (rest is None))) and
+                                        al_bool((tls_psk_decode_client_ticket(al_sub(tkt1, 32, al_len(tkt1)), 1796577727) is None)) and
                                         (
-                                            al_bool(al_num_eq(al_len(al_at(rest, 0)), 1)) and
+                                            al_bool((not (tls_psk_decode_client_ticket(al_sub(tkt1, 32, al_len(tkt1)), 1796577728) is None))) and
                                             (
-                                                al_bool(al_num_eq(al_at(rest, 2), 0)) and
+                                                al_bool((not (half is None))) and
                                                 (
-                                                    al_bool((not (late is None))) and
+                                                    al_bool((al_at(half, 0) is None)) and
                                                     (
-                                                        al_bool((acr_tls__tls_ph_apply(conn, al_at(late, 0), True, 0) is None)) and
+                                                        al_bool(al_num_eq(al_at(half, 2), 2)) and
                                                         (
-                                                            al_bool((acr_tls__tls_ph_apply(conn, [(bytes_byte(24) + bytes_u24_be(1) + bytes_byte(2))], True, 0) is None)) and
+                                                            al_bool((not (rest is None))) and
                                                             (
-                                                                al_bool((tls_ph_split(nst, 0, None, 0, -1, None, None) is None)) and
+                                                                al_bool(al_num_eq(al_len(al_at(rest, 0)), 1)) and
                                                                 (
-                                                                    al_bool((tls_ph_split((bytes_byte(13) + bytes_u24_be(1) + bytes_byte(0)), 0, None, 0, -1, None, True) is None)) and
-                                                                    al_bool((tls_ph_split((bytes_byte(24) + bytes_u24_be(2) + bytes_u16_be(0)), 0, None, 0, -1, None, True) is None))
+                                                                    al_bool(al_num_eq(al_at(rest, 2), 0)) and
+                                                                    (
+                                                                        al_bool((not (late is None))) and
+                                                                        (
+                                                                            al_bool((acr_tls__tls_ph_apply(conn, al_at(late, 0), True, 0) is None)) and
+                                                                            (
+                                                                                al_bool((acr_tls__tls_ph_apply(conn, [(bytes_byte(24) + bytes_u24_be(1) + bytes_byte(2))], True, 0) is None)) and
+                                                                                (
+                                                                                    al_bool((tls_ph_split(nst, 0, None, 0, -1, None, None) is None)) and
+                                                                                    (
+                                                                                        al_bool((tls_ph_split((bytes_byte(13) + bytes_u24_be(1) + bytes_byte(0)), 0, None, 0, -1, None, True) is None)) and
+                                                                                        al_bool((tls_ph_split((bytes_byte(24) + bytes_u24_be(2) + bytes_u16_be(0)), 0, None, 0, -1, None, True) is None))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )

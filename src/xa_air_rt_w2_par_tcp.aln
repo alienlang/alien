@@ -522,6 +522,71 @@
         (ret scan 0)))
    ))
 
+;; Per-context pool output arenas: task result images bump-allocated from refcounted chunks of the block cache.
+(def- xa-air-rt-w2p-xfer-poa-routines ()
+  '(
+    ;; Output arena state [chunk, top] of the pool context running the current task, or 0: a pool worker's own TC
+    ;; slots 69952/69960 outside any nested steal, or [sc+2672, sc+2680] of the L0 steal scratch block for the L0
+    ;; caller (rt_pool_l0_lock admits one thread at a time); a nested L1 caller gets none (its scratch dies with it).
+    (routine "rt_w2p_poa_state" () -> (i64)
+      (attrs noguard)
+      (if (!= (tc-load non-main) 2) (ret 0))
+      (let* ((tc i64 (tc-load base))
+             (sb i64 (load i64 (i64->ptr (+ tc 69632)) 0)))
+        (if (== sb 0) (ret (+ tc 69952)))
+        (if (!= (load i64 (i64->ptr sb) 2376) 0) (ret 0))
+        (ret (+ (load i64 (i64->ptr sb) 200) 2672))))
+    ;; Drop one reference to an arena chunk ([ch] counts its live images plus one while it is open, [ch+8] is its
+    ;; size); the last one returns the chunk to the transfer block cache, which unmaps it when full.
+    (routine "rt_w2p_poa_unref" ((ch i64)) -> ()
+      (attrs noguard no-tc)
+      (if (== (xadd i64 (i64->ptr ch) 0 -1) 1)
+        (tailcall "rt_w2p_xf_blk_release" ch (load i64 (i64->ptr ch) 8))))
+    ;; Close the open chunk of arena state st (idle trim, worker exit, scratch teardown); live images keep it mapped.
+    (routine "rt_w2p_poa_drop" ((st i64)) -> ()
+      (attrs noguard no-tc)
+      (let ((ch i64 (load i64 (i64->ptr st) 0)))
+        (store i64 (i64->ptr st) 0 0)
+        (store i64 (i64->ptr st) 8 0)
+        (if (!= ch 0) (tailcall "rt_w2p_poa_unref" ch))))
+    ;; Bump-allocate a 64-byte aligned image of need bytes from arena state st, opening a chunk when the open one is
+    ;; full (1 MiB for images up to a third of it, else 4 MiB). Returns the image [chunk, 1 = arena marker, 0, ...], or
+    ;; 0 for st = 0, images above a third of 4 MiB or an unmappable chunk (the caller keeps its slab or block path).
+    (routine "rt_w2p_poa_alloc" ((st i64) (need i64)) -> (i64)
+      (attrs noguard)
+      (let ((sz i64 (and (+ need 63) -64)))
+        (if (or (== st 0) (u> sz 1398080)) (ret 0))
+        (let ((ch i64 (load i64 (i64->ptr st) 0))
+              (top i64 (load i64 (i64->ptr st) 8)))
+          (if (or (== ch 0) (u> (+ top sz) (load i64 (i64->ptr ch) 8)))
+            (let* ((cb i64 (if (u<= sz 349504) 1048576 4194304))
+                   (c0 i64 (call "rt_w2p_xf_blk_get" cb))
+                   (c i64 (if (!= c0 0) c0 (sys mmap 0 cb 3 34 -1 0))))
+              (if (or (<= c 0) (u> c -4096)) (ret 0))
+              (call-void "rt_w2p_poa_drop" st)
+              (store i64 (i64->ptr c) 0 1)
+              (store i64 (i64->ptr c) 8 cb)
+              (store i64 (i64->ptr st) 0 c)
+              (set! ch c)
+              (set! top 64)))
+          (xadd i64 (i64->ptr ch) 0 1)
+          (store i64 (i64->ptr st) 8 (+ top sz))
+          (let ((m i64 (+ ch top)))
+            (store i64 (i64->ptr m) 0 ch)
+            (store i64 (i64->ptr m) 8 1)
+            (store i64 (i64->ptr m) 16 0)
+            (ret m)))))
+    ;; Message for a small image of plen bytes past its 24-byte header: the pool context's output arena (poa != 0),
+    ;; else the 256-byte small-message slab of pool outputs (allow_small != 0, plen <= 232), else a slab node.
+    (routine "rt_w2p_xf_small_msg" ((poa i64) (allow_small i64) (plen i64)) -> (i64)
+      (attrs noguard)
+      (let ((am i64 (call "rt_w2p_poa_alloc" poa (+ 24 plen))))
+        (if (!= am 0) (ret am)))
+      (if (and (!= allow_small 0) (u<= plen 232))
+        (tailcall "rt_w2p_smsg_alloc"))
+      (tailcall "rt_w2p_msg_alloc" plen))
+   ))
+
 ;; Part 5 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_smsg_alloc (1 routine).
 (def- xa-air-rt-w2p-xfer-part-05 ()
   '(
@@ -580,9 +645,19 @@
             (store i64 (i64->ptr bm) 8 256)
             (store i64 (i64->ptr bm) 16 0)
             (ret bm)))))
-    ;; Flat medium leaves need one ordinary image, but no memo table or Cheney walk.
-    (routine "rt_w2p_xf_pack_medium" ((obj i64) (tg i64) (totb i64)) -> (i64 i64)
+    ;; Flat medium leaves need one ordinary image, but no memo table or Cheney walk. A pool context with an output
+    ;; arena (poa != 0, rt_w2p_poa_state) bump-allocates it there; otherwise it takes a pooled or mapped block.
+    (routine "rt_w2p_xf_pack_medium" ((obj i64) (tg i64) (totb i64) (poa i64)) -> (i64 i64)
       (attrs noguard)
+      (let ((am i64 (call "rt_w2p_poa_alloc" poa (+ 48 totb))))
+        (if (!= am 0)
+          (let ((ap ptr (i64->ptr am)))
+            (store i64 ap 16 (+ 24 totb))
+            (store i64 ap 24 (or tg -9223372036854775808))
+            (store i64 ap 32 totb)
+            (store i64 ap 40 0)
+            (memcpy (i64->ptr (+ am 48)) (i64->ptr obj) totb)
+            (ret am 0))))
       (let* ((bytes i64 (call "rt_w2p_xf_map_bytes" (+ 48 totb)))
              (cached i64 (call "rt_w2p_xf_blk_get" bytes))
              (msg i64 (if (!= cached 0) cached (sys mmap 0 bytes 3 34 -1 0))))
@@ -603,12 +678,11 @@
   '(routine "rt_w2p_xfer_pack_opt" ((v val) (allow_small i64)) -> (i64 i64)
       (attrs noguard)
       (let* ((vw i64 (val->i64 v))
-             (vtg i64 (and vw 7)))
+             (vtg i64 (and vw 7))
+             (poa i64 (if (!= allow_small 0) (call "rt_w2p_poa_state") 0)))
         ;; Fast path 1: immediate or permanent symbol needs zero memo table or Cheney scan.
         (if (or (== vtg 0) (== (and vtg 3) 3))
-          (let ((msg0 i64 (if (!= allow_small 0)
-                            (call "rt_w2p_smsg_alloc")
-                            (call "rt_w2p_msg_alloc" 24))))
+          (let ((msg0 i64 (call "rt_w2p_xf_small_msg" poa allow_small 24)))
             (if (== msg0 0) (ret 0 2))
             (let ((mp ptr (i64->ptr msg0)))
               (store i64 mp 16 24)
@@ -625,9 +699,7 @@
           (if (and (== (and vhdr 1799) 0) (u>= vtotb 16) (u<= vtotb 4048)
                    (or (== vsub 16) (== vsub 72) (== vsub 216) (== vsub 48)
                        (== vsub 56) (== vsub 88) (== vsub 136) (== vsub 184) (== vsub 248)))
-            (let ((msg1 i64 (if (and (!= allow_small 0) (u<= vtotb 208))
-                              (call "rt_w2p_smsg_alloc")
-                              (call "rt_w2p_msg_alloc" (+ 24 vtotb)))))
+            (let ((msg1 i64 (call "rt_w2p_xf_small_msg" poa allow_small (+ 24 vtotb))))
               (if (== msg1 0) (ret 0 2))
               (let ((mp ptr (i64->ptr msg1)))
                 (memcpy (i64->ptr (+ msg1 48)) (i64->ptr vobj) vtotb)
@@ -639,7 +711,7 @@
           ;; Larger pointer-free leaves below the adoption threshold keep the pooled copy path.
           (if (and (== (and vhdr 1799) 0) (u> vtotb 4048) (u< vtotb 1048576)
                    (or (== vsub 16) (== vsub 56) (== vsub 88) (== vsub 136) (== vsub 184) (== vsub 248)))
-            (tailcall "rt_w2p_xf_pack_medium" vobj vtg vtotb))
+            (tailcall "rt_w2p_xf_pack_medium" vobj vtg vtotb poa))
           ;; Fast path 2b: small vector whose elements are all immediates or permanent symbols
           (if (and (== vtg 5) (== vsub 104) (== (and vhdr 1799) 0) (u>= vtotb 16) (u<= vtotb 4048))
             (let* ((vlen i64 (load i64 (i64->ptr vobj) 8))
@@ -653,9 +725,7 @@
                         (progn (set! all_imm 0) (break))))
                     (set! f (+ f 8)))
                   (if (!= all_imm 0)
-                    (let ((msg2 i64 (if (and (!= allow_small 0) (u<= vtotb 208))
-                                      (call "rt_w2p_smsg_alloc")
-                                      (call "rt_w2p_msg_alloc" (+ 24 vtotb)))))
+                    (let ((msg2 i64 (call "rt_w2p_xf_small_msg" poa allow_small (+ 24 vtotb))))
                       (if (== msg2 0) (ret 0 2))
                       (let ((mp ptr (i64->ptr msg2)))
                         (memcpy (i64->ptr (+ msg2 48)) (i64->ptr vobj) vtotb)
@@ -721,28 +791,37 @@
              (nref i64 (load i64 (i64->ptr st) 88))
              (plen i64 (+ (+ 24 used) (shl nref 3)))
              (need i64 (and (+ plen 4119) -4096))
-             (msg i64 0))
-        (if (and (== status 0) (!= (load i64 (i64->ptr st) 56) 0))
-          (let ((cap i64 (load i64 (i64->ptr st) 8)))
-            (set! msg (load i64 (i64->ptr st) 0))
-            (store i64 (i64->ptr st) 56 0)
-            ;; Trim at a 16 KiB boundary on AArch64 (16 KiB-page kernels reject a 4 KiB-aligned munmap start).
-            (let ((keep i64 (if (== (arch-id) 1) (and (+ need 16383) -16384) need)))
-              (if (and (< (call "rt_w2p_xf_blk_cls" cap) 0) (>= (- cap keep) 65536))
-                (progn (sys-void munmap (+ msg keep) (- cap keep)) (set! cap keep))))
-            (store i64 (i64->ptr msg) 0 0)
-            (store i64 (i64->ptr msg) 8 cap))
-          (if (== status 0)
-            (progn
-              (set! msg (if (and (!= allow_small 0) (u<= plen 232))
-                          (call "rt_w2p_smsg_alloc")
-                          (call "rt_w2p_msg_alloc" plen)))
-              (if (== msg 0)
-                (set! status 2)
-                (progn
-                  (if (> need (if (== (arch-id) 1) 16384 4096))
-                    (progn (store i64 (i64->ptr msg) 0 0) (store i64 (i64->ptr msg) 8 need)))
-                  (memcpy (i64->ptr (+ msg 48)) (i64->ptr (+ (load i64 (i64->ptr st) 0) 48)) used))))))
+             ;; A pool context with an output arena copies a reference-free image there when it sits in the stack
+             ;; buffer or a mapped buffer of at most 256 KiB (which then goes back to the block cache below), so small
+             ;; and medium task images keep no pooled block or fresh mapping of their own; a larger mapped buffer, cheaper
+             ;; to keep than to copy, still becomes the image itself.
+             (msg i64 (if (and (== status 0) (== nref 0) (!= allow_small 0)
+                               (or (== (load i64 (i64->ptr st) 56) 0) (u<= plen 262144)))
+                        (call "rt_w2p_poa_alloc" (call "rt_w2p_poa_state") (+ 24 plen))
+                        0)))
+        (if (!= msg 0)
+          (memcpy (i64->ptr (+ msg 48)) (i64->ptr (+ (load i64 (i64->ptr st) 0) 48)) used)
+          (if (and (== status 0) (!= (load i64 (i64->ptr st) 56) 0))
+            (let ((cap i64 (load i64 (i64->ptr st) 8)))
+              (set! msg (load i64 (i64->ptr st) 0))
+              (store i64 (i64->ptr st) 56 0)
+              ;; Trim at a 16 KiB boundary on AArch64 (16 KiB-page kernels reject a 4 KiB-aligned munmap start).
+              (let ((keep i64 (if (== (arch-id) 1) (and (+ need 16383) -16384) need)))
+                (if (and (< (call "rt_w2p_xf_blk_cls" cap) 0) (>= (- cap keep) 65536))
+                  (progn (sys-void munmap (+ msg keep) (- cap keep)) (set! cap keep))))
+              (store i64 (i64->ptr msg) 0 0)
+              (store i64 (i64->ptr msg) 8 cap))
+            (if (== status 0)
+              (progn
+                (set! msg (if (and (!= allow_small 0) (u<= plen 232))
+                            (call "rt_w2p_smsg_alloc")
+                            (call "rt_w2p_msg_alloc" plen)))
+                (if (== msg 0)
+                  (set! status 2)
+                  (progn
+                    (if (> need (if (== (arch-id) 1) 16384 4096))
+                      (progn (store i64 (i64->ptr msg) 0 0) (store i64 (i64->ptr msg) 8 need)))
+                    (memcpy (i64->ptr (+ msg 48)) (i64->ptr (+ (load i64 (i64->ptr st) 0) 48)) used)))))))
         (if (== status 0)
           (progn
             (store i64 (i64->ptr msg) 16 (if (> nref 0) (or plen 288230376151711744) plen))
@@ -972,6 +1051,7 @@
       (xa-air-rt-w2p-xfer-part-03)
       (xa-air-rt-w2p-xfer-fast-value)
       (xa-air-rt-w2p-xfer-part-04)
+      (xa-air-rt-w2p-xfer-poa-routines)
       (xa-air-rt-w2p-xfer-part-05)
       (list (xa-air-rt-w2p-xfer-pack-opt-form))
       (xa-air-rt-w2p-xfer-part-06)
@@ -2122,13 +2202,14 @@
 (def- xa-air-rt-w2p-grow-part-03 ()
   '(
     ;; Park-time heap trim of an idle pool worker, once per new L0 generation `gen` it saw (trim_gen: the generation of
-    ;; its last trim, -1 when disabled). The worker's tasks all ran rt_w2p_pool_reset_scratch, so nothing in its heap is
-    ;; live: MADV_DONTNEED drops the nursery past its first 2 MiB boundary at least 1 MiB in (whole huge pages) and the
-    ;; whole old generation, keeping the mappings and their huge-page advice. The worker frees the pages it touched on
-    ;; its own CPU under the shared mmap lock, instead of process exit freeing them remotely one by one, and a parked
-    ;; pool keeps no stale memory. Only static ELF builds with MAP_NORESERVE heaps (the pool premapped the old
-    ;; generation: unconstrained rlimits; never a --sandbox-worker, whose seccomp filter kills madvise) trim; a failed
-    ;; madvise returns -1 (disabled).
+    ;; its last trim, -1 when disabled), after the grace wait of rt_w2p_pool_park found no new job. The worker's tasks
+    ;; all ran rt_w2p_pool_reset_scratch, so nothing in its heap is live: MADV_DONTNEED drops the nursery past its first
+    ;; 2 MiB boundary at least 1 MiB in (whole huge pages) and the whole old generation, keeping the mappings and their
+    ;; huge-page advice, and the worker closes its task output arena. The worker frees the pages it touched on its own
+    ;; CPU under the shared mmap lock, instead of process exit freeing them remotely one by one, and a parked pool keeps
+    ;; no stale memory. Only static ELF builds with MAP_NORESERVE heaps (the pool premapped the old generation:
+    ;; unconstrained rlimits; never a --sandbox-worker, whose seccomp filter kills madvise) trim; a failed madvise
+    ;; returns -1 (disabled).
     (routine "rt_w2p_pool_park_trim" ((trim_gen i64) (gen i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -2148,6 +2229,7 @@
           (if (!= (sys madvise ks nlen 4) 0) (ret -1)))
         (if (and (!= os 0) (u> oe os) (> olen 0))
           (if (!= (sys madvise os olen 4) 0) (ret -1)))
+        (call-void "rt_w2p_poa_drop" (+ (tc-load base) 69952))
         (ret gen)))
    ))
 

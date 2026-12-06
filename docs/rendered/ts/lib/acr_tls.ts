@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 169 fns, 3 structs | 67 effectful]
+// [Alien pure view (ts) | 170 fns, 3 structs | 67 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -875,7 +875,8 @@ export namespace acr_tls {
 
   /**
    * Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
-   * single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket).
+   * single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
+   * scope, and anchored wall-clock second + monotonic nanosecond base).
    */
   export interface TLSConnMeta {
     readonly updateOwed: boolean;
@@ -891,6 +892,7 @@ export namespace acr_tls {
     readonly ticket: string;
     readonly ticketScope: string;
     readonly ticketEpoch: bigint;
+    readonly ticketBaseNs: bigint;
   }
 
   /**
@@ -1309,11 +1311,26 @@ export namespace acr_tls {
     return sha256(("alien-tls13-client-scope-v1" + sha256(host) + sha256(al_str(port)) + sha256(tlsclientcfgSni(cfg)) + sha256(tlsclientcfgPin(cfg)) + sha256(tlsclientcfgCaPem(cfg)) + sha256(tlsclientcfgKey(cfg)) + sha256(tlsAlpnWire(tlsclientcfgAlpn(cfg), null)) + sha256(tlsBuildCert(tlsclientcfgCertChain(cfg))) + sha256((al_truthy(tlsclientcfgInsecure(cfg)) ? "1" : "0")) + sha256(formatSexp(tlsclientcfgGroups(cfg)))));
   }
 
+  /**
+   * Advance an anchored wall-clock second base by whole elapsed monotonic seconds without phase-rollover skew:
+   * floor(W0) + floor(t1 - t0) <= floor(W0 + (t1 - t0)) = floor(W1) always holds for monotonic wall clocks.
+   */
+  // local
+  function tlsAnchoredNowSec(baseSec: bigint, baseNs: bigint, nowNs: bigint): bigint {
+    if ((baseSec <= 0n)) {
+      return 0n;
+    } else {
+      const dt = al_wrap((nowNs - baseNs));
+      return al_wrap((baseSec + ((dt < 0n) ? 0n : al_wrap(al_div(dt, 1000000000n)))));
+    }
+  }
+
   /** Install the wall-clock anchor once, leaving application reads in the !io capability. */
   // local
-  function tlsClientInstallTicketContext(c: TLSConnection, scope: string, epoch: bigint): TLSConnection {
-    const meta = tlsconnmetaWithTicketScope(tlsconnectionMeta(c), scope);
-    return tlsconnectionWithMeta(c, tlsconnmetaWithTicketEpoch(meta, epoch));
+  function tlsClientInstallTicketContext(c: TLSConnection, scope: string, baseSec: bigint, baseNs: bigint): TLSConnection {
+    const m1 = tlsconnmetaWithTicketScope(tlsconnectionMeta(c), scope);
+    const m2 = tlsconnmetaWithTicketEpoch(m1, baseSec);
+    return tlsconnectionWithMeta(c, tlsconnmetaWithTicketBaseNs(m2, baseNs));
   }
 
   /** One key share per configured group, reusing X25519 scalar priv inside X25519MLKEM768; nil if a share fails. */
@@ -1347,7 +1364,7 @@ export namespace acr_tls {
    */
   // local
   /** @caps (!io !fs-ro) */
-  function tlsConnectPskImpl(host: string, port: bigint, cfg: Tlsclientcfg, timeoutMs: bigint, tkt: Tlsclientticket | null, scope: string, epoch: bigint): TLSConnection | null {
+  function tlsConnectPskImpl(host: string, port: bigint, cfg: Tlsclientcfg, timeoutMs: bigint, tkt: Tlsclientticket | null, scope: string, baseSec: bigint, baseNs: bigint): TLSConnection | null {
     if ((!al_truthy(tlsClientTrustOk(cfg)))) {
       return null;
     } else {
@@ -1371,10 +1388,11 @@ export namespace acr_tls {
               tlsclientcfgAlpn(cfg)
             )
         );
-        const now = al_wrap((epoch + al_wrap(al_div(sysTimeNs(), 1000000000n))));
+        const now = tlsAnchoredNowSec(baseSec, baseNs, sysTimeNs());
         const ch = (
           ((!(shares === null)) &&
             (!(tkt === null)) &&
+            (now > 0n) &&
             al_truthy(tlsPskClientFreshP(tkt, now)) &&
             al_truthy(i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg))))
             ? tlsPskAppendChExt(ch0, tkt, now, "")
@@ -1409,7 +1427,7 @@ export namespace acr_tls {
               if ((conn === null)) {
                 return null;
               } else {
-                return tlsClientInstallTicketContext(conn, scope, epoch);
+                return tlsClientInstallTicketContext(conn, scope, baseSec, baseNs);
               }
             }
           }
@@ -1422,7 +1440,7 @@ export namespace acr_tls {
   // local
   /** @caps (!io !fs-ro) */
   function tlsConnectImpl(host: string, port: bigint, cfg: Tlsclientcfg, timeoutMs: bigint): TLSConnection | null {
-    return tlsConnectPskImpl(host, port, cfg, timeoutMs, null, "", 0n);
+    return tlsConnectPskImpl(host, port, cfg, timeoutMs, null, "", 0n, 0n);
   }
 
   /**
@@ -1523,15 +1541,16 @@ export namespace acr_tls {
       );
       const scope = tlsClientTicketScope(host, port, cfg);
       const now = x509NowSeconds();
-      const epoch = ((now < 0n) ? 0n : al_wrap((now - al_wrap(al_div(sysTimeNs(), 1000000000n)))));
+      const baseNs = sysTimeNs();
+      const baseSec = ((now > 0n) ? now : 0n);
       const tkt = (
-        ((!(epoch === 0n)) &&
+        ((baseSec > 0n) &&
           (al_len(tktRaw) > 32n) &&
           al_truthy(bytesCtEq(al_sub(tktRaw, 0n, 32n), scope)))
-          ? tlsPskDecodeClientTicket(al_sub(tktRaw, 32n, al_len(tktRaw)), now)
+          ? tlsPskDecodeClientTicket(al_sub(tktRaw, 32n, al_len(tktRaw)), baseSec)
           : null
       );
-      return tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, epoch);
+      return tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, baseSec, baseNs);
     }
   }
 
@@ -1859,7 +1878,7 @@ export namespace acr_tls {
       tlsSeqZero(),
       (ak.get(sym("c-ap")) ?? null),
       (ak.get(sym("s-ap")) ?? null),
-      makeTlsconnmeta(null, cipher, alpn, peer, "", 0n, 0n, 0n, resumed, resSecret, "", "", 0n)
+      makeTlsconnmeta(null, cipher, alpn, peer, "", 0n, 0n, 0n, resumed, resSecret, "", "", 0n, 0n)
     );
   }
 
@@ -2624,7 +2643,7 @@ export namespace acr_tls {
       tlsSeqZero(),
       sec,
       sec,
-      makeTlsconnmeta(null, 4865n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n)
+      makeTlsconnmeta(null, 4865n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
     );
     const b = tlsSealBatch(conn, "hi", 0n, null, 0n);
     const recs = ((b === null) ? null : reverse(al_at(b, 2n)));
@@ -2646,7 +2665,7 @@ export namespace acr_tls {
       tlsSeqZero(),
       sec,
       sec,
-      makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n)
+      makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
     );
     return (
       (!(b === null))
@@ -2711,7 +2730,7 @@ export namespace acr_tls {
 
   /** Capture a validated NewSessionTicket into client connection metadata (rejecting lifetime > 604800). */
   // local
-  function tlsPhCaptureTicket(c: TLSConnection, m: string, nowSec: bigint): TLSConnection | null {
+  function tlsPhCaptureTicket(c: TLSConnection, m: string, nowNs: bigint): TLSConnection | null {
     if ((!al_truthy(tlsTicketOk(m)))) {
       return null;
     } else {
@@ -2721,7 +2740,8 @@ export namespace acr_tls {
       } else {
         const meta = tlsconnectionMeta(c);
         const rms = tlsconnmetaResSecret(meta);
-        if ((al_equal(rms, "") || (tlsconnmetaTicketEpoch(meta) === 0n))) {
+        const recvSec = tlsAnchoredNowSec(tlsconnmetaTicketEpoch(meta), tlsconnmetaTicketBaseNs(meta), nowNs);
+        if ((al_equal(rms, "") || (recvSec <= 0n))) {
           return c;
         } else {
           const tkt = tlsPskParseNst(
@@ -2730,7 +2750,7 @@ export namespace acr_tls {
             tlsconnmetaCipher(meta),
             tlsconnmetaAlpn(meta),
             tlsconnmetaPeerCert(meta),
-            al_wrap((nowSec + tlsconnmetaTicketEpoch(meta)))
+            recvSec
           );
           if ((tkt === null)) {
             return c;
@@ -2750,17 +2770,17 @@ export namespace acr_tls {
    * with nothing held (it changes keys); NewSessionTicket is validated and captured for PSK resumption.
    */
   // local
-  function tlsPhApply(c: TLSConnection, msgs: readonly string[], aligned: boolean, nowSec: bigint): TLSConnection | null {
+  function tlsPhApply(c: TLSConnection, msgs: readonly string[], aligned: boolean, nowNs: bigint): TLSConnection | null {
     if ((msgs === null)) {
       return c;
     } else {
       const m = head(msgs);
       if ((al_at(m, 0n) === 4n)) {
-        const c1 = tlsPhCaptureTicket(c, m, nowSec);
+        const c1 = tlsPhCaptureTicket(c, m, nowNs);
         if ((c1 === null)) {
           return null;
         } else {
-          return tlsPhApply(c1, tail(msgs), aligned, nowSec);
+          return tlsPhApply(c1, tail(msgs), aligned, nowNs);
         }
       } else if (((al_at(m, 0n) === 24n) && al_truthy(aligned) && (tail(msgs) === null) && (al_at(m, 4n) <= 1n))) {
         return tlsRotate(c, al_bool((!al_truthy(tlsconnectionClient(c)))), al_or(tlsUpdateOwed(c), () => al_bool((al_at(m, 4n) === 1n))));
@@ -2805,7 +2825,7 @@ export namespace acr_tls {
           if ((sp === null)) {
             return null;
           } else {
-            const c2 = tlsPhApply(next, al_at(sp, 0n), al_bool((al_at(sp, 2n) === 0n)), al_wrap(al_div(sysTimeNs(), 1000000000n)));
+            const c2 = tlsPhApply(next, al_at(sp, 0n), al_bool((al_at(sp, 2n) === 0n)), sysTimeNs());
             if ((c2 === null)) {
               return null;
             } else {
@@ -2926,7 +2946,7 @@ export namespace acr_tls {
       makeWord64(0n, 7n),
       sec,
       sec,
-      makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n)
+      makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, "", "", "", 0n, 0n)
     );
     const ku = (bytesByte(24n) + bytesU24Be(1n) + bytesByte(1n));
     const nst = (bytesByte(4n) + bytesU24Be(15n) + bytesU32Be(3600n) + bytesU32Be(0n) + bytesByte(1n) + "a" + bytesU16Be(1n) + "b" + bytesU16Be(0n));
@@ -2943,6 +2963,23 @@ export namespace acr_tls {
         : tlsPhSplit(al_sub(ku, 2n, 5n), 0n, al_at(half, 1n), al_at(half, 2n), al_at(half, 3n), null, true)
     );
     const late = tlsPhSplit((ku + nst), 0n, null, 0n, -1n, null, true);
+    const anc = tlsClientInstallTicketContext(makeTlsconnection(
+      -1n,
+      true,
+      sec,
+      iv,
+      sec,
+      iv,
+      tlsSeqZero(),
+      tlsSeqZero(),
+      sec,
+      sec,
+      makeTlsconnmeta(null, 4867n, "", "", "", 0n, 0n, 0n, null, sec, "", "", 0n, 0n)
+    ), sec, 1796577727n, 27842997000000n);
+    const cap0 = tlsPhApply(anc, [nst], true, 27843017000000n);
+    const tkt0 = ((cap0 === null) ? "" : acrTlsTakeTicket(cap0));
+    const cap1 = tlsPhApply(anc, [nst], true, 27844017000000n);
+    const tkt1 = ((cap1 === null) ? "" : acrTlsTakeTicket(cap1));
     return (
       (!(rot === null))
         ? (
@@ -2954,28 +2991,43 @@ export namespace acr_tls {
                 (
                   al_equal(tlsconnectionCSecret(rot), sec) &&
                   (
-                    al_bool((!(half === null))) &&
+                    al_bool((al_len(tkt0) > 32n)) &&
                     (
-                      al_bool((al_at(half, 0n) === null)) &&
+                      al_bool((!(tlsPskDecodeClientTicket(al_sub(tkt0, 32n, al_len(tkt0)), 1796577727n) === null))) &&
                       (
-                        al_bool((al_at(half, 2n) === 2n)) &&
+                        al_bool((al_len(tkt1) > 32n)) &&
                         (
-                          al_bool((!(rest === null))) &&
+                          al_bool((tlsPskDecodeClientTicket(al_sub(tkt1, 32n, al_len(tkt1)), 1796577727n) === null)) &&
                           (
-                            al_bool((al_len(al_at(rest, 0n)) === 1n)) &&
+                            al_bool((!(tlsPskDecodeClientTicket(al_sub(tkt1, 32n, al_len(tkt1)), 1796577728n) === null))) &&
                             (
-                              al_bool((al_at(rest, 2n) === 0n)) &&
+                              al_bool((!(half === null))) &&
                               (
-                                al_bool((!(late === null))) &&
+                                al_bool((al_at(half, 0n) === null)) &&
                                 (
-                                  al_bool((tlsPhApply(conn, al_at(late, 0n), true, 0n) === null)) &&
+                                  al_bool((al_at(half, 2n) === 2n)) &&
                                   (
-                                    al_bool((tlsPhApply(conn, [(bytesByte(24n) + bytesU24Be(1n) + bytesByte(2n))], true, 0n) === null)) &&
+                                    al_bool((!(rest === null))) &&
                                     (
-                                      al_bool((tlsPhSplit(nst, 0n, null, 0n, -1n, null, null) === null)) &&
+                                      al_bool((al_len(al_at(rest, 0n)) === 1n)) &&
                                       (
-                                        al_bool((tlsPhSplit((bytesByte(13n) + bytesU24Be(1n) + bytesByte(0n)), 0n, null, 0n, -1n, null, true) === null)) &&
-                                        al_bool((tlsPhSplit((bytesByte(24n) + bytesU24Be(2n) + bytesU16Be(0n)), 0n, null, 0n, -1n, null, true) === null))
+                                        al_bool((al_at(rest, 2n) === 0n)) &&
+                                        (
+                                          al_bool((!(late === null))) &&
+                                          (
+                                            al_bool((tlsPhApply(conn, al_at(late, 0n), true, 0n) === null)) &&
+                                            (
+                                              al_bool((tlsPhApply(conn, [(bytesByte(24n) + bytesU24Be(1n) + bytesByte(2n))], true, 0n) === null)) &&
+                                              (
+                                                al_bool((tlsPhSplit(nst, 0n, null, 0n, -1n, null, null) === null)) &&
+                                                (
+                                                  al_bool((tlsPhSplit((bytesByte(13n) + bytesU24Be(1n) + bytesByte(0n)), 0n, null, 0n, -1n, null, true) === null)) &&
+                                                  al_bool((tlsPhSplit((bytesByte(24n) + bytesU24Be(2n) + bytesU16Be(0n)), 0n, null, 0n, -1n, null, true) === null))
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
                                       )
                                     )
                                   )

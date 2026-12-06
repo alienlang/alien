@@ -1969,8 +1969,9 @@ decimal_at(S, Off, V) ->
     end.
 
 %% Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
-%% /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
-%% 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
+%% /sys/class/rtc/rtc0/since_epoch when present and within [-1, +3]s (eliminating floor(btime)+floor(uptime)
+%% 0..1.99s truncation lag and preventing a +2s->+3s boundary flap back to proc-now, while still rejecting
+%% unsynced or local-time hardware RTCs).
 % !caps: !fs-ro
 % -spec x509_now_seconds() -> integer().
 x509_now_seconds() ->
@@ -1988,7 +1989,8 @@ x509_now_seconds() ->
             case ((al_len(RtcS) > 0) andalso (al_at(RtcS, 0) >= 48) andalso (al_at(RtcS, 0) =< 57)) of
                 true ->
                     Rtc = decimal_at(RtcS, 0, 0),
-                    case ((Rtc >= ProcNow) andalso (al_wrap((Rtc - ProcNow)) =< 2)) of
+                    Diff = al_wrap((Rtc - ProcNow)),
+                    case ((Diff >= -1) andalso (Diff =< 3)) of
                         true -> Rtc;
                         false -> ProcNow
                     end;

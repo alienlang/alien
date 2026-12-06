@@ -195,6 +195,7 @@ function xaAirRtPalLibLifecycleState(): unknown {
           [sym("and"), [sym("!="), sym("rb"), 0n], [sym(">"), sym("rcap"), 0n]],
           [sym("call-void"), "rt_pal_munmap_raw", sym("rb"), [sym("shl"), sym("rcap"), 3n]]
         ],
+        [sym("call-void"), "rt_w2p_poa_drop", [sym("+"), sym("sc"), 2672n]],
         [sym("if"), [sym("u>"), sym("nc"), 64n], [sym("set!"), sym("nc"), 64n]],
         [
           sym("let"),

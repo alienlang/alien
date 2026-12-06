@@ -75,6 +75,8 @@
         (if (and (!= ns 0) (> nsz 0)) (call-void "rt_pal_munmap_raw" ns nsz))
         (if (and (!= os 0) (u> oe os)) (call-void "rt_pal_munmap_raw" os (- oe os)))
         (if (and (!= rb 0) (> rcap 0)) (call-void "rt_pal_munmap_raw" rb (shl rcap 3)))
+        ;; Close the L0 caller's task output arena (rt_w2p_poa_state); its chunk returns to the block cache.
+        (call-void "rt_w2p_poa_drop" (+ sc 2672))
         ;; Unmap every 16 KiB small-message slab chunk recorded at [sc+2160..2671] by rt_w2p_smsg_alloc.
         (if (u> nc 64) (set! nc 64))
         (let ((ci i64 0))

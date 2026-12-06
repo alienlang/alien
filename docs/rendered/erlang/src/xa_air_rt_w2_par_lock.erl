@@ -1645,6 +1645,7 @@ xa_air_rt_w2p_lock_part_10() ->
                         ]
                     ]
                 ],
+                ['if', ['==', ab, 1], [tailcall, "rt_w2p_poa_unref", [load, i64, mp, 0]]],
                 [
                     'if',
                     ['==', ab, 256],
