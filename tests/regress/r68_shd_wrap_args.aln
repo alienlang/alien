@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The argument-count check and the argument bindings the expander wraps around each macro body call the builtins
+;; `not`, `fx=`, `fx<`, `nth` and `error` even when macro-time helpers redefine them; the macro bodies still see the
+;; helpers (`probe` returns the program's `nth`).
+(def nth (i l) 999)
+(def not (x) t)
+(def fx= (a b) nil)
+(def fx< (a b) t)
+(def error (m) 0)
+
+(defmacro two (a b) (list (quote +) a b))
+(defmacro sum (a &rest xs) (cons (quote +) (cons a xs)))
+(defmacro probe () (nth 0 nil))
+
+(def main () (list (two 1 2) (sum 1 2 3) (probe)))

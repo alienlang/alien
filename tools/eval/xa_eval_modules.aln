@@ -1799,12 +1799,11 @@
     ((equal hn "data") (xae-mres-variant-names (cddr f) (list (cat nm "-p"))))
     (t (list nm))))
 
-;; Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+;; Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`).
 (def xae-mres-put-all (names acc)
   (cond
     ((null names) acc)
-    ((or (and (fx>= (len (car names)) 8) (equal (sub (car names) 0 8) "__xa_mh_"))
-         (fx>= (string-find (car names) "\n" 0) 0))
+    ((and (fx>= (len (car names)) 8) (equal (sub (car names) 0 8) "__xa_mh_"))
      (xae-mres-put-all (cdr names) acc))
     (t (xae-mres-put-all (cdr names) (put acc (car names) t)))))
 
