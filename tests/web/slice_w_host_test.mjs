@@ -975,6 +975,60 @@ test("animations: WAAPI one-shot from presented value, spring linear() ends at e
   const a = el.anims.find((x) => x.frames[0].transform);
   eq(a.opts.duration, 260); ok(a.opts.easing.startsWith("linear(")); eq(a.frames[1].transform, el.style.transform);
 });
+test("animations: ANIM_DURATION_MS=0 cancels both in-flight WAAPI animations and starts none", async () => {
+  const r = await booted();
+  const el = r.host.rec.els.get(2).el;
+  r.core.responses.push(() => ({ patch: ambp(0, 1, 2, [OP.i32(2, 23, 512), OP.i32(2, 27, 260), OP.i32(2, 1, 128)]) }));
+  r.host.enqueue({ kind: 8 }); await tick();
+  eq(el.anims.length, 2, "transform + opacity animations"); ok(el.anims.every((a) => a.playState === "running"));
+  r.core.responses.push(() => ({ patch: ambp(0, 1, 3, [OP.i32(2, 27, 0), OP.i32(2, 23, 256)]) }));
+  r.host.enqueue({ kind: 8 }); await tick();
+  eq(el.anims.length, 2, "no new animation at duration 0"); ok(el.anims.every((a) => a.playState === "idle"), "both cancelled (snap)");
+  const rr = r.host.rec.els.get(2); eq(rr.anim, null); eq(rr.anim2, null);
+});
+test("animations: reparenting cancels both in-flight WAAPI animations and skips new ones", async () => {
+  const r = await booted({ tree: baseTree(1, [OP.create(4, 0), OP.insert(1, 4, 2), OP.frame(4, 0, 0, 3200, 3200)]) });
+  const el = r.host.rec.els.get(2).el;
+  r.core.responses.push(() => ({ patch: ambp(0, 1, 2, [OP.i32(2, 23, 512), OP.i32(2, 27, 260), OP.i32(2, 1, 128)]) }));
+  r.host.enqueue({ kind: 8 }); await tick();
+  eq(el.anims.length, 2);
+  r.core.responses.push(() => ({ patch: ambp(0, 1, 3, [OP.remove(1, 2), OP.insert(4, 2, 0), OP.i32(2, 23, 256), OP.i32(2, 1, 200)]) }));
+  r.host.enqueue({ kind: 8 }); await tick();
+  eq(el.parentNode, r.host.rec.els.get(4).box, "reparented");
+  eq(el.anims.length, 2, "no animation started on reparent"); ok(el.anims.every((a) => a.playState === "idle"), "both cancelled");
+});
+test("gestures: unbinding the last PAN event resets touch-action to pan-y", async () => {
+  const r = await booted({ tree: baseTree(1, [OP.bind(2, 16, 51)]) });
+  const el = r.host.rec.els.get(2).el;
+  eq(el.style.touchAction, "none");
+  r.core.responses.push(() => ({ patch: ambp(0, 1, 2, [OP.bind(2, 16, 0)]) }));
+  r.host.enqueue({ kind: 8 }); await tick();
+  deq(r.host.rec.committed.nodes.get(2).b, {}, "empty binding map"); eq(el.style.touchAction, "pan-y");
+});
+test("host: FULL_RESET from a standalone rAF turn drains its cancels right after Phase 4", async () => {
+  const r = await booted({ tree: pinchTree(1) });
+  r.host.gesture(2, 15, true);
+  r.host.emitContinuous({ kind: 15, target: 2, handler: 50, arg0: 300, arg3: 1, arg4: 1 });
+  r.core.responses.push(() => ({ patch: pinchTree(2, 50) }), () => ({ rc: 0 }));
+  const from = r.core.batches.length;
+  r.flushRaf();
+  deq(recsOf(r, from).map((b) => b.map((x) => `${x.kind}:${x.arg4}`).join(",")), ["15:1", "15:3"], "cancel turn runs without waiting for the next event");
+  eq(r.host.cancelQ.length, 0);
+});
+test("native: schema lookups reject inherited Object.prototype keys", async () => {
+  for (const k of ["__proto__", "constructor", "toString", "valueOf", "hasOwnProperty"]) {
+    eq(N.validateServiceBody("native.share", `{"${k}":"evil","text":"ok"}`), null, "share " + k);
+    eq(N.validateServiceBody("native.clipboard", `{"${k}":"evil","text":"ok"}`), null, "clipboard " + k);
+    eq(N.validateServiceBody("native.open_url", `{"${k}":"evil","url":"https://example.com"}`), null, "open_url " + k);
+    eq(N.validateServiceBody(k, '{"text":"ok"}'), null, "service " + k);
+  }
+  deq(N.validateServiceBody("native.share", '{"text":"ok"}'), { text: "ok" });
+  let shared = 0;
+  const reg = N.installStandardServices(new N.AlienWebNativeRegistry(), { navigator: { share: async () => { shared++; } } });
+  const body = '{"constructor":"evil","text":"ok"}';
+  eq((await N.dispatchNative(reg, `native.share\n${body}`, new G.ActivationPermit(), { userActivation: { isActive: true } })).status, -26);
+  eq(shared, 0, "no OS side effect");
+});
 
 test("measure: whitespace wrap, grapheme split of overlong tokens, ZWJ kept whole, no-wrap bounds, maxLines", () => {
   const m = measurer();

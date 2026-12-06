@@ -217,17 +217,19 @@ export class Reconciler {
     if (k === SCROLL) r.box.style.height = (p[17] | 0) / 16 + "px";
     if (k === LAZY && n.lw) this.listWindow(n.lw, r, fresh);
     if (k === NATIVE) this.native(n, prev, fresh, r);
-    if (this.gestures && Object.keys(n.b).length) this.gestures.sync(el, n.id, n.b);
-    if (!fresh && prev) this.animate(r, p, visual(prev.p), v);
+    if (this.gestures && (Object.keys(n.b).length || el.amG)) this.gestures.sync(el, n.id, n.b);
+    if (!fresh && prev) this.animate(r, p, visual(prev.p), v, prev.parent !== n.parent);
   }
-  animate(r, p, a, b) {
+  animate(r, p, a, b, moved) {
     const dur = p[27] | 0, curve = p[28] | 0, el = r.el, tC = a.transform !== b.transform;
-    if (!dur || !el.animate || (!tC && a.opacity === b.opacity && a.backgroundColor === b.backgroundColor)) return;
-    const reduce = this.win.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches, cs = this.win.getComputedStyle?.(el);
-    const from = (key) => (r.anim?.playState === "running" && cs?.[key]) || a[key];
-    r.anim?.cancel();
-    if (tC && !reduce) r.anim = el.animate([{ transform: from("transform") }, { transform: b.transform }], { duration: dur, easing: curve > 1 ? springEasing(curve) : curve ? EASE : "linear" });
-    el.animate([{ opacity: from("opacity"), backgroundColor: from("backgroundColor") }, { opacity: b.opacity, backgroundColor: b.backgroundColor }],
+    if (dur && !moved && (!el.animate || (!tC && a.opacity === b.opacity && a.backgroundColor === b.backgroundColor))) return;
+    const run = (x) => x?.playState === "running", cs = (run(r.anim) || run(r.anim2)) && this.win.getComputedStyle?.(el);
+    const [t, o, bg] = ["transform", "opacity", "backgroundColor"].map((k) => (cs && cs[k]) || a[k]);
+    r.anim?.cancel(); r.anim2?.cancel(); r.anim = r.anim2 = null;
+    if (!dur || moved) return;
+    const reduce = this.win.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (tC && !reduce) r.anim = el.animate([{ transform: t }, { transform: b.transform }], { duration: dur, easing: curve > 1 ? springEasing(curve) : curve ? EASE : "linear" });
+    r.anim2 = el.animate([{ opacity: o, backgroundColor: bg }, { opacity: b.opacity, backgroundColor: b.backgroundColor }],
       { duration: reduce ? Math.min(150, dur) : dur, easing: curve ? EASE : "linear" });
   }
   native(n, prev, fresh, r) {

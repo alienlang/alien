@@ -22,7 +22,7 @@ export class AlienWebHost {
       ledger: EMPTY_LEDGER, preReset: EMPTY_LEDGER,
       registry: o.registry || installStandardServices(new AlienWebNativeRegistry(), { navigator: nav, document: doc }),
       measurer: o.measurer || new TextMeasurer({ ctx: doc.createElement("canvas").getContext("2d") }) });
-    this.coal = new Coalescer((recs) => this.guard(() => this.turn(recs, null)), o.raf);
+    this.coal = new Coalescer((recs) => { this.guard(() => this.turn(recs, null)); this.drain(1); }, o.raf);
     this.gestures = new GestureController(this, { now, timers: o.timers });
     this.rec = new Reconciler({ doc, mount: o.mount, measurer: this.measurer, gestures: this.gestures, registry: this.registry,
       win, assetUrl: o.assetUrl, cb: this });
