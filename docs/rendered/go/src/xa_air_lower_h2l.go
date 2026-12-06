@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -623,6 +623,30 @@ func xaAirH2lOpMayBeKindP(op any, kindMap any, valtbl any, blocks any, target an
 	return xaAirH2lKindMayBeP(xaAirH2lOpKnownKind(op, kindMap, valtbl, blocks), target)
 }
 
+// True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+// fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+func xaAirH2lAtFixP(rtn any, args any, kindMap any) any {
+	return alAnd(
+		alEqual(rtn, "rt_b_at"),
+		func() any {
+			return alAnd(
+				(xaListLen(args) == 3),
+				func() any {
+					return alAnd(
+						alEq(xaAirVOpTag(nth(1, args)), alSym("var")),
+						func() any {
+							return func() any {
+								k := xaSbGetVal(xaAirVOpArg1(nth(1, args)), kindMap)
+								return (alEqual(k, "i32-vec") || alEqual(k, "u8-vec") || alEqual(k, "string") || alEqual(k, "str"))
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 // payload, or runtime callee.
 func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any {
@@ -791,7 +815,8 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 			alEqual(rtn, "rt_b_bytes_find_json_special") ||
 			alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
-			alEqual(rtn, "rt_b_strbuf_len")) {
+			alEqual(rtn, "rt_b_strbuf_len") ||
+			alTruthy(xaAirH2lAtFixP(rtn, args, kindMap))) {
 			return "fix"
 		} else {
 			return xaWordRtKind(rtn)

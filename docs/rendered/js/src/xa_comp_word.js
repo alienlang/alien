@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 34 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -483,24 +483,28 @@ function xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, sblk, src, st1) {
 }
 
 /**
- * Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
- * "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
- * index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+ * Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+ * reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
  */
 function xaAirH2lEmitStrWord(sOp, idxOp, isI64Idx, knownStr, knownFixIdx, constK, ty, rtn, dst, st) {
   const src = xaAirH2lStSrc(st);
   const hasConstK = al_bool((!(constK === null)));
+  const span = xaAirH2lWordSpan(ty);
   const mem = xaAirH2lWordMem(ty);
-  const brf = xaAirH2lFreshBlk(st);
-  const fblk = head(brf);
-  const brs = xaAirH2lFreshBlk(tail(brf));
-  const sblk = head(brs);
-  const brj = xaAirH2lFreshBlk(tail(brs));
-  const jblk = head(brj);
-  const st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, (al_truthy(isI64Idx) ? isI64Idx : (al_truthy(knownFixIdx) ? knownFixIdx : hasConstK)), sblk, src, tail(brj));
+  const idxKnown = (al_truthy(isI64Idx) ? isI64Idx : (al_truthy(knownFixIdx) ? knownFixIdx : hasConstK));
+  const brg = xaAirH2lFreshBlk(st);
+  const brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg));
+  const st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, head(brg), src, tail(brt));
   const uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4);
-  const uiOp = head(uir);
-  const st6 = xaAirH2lWordBounds(sOp, uiOp, xaAirH2lWordSpan(ty), fblk, sblk, src, tail(uir));
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], tail(uir));
+  const cr = xaAirH2lWordBoundsTr(head(uir), head(lr), span, (al_bool((span === 1n)) && al_bool((!al_truthy(hasConstK)))), head(brt), src, tail(lr));
+  const st5 = (() => {
+    const __th_1 = tail(tail(cr));
+    const __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", head(brt), src, __th_1);
+    return xaAirH2lWordGuardTrap((al_truthy(knownStr) ? idxKnown : null), head(brg), sOp, idxOp, isI64Idx, rtn, src, __th_2);
+  })();
+  const st6 = xaAirH2lOpenBlk(head(cr), ((nth(1n, cr) === null) ? null : [[nth(1n, cr), "i64", null]]), null, st5);
+  const uiOp = ((nth(1n, cr) === null) ? head(uir) : [sym("var"), nth(1n, cr)]);
   const b8r = (
     al_truthy(hasConstK)
       ? xaAirH2lEmitFresh(
@@ -518,13 +522,67 @@ function xaAirH2lEmitStrWord(sOp, idxOp, isI64Idx, knownStr, knownFixIdx, constK
   );
   const zr = xaAirH2lWordValue(ty, head(mem), head(b8r), tail(b8r));
   const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
-  const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
-  const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr)], src), tail(fwr));
-  const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], st7);
-  const boxr = (al_truthy(isI64Idx) ? xaAirH2lBoxI64Idx(idxOp, st8) : cons(idxOp, st8));
-  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtn], sOp, head(boxr)], tail(boxr));
-  const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
-  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
+  return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+}
+
+/**
+ * Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+ * `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+ */
+function xaAirH2lWordBoundsTr(uiOp, n, span, rebase, tblk, src, st) {
+  const brl = xaAirH2lFreshBlk(st);
+  const pr = (al_truthy(rebase) ? xaAirH2lFreshVal(tail(brl)) : cons(null, tail(brl)));
+  const st1 = ((al_truthy(rebase) && (!(al_eq(xaAirVOpTag(uiOp), sym("var"))))) ? (() => {
+    const ar = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), n], uiOp], tail(pr));
+    const c2 = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), n]], tail(ar));
+    return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2), head(brl), [head(ar)], tblk, null, src), tail(c2));
+  })() : (al_truthy(rebase) ? (() => {
+    const c1 = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), n]], tail(pr));
+    const brn = xaAirH2lFreshBlk(tail(c1));
+    const s0 = (() => {
+      const __th_1 = tail(brn);
+      const __th_2 = xaAirH2lCloseBlk(
+        xaAirH2lBrTerm(head(c1), head(brl), [xaAirVOpArg1(uiOp)], head(brn), null, src),
+        __th_1
+      );
+      return xaAirH2lOpenBlk(head(brn), null, ["cold"], __th_2);
+    })();
+    const ar = xaAirH2lEmitFresh("i64", "l.add", [uiOp, [sym("var"), n]], s0);
+    const c2 = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), n]], tail(ar));
+    return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2), head(brl), [head(ar)], tblk, null, src), tail(c2));
+  })() : (() => {
+    const c1 = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), n]], tail(pr));
+    const more = xaAirH2lFreshBlk(tail(c1));
+    const c2 = (
+      (span === 1n)
+        ? cons(head(c1), tail(more))
+        : (() => {
+          const s0 = (() => {
+            const __th_1 = tail(more);
+            const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c1), head(more), null, tblk, null, src), __th_1);
+            return xaAirH2lOpenBlk(head(more), null, null, __th_2);
+          })();
+          const last = xaAirH2lEmitFresh("i64", "l.add", [uiOp, [sym("imm-i"), al_wrap((span - 1n))]], s0);
+          return xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(last)], [sym("var"), n]], tail(last));
+        })()
+    );
+    return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2), head(brl), null, tblk, null, src), tail(c2));
+  })()));
+  return cons(head(brl), cons(head(pr), st1));
+}
+
+/**
+ * Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+ * i64 index boxed, saturating) raises the exact error.
+ */
+function xaAirH2lWordGuardTrap(skip, gblk, sOp, idxOp, isI64Idx, rtn, src, st) {
+  if (al_truthy(skip)) {
+    return st;
+  } else {
+    const st1 = xaAirH2lOpenBlk(gblk, null, ["cold"], st);
+    const boxr = (al_truthy(isI64Idx) ? xaAirH2lBoxI64Idx(idxOp, st1) : cons(idxOp, st1));
+    return xaAirH2lCloseTrapCall(rtn, sOp, head(boxr), src, tail(boxr));
+  }
 }
 
 /**

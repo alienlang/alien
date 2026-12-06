@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 34 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -540,27 +540,41 @@ pub fn xa_air_h2l_word_str_guards(s_op: Val, idx_op: Val, known_str: Val, idx_kn
     }
 }
 
-/// Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
-/// "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
-/// index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+/// Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+/// reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
 pub fn xa_air_h2l_emit_str_word(s_op: Val, idx_op: Val, is_i64_idx: Val, known_str: Val, known_fix_idx: Val, const_k: Val, ty: Val, rtn: Val, dst: Val, st: Val) -> Val {
     let src = xa_air_h2l_st_src(st);
     let has_const_k = (!const_k.is_none());
+    let span = xa_air_h2l_word_span(ty);
     let mem = xa_air_h2l_word_mem(ty);
-    let brf = xa_air_h2l_fresh_blk(st);
-    let fblk = head(brf);
-    let brs = xa_air_h2l_fresh_blk(tail(brf));
-    let sblk = head(brs);
-    let brj = xa_air_h2l_fresh_blk(tail(brs));
-    let jblk = head(brj);
-    let st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, if al_truthy(&(is_i64_idx)) {
+    let idx_known = if al_truthy(&(is_i64_idx)) {
         is_i64_idx
     } else {
         (if al_truthy(&(known_fix_idx)) { known_fix_idx } else { has_const_k })
-    }, sblk, src, tail(brj));
+    };
+    let brg = xa_air_h2l_fresh_blk(st);
+    let brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(brg));
+    let st4 = xa_air_h2l_word_str_guards(s_op, idx_op, known_str, idx_known, head(brg), src, tail(brt));
     let uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4);
-    let ui_op = head(uir);
-    let st6 = xa_air_h2l_word_bounds(s_op, ui_op, xa_air_h2l_word_span(ty), fblk, sblk, src, tail(uir));
+    let lr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.load",
+        vec![vec![sym("imm-type"), "i64"], s_op, vec![sym("imm-i"), 6]],
+        tail(uir)
+    );
+    let cr = xa_air_h2l_word_bounds_tr(head(uir), head(lr), span, ((span == 1) && (!al_truthy(&(has_const_k)))), head(brt), src, tail(lr));
+    let st5 = {
+        let __th_1 = tail(tail(cr));
+        let __th_2 = xa_air_h2l_finish_local_trap_blk("bounds", head(brt), src, __th_1);
+        xa_air_h2l_word_guard_trap((if al_truthy(&(known_str)) { idx_known } else { None }), head(brg), s_op, idx_op, is_i64_idx, rtn, src, __th_2)
+    };
+    let st6 = xa_air_h2l_open_blk(
+        head(cr),
+        (if (nth(1, cr)).is_none() { None } else { vec![vec![nth(1, cr), "i64", None]] }),
+        None,
+        st5
+    );
+    let ui_op = (if (nth(1, cr)).is_none() { head(uir) } else { vec![sym("var"), nth(1, cr)] });
     let b8r = if al_truthy(&(has_const_k)) {
         xa_air_h2l_emit_fresh(
             head(mem),
@@ -589,24 +603,91 @@ pub fn xa_air_h2l_emit_str_word(s_op: Val, idx_op: Val, is_i64_idx: Val, known_s
         vec![vec![sym("var"), head(zr)], vec![sym("imm-i"), 3]],
         tail(zr)
     );
-    let fwr = xa_air_h2l_emit_fresh_attrs(
+    xa_air_h2l_emit_dst(
+        dst,
         "val",
         "l.fix.word",
         vec![vec![sym("var"), head(shr)]],
         vec![vec!["tag0", true]],
         tail(shr)
-    );
-    let st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fwr)], src), tail(fwr));
-    let st8 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st7);
-    let boxr = (if al_truthy(&(is_i64_idx)) { xa_air_h2l_box_i64_idx(idx_op, st8) } else { cons(idx_op, st8) });
-    let svr = xa_air_h2l_emit_fresh(
-        "val",
-        "call.rt",
-        vec![vec![sym("imm-sym"), rtn], s_op, head(boxr)],
-        tail(boxr)
-    );
-    let st9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr));
-    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st9)
+    )
+}
+
+/// Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+/// `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+pub fn xa_air_h2l_word_bounds_tr(ui_op: Val, n: Val, span: Val, rebase: Val, tblk: Val, src: Val, st: Val) -> Val {
+    let brl = xa_air_h2l_fresh_blk(st);
+    let pr = (if al_truthy(&(rebase)) { xa_air_h2l_fresh_val(tail(brl)) } else { cons(None, tail(brl)) });
+    let st1 = (if (al_truthy(&(rebase)) && (!(al_eq(xa_air_v_op_tag(ui_op), sym("var"))))) { {
+        let ar = xa_air_h2l_emit_fresh("i64", "l.add", vec![vec![sym("var"), n], ui_op], tail(pr));
+        let c2 = xa_air_h2l_emit_fresh(
+            "b1",
+            "l.ult",
+            vec![vec![sym("var"), head(ar)], vec![sym("var"), n]],
+            tail(ar)
+        );
+        xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(c2), head(brl), vec![head(ar)], tblk, None, src),
+            tail(c2)
+        )
+    } } else { (if al_truthy(&(rebase)) { {
+        let c1 = xa_air_h2l_emit_fresh("b1", "l.ult", vec![ui_op, vec![sym("var"), n]], tail(pr));
+        let brn = xa_air_h2l_fresh_blk(tail(c1));
+        let s0 = {
+            let __th_1 = tail(brn);
+            let __th_2 = xa_air_h2l_close_blk(
+                xa_air_h2l_br_term(head(c1), head(brl), vec![xa_air_v_op_arg1(ui_op)], head(brn), None, src),
+                __th_1
+            );
+            xa_air_h2l_open_blk(head(brn), None, vec!["cold"], __th_2)
+        };
+        let ar = xa_air_h2l_emit_fresh("i64", "l.add", vec![ui_op, vec![sym("var"), n]], s0);
+        let c2 = xa_air_h2l_emit_fresh(
+            "b1",
+            "l.ult",
+            vec![vec![sym("var"), head(ar)], vec![sym("var"), n]],
+            tail(ar)
+        );
+        xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(head(c2), head(brl), vec![head(ar)], tblk, None, src),
+            tail(c2)
+        )
+    } } else { {
+        let c1 = xa_air_h2l_emit_fresh("b1", "l.ult", vec![ui_op, vec![sym("var"), n]], tail(pr));
+        let more = xa_air_h2l_fresh_blk(tail(c1));
+        let c2 = if (span == 1) {
+            cons(head(c1), tail(more))
+        } else {
+            {
+                let s0 = {
+                    let __th_1 = tail(more);
+                    let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c1), head(more), None, tblk, None, src), __th_1);
+                    xa_air_h2l_open_blk(head(more), None, None, __th_2)
+                };
+                let last = xa_air_h2l_emit_fresh("i64", "l.add", vec![ui_op, vec![sym("imm-i"), al_wrap((span - 1))]], s0);
+                xa_air_h2l_emit_fresh(
+                    "b1",
+                    "l.ult",
+                    vec![vec![sym("var"), head(last)], vec![sym("var"), n]],
+                    tail(last)
+                )
+            }
+        };
+        xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c2), head(brl), None, tblk, None, src), tail(c2))
+    } }) });
+    cons(head(brl), cons(head(pr), st1))
+}
+
+/// Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+/// i64 index boxed, saturating) raises the exact error.
+pub fn xa_air_h2l_word_guard_trap(skip: Val, gblk: Val, s_op: Val, idx_op: Val, is_i64_idx: Val, rtn: Val, src: Val, st: Val) -> Val {
+    if al_truthy(&(skip)) {
+        st
+    } else {
+        let st1 = xa_air_h2l_open_blk(gblk, None, vec!["cold"], st);
+        let boxr = (if al_truthy(&(is_i64_idx)) { xa_air_h2l_box_i64_idx(idx_op, st1) } else { cons(idx_op, st1) });
+        xa_air_h2l_close_trap_call(rtn, s_op, head(boxr), src, tail(boxr))
+    }
 }
 
 /// Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum

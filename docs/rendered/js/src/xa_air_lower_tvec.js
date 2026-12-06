@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 22 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -265,10 +265,155 @@ function xaAirH2lTvecRefFinish(ek, rtn, xOp, iOp, er, sblk, jblk, src, dst, fact
 }
 
 /**
- * Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping only the
- * bounds comparison when `inb` proves the constant index is inside the vector's length.
+ * Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
+ * `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
  */
 function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
+  if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known))) {
+    return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
+  } else {
+    return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
+  }
+}
+
+/**
+ * True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
+ * receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn`.
+ */
+// local
+function xaAirH2lTvecTrapP(ek, rtn, known) {
+  return (
+    (!(al_eq(ek, sym("i64"))))
+      ? (al_truthy(known) ? known : al_bool((!(al_equal(rtn, "rt_b_at")))))
+      : null
+  );
+}
+
+/**
+ * Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
+ * error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+ */
+function xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
+  const src = xaAirH2lStSrc(st);
+  const brg = xaAirH2lFreshBlk(st);
+  const gblk = head(brg);
+  const bce = (al_truthy(inb) ? al_bool((!(constK === null))) : null);
+  const brt = (al_truthy(bce) ? cons(null, tail(brg)) : xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg)));
+  const tblk = head(brt);
+  const st1 = (
+    al_truthy(known)
+      ? tail(brt)
+      : xaAirH2lEmitSubtagGuard(xOp, xaAirH2lTvecSubtag(ek), gblk, src, tail(brt))
+  );
+  const st2 = (
+    ((!(constK === null)) || al_truthy(knownFix))
+      ? st1
+      : xaAirH2lEmitFixGuard(iOp, tblk, src, st1)
+  );
+  const cr = ((constK === null) ? xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2) : ((!al_truthy(inb)) ? xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2) : (al_truthy(known) ? null : (() => {
+    const brl = xaAirH2lFreshBlk(st2);
+    return cons(head(brl), cons(null, xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brl), null, src), tail(brl))));
+  })())));
+  const st3 = (
+    (cr === null)
+      ? st2
+      : (() => {
+        const s0 = (
+          al_truthy(bce)
+            ? tail(tail(cr))
+            : xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, tail(tail(cr)))
+        );
+        const s1 = (al_truthy(known) ? s0 : xaAirH2lTvecEmitTrapBlk(gblk, rtn, xOp, iOp, src, s0));
+        return xaAirH2lOpenBlk(head(cr), ((nth(1n, cr) === null) ? null : [[nth(1n, cr), "i64", null]]), null, s1);
+      })()
+  );
+  const uiOp = (((!(cr === null)) && (!(nth(1n, cr) === null))) ? [sym("var"), nth(1n, cr)] : null);
+  const er = xaAirH2lTvecLoadRaw(ek, xOp, uiOp, constK, st3);
+  return xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, tail(er));
+}
+
+/**
+ * Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
+ * enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+ */
+// local
+function xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st) {
+  const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [iOp], st);
+  const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], tail(sr));
+  const cr = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(sr)], [sym("var"), head(lr)]], tail(lr));
+  const brl = xaAirH2lFreshBlk(tail(cr));
+  const brn = xaAirH2lFreshBlk(tail(brl));
+  const st1 = (() => {
+    const __th_1 = tail(brn);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), head(brl), [head(sr)], head(brn), null, src), __th_1);
+    return xaAirH2lOpenBlk(head(brn), null, ["cold"], __th_2);
+  })();
+  const ar = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(sr)], [sym("var"), head(lr)]], st1);
+  const c2r = xaAirH2lEmitFresh("b1", "l.ult", [[sym("var"), head(ar)], [sym("var"), head(lr)]], tail(ar));
+  const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(c2r), head(brl), [head(ar)], tblk, null, src), tail(c2r));
+  const pr = xaAirH2lFreshVal(st2);
+  return cons(head(brl), cons(head(pr), tail(pr)));
+}
+
+/**
+ * Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
+ * returns `(load-blk nil . st)`.
+ */
+// local
+function xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st) {
+  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), 3n]], st);
+  const cr = xaAirH2lEmitFresh("b1", "l.ult", [[sym("imm-i"), constK], [sym("var"), head(lr)]], tail(lr));
+  const brl = xaAirH2lFreshBlk(tail(cr));
+  return cons(
+    head(brl),
+    cons(null, xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), head(brl), null, tblk, null, src), tail(brl)))
+  );
+}
+
+/** Cold block `tblk` of a failed receiver guard: `rtn` on the original operands raises the exact type error. */
+// local
+function xaAirH2lTvecEmitTrapBlk(tblk, rtn, xOp, iOp, src, st) {
+  return xaAirH2lCloseTrapCall(rtn, xOp, iOp, src, xaAirH2lOpenBlk(tblk, null, ["cold"], st));
+}
+
+/**
+ * Close the open cold block with `rtn x i`, a runtime reader call on operands it rejects (it raises and never
+ * returns), then `unreachable`. Shared by the typed-vector and string reads.
+ */
+function xaAirH2lCloseTrapCall(rtn, xOp, iOp, src, st) {
+  const cr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtn], xOp, iOp], st);
+  return xaAirH2lCloseBlk(xaAirMkTerm("unreachable", null, src, null), tail(cr));
+}
+
+/**
+ * Finish a trap-form read in its load block: floats join the unboxed-f64 map and i32/u8 lanes become `tag0`
+ * fixnums directly in `dst`.
+ */
+// local
+function xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, st) {
+  if (al_eq(ek, sym("f64"))) {
+    return tail(xaAirH2lBoxF64To(head(er), dst, facts, attrs, st));
+  } else if (al_eq(ek, sym("f32"))) {
+    const wr = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st);
+    return tail(xaAirH2lBoxF64To(head(wr), dst, facts, attrs, tail(wr)));
+  } else {
+    const xr = xaAirH2lEmitFresh(
+      "i64",
+      (al_eq(ek, sym("u8")) ? "l.zext" : "l.sext"),
+      [[sym("imm-type"), "i64"], [sym("var"), head(er)]],
+      st
+    );
+    const sr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(xr)], [sym("imm-i"), 3n]], tail(xr));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(sr)]], [["tag0", true]], tail(sr));
+  }
+}
+
+/**
+ * Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
+ * failing check calls `rtn` in one cold block that rejoins the fast path's result.
+ */
+function xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
   const src = xaAirH2lStSrc(st);
   const brs = xaAirH2lFreshBlk(st);
   const sblk = head(brs);

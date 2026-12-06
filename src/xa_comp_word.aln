@@ -283,40 +283,77 @@
                     (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) lblk nil sblk nil src) (cdr ifr))))))
        (xa-air-h2l-open-blk lblk nil nil s0)))))
 
-;; Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
-;; "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
-;; index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+;; Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+;; reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
 (def xa-air-h2l-emit-str-word (s-op idx-op is-i64-idx known-str known-fix-idx const-k ty rtn dst st)
   (let* ((src (xa-air-h2l-st-src st))
          (has-const-k (not (null const-k)))
+         (span (xa-air-h2l-word-span ty))
          (mem (xa-air-h2l-word-mem ty))
-         (brf (xa-air-h2l-fresh-blk st))
-         (fblk (car brf))
-         (brs (xa-air-h2l-fresh-blk (cdr brf)))
-         (sblk (car brs))
-         (brj (xa-air-h2l-fresh-blk (cdr brs)))
-         (jblk (car brj))
-         (st4 (xa-air-h2l-word-str-guards s-op idx-op known-str (or is-i64-idx known-fix-idx has-const-k) sblk src
-                (cdr brj)))
+         (idx-known (or is-i64-idx known-fix-idx has-const-k))
+         (brg (xa-air-h2l-fresh-blk st))
+         (brt (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg)))
+         (st4 (xa-air-h2l-word-str-guards s-op idx-op known-str idx-known (car brg) src (cdr brt)))
          (uir (xa-air-h2l-word-raw-idx idx-op is-i64-idx const-k st4))
-         (ui-op (car uir))
-         (st6 (xa-air-h2l-word-bounds s-op ui-op (xa-air-h2l-word-span ty) fblk sblk src (cdr uir)))
+         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") s-op (list 'imm-i 6)) (cdr uir)))
+         (cr (xa-air-h2l-word-bounds-tr (car uir) (car lr) span (and (fx= span 1) (not has-const-k)) (car brt) src
+                (cdr lr)))
+         (st5 (->> (cdr (cdr cr))
+                (xa-air-h2l-finish-local-trap-blk "bounds" (car brt) src)
+                (xa-air-h2l-word-guard-trap (and known-str idx-known) (car brg) s-op idx-op is-i64-idx rtn src)))
+         (st6 (xa-air-h2l-open-blk (car cr) (if (null (nth 1 cr)) nil (list (list (nth 1 cr) "i64" nil))) nil st5))
+         (ui-op (if (null (nth 1 cr)) (car uir) (list 'var (nth 1 cr))))
          (b8r (if has-const-k
                 (xa-air-h2l-emit-fresh (car mem) "l.load"
                   (list (list 'imm-type (car mem)) s-op (list 'imm-i (+ (cdr mem) const-k))) st6)
                 (xa-air-h2l-emit-fresh (car mem) "l.loadx"
                   (list (list 'imm-type (car mem)) s-op ui-op (list 'imm-i 1) (list 'imm-i (cdr mem))) st6)))
          (zr (xa-air-h2l-word-value ty (car mem) (car b8r) (cdr b8r)))
-         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr)))
-         (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))
-         (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
-         (st8 (xa-air-h2l-open-blk sblk nil (list "cold") st7))
-         (boxr (if is-i64-idx
-                 (xa-air-h2l-box-i64-idx idx-op st8)
-                 (cons idx-op st8)))
-         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) s-op (car boxr)) (cdr boxr)))
-         (st9 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
-    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st9)))
+         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr))))
+    (xa-air-h2l-emit-dst dst "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr))))
+
+;; Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+;; `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+(def xa-air-h2l-word-bounds-tr (ui-op n span rebase tblk src st)
+  (let* ((brl (xa-air-h2l-fresh-blk st))
+         (pr (if rebase (xa-air-h2l-fresh-val (cdr brl)) (cons nil (cdr brl))))
+         (st1 (cond
+                ((and rebase (not (eq (xa-air-v-op-tag ui-op) 'var)))
+                 ;; A raw immediate index (never a non-negative constant here) only lands in range once rebased.
+                 (let* ((ar (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var n) ui-op) (cdr pr)))
+                        (c2 (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car ar)) (list 'var n)) (cdr ar))))
+                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2) (car brl) (list (car ar)) tblk nil src) (cdr c2))))
+                (rebase
+                 (let* ((c1 (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var n)) (cdr pr)))
+                        (brn (xa-air-h2l-fresh-blk (cdr c1)))
+                        (s0 (->> (cdr brn)
+                              (xa-air-h2l-close-blk
+                                (xa-air-h2l-br-term (car c1) (car brl) (list (xa-air-v-op-arg1 ui-op)) (car brn) nil src))
+                              (xa-air-h2l-open-blk (car brn) nil (list "cold"))))
+                        (ar (xa-air-h2l-emit-fresh "i64" "l.add" (list ui-op (list 'var n)) s0))
+                        (c2 (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car ar)) (list 'var n)) (cdr ar))))
+                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2) (car brl) (list (car ar)) tblk nil src) (cdr c2))))
+                (t
+                 (let* ((c1 (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var n)) (cdr pr)))
+                        (more (xa-air-h2l-fresh-blk (cdr c1)))
+                        (c2 (if (fx= span 1)
+                              (cons (car c1) (cdr more))
+                              (let* ((s0 (->> (cdr more)
+                                           (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c1) (car more) nil tblk nil src))
+                                           (xa-air-h2l-open-blk (car more) nil nil)))
+                                     (last (xa-air-h2l-emit-fresh "i64" "l.add" (list ui-op (list 'imm-i (fx- span 1))) s0)))
+                                (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car last)) (list 'var n)) (cdr last))))))
+                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2) (car brl) nil tblk nil src) (cdr c2)))))))
+    (cons (car brl) (cons (car pr) st1))))
+
+;; Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+;; i64 index boxed, saturating) raises the exact error.
+(def xa-air-h2l-word-guard-trap (skip gblk s-op idx-op is-i64-idx rtn src st)
+  (if skip
+    st
+    (let* ((st1 (xa-air-h2l-open-blk gblk nil (list "cold") st))
+           (boxr (if is-i64-idx (xa-air-h2l-box-i64-idx idx-op st1) (cons idx-op st1))))
+      (xa-air-h2l-close-trap-call rtn s-op (car boxr) src (cdr boxr)))))
 
 ;; Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
 ;; index, as `(operand . state)`.

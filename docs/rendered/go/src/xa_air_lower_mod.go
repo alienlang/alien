@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1055,7 +1055,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 					}
 				}()
 				rguards := func() any { if (rgk == nil) { return nil }; return []any{rgk} }()
-				fbipPn := func() any { if alTruthy(xaCmodO2P(cmod)) { return xaAirLCmodFbipPnamesLoop(fname, nth(2, pinfo), cmod, nil, nil) }; return nil }()
+				fbipPn := xaAirLCmodFbipSlot(fname, nth(2, pinfo), cmod)
 				kst := xaAppendFast(
 					func() any { if alTruthy(guardP) { return xaAirLCmodRawStructParams(useParams, ptypes, cmod, nil) }; return nil }(),
 					xaAirLCmodUniqParams(fname, useParams, cmod),
@@ -1084,6 +1084,21 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 				)
 			}
 		}
+	}
+}
+
+// FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
+// uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+func xaAirLCmodFbipSlot(fname any, pnames any, cmod any) any {
+	pn := func() any { if alTruthy(xaCmodO2P(cmod)) { return xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, nil, nil) }; return nil }()
+	ut := xaCmodUtbl(cmod)
+	uret := func() any { if ((!(ut == nil)) && alTruthy(xaSbHasP(" ?has_uniq", ut))) { return ut }; return nil }()
+	if (uret == nil) {
+		return pn
+	} else if (pn == nil) {
+		return []any{nil, nil, uret}
+	} else {
+		return []any{nth(0, pn), nth(1, pn), uret}
 	}
 }
 

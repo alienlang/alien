@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; R16: an out-of-bounds typed-vector read inside a hot loop raises through the never-returning cold trap with the
+;; runtime reader's exact message and exit status (no xa-try), after the in-bounds iterations ran normally.
+(def- walk ((v i32-vec) (i i64) (acc i64)) -> i64
+  (walk v (fx+ i 1) (fx+ acc (i32-vec-ref v i))))
+(def main () (walk (i32-vec-from-list (list 1 2 3 4)) 0 0))

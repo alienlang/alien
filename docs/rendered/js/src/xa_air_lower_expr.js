@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -669,7 +669,10 @@ function xaAirLNthOrNil(xs, i) {
   }
 }
 
-/** The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced. */
+/**
+ * The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+ * replaced.
+ */
 function xaAirLStSetFbipAt(st, i, v) {
   const fb = xaAirLStFbip(st);
   return xaAirLStSetFbip(
@@ -679,7 +682,8 @@ function xaAirLStSetFbipAt(st, i, v) {
       ((i === 1n) ? v : xaAirLNthOrNil(fb, 1n)),
       ((i === 2n) ? v : xaAirLNthOrNil(fb, 2n)),
       ((i === 3n) ? v : xaAirLNthOrNil(fb, 3n)),
-      ((i === 4n) ? v : xaAirLNthOrNil(fb, 4n))
+      ((i === 4n) ? v : xaAirLNthOrNil(fb, 4n)),
+      ((i === 5n) ? v : xaAirLNthOrNil(fb, 5n))
     ]
   );
 }
@@ -798,8 +802,8 @@ function xaAirLUniqUpdIdx(bn, argc) {
 }
 
 /**
- * Container kind of a uniquely owned value an expression yields: an owning variable,
- * a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+ * Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+ * fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
  */
 function xaAirLUniqExprBase(e, env, st) {
   if (symbolp(e)) {
@@ -816,9 +820,10 @@ function xaAirLUniqExprBase(e, env, st) {
       } else {
         return null;
       }
-    } else if (((!al_truthy(xaBiAliasP(hn))) &&
-      (al_truthy(xaSbHasP(hn, env)) || al_truthy(xaSbHasP(hn, xaAirLStFnsigs(st)))))) {
+    } else if (((!al_truthy(xaBiAliasP(hn))) && al_truthy(xaSbHasP(hn, env)))) {
       return null;
+    } else if (((!al_truthy(xaBiAliasP(hn))) && al_truthy(xaSbHasP(hn, xaAirLStFnsigs(st))))) {
+      return xaAirLUniqCallBase(hn, st);
     } else {
       const bn = xaBiName(hn);
       const fp = xaAirLUniqFreshBase(bn, argc);
@@ -831,6 +836,38 @@ function xaAirLUniqExprBase(e, env, st) {
         return null;
       }
     }
+  }
+}
+
+/**
+ * Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+ * uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+ */
+function xaAirLUniqCallBase(hn, st) {
+  const ut = xaAirLNthOrNil(xaAirLStFbip(st), 5n);
+  if ((ut === null)) {
+    return null;
+  } else {
+    const uhit = xaUqUtblGet(hn, ut);
+    const ru = ((pairp(uhit) && pairp(tail(uhit))) ? tail(tail(uhit)) : null);
+    if ((stringp(ru) && al_truthy(xaTypeFbipBaseP(ru)))) {
+      return ru;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+ * inside the closure body also updates in place (the closure's own ownership maps start empty).
+ */
+function xaAirLStInheritUret(st, stLam) {
+  const ut = xaAirLNthOrNil(xaAirLStFbip(st), 5n);
+  if ((ut === null)) {
+    return stLam;
+  } else {
+    return xaAirLStSetFbip(stLam, [null, null, null, null, null, ut]);
   }
 }
 
@@ -2967,7 +3004,7 @@ function xaAirLLowerDef(defItem, st) {
           );
           const km = ((kst === null) ? null : xaAirLKnownStructMap(kst, env0, new Map()));
           const um = ((kst === null) ? null : xaAirLUniqParamMap(kst, env0, new Map()));
-          return xaAirLStSetFbip(tail(prep), [rm, mm, km, um, null]);
+          return xaAirLStSetFbip(tail(prep), [rm, mm, km, um, null, xaAirLNthOrNil(fbipPnames, 2n)]);
         })()
     );
     const res = xaAirLEvalSeq(body, head(prep), true, xaAirLRetcntCapacity(retcnt), null, stBody);
