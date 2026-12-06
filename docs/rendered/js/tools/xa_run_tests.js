@@ -1737,6 +1737,8 @@ function xrtCompilerModules() {
     "src/xa_be_wasm_isel.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_traits.aln",
+    "src/xa_comp_traits_mono.aln",
+    "src/xa_comp_traits_prepass.aln",
     "src/xa_comp_types.aln",
     "src/xa_comp_o2.aln",
     "src/xa_comp_o2_rewrite.aln",
