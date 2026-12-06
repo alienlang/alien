@@ -129,6 +129,10 @@
   (def- clique! ((vs (list i64)) (n i64) (a !i32-vec)) -> !i32-vec
     (if (null vs) a (clique! (cdr vs) n (link! (car vs) (cdr vs) n a))))
 
+  ;; Copies adjacency matrix entries linearly without per-cell division before updating in place.
+  (def- copy-adj! ((src i32-vec) (i i64) (end i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx= i end) dst (copy-adj! src (fx+ i 1) end (i32-vec-set dst i (i32-vec-ref src i)))))
+
   ;; Builds the primal graph after evidence has removed the fixed variables.
   (def- adjacency! ((fs (list Factor)) (n i64) (a !i32-vec)) -> i32-vec
     (if (null fs) a (adjacency! (cdr fs) n (clique! (factor-vars (car fs)) n a))))
@@ -155,15 +159,17 @@
         (if (or (fx< cost score) (and (fx= cost score) (fx< v best))) (choose a n (cdr vs) v cost)
           (choose a n (cdr vs) best score)))))
 
-  ;; Rebuilds adjacency with the removed row/column excluded and the fill edges inserted.
-  (def- fill! ((a i32-vec) (v i64) (n i64) (k i64) (end i64) (out !i32-vec)) -> i32-vec
-    (if (fx= k end) out
-      (let* ((i (fx/ k n)) (j (fxmod k n))
-             (set (and (not (fx= i j)) (not (fx= i v)) (not (fx= j v))
-                       (or (fx= (i32-vec-ref a k) 1)
-                           (and (fx= (i32-vec-ref a (fx+ (fx* v n) i)) 1)
-                                (fx= (i32-vec-ref a (fx+ (fx* v n) j)) 1))))))
-        (fill! a v n (fx+ k 1) end (i32-vec-set out k (if set 1 0))))))
+  ;; Clears row v and column v of the adjacency matrix in place in O(n) with zero division.
+  (def- clear-node! ((v i64) (n i64) (vrow i64) (i i64) (a !i32-vec)) -> i32-vec
+    (if (fx= i n) a
+      (let (((a1 !i32-vec) (i32-vec-set a (fx+ vrow i) 0)))
+        (clear-node! v n vrow (fx+ i 1) (i32-vec-set a1 (fx+ (fx* i n) v) 0)))))
+
+  ;; Eliminates node v from adjacency: copies linearly (zero division), fills clique, clears row/col v.
+  (def- fill-fast! ((a i32-vec) (v i64) (n i64) (sq i64)) -> i32-vec
+    (let* ((ns (neighbors a (fx* v n) (fx- n 1) nil))
+           ((dst !i32-vec) (copy-adj! a 0 sq (i32-vec-make sq 0))))
+      (clear-node! v n (fx* v n) 0 (clique! ns n dst))))
 
   ;; Drops a single variable from the pending elimination candidates.
   (def- remove-var ((vs (list i64)) (v i64) (out (list i64))) -> (list i64)
@@ -190,7 +196,7 @@
                          (next (make-Elim (cons (make-Factor scope (car out)) outside) ws
                                  (fx+ (fx- live gone) used) (fx- left (fx* (fx* count radix) cost))))
                          (remaining (remove-var vs v nil)))
-                    (eliminate net e remaining (if (null remaining) a (fill! a v n 0 sq (i32-vec-make sq 0)))
+                    (eliminate net e remaining (if (null remaining) a (fill-fast! a v n sq))
                       next maximum))))))))))
 
   ;; Selects all unobserved graph nodes not retained in the query scope.
