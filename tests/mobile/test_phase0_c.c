@@ -171,6 +171,7 @@ int main(int argc, char **argv) {
         printf("AM_PROP_SCROLL_CONTENT_H=%d\n", AM_PROP_SCROLL_CONTENT_H);
         printf("AM_PROP_TEST_ID=%d\n", AM_PROP_TEST_ID);
         printf("AM_OP_COUNT=%d\n", AM_OP_COUNT);
+        printf("AM_MAX_PRESENT_DEPTH=%u\n", AM_MAX_PRESENT_DEPTH);
         return 0;
     }
     test_i_mob_math();

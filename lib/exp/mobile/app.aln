@@ -401,7 +401,8 @@
                                    (at etup 0) (batchacc-consumed-async acc)
                                    (at etup 1) (at etup 2)))))))))
 
-  ;; Process one AMEV event record against committed snapshot and BatchAcc.
+  ;; Process one AMEV event record against committed snapshot and BatchAcc; like am_runtime.c process_event it drops
+  ;; a TEXT_CHANGE whose revision is odd, stale, or in the reserved rollover range (the host must reset first).
   (def- (process-one-event s) ((rt (AppRuntime s)) (ev cod/AmevRecord)
                                (allow-ui bool) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
     (let ((k (cod/amevrecord-kind ev))
@@ -470,7 +471,7 @@
                                                     (rec/mountednode-last-host-rev mn))))
                 (if (or (not (= (rec/mountednode-kind mn) (p/AM-VIEW-TEXT-FIELD)))
                         (= bound 0) (not (= bound hid))
-                        (<= rev 0) (not (= (mod rev 2) 0)) (<= rev last-hrev))
+                        (<= rev 0) (>= rev (p/AM-ROLLOVER-LIMIT)) (not (= (mod rev 2) 0)) (<= rev last-hrev))
                   (res/Ok acc)
                   (let* ((fid (rec/mountednode-field-id mn))
                          (hrevs1 (put-staged-host-rev (batchacc-host-revs acc) nid rev))
