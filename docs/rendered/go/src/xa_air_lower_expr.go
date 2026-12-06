@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3559,10 +3559,27 @@ func xaAirLLowerDef(defItem any, st any) any {
 				nth(1, bi),
 				nth(2, bi),
 				nth(3, bi),
-				func() any { if (retcnt < 0) { return []any{"var-results"} }; return nil }(),
+				xaAirLDefFnAttrs(defItem, retcnt),
 			)
 			return alCons(xaAirOk(fn), st2)
 		}
+	}
+}
+
+// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
+// the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+func xaAirLDefFnAttrs(defItem any, retcnt any) any {
+	lo := ((xaListLen(defItem) > 14) && (!(nth(14, defItem) == nil)))
+	if (retcnt < 0) {
+		if alTruthy(lo) {
+			return []any{"var-results", "loop-opt"}
+		} else {
+			return []any{"var-results"}
+		}
+	} else if alTruthy(lo) {
+		return []any{"loop-opt"}
+	} else {
+		return nil
 	}
 }
 

@@ -2232,7 +2232,7 @@ func xaAirOptSelftest() any {
 	)
 	fails := append(
 		xaAirOptStCollectFails(checks, nil),
-		append(xaAirOptLicmSelftest(), xaAirOptKbSelftest()),
+		append(xaAirOptLicmSelftest(), append(xaAirOptKbSelftest(), xaAirOptLoopSelftest())),
 	)
 	if (fails == nil) {
 		return []any{true, "xa-air-opt-selftest", alWrap((xaListLen(checks) + 2))}

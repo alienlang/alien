@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3744,7 +3744,23 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
         if al_truthy(xa_air_err_p(sr)):
             return sr
         else:
-            return xa_air_ok(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod))
+            return xa_air_ok(xa_air_l_loop_opt_apply(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod), cmod))
+
+# Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
+# up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+def xa_air_l_loop_opt_apply(sd, cmod):
+    if (not al_truthy(xa_cmod_o2_p(cmod))):
+        return sd
+    else:
+        return cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), None), tail(tail(sd))))
+
+# Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+def xa_air_l_loop_opt_defs(defs, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        return xa_air_l_loop_opt_defs(tail(defs), cons(append(xa_dws_pad13(d, 0, (nth(13, d) if (xa_list_len(d) > 13) else None), None), [True]), acc))
 
 # Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 # checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

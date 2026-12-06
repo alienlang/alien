@@ -1645,6 +1645,7 @@ xrt_compiler_modules() ->
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_airl_a.aln",
         "src/xa_air_opt_licm.aln",
+        "src/xa_air_opt_loop.aln",
         "src/xa_air_opt_kb.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_pwf.aln",
