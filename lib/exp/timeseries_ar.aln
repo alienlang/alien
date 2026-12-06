@@ -15,25 +15,54 @@
   ;; Retains the original mean and biased autocovariances normalized by lag zero.
   (struct Correlations (mean f64) (acf f64-vec) (variance f64))
 
-  ;; Accumulates a mean relative to the first lane to avoid cancellation at a large common offset.
-  (def- mean-offset ((x f64-vec) (anchor f64) (i i64) (acc f64)) -> f64
+  ;; Accumulates the mean of s x relative to its first scaled lane, avoiding cancellation at a large common offset (s is
+  ;; 1.0 or an exact power of two, so the arithmetic is the unscaled one carried out at another binary exponent).
+  (def- mean-offset ((x f64-vec) (s f64) (anchor f64) (i i64) (acc f64)) -> f64
     (if (fx= i (f64-vec-len x)) acc
-      (mean-offset x anchor (fx+ i 1)
-        (f64+ acc (f64/ (f64- (f64- (f64-vec-ref x i) anchor) acc) (f64 (fx+ i 1)))))))
+      (mean-offset x s anchor (fx+ i 1)
+        (f64+ acc (f64/ (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) acc) (f64 (fx+ i 1)))))))
 
   ;; Builds one centered vector shared by all lags.
-  (def- center ((x f64-vec) (anchor f64) (mu f64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- center ((x f64-vec) (s f64) (anchor f64) (mu f64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (f64-vec-len x)) out
-      (center x anchor mu (fx+ i 1) (f64-vec-set out i (f64- (f64- (f64-vec-ref x i) anchor) mu)))))
+      (center x s anchor mu (fx+ i 1) (f64-vec-set out i (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) mu)))))
 
-  ;; Centers x and returns (factor . (vector . sum of squares)). When the sum of squares is below 2^-800 (products
-  ;; underflowed or lost precision) or not finite (they overflowed), the vector is first scaled by the exact power of two
-  ;; core/pow2-scale picks (ratios such as the ACF are unchanged by it); typical data keeps factor 1.0 at no extra cost.
-  (def- scaled-center ((x f64-vec) (anchor f64) (mu f64)) -> (pair f64 (pair f64-vec f64))
-    (let* ((n (f64-vec-len x)) (c (center x anchor mu 0 (f64-vec-make n 0.0))) (d (dot-lag c 0 0 n 0.0)))
-      (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241))) (cons 1.0 (cons c d))
-        (let* ((sc (core/pow2-scale (core/max-mag c))) (cs (f64-vec-scale c sc)))
-          (cons sc (cons cs (dot-lag cs 0 0 n 0.0)))))))
+  ;; Sums the squared centered lanes in dot-lag order without materializing them (bit-identical to dot-lag at lag 0).
+  (def- dev-sq ((x f64-vec) (s f64) (anchor f64) (mu f64) (i i64) (acc f64)) -> f64
+    (if (fx= i (f64-vec-len x)) acc
+      (let ((v (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) mu)))
+        (dev-sq x s anchor mu (fx+ i 1) (f64+ acc (f64* v v))))))
+
+  ;; Largest unscaled centered magnitude, or the first non-finite one when centering overflowed. Magnitude and
+  ;; finiteness are tested inline: a call per lane would box every lane.
+  (def- dev-max ((x f64-vec) (anchor f64) (mu f64) (i i64) (m f64)) -> f64
+    (if (fx= i (f64-vec-len x)) m
+      (let* ((d (f64- (f64- (f64-vec-ref x i) anchor) mu)) (v (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (if (f64= (f64- v v) 0.0) (dev-max x anchor mu (fx+ i 1) (if (f64> v m) v m)) v))))
+
+  ;; Exact power-of-two factor applied before centering, the mean of x, the centered lanes of the scaled series (empty
+  ;; unless requested, and for a constant series) and their sum of squares.
+  (struct Centered (scale f64) (mean f64) (lanes f64-vec) (ss f64))
+
+  ;; Packs the centering of s x about anchor a (relative mean mu, sum of squares d), materializing lanes on request.
+  (def- pack-centered ((x f64-vec) (s f64) (a f64) (mu f64) (d f64) (lanes? bool)) -> Centered
+    (make-centered s (f64/ (f64+ mu a) s) (if lanes? (center x s a mu 0 (f64-vec-make (f64-vec-len x) 0.0)) (f64-vec-make 0 0.0)) d))
+
+  ;; Centers x prescaled by the exact power of two s.
+  (def- center-at ((x f64-vec) (s f64) (lanes? bool)) -> Centered
+    (let* ((a (f64* s (f64-vec-ref x 0))) (mu (mean-offset x s a 1 0.0)))
+      (pack-centered x s a mu (dev-sq x s a mu 0 0.0) lanes?)))
+
+  ;; Centers x at factor 1.0, or, when the sum of squares is below 2^-800 (products underflowed or lost precision) or not
+  ;; finite, prescaled by the power of two core/pow2-scale picks from the largest centered magnitude (from the largest
+  ;; |x| when centering itself overflowed, as for lanes near both -max and +max). Ratios such as the ACF are unchanged
+  ;; by the factor; typical data takes factor 1.0, and no path allocates more than the one n-lane vector.
+  (def- centering ((x f64-vec) (lanes? bool)) -> Centered
+    (let* ((a (f64-vec-ref x 0)) (mu (mean-offset x 1.0 a 1 0.0)) (d (dev-sq x 1.0 a mu 0 0.0)))
+      (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241))) (pack-centered x 1.0 a mu d lanes?)
+        (let ((m (if (num/finite? mu) (dev-max x a mu 0 0.0) mu)))
+          (if (f64= m 0.0) (pack-centered x 1.0 a mu d nil)
+            (center-at x (core/pow2-scale (if (num/finite? m) m (core/max-mag x))) lanes?))))))
 
   ;; Uses the same summation order on every target, with no truncated-lag allocation.
   (def- dot-lag ((x f64-vec) (lag i64) (i i64) (end i64) (acc f64)) -> f64
@@ -46,19 +75,19 @@
       (acf-loop x (fx+ lag 1) denom
         (f64-vec-set out lag (f64/ (dot-lag x lag 0 (fx- (f64-vec-len x) lag) 0.0) denom)))))
 
-  ;; Validates work before allocating and retains the normalization for AR innovations.
+  ;; Validates work before allocating (n centered lanes plus lag + 1 outputs on every path) and retains the normalization
+  ;; for AR innovations.
   (def- correlations ((x f64-vec) (lag i64) (lim core/TsLimits)) -> (res/Result Correlations str)
     (let ((n (f64-vec-len x)))
       (if (not (and (fx>= lag 0) (fx< lag n) (core/limits? lim)
                  (fx<= (fx+ n (fx+ lag 1)) (core/tslimits-max-elems lim))
                  (core/fits? n (fx+ lag 1) (core/tslimits-max-work lim)) (core/series? x lim)))
         (res/Err "acf: invalid series, lag, or work limit")
-        (let* ((anchor (f64-vec-ref x 0)) (mu (mean-offset x anchor 1 0.0))
-               (c (scaled-center x anchor mu)) (sc (car c)) (d (cdr (cdr c))))
-          (if (not (and (f64> d 0.0) (num/finite? d) (num/finite? (f64+ mu anchor))))
+        (let* ((c (centering x t)) (d (centered-ss c)) (mean (centered-mean c)))
+          (if (not (and (f64> d 0.0) (num/finite? d) (num/finite? mean)))
             (res/Err "acf: constant series or numerical overflow")
-            (res/Ok (make-correlations (f64+ mu anchor)
-              (acf-loop (car (cdr c)) 1 d (f64-vec-make (fx+ lag 1) 1.0)) (core/unscale2 (f64/ d (f64 n)) sc))))))))
+            (res/Ok (make-correlations mean (acf-loop (centered-lanes c) 1 d (f64-vec-make (fx+ lag 1) 1.0))
+                      (core/unscale2 (f64/ d (f64 n)) (centered-scale c)))))))))
 
   ;; Reports lag zero through max-lag, rejecting constant inputs rather than dividing by zero.
   (def ts-acf ((x f64-vec) (lag i64) (lim core/TsLimits)) -> (res/Result f64-vec str)
@@ -108,13 +137,13 @@
       ((res/Ok r) (match (ts-yule-walker r p lim)
                      ((res/Err e) (res/Err e)) ((res/Ok y) (res/Ok (yulewalker-pacf y)))))))
 
-  ;; Enforces the AR(0) workspace and work bounds before allocating the centered sample.
+  ;; Enforces the AR(0) workspace and work bounds before centering; only the moments are needed, so no centered vector is
+  ;; materialized.
   (def- ar-zero ((x f64-vec) (n i64) (lim core/TsLimits)) -> (res/Result ArFit str)
     (if (not (and (fx> n 0) (core/fits? n 2 (core/tslimits-max-elems lim))
                (fx<= n (core/tslimits-max-work lim)) (core/series? x lim)))
       (res/Err "ar-fit: invalid sample or work limit")
-      (let* ((a (f64-vec-ref x 0)) (offset (mean-offset x a 1 0.0)) (mu (f64+ a offset))
-             (c (scaled-center x a offset)) (v (core/unscale2 (f64/ (cdr (cdr c)) (f64 n)) (car c))))
+      (let* ((c (centering x nil)) (mu (centered-mean c)) (v (core/unscale2 (f64/ (centered-ss c) (f64 n)) (centered-scale c))))
         (if (and (num/finite? mu) (num/finite? v)) (res/Ok (make-arfit mu (f64-vec-make 0 0.0) v))
           (res/Err "ar-fit: numerical overflow")))))
 
