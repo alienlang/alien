@@ -624,17 +624,19 @@
 (def xav-taint-gc-loop ((slot i64) (end-slot i64) (rslots xai-rslots-map)) -> xai-rslots-map
   (if (fx> slot end-slot)
     rslots
-    (xav-taint-gc-loop (fx+ slot 8) end-slot (xav-rs-put rslots slot t))))
+    (xav-taint-gc-loop (fx+ slot 8) end-slot (if (eq (xav-rs-get rslots slot) 'clob) rslots (xav-rs-put rslots slot t)))))
 
 ;; Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-;; while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+;; while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
+;; call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
 (def xav-taint-store-loop ((slot i64) (end-slot i64) (lo i64) (hi i64) (rslots xai-rslots-map)) -> xai-rslots-map
   (if (fx> slot end-slot)
     rslots
     (xav-taint-store-loop (fx+ slot 8) end-slot lo hi
-      (if (and (or (fx< slot lo) (fx> (fx+ slot 8) hi)) (eq (xav-rs-get rslots slot) 'uninit))
-        rslots
-        (xav-rs-put rslots slot t)))))
+      (let ((tag (xav-rs-get rslots slot)))
+        (if (or (eq tag 'clob) (and (or (fx< slot lo) (fx> (fx+ slot 8) hi)) (eq tag 'uninit)))
+          rslots
+          (xav-rs-put rslots slot t))))))
 
 ;; Clip a stack store span [lo, hi) below the frame header (-32) and apply coverage-aware raw tainting at any depth: a
 ;; raw store far below the GC window still taints its slot, so a later 8-byte reload of it is raw, never "any".
@@ -645,12 +647,13 @@
       (xav-taint-store-loop (xav-align-down-8 lo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
 
 ;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-;; slots already known to hold raw values stay raw.
+;; slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
 (def xav-uninit-range-loop (off end rslots keep-raw)
   (if (fx< off end)
     rslots
     (xav-uninit-range-loop (fx- off 8) end
-      (if (and keep-raw (eq (xav-rs-get rslots off) t)) rslots (xav-rs-put rslots off 'uninit))
+      (let ((tag (xav-rs-get rslots off)))
+        (if (or (eq tag 'clob) (and keep-raw (eq tag t))) rslots (xav-rs-put rslots off 'uninit)))
       keep-raw)))
 
 ;; Value kind of an 8-byte load from the frame slot at rbp offset ROFF (tracked when 8-aligned and <= TOP): 'nfx is a

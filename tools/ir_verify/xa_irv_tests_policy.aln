@@ -284,7 +284,7 @@
          (f39 (xav-rs-put 0 -328 'fx))
          (c0 (xav-rs-put 0 -16 'custom))
          (c39 (xav-rs-put 0 -328 'custom))
-         (st-pre (xav-amir-mk-st -16 0 3 4096 0 1515543125 0 nil 0 0 (map) (put (map) 0 2) 1)))
+         (st-pre (xav-amir-mk-st -16 0 3 4096 0 1515543125 0 nil 0 0 (map) (put (map) 0 2) 1 0)))
     (bind (okc st-post _errc)
       (xav-amir-step-inst (list 9 "rt_b_car") nil 1515543125 0 0 st-pre "u_call" 0 0 nil (map) rt-a (map))
       (cond
@@ -343,17 +343,691 @@
            (values nil cnt (cat "V1 policy negative wrong reason: " nm " (want \"" want "\", got \"" msg "\")")))
           (t (xav-run-pol-neg-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
 
-;; Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
+;; Build a multi-function MIR dump fixture from an explicit list of function entries.
+(def- xav-pol-fns-dump ((fents list)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil fents))
+
+;; Positive V2 hardening regression fixtures (must pass both Tier A and Tier B --strict-unpriv).
+(def- xav-pol-pos-v2-cases () -> list
+  (list
+    ;; P7: setcc + movzx-rb clears fpm key 36 on r11 after lea-rip (exp_wasm false-positive regression)
+    (list "v2-pos-setcc-movzx-clears-llbl" t
+      (xav-pol-dump "xfn_v2p7" 0
+        (list (list 0 "xfn_v2p7") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 15 11 "xstr_v2p7") (list 10 7 7) (list 140 "e" 11) (list 141 11)
+              (list 3 5 -16 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    ;; P8: rt_f64_to_str_raw takes xmm0 (0 GPR args) so dead call-clobbered rdi must not trigger false positive
+    (list "v2-pos-f64-to-str-raw-dead-rdi" t
+      (xav-pol-fns-dump
+        (list (list "xfn_v2p8a" 0 80 t
+                (list (list 0 "xfn_v2p8a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 9 "xfn_v2p8b") (list 9 "rt_f64_to_str_raw")
+                      (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2p8b" 0 80 t
+                (list (list 0 "xfn_v2p8b") (list 4 0 7) (list 21))))))
+    ;; P9: multi-table function re-bounding rax cleanly between span-4 table and span-2 table
+    (list "v2-pos-multi-jtbl-rebounded" t
+      (xav-pol-jtbl-dump "xfn_v2p9" 0
+        (list (list 0 "xfn_v2p9") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 31 0 3) (list 15 11 "xjtbl_v2p9a") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2p9a") (list 10 0 2) (list 5 "ae" "xjtd_v2p9b")
+              (list 15 11 "xjtbl_v2p9b") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2p9b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2p9b") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2p9a" "xjta_v2p9a" "xjta_v2p9a" "xjtd_v2p9b" "xjtd_v2p9b")
+          ("xjtbl_v2p9b" "xjta_v2p9b" "xjtd_v2p9b"))))
+    ;; P10: proven 2-value MV callee allows caller to read rdx cleanly without false dead-clobber rejection
+    (list "v2-pos-mv2-caller-reads-rdx" t
+      (xav-pol-fns-dump
+        (list (list "xfn_v2p10a" 0 80 t
+                (list (list 0 "xfn_v2p10a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 9 "xfn_v2p10b") (list 1 0 2) (list 150 224 0)
+                      (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2p10b" 0 80 t
+                (list (list 0 "xfn_v2p10b") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11)
+                      (list 14 11 5 16) (list 71 224 11) (list 1 4 5) (list 19 5) (list 21))))))))
+
+;; Negative V2 jump-table & bounds hardening regressions.
+(def- xav-pol-neg-v2-jtbl-cases () -> list
+  (list
+    ;; V2-N1: op 183 (ror-ri64) clobbers proven upper bound before jump-table load
+    (list "v2-neg-jtbl-clobber-ror64" nil
+      (xav-pol-jtbl-dump "xfn_v2n1" 0
+        (list (list 0 "xfn_v2n1") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 2) (list 5 "ae" "xjtd_v2n1") (list 183 0 1)
+              (list 15 11 "xjtbl_v2n1") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2n1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n1" "xjta_v2n1" "xjtd_v2n1")))
+      "not proven in [0, 2)")
+    ;; V2-N2: op 145 (movsx-rr) clobbers proven upper bound
+    (list "v2-neg-jtbl-clobber-movsx" nil
+      (xav-pol-jtbl-dump "xfn_v2n2" 0
+        (list (list 0 "xfn_v2n2") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 31 0 1) (list 145 8 0 0)
+              (list 15 11 "xjtbl_v2n2") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2n2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n2" "xjta_v2n2" "xjtd_v2n2")))
+      "not proven in [0, 2)")
+    ;; V2-N3: op 22 (cmp-rr) does not grant an unsigned upper bound
+    (list "v2-neg-jtbl-cmp-rr" nil
+      (xav-pol-jtbl-dump "xfn_v2n3" 0
+        (list (list 0 "xfn_v2n3") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 1 2) (list 22 0 1) (list 5 "ae" "xjtd_v2n3")
+              (list 15 11 "xjtbl_v2n3") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2n3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n3" "xjta_v2n3" "xjtd_v2n3")))
+      "not proven in [0, 2)")
+    ;; V2-N4: negative cmp-ri immediate (-1) does not grant an upper bound
+    (list "v2-neg-jtbl-neg-cmp-imm" nil
+      (xav-pol-jtbl-dump "xfn_v2n4" 0
+        (list (list 0 "xfn_v2n4") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 10 0 -1) (list 5 "ae" "xjtd_v2n4")
+              (list 15 11 "xjtbl_v2n4") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n4") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2n4") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n4" "xjta_v2n4" "xjtd_v2n4")))
+      "not proven in [0, 2)")
+    ;; V2-N5: loop back-edge widening drops initial ub=1 to unbounded
+    (list "v2-neg-jtbl-loop-widen" nil
+      (xav-pol-jtbl-dump "xfn_v2n5" 0
+        (list (list 0 "xfn_v2n5") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 0) (list 0 10) (list 15 11 "xjtbl_v2n5") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n5") (list 11 0 1) (list 7 10)
+              (list 0 "xjtd_v2n5") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n5" "xjta_v2n5" "xjtd_v2n5")))
+      "not proven in [0, 2)")
+    ;; V2-N6: multi-table stale bound (ub=4 from table A fails on span-2 table B)
+    (list "v2-neg-jtbl-multi-stale" nil
+      (xav-pol-jtbl-dump "xfn_v2n6" 0
+        (list (list 0 "xfn_v2n6") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 31 0 3) (list 15 11 "xjtbl_v2n6a") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n6a") (list 15 11 "xjtbl_v2n6b") (list 44 11 11 0) (list 60 11)
+              (list 0 "xjta_v2n6b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+              (list 0 "xjtd_v2n6b") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+        '(("xjtbl_v2n6a" "xjta_v2n6a" "xjta_v2n6a" "xjtd_v2n6b" "xjtd_v2n6b")
+          ("xjtbl_v2n6b" "xjta_v2n6b" "xjtd_v2n6b")))
+      "exceeds table span 2")
+    ;; V2-N7: OOB jump-table load without op 60 dispatch rejected
+    (list "v2-neg-jtbl-oob-load-no-jmp" nil
+      (xav-pol-dump "xfn_v2n7" 0
+        (list (list 0 "xfn_v2n7") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 15 11 "xjtbl_v2n7") (list 44 0 11 7) (list 4 0 7)
+              (list 1 4 5) (list 19 5) (list 21)))
+      "missing jump-table metadata")
+    ;; V2-N8: op 47 quad-label naming a jump table rejected
+    (list "v2-neg-jtbl-quad-label" nil
+      (xav-pol-dump "xfn_v2n8" 0
+        (list (list 0 "xfn_v2n8") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 47 "xjtbl_v2n8")))
+      "quad-label data word names a non-entry code label or forbidden runtime label")
+    ;; V2-N9: float immediate in mov-ri rejected
+    (list "v2-neg-float-imm-mov" nil
+      (xav-pol-dump "xfn_v2n9" 0
+        (list (list 0 "xfn_v2n9") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 1.5) (list 1 4 5) (list 19 5) (list 21)))
+      "invalid mov-ri operand/imm64")))
+
+;; Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions.
+(def- xav-pol-neg-v2-policy-cases () -> list
+  (list
+    ;; V2-N10: --strict-unpriv rejects raw op 53 syscall
+    (list "v2-neg-strict-syscall" t
+      (xav-pol-dump "xfn_v2n10" 0
+        (list (list 0 "xfn_v2n10") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 39) (list 53) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden raw syscall under --strict-unpriv")
+    ;; V2-N11: --strict-unpriv rejects cross-unit closure lea-rip (std_xclo:write_file)
+    (list "v2-neg-strict-cross-xclo-lrip" t
+      (xav-pol-dump "xfn_v2n11" 0
+        (list (list 0 "xfn_v2n11") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 15 0 "std_xclo:write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file")
+    ;; V2-N12: --strict-unpriv rejects bare unverified exported closure xclo:write_file
+    (list "v2-neg-strict-bare-xclo-lrip" t
+      (xav-pol-dump "xfn_v2n12" 0
+        (list (list 0 "xfn_v2n12") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 15 0 "xclo:write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file")
+    ;; V2-N13: --strict-unpriv rejects cross-unit closure in op 47 quad-label
+    (list "v2-neg-strict-cross-xclo-quad" t
+      (xav-pol-dump "xfn_v2n13" 0
+        (list (list 0 "xfn_v2n13") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 47 "std_xclo:write_file")))
+      "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file")
+    ;; V2-N14: --strict-unpriv rejects cross-unit mov-rrip (std_xq_1)
+    (list "v2-neg-strict-cross-rrip" t
+      (xav-pol-dump "xfn_v2n14" 0
+        (list (list 0 "xfn_v2n14") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 16 0 "std_xq_1") (list 1 4 5) (list 19 5) (list 21)))
+      "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1")
+    ;; V2-N15: Tier A rejects raw-pointer rt_sha256_blocks_shani
+    (list "v2-neg-tierA-sha256-shani" nil
+      (xav-pol-dump "xfn_v2n15" 0
+        (list (list 0 "xfn_v2n15") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 4096) (list 4 6 8192) (list 4 2 1) (list 9 "rt_sha256_blocks_shani")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_sha256_blocks_shani")
+    ;; V2-N16: Tier A rejects internal ACR raw helper rt_acr_tcp_read_core
+    (list "v2-neg-tierA-acr-tcp-read-core" nil
+      (xav-pol-dump "xfn_v2n16" 0
+        (list (list 0 "xfn_v2n16") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 4096) (list 9 "rt_acr_tcp_read_core") (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_acr_tcp_read_core")
+    ;; V2-N17: Tier A rejects internal FFI raw helper rt_ffi_memcpy_raw
+    (list "v2-neg-tierA-ffi-memcpy-raw" nil
+      (xav-pol-dump "xfn_v2n17" 0
+        (list (list 0 "xfn_v2n17") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 4096) (list 4 6 8192) (list 4 2 8) (list 9 "rt_ffi_memcpy_raw")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_ffi_memcpy_raw")
+    ;; V2-N18: rt_b_error enforces staged-array window & provenance (no trap-label bypass)
+    (list "v2-neg-rt-b-error-staged" nil
+      (xav-pol-dump "xfn_v2n18" 0
+        (list (list 0 "xfn_v2n18") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 999999) (list 70 6 0) (list 9 "rt_b_error")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "is not a counted frame pointer for rt_b_error")
+    ;; V2-N19: noalloc variadic rt_b_fx_sub_v rejects staged-array base below allocated rsp
+    (list "v2-neg-staged-below-rsp" nil
+      (xav-pol-dump "xfn_v2n19" 0
+        (list (list 0 "xfn_v2n19") (list 18 5) (list 1 5 4) (list 20 1000)
+              (list 4 7 100) (list 14 6 5 -8000) (list 9 "rt_b_fx_sub_v")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "below allocated stack rsp for rt_b_fx_sub_v")
+    ;; V2-N20: staged-array rejects raw/uninit slot inside footprint
+    (list "v2-neg-staged-raw-slot" nil
+      (xav-pol-dump "xfn_v2n20" 1
+        (list (list 0 "xfn_v2n20") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 4 0 1) (list 3 5 -16 0) (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_fx_sub_v")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "contains raw/uninit slot for rt_b_fx_sub_v")
+    ;; V2-N21: 0-arg variadic call rejects frame pointer smuggled in base register
+    (list "v2-neg-staged-zero-cnt-frame" nil
+      (xav-pol-dump "xfn_v2n21" 1
+        (list (list 0 "xfn_v2n21") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
+              (list 142 5 -16 7) (list 4 7 0) (list 14 6 5 8) (list 9 "rt_b_vec")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "frame pointer passed in rsi to rt_b_vec")
+    ;; V2-N22: no-heap-regs function corrupting r12/r13 and unwinding via catch-ret tail rejected
+    (list "v2-neg-nhr-catch-ret-r12" nil
+      (xav-pol-dump "xfn_v2n22" 0
+        (list (list 0 "xfn_v2n22") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 32)
+              (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 4096) (list 4 13 8192)
+              (list 4 7 7) (list 4 2 7) (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
+              (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
+              (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
+              (list 2 11 9 24) (list 1 0 7) (list 60 11)))
+      "h.catch-ret unwind tail while r12/r13 borrowed")
+    ;; V2-N23: 2-function TC pointer laundering across user call rejected
+    (list "v2-neg-user-call-tc-launder" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v2n23a" 0 80 t
+                (list (list 0 "xfn_v2n23a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 70 7 0) (list 9 "xfn_v2n23b") (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2n23b" 0 80 t
+                (list (list 0 "xfn_v2n23b") (list 4 0 0) (list 3 7 320 0) (list 4 0 7) (list 21)))))
+      "thread-context pointer passed in rdi to xfn_v2n23b")
+    ;; V2-N24: 2-function return-address frame pointer laundering across user call rejected
+    (list "v2-neg-user-call-frame-launder" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v2n24a" 0 80 t
+                (list (list 0 "xfn_v2n24a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 14 7 5 8) (list 9 "xfn_v2n24b") (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2n24b" 0 80 t
+                (list (list 0 "xfn_v2n24b") (list 4 0 0) (list 3 7 0 0) (list 4 0 7) (list 21)))))
+      "frame pointer passed in rdi to xfn_v2n24b")
+    ;; V2-N25: 2-function TC pointer laundering via return value rax rejected
+    (list "v2-neg-ret-tc-launder" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v2n25a" 0 80 t
+                (list (list 0 "xfn_v2n25a") (list 70 0 0) (list 21)))
+              (list "xfn_v2n25b" 0 80 t
+                (list (list 0 "xfn_v2n25b") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 9 "xfn_v2n25a") (list 4 6 0) (list 3 0 320 6) (list 4 0 7)
+                      (list 1 4 5) (list 19 5) (list 21)))))
+      "thread-context pointer passed in rax to <return>")
+    ;; V2-N26: 2-function TC pointer laundering via published MV return rdx rejected
+    (list "v2-neg-ret-mv-tc-launder" nil
+      (xav-pol-dump "xfn_v2n26" 0
+        (list (list 0 "xfn_v2n26") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 0 7) (list 70 2 0) (list 4 11 2) (list 71 216 11)
+              (list 14 11 5 16) (list 71 224 11) (list 1 4 5) (list 19 5) (list 21)))
+      "thread-context pointer passed in rdx to <mv-return>")
+    ;; V2-N27: caller dereferencing dead call-clobbered rdx after 1-value user call rejected
+    (list "v2-neg-clob-dead-rdx-deref" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v2n27a" 0 80 t
+                (list (list 0 "xfn_v2n27a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 9 "xfn_v2n27b") (list 4 6 0) (list 3 2 320 6) (list 4 0 7)
+                      (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2n27b" 0 80 t
+                (list (list 0 "xfn_v2n27b") (list 70 2 0) (list 4 0 7) (list 21)))))
+      "memory access through call-clobbered register rdx")
+    ;; V2-N28: caller spilling dead rsi to frame slot and reloading to dereference rejected
+    (list "v2-neg-clob-dead-spill-reload" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v2n28a" 0 80 t
+                (list (list 0 "xfn_v2n28a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                      (list 9 "xfn_v2n28b") (list 3 5 -16 6) (list 2 10 5 -16) (list 4 7 0)
+                      (list 3 10 320 7) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v2n28b" 0 80 t
+                (list (list 0 "xfn_v2n28b") (list 70 6 0) (list 4 0 7) (list 21)))))
+      "memory access through call-clobbered register r10")))
+
+;; Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
+;; reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
+(def- xav-pol-v3-chain ((i i64) (n i64) (acc list)) -> list
+  (if (fx< i 0)
+    acc
+    (let ((nm (cat "xfn_v3c" (str i))))
+      (xav-pol-v3-chain (fx- i 1) n
+        (cons (list nm 0 80 t
+                (if (fx= i (fx- n 1))
+                  (list (list 0 nm) (list 1 0 6) (list 21))
+                  (list (list 0 nm) (list 18 5) (list 1 5 4) (list 20 0) (list 9 (cat "xfn_v3c" (str (fx+ i 1))))
+                        (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+              acc)))))
+
+;; Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded.
+(def- xav-pol-pos-v3-cases () -> list
+  (list
+    ;; V3-P1: rt_tail_guard forwards a dead rsi to a callee that reads only rdi
+    (list "v3-pos-tg-dead-unread" t
+      (xav-pol-fns-dump
+        (list (list "xfn_v3p1a" 0 80 t
+                (list (list 0 "xfn_v3p1a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p1h")
+                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 15 11 "xfn_v3p1g") (list 7 "rt_tail_guard")))
+              (list "xfn_v3p1h" 0 80 t (list (list 0 "xfn_v3p1h") (list 70 6 0) (list 4 0 7) (list 21)))
+              (list "xfn_v3p1g" 0 80 t (list (list 0 "xfn_v3p1g") (list 1 0 7) (list 21))))))
+    ;; V3-P2: a direct tail jump forwards dead registers its callee never reads
+    (list "v3-pos-tailjmp-dead-unread" t
+      (xav-pol-fns-dump
+        (list (list "xfn_v3p2a" 0 80 t
+                (list (list 0 "xfn_v3p2a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p2h")
+                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 7 "xfn_v3p2g")))
+              (list "xfn_v3p2h" 0 80 t (list (list 0 "xfn_v3p2h") (list 70 6 0) (list 70 1 0) (list 4 0 7) (list 21)))
+              (list "xfn_v3p2g" 0 80 t (list (list 0 "xfn_v3p2g") (list 1 0 7) (list 21))))))
+    ;; V3-P3: a closure call behind the exact arity guard (load, cmp, jne) takes only its proven arguments, so a dead
+    ;; rsi may reach its caller's call site
+    (list "v3-pos-clo-arity-guarded" t
+      (xav-pol-fns-dump
+        (list (list "xfn_v3p3a" 0 80 t
+                (list (list 0 "xfn_v3p3a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p3h")
+                      (list 4 7 7) (list 9 "xfn_v3p3f") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3p3h" 0 80 t (list (list 0 "xfn_v3p3h") (list 70 6 0) (list 4 0 7) (list 21)))
+              (list "xfn_v3p3f" 0 80 t
+                (list (list 0 "xfn_v3p3f") (list 18 5) (list 1 5 4) (list 20 0) (list 2 10 7 12) (list 10 10 0)
+                      (list 5 "ne" "rt_type_err") (list 1 10 7) (list 2 0 10 4) (list 59 0) (list 4 0 7) (list 1 4 5)
+                      (list 19 5) (list 21))))))
+    ;; V3-P4: Tier A allows an exact compiler-emitted FFI entrypoint
+    (list "v3-pos-ffi-allowlisted" nil
+      (xav-pol-dump "xfn_v3p4" 0
+        (list (list 0 "xfn_v3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_null_ptr") (list 1 4 5)
+              (list 19 5) (list 21))))))
+
+;; Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
+(def- xav-pol-neg-v3-cases () -> list
+  (list
+    ;; V3-N1: rt_b_bytes_xxh64 takes 4 arguments (s, start, end, seed), so a TC pointer in rcx is an argument
+    (list "v3-neg-arity-xxh64-rcx" nil
+      (xav-pol-dump "xfn_v3n1" 0
+        (list (list 0 "xfn_v3n1") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 4 6 7) (list 4 2 7)
+              (list 70 1 0) (list 9 "rt_b_bytes_xxh64") (list 1 4 5) (list 19 5) (list 21)))
+      "thread-context pointer passed in rcx to rt_b_bytes_xxh64")
+    ;; V3-N2: a spill feeding a trap block that reloads it through rsp and stores through it is a use of rdi
+    (list "v3-neg-trap-leaf-rsp-reload" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n2a" 0 80 t
+                (list (list 0 "xfn_v3n2a") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "xfn_v3n2b")
+                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n2b" 1 80 t
+                (list (list 0 "xfn_v3n2b") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+                      (list 7 ".Lv3n2") (list 0 ".Lv3n2") (list 2 0 4 0) (list 3 0 0 0) (list 9 "rt_type_err")))))
+      "thread-context pointer passed in rdi to xfn_v3n2b")
+    ;; V3-N3: rsi stays live into the head of a 20-function call chain whose last function reads it
+    (list "v3-neg-long-chain-liveness" nil
+      (xav-pol-fns-dump
+        (cons (list "xfn_v3n3" 0 80 t
+                (list (list 0 "xfn_v3n3") (list 18 5) (list 1 5 4) (list 20 0) (list 70 6 0) (list 9 "xfn_v3c0")
+                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (xav-pol-v3-chain 19 20 nil)))
+      "thread-context pointer passed in rsi to xfn_v3c0")
+    ;; V3-N4: an indirect tail jump proves no multi-value count, so the caller may not read rdx after the call
+    (list "v3-neg-mvmin-indirect-tail" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n4a" 0 80 t
+                (list (list 0 "xfn_v3n4a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 0) (list 9 "xfn_v3n4b")
+                      (list 1 0 2) (list 150 224 0) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n4b" 0 80 t
+                (list (list 0 "xfn_v3n4b") (list 18 5) (list 1 5 4) (list 20 0) (list 10 7 0) (list 5 "e" ".Lv3n4")
+                      (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11)
+                      (list 1 4 5) (list 19 5) (list 21)
+                      (list 0 ".Lv3n4") (list 1 4 5) (list 19 5) (list 2 11 7 8) (list 60 11)))))
+      "call-clobbered register passed in rax to <return>")
+    ;; V3-N5: a multi-value publication followed by a call cannot reach `ret` (the callee leaves rdx garbage)
+    (list "v3-neg-mv-publish-then-call" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n5a" 0 80 t
+                (list (list 0 "xfn_v3n5a") (list 18 5) (list 1 5 4) (list 20 0)
+                      (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11)
+                      (list 9 "xfn_v3n5b") (list 4 0 8) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n5b" 0 80 t (list (list 0 "xfn_v3n5b") (list 4 0 7) (list 21)))))
+      "call-clobbered register returned via published MV return")
+    ;; V3-N6: rt_unwind_return may not deliver a dead rdi left by a user callee
+    (list "v3-neg-unwind-deliver-dead-rdi" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n6a" 0 80 t
+                (list (list 0 "xfn_v3n6a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n6b")
+                      (list 1 4 5) (list 19 5) (list 7 "rt_unwind_return")))
+              (list "xfn_v3n6b" 0 80 t (list (list 0 "xfn_v3n6b") (list 70 7 0) (list 4 0 7) (list 21)))))
+      "catch-return value rdi is a call-clobbered dead register")
+    ;; V3-N7: a catch handler entered from a runtime trap may not dereference the rsi the unwinder left
+    (list "v3-neg-handler-dead-rsi" nil
+      (xav-pol-dump "xfn_v3n7" 0
+        (append (list (list 0 "xfn_v3n7") (list 18 5) (list 1 5 4) (list 20 0))
+                (append (xav-amir-catch-enter-seq 12 9 11)
+                        (list (list 4 7 7) (list 4 6 7) (list 9 "rt_type_err") (list 0 12) (list 2 0 6 0)
+                              (list 9 "rt_type_err")))))
+      "memory access through call-clobbered register rsi")
+    ;; V3-N8: rt_tail_guard may not forward a dead rsi its user tail callee reads
+    (list "v3-neg-tg-forward-dead" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n8a" 0 80 t
+                (list (list 0 "xfn_v3n8a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n8h")
+                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 15 11 "xfn_v3n8g") (list 7 "rt_tail_guard")))
+              (list "xfn_v3n8h" 0 80 t (list (list 0 "xfn_v3n8h") (list 70 6 0) (list 4 0 7) (list 21)))
+              (list "xfn_v3n8g" 0 80 t (list (list 0 "xfn_v3n8g") (list 1 0 6) (list 21)))))
+      "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g")
+    ;; V3-N9: rep movs may not take a dead count in rcx
+    (list "v3-neg-rep-movs-dead-rcx" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n9a" 0 80 t
+                (list (list 0 "xfn_v3n9a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n9b")
+                      (list 4 6 4096) (list 4 7 8192) (list 54) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n9b" 0 80 t (list (list 0 "xfn_v3n9b") (list 4 0 7) (list 21)))))
+      "rep movs through call-clobbered rcx/rsi/rdi")
+    ;; V3-N10: a byte reload of a call-clobbered spill could rebuild the dead value unmarked
+    (list "v3-neg-clob-partial-reload" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n10a" 0 80 t
+                (list (list 0 "xfn_v3n10a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16) (list 9 "xfn_v3n10b")
+                      (list 3 5 -16 6) (list 38 0 5 -16) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n10b" 0 80 t (list (list 0 "xfn_v3n10b") (list 70 6 0) (list 4 0 7) (list 21)))))
+      "partial, vector or atomic access to a call-clobbered spill slot")
+    ;; V3-N11: xchg loads the spilled dead value into a register without the dead mark
+    (list "v3-neg-clob-xchg-reload" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n11a" 0 80 t
+                (list (list 0 "xfn_v3n11a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16) (list 9 "xfn_v3n11b")
+                      (list 3 5 -16 6) (list 4 0 7) (list 73 5 -16 0) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n11b" 0 80 t (list (list 0 "xfn_v3n11b") (list 70 6 0) (list 4 0 7) (list 21)))))
+      "partial, vector or atomic access to a call-clobbered spill slot")
+    ;; V3-N12: an arity load and compare with no guarding branch proves nothing: the closure may read all six arguments
+    (list "v3-neg-clo-arity-unguarded" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n12a" 0 80 t
+                (list (list 0 "xfn_v3n12a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 70 6 0)
+                      (list 9 "xfn_v3n12f") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n12f" 0 80 t
+                (list (list 0 "xfn_v3n12f") (list 18 5) (list 1 5 4) (list 20 0) (list 2 10 7 12) (list 10 10 0)
+                      (list 2 0 7 4) (list 59 0) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))
+      "thread-context pointer passed in rsi to xfn_v3n12f")
+    ;; V3-N13: a gs:[216] count write closer to `ret` than the proven one withdraws the static multi-value proof
+    (list "v3-neg-mv-count-overwritten" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_v3n13a" 0 80 t
+                (list (list 0 "xfn_v3n13a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n13b")
+                      (list 4 6 0) (list 3 2 320 6) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_v3n13b" 0 80 t
+                (list (list 0 "xfn_v3n13b") (list 18 5) (list 1 5 4) (list 20 0) (list 4 0 8) (list 70 2 0)
+                      (list 4 1 16) (list 4 8 16) (list 150 216 4) (list 14 11 5 16) (list 71 224 11) (list 150 216 1)
+                      (list 1 4 5) (list 19 5) (list 21)))))
+      "memory access through call-clobbered register rdx")
+    ;; V3-N14: Tier A rejects an internal `rt_ffi_*` helper the compiler never emits directly
+    (list "v3-neg-ffi-not-allowlisted" nil
+      (xav-pol-dump "xfn_v3n14" 0
+        (list (list 0 "xfn_v3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_trap_msg") (list 1 4 5)
+              (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_ffi_trap_msg")))
+
+;;; ---- Deterministic Adversarial MIR Property Fuzzer (5 Families, 160 Seeds) ----
+
+;; Advance deterministic 31-bit LCG state for reproducible adversarial MIR fuzz generation.
+(def- xav-fuzz-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Pick an element from non-empty list `xs` indexed by `s mod (len xs)`.
+(def- xav-fuzz-pick ((xs list) (s i64))
+  (nth (fxmod s (xav-list-len xs)) xs))
+
+;; Family A generator: craft an unsound jump-table dispatch with randomized index reg, clobber op, or bad guard.
+(def- xav-fuzz-gen-jtbl-neg ((i i64) (s i64)) -> list
+  (let* ((s1 (xav-fuzz-next s))
+         (s2 (xav-fuzz-next s1))
+         (ireg (xav-fuzz-pick (list 0 1 2 6 7 8 9 10) s))
+         (mode (fxmod s1 5))
+         (fname (cat "xfn_fza_" (str i)))
+         (tlbl (cat "xjtbl_fza_" (str i)))
+         (albl (cat "xjta_fza_" (str i)))
+         (dlbl (cat "xjtd_fza_" (str i)))
+         (span (fx+ 2 (fxmod s2 4)))
+         (clob-ins (xav-fuzz-pick
+                     (list (list 183 ireg 1) (list 145 8 ireg ireg) (list 145 32 ireg ireg)
+                           (list 140 "e" ireg) (list 36 ireg 1) (list 34 ireg 1)
+                           (list 11 ireg 1) (list 12 ireg 1) (list 56 ireg ireg)
+                           (list 137 ireg 3) (list 138 ireg) (list 61 ireg) (list 62 ireg))
+                     s2))
+         (bad-cc (xav-fuzz-pick (list "g" "ge" "l" "le" "ne" "s" "ns" "o" "no") s2))
+         (guard-seq
+           (case mode
+             (0 (list (list 10 ireg span) (list 5 "ae" dlbl) clob-ins))
+             (1 (list (list 10 ireg span) (list 5 bad-cc dlbl)))
+             (2 (list (list 10 ireg (fx+ span 1)) (list 5 "ae" dlbl)))
+             (3 (list (list 10 ireg -1) (list 5 "ae" dlbl)))
+             (else (list (list 13 ireg (fx- span 1))))))
+         (slots (xav-fuzz-mk-slots span albl dlbl nil)))
+    (xav-pol-jtbl-dump fname 0
+      (append (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0))
+              guard-seq
+              (list (list 15 11 tlbl) (list 44 11 11 ireg) (list 60 11)
+                    (list 0 albl) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                    (list 0 dlbl) (list 4 0 15) (list 1 4 5) (list 19 5) (list 21)))
+      (list (cons tlbl slots)))))
+
+;; Build a jump-table target list of length `span` alternating `albl` and `dlbl`.
+(def- xav-fuzz-mk-slots ((span i64) (albl str) (dlbl str) (acc list)) -> list
+  (if (fx<= span 0)
+    acc
+    (xav-fuzz-mk-slots (fx- span 1) albl dlbl (cons (if (fx= span 1) dlbl albl) acc))))
+
+;; Family B generator: craft a forbidden Tier A internal or Tier B --strict-unpriv transfer/data-word bypass.
+(def- xav-fuzz-gen-sym-neg ((i i64) (s i64)) -> (pair bool list)
+  (let* ((s1 (xav-fuzz-next s))
+         (strict-only (fx= (fxmod s 2) 1))
+         (fname (cat "xfn_fzb_" (str i)))
+         (tier-a-bad (list "rt_pal_mprotect" "rt_gc_run" "rt_sha256_blocks_shani" "rt_crc32c_hw"
+                           "rt_cstr_to_num" "rt_acr_tcp_read_core" "rt_acr_node_write_frame"
+                           "rt_acr_recv_mbox_impl" "rt_ffi_memcpy_raw" "rt_ffi_cleanup_free_node"
+                           "rt_w1s_mmap_anon" "rt_w2s_install_jit"))
+         (tier-b-bad (list "rt_ffi_read_u8" "rt_b_write_file" "rt_b_sys_exec" "rt_b_par_run"
+                           "rt_acr_spawn" "std_xfn:print_line" "o9a_xfn_evil"))
+         (tier-b-lrip (list "rt_clo_write_file" "rt_clo_sys_exec" "std_xclo:write_file"
+                            "xclo:ext_io" "std_xfn:print_line" "std_xjtbl_1"))
+         (op-mode (fxmod s1 4)))
+    (if strict-only
+      (cons t
+        (xav-pol-dump fname 0
+          (case op-mode
+            (0 (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                     (list 4 0 39) (list 53) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+            (1 (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                     (list 9 (xav-fuzz-pick tier-b-bad s1)) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+            (2 (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                     (list 15 0 (xav-fuzz-pick tier-b-lrip s1)) (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
+            (else (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                        (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                        (list 47 (xav-fuzz-pick tier-b-lrip s1)))))))
+      (cons nil
+        (xav-pol-dump fname 0
+          (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                (list 9 (xav-fuzz-pick tier-a-bad s1)) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))))
+
+;; Family C generator: craft an unsound staged-array call violating count, alignment, rsp, header, or raw-slot bounds.
+(def- xav-fuzz-gen-staged-neg ((i i64) (s i64)) -> list
+  (let* ((s1 (xav-fuzz-next s))
+         (fname (cat "xfn_fzc_" (str i)))
+         (tgt (xav-fuzz-pick (list "rt_b_vec" "rt_b_list" "rt_b_add" "rt_b_apply" "rt_b_funcall"
+                                   "rt_b_fx_sub_v" "rt_b_error" "rt_call_clo") s))
+         (is-clo (equal tgt "rt_call_clo"))
+         (creg (if is-clo 6 7))
+         (breg (if is-clo 2 6))
+         (mode (fxmod s1 6))
+         (setup
+           (case mode
+             (0 (list (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 creg 2) (list 14 breg 5 -16)))
+             (1 (list (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 creg -1) (list 14 breg 5 -16)))
+             (2 (list (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 creg 2147483647) (list 14 breg 5 -16)))
+             (3 (list (list 20 2) (list 12 4 16) (list 142 5 -16 7) (list 142 5 -24 7) (list 4 creg 1) (list 14 breg 5 -20)))
+             (4 (list (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 creg 1) (list 4 breg 4096)))
+             (else (list (list 20 1) (list 12 4 8) (list 142 5 -16 1) (list 4 creg 1) (list 14 breg 5 -16))))))
+    (xav-pol-dump fname 1
+      (append (list (list 0 fname) (list 18 5) (list 1 5 4))
+              setup
+              (list (list 9 tgt) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))))
+
+;; Family D generator: craft a 2-function provenance or call-clobber smuggling attack.
+(def- xav-fuzz-gen-prov-neg ((i i64) (s i64)) -> list
+  (let* ((s1 (xav-fuzz-next s))
+         (fa (cat "xfn_fzd_a_" (str i)))
+         (fb (cat "xfn_fzd_b_" (str i)))
+         (areg (xav-fuzz-pick (list 7 6 2 1 8 9) s))
+         (mode (fxmod s1 4)))
+    (case mode
+      (0
+       (xav-pol-fns-dump
+         (list (list fa 0 80 t
+                 (list (list 0 fa) (list 18 5) (list 1 5 4) (list 20 0)
+                       (list 70 areg 0) (list 9 fb) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+               (list fb 0 80 t
+                 (list (list 0 fb) (list 4 0 0) (list 3 areg 320 0) (list 4 0 7) (list 21))))))
+      (1
+       (xav-pol-fns-dump
+         (list (list fa 0 80 t
+                 (list (list 0 fa) (list 18 5) (list 1 5 4) (list 20 0)
+                       (list 14 areg 5 8) (list 9 fb) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+               (list fb 0 80 t
+                 (list (list 0 fb) (list 4 0 0) (list 3 areg 0 0) (list 4 0 7) (list 21))))))
+      (2
+       (xav-pol-fns-dump
+         (list (list fa 0 80 t (list (list 0 fa) (list 70 0 0) (list 21)))
+               (list fb 0 80 t
+                 (list (list 0 fb) (list 18 5) (list 1 5 4) (list 20 0)
+                       (list 9 fa) (list 4 6 0) (list 3 0 320 6) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))))
+      (else
+       (xav-pol-fns-dump
+         (list (list fa 0 80 t
+                 (list (list 0 fa) (list 18 5) (list 1 5 4) (list 20 0)
+                       (list 9 fb) (list 4 11 0) (list 3 areg 320 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+               (list fb 0 80 t
+                 (list (list 0 fb) (list 70 areg 0) (list 4 0 7) (list 21)))))))))
+
+;; Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+(def- xav-fuzz-gen-valid-pos ((i i64) (s i64)) -> list
+  (let* ((s1 (xav-fuzz-next s))
+         (fname (cat "xfn_fze_" (str i)))
+         (tlbl (cat "xjtbl_fze_" (str i)))
+         (albl (cat "xjta_fze_" (str i)))
+         (dlbl (cat "xjtd_fze_" (str i)))
+         (ireg (xav-fuzz-pick (list 0 1 2 6 7 8 9 10) s))
+         (mode (fxmod s1 4)))
+    (case mode
+      (0
+       (let ((span (fx+ 2 (fxmod s 5))))
+         (xav-pol-jtbl-dump fname 0
+           (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+                 (list 10 ireg span) (list 5 "ae" dlbl)
+                 (list 15 11 tlbl) (list 44 11 11 ireg) (list 60 11)
+                 (list 0 albl) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                 (list 0 dlbl) (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+           (list (cons tlbl (xav-fuzz-mk-slots span albl dlbl nil))))))
+      (1
+       (xav-pol-jtbl-dump fname 0
+         (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0)
+               (list 31 ireg 3) (list 15 11 tlbl) (list 44 11 11 ireg) (list 60 11)
+               (list 0 albl) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+               (list 0 dlbl) (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+         (list (cons tlbl (xav-fuzz-mk-slots 4 albl dlbl nil)))))
+      (2
+       (xav-pol-dump fname 2
+         (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 2) (list 12 4 16)
+               (list 142 5 -16 7) (list 142 5 -24 8) (list 4 7 2) (list 14 6 5 -24)
+               (list 9 "rt_b_vec") (list 1 4 5) (list 19 5) (list 21))))
+      (else
+       (xav-pol-dump fname 0
+         (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+               (list 15 11 "xstr_fze") (list 10 ireg 7) (list 140 "e" 11) (list 141 11)
+               (list 3 5 -16 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))))
+
+;; Execute `n` deterministic fuzz seeds across Families A-E, failing closed on any unsound accept or false reject.
+(def- xav-pol-fuzz-loop ((i i64) (s i64) (rt-a list) (rt-b list)) -> (values bool i64 (? str))
+  (if (fx>= i 160)
+    (values t i nil)
+    (let ((s1 (xav-fuzz-next s)))
+      (cond
+        ((fx< i 40)
+         (bind (ok _m _a _f _i) (xav-verify-air-form-rt (xav-fuzz-gen-jtbl-neg i s) rt-a)
+           (if ok
+             (values nil i (cat "V2 fuzz Family A unexpectedly passed seed=" (str i)))
+             (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b))))
+        ((fx< i 80)
+         (let ((c (xav-fuzz-gen-sym-neg i s)))
+           (bind (ok _m _a _f _i) (xav-verify-air-form-rt (cdr c) (if (car c) rt-b rt-a))
+             (if ok
+               (values nil i (cat "V2 fuzz Family B unexpectedly passed seed=" (str i)))
+               (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b)))))
+        ((fx< i 110)
+         (bind (ok _m _a _f _i) (xav-verify-air-form-rt (xav-fuzz-gen-staged-neg i s) rt-a)
+           (if ok
+             (values nil i (cat "V2 fuzz Family C unexpectedly passed seed=" (str i)))
+             (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b))))
+        ((fx< i 140)
+         (bind (ok _m _a _f _i) (xav-verify-air-form-rt (xav-fuzz-gen-prov-neg i s) rt-a)
+           (if ok
+             (values nil i (cat "V2 fuzz Family D unexpectedly passed seed=" (str i)))
+             (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b))))
+        (t
+         (let ((d (xav-fuzz-gen-valid-pos i s)))
+           (bind (ok1 m1 _a1 _f1 _i1) (xav-verify-air-form-rt d rt-a)
+             (if (null ok1)
+               (values nil i (cat "V2 fuzz Family E failed Tier A seed=" (str i) " -> " m1))
+               (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt d rt-b)
+                 (if (null ok2)
+                   (values nil i (cat "V2 fuzz Family E failed Tier B seed=" (str i) " -> " m2))
+                   (xav-pol-fuzz-loop (fx+ i 1) s1 rt-a rt-b)))))))))))
+
+;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
+;; the 160-seed adversarial fuzzer).
 (def xav-run-v1-policy-tests ((rt-a list))
   (let ((rt-b (xav-make-rt-tables-opts t))
-        (negs (append (xav-pol-neg-jtbl-cases) (xav-pol-neg-call-cases))))
+        (poss (append (xav-pol-pos-cases) (append (xav-pol-pos-v2-cases) (xav-pol-pos-v3-cases))))
+        (negs (append (xav-pol-neg-jtbl-cases)
+                (append (xav-pol-neg-call-cases)
+                  (append (xav-pol-neg-v2-jtbl-cases)
+                    (append (xav-pol-neg-v2-policy-cases) (xav-pol-neg-v3-cases)))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)
-        (bind (okp np errp) (xav-run-pol-pos-loop (xav-pol-pos-cases) rt-a rt-b 0)
+        (bind (okp np errp) (xav-run-pol-pos-loop poss rt-a rt-b 0)
           (if (null okp)
             (values nil 0 0 errp)
             (bind (okn nn errn) (xav-run-pol-neg-loop negs rt-a rt-b 0)
               (if (null okn)
                 (values nil np nn errn)
-                (values t np nn nil)))))))))
+                (bind (okf nf errf) (xav-pol-fuzz-loop 0 20261206 rt-a rt-b)
+                  (if (null okf)
+                    (values nil np (fx+ nn nf) errf)
+                    (values t np (fx+ nn nf) nil)))))))))))
