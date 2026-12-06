@@ -7,8 +7,11 @@
  * shim (threadgroup arrays lowered to static storage, scalar and SIMD matrix types,
  * barriers). The exercised kernels run on real threads with real barriers
  * and mirror the dispatch geometry of ext/ml/rt_metal_ops.m (checked in
- * tests/ml/m13_metal_msl_emu_test.aln). The elementwise, embedding and copy
- * additions are compile-only. The numerical checks run once with IEEE-754
+ * tests/ml/m13_metal_msl_emu_test.aln, which also requires every one of the
+ * 18 kernels to be dispatched here). Each kernel is checked against an FP64
+ * or bit-exact reference, including the decode kernels (residual add, token
+ * embedding, both casts, strided copy, RoPE at a position offset and SDPA
+ * over a strided KV cache). The numerical checks run once with IEEE-754
  * denormals and once with flush-to-zero + denormals-are-zero, because the MSL
  * specification allows GPUs to flush single-precision denormals, so no
  * kernel may depend on a subnormal intermediate. A threadgroup barrier or
@@ -240,22 +243,32 @@ class Pool {
 static Pool *g_pool = nullptr;
 
 using Body = std::function<void(unsigned gx, unsigned gy, unsigned lx, unsigned ly)>;
+using Body3 = std::function<void(unsigned gx, unsigned gy, unsigned gz, unsigned lx, unsigned ly)>;
 
-/* Runs a ngx x ngy grid of tx x ty threadgroups, one group at a time (threadgroup memory is static). */
-static void dispatch(unsigned ngx, unsigned ngy, unsigned tx, unsigned ty, FpMode mode, const Body &body) {
+/* Runs a ngx x ngy x ngz grid of tx x ty threadgroups, one group at a time (threadgroup memory is static). */
+static void dispatch3(unsigned ngx, unsigned ngy, unsigned ngz, unsigned tx, unsigned ty, FpMode mode,
+                      const Body3 &body) {
     unsigned n = tx * ty;
-    for (unsigned gy = 0; gy < ngy; ++gy) {
-        for (unsigned gx = 0; gx < ngx; ++gx) {
-            Group g(n);
-            g_pool->run(n, mode, [&](unsigned tid) {
-                t_group = &g;
-                t_tid = tid;
-                body(gx, gy, tid % tx, tid / tx);
-                g.sg[tid / 32u]->drop();
-                g.tg.drop();
-            });
+    for (unsigned gz = 0; gz < ngz; ++gz) {
+        for (unsigned gy = 0; gy < ngy; ++gy) {
+            for (unsigned gx = 0; gx < ngx; ++gx) {
+                Group g(n);
+                g_pool->run(n, mode, [&](unsigned tid) {
+                    t_group = &g;
+                    t_tid = tid;
+                    body(gx, gy, gz, tid % tx, tid / tx);
+                    g.sg[tid / 32u]->drop();
+                    g.tg.drop();
+                });
+            }
         }
     }
+}
+
+/* Runs a ngx x ngy grid of tx x ty threadgroups. */
+static void dispatch(unsigned ngx, unsigned ngy, unsigned tx, unsigned ty, FpMode mode, const Body &body) {
+    dispatch3(ngx, ngy, 1, tx, ty, mode,
+              [&](unsigned gx, unsigned gy, unsigned, unsigned lx, unsigned ly) { body(gx, gy, lx, ly); });
 }
 
 }  // namespace emu
@@ -420,8 +433,12 @@ inline void simdgroup_multiply_accumulate(simdgroup_float8x8 &out,
 
 using mslk::half;
 using mslk::uint2;
+using mslk::uint3;
 
 static emu::FpMode g_mode = emu::FP_IEEE;
+
+/* Mirrors rt_metal_gemm_impl's routing: the simdgroup_matrix kernels take M, N, K >= 16. */
+static bool gemm_uses_sg(size_t M, size_t N, size_t K) { return M >= 16u && N >= 16u && K >= 16u; }
 
 static void run_gemm(bool f16, const void *A, const void *B, void *C, uint32_t M, uint32_t N, uint32_t K,
                      bool ta, bool tb, bool use_sg) {
@@ -472,8 +489,8 @@ static void run_rmsnorm(const float *X, const float *W, float *Y, uint32_t rows,
 }
 
 static void run_rope(const float *X, const float *Cs, const float *Sn, float *Y, uint32_t rows, uint32_t S,
-                     uint32_t D, bool bwd) {
-    mslk::RopeParams p = {rows, S, D, bwd ? 1u : 0u, 0u};
+                     uint32_t D, bool bwd, uint32_t pos_off = 0u) {
+    mslk::RopeParams p = {rows, S, D, bwd ? 1u : 0u, pos_off};
     uint64_t total = (uint64_t)rows * (D / 2u);
     emu::dispatch((unsigned)((total - 1u) / 256u + 1u), 1, 256, 1, g_mode,
                   [&](unsigned gx, unsigned, unsigned lx, unsigned) {
@@ -488,9 +505,11 @@ static void run_softmax(const float *X, float *Y, uint32_t rows, uint32_t D) {
     });
 }
 
+/* Sk_cap == 0 means a packed [B, Hkv, Sk, D] cache (rt_metal_causal_sdpa_f32 passes Sk_cap = Sk). */
 static void run_sdpa(const float *Q, const float *K, const float *V, float *O, uint32_t B, uint32_t H,
-                     uint32_t Hkv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal) {
-    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk};
+                     uint32_t Hkv, uint32_t Sq, uint32_t Sk, uint32_t D, float scale, bool causal,
+                     uint32_t Sk_cap = 0u) {
+    mslk::SdpaParams p = {B, H, Hkv, Sq, Sk, D, scale, causal ? 1u : 0u, Sk_cap ? Sk_cap : Sk};
     emu::dispatch(Sq, B * H, 32, 1, g_mode, [&](unsigned gx, unsigned gy, unsigned lx, unsigned) {
         mslk::alien_causal_sdpa_f32(Q, K, V, O, p, uint2{gx, gy}, lx);
     });
@@ -500,6 +519,42 @@ static void run_swiglu(const float *G, const float *U, float *O, uint32_t n) {
     mslk::ElemParams p = {n};
     emu::dispatch((n - 1u) / 256u + 1u, 1, 256, 1, g_mode, [&](unsigned gx, unsigned, unsigned lx, unsigned) {
         mslk::alien_swiglu_f32(G, U, O, p, gx * 256u + lx);
+    });
+}
+
+/* rt_metal_encode's 1D launches (add, casts, embed): rt_metal_grid_1d(n) groups of 256 threads. */
+static void run_1d(uint64_t n, const std::function<void(uint32_t gid)> &body) {
+    emu::dispatch((unsigned)((n - 1u) / 256u + 1u), 1, 256, 1, g_mode,
+                  [&](unsigned gx, unsigned, unsigned lx, unsigned) { body(gx * 256u + lx); });
+}
+
+static void run_add(const float *A, const float *B, float *O, uint32_t n) {
+    mslk::ElemParams p = {n};
+    run_1d(n, [&](uint32_t gid) { mslk::alien_add_f32(A, B, O, p, gid); });
+}
+
+/* kind: 0 u32, 1 i32, 2 i64 ids (RtMetalIdKind). */
+static void run_embed(const float *table, const void *ids, float *O, uint32_t T, uint32_t D, uint32_t V,
+                      uint32_t kind) {
+    mslk::EmbedParams p = {T, D, V, kind};
+    run_1d((uint64_t)T * D, [&](uint32_t gid) { mslk::alien_embed_f32(table, (const uint32_t *)ids, O, p, gid); });
+}
+
+static void run_cast_f32_to_f16(const float *X, half *Y, uint32_t n) {
+    mslk::ElemParams p = {n};
+    run_1d(n, [&](uint32_t gid) { mslk::alien_cast_f32_to_f16(X, Y, p, gid); });
+}
+
+static void run_cast_f16_to_f32(const half *X, float *Y, uint32_t n) {
+    mslk::ElemParams p = {n};
+    run_1d(n, [&](uint32_t gid) { mslk::alien_cast_f16_to_f32(X, Y, p, gid); });
+}
+
+/* rt_metal_copy_strided_f32: ((n2 - 1) / 32 + 1, (n1 - 1) / 4 + 1, n0) groups of 32 x 4 threads. */
+static void run_copy(const float *src, float *dst, const mslk::CopyParams &p) {
+    emu::dispatch3((p.n2 - 1u) / 32u + 1u, (p.n1 - 1u) / 4u + 1u, p.n0, 32, 4, g_mode,
+                   [&](unsigned gx, unsigned gy, unsigned gz, unsigned lx, unsigned ly) {
+        mslk::alien_copy_strided_f32(src, dst, p, uint3{gx * 32u + lx, gy * 4u + ly, gz});
     });
 }
 
@@ -694,13 +749,14 @@ static void test_rmsnorm(size_t rows, size_t D, bool weighted, float mag, float 
     check(tag, y.data(), ref.data(), nullptr, rows * D, 1e-6, 1e-5);
 }
 
-static void test_rope(size_t rows, size_t S, size_t D) {
+/* Tables hold pos_off + S rows; rows r reads table row pos_off + r % S (decode at an absolute position). */
+static void test_rope(size_t rows, size_t S, size_t D, size_t pos_off = 0) {
     char tag[96];
-    size_t half_d = D / 2u;
-    std::vector<float> x(rows * D), c(S * half_d), sn(S * half_d), y(rows * D, NAN);
+    size_t half_d = D / 2u, P = pos_off + S;
+    std::vector<float> x(rows * D), c(P * half_d), sn(P * half_d), y(rows * D, NAN);
     std::vector<double> ref(rows * D);
     fill(x, 1.0f);
-    for (size_t p = 0; p < S; ++p) {
+    for (size_t p = 0; p < P; ++p) {
         for (size_t k = 0; k < half_d; ++k) {
             double th = (double)p * std::pow(10000.0, -2.0 * (double)k / (double)D);
             c[p * half_d + k] = (float)std::cos(th);
@@ -711,13 +767,14 @@ static void test_rope(size_t rows, size_t S, size_t D) {
         for (size_t r = 0; r < rows; ++r) {
             for (size_t k = 0; k < half_d; ++k) {
                 double x1 = x[r * D + k], x2 = x[r * D + half_d + k];
-                double cc = c[(r % S) * half_d + k], ss = sn[(r % S) * half_d + k];
+                double cc = c[(pos_off + r % S) * half_d + k], ss = sn[(pos_off + r % S) * half_d + k];
                 ref[r * D + k] = bwd ? x1 * cc + x2 * ss : x1 * cc - x2 * ss;
                 ref[r * D + half_d + k] = bwd ? x2 * cc - x1 * ss : x1 * ss + x2 * cc;
             }
         }
-        run_rope(x.data(), c.data(), sn.data(), y.data(), (uint32_t)rows, (uint32_t)S, (uint32_t)D, bwd != 0);
-        std::snprintf(tag, sizeof(tag), "rope rows=%zu S=%zu D=%zu bwd=%d", rows, S, D, bwd);
+        run_rope(x.data(), c.data(), sn.data(), y.data(), (uint32_t)rows, (uint32_t)S, (uint32_t)D, bwd != 0,
+                 (uint32_t)pos_off);
+        std::snprintf(tag, sizeof(tag), "rope rows=%zu S=%zu D=%zu pos_off=%zu bwd=%d", rows, S, D, pos_off, bwd);
         check(tag, y.data(), ref.data(), nullptr, rows * D, 1e-6, 1e-6);
     }
 }
@@ -799,11 +856,13 @@ static void ref_sdpa(const SdpaCase &c, const std::vector<float> &Q, const std::
     }
 }
 
-/* vmode: 0 random V, 1 V = vmag everywhere, 2 V rows alternating +vmag / -vmag, 3 random V with key 0 = vmag. */
-static void test_sdpa(const SdpaCase &c, int vmode, float vmag, bool nan_q, const char *what) {
+/* vmode: 0 random V, 1 V = vmag everywhere, 2 V rows alternating +vmag / -vmag, 3 random V with key 0 = vmag.
+ * skcap > Sk reads K/V from a [B, Hkv, skcap, D] cache whose rows past Sk hold 1e30 keys and NaN values. */
+static void test_sdpa(const SdpaCase &c, int vmode, float vmag, bool nan_q, const char *what, size_t skcap = 0) {
     char tag[128];
-    size_t nq = c.B * c.H * c.Sq * c.D, nkv = c.B * c.Hkv * c.Sk * c.D;
+    size_t nq = c.B * c.H * c.Sq * c.D, nkv = c.B * c.Hkv * c.Sk * c.D, cap = std::max(skcap, c.Sk);
     std::vector<float> Q(nq), K(nkv), V(nkv), O(nq, -7.0f);
+    std::vector<float> Kc(c.B * c.Hkv * cap * c.D, 1e30f), Vc(c.B * c.Hkv * cap * c.D, NAN);
     std::vector<double> ref(nq);
     fill(Q, 1.0f);
     fill(K, 1.0f);
@@ -812,10 +871,15 @@ static void test_sdpa(const SdpaCase &c, int vmode, float vmag, bool nan_q, cons
         if (vmode != 3 || (i / c.D) % c.Sk == 0) V[i] = (vmode == 2 && (i / c.D) % 2u) ? -vmag : vmag;
     }
     if (nan_q) Q[3] = NAN;
+    for (size_t row = 0; row < c.B * c.Hkv * c.Sk; ++row) {
+        size_t dst = ((row / c.Sk) * cap + row % c.Sk) * c.D;
+        std::copy(K.begin() + (long)(row * c.D), K.begin() + (long)((row + 1u) * c.D), Kc.begin() + (long)dst);
+        std::copy(V.begin() + (long)(row * c.D), V.begin() + (long)((row + 1u) * c.D), Vc.begin() + (long)dst);
+    }
     ref_sdpa(c, Q, K, V, ref);
-    run_sdpa(Q.data(), K.data(), V.data(), O.data(), (uint32_t)c.B, (uint32_t)c.H, (uint32_t)c.Hkv,
-             (uint32_t)c.Sq, (uint32_t)c.Sk, (uint32_t)c.D, c.scale, c.causal);
-    std::snprintf(tag, sizeof(tag), "sdpa %s %s", what, c.causal ? "causal" : "full");
+    run_sdpa(Q.data(), Kc.data(), Vc.data(), O.data(), (uint32_t)c.B, (uint32_t)c.H, (uint32_t)c.Hkv,
+             (uint32_t)c.Sq, (uint32_t)c.Sk, (uint32_t)c.D, c.scale, c.causal, (uint32_t)cap);
+    std::snprintf(tag, sizeof(tag), "sdpa %s %s Sk_cap=%zu", what, c.causal ? "causal" : "full", cap);
     check(tag, O.data(), ref.data(), nullptr, nq, 2e-5, 1e-4);
 }
 
@@ -840,6 +904,131 @@ static void test_swiglu(size_t n) {
     run_swiglu(g.data(), u.data(), y.data(), (uint32_t)n);
     std::snprintf(tag, sizeof(tag), "swiglu n=%zu", n);
     check(tag, y.data(), ref.data(), nullptr, n, 1e-6, 1e-5);
+}
+
+/* Residual add, out of place and in place (out aliases a), with Inf, NaN and an FP32 overflow. */
+static void test_add(size_t n) {
+    char tag[64];
+    std::vector<float> a(n), b(n), y(n, NAN);
+    std::vector<double> ref(n);
+    fill(a, 10.0f);
+    fill(b, 10.0f);
+    if (n > 3u) {
+        a[0] = INFINITY;
+        b[1] = NAN;
+        a[2] = 3e38f;
+        b[2] = 3e38f;
+    }
+    for (size_t i = 0; i < n; ++i) ref[i] = (double)(a[i] + b[i]);
+    run_add(a.data(), b.data(), y.data(), (uint32_t)n);
+    std::snprintf(tag, sizeof(tag), "add n=%zu", n);
+    check(tag, y.data(), ref.data(), nullptr, n, 0.0, 0.0);
+    run_add(a.data(), b.data(), a.data(), (uint32_t)n);
+    std::snprintf(tag, sizeof(tag), "add in-place n=%zu", n);
+    check(tag, a.data(), ref.data(), nullptr, n, 0.0, 0.0);
+}
+
+/* Token gather for u32 / i32 / i64 ids (kind 0 / 1 / 2): out-of-range ids (>= V, negative, or an i64 with
+ * its high word set) give zero rows, the kernel's contract behind the host-side id check; table row V is a
+ * poison guard row, so an off-by-one bound reads 777 instead of 0. */
+static void test_embed(uint32_t kind, size_t T, size_t D, size_t V) {
+    char tag[96];
+    std::vector<float> table((V + 1u) * D, 777.0f), y(T * D, NAN); /* row V is a poison guard row */
+    std::vector<int64_t> ids(T);
+    std::vector<uint32_t> raw(T * 2u);
+    std::vector<double> ref(T * D, 0.0);
+    for (size_t i = 0; i < V * D; ++i) table[i] = frand();
+    for (size_t t = 0; t < T; ++t) ids[t] = (int64_t)(rng_next() % V);
+    ids[0] = (int64_t)V - 1;
+    if (T > 3u) {
+        ids[1] = (int64_t)V;
+        ids[2] = kind == 0u ? (int64_t)UINT32_MAX : -1;
+        ids[3] = kind == 2u ? (INT64_C(1) << 32) : (int64_t)V + 7;
+    }
+    for (size_t t = 0; t < T; ++t) {
+        if (kind == 2u) std::memcpy(&raw[t * 2u], &ids[t], 8u);
+        else raw[t] = (uint32_t)ids[t];
+        bool ok = ids[t] >= 0 && ids[t] < (int64_t)V;
+        for (size_t d = 0; ok && d < D; ++d) ref[t * D + d] = (double)table[(size_t)ids[t] * D + d];
+    }
+    run_embed(table.data(), raw.data(), y.data(), (uint32_t)T, (uint32_t)D, (uint32_t)V, kind);
+    std::snprintf(tag, sizeof(tag), "embed kind=%u T=%zu D=%zu V=%zu", kind, T, D, V);
+    check(tag, y.data(), ref.data(), nullptr, T * D, 0.0, 0.0);
+}
+
+/* Independent IEEE binary16 encoder (FP64 scaling + nearbyint, ties to even, overflow to Inf). */
+static uint16_t ref_f16_bits(float x) {
+    uint16_t sign = std::signbit(x) ? 0x8000u : 0u;
+    double a = std::fabs((double)x);
+    if (std::isnan(x)) return (uint16_t)(sign | 0x7e00u);
+    if (a >= 65520.0) return (uint16_t)(sign | 0x7c00u);
+    if (a < 6.103515625e-05) return (uint16_t)(sign | (uint16_t)std::nearbyint(a * 16777216.0));
+    int e = 0;
+    double m = std::frexp(a, &e); /* a = m * 2^e, m in [0.5, 1) */
+    double q = std::nearbyint((m * 2.0 - 1.0) * 1024.0);
+    if (q >= 1024.0) {
+        q = 0.0;
+        e++;
+    }
+    return (uint16_t)(sign | (uint16_t)((e + 14) << 10) | (uint16_t)q);
+}
+
+/* f32 -> f16 bit-exact against the independent encoder (ties, overflow, half subnormals), then every one of
+ * the 65,536 binary16 patterns through f16 -> f32 against ldexp. */
+static void test_cast() {
+    static const float special[] = {1.0f, -2.0f, 65504.0f, 65519.996f, 65520.0f, -65520.0f, 1.0009765625f,
+                                    1.00048828125f, 1.00146484375f, 6.103515625e-5f, 6.0975552e-5f,
+                                    2.98023224e-8f, 8.94069672e-8f, 5.96046448e-8f, -0.0f, INFINITY,
+                                    -INFINITY, NAN, 1e-30f, 1e9f, 3.14159265f};
+    std::vector<float> x(4099), y(65536, NAN);
+    fill(x, 70000.0f);
+    for (size_t i = 0; i < 600u; ++i) x[100u + i] *= 1e-9f; /* the binary16 subnormal range */
+    std::copy(std::begin(special), std::end(special), x.begin());
+    std::vector<half> h(x.size()), all(65536);
+    run_cast_f32_to_f16(x.data(), h.data(), (uint32_t)x.size());
+    size_t bad = 0, first = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        uint16_t want = ref_f16_bits(x[i]);
+        bool ok = std::isnan(x[i]) ? ((h[i].bits & 0x7c00u) == 0x7c00u && (h[i].bits & 0x3ffu) != 0u) : h[i].bits == want;
+        if (!ok && bad++ == 0) first = i;
+    }
+    g_checks++;
+    if (bad != 0) {
+        std::fprintf(stderr, "[FAIL] cast_f32_to_f16 [%s]: %zu/%zu bit mismatches (first x=%.9g got=0x%04x want=0x%04x)\n",
+                     mode_name(), bad, x.size(), (double)x[first], h[first].bits, ref_f16_bits(x[first]));
+        g_failures++;
+    }
+    std::vector<double> ref(65536);
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        all[b].bits = (uint16_t)b;
+        uint32_t e = (b >> 10) & 0x1fu, m = b & 0x3ffu;
+        double v = e == 0u ? std::ldexp((double)m, -24) : e == 31u ? (m ? NAN : INFINITY) : std::ldexp(1024.0 + m, (int)e - 25);
+        ref[b] = (b & 0x8000u) ? -v : v;
+    }
+    run_cast_f16_to_f32(all.data(), y.data(), 65536u);
+    check("cast_f16_to_f32 all 65536 patterns", y.data(), ref.data(), nullptr, 65536u, 0.0, 0.0);
+}
+
+/* [S, H, D] -> [H, S, D] permute written as a KV-cache append into [H, Smax, D] at row p0 (other rows keep
+ * their -7 fill), then a single-row copy at a non-zero source offset. */
+static void test_copy3d() {
+    const uint32_t S = 5, H = 3, D = 37, Smax = 9, p0 = 2;
+    std::vector<float> src(S * H * D), dst(H * Smax * D, -7.0f);
+    std::vector<double> ref(dst.size(), -7.0);
+    fill(src, 1.0f);
+    for (uint32_t h = 0; h < H; ++h) {
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t d = 0; d < D; ++d) ref[(h * Smax + p0 + s) * D + d] = (double)src[(s * H + h) * D + d];
+        }
+    }
+    mslk::CopyParams p = {H, S, D, 0u, 0u, D, (uint64_t)H * D, (uint64_t)p0 * D, (uint64_t)Smax * D, D};
+    run_copy(src.data(), dst.data(), p);
+    check("copy_strided permute + KV append", dst.data(), ref.data(), nullptr, dst.size(), 0.0, 0.0);
+    std::vector<float> row(D, NAN);
+    std::vector<double> rref(src.begin() + 2 * D, src.begin() + 3 * D);
+    mslk::CopyParams q = {1u, 1u, D, 0u, 2u * (uint64_t)D, 0u, 0u, 0u, 0u, 0u};
+    run_copy(src.data(), row.data(), q);
+    check("copy_strided single row at an offset", row.data(), rref.data(), nullptr, D, 0.0, 0.0);
 }
 
 /* -------------------------------------------------------------------------
@@ -887,6 +1076,9 @@ static void run_norm_suite() {
     test_rmsnorm(3, 300, true, 1e-25f, 0.0f, false, "eps=0 |x|~1e-25 (sum of squares underflows)");
     test_rmsnorm(3, 5, false, 3e-37f, 0.0f, false, "eps=0 |x|~3e-37");
     test_rmsnorm(2, 64, true, 1e-14f, 1e-30f, false, "eps=1e-30 |x|~1e-14");
+    uint64_t saved_rng = g_rng; /* keep the inputs of the checks below unchanged */
+    test_rmsnorm(3, 16, true, 0.0f, 0.0f, false, "all-zero rows eps=0 (0 * rsqrt(0) = NaN)");
+    g_rng = saved_rng;
     test_rope(15, 5, 34);
     test_rope(3, 1, 2);
     test_softmax(9, 255);
@@ -894,6 +1086,43 @@ static void run_norm_suite() {
     test_softmax(2, 1);
     test_swiglu(1027);
     test_swiglu(1);
+}
+
+/* simdgroup_matrix GEMMs on the shapes m13_metal_full_driver.m runs on a live GPU (all transposes, odd edges
+ * on every tile side, K not a multiple of BK = 16), plus Inf/NaN propagation through the 8x8 tiles. */
+static void run_sg_gemm_suite() {
+    static const size_t sg[][3] = {{16, 16, 16}, {65, 63, 17}, {128, 96, 200}, {257, 129, 70},
+                                   {16, 300, 33}, {300, 16, 129}};
+    uint64_t saved_rng = g_rng;
+    for (size_t s = 0; s < sizeof(sg) / sizeof(sg[0]); ++s) {
+        if (!gemm_uses_sg(sg[s][0], sg[s][1], sg[s][2])) continue;
+        for (int t = 0; t < 4; ++t) {
+            test_gemm(sg[s][0], sg[s][1], sg[s][2], (t & 1) != 0, (t & 2) != 0, false, false, true);
+            if (s < 4) test_gemm(sg[s][0], sg[s][1], sg[s][2], (t & 1) != 0, (t & 2) != 0, true, false, true);
+        }
+    }
+    test_gemm(65, 63, 17, false, true, false, true, true);
+    test_gemm(65, 63, 17, true, false, true, true, true);
+    g_rng = saved_rng;
+}
+
+/* Transformer decode kernels: residual add, token embedding, casts, strided copy, RoPE at a position
+ * offset, and SDPA over a strided KV cache. */
+static void run_decode_suite() {
+    uint64_t saved_rng = g_rng;
+    test_add(1027);
+    test_add(1);
+    test_embed(0, 37, 65, 101);
+    test_embed(1, 5, 1, 3);
+    test_embed(2, 17, 300, 1000);
+    test_cast();
+    test_copy3d();
+    test_rope(6, 2, 10, 4);
+    test_rope(16, 16, 16, 7);
+    test_sdpa({1, 4, 2, 3, 6, 16, 0.25f, true}, 0, 0.0f, false, "strided GQA", 11);
+    test_sdpa({1, 4, 2, 1, 9, 64, 0.125f, true}, 0, 0.0f, false, "strided decode Sq=1", 32);
+    test_sdpa({2, 2, 1, 5, 7, 40, 0.5f, false}, 3, INFINITY, false, "strided V key 0 = +Inf", 13);
+    g_rng = saved_rng;
 }
 
 static void run_sdpa_suite() {
@@ -932,6 +1161,15 @@ int main() {
         mark = g_failures;
         run_sdpa_suite();
         std::printf("%s causal_sdpa (GQA/MHA/MQA, NaN, V up to +/-FLT_MAX) [%s]\n",
+                    g_failures == mark ? "[PASS]" : "[FAIL]", mode_name());
+        mark = g_failures;
+        run_sg_gemm_suite();
+        std::printf("%s simdgroup_matrix gemm f32/f16 (64x64 tiles, NN/NT/TN/TT, odd edges, Inf/NaN) [%s]\n",
+                    g_failures == mark ? "[PASS]" : "[FAIL]", mode_name());
+        mark = g_failures;
+        run_decode_suite();
+        std::printf("%s add, embed u32/i32/i64, casts (bit-exact, all f16 patterns), strided copy, rope pos_off, "
+                    "strided-KV sdpa [%s]\n",
                     g_failures == mark ? "[PASS]" : "[FAIL]", mode_name());
     }
     long nonuniform = emu::g_nonuniform.load();
