@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 62 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 68 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_net {
-    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
+    // export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-udp-set-gro, acr-udp-send-gso, acr-udp-recv-gro, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
     /// Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
     pub type FdPort = (i64, i64);
@@ -210,6 +210,38 @@ pub mod acr_net {
         }
     }
 
+    /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_set_gro) fd enable).
+    // local
+    // !caps: !io
+    fn __acr_rt_udp_set_gro(fd: i64, enable: bool) -> bool {
+        acr_net_hook_if(enable, (fd >= 0))
+    }
+
+    /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_gso) fd host port data seg-size timeout-ms).
+    // local
+    // !caps: !io
+    fn __acr_rt_udp_send_gso(fd: i64, host: String, port: i64, data: String, seg_size: i64, timeout_ms: i64) -> i64 {
+        let _t = sys_time_ns();
+        if ((_t == 0) ||
+            (fd < 0) ||
+            (!stringp(host)) ||
+            (port <= 0) ||
+            (!stringp(data)) ||
+            (seg_size <= 0) ||
+            (timeout_ms < -1)) {
+            -22
+        } else {
+            data.len()
+        }
+    }
+
+    /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_gro) fd max-bytes timeout-ms).
+    // local
+    // !caps: !io
+    fn __acr_rt_udp_recv_gro(fd: i64, max_bytes: i64, timeout_ms: i64) -> Vec<UdpDatagram> {
+        acr_net_hook_cond(((fd >= 0) && ((max_bytes > 0) && (timeout_ms >= -1))), cons(cons("", cons("", cons(0, None))), None), None)
+    }
+
     /// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
     /// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
     // local
@@ -326,6 +358,24 @@ pub mod acr_net {
     // !caps: !io
     pub fn udp_send_batch(fd: i64, host: String, port: i64, pkts: Vec<String>, timeout_ms: i64) -> i64 {
         __acr_rt_udp_send_batch(fd, host, port, pkts, timeout_ms)
+    }
+
+    /// Enable or disable Linux UDP_GRO (SOL_UDP=17, UDP_GRO=104) on socket fd; nil when unsupported.
+    // !caps: !io
+    pub fn acr_udp_set_gro(fd: i64, enable: bool) -> bool {
+        __acr_rt_udp_set_gro(fd, enable)
+    }
+
+    /// Send a coalesced UDP GSO payload via sendmsg(2) with UDP_SEGMENT=seg-size; returns bytes sent or negative errno.
+    // !caps: !io
+    pub fn acr_udp_send_gso(fd: i64, host: String, port: i64, data: String, seg_size: i64, timeout_ms: i64) -> i64 {
+        __acr_rt_udp_send_gso(fd, host, port, data, seg_size, timeout_ms)
+    }
+
+    /// Receive one UDP datagram or coalesced UDP_GRO super-datagram, splitting segments into arrival-order UdpDatagrams.
+    // !caps: !io
+    pub fn acr_udp_recv_gro(fd: i64, max_bytes: i64, timeout_ms: i64) -> Vec<UdpDatagram> {
+        __acr_rt_udp_recv_gro(fd, max_bytes, timeout_ms)
     }
 
     /// Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).

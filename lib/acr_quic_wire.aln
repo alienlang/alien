@@ -9,10 +9,10 @@
     b1 be32 rd24 rd32 be-int zeros xor-bytes ct-eq imin imax hex-loop unhex hexc vlq-ceiling vlq-encode vlq
     vlq-size-at vlq-ok vlq-at vlq-decode vlqs pn-bytes enc-ack max-stream-count zero-run stream-count-at
     dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min pad-short-1200 reserved-set QSent make-qsent qsent-pn qsent-time
-    qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-buf
+    qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-buf qstream-tx-pos
     qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max qstream-tx-reset qstream-rx-chunks
     qstream-rx-off qstream-rx-ready qstream-rx-ready-len qstream-rx-fin qstream-rx-high qstream-rx-max
-    qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-buf qstream-with-tx-off
+    qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-buf qstream-with-tx-pos qstream-with-tx-off
     qstream-with-tx-fin qstream-with-tx-fin-sent qstream-with-tx-max qstream-with-tx-reset
     qstream-with-rx-chunks qstream-with-rx-ready qstream-with-rx-ready-len qstream-with-rx-fin
     qstream-with-rx-max qstream-with-rx-read qstream-with-rx-reset qstream-with-fin-delivered QCong
@@ -27,11 +27,11 @@
     qflow-rx-max-data qflow-rx-data qflow-rx-read qflow-peer-sd-bl qflow-peer-sd-br qflow-peer-sd-uni
     qflow-peer-max-bidi qflow-peer-max-uni qflow-next-bidi qflow-next-uni qflow-peer-bidi-count
     qflow-peer-uni-count qflow-our-max-bidi qflow-our-max-uni qflow-peer-bidi-closed qflow-peer-uni-closed
-    qflow-peer-acl qflow-peer-no-mig qflow-local-no-mig
+    qflow-peer-acl qflow-peer-no-mig qflow-local-no-mig qflow-peer-max-udp
     qflow-with-peer-max-data qflow-with-tx-data qflow-with-rx-max-data qflow-with-rx-data qflow-with-rx-read
     qflow-with-peer-max-bidi qflow-with-peer-max-uni qflow-with-next-bidi qflow-with-next-uni
     qflow-with-peer-bidi-count qflow-with-peer-uni-count qflow-with-our-max-bidi qflow-with-our-max-uni
-    qflow-with-peer-bidi-closed qflow-with-peer-uni-closed qflow-with-peer-acl qflow-with-peer-no-mig QCnt make-qcnt qcnt-sent qcnt-recv qcnt-lost
+    qflow-with-peer-bidi-closed qflow-with-peer-uni-closed qflow-with-peer-acl qflow-with-peer-no-mig qflow-with-peer-max-udp QCnt make-qcnt qcnt-sent qcnt-recv qcnt-lost
     qcnt-retx qcnt-dropped qcnt-app-elic qcnt-with-sent qcnt-with-recv qcnt-with-lost qcnt-with-retx
     qcnt-with-dropped qcnt-with-app-elic QHs make-qhs qhs-priv qhs-pub qhs-random qhs-transcript
     qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-cipher qhs-cipher-pref
@@ -63,11 +63,16 @@
   ;; Encode the low 16 bits of v big-endian.
   (def- be16 ((v i64)) -> str (cat (b1 (fxshr v 8)) (b1 v)))
 
+  ;; Swap the 4 bytes of an unsigned 32-bit word between big-endian and little-endian order.
+  (def- swap32 ((v i64)) -> i64
+    (fxor (fxor (fxshl (fxand v 255) 24) (fxshl (fxand v 65280) 8))
+          (fxor (fxand (fxshr v 8) 65280) (fxand (fxshr v 24) 255))))
+
   ;; Encode the low 24 bits of v big-endian (handshake message lengths).
   (def- be24 ((v i64)) -> str (cat (b1 (fxshr v 16)) (b1 (fxshr v 8)) (b1 v)))
 
-  ;; Encode the low 32 bits of v big-endian.
-  (def be32 ((v i64)) -> str (cat (be16 (fxshr v 16)) (be16 v)))
+  ;; Encode the low 32 bits of v big-endian via a single native bytes-u32 allocation.
+  (def be32 ((v i64)) -> str (bytes-u32 (swap32 v)))
 
   ;; Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
   (def- be64 ((v i64)) -> str (cat (be32 (fxshr v 32)) (be32 v)))
@@ -96,13 +101,19 @@
   (def- zeros-pos ((n i64)) -> str
     (rep-loop (fxshr n 3) (bytes-u64 0) (list (sub (bytes-u64 0) 0 (fxand n 7)))))
 
-  ;; XOR two byte strings over the length of a, building the result back to front.
-  (def- xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
-    (if (fx< i 0) (bytes-concat acc)
-      (xor-loop a b (fx- i 1) (cons (b1 (fxxor (byte a i) (byte b i))) acc))))
+  ;; Append XOR of a[i..n) and b[i..n) into sb.
+  (def- xor-sb-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (xor-sb-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
 
-  ;; XOR equal-length byte strings (nonce construction and header protection masks).
-  (def xor-bytes ((a str) (b str)) -> str (xor-loop a b (fx- (len a) 1) nil))
+  ;; XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
+  (def xor-bytes ((a str) (b str)) -> str
+    (let ((n (len a)))
+      (cond
+        ((fx= n 1) (bytes-byte (fxxor (byte a 0) (byte b 0))))
+        ((fx= n 2) (cat (bytes-byte (fxxor (byte a 0) (byte b 0))) (bytes-byte (fxxor (byte a 1) (byte b 1)))))
+        ((fx= n 4) (bytes-u32 (fxxor (bytes-u32-at a 0) (bytes-u32-at b 0))))
+        (t (xor-sb-loop a b 0 n (strbuf-new n))))))
 
   ;; Accumulate byte differences so the comparison time depends only on the length.
   (def- ct-eq-loop ((a str) (b str) (i i64) (d i64)) -> bool
@@ -198,8 +209,13 @@
   ;; 3. Packet number encoding
   ;; ==========================================================================
 
-  ;; Low n bytes of pn, big-endian.
-  (def pn-bytes ((pn i64) (n i64)) -> str (sub (be32 pn) (fx- 4 n) 4))
+  ;; Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
+  (def pn-bytes ((pn i64) (n i64)) -> str
+    (cond
+      ((fx= n 1) (bytes-byte (fxand pn 255)))
+      ((fx= n 2) (cat (bytes-byte (fxand (fxshr pn 8) 255)) (bytes-byte (fxand pn 255))))
+      ((fx= n 4) (be32 pn))
+      (t (sub (be32 pn) (fx- 4 n) 4))))
 
   ;; ==========================================================================
   ;; 4. Frame field codecs (RFC 9000 Section 19)
@@ -260,8 +276,11 @@
   ;; 5. Packet protection helpers (RFC 9001 Section 5)
   ;; ==========================================================================
 
-  ;; Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
-  (def pn-nonce ((iv str) (pn i64)) -> str (xor-bytes iv (cat (zeros 4) (be64 pn))))
+  ;; Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
+  (def pn-nonce ((iv str) (pn i64)) -> str
+    (let ((w1 (fxxor (bytes-u32-at iv 4) (swap32 (fxshr pn 32))))
+          (w2 (fxxor (bytes-u32-at iv 8) (swap32 pn))))
+      (cat (sub iv 0 4) (bytes-u32 w1) (bytes-u32 w2))))
 
   ;; ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
   (def hp-mask ((hp str) (sample str)) -> str
@@ -300,7 +319,7 @@
   ;; One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
   ;; (reversed), final size, highest offset, advertised limit, bytes read and reset code.
   (struct QStream
-    (id i64) (tx-buf str) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
+    (id i64) (tx-buf str) (tx-pos i64) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
     (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
     (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
 
@@ -317,7 +336,7 @@
     (peer-sd-bl i64) (peer-sd-br i64) (peer-sd-uni i64) (peer-max-bidi i64) (peer-max-uni i64)
     (next-bidi i64) (next-uni i64) (peer-bidi-count i64) (peer-uni-count i64)
     (our-max-bidi i64) (our-max-uni i64) (peer-bidi-closed i64) (peer-uni-closed i64)
-    (peer-acl i64) (peer-no-mig bool) (local-no-mig bool))
+    (peer-acl i64) (peer-no-mig bool) (local-no-mig bool) (peer-max-udp i64))
 
   ;; Packet counters.
   (struct QCnt (sent i64) (recv i64) (lost i64) (retx i64) (dropped i64) (app-elic i64))
@@ -329,7 +348,7 @@
 
   ;; Fresh stream with the given send and receive limits.
   (def new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
-    (make-qstream sid "" 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
+    (make-qstream sid "" 0 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
 
   ;; Derive 32 independent bytes for purpose label from a connection seed.
   (def seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
@@ -607,13 +626,15 @@
                     (fx< mb 0) (fx< mu 0)
                     (fx< ade 0) (fx> ade 20) (fx< mad 0) (fx>= mad 16384) (fx< acl 2))))
       (if (or bad (not cid-ok) (not odcid-ok) (not role-ok)) nil
-        (qflow-with-peer-no-mig
-          (qflow-with-peer-acl
-            (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
-                                       (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
-                                       uni) mb) mu)
-            acl)
-          (has m 12)))))
+        (qflow-with-peer-max-udp
+          (qflow-with-peer-no-mig
+            (qflow-with-peer-acl
+              (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
+                                         (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
+                                         uni) mb) mu)
+              acl)
+            (has m 12))
+          (imin 1452 udp)))))
 
   ;; Frame one handshake message as type, 24-bit length and body.
   (def hs-wrap ((mt i64) (body str)) -> str (cat (b1 mt) (be24 (len body)) body))
@@ -836,7 +857,7 @@
   ;; True when a stream has bytes or a FIN waiting to be sent.
   (def stream-sendable ((st QStream)) -> bool
     (and (not (qstream-tx-reset st))
-         (or (fx> (len (qstream-tx-buf st)) 0) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
+         (or (fx< (qstream-tx-pos st) (len (qstream-tx-buf st))) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
 
   ;; Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
   ;; stays bounded by the live stream map (itself bounded by MAX_STREAMS).
@@ -1064,16 +1085,27 @@
          (let ((delta (imax 0 (fx- end high))))
            (if (fx> delta (fx- (qflow-rx-max-data fl) (qflow-rx-data fl)))
              (make-streamrxres 3 "connection flow control exceeded" st fl)
-             (let ((ins (reasm-insert (qstream-rx-chunks st) (qstream-rx-off st) off d (stream-chunk-cap))))
-               (if (not (rxins-ok ins)) (make-streamrxres 10 "too many out-of-order stream fragments" st fl)
-                 (let* ((new (rxins-data ins))
-                        (st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-off st) (qstream-tx-fin st)
-                                           (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
-                                           (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
-                                           (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
-                                           (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
-                                           (qstream-fin-delivered st))))
-                   (make-streamrxres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))))))))))
+             (let ((rxo (qstream-rx-off st))
+                   (ch (qstream-rx-chunks st))
+                   (dlen (len d)))
+               (if (and (fx= off rxo) (match ch ((CkTip) t) (_ nil)))
+                 (let ((st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-pos st) (qstream-tx-off st) (qstream-tx-fin st)
+                                          (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
+                                          ch end (if (fx> dlen 0) (cons d (qstream-rx-ready st)) (qstream-rx-ready st))
+                                          (fx+ (qstream-rx-ready-len st) dlen) (if fin end rxfin)
+                                          (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                          (qstream-fin-delivered st))))
+                   (make-streamrxres -1 "" st2 (if (fx= delta 0) fl (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta)))))
+                 (let ((ins (reasm-insert ch rxo off d (stream-chunk-cap))))
+                   (if (not (rxins-ok ins)) (make-streamrxres 10 "too many out-of-order stream fragments" st fl)
+                     (let* ((new (rxins-data ins))
+                            (st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-pos st) (qstream-tx-off st) (qstream-tx-fin st)
+                                               (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
+                                               (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
+                                               (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
+                                               (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                               (qstream-fin-delivered st))))
+                       (make-streamrxres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))))))))))))
 
   ;; Result of validating a peer RESET_STREAM against an existing stream (err < 0 = ok, credit = bytes to return).
   (struct StreamResetRes (err i64) (msg str) (st QStream) (fl QFlow) (credit i64))

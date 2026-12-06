@@ -797,10 +797,11 @@
     ((string-eq-at nm 7 "udp_")
      (cond
        ((equal nm "rt_acr_udp_close") 1)
-       ((equal nm "rt_acr_udp_bind") 2)
-       ((equal nm "rt_acr_udp_recv_from") 3)
-       ((equal nm "rt_acr_udp_recv_batch") 4)
+       ((or (equal nm "rt_acr_udp_bind") (equal nm "rt_acr_udp_set_gro")) 2)
+       ((or (equal nm "rt_acr_udp_recv_from") (equal nm "rt_acr_udp_recv_gro")) 3)
+       ((or (equal nm "rt_acr_udp_recv_batch") (equal nm "rt_acr_udp_gro_split")) 4)
        ((or (equal nm "rt_acr_udp_send_batch") (equal nm "rt_acr_udp_send_to")) 5)
+       ((equal nm "rt_acr_udp_send_gso") 6)
        (t -1)))
     ((string-eq-at nm 7 "unix_")
      (cond

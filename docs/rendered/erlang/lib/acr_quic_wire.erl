@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 143 fns, 13 structs | 2 effectful]
+% [Alien pure view (erlang) | 144 fns, 13 structs | 2 effectful]
 -module(acr_quic_wire).
 -export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
@@ -7,13 +7,13 @@
 
 %% One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
 %% (reversed), final size, highest offset, advertised limit, bytes read and reset code.
--record(qstream, {id, tx_buf, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
+-record(qstream, {id, tx_buf, tx_pos, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
 
 %% RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
 -record(qcong, {cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes, w_max, w_last_max, epoch_start, origin_point, k_ms, w_est, min_rtt, curr_rtt_min, rtt_samples, css_rounds}).
 
 %% Connection flow control, stream accounting and migration transport parameter flags.
--record(qflow, {peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed, peer_acl, peer_no_mig, local_no_mig}).
+-record(qflow, {peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed, peer_acl, peer_no_mig, local_no_mig, peer_max_udp}).
 
 %% Packet counters.
 -record(qcnt, {sent, recv, lost, retx, dropped, app_elic}).
@@ -58,16 +58,22 @@ b1(V) ->
 be16(V) ->
     (b1((V bsr 8)) ++ b1(V)).
 
+%% Swap the 4 bytes of an unsigned 32-bit word between big-endian and little-endian order.
+% local
+% -spec swap32(integer()) -> integer().
+swap32(V) ->
+    ((al_wrap(((V band 255) bsl 24)) bor al_wrap(((V band 65280) bsl 8))) bor (((V bsr 8) band 65280) bor ((V bsr 24) band 255))).
+
 %% Encode the low 24 bits of v big-endian (handshake message lengths).
 % local
 % -spec be24(integer()) -> string().
 be24(V) ->
     (b1((V bsr 16)) ++ b1((V bsr 8)) ++ b1(V)).
 
-%% Encode the low 32 bits of v big-endian.
+%% Encode the low 32 bits of v big-endian via a single native bytes-u32 allocation.
 % -spec be32(integer()) -> string().
 be32(V) ->
-    (be16((V bsr 16)) ++ be16(V)).
+    bytes_u32(swap32(V)).
 
 %% Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
 % local
@@ -116,19 +122,30 @@ zeros(N) ->
 zeros_pos(N) ->
     rep_loop((N bsr 3), bytes_u64(0), [al_sub(bytes_u64(0), 0, (N band 7))]).
 
-%% XOR two byte strings over the length of a, building the result back to front.
+%% Append XOR of a[i..n) and b[i..n) into sb.
 % local
-% -spec xor_loop(string(), string(), integer(), list(string())) -> string().
-xor_loop(A, B, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> xor_loop(A, B, al_wrap((I - 1)), al_cons(b1((al_at(A, I) bxor al_at(B, I))), Acc))
+% !unique: Sb: !strbuf
+% -spec xor_sb_loop(string(), string(), integer(), integer(), strbuf()) -> string().
+xor_sb_loop(A, B, I, N, Sb) ->
+    case (I >= N) of
+        true -> strbuf_to_str(Sb);
+        false -> xor_sb_loop(A, B, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(A, I) bxor al_at(B, I))))
     end.
 
-%% XOR equal-length byte strings (nonce construction and header protection masks).
+%% XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks.
 % -spec xor_bytes(string(), string()) -> string().
 xor_bytes(A, B) ->
-    xor_loop(A, B, al_wrap((al_len(A) - 1)), nil).
+    N = al_len(A),
+    case (N =:= 1) of
+        true -> bytes_byte((al_at(A, 0) bxor al_at(B, 0)));
+        false -> case (N =:= 2) of
+            true -> (bytes_byte((al_at(A, 0) bxor al_at(B, 0))) ++ bytes_byte((al_at(A, 1) bxor al_at(B, 1))));
+            false -> case (N =:= 4) of
+                true -> bytes_u32((bytes_u32_at(A, 0) bxor bytes_u32_at(B, 0)));
+                false -> xor_sb_loop(A, B, 0, N, strbuf_new(N))
+            end
+        end
+    end.
 
 %% Accumulate byte differences so the comparison time depends only on the length.
 % local
@@ -299,10 +316,19 @@ vlqs(S, Off, End, N, Acc) ->
         end
     end.
 
-%% Low n bytes of pn, big-endian.
+%% Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers).
 % -spec pn_bytes(integer(), integer()) -> string().
 pn_bytes(Pn, N) ->
-    al_sub(be32(Pn), al_wrap((4 - N)), 4).
+    case (N =:= 1) of
+        true -> bytes_byte((Pn band 255));
+        false -> case (N =:= 2) of
+            true -> (bytes_byte(((Pn bsr 8) band 255)) ++ bytes_byte((Pn band 255)));
+            false -> case (N =:= 4) of
+                true -> be32(Pn);
+                false -> al_sub(be32(Pn), al_wrap((4 - N)), 4)
+            end
+        end
+    end.
 
 %% Encode the additional ACK ranges as gap/length varint pairs after the first range.
 % local
@@ -402,10 +428,12 @@ dec_lenbytes(S, P, End) ->
             end
     end.
 
-%% Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
+%% Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number.
 % -spec pn_nonce(string(), integer()) -> string().
 pn_nonce(Iv, Pn) ->
-    xor_bytes(Iv, (zeros(4) ++ be64(Pn))).
+    W1 = (bytes_u32_at(Iv, 4) bxor swap32((Pn bsr 32))),
+    W2 = (bytes_u32_at(Iv, 8) bxor swap32(Pn)),
+    (al_sub(Iv, 0, 4) ++ bytes_u32(W1) ++ bytes_u32(W2)).
 
 %% ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
 % -spec hp_mask(string(), string()) -> string().
@@ -444,12 +472,14 @@ qsent_with_size(Rec, Val) -> Rec#qsent{size = Val}.
 qsent_frames(#qsent{frames = Val}) -> Val.
 qsent_with_frames(Rec, Val) -> Rec#qsent{frames = Val}.
 
-make_qstream(Id, TxBuf, TxOff, TxFin, TxFinSent, TxMax, TxReset, RxChunks, RxOff, RxReady, RxReadyLen, RxFin, RxHigh, RxMax, RxRead, RxReset, FinDelivered) -> #qstream{id = Id, tx_buf = TxBuf, tx_off = TxOff, tx_fin = TxFin, tx_fin_sent = TxFinSent, tx_max = TxMax, tx_reset = TxReset, rx_chunks = RxChunks, rx_off = RxOff, rx_ready = RxReady, rx_ready_len = RxReadyLen, rx_fin = RxFin, rx_high = RxHigh, rx_max = RxMax, rx_read = RxRead, rx_reset = RxReset, fin_delivered = FinDelivered}.
+make_qstream(Id, TxBuf, TxPos, TxOff, TxFin, TxFinSent, TxMax, TxReset, RxChunks, RxOff, RxReady, RxReadyLen, RxFin, RxHigh, RxMax, RxRead, RxReset, FinDelivered) -> #qstream{id = Id, tx_buf = TxBuf, tx_pos = TxPos, tx_off = TxOff, tx_fin = TxFin, tx_fin_sent = TxFinSent, tx_max = TxMax, tx_reset = TxReset, rx_chunks = RxChunks, rx_off = RxOff, rx_ready = RxReady, rx_ready_len = RxReadyLen, rx_fin = RxFin, rx_high = RxHigh, rx_max = RxMax, rx_read = RxRead, rx_reset = RxReset, fin_delivered = FinDelivered}.
 qstream_p(X) -> is_record(X, qstream).
 qstream_id(#qstream{id = Val}) -> Val.
 qstream_with_id(Rec, Val) -> Rec#qstream{id = Val}.
 qstream_tx_buf(#qstream{tx_buf = Val}) -> Val.
 qstream_with_tx_buf(Rec, Val) -> Rec#qstream{tx_buf = Val}.
+qstream_tx_pos(#qstream{tx_pos = Val}) -> Val.
+qstream_with_tx_pos(Rec, Val) -> Rec#qstream{tx_pos = Val}.
 qstream_tx_off(#qstream{tx_off = Val}) -> Val.
 qstream_with_tx_off(Rec, Val) -> Rec#qstream{tx_off = Val}.
 qstream_tx_fin(#qstream{tx_fin = Val}) -> Val.
@@ -522,7 +552,7 @@ qcong_with_rtt_samples(Rec, Val) -> Rec#qcong{rtt_samples = Val}.
 qcong_css_rounds(#qcong{css_rounds = Val}) -> Val.
 qcong_with_css_rounds(Rec, Val) -> Rec#qcong{css_rounds = Val}.
 
-make_qflow(PeerMaxData, TxData, RxMaxData, RxData, RxRead, PeerSdBl, PeerSdBr, PeerSdUni, PeerMaxBidi, PeerMaxUni, NextBidi, NextUni, PeerBidiCount, PeerUniCount, OurMaxBidi, OurMaxUni, PeerBidiClosed, PeerUniClosed, PeerAcl, PeerNoMig, LocalNoMig) -> #qflow{peer_max_data = PeerMaxData, tx_data = TxData, rx_max_data = RxMaxData, rx_data = RxData, rx_read = RxRead, peer_sd_bl = PeerSdBl, peer_sd_br = PeerSdBr, peer_sd_uni = PeerSdUni, peer_max_bidi = PeerMaxBidi, peer_max_uni = PeerMaxUni, next_bidi = NextBidi, next_uni = NextUni, peer_bidi_count = PeerBidiCount, peer_uni_count = PeerUniCount, our_max_bidi = OurMaxBidi, our_max_uni = OurMaxUni, peer_bidi_closed = PeerBidiClosed, peer_uni_closed = PeerUniClosed, peer_acl = PeerAcl, peer_no_mig = PeerNoMig, local_no_mig = LocalNoMig}.
+make_qflow(PeerMaxData, TxData, RxMaxData, RxData, RxRead, PeerSdBl, PeerSdBr, PeerSdUni, PeerMaxBidi, PeerMaxUni, NextBidi, NextUni, PeerBidiCount, PeerUniCount, OurMaxBidi, OurMaxUni, PeerBidiClosed, PeerUniClosed, PeerAcl, PeerNoMig, LocalNoMig, PeerMaxUdp) -> #qflow{peer_max_data = PeerMaxData, tx_data = TxData, rx_max_data = RxMaxData, rx_data = RxData, rx_read = RxRead, peer_sd_bl = PeerSdBl, peer_sd_br = PeerSdBr, peer_sd_uni = PeerSdUni, peer_max_bidi = PeerMaxBidi, peer_max_uni = PeerMaxUni, next_bidi = NextBidi, next_uni = NextUni, peer_bidi_count = PeerBidiCount, peer_uni_count = PeerUniCount, our_max_bidi = OurMaxBidi, our_max_uni = OurMaxUni, peer_bidi_closed = PeerBidiClosed, peer_uni_closed = PeerUniClosed, peer_acl = PeerAcl, peer_no_mig = PeerNoMig, local_no_mig = LocalNoMig, peer_max_udp = PeerMaxUdp}.
 qflow_p(X) -> is_record(X, qflow).
 qflow_peer_max_data(#qflow{peer_max_data = Val}) -> Val.
 qflow_with_peer_max_data(Rec, Val) -> Rec#qflow{peer_max_data = Val}.
@@ -566,6 +596,8 @@ qflow_peer_no_mig(#qflow{peer_no_mig = Val}) -> Val.
 qflow_with_peer_no_mig(Rec, Val) -> Rec#qflow{peer_no_mig = Val}.
 qflow_local_no_mig(#qflow{local_no_mig = Val}) -> Val.
 qflow_with_local_no_mig(Rec, Val) -> Rec#qflow{local_no_mig = Val}.
+qflow_peer_max_udp(#qflow{peer_max_udp = Val}) -> Val.
+qflow_with_peer_max_udp(Rec, Val) -> Rec#qflow{peer_max_udp = Val}.
 
 make_qcnt(Sent, Recv, Lost, Retx, Dropped, AppElic) -> #qcnt{sent = Sent, recv = Recv, lost = Lost, retx = Retx, dropped = Dropped, app_elic = AppElic}.
 qcnt_p(X) -> is_record(X, qcnt).
@@ -610,7 +642,7 @@ qhs_with_cipher_pref(Rec, Val) -> Rec#qhs{cipher_pref = Val}.
 %% Fresh stream with the given send and receive limits.
 % -spec new_stream(integer(), integer(), integer()) -> qstream().
 new_stream(Sid, TxMax, RxMax) ->
-    make_qstream(Sid, "", 0, nil, nil, TxMax, nil, {cktip}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
+    make_qstream(Sid, "", 0, 0, nil, nil, TxMax, nil, {cktip}, 0, nil, 0, -1, 0, RxMax, 0, -1, nil).
 
 %% Derive 32 independent bytes for purpose label from a connection seed.
 % -spec seed_bytes(string(), string()) -> string().
@@ -1087,21 +1119,24 @@ peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
         (not al_truthy(RoleOk))) of
         true -> nil;
         false ->
-            qflow_with_peer_no_mig(
-                qflow_with_peer_acl(
-                    qflow_with_peer_max_uni(
-                        qflow_with_peer_max_bidi(
-                            qflow_with_peer_sd_uni(
-                                qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(Fl, Md), Bl), Br),
-                                Uni
+            qflow_with_peer_max_udp(
+                qflow_with_peer_no_mig(
+                    qflow_with_peer_acl(
+                        qflow_with_peer_max_uni(
+                            qflow_with_peer_max_bidi(
+                                qflow_with_peer_sd_uni(
+                                    qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(Fl, Md), Bl), Br),
+                                    Uni
+                                ),
+                                Mb
                             ),
-                            Mb
+                            Mu
                         ),
-                        Mu
+                        Acl
                     ),
-                    Acl
+                    maps:is_key(12, M)
                 ),
-                maps:is_key(12, M)
+                imin(1452, Udp)
             )
     end.
 
@@ -1489,7 +1524,7 @@ uni_sid(Sid) ->
 stream_sendable(St) ->
     case (not al_truthy(qstream_tx_reset(St))) of
         true ->
-            case (al_len(qstream_tx_buf(St)) > 0) of
+            case (qstream_tx_pos(St) < al_len(qstream_tx_buf(St))) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
                     case al_truthy(qstream_tx_fin(St)) of
@@ -1973,23 +2008,31 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                     case (Delta > al_wrap((qflow_rx_max_data(Fl) - qflow_rx_data(Fl)))) of
                                         true -> make_streamrxres(3, "connection flow control exceeded", St, Fl);
                                         false ->
-                                            Ins = reasm_insert(qstream_rx_chunks(St), qstream_rx_off(St), Off, D, stream_chunk_cap()),
-                                            case (not al_truthy(rxins_ok(Ins))) of
-                                                true -> make_streamrxres(10, "too many out-of-order stream fragments", St, Fl);
-                                                false ->
-                                                    New = rxins_data(Ins),
+                                            Rxo = qstream_rx_off(St),
+                                            Ch = qstream_rx_chunks(St),
+                                            Dlen = al_len(D),
+                                            case ((Off =:= Rxo) andalso
+                                                al_truthy(case Ch of
+                                                    {cktip} -> true;
+                                                    _ -> nil
+                                                end)) of
+                                                true ->
                                                     St2 = make_qstream(
                                                         Sid,
                                                         qstream_tx_buf(St),
+                                                        qstream_tx_pos(St),
                                                         qstream_tx_off(St),
                                                         qstream_tx_fin(St),
                                                         qstream_tx_fin_sent(St),
                                                         qstream_tx_max(St),
                                                         qstream_tx_reset(St),
-                                                        rxins_chunks(Ins),
-                                                        rxins_off(Ins),
-                                                        rev_onto(New, qstream_rx_ready(St)),
-                                                        al_wrap((qstream_rx_ready_len(St) + chunks_len(New, 0))),
+                                                        Ch,
+                                                        End,
+                                                        case (Dlen > 0) of
+                                                            true -> al_cons(D, qstream_rx_ready(St));
+                                                            false -> qstream_rx_ready(St)
+                                                        end,
+                                                        al_wrap((qstream_rx_ready_len(St) + Dlen)),
                                                         case al_truthy(Fin) of
                                                             true -> End;
                                                             false -> Rxfin
@@ -2000,7 +2043,46 @@ stream_rx_step(St, Fl, Off, D, Fin) ->
                                                         -1,
                                                         qstream_fin_delivered(St)
                                                     ),
-                                                    make_streamrxres(-1, "", St2, qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
+                                                    make_streamrxres(
+                                                        -1,
+                                                        "",
+                                                        St2,
+                                                        case (Delta =:= 0) of
+                                                            true -> Fl;
+                                                            false -> qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta)))
+                                                        end
+                                                    );
+                                                false ->
+                                                    Ins = reasm_insert(Ch, Rxo, Off, D, stream_chunk_cap()),
+                                                    case (not al_truthy(rxins_ok(Ins))) of
+                                                        true -> make_streamrxres(10, "too many out-of-order stream fragments", St, Fl);
+                                                        false ->
+                                                            New = rxins_data(Ins),
+                                                            St2_1 = make_qstream(
+                                                                Sid,
+                                                                qstream_tx_buf(St),
+                                                                qstream_tx_pos(St),
+                                                                qstream_tx_off(St),
+                                                                qstream_tx_fin(St),
+                                                                qstream_tx_fin_sent(St),
+                                                                qstream_tx_max(St),
+                                                                qstream_tx_reset(St),
+                                                                rxins_chunks(Ins),
+                                                                rxins_off(Ins),
+                                                                rev_onto(New, qstream_rx_ready(St)),
+                                                                al_wrap((qstream_rx_ready_len(St) + chunks_len(New, 0))),
+                                                                case al_truthy(Fin) of
+                                                                    true -> End;
+                                                                    false -> Rxfin
+                                                                end,
+                                                                imax(High, End),
+                                                                qstream_rx_max(St),
+                                                                qstream_rx_read(St),
+                                                                -1,
+                                                                qstream_fin_delivered(St)
+                                                            ),
+                                                            make_streamrxres(-1, "", St2_1, qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
+                                                    end
                                             end
                                     end
                                 end

@@ -107,6 +107,12 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_udp_recv_batch", "io", 4]
         } else if (b == "__acr_rt_udp_send_batch") {
             vec!["rt_acr_udp_send_batch", "io", 5]
+        } else if (b == "__acr_rt_udp_set_gro") {
+            vec!["rt_acr_udp_set_gro", "io", 2]
+        } else if (b == "__acr_rt_udp_send_gso") {
+            vec!["rt_acr_udp_send_gso", "io", 6]
+        } else if (b == "__acr_rt_udp_recv_gro") {
+            vec!["rt_acr_udp_recv_gro", "io", 3]
         } else if (b == "__acr_rt_udp_close") {
             vec!["rt_acr_udp_close", "io", 1]
         } else if (b == "__acr_rt_recv_i64_vec") {

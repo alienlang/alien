@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 1 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 2 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_crypto {
-    // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+    // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
     use acr_tls as tls;
 
@@ -259,6 +259,77 @@ pub mod acr_quic_crypto {
         tls::hkdf_expand_label(secret, "quic ku", "", 32)
     }
 
+    /// Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
+    pub fn quic_next_app_secret(secret: String) -> String {
+        quic_ku_secret(secret)
+    }
+
+    /// RFC 9001 Section 6.6 AEAD confidentiality packet-count limit per key phase (2^23 for AES-GCM, 2^53 cap for ChaCha20).
+    pub fn quic_aead_conf_limit(cipher: i64) -> i64 {
+        if (cipher == cipher_chacha20_poly1305()) {
+            9007199254740991
+        } else {
+            8388608
+        }
+    }
+
+    /// RFC 9001 Section 6.6 AEAD integrity failed-packet limit per connection (2^52 for AES-GCM, 2^36 for ChaCha20).
+    pub fn quic_aead_integ_limit(cipher: i64) -> i64 {
+        if (cipher == cipher_chacha20_poly1305()) {
+            68719476736
+        } else {
+            4503599627370496
+        }
+    }
+
+    /// Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys.
+    pub struct UnmaskedShort {
+        pub pn: i64,
+        pub hdr: String,
+        pub ct_off: i64,
+        pub b0: i64,
+    }
+
+    pub fn make_unmaskedshort(pn: i64, hdr: String, ct_off: i64, b0: i64) -> UnmaskedShort {
+        UnmaskedShort { pn, hdr, ct_off, b0 }
+    }
+
+    /// Remove RFC 9001 header protection from a 1-RTT short header once (hp key never rotates across key updates).
+    pub fn unmask_short_cipher(cipher: i64, pkt: String, pnoff: i64, end: i64, hp: String, largest: i64) -> Option<UnmaskedShort> {
+        let klen = quic_key_len(cipher);
+        if ((!((cipher == cipher_aes_128_gcm()) ||
+                (cipher == cipher_aes_256_gcm()) ||
+                (cipher == cipher_chacha20_poly1305()))) ||
+            (!(hp.len() == klen)) ||
+            (pnoff < 1) ||
+            (al_wrap((pnoff + 20)) > end) ||
+            (end > pkt.len()) ||
+            (!((al_at(pkt, 0) & 128) == 0))) {
+            None
+        } else {
+            let mask = quic_hp_mask_for(cipher, hp, (&pkt[al_wrap((pnoff + 4))..al_wrap((pnoff + 20))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let b0 = (al_at(pkt, 0) ^ (al_at(mask, 0) & 31));
+            let pnlen = al_wrap(((b0 & 3) + 1));
+            let pnraw = w::xor_bytes(
+                (&pkt[pnoff..al_wrap((pnoff + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&mask[1..al_wrap((1 + pnlen))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            );
+            let pn = w::pn_decode(largest, w::be_int(pnraw, 0, pnraw.len(), 0), al_wrap((8 * pnlen)));
+            let hdr = concat(w::b1(b0), (&pkt[1..pnoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */), pnraw);
+            make_unmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0)
+        }
+    }
+
+    /// Authenticate and decrypt a previously unmasked 1-RTT short header packet with candidate (key, iv).
+    pub fn open_short_unmasked(cipher: i64, pkt: String, u: UnmaskedShort, end: i64, key: String, iv: String) -> Option<String> {
+        let klen = quic_key_len(cipher);
+        if ((!(key.len() == klen)) || (!(iv.len() == 12))) {
+            None
+        } else {
+            quic_aead_open(cipher, key, w::pn_nonce(iv, unmaskedshort_pn(u)), unmaskedshort_hdr(u), (&pkt[unmaskedshort_ct_off(u)..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        }
+    }
+
     /// Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
     // local
     fn protect_raw(cipher: i64, hdr: String, pnoff: i64, pnlen: i64, pn: i64, payload: String, key: String, iv: String, hp: String, long: bool) -> String {
@@ -498,10 +569,10 @@ pub mod acr_quic_crypto {
                 } else {
                     0
                 }
-            } else if al_truthy(&(has_cc)) {
-                cipher_chacha20_poly1305()
             } else if al_truthy(&(has_aes)) {
                 cipher_aes_128_gcm()
+            } else if al_truthy(&(has_cc)) {
+                cipher_chacha20_poly1305()
             } else {
                 0
             }

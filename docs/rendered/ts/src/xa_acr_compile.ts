@@ -1555,7 +1555,7 @@ function xaAcrLibFreeRoutines(): unknown {
                   ]
                 ]
               ],
-              [sym("if"), [sym("!="), sym("up"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 65536n]]
+              [sym("if"), [sym("!="), sym("up"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 69632n]]
             ],
             [sym("set!"), sym("us"), [sym("+"), sym("us"), 1n]]
           ]
