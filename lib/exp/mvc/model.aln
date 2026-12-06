@@ -436,6 +436,13 @@
                (res/result-map (st/db-txn-put (car pr) (mig/MVC-TBL-JOBS) row)
                  (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 jid))))))))))
 
+  ;; Accepts a job lease of 1 ms up to 2^40 ms (about 34.8 years). A larger lease would let now-ms + lease-ms wrap
+  ;; the 61-bit fixnum range into a negative deadline that is already expired and can never be renewed or completed.
+  (def- lease-ms-ok-p ((lease-ms i64)) -> bool (and (fx> lease-ms 0) (fx<= lease-ms 1099511627776)))
+
+  ;; Shared diagnostic for claim, renew and the idle-claim fast path.
+  (def- lease-ms-error () -> str "lease-ms must be in 1..1099511627776")
+
   (def- job-backoff-ms ((base i64) (attempts i64)) -> i64
     (let ((b (if (fx< base 1) 100 base)))
       (if (fx>= attempts 20) 300000
@@ -580,14 +587,14 @@
           (dlq (batchacc-dlq acc)) (aff (batchacc-affected acc)))
       (match op
         ((OpJobClaimNext q lease-ms)
-         (if (fx<= lease-ms 0)
-           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
+         (if (not (lease-ms-ok-p lease-ms))
+           (res/Err (dbt/DbErrConstraint (lease-ms-error)))
            (res/result-map (claim-next-loop tx q now-ms lease-ms 0)
              (lambda ((tup (tuple st/DbTxn (? dbt/DbRow) i64))) -> BatchAcc
                (make-batchacc (vec-ref tup 0) ids (vec-ref tup 1) (fx+ dlq (vec-ref tup 2)) aff)))))
         ((OpJobRenewLease jid eep lease-ms)
-         (if (fx<= lease-ms 0)
-           (res/Err (dbt/DbErrConstraint "lease-ms must be > 0"))
+         (if (not (lease-ms-ok-p lease-ms))
+           (res/Err (dbt/DbErrConstraint (lease-ms-error)))
            (res/result-and-then (check-job-fence tx jid eep now-ms)
              (lambda ((row dbt/DbRow)) -> (res/Result BatchAcc dbt/DbErr)
                (let* ((vs (dbt/dbrow-vals row))
@@ -891,8 +898,8 @@
       (match (car ops)
         ((OpJobClaimNext q lease-ms)
          (cond
-           ((fx<= lease-ms 0)
-            (send rto (RepErr ref (core/RepoErrValidation "lease-ms must be > 0")))
+           ((not (lease-ms-ok-p lease-ms))
+            (send rto (RepErr ref (core/RepoErrValidation (lease-ms-error))))
             t)
            ((null (find-actionable-job (mig/diskdb-snap (writerstate-ddb ws)) q now-ms))
             (let ((sn (mig/diskdb-snap (writerstate-ddb ws))))
