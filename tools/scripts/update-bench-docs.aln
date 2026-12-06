@@ -39,6 +39,8 @@
 (import bench_docs_svg :as bsvg)
 (import bench_docs_stack_svg :as bstack)
 (import bench_docs_resp_svg :as bresp)
+(import bench_docs_os_svg :as bos)
+(import bench_docs_extra_svg :as bextra)
 (import bench_docs_xml :as bxml)
 (import bench_docs_md :as bmd)
 
@@ -490,7 +492,11 @@
              (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
                    (bsvg/build-svg-code-and-binary results)))
            )
-         (svg-outputs (append svg-outputs (bresp/build-responsive-svgs assets-dir results opt-maps)))
+         (svg-outputs
+           (append svg-outputs
+             (append (bresp/build-responsive-svgs assets-dir results opt-maps)
+               (append (bos/build-os-responsive-svgs assets-dir opt-maps)
+                       (bextra/build-extra-responsive-svgs assets-dir results opt-maps)))))
          (blocks
            (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
              "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
@@ -615,6 +621,11 @@
                   (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
                   (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
                   (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
+                  (list "os-results" 'str nil nil "Path to AlienOS core benchmark results JSON (the default file is optional)")
+                  (list "os-kvm-results" 'str nil nil "Path to AlienOS /dev/kvm benchmark results JSON (the default file is optional)")
+                  (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
+                  (list "web-te-results" 'str nil nil "Path to AlienWeb TechEmpower results JSON (the default file is optional)")
+                  (list "web-mvc-results" 'str nil nil "Path to AlienMVC benchmark results JSON (the default file is optional)")
                   (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
                   (list "quiet" 'flag nil nil "Suppress routine status output")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -652,7 +663,12 @@
                           (vec "db" "db-results" "bench/db/results.json" "DB results")
                           (vec "web" "web-results" "bench/web/results.json" "Web results")
                           (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
-                          (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")))
+                          (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")
+                          (vec "os" "os-results" "bench/alien_os/results.json" "AlienOS results")
+                          (vec "os_kvm" "os-kvm-results" "bench/alien_os/kvm_md_results.json" "AlienOS KVM results")
+                          (vec "os_density" "os-density-results" "bench/alien_os/density_results.json" "AlienOS density results")
+                          (vec "web_te" "web-te-results" "bench/web/techempower/results.json" "AlienWeb TechEmpower results")
+                          (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results")))
                       (opts-r (resolve-opt-specs root opts opt-defs nil)))
                  (cond
                    ((not (eq (car res-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr res-r))) 1))

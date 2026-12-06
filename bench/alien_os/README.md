@@ -1,6 +1,11 @@
 # AlienOS benchmark
 
-![AlienOS benchmark: pinned IPC, fan-out, recovery, and primitive controls](../../docs/assets/bench-os.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-1-light.svg"><img src="../../docs/assets/bench/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-2-light.svg"><img src="../../docs/assets/bench/os-2-light.svg" alt="AlienOS: 4-Worker Fan-Out / Fan-In" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-3-light.svg"><img src="../../docs/assets/bench/os-3-light.svg" alt="AlienOS: Crash and Replacement" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/os-4-light.svg"><img src="../../docs/assets/bench/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
+</p>
 
 Among the in-process schedulers on this x86-64 host, **Alien ACR beat Go channels**: 140 vs 371 ns per IPC round-trip, and 10.32 vs 6.92 million completed requests/s on four CPUs. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. ACR's supervised actor recovery took 3.61 µs. The matched C controls still had lower medians on all three local Layer-0 primitives.
 
