@@ -1525,3 +1525,30 @@
              (equal (xa-enc-inst-raw-opts r9 0 (map) nil nil t) (xa-enc-inst-raw r9 0 (map) nil)))
       t
       (error "x64 selftest: 64-bit rotate idiom (ror r64) regression"))))
+
+;; Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+(def- xa-be-x64-st-nhr-ins (op callee)
+  (xa-air-mk-inst nil op (if (null callee) nil (list (list 'imm-sym callee))) nil nil nil))
+
+;; Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+(def- xa-be-x64-st-nhr-fn (name insts)
+  (xa-air-mk-fn name nil nil nil nil
+    (list (xa-air-mk-blk nil nil nil insts (xa-air-mk-term 'ret nil nil nil) nil))
+    nil nil nil nil))
+
+;; Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+(def xa-be-x64-nhr-harden-selftest ()
+  (let* ((fn-pure (xa-be-x64-st-nhr-fn "nhr_pure" nil))
+         (fn-okcall (xa-be-x64-st-nhr-fn "nhr_okcall" (list (xa-be-x64-st-nhr-ins 'call "nhr_pure"))))
+         (fn-sbuf (xa-be-x64-st-nhr-fn "nhr_sbuf" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_w1d_strbuf_writable"))))
+         (fn-eq (xa-be-x64-st-nhr-fn "nhr_eq" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_equal"))))
+         (fn-map (xa-be-x64-st-nhr-fn "nhr_map" (list (xa-be-x64-st-nhr-ins 'call.rt "rt_b_map_get"))))
+         (fn-ar (xa-be-x64-st-nhr-fn "nhr_ar" (list (xa-be-x64-st-nhr-ins 'l.arena.enter nil))))
+         (fn-badcall (xa-be-x64-st-nhr-fn "nhr_badcall" (list (xa-be-x64-st-nhr-ins 'call "nhr_eq"))))
+         (m (xa-be-x64-compute-nhr-fns (list fn-pure fn-okcall fn-sbuf fn-eq fn-map fn-ar fn-badcall))))
+    (if (and m (has m "nhr_pure") (has m "nhr_okcall")
+             (not (has m "nhr_sbuf")) (not (has m "nhr_eq"))
+             (not (has m "nhr_map")) (not (has m "nhr_ar"))
+             (not (has m "nhr_badcall")))
+      t
+      (error "x64 selftest: no-heap-regs hardening regression"))))

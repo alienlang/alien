@@ -2046,14 +2046,44 @@ def xa_be_x64_rt_nhr_p(callee):
                                     (
                                         al_bool((not al_equal(callee, "rt_w1d_vec_writable"))) and
                                         (
-                                            al_bool((not al_equal(callee, "rt_b_fx_add"))) and
+                                            al_bool((not al_equal(callee, "rt_w1d_strbuf_writable"))) and
                                             (
-                                                al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
+                                                al_bool((not al_equal(callee, "rt_b_equal"))) and
                                                 (
-                                                    al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                    al_bool((not al_equal(callee, "rt_equal_bool"))) and
                                                     (
-                                                        al_bool((not al_equal(callee, "rt_b_fx_div"))) and
-                                                        al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                        al_bool((not al_equal(callee, "rt_b_map_get"))) and
+                                                        (
+                                                            al_bool((not al_equal(callee, "rt_b_map_has"))) and
+                                                            (
+                                                                al_bool((not al_equal(callee, "rt_b_map_get_raw"))) and
+                                                                (
+                                                                    al_bool((not al_equal(callee, "rt_b_map_has_raw"))) and
+                                                                    (
+                                                                        al_bool((not al_equal(callee, "rt_b_map_get_sym_raw"))) and
+                                                                        (
+                                                                            al_bool((not al_equal(callee, "rt_b_map_has_sym_raw"))) and
+                                                                            (
+                                                                                al_bool((not al_equal(callee, "rt_map_get_str_range"))) and
+                                                                                (
+                                                                                    al_bool((not al_equal(callee, "rt_b_fx_add"))) and
+                                                                                    (
+                                                                                        al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
+                                                                                        (
+                                                                                            al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                                                            (
+                                                                                                al_bool((not al_equal(callee, "rt_b_fx_div"))) and
+                                                                                                al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -2099,6 +2129,8 @@ def xa_be_x64_nhr_inst_deps(insts, i, n, deps):
                 al_equal(op, "l.sys") or
                 al_equal(op, "l.store.wb") or
                 al_equal(op, "l.fp.get") or
+                al_equal(op, "l.arena.enter") or
+                al_equal(op, "l.arena.exit") or
                 al_equal(op, "l.hp.get") or
                 al_equal(op, "l.hp.set") or
                 al_equal(op, "l.hl.get") or
