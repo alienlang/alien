@@ -93,7 +93,10 @@ def xa_air_l_eval_call_literal(expr, hd, hn, argc, c0, args, env, fn_sigs, in_ta
     elif (al_num_eq(c0, 95) and al_equal(hn, "__xa_uniq")):
         if (argc < 2):
             return xa_air_l_cont([sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
-        elif (al_truthy(in_tail) or (not al_equal(want_mv, 1)) or (not stringp(head(args)))):
+        elif (al_truthy(in_tail) or
+            (not al_equal(want_mv, 1)) or
+            (not stringp(head(args))) or
+            al_truthy(xa_cc_borrow_read_p(nth(1, args)))):
             return xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
         else:
             return xa_air_l_eval(nth(1, args), env, None, 1, cons([sym("uniq-mark"), head(args)], kstk), st)
@@ -800,37 +803,11 @@ def xa_air_l_uniq_upd_idx(bn, argc):
         return -1
 
 # Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
-# fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+# fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+# `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+# `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
 def xa_air_l_uniq_expr_base(e, env, st):
-    if symbolp(e):
-        return xa_air_l_uniq_sym_base(e, env, st)
-    elif (not (pairp(e) and symbolp(head(e)) and al_truthy(xa_air_proper_list_p(e)))):
-        return None
-    else:
-        hn = symbol_to_string(head(e))
-        args = tail(e)
-        argc = xa_list_len(args)
-        if al_equal(hn, "__xa_uniq"):
-            if pairp(tail(args)):
-                return xa_air_l_uniq_expr_base(nth(1, args), env, st)
-            else:
-                return None
-        elif ((not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, env))):
-            return None
-        elif ((not al_truthy(xa_bi_alias_p(hn))) and al_truthy(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st)))):
-            return xa_air_l_uniq_call_base(hn, st)
-        else:
-            bn = xa_bi_name(hn)
-            fp = xa_air_l_uniq_fresh_base(bn, argc)
-            ui = (xa_air_l_uniq_upd_idx(bn, argc) if (fp is None) else -1)
-            if (not (fp is None)):
-                return fp
-            elif (ui >= 0):
-                return xa_air_l_uniq_expr_base(nth(ui, args), env, st)
-            elif al_truthy(xa_air_l_apply_vec_p(bn, args, env, st)):
-                return "vec"
-            else:
-                return None
+    return xa_air_l_uniq_walk([cons(e, None)], None, env, st)
 
 # `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
 # shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
