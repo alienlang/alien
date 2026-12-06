@@ -2769,7 +2769,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/peg/peg_alien.aln",
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
-        "bench/scicomp/bench_scicomp.aln"
+        "bench/scicomp/bench_scicomp.aln",
+        "bench/raytrace/run.aln",
+        "bench/raytrace/raytrace_alien.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2966,7 +2968,10 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_scicomp_test.aln",
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
-        "tests/exp_scicomp_regress_test.aln"
+        "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_raytrace_test.aln",
+        "tests/exp_raytrace_hostile_test.aln",
+        "tests/exp_raytrace_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3768,6 +3773,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-scicomp-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["scicomp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-raytrace-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raytrace"]),
             EnvS,
             Wd,
             nil
