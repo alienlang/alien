@@ -1223,6 +1223,20 @@ pub fn xa_builtin_info_fd(name: Val) -> Val {
         vec![1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     } else if (name == "fd-flock") {
         vec![2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    } else if (name == "fd-mmap-ro") {
+        vec![3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"]
+    } else if (name == "fd-munmap") {
+        vec![1, "rt_b_fd_munmap", "rt_clo_fd_munmap"]
+    } else if (name == "fd-mmap-len") {
+        vec![1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"]
+    } else if (name == "fd-mmap-read-u8") {
+        vec![3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"]
+    } else if (name == "fd-mmap-read-i64") {
+        vec![2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"]
+    } else if (name == "fd-mmap-read-i64-vec") {
+        vec![3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
+    } else if (name == "fd-mmap-read-f64-vec") {
+        vec![3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
     } else {
         None
     }
@@ -1621,6 +1635,12 @@ pub fn xa_builtin_info_u(name: Val) -> Val {
         vec![3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"]
     } else if (name == "unix-close") {
         vec![1, "rt_b_unix_close", "rt_clo_unix_close"]
+    } else if (name == "uring-probe") {
+        vec![0, "rt_b_uring_probe", "rt_clo_uring_probe"]
+    } else if (name == "uring-batch-pwrite-sync") {
+        vec![4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
+    } else if (name == "uring-batch-pread-u8") {
+        vec![3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
     } else {
         xa_builtin_info_u8(name)
     }
