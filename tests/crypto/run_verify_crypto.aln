@@ -3,10 +3,11 @@
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
 ;;; Steps, in order:
-;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 10 required files) through
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 14 required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
 ;;;      `#print axioms` per public theorem, 0 sorry), negative provenance check on a hand-edited copy of
-;;;      `Field25519Extracted.lean`, and `bench/verify/crypto/check-mldsa-extraction.aln`. Fails closed without `lean`.
+;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln` and
+;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`. Fails closed without `lean`.
 ;;;   2. `tests/run_exp_pkg_test.aln crypto`: 13 zero-capability module compiles, exp.crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, Wycheproof/ACVP, SHA-256 HW parity and
 ;;;      linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
@@ -30,7 +31,7 @@
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
 
-;; All 10 required Lean 4 proof and extraction files under bench/verify/crypto/.
+;; All 14 required Lean 4 proof and extraction files under bench/verify/crypto/.
 (def- required-lean-files () -> (list str)
   (list "bench/verify/crypto/ChaChaGhashAesProofs.lean"
         "bench/verify/crypto/Ed25519Proofs.lean"
@@ -39,8 +40,12 @@
         "bench/verify/crypto/Field25519Proofs.lean"
         "bench/verify/crypto/MlDsaNttExtracted.lean"
         "bench/verify/crypto/MlDsaProofs.lean"
+        "bench/verify/crypto/MlKemNttExtracted.lean"
+        "bench/verify/crypto/MlKemNttExtractedProof.lean"
         "bench/verify/crypto/MlKemProofs.lean"
         "bench/verify/crypto/Poly1305Proofs.lean"
+        "bench/verify/crypto/Scalar25519Extracted.lean"
+        "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
 
 ;; All 5 required OpenSSL differential fuzzers under tests/crypto/.
@@ -194,10 +199,13 @@
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
        (let* ((g1 (prove-files g runner files))
-              (g2 (step-field-provenance-neg g1 runner)))
-         (step g2 "ML-DSA extraction provenance (check-mldsa-extraction.aln)"
-           (list runner "bench/verify/crypto/check-mldsa-extraction.aln")
-           "[PASS] ML-DSA extracted Lean definitions are current"))))))
+              (g2 (step-field-provenance-neg g1 runner))
+              (g3 (step g2 "ML-DSA extraction provenance (check-mldsa-extraction.aln)"
+                    (list runner "bench/verify/crypto/check-mldsa-extraction.aln")
+                    "[PASS] ML-DSA extracted Lean definitions are current")))
+         (step g3 "Scalar25519 / ML-KEM extraction provenance (check-crypto-extraction.aln --check)"
+           (list runner "bench/verify/crypto/check-crypto-extraction.aln" "--check")
+           "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction"))))))
 
 ;; Step 3 body for one extra suite: handles aes_ct_test, csprng_secret_test (with auto --qemu), and generic suites.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)

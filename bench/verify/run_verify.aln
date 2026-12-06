@@ -3510,7 +3510,13 @@
   (list
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/exp/crypto_field25519.aln"
          "fp-add,fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask")
-    (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)))
+    (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)
+    (vec "Scalar25519Extracted" 'extracted "bench/verify/crypto/Scalar25519Extracted.lean"
+         "lib/exp/crypto_scalar25519.aln" "cond-add-l,sub-l-borrow,muladd-inner")
+    (vec "Ed25519Proofs" 'proof "bench/verify/crypto/Ed25519Proofs.lean" nil nil)
+    (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/exp/crypto_mlkem_ntt.aln"
+         "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
+    (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)))
 
 ;; The crypto bridge entry named exactly nm, or nil.
 (def rv-crypto-module-entry (nm)
