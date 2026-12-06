@@ -170,12 +170,14 @@
       ((has bounds (car js)) (verify-jumps-ok? (cdr js) bounds))
       (t nil)))
 
-  ;; Verify pure expression entrypoints contain zero STORE_FIELD or EMIT_EFFECT reachable ops.
-  (def- verify-expr-pure ((code u8-vec) (pc i64) (n i64) (visited (map i64 bool)) (budget i64)) -> (res/Result bool str)
+  ;; Verify pure expression entrypoints contain zero STORE_FIELD, EMIT_EFFECT, or LOAD_ARG reachable ops.
+  ;; Threads `visited` map across OP-JMP-IF-FALSE branches for guaranteed O(N) linear time (blocks 2^N diamond CFG DoS!).
+  (def- verify-expr-pure ((code u8-vec) (pc i64) (n i64) (visited (map i64 bool)) (budget i64))
+      -> (res/Result (map i64 bool) str)
     (cond
       ((<= budget 0) (res/Err "ERR_VM_VERIFY: expr verification budget exceeded"))
       ((>= pc n) (res/Err "ERR_VM_VERIFY: expr falls off code end"))
-      ((has visited pc) (res/Ok t))
+      ((has visited pc) (res/Ok visited))
       (t
        (let* ((op (at code pc))
               (sz (instr-size op))
@@ -183,26 +185,79 @@
          (cond
            ((or (= op (ast/OP-STORE-FIELD)) (= op (ast/OP-EMIT-EFFECT)) (= op (ast/OP-LOAD-ARG)))
             (res/Err "ERR_VM_VERIFY: pure expr contains STORE_FIELD, EMIT_EFFECT, or LOAD_ARG"))
-           ((= op (ast/OP-HALT)) (res/Ok t))
+           ((= op (ast/OP-HALT)) (res/Ok v1))
            ((= op (ast/OP-JMP))
             (verify-expr-pure code (aml-vm-u32-le code (+ pc 1)) n v1 (- budget 1)))
            ((= op (ast/OP-JMP-IF-FALSE))
             (match (verify-expr-pure code (aml-vm-u32-le code (+ pc 1)) n v1 (- budget 1))
               ((res/Err e) (res/Err e))
-              ((res/Ok _) (verify-expr-pure code (+ pc sz) n v1 (- budget 1)))))
+              ((res/Ok v2) (verify-expr-pure code (+ pc sz) n v2 (- budget 1)))))
            (t (verify-expr-pure code (+ pc sz) n v1 (- budget 1))))))))
 
-  ;; Verify all handlers have valid entry_pc on instruction boundaries and strictly increasing action_id.
-  (def- verify-handlers ((hs (list ast/AmlHandler)) (prev-id i64) (bounds (map i64 bool))) -> (res/Result bool str)
+  ;; Return (pair pops pushes) for an AMLV1 opcode (matching Lean 4 amlStackStep).
+  (def- instr-pops-pushes ((code u8-vec) (pc i64) (op i64)) -> (pair i64 i64)
+    (cond
+      ((or (= op 1) (= op 2) (= op 3) (= op 4) (= op 6)) (cons 0 1))
+      ((= op 5) (cons 1 0))
+      ((or (and (>= op 7) (<= op 16)) (= op 18) (= op 21)) (cons 2 1))
+      ((or (= op 17) (= op 19) (= op 20)) (cons 1 1))
+      ((= op 22) (cons 0 0))
+      ((= op 23) (cons 1 0))
+      ((= op 24) (cons (at code (+ pc 2)) 0))
+      (t (cons 0 0))))
+
+  ;; Abstract stack-height dataflow verifier: proves 0 <= depth <= 64 and join-point height agreement
+  ;; along every reachable control-flow path (guarantees zero runtime ERR_VM_STACK underflow/overflow!).
+  (def- verify-stack-flow ((code u8-vec) (pc i64) (n i64) (depth i64) (is-expr bool)
+                           (heights (map i64 i64)) (budget i64)) -> (res/Result (map i64 i64) str)
+    (cond
+      ((<= budget 0) (res/Err "ERR_VM_VERIFY: stack verification budget exceeded"))
+      ((>= pc n) (res/Err "ERR_VM_VERIFY: control flow falls off end without HALT"))
+      ((has heights pc)
+       (if (= (get heights pc) depth)
+         (res/Ok heights)
+         (res/Err "ERR_VM_VERIFY: inconsistent stack height at control-flow merge")))
+      (t
+       (let* ((op (at code pc))
+              (sz (instr-size op))
+              (h1 (put heights pc depth)))
+         (if (= op (ast/OP-HALT))
+           (if (and is-expr (< depth 1))
+             (res/Err "ERR_VM_VERIFY: pure expr HALT with empty stack")
+             (res/Ok h1))
+           (let* ((pp (instr-pops-pushes code pc op))
+                  (pops (car pp))
+                  (pushes (cdr pp)))
+             (cond
+               ((< depth pops) (res/Err "ERR_VM_VERIFY: static stack underflow"))
+               ((> (+ (- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY: static stack overflow (>64)"))
+               (t
+                (let ((nd (+ (- depth pops) pushes)))
+                  (cond
+                    ((= op (ast/OP-JMP))
+                     (verify-stack-flow code (aml-vm-u32-le code (+ pc 1)) n nd is-expr h1 (- budget 1)))
+                    ((= op (ast/OP-JMP-IF-FALSE))
+                     (match (verify-stack-flow code (aml-vm-u32-le code (+ pc 1)) n nd is-expr h1 (- budget 1))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok h2) (verify-stack-flow code (+ pc sz) n nd is-expr h2 (- budget 1)))))
+                    (t (verify-stack-flow code (+ pc sz) n nd is-expr h1 (- budget 1)))))))))))))
+
+  ;; Verify all handlers have valid entry_pc on instruction boundaries, strictly increasing action_id,
+  ;; and sound abstract stack height along every reachable path.
+  (def- verify-handlers ((hs (list ast/AmlHandler)) (prev-id i64) (bounds (map i64 bool))
+                         (code u8-vec) (n i64)) -> (res/Result bool str)
     (if (null hs)
       (res/Ok t)
       (let* ((h (car hs)) (aid (ast/amlhandler-action-id h)) (epc (ast/amlhandler-entry-pc h)))
         (cond
           ((<= aid prev-id) (res/Err "ERR_VM_VERIFY: handler action_id not strictly increasing"))
           ((not (has bounds epc)) (res/Err "ERR_VM_VERIFY: handler entry_pc not on instruction boundary"))
-          (t (verify-handlers (cdr hs) aid bounds))))))
+          (t
+           (match (verify-stack-flow code epc n 0 nil (map) (+ (* n 4) 32))
+             ((res/Err err) (res/Err err))
+             ((res/Ok _) (verify-handlers (cdr hs) aid bounds code n))))))))
 
-  ;; Verify all exprs have strictly increasing expr_id, valid entry_pc, and pure bodies.
+  ;; Verify all exprs have strictly increasing expr_id, valid entry_pc, pure bodies, and sound stack height.
   (def- verify-exprs ((es (list ast/AmlExpr)) (prev-id i64) (bounds (map i64 bool)) (code u8-vec) (n i64))
       -> (res/Result bool str)
     (if (null es)
@@ -214,7 +269,10 @@
           (t
            (match (verify-expr-pure code epc n (map) (+ n 16))
              ((res/Err err) (res/Err err))
-             ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))
+             ((res/Ok _)
+              (match (verify-stack-flow code epc n 0 t (map) (+ (* n 4) 32))
+                ((res/Err err) (res/Err err))
+                ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))))
 
   ;; Statically verify an AmlActn bytecode module before instantiation.
   (def aml-vm-verify ((actn ast/AmlActn) (allow-effects bool)) -> (res/Result bool str)
@@ -232,7 +290,7 @@
             (let ((bounds (car bj)) (jumps (cdr bj)))
               (if (not (verify-jumps-ok? jumps bounds))
                 (res/Err "ERR_VM_VERIFY: jump target not on instruction boundary")
-                (match (verify-handlers (ast/amlactn-handlers actn) -1 bounds)
+                (match (verify-handlers (ast/amlactn-handlers actn) -1 bounds code n)
                   ((res/Err e) (res/Err e))
                   ((res/Ok _) (verify-exprs (ast/amlactn-exprs actn) -1 bounds code n)))))))))))
 
