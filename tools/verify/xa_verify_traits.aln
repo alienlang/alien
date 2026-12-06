@@ -204,7 +204,7 @@
 (def xan-t9c-sop-struct (nm fs acc)
   (let ((nstr (xan-t9c-lc nm)))
     (xan-t9c-sop-fields nstr nm fs
-      (put (put acc (cat "make-" nstr) nm) (cat nstr "-p") 'bool))))
+      (xan-t9c-put-sym-keys (xan-struct-make-syms nm) nm (put acc (cat nstr "-p") 'bool)))))
 
 ;; Result types of the constructor, predicate and accessors of one data variant.
 (def xan-t9c-sop-var (dnm v acc)
@@ -1515,6 +1515,14 @@
     ((not (symbolp (car e))) nil)
     (t (xan-t9c-ftypeof-call e env gt))))
 
+;; Homogeneous list literals supply the element type for a generic parameter `(list T)`.
+(def xan-t9c-list-elements (xs ty env gt)
+  (cond
+    ((null xs) (list 'list ty))
+    ((not (pairp xs)) nil)
+    ((not (equal ty (xan-t9c-ftypeof (car xs) env gt))) nil)
+    (t (xan-t9c-list-elements (cdr xs) ty env gt))))
+
 ;; Return type of a call: trait methods and generics resolve through their records, known functions through their
 ;; declared return type or signature, container reads through their receiver, and total builtins through a table.
 (def xan-t9c-ftypeof-call (e env gt)
@@ -1540,6 +1548,9 @@
       ((has (xan-t9c-gt-smap gt) hlc)
        (xan-t9c-sig-ret (get (xan-t9c-gt-smap gt) hlc) (cdr e) env gt))
       ((has (xan-t9c-gt-rmap gt) hlc) (get (xan-t9c-gt-rmap gt) hlc))
+      ((and (eq hd 'list) (pairp (cdr e)))
+       (let ((ty (xan-t9c-ftypeof (cadr e) env gt)))
+         (if ty (xan-t9c-list-elements (cddr e) ty env gt) nil)))
       ((xan-t9c-bool-op-p hlc) 'bool)
       ((xan-t9c-int-op-p hlc) 'i64)
       ((xan-t9c-str-op-p hlc) 'str)
@@ -1676,6 +1687,12 @@
     (xan-let-ok ((bm (xan-t9c-solve-loop (at g 5) args env gt (at g 2) (map) (str (at g 1)))))
       (xan-t9c-order-sol (at g 2) (at g 3) bm gt (str (at g 1)) nil))))
 
+;; A map's annotation can solve a type argument without making a map a supported trait receiver.
+(def xan-t9c-param-evidence-p (ty mts)
+  (or (xan-t9c-env-type-p ty mts)
+      (and (equal (xan-t9c-ty-head ty) "map") (fx= (xan-proper-list-len ty) 3)
+           (xan-t9c-env-type-p (nth 1 ty) mts) (xan-t9c-env-type-p (nth 2 ty) mts))))
+
 ;; Type environment of a typed or refined parameter list, holding the modelled types and the containers of
 ;; modelled types resolution can read an element back out of.
 (def xan-t9c-param-env (ps env mts)
@@ -1685,7 +1702,7 @@
            (pty (xan-t9c-param-type p)))
       (xan-t9c-param-env (cdr ps)
         (cond
-          ((and (not (null pty)) (xan-t9c-env-type-p pty mts))
+          ((and (not (null pty)) (xan-t9c-param-evidence-p pty mts))
            (put env (xan-t9c-lc (car p)) pty))
           ((and (pairp p) (symbolp (car p))) (del env (xan-t9c-lc (car p))))
           ((symbolp p) (del env (xan-t9c-lc p)))
@@ -1991,6 +2008,12 @@
             (if (null rtvs)
               nil
               (xan-t9c-tvs-gen-ret (at sig 1) (cdr e) rtvs tvenv gt nil))))
+         ;; A plain non-generic def with a concrete (non-`any`) declared return type cannot pass through a caller TV.
+         ((and (not (has tvenv hlc)) (has (xan-t9c-gt-rmap gt) hlc)
+               (let ((rty (get (xan-t9c-gt-rmap gt) hlc)))
+                 (and (not (null rty)) (not (xan-t9c-dynamic-ann-p rty))))) nil)
+         ;; Map lookup `get`/`map-get` returns gradual `any` in the compiler (never a bare caller TV).
+         ((and (or (equal hlc "get") (equal hlc "map-get")) (not (has tvenv hlc)) (not (has (xan-t9c-gt-rmap gt) hlc))) nil)
          ;; A total builtin that takes a value of any type and returns a fixed scalar (`len`, `null`, `not`,
          ;; `equal`, `eq`, `str`) carries no tag unless a local binding or a user def of that name shadows it.
          ;; Operand-typed builtins (`fx+`, `+`, `<`, `string-length`, `char-code`, ...) keep their operands' tags.
@@ -2000,8 +2023,7 @@
 ;; Total builtins that accept a value of any type and return a fixed scalar type, so their result never carries a
 ;; caller type variable.
 (def xan-t9c-poly-scalar-builtin-p (hlc)
-  (or (equal hlc "len") (equal hlc "null") (equal hlc "not") (equal hlc "equal") (equal hlc "eq")
-      (equal hlc "str")))
+  (or (xat9-length-p hlc) (xat9-predicate-p hlc) (equal hlc "str")))
 
 ;; True when every caller type variable in `tvs` declares trait `trlc` in `cmap`.
 (def xan-t9c-tvs-have-trait-p (tvs trlc cmap)
@@ -2025,15 +2047,21 @@
     (xan-t9c-tvs-bounds (cdr ptvs) g-cmap (xan-append-fast acc (get-or g-cmap (car ptvs) nil)))))
 
 ;; Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
-;; at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
-;; declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+;; at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+;; at a concrete (non-`any`) parameter that mentions no callee type variable.
 (def xan-t9c-check-gen-args (ps args g tvenv cmap gt ctx)
   (if (or (null ps) (null args))
     (cons t nil)
     (let* ((pty (xan-t9c-param-type (car ps)))
            (ptvs (xan-t9c-ty-tvs pty (at g 2) nil)))
       (if (null ptvs)
-        (xan-t9c-check-gen-args (cdr ps) (cdr args) g tvenv cmap gt ctx)
+        (let ((epty (xat9-expand-ann pty (at gt 11) (map))))
+          (if (and (not (null pty)) (not (xan-t9c-dynamic-ann-p epty))
+                   (not (null (xan-t9c-tvs-of (car args) tvenv gt)))
+                   (not (xan-t9c-arg-mixed-ok-p epty (car args) tvenv gt)))
+            (xan-err-cat "Unconstrained call to constrained generic "
+                         (cat (str (at g 1)) (cat " (caller type variable at concrete parameter) in " ctx)))
+            (xan-t9c-check-gen-args (cdr ps) (cdr args) g tvenv cmap gt ctx)))
         (let* ((arg-tvs (xan-t9c-tvs-of (car args) tvenv gt))
                (g-cmap (xan-t9c-cmap (at g 2) (at g 3) (map)))
                (req-trs (xan-t9c-tvs-bounds ptvs g-cmap nil)))
@@ -2180,13 +2208,26 @@
 
 ;; Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
 ;; the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
-;; the compiler's own check copy demands.
+;; the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+;; arguments carrying a caller type variable.
 (def xan-t9c-check-recv-args (ps args tvlc rty trlc env tvenv cmap gt what)
   (cond
     ((or (null ps) (null args)) (cons t nil))
     ((not (and (symbolp (xan-t9c-param-type (car ps)))
                (equal (xan-t9c-lc (xan-t9c-param-type (car ps))) tvlc)))
-     (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what))
+     (let* ((pty (xan-t9c-param-type (car ps)))
+            (arg-tvs (xan-t9c-tvs-of (car args) tvenv gt)))
+       (cond
+         ((and (not (null pty)) (not (null (xan-t9c-ty-tvs pty (list (sym tvlc)) nil))))
+          (if (not (xan-t9c-tvs-have-trait-p arg-tvs trlc cmap))
+            (xan-err-cat "Unconstrained trait method call: " what)
+            (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what)))
+         ((and (not (null pty))
+               (let ((epty (xat9-expand-ann pty (at gt 11) (map))))
+                 (and (not (xan-t9c-dynamic-ann-p epty)) (not (null arg-tvs))
+                      (not (xan-t9c-arg-mixed-ok-p epty (car args) tvenv gt)))))
+          (xan-err-cat "Unconstrained trait method call (caller type variable at concrete parameter): " what))
+         (t (xan-t9c-check-recv-args (cdr ps) (cdr args) tvlc rty trlc env tvenv cmap gt what)))))
     ((not (xan-t9c-tvs-have-trait-p (xan-t9c-tvs-of (car args) tvenv gt) trlc cmap))
      (xan-err-cat "Unconstrained trait method call: " what))
     ((not (let ((aty (xan-t9c-typeof (car args) env gt)))
@@ -2338,7 +2379,7 @@
   (if (not (and (pairp hdr) (xan-proper-list-p hdr) (pairp (cdr hdr))))
     gt
     (vec (at gt 0) (at gt 1) (at gt 2) (at gt 3) (at gt 4) (at gt 5) (at gt 6) (at gt 7)
-         (xan-t9c-mask-mts (cdr hdr) (xan-t9c-gt-mts gt)) (at gt 9))))
+         (xan-t9c-mask-mts (cdr hdr) (xan-t9c-gt-mts gt)) (at gt 9) (at gt 10) (at gt 11))))
 
 ;; Rewrite one top-level form at a time, replacing trait and impl blocks and constrained generics with lowerings.
 (def xan-t9c-emit-loop (forms gt acc)
@@ -2360,7 +2401,8 @@
         ((and (xan-def-head-p (car f)) (fx>= (xan-proper-list-len f) 4)
               (xan-t9c-constrained-hdr-p (cadr f)))
          (let ((g (get (xan-t9c-gt-gmap gt) (xan-t9c-lc (xan-t9c-hdr-name (cadr f))))))
-           (xan-let-ok ((is (xan-t9c-emit-insts g (get (xan-t9c-gt-imap gt) (xan-t9c-lc (at g 1))) gt nil)))
+           (xan-let-ok ((_raw (xan-t9c-check-generic-raw g gt))
+                        (is (xan-t9c-emit-insts g (get (xan-t9c-gt-imap gt) (xan-t9c-lc (at g 1))) gt nil)))
              (xan-t9c-emit-loop (cdr forms) gt (xan-rev-append is acc)))))
         ((and (xan-def-head-p (car f)) (fx>= (xan-proper-list-len f) 4)
               (xan-proper-list-p (nth 2 f)))
@@ -2474,10 +2516,15 @@
                                        (xan-t9c-rmap-impls (map-keys implmeth) implmeth
                                          (xan-t9c-rmap-defs (map-keys defret) defret (map))))
                                      0 mts)))
-                    (let ((gt (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap)))
-                      (xan-let-ok ((main (xan-t9c-emit-loop forms gt nil))
-                                   (gen (xan-t9c-emit-geninsts geninsts gt nil)))
-                        (cons t (xan-append-fast gen main)))))))))))))))
+                    (let* ((tsigs (xat9-signatures forms (map)))
+                           (aerr (xat9-alias-error tsigs)))
+                      (if aerr
+                        (cons nil aerr)
+                        (let ((gt (vec traits mmap implset implmeth impltypes gmap (cdr im) (car im) mts smap
+                                       (xan-t9c-pmap forms (map)) tsigs)))
+                          (xan-let-ok ((main (xan-t9c-emit-loop forms gt nil))
+                                       (gen (xan-t9c-emit-geninsts geninsts gt nil)))
+                            (cons t (xan-append-fast gen main)))))))))))))))))
 
 ;; Carry the result types of the operations a struct or data declaration generates into the return-type
 ;; table, never over a type a definition of the same name already supplied.
