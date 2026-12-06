@@ -615,6 +615,137 @@
         (bode-polar-loop gre gim (f64-vec-set mdb i (mag-db re im)) (f64-vec-set ph i (phase-deg re im))
           (fx+ i 1) cnt))))
 
+  ;; Computes componentwise max relative residual of (j*omega*I - A) X - B for equilibrated solves.
+  (def- bode-comp-res-ok? ((a f64-vec) (b f64-vec) (xrt f64-vec) (xit f64-vec) (omega f64)
+                           (n i64) (m i64) (i i64) (col i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= col m) (bode-comp-res-ok? a b xrt xit omega n m (fx+ i 1) 0))
+      (t (let* ((roff (fx* i n)) (coff (fx* col n))
+                (axr (dot-rr a xrt roff coff n 0.0))
+                (axi (dot-rr a xit roff coff n 0.0))
+                (xri (f64-vec-ref xrt (fx+ coff i)))
+                (xii (f64-vec-ref xit (fx+ coff i)))
+                (bij (f64-vec-ref b (fx+ (fx* i m) col)))
+                (rr (f64- (f64- (f64- 0.0 (f64* omega xii)) axr) bij))
+                (ri (f64- (f64* omega xri) axi))
+                (e (fmax (fabs rr) (fabs ri)))
+                (sc0 (f64+ (f64* (fabs omega) (f64+ (fabs xri) (fabs xii))) (fabs bij)))
+                (sc (bode-row-scale a xrt xit roff coff 0 n sc0)))
+           (and (ffin? e) (ffin? sc)
+                (if (f64= sc 0.0) (f64= e 0.0) (not (f64> e (f64* 1e-9 sc))))
+                (bode-comp-res-ok? a b xrt xit omega n m i (fx+ col 1)))))))
+
+  ;; Accumulates sum_k |A[i, k]| * (|Re X[k, col]| + |Im X[k, col]|) for componentwise Bode verification.
+  (def- bode-row-scale ((a f64-vec) (xrt f64-vec) (xit f64-vec) (roff i64) (coff i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc
+      (let ((aij (fabs (f64-vec-ref a (fx+ roff k))))
+            (xk (f64+ (fabs (f64-vec-ref xrt (fx+ coff k))) (fabs (f64-vec-ref xit (fx+ coff k))))))
+        (bode-row-scale a xrt xit roff coff (fx+ k 1) n (f64+ acc (f64* aij xk))))))
+
+  ;; Divides all complex entries in row r across columns [0, s) by positive finite scale sc.
+  (def- cequil-row-div ((aug !f64-vec) (r i64) (s i64) (c i64) (sc f64)) -> !f64-vec
+    (if (fx>= c s)
+      aug
+      (let* ((idx (fxshl (fx+ (fx* r s) c) 1))
+             (vr (f64/ (f64-vec-ref aug idx) sc))
+             (vi (f64/ (f64-vec-ref aug (fx+ idx 1)) sc)))
+        (cequil-row-div (f64-vec-set (f64-vec-set aug idx vr) (fx+ idx 1) vi) r s (fx+ c 1) sc))))
+
+  ;; Divides all complex entries in column c across rows [0, n) by positive finite scale sc.
+  (def- cequil-col-div ((aug !f64-vec) (c i64) (s i64) (r i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= r n)
+      aug
+      (let* ((idx (fxshl (fx+ (fx* r s) c) 1))
+             (vr (f64/ (f64-vec-ref aug idx) sc))
+             (vi (f64/ (f64-vec-ref aug (fx+ idx 1)) sc)))
+        (cequil-col-div (f64-vec-set (f64-vec-set aug idx vr) (fx+ idx 1) vi) c s (fx+ r 1) n sc))))
+
+  ;; Finds max entry in row r of M and continues linear row equilibration.
+  (def- cequil-row-scan ((vss StateSpace) (omega f64) (aug !f64-vec) (dc !f64-vec)
+                         (n i64) (m i64) (p i64) (s i64) (pass i64) (r i64) (c i64) (mx f64))
+      -> (r/Result BodePoint str)
+    (if (fx>= c n)
+      (if (not (and (ffin? mx) (f64> mx 0.0)))
+        (r/Err "control: pole on jw axis (singular jwI - A)")
+        (cequil-rows vss omega (cequil-row-div aug r s 0 mx) dc n m p s pass (fx+ r 1)))
+      (let* ((idx (fxshl (fx+ (fx* r s) c) 1))
+             (mg (fhypot (f64-vec-ref aug idx) (f64-vec-ref aug (fx+ idx 1)))))
+        (cequil-row-scan vss omega aug dc n m p s pass r (fx+ c 1) (fmax mx mg)))))
+
+  ;; Equilibrates every row of [M | B] by its max entry in M, then advances to column equilibration.
+  (def- cequil-rows ((vss StateSpace) (omega f64) (aug !f64-vec) (dc !f64-vec)
+                     (n i64) (m i64) (p i64) (s i64) (pass i64) (r i64)) -> (r/Result BodePoint str)
+    (if (fx>= r n)
+      (cequil-cols vss omega aug dc n m p s pass 0)
+      (cequil-row-scan vss omega aug dc n m p s pass r 0 0.0)))
+
+  ;; Finds max entry in column c of M and continues linear column equilibration.
+  (def- cequil-col-scan ((vss StateSpace) (omega f64) (aug !f64-vec) (dc !f64-vec)
+                         (n i64) (m i64) (p i64) (s i64) (pass i64) (c i64) (r i64) (mx f64))
+      -> (r/Result BodePoint str)
+    (if (fx>= r n)
+      (let ((nd (f64/ (f64-vec-ref dc c) mx)))
+        (if (not (and (ffin? mx) (f64> mx 0.0) (ffin? nd) (f64> nd 0.0)))
+          (r/Err "control: pole on jw axis (singular jwI - A)")
+          (cequil-cols vss omega (cequil-col-div aug c s 0 n mx) (f64-vec-set dc c nd) n m p s pass (fx+ c 1))))
+      (let* ((idx (fxshl (fx+ (fx* r s) c) 1))
+             (mg (fhypot (f64-vec-ref aug idx) (f64-vec-ref aug (fx+ idx 1)))))
+        (cequil-col-scan vss omega aug dc n m p s pass c (fx+ r 1) (fmax mx mg)))))
+
+  ;; Equilibrates every column of M and either runs another pass or solves the equilibrated system.
+  (def- cequil-cols ((vss StateSpace) (omega f64) (aug !f64-vec) (dc !f64-vec)
+                     (n i64) (m i64) (p i64) (s i64) (pass i64) (c i64)) -> (r/Result BodePoint str)
+    (cond
+      ((fx< c n) (cequil-col-scan vss omega aug dc n m p s pass c 0 0.0))
+      ((fx> pass 1) (cequil-rows vss omega aug dc n m p s (fx- pass 1) 0))
+      (t (bode-solve-equil vss omega aug dc n m p s))))
+
+  ;; Multiplies row i of matrix X (n x m) by dc[i] to undo column equilibration.
+  (def- unscale-cmat ((x !f64-vec) (dc f64-vec) (n i64) (m i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i n) x)
+      ((fx>= j m) (unscale-cmat x dc n m (fx+ i 1) 0))
+      (t (let ((idx (fx+ (fx* i m) j)))
+           (unscale-cmat (f64-vec-set x idx (f64* (f64-vec-ref x idx) (f64-vec-ref dc i)))
+             dc n m i (fx+ j 1))))))
+
+  ;; Finishes a BodePoint from verified (xrt, xit) column-major solves.
+  (def- bode-finish-point ((vss StateSpace) (omega f64) (xrt f64-vec) (xit f64-vec) (p i64) (n i64) (m i64))
+      -> (r/Result BodePoint str)
+    (let* ((gre (cn/mat-add (cn/mat-mul-t (statespace-c vss) xrt p n m) (statespace-d vss)))
+           (gim (cn/mat-mul-t (statespace-c vss) xit p n m))
+           (pm (fx* p m)))
+      (if (not (and (cn/ctrl-vec-finite? gre) (cn/ctrl-vec-finite? gim)))
+        (r/Err "control: non-finite frequency response")
+        (let ((pol (bode-polar-loop gre gim (f64-vec-make pm 0.0) (f64-vec-make pm 0.0) 0 pm)))
+          (r/Ok (make-bodepoint omega gre gim (car pol) (cdr pol) p m))))))
+
+  ;; Solves the equilibrated complex augmented system and verifies componentwise backward residual.
+  (def- bode-solve-equil ((vss StateSpace) (omega f64) (eqaug !f64-vec) (dc f64-vec)
+                          (n i64) (m i64) (p i64) (s i64)) -> (r/Result BodePoint str)
+    (match (clu-fwd eqaug n s 1e-15 0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok u)
+       (match (clu-back u (f64-vec-make (fx* n m) 0.0) (f64-vec-make (fx* n m) 0.0) n m s (fx- n 1) 0)
+         ((r/Err e) (r/Err e))
+         ((r/Ok sol)
+          (let* ((xr (unscale-cmat (f64-vec-scale (car sol) 1.0) dc n m 0 0))
+                 (xi (unscale-cmat (f64-vec-scale (cdr sol) 1.0) dc n m 0 0)))
+            (if (not (and (cn/ctrl-vec-finite? xr) (cn/ctrl-vec-finite? xi)))
+              (r/Err "control: pole on jw axis (non-finite frequency solve)")
+              (let ((xrt (cn/mat-trans xr n m)) (xit (cn/mat-trans xi n m)))
+                (if (not (bode-comp-res-ok? (statespace-a vss) (statespace-b vss) xrt xit omega n m 0 0))
+                  (r/Err "control: pole on jw axis (frequency response residual exceeded)")
+                  (bode-finish-point vss omega xrt xit p n m))))))))))
+
+  ;; Equilibrated complex LU fallback for non-normal / gain-in-A or lightly damped systems.
+  (def- bode-eval-equil ((vss StateSpace) (omega f64) (n i64) (m i64) (p i64) (s i64) (tot i64))
+      -> (r/Result BodePoint str)
+    (let (((caug !f64-vec) (pack-caug (statespace-a vss) (statespace-b vss)
+                             (f64-vec-make tot 0.0) omega n m s 0 0)))
+      (cequil-rows vss omega caug (f64-vec-make n 1.0) n m p s 3 0)))
+
   ;; Evaluates G(j*omega) = C * (j*omega*I - A)^-1 * B + D on an already-validated StateSpace.
   (def- bode-eval-fast ((vss StateSpace) (omega f64) (anorm f64) (bnorm f64) (mc i64)) -> (r/Result BodePoint str)
     (if (not (and (ffin? omega) (num/f64-ge omega 0.0)))
@@ -632,10 +763,10 @@
               (let (((caug !f64-vec) (pack-caug (statespace-a vss) (statespace-b vss)
                                        (f64-vec-make tot 0.0) omega n m s 0 0)))
                 (match (clu-fwd caug n s (f64* 1e-12 scale) 0)
-                  ((r/Err e) (r/Err e))
+                  ((r/Err _) (bode-eval-equil vss omega n m p s tot))
                   ((r/Ok u)
                    (match (clu-back u (f64-vec-make (fx* n m) 0.0) (f64-vec-make (fx* n m) 0.0) n m s (fx- n 1) 0)
-                     ((r/Err e) (r/Err e))
+                     ((r/Err _) (bode-eval-equil vss omega n m p s tot))
                      ((r/Ok sol)
                       (let* ((xr (car sol)) (xi (cdr sol))
                              (xrt (cn/mat-trans xr n m)) (xit (cn/mat-trans xi n m))
@@ -643,14 +774,8 @@
                              (res (bode-res-check (statespace-a vss) (statespace-b vss) xrt xit omega n m 0 0 0.0))
                              (rtol (f64* 1e-9 (f64+ (f64* scale xnorm) (f64+ bnorm 1e-15)))))
                         (if (or (not (ffin? res)) (f64> res rtol))
-                          (r/Err "control: pole on jw axis (frequency response residual exceeded)")
-                          (let* ((gre (cn/mat-add (cn/mat-mul-t (statespace-c vss) xrt p n m) (statespace-d vss)))
-                                 (gim (cn/mat-mul-t (statespace-c vss) xit p n m))
-                                 (pm (fx* p m)))
-                            (if (not (and (cn/ctrl-vec-finite? gre) (cn/ctrl-vec-finite? gim)))
-                              (r/Err "control: non-finite frequency response")
-                              (let ((pol (bode-polar-loop gre gim (f64-vec-make pm 0.0) (f64-vec-make pm 0.0) 0 pm)))
-                                (r/Ok (make-bodepoint omega gre gim (car pol) (cdr pol) p m))))))))))))))))))
+                          (bode-eval-equil vss omega n m p s tot)
+                          (bode-finish-point vss omega xrt xit p n m))))))))))))))
 
   ;; Computes MIMO Bode response G(j*omega) at one angular frequency omega >= 0.
   (def ctrl-bode-point ((ss StateSpace) (omega f64) (limits ControlLimits)) -> (r/Result BodePoint str)
@@ -711,7 +836,11 @@
         (let ((q (f64/ lo hi)))
           (f64+ (cn/ctrl-fast-log hi) (f64* 0.5 (cn/ctrl-fast-log (f64+ 1.0 (f64* q q)))))))))
 
-  ;; Refines a sign-changing root of either ln|G(jw)| (gain?) or Im(G(jw)) via bisection.
+  ;; Returns t iff finite a and b have strictly opposite signs without underflowing a * b.
+  (def- opp-sign? ((a f64) (b f64)) -> bool
+    (or (and (f64< a 0.0) (f64> b 0.0)) (and (f64> a 0.0) (f64< b 0.0))))
+
+  ;; Refines a sign-changing root of either ln|G(jw)| (gain?) or Im(G(jw)) via bisection to machine precision.
   (def- refine-root ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64) (gain? bool)
                      (lo f64) (flo f64) (hi f64) (fhi f64) (iter i64)) -> (r/Result RootEval str)
     (let ((mid (f64* 0.5 (f64+ lo hi))))
@@ -722,8 +851,8 @@
                  (im (cdr z))
                  (fmid (if gain? (log-mag re im) im)))
             (cond
-              ((or (fx>= iter 64)
-                   (not (f64> (f64- hi lo) (f64* 1e-14 (fmax 1.0 mid))))
+              ((or (fx>= iter 64) (f64= mid lo) (f64= mid hi)
+                   (not (f64> (f64- hi lo) (f64* (if gain? 1e-14 1e-15) (fmax (fmax hi (fabs lo)) 1e-300))))
                    (f64= fmid 0.0))
                (r/Ok (make-rooteval mid re im)))
               ((or (and (f64< flo 0.0) (f64< fmid 0.0)) (and (f64> flo 0.0) (f64> fmid 0.0)))
@@ -731,19 +860,27 @@
               (t
                (refine-root vss anorm bnorm mc idx gain? lo flo mid fmid (fx+ iter 1)))))))))
 
-  ;; Updates best (minimum) gain margin when a refined phase crossover hits the negative real axis.
+  ;; Updates best (minimum) gain margin when a refined phase crossover hits the negative real axis; fails closed on poles.
   (def- check-pc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
                   (w0 f64) (im0 f64) (w1 f64) (im1 f64) (gm f64) (wpc f64)) -> (r/Result (pair f64 f64) str)
     (match (refine-root vss anorm bnorm mc idx nil w0 im0 w1 im1 0)
       ((r/Err e) (r/Err e))
       ((r/Ok r0)
-       (let ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0)))
-         (if (and (f64< re -1e-15) (not (f64> (fabs im) (f64* 1e-8 (fabs re)))))
-           (let ((cand (f64/ 1.0 (f64- 0.0 re))))
-             (if (f64< cand gm) (r/Ok (cons cand w)) (r/Ok (cons gm wpc))))
-           (r/Ok (cons gm wpc)))))))
+       (let* ((w (rooteval-w r0)) (re (rooteval-re r0)) (im (rooteval-im r0))
+              (aim (fabs im)) (are (fabs re)) (im-hi (fmax (fabs im0) (fabs im1))))
+         (cond
+           ((f64> aim (f64* 2.0 im-hi))
+            (r/Err "control: pole on jw axis in phase-crossover bracket"))
+           ((and (f64< re -1e-15)
+                 (or (not (f64> aim (f64* 1e-8 are)))
+                     (and (not (f64> aim (f64* 0.05 are))) (f64< aim (f64* 0.5 im-hi)))))
+            (let ((cand (f64/ 1.0 (f64- 0.0 re))))
+              (if (f64< cand gm) (r/Ok (cons cand w)) (r/Ok (cons gm wpc)))))
+           ((f64< re -1e-15)
+            (r/Err "control: unresolved phase crossover near jw pole"))
+           (t (r/Ok (cons gm wpc))))))))
 
-  ;; Updates best (minimum) phase margin at a refined gain crossover |G(jw)| = 1.
+  ;; Updates best (minimum) phase margin at a refined gain crossover |G(jw)| = 1; fails closed on eval errors.
   (def- check-gc ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
                   (w0 f64) (lm0 f64) (w1 f64) (lm1 f64) (pm f64) (wgc f64)) -> (r/Result (pair f64 f64) str)
     (match (refine-root vss anorm bnorm mc idx t w0 lm0 w1 lm1 0)
@@ -765,19 +902,47 @@
       acc
       (add-cluster wk dk (cdr cs) w-min w-max (push-w (f64+ wk (f64* (car cs) dk)) w-min w-max acc))))
 
-  ;; Collects resonance clusters around every eigenvalue of A (|Im lambda| and |lambda|) into a frequency list.
+  ;; Collects exact jw-axis pole frequencies (|Re| <= 1e-14*|Im|, plus s = 0 integrators) from eigenvalues of A.
+  (def- collect-jw-poles ((re f64-vec) (im f64-vec) (i i64) (n i64) (anorm f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      acc
+      (let ((ar (fabs (f64-vec-ref re i))) (ai (fabs (f64-vec-ref im i))))
+        (cond
+          ((and (f64> ai 0.0) (not (f64> ar (f64* 1e-14 ai))))
+           (collect-jw-poles re im (fx+ i 1) n anorm (cons ai acc)))
+          ((and (f64= ai 0.0) (not (f64> ar (f64* 1e-14 (fmax 1.0 anorm)))))
+           (collect-jw-poles re im (fx+ i 1) n anorm (cons 0.0 acc)))
+          (t (collect-jw-poles re im (fx+ i 1) n anorm acc))))))
+
+  ;; Returns t iff frequency w coincides with a computed exact jw-axis pole.
+  (def- near-jw-pole? ((w f64) (poles (list f64))) -> bool
+    (if (null poles)
+      nil
+      (let ((wp (car poles)))
+        (if (if (f64= wp 0.0)
+              (not (f64> w 1e-11))
+              (not (f64> (fabs (f64- w wp)) (f64* 1e-10 wp))))
+          t
+          (near-jw-pole? w (cdr poles))))))
+
+  ;; Collects resonance clusters around every eigenvalue of A (|Im lambda| and |lambda|) while skipping exact jw poles.
   (def- eig-freq-list ((re f64-vec) (im f64-vec) (i i64) (n i64) (w-min f64) (w-max f64) (acc (list f64))) -> (list f64)
     (if (fx>= i n)
       acc
-      (let* ((ar (f64-vec-ref re i)) (ai (fabs (f64-vec-ref im i)))
+      (let* ((ar (f64-vec-ref re i)) (aar (fabs ar)) (ai (fabs (f64-vec-ref im i)))
              (mag (fhypot ar ai))
-             (a1 (push-w (f64* 2.0 mag) w-min w-max (push-w (f64* 0.5 mag) w-min w-max (push-w mag w-min w-max acc))))
+             (on-jw? (and (f64> ai 0.0) (not (f64> aar (f64* 1e-14 ai)))))
+             (a0 (if on-jw? acc (push-w mag w-min w-max acc)))
+             (a1 (push-w (f64* 2.0 mag) w-min w-max (push-w (f64* 0.5 mag) w-min w-max a0)))
              (a2 (if (f64> ai 0.0)
-                   (let* ((dk (fmax (fabs ar) (f64* 1e-7 ai)))
-                          (cs (if (f64> (fabs ar) (f64* 1e-12 ai))
+                   (let* ((dk (fmax aar (f64* 1e-7 ai)))
+                          (cs (if (not on-jw?)
                                 (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.0 0.05 0.25 0.6 1.2 2.5 5.0 12.0)
-                                (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.05 0.25 0.6 1.2 2.5 5.0 12.0))))
-                     (add-cluster ai dk cs w-min w-max a1))
+                                (list -12.0 -5.0 -2.5 -1.2 -0.6 -0.25 -0.05 0.05 0.25 0.6 1.2 2.5 5.0 12.0)))
+                          (b1 (add-cluster ai dk cs w-min w-max a1)))
+                     (if (and (not on-jw?) (f64> aar 0.0) (f64< aar (f64* 1e-7 ai)))
+                       (add-cluster ai aar (list -4.0 -2.0 -1.0 -0.5 0.5 1.0 2.0 4.0) w-min w-max b1)
+                       b1))
                    a1)))
         (eig-freq-list re im (fx+ i 1) n w-min w-max a2))))
 
@@ -807,8 +972,8 @@
       (let ((p (split-f64 xs nil nil)))
         (merge-f64 (sort-f64 (car p)) (sort-f64 (cdr p)) nil))))
 
-  ;; Scans sorted frequency samples detecting exact point hits and sign-change crossovers, refining via bisection.
-  (def- margins-grid-loop ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64)
+  ;; Scans sorted frequency samples detecting exact hits and sign-change crossovers, skipping only known exact jw poles.
+  (def- margins-grid-loop ((vss StateSpace) (anorm f64) (bnorm f64) (mc i64) (idx i64) (jw-poles (list f64))
                            (ws (list f64)) (has-prev bool) (pw f64) (pre f64) (pim f64) (plm f64)
                            (gm f64) (wpc f64) (pm f64) (wgc f64)) -> (r/Result StabilityMargins str)
     (if (null ws)
@@ -816,7 +981,10 @@
         (r/Ok (make-stabilitymargins gm gmdb pm wpc wgc)))
       (let ((w (car ws)))
         (match (eval-ch vss w anorm bnorm mc idx)
-          ((r/Err e) (r/Err e))
+          ((r/Err e)
+           (if (near-jw-pole? w jw-poles)
+             (margins-grid-loop vss anorm bnorm mc idx jw-poles (cdr ws) has-prev pw pre pim plm gm wpc pm wgc)
+             (r/Err e)))
           ((r/Ok z)
            (let* ((re (car z)) (im (cdr z)) (lm (log-mag re im))
                   ;; Exact point hits at w (handles DC w=0 and exact phase/gain touches).
@@ -827,15 +995,15 @@
                          (let ((cand (phase-deg (f64- 0.0 re) (f64- 0.0 im))))
                            (if (f64< cand pm) (cons cand w) (cons pm wgc)))
                          (cons pm wgc)))
-                  (has-gc (and has-prev (ffin? plm) (ffin? lm) (f64< (f64* plm lm) 0.0)))
-                  (has-pc (and has-prev (or (f64< pre 0.0) (f64< re 0.0)) (f64< (f64* pim im) 0.0))))
+                  (has-gc (and has-prev (ffin? plm) (ffin? lm) (opp-sign? plm lm)))
+                  (has-pc (and has-prev (or (f64< pre 0.0) (f64< re 0.0)) (opp-sign? pim im))))
              (match (if has-pc (check-pc vss anorm bnorm mc idx pw pim w im (car gm0) (cdr gm0)) (r/Ok gm0))
                ((r/Err e) (r/Err e))
                ((r/Ok pc)
                 (match (if has-gc (check-gc vss anorm bnorm mc idx pw plm w lm (car pm0) (cdr pm0)) (r/Ok pm0))
                   ((r/Err e) (r/Err e))
                   ((r/Ok gc)
-                   (margins-grid-loop vss anorm bnorm mc idx (cdr ws) t w re im lm
+                   (margins-grid-loop vss anorm bnorm mc idx jw-poles (cdr ws) t w re im lm
                      (car pc) (cdr pc) (car gc) (cdr gc))))))))))))
 
   ;; Shared eigenvalue-guided margin engine with optional DC (w = 0) evaluation.
@@ -848,21 +1016,25 @@
            (lw0 (math/log w-min))
            (dlw (f64/ (f64- (math/log w-max) lw0) (f64 (fx- n-pts 1))))
            (eigs (cn/mat-eig-parts (statespace-a vss) n))
+           (jw-poles (collect-jw-poles (car eigs) (cdr eigs) 0 n anorm nil))
            (ew (eig-freq-list (car eigs) (cdr eigs) 0 n w-min w-max nil))
            (grid (sort-f64 (log-grid-list lw0 dlw 0 n-pts ew)))
            (inf (f64/ 1.0 0.0)))
       (if (not check-dc?)
-        (margins-grid-loop vss anorm bnorm mc idx grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0)
-        ;; Evaluate DC w = 0.0 cleanly (skip if A has an integrator pole at s = 0).
+        (margins-grid-loop vss anorm bnorm mc idx jw-poles grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0)
+        ;; Evaluate DC w = 0.0 cleanly (skip only when A has an exact integrator pole at s = 0).
         (match (eval-ch vss 0.0 anorm bnorm mc idx)
-          ((r/Err _) (margins-grid-loop vss anorm bnorm mc idx grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0))
+          ((r/Err e)
+           (if (near-jw-pole? 0.0 jw-poles)
+             (margins-grid-loop vss anorm bnorm mc idx jw-poles grid nil 0.0 0.0 0.0 0.0 inf -1.0 inf -1.0)
+             (r/Err e)))
           ((r/Ok z0)
            (let* ((re0 (car z0)) (lm0 (log-mag re0 0.0))
                   (gm0 (if (f64< re0 -1e-15) (f64/ 1.0 (f64- 0.0 re0)) inf))
                   (wpc0 (if (f64< re0 -1e-15) 0.0 -1.0))
                   (pm0 (if (and (ffin? lm0) (not (f64> (fabs lm0) 1e-12))) (phase-deg (f64- 0.0 re0) 0.0) inf))
                   (wgc0 (if (and (ffin? lm0) (not (f64> (fabs lm0) 1e-12))) 0.0 -1.0)))
-             (margins-grid-loop vss anorm bnorm mc idx grid t 0.0 re0 0.0 lm0 gm0 wpc0 pm0 wgc0)))))))
+             (margins-grid-loop vss anorm bnorm mc idx jw-poles grid t 0.0 re0 0.0 lm0 gm0 wpc0 pm0 wgc0)))))))
 
   ;; Finds min and max nonzero eigenvalue magnitudes to extend ctrl-margins default frequency span dynamically.
   (def- eig-span ((re f64-vec) (im f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (pair f64 f64)
@@ -900,8 +1072,15 @@
          (if (not (and (fx= (cn/ctrl-lane (statespace-p vss)) 1) (fx= (cn/ctrl-lane (statespace-m vss)) 1)))
            (r/Err "control: ctrl-margins requires a SISO system (use ctrl-margins-io for MIMO)")
            (let* ((eigs (cn/mat-eig-parts (statespace-a vss) n))
-                  (sp (eig-span (car eigs) (cdr eigs) 0 n 1e-5 1e6)))
-             (margins-core vss 0 0 (fmax 1e-12 (car sp)) (fmin 1e12 (cdr sp)) 1100 t mc)))))))
+                  (sp (eig-span (car eigs) (cdr eigs) 0 n 1e-5 1e6))
+                  (anm (cn/mat-norm-inf (statespace-a vss) n n))
+                  (cnm (f64* (f64 n) (cn/mat-max-abs (statespace-c vss))))
+                  (bnm (f64* (f64 n) (cn/mat-max-abs (statespace-b vss))))
+                  (d0 (fabs (f64-vec-ref (statespace-d vss) 0)))
+                  (den (if (f64< d0 0.999999) (f64- 1.0 d0) 1.0e-6))
+                  (wb (f64* 10.0 (f64+ anm (f64/ (f64* cnm bnm) den))))
+                  (hi0 (if (ffin? wb) (fmax (cdr sp) wb) (cdr sp))))
+             (margins-core vss 0 0 (fmax 1e-12 (car sp)) (fmin 1e12 hi0) 1100 t mc)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Discrete PID controller with trapezoidal integral, filtered derivative & anti-windup

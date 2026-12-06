@@ -2779,7 +2779,11 @@
     (run-modes repo-dir alien "exp_cone 51,200 hostile/wide-integer trials" "tests/exp_cone_edge_test.aln"
       (list "--strict-types" "--caps" "none") "CONE_EDGE_OK 51200_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED" (all-modes))
     (cone-edge-bounds repo-dir alien tmp-dir)
-    (cone-review-gates repo-dir alien tmp-dir)))
+    (cone-review-gates repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp_cone R79 regressions" "tests/exp_cone_r79_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "CONE_R79_REGRESS_OK" (all-modes))
+    (run-a64-cases repo-dir alien tmp-dir "exp_cone_r79_regress" "tests/exp_cone_r79_regress_test.aln"
+      (list "main") "CONE_R79_REGRESS_OK")))
 
 ;; Section ann: zero-caps strict compiles of exp.{ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, and 60,000 hostile fuzz trials.
 (def- run-ann ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -3674,7 +3678,11 @@
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_physics3d" "tests/exp_physics3d_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_physics3d_review" "tests/exp_physics3d_review_test.aln")
-    (run-physics3d-edges repo-dir alien tmp-dir)))
+    (run-physics3d-edges repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp.physics3d R79 regressions" "tests/exp_physics3d_r79_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "PHYSICS3D_R79_REGRESS_OK" (all-modes))
+    (run-a64-cases repo-dir alien tmp-dir "exp_physics3d_r79_regress" "tests/exp_physics3d_r79_regress_test.aln"
+      (list "main") "PHYSICS3D_R79_REGRESS_OK")))
 
 ;; Hashes the oracle's native stdout, excluding compilation logs and stderr, and pins the full report.
 (def- timeseries-hash (repo-dir cmd label tally) (!io !exec)
@@ -4545,7 +4553,7 @@
              (h2 (control-transcript repo-dir (list b2 "--call" "main") sha timeout-bin))
              (hg (control-transcript repo-dir (list b2 "--gc-size" "65536" "--call" "main") sha timeout-bin))
              (ha (if qemu (control-transcript repo-dir (list qemu ba "--call" "main") sha timeout-bin) h1)))
-        (if (and (equal h1 "8ce73e24241600d4cf688e9aee4b1cb467f25d24083b2855352c5641b7a544df  -")
+        (if (and (equal h1 "69abcd2aaaecbf62066dbe064d81347e7bce2485a3555d0c9b1de3a474630bac  -")
               (equal h1 h2) (equal h1 hg) (equal h1 ha))
           (progn (print (cat "[PASS] exp.control oracles and SHA-256 parity: " h1)) (cons (fx+ (car c3) 1) (cdr c3)))
           (progn (print (cat "[FAIL] exp.control SHA-256: " h1 " | " h2 " | " hg " | " ha)) (cons (car c3) (fx+ (cdr c3) 1))))))))
@@ -4573,7 +4581,11 @@
     (control-parity repo-dir alien tmp-dir)
     (control-edge repo-dir alien tmp-dir)
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_control_edge" "tests/exp_control_edge_test.aln"
-      "CONTROL_EDGE_OK trials=50000 raises=0")))
+      "CONTROL_EDGE_OK trials=50000 raises=0")
+    (run-modes repo-dir alien "exp.control R79 regressions" "tests/exp_control_r79_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "CONTROL_R79_REGRESS_OK" (all-modes))
+    (run-a64-cases repo-dir alien tmp-dir "exp_control_r79_regress" "tests/exp_control_r79_regress_test.aln"
+      (list "main") "CONTROL_R79_REGRESS_OK")))
 
 ;; Pinned deterministic SHA-256 digest marker for tests/exp_wavelet_test.aln across all optimization, GC, target, and core modes.
 (def- wavelet-digest-marker () -> str

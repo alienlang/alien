@@ -200,9 +200,9 @@
            (scale-matrix a rows cols (cell out n i j u) i (fx+ j 1) m n symmetric)))))
 
   ;; Tracks Ruiz factors and scalar units in the transform x = shift + gamma*D*x'.
-  ;; s = gamma*row-unit*E^-1*s'; z = cost-unit/row-unit*E*z'.
+  ;; s = gamma*row-unit*E^-1*s'; z = (cost-unit*delta)/row-unit*E*z'.
   (struct Equil (p ConeProblem) (d f64-vec) (e f64-vec) (shift f64-vec)
-    (gamma f64) (row-unit f64) (cost-unit f64))
+    (gamma f64) (row-unit f64) (cost-unit f64) (delta f64))
 
   ;; Performs coordinate Ruiz equilibration while preserving the Lorentz blocks and exact symmetry.
   (def- equilibrate ((st Equil) (iter i64)) -> Equil
@@ -215,7 +215,7 @@
              (aa (scale-matrix (coneproblem-a p) e d (f64-vec-make (fx* m n) 0.0) 0 0 m n nil))
              (qp (make-coneproblem n m pp (f64-vec-mul d (coneproblem-q p)) aa (f64-vec-mul e (coneproblem-b p)) c)))
         (equilibrate (make-equil qp (f64-vec-mul (equil-d st) d) (f64-vec-mul (equil-e st) e)
-                       (equil-shift st) (equil-gamma st) (equil-row-unit st) (equil-cost-unit st)) (fx- iter 1)))))
+                       (equil-shift st) (equil-gamma st) (equil-row-unit st) (equil-cost-unit st) (equil-delta st)) (fx- iter 1)))))
 
   ;; Keeps reciprocals representable even for inputs near the subnormal range.
   (def- unit ((v f64)) -> f64
@@ -253,7 +253,7 @@
            (row (unit (k/cone-norm-inf a0))) (cost (unit (maxf (k/cone-norm-inf p0) (k/cone-norm-inf q0))))
            (p1 (make-coneproblem n m (f64-vec-scale p0 (f64/ 1.0 cost)) (f64-vec-scale q0 (f64/ 1.0 cost))
                  (f64-vec-scale a0 (f64/ 1.0 row)) (f64-vec-scale (cdr shifted) (f64/ 1.0 row)) (coneproblem-cones p)))
-           (st (equilibrate (make-equil p1 (f64-vec-make n 1.0) (f64-vec-make m 1.0) (car shifted) 1.0 row cost) 6))
+           (st (equilibrate (make-equil p1 (f64-vec-make n 1.0) (f64-vec-make m 1.0) (car shifted) 1.0 row cost 1.0) 6))
            (v (equil-p st)) (bv (k/cone-norm-inf (coneproblem-b v))) (qv (k/cone-norm-inf (coneproblem-q v)))
            (pv (k/cone-norm-inf (coneproblem-p v)))
            (gamma (unit (if (or (f64> bv 0.0) (f64= pv 0.0)) bv (f64/ qv pv))))
@@ -261,7 +261,7 @@
            (data (make-coneproblem n m (f64-vec-scale (coneproblem-p v) (f64/ gamma delta))
                    (f64-vec-scale (coneproblem-q v) (f64/ 1.0 delta))
                    (coneproblem-a v) (f64-vec-scale (coneproblem-b v) (f64/ 1.0 gamma)) (coneproblem-cones p))))
-      (make-equil data (equil-d st) (equil-e st) (equil-shift st) gamma row (f64* cost delta))))
+      (make-equil data (equil-d st) (equil-e st) (equil-shift st) gamma row cost delta)))
 
   ;; Measures negative distance to a cone in its defining scalar/margin equations.
   (def- cone-error-soc ((v f64-vec) (spec ConeSpec) (i i64) (j i64) (ns i64) (hi f64)) -> f64
@@ -293,35 +293,101 @@
       (and (f64> vn 0.0) (f64> bn 0.0) (l/f64-finite-p d)
            (f64> (f64/ (f64/ (f64- 0.0 d) vn) bn) (f64* 8.0e-16 (f64 (f64-vec-len v)))))))
 
-  ;; Characteristic primal units for interpreting an objective near zero without an absolute tolerance floor.
-  (def- gap-unit ((p ConeProblem) (qn f64) (bn f64) (zn f64)) -> f64
-    (let* ((a (k/cone-norm-inf (coneproblem-a p)))
-           (h (k/cone-norm-inf (coneproblem-p p)))
-           (dx
-             (cond
-               ((and (f64> a 0.0) (f64> bn 0.0)) (f64/ bn a))
-               ((and (f64> h 0.0) (f64> qn 0.0)) (f64/ qn h))
-               (t 1.0))))
-      (maxf (f64* qn dx) (f64* bn zn))))
+  ;; Reference absolute inner product sum_i |x[i]| * |y[i]| for componentwise gap units.
+  (def- abs-dot-loop ((x f64-vec) (y f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (abs-dot-loop x y (fx+ i 1) n (f64+ acc (l/f64-abs (f64* (f64-vec-ref x i) (f64-vec-ref y i)))))))
 
-  ;; Verifies feasibility, stationarity and both expressions for the complementarity gap in their own units.
+  ;; Computes sum_i |x[i]| * |y[i]| without coupling unrelated constraint lanes.
+  (def- abs-dot ((x f64-vec) (y f64-vec)) -> f64
+    (abs-dot-loop x y 0 (f64-vec-len x) 0.0))
+
+  ;; Computes max_j |A[row, j]| lazily for per-row primal backward-error scaling without coupling unrelated rows.
+  (def- row-max-abs ((a f64-vec) (off i64) (j i64) (n i64) (hi f64)) -> f64
+    (if (fx= j n) hi
+      (row-max-abs a off (fx+ j 1) n (maxf hi (l/f64-abs (f64-vec-ref a (fx+ off j)))))))
+
+  ;; Computes sum_j |A[row, j]| * |x[j]| lazily when a row's fast primal scale is cancelled.
+  (def- row-abs-dot ((a f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx= j n) acc
+      (row-abs-dot a x off (fx+ j 1) n (f64+ acc (l/f64-abs (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j)))))))
+
+  ;; Checks primal residual row by row against its own scale so large inactive RHS bounds never mask small rows.
+  (def- primal-rows-ok? ((a f64-vec) (b f64-vec) (ax f64-vec) (s f64-vec) (rp f64-vec) (x f64-vec) (xn f64)
+                         (i i64) (m i64) (n i64) (tol f64)) -> bool
+    (or (fx= i m)
+      (let* ((err (l/f64-abs (f64-vec-ref rp i)))
+             (fast (maxf (l/f64-abs (f64-vec-ref b i))
+                     (maxf (l/f64-abs (f64-vec-ref s i)) (l/f64-abs (f64-vec-ref ax i))))))
+        (and (or (relative? err fast tol)
+                 (let* ((off (fx* i n))
+                        (s1 (maxf fast (maxf (row-abs-dot a x off 0 n 0.0)
+                                         (f64* (row-max-abs a off 0 n 0.0) xn)))))
+                   (relative? err s1 tol)))
+             (primal-rows-ok? a b ax s rp x xn (fx+ i 1) m n tol)))))
+
+  ;; Computes max primal scale across a slice of rows [i, end), optionally including |A|*|x| and ||A_i||*||x||.
+  (def- block-pscale ((a f64-vec) (b f64-vec) (ax f64-vec) (s f64-vec) (x f64-vec) (xn f64)
+                      (i i64) (end i64) (n i64) (use-abs bool) (hi f64)) -> f64
+    (if (fx= i end) hi
+      (let* ((f0 (maxf (l/f64-abs (f64-vec-ref b i))
+                   (maxf (l/f64-abs (f64-vec-ref s i)) (l/f64-abs (f64-vec-ref ax i)))))
+             (sc (if use-abs
+                   (let ((off (fx* i n)))
+                     (maxf f0 (maxf (row-abs-dot a x off 0 n 0.0) (f64* (row-max-abs a off 0 n 0.0) xn))))
+                   f0)))
+        (block-pscale a b ax s x xn (fx+ i 1) end n use-abs (maxf hi sc)))))
+
+  ;; Checks SOC primal membership per block against that block's own primal scale.
+  (def- primal-soc-ok? ((a f64-vec) (b f64-vec) (ax f64-vec) (s f64-vec) (x f64-vec) (xn f64)
+                        (spec ConeSpec) (i i64) (j i64) (ns i64) (n i64) (tol f64)) -> bool
+    (or (fx= j ns)
+      (let* ((w (cone-fix (vec-ref (conespec-soc spec) j)))
+             (blk (cone-slice s i w))
+             (err (maxf 0.0 (f64- (k/cone-tail-norm blk) (f64-vec-ref blk 0))))
+             (end (fx+ i w))
+             (fast (block-pscale a b ax s x xn i end n nil 0.0)))
+        (and (or (relative? err fast tol)
+                 (relative? err (block-pscale a b ax s x xn i end n t fast) tol))
+             (primal-soc-ok? a b ax s x xn spec end (fx+ j 1) ns n tol)))))
+
+  ;; Checks equality and orthant primal cone membership row by row against each row's own scale.
+  (def- primal-lin-ok? ((a f64-vec) (b f64-vec) (ax f64-vec) (s f64-vec) (x f64-vec) (xn f64)
+                        (i i64) (z i64) (end i64) (n i64) (tol f64)) -> bool
+    (or (fx= i end)
+      (let* ((u (f64-vec-ref s i))
+             (err (if (fx< i z) (l/f64-abs u) (maxf 0.0 (f64- 0.0 u)))))
+        (and (or (f64= err 0.0)
+                 (let ((fast (maxf (l/f64-abs (f64-vec-ref b i))
+                               (maxf (l/f64-abs u) (l/f64-abs (f64-vec-ref ax i))))))
+                   (or (relative? err fast tol)
+                       (let ((off (fx* i n)))
+                         (relative? err (maxf fast (maxf (row-abs-dot a x off 0 n 0.0)
+                                                     (f64* (row-max-abs a off 0 n 0.0) xn))) tol)))))
+             (primal-lin-ok? a b ax s x xn (fx+ i 1) z end n tol)))))
+
+  ;; Verifies feasibility, stationarity and both expressions for the complementarity gap in componentwise active units.
   (def- verify-opt ((p ConeProblem) (x f64-vec) (s f64-vec) (z f64-vec) (tol f64) (it i64)) -> (r/Result ConeSolution str)
-    (let* ((n (coneproblem-n p)) (m (coneproblem-m p)) (a (coneproblem-a p)) (b (coneproblem-b p))
-           (c (coneproblem-cones p)) (q (coneproblem-q p))
-           (px (cone-matvec (coneproblem-p p) x n)) (ax (cone-matvec a x m))
+    (let* ((n (cone-fix (coneproblem-n p))) (m (cone-fix (coneproblem-m p))) (a (coneproblem-a p)) (b (coneproblem-b p))
+           (c (coneproblem-cones p)) (q (coneproblem-q p)) (h (coneproblem-p p))
+           (px (cone-matvec h x n)) (ax (cone-matvec a x m))
            (az (cone-transpose-matvec a z n))
            (rp (axpy -1.0 b (axpy 1.0 s ax))) (rd (axpy 1.0 q (axpy 1.0 px az)))
-           (bn (k/cone-norm-inf b)) (qn (k/cone-norm-inf q)) (sn (k/cone-norm-inf s)) (zn (k/cone-norm-inf z))
-           (ps (maxf bn (maxf sn (k/cone-norm-inf ax)))) (ds (maxf qn (maxf (k/cone-norm-inf px) (k/cone-norm-inf az))))
+           (qn (k/cone-norm-inf q)) (zn (k/cone-norm-inf z)) (xn (k/cone-norm-inf x))
+           (ds (maxf qn (maxf (k/cone-norm-inf px) (k/cone-norm-inf az))))
            (quad (dot x px)) (lin (dot q x)) (bz (dot b z))
            (gap1 (l/f64-abs (f64+ (f64+ quad lin) bz))) (gap2 (l/f64-abs (dot s z)))
-           (gs (maxf (gap-unit p qn bn zn) (maxf (l/f64-abs quad) (maxf (l/f64-abs lin) (l/f64-abs bz)))))
+           (gs (maxf (l/f64-abs quad) (maxf (abs-dot q x) (abs-dot b z))))
            (sp (cone-error s c nil)) (zd (cone-error z c t))
            (pr (k/cone-norm-inf rp)) (dr (k/cone-norm-inf rd))
-           (ob (f64+ lin (f64* 0.5 quad))))
+           (ob (f64+ lin (f64* 0.5 quad)))
+           (zc (cone-fix (conespec-zero c))) (lin-end (fx+ zc (cone-fix (conespec-nonnegative c)))))
       (if (and (l/f64-vec-all-finite-p rp) (l/f64-vec-all-finite-p rd) (l/f64-finite-p ob)
-               (relative? sp ps tol) (relative? zd zn tol) (relative? pr ps tol) (relative? dr ds tol)
-               (relative? gap1 gs tol) (relative? gap2 gs tol))
+               (relative? dr ds tol) (relative? gap1 gs tol) (relative? gap2 gs tol)
+               (relative? zd zn tol)
+               (primal-rows-ok? a b ax s rp x xn 0 m n tol)
+               (primal-lin-ok? a b ax s x xn 0 zc lin-end n tol)
+               (primal-soc-ok? a b ax s x xn c lin-end 0 (len (conespec-soc c)) n tol))
         (r/Ok (make-conesolution 'optimal x s z ob (maxf pr sp) (maxf dr zd) (maxf gap1 gap2) it))
         (r/Err "cone: original KKT checks failed"))))
 
@@ -371,19 +437,37 @@
   ;; Homogeneous iterates; equality slack is identically zero and its dual is free.
   (struct Iterate (x f64-vec) (s f64-vec) (z f64-vec) (tau f64) (kappa f64))
 
-  ;; Maps row equilibration back to original slack coordinates.
-  (def- unscale-slack ((s f64-vec) (e f64-vec) (tau f64) (x !f64-vec) (i i64) (n i64)) -> f64-vec
+  ;; Maps row equilibration back to original slack coordinates without forming an underflowing reciprocal.
+  (def- unscale-slack ((s f64-vec) (e f64-vec) (gamma f64) (row f64) (x !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx= i n) x
-      (let ((u (f64/ (f64/ (f64-vec-ref s i) (f64-vec-ref e i)) tau)))
-        (unscale-slack s e tau (f64-vec-set x i u) (fx+ i 1) n))))
+      (let ((u (f64* (f64* (f64/ (f64-vec-ref s i) (f64-vec-ref e i)) gamma) row)))
+        (unscale-slack s e gamma row (f64-vec-set x i u) (fx+ i 1) n))))
 
   ;; Maps homogeneous primal and dual coordinates back without introducing any affine shift into a ray.
   (def- original-x ((eq Equil) (v f64-vec)) -> f64-vec
     (f64-vec-scale (f64-vec-mul (equil-d eq) v) (equil-gamma eq)))
 
+  ;; Scales one dual lane back to original units without overflowing cost*delta/row on extreme mismatches.
+  (def- unscale-z-lane ((vi f64) (ei f64) (delta f64) (cost f64) (row f64)) -> f64
+    (if (f64= vi 0.0)
+      0.0
+      (let ((u (f64* (f64* ei vi) delta)) (ratio (f64/ cost row)))
+        (cond
+          ((and (l/f64-finite-p ratio) (f64> ratio 1.0e-300)) (f64* u ratio))
+          ((f64> row 1.0) (if (f64< (l/f64-abs u) 1.0) (f64/ (f64* u cost) row) (f64* (f64/ u row) cost)))
+          ((f64< cost 1.0) (f64/ (f64* u cost) row))
+          (t (f64* (f64/ u row) cost))))))
+
+  ;; Applies dual unscaling across all constraint lanes without intermediate scale overflow.
+  (def- unscale-z-loop ((v f64-vec) (e f64-vec) (delta f64) (cost f64) (row f64) (out !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx= i m) out
+      (let ((val (unscale-z-lane (f64-vec-ref v i) (f64-vec-ref e i) delta cost row)))
+        (unscale-z-loop v e delta cost row (f64-vec-set out i val) (fx+ i 1) m))))
+
   ;; Removes both objective and row scales from a dual candidate.
   (def- original-z ((eq Equil) (v f64-vec)) -> f64-vec
-    (f64-vec-scale (f64-vec-mul (equil-e eq) v) (f64/ (equil-cost-unit eq) (equil-row-unit eq))))
+    (let ((m (f64-vec-len v)))
+      (unscale-z-loop v (equil-e eq) (equil-delta eq) (equil-cost-unit eq) (equil-row-unit eq) (f64-vec-make m 0.0) 0 m)))
 
   ;; Normalizes separation only when the sign and resulting vector are representable.
   (def- try-cert ((p ConeProblem) (x f64-vec) (z f64-vec) (tol f64) (it i64)) -> (r/Result ConeSolution str)
@@ -395,20 +479,32 @@
         ((r/Err e) (if (and (separates? x q qx) (l/f64-finite-p (f64/ -1.0 qx)))
                      (verify-ray p (f64-vec-scale x (f64/ -1.0 qx)) tol it) (r/Err e))))))
 
-  ;; Tests shifted/equilibrated coordinates before undoing the transform, so a translation cannot hide local error.
+  ;; Tests exact (0, 0, z) optimality on homogeneous b = 0 problems without introducing any absolute tolerance floor.
+  (def- try-zero-primal ((p ConeProblem) (eq Equil) (z f64-vec) (tol f64) (it i64)) -> (r/Result ConeSolution str)
+    (if (not (f64= (k/cone-norm-inf (coneproblem-b p)) 0.0))
+      (r/Err "cone: nonzero RHS")
+      (let* ((n (cone-fix (coneproblem-n p))) (m (cone-fix (coneproblem-m p)))
+             (zx (f64-vec-make n 0.0)) (zs (f64-vec-make m 0.0)))
+        (verify-opt p zx zs (original-z eq z) tol it))))
+
+  ;; Verifies original coordinates directly, and also checks shifted coordinates whenever centering moved the origin.
   (def- terminal-opt ((p ConeProblem) (eq Equil) (v Iterate) (tol f64) (it i64)) -> (r/Result ConeSolution str)
     (let* ((tau (iterate-tau v)) (data (equil-p eq)) (m (cone-fix (coneproblem-m p))))
       (if (not (f64> tau 1.0e-80)) (r/Err "cone: vanishing tau")
         (let* ((inv (f64/ 1.0 tau)) (x (f64-vec-scale (iterate-x v) inv))
                (sn (f64-vec-scale (iterate-s v) inv))
                (z (if (and (f64= (k/cone-norm-inf (coneproblem-p data)) 0.0) (f64= (k/cone-norm-inf (coneproblem-q data)) 0.0))
-                    (f64-vec-make m 0.0) (f64-vec-scale (iterate-z v) inv))))
-          (match (verify-opt data x sn z tol it)
-            ((r/Err e) (r/Err e))
+                    (f64-vec-make m 0.0) (f64-vec-scale (iterate-z v) inv)))
+               (shifted? (f64> (k/cone-norm-inf (equil-shift eq)) 0.0))
+               (pre (if shifted? (verify-opt data x sn z tol it) (r/Ok (make-conesolution 'optimal x sn z 0.0 0.0 0.0 0.0 it)))))
+          (match pre
+            ((r/Err e) (match (try-zero-primal p eq z tol it) ((r/Ok s) (r/Ok s)) ((r/Err _) (r/Err e))))
             ((r/Ok _)
-             (verify-opt p (f64-vec-add (original-x eq x) (equil-shift eq))
-               (unscale-slack sn (equil-e eq) (f64/ 1.0 (f64* (equil-gamma eq) (equil-row-unit eq)))
-                 (f64-vec-make m 0.0) 0 m) (original-z eq z) tol it)))))))
+             (match (verify-opt p (f64-vec-add (original-x eq x) (equil-shift eq))
+                      (unscale-slack sn (equil-e eq) (equil-gamma eq) (equil-row-unit eq)
+                        (f64-vec-make m 0.0) 0 m) (original-z eq z) tol it)
+               ((r/Ok s) (r/Ok s))
+               ((r/Err e) (match (try-zero-primal p eq z tol it) ((r/Ok s) (r/Ok s)) ((r/Err _) (r/Err e)))))))))))
 
   ;; Separates optimality from certificate recovery, preserving the original-coordinate verification gate.
   (def- terminal ((p ConeProblem) (eq Equil) (v Iterate) (tol f64) (it i64)) -> (r/Result ConeSolution str)
@@ -741,10 +837,13 @@
 
   ;; Scales a validated problem and starts the homogeneous solver with freshly initialized cone interiors.
   (def- solve-valid ((original ConeProblem) (n i64) (m i64) (iters i64) (tol f64)) -> (r/Result ConeSolution str)
-    (let* ((eq (scaled-problem original n m))
-           (p (equil-p eq)) (c (coneproblem-cones p))
-           (degree (f64 (fx+ 1 (fx+ (cone-fix (conespec-nonnegative c)) (len (conespec-soc c)))))))
-      (solve-loop original eq (initial p) tol 0 iters degree (cone-fix (conespec-zero c)))))
+    (if (and (f64= (k/cone-norm-inf (coneproblem-q original)) 0.0)
+             (not (f64> (cone-error (coneproblem-b original) (coneproblem-cones original) nil) 0.0)))
+      (verify-opt original (f64-vec-make n 0.0) (coneproblem-b original) (f64-vec-make m 0.0) tol 0)
+      (let* ((eq (scaled-problem original n m))
+             (p (equil-p eq)) (c (coneproblem-cones p))
+             (degree (f64 (fx+ 1 (fx+ (cone-fix (conespec-nonnegative c)) (len (conespec-soc c)))))))
+        (solve-loop original eq (initial p) tol 0 iters degree (cone-fix (conespec-zero c))))))
 
   ;; Solves a dense conic QP; numerical failure and exhausted work budgets return Err, never a false status.
   (def cone-solve ((p ConeProblem) (lim ConeLimits) (iters int) (tol f64)) -> (r/Result ConeSolution str)
