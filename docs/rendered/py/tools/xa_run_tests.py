@@ -2388,7 +2388,9 @@ def xrt_fmt_check_bench_files():
         "bench/cheb/alien_arm.aln",
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
-        "bench/ann/run.aln"
+        "bench/ann/run.aln",
+        "bench/ddg/alien_arm.aln",
+        "bench/ddg/run.aln"
     ]
 
 # Static test source paths checked by alien-fmt --check.
@@ -2558,6 +2560,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_geom3d_test.aln",
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
+        "tests/exp_ddg_test.aln",
+        "tests/exp_ddg_edge_test.aln",
+        "tests/exp_ddg_review_test.aln",
         "tests/exp_ann_test.aln",
         "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
@@ -2800,6 +2805,7 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), env_s, wd, None),
         xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ann"]), env_s, wd, None),
+        xrt_cmd_job("exp-ddg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ddg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), env_s, wd, None),
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None),

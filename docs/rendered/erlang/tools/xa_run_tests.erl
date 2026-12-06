@@ -2803,7 +2803,9 @@ xrt_fmt_check_bench_files() ->
         "bench/cheb/alien_arm.aln",
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
-        "bench/ann/run.aln"
+        "bench/ann/run.aln",
+        "bench/ddg/alien_arm.aln",
+        "bench/ddg/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -2973,6 +2975,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_geom3d_test.aln",
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
+        "tests/exp_ddg_test.aln",
+        "tests/exp_ddg_edge_test.aln",
+        "tests/exp_ddg_review_test.aln",
         "tests/exp_ann_test.aln",
         "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
@@ -3765,6 +3770,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-ann-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["ann"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-ddg-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["ddg"]),
             EnvS,
             Wd,
             nil
