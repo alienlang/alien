@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 89 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -429,14 +429,16 @@ pub fn xrt_cli_specs() -> Val {
     vec![
         vec!["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
         vec!["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"],
-        vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]
+        vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"],
+        vec!["fast", sym("flag"), None, None, "Run the default AlienWeb suite (web only)"],
+        vec!["full", sym("flag"), None, None, "Include long fuzz and DST suites (web only)"]
     ]
 }
 
 /// Format the concise usage string plus exp.cli option details.
 pub fn xrt_usage_text(prog: Val) -> Val {
     let p = (if (stringp(prog) && (prog.len() > 0)) { prog } else { "alien-runner" });
-    concat("usage: ", p, " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n", cli::format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
+    concat("usage: ", p, " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n", cli::format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
 }
 
 /// Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -703,15 +705,18 @@ pub fn xrt_cap16(n: Val) -> Val {
     }
 }
 
-/// Test whether cmd is one of the seven supported subcommands.
+/// Recognize a supported subcommand before probing the toolchain.
 pub fn xrt_valid_cmd_p(cmd: Val) -> Val {
     (
         (cmd == "deps") ||
         (
             (cmd == "test") ||
             (
-                (cmd == "examples") ||
-                ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest"))))
+                (cmd == "web") ||
+                (
+                    (cmd == "examples") ||
+                    ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest"))))
+                )
             )
         )
     )
@@ -3333,6 +3338,29 @@ pub fn xrt_cmd_test(cfg: Val, jobs: Val) -> Val {
     }
 }
 
+/// Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+// local
+// !caps: (!io !fs-ro !exec)
+fn xrt_cmd_web(cfg: Val, jobs: Val, opts: Val) -> Val {
+    let repo = cfg.get("repo");
+    let runner = sh::path_join(repo, "build/alien-run");
+    let script = "tests/web/run_web_tests.aln";
+    let args = append(
+        vec!["--lib-dir", "lib", script, "--jobs", xrt_cap16(jobs).to_string()],
+        (if al_truthy(&(opts.get("fast"))) { vec!["--fast"] } else { None }),
+        (if al_truthy(&(opts.get("full"))) { vec!["--full"] } else { None })
+    );
+    if (!(al_truthy(&(sh::file_p(runner))) && al_truthy(&(sh::exec_p(runner))))) {
+        print_err("[FAIL] web: build/alien-run not found or not executable");
+        1
+    } else {
+        let r = xrt_exec_in_repo(repo, cfg.get("need-cd"), vec![cons("PATH", cfg.get("script-path"))], cons(runner, args));
+        xrt_write_stdout(al_at(r, 1));
+        xrt_write_stderr(al_at(r, 2));
+        al_at(r, 0)
+    }
+}
+
 /// Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xrt_cmd_examples(cfg: Val, jobs: Val) -> Val {
@@ -3826,7 +3854,12 @@ pub fn xa_cli_main() -> Val {
                                 2
                             } else {
                                 let jobs = tail(jobs_res);
-                                if (cmd == "deps") {
+                                if (cmd == "web") {
+                                    xrt_cmd_web(cfg, jobs, opts)
+                                } else if (al_truthy(&(opts.get("fast"))) || al_truthy(&(opts.get("full")))) {
+                                    print_err("ERROR: --fast and --full are only supported by web");
+                                    2
+                                } else if (cmd == "deps") {
                                     xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
                                 } else if (cmd == "summary-selftest") {
                                     xrt_cmd_summary_selftest(cfg)

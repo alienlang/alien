@@ -2602,6 +2602,16 @@ xa_be_x64_rt_nhr_p(Callee) ->
                 (not (Callee =:= "rt_fatal_str")) andalso
                 (not (Callee =:= "rt_w1d_in_nursery")) andalso
                 (not (Callee =:= "rt_w1d_vec_writable")) andalso
+                (not (Callee =:= "rt_w1d_strbuf_writable")) andalso
+                (not (Callee =:= "rt_b_equal")) andalso
+                (not (Callee =:= "rt_equal_bool")) andalso
+                (not (Callee =:= "rt_b_map_get")) andalso
+                (not (Callee =:= "rt_b_map_has")) andalso
+                (not (Callee =:= "rt_b_map_get_raw")) andalso
+                (not (Callee =:= "rt_b_map_has_raw")) andalso
+                (not (Callee =:= "rt_b_map_get_sym_raw")) andalso
+                (not (Callee =:= "rt_b_map_has_sym_raw")) andalso
+                (not (Callee =:= "rt_map_get_str_range")) andalso
                 (not (Callee =:= "rt_b_fx_add")) andalso
                 (not (Callee =:= "rt_b_fx_sub")) andalso
                 (not (Callee =:= "rt_b_fx_mul")) andalso
@@ -2651,6 +2661,8 @@ xa_be_x64_nhr_inst_deps(Insts, I, N, Deps) ->
                                 (Op =:= "l.sys") orelse
                                 (Op =:= "l.store.wb") orelse
                                 (Op =:= "l.fp.get") orelse
+                                (Op =:= "l.arena.enter") orelse
+                                (Op =:= "l.arena.exit") orelse
                                 (Op =:= "l.hp.get") orelse
                                 (Op =:= "l.hp.set") orelse
                                 (Op =:= "l.hl.get") orelse

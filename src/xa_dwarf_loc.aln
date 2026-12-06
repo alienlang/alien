@@ -235,20 +235,44 @@
            (rs (if (and (fx>= (at p 1) 0) (fx< (at p 2) e)) (cons (list (at p 2) e (at p 1)) (at p 3)) (at p 3))))
       (xa-dwl-close (cdr ps) e (cons (reverse rs) acc)))))
 
-;; Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-(def xa-dwl-walk (s off fnlen i tm ps)
-  (if (or (fx>= i fnlen) (and (fx> i 0) (has tm i)))
+;; True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+;; that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+(def xa-dwl-call-stub-p (s off fnlen nxt pk tcnt)
+  (if (and (fx= (xa-dwc-pk-kind pk) 10) (equal (get tcnt nxt) 1))
+    (let ((ctgt (fx+ nxt (xa-dwc-pk-arg pk))))
+      (if (and (fx>= ctgt 0) (fx< ctgt fnlen) (equal (get tcnt ctgt) 1))
+        (let ((pk1 (xa-dwc-decode s (fx+ off ctgt) (fx+ off fnlen))))
+          (if (and (not (fx= pk1 0)) (fx= (xa-dwc-pk-kind pk1) 18))
+            (let* ((c2 (fx+ ctgt (xa-dwc-pk-len pk1)))
+                   (pk2 (xa-dwc-decode s (fx+ off c2) (fx+ off fnlen))))
+              (and (not (fx= pk2 0))
+                   (fx= (xa-dwc-pk-kind pk2) 9)
+                   (fx= (fx+ (fx+ c2 (xa-dwc-pk-len pk2)) (xa-dwc-pk-arg pk2)) nxt)))
+            nil))
+        nil))
+    nil))
+
+;; Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+;; `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+(def xa-dwl-walk (s off fnlen i tcnt skip-p ps)
+  (if (or (fx>= i fnlen) (and (not skip-p) (fx> i 0) (has tcnt i)))
     (xa-dwl-close ps i nil)
     (let ((pk (xa-dwc-decode s (fx+ off i) (fx+ off fnlen))))
       (if (fx= pk 0)
         (xa-dwl-close ps i nil)
         (let* ((nxt (fx+ i (xa-dwc-pk-len pk)))
-               (eff (xa-dwl-effect s (fx+ off i) (fx+ off nxt)))
+               (stub-p (xa-dwl-call-stub-p s off fnlen nxt pk tcnt))
+               (eff (if stub-p (list 3) (xa-dwl-effect s (fx+ off i) (fx+ off nxt))))
                (ps2 (xa-dwl-step-all ps eff i nxt nil)))
-          (if (fx= (car eff) 0) (xa-dwl-close ps2 nxt nil) (xa-dwl-walk s off fnlen nxt tm ps2)))))))
+          (if (fx= (car eff) 0) (xa-dwl-close ps2 nxt nil) (xa-dwl-walk s off fnlen nxt tcnt stub-p ps2)))))))
 
-;; Set (map) of the integers `xs`.
-(def xa-dwl-set (xs m) (if (null xs) m (xa-dwl-set (cdr xs) (put m (car xs) t))))
+;; Count occurrences of each internal branch target offset in `xs`.
+(def xa-dwl-target-counts (xs m)
+  (if (null xs)
+    m
+    (let* ((k (car xs))
+           (c (get m k)))
+      (xa-dwl-target-counts (cdr xs) (put m k (if (null c) 1 (fx+ c 1)))))))
 
 ;; Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
 ;; function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
@@ -256,8 +280,8 @@
   (let ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil nil)))
     (if (not (car dec))
       nil
-      (xa-dwl-walk s off fnlen 0 (xa-dwl-set (xa-dwc-fn-targets (reverse (cdr dec)) fnlen nil) (map))
-        (xa-dwl-init 0 n nil)))))
+      (xa-dwl-walk s off fnlen 0 (xa-dwl-target-counts (xa-dwc-fn-targets (reverse (cdr dec)) fnlen nil) (map))
+        nil (xa-dwl-init 0 n nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; `.debug_loc` and the parameter DIEs

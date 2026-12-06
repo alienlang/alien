@@ -2353,10 +2353,40 @@ pub fn xa_be_x64_rt_nhr_p(callee: Val) -> Val {
                                     (
                                         (!(callee == "rt_w1d_vec_writable")) &&
                                         (
-                                            (!(callee == "rt_b_fx_add")) &&
+                                            (!(callee == "rt_w1d_strbuf_writable")) &&
                                             (
-                                                (!(callee == "rt_b_fx_sub")) &&
-                                                ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                (!(callee == "rt_b_equal")) &&
+                                                (
+                                                    (!(callee == "rt_equal_bool")) &&
+                                                    (
+                                                        (!(callee == "rt_b_map_get")) &&
+                                                        (
+                                                            (!(callee == "rt_b_map_has")) &&
+                                                            (
+                                                                (!(callee == "rt_b_map_get_raw")) &&
+                                                                (
+                                                                    (!(callee == "rt_b_map_has_raw")) &&
+                                                                    (
+                                                                        (!(callee == "rt_b_map_get_sym_raw")) &&
+                                                                        (
+                                                                            (!(callee == "rt_b_map_has_sym_raw")) &&
+                                                                            (
+                                                                                (!(callee == "rt_map_get_str_range")) &&
+                                                                                (
+                                                                                    (!(callee == "rt_b_fx_add")) &&
+                                                                                    (
+                                                                                        (!(callee == "rt_b_fx_sub")) &&
+                                                                                        ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -2403,6 +2433,8 @@ fn xa_be_x64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
                 (op == "l.sys") ||
                 (op == "l.store.wb") ||
                 (op == "l.fp.get") ||
+                (op == "l.arena.enter") ||
+                (op == "l.arena.exit") ||
                 (op == "l.hp.get") ||
                 (op == "l.hp.set") ||
                 (op == "l.hl.get") ||

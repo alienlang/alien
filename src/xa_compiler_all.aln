@@ -80534,8 +80534,8 @@
       (attrs noguard)
    ))
 
-;; Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
-(def- xa-air-rt-w1s-rt-gc-run-piece-2 ()
+;; Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
+(def- xa-air-rt-w1s-rt-gc-run-piece-2 (acr-pool-p)
   (list
     (cons 'let*
       (cons '((tc i64 (tc-load base))
@@ -80551,52 +80551,74 @@
               (alt_s i64 (tc-load old-alt-start))
               (alt_e i64 (tc-load old-alt-end))
               (maj_req i64 (tc-load is-major)))
-        (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts)
+        (append (xa-air-rt-w1s-rt-gc-run-preamble-stmts acr-pool-p)
           (list
             (xa-air-rt-w1s-rt-gc-run-path-a-form)
             (xa-air-rt-w1s-rt-gc-run-path-b-form)
-            (xa-air-rt-w1s-rt-gc-run-path-c-form)))))))
+            (xa-air-rt-w1s-rt-gc-run-path-c-form acr-pool-p)))))))
+
+;; Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
+(def- xa-air-rt-w1s-rt-gc-run-init-old-stmt (acr-pool-p)
+  (if acr-pool-p
+    '(if (and (== os 0) (!= ns 0) (== maj_req 0))
+       (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
+                              (shl nsz 1)
+                              (if (u< nsz 65536) 65536 nsz)))
+              (m i64 (call "rt_acr_old_alloc" init_osz)))
+         (if (or (<= m 0) (u> m -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
+         (tc-store old-start m)
+         (tc-store old-bump m)
+         (tc-store old-end (+ m init_osz))
+         (store i64 (i64->ptr (+ tc 184)) 0 0)
+         (if (== (tc-load semi-size) 0)
+           (tc-store semi-size init_osz))
+         (set! os m)
+         (set! ob m)
+         (set! oe (+ m init_osz))))
+    '(if (and (== os 0) (!= ns 0) (== maj_req 0))
+       (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
+                              (shl nsz 1)
+                              (if (u< nsz 65536) 65536 nsz)))
+              (m i64 (sys mmap 0 init_osz 3 34 -1 0)))
+         (if (or (<= m 0) (u> m -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
+         (tc-store old-start m)
+         (tc-store old-bump m)
+         (tc-store old-end (+ m init_osz))
+         (if (== (tc-load semi-size) 0)
+           (tc-store semi-size init_osz))
+         (set! os m)
+         (set! ob m)
+         (set! oe (+ m init_osz))))))
 
 ;; Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
-(def- xa-air-rt-w1s-rt-gc-run-preamble-stmts ()
-  '(
-    (tc-store is-major 0)
-    (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
-      (progn
-        (call-void "rt_w1s_ring_leave" os oe)
-        (set! alt_s 0)
-        (set! alt_e 0)))
-    (if (== maj_req 0)
-      (progn
-        (if (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0)
-          (let ((sb_bytes i64 (load i64 (i64->ptr (+ tc 69704)) 0))
-                (sb_cnt i64 (load i64 (i64->ptr (+ tc 69712)) 0))
-                (sb_thresh i64 (if (u> nsz 16777216) nsz 16777216)))
-            (if (or (u>= sb_bytes sb_thresh) (u>= sb_cnt 128))
-              (set! maj_req 1))))
-        (let ((ftab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
-          (if (and (== maj_req 0) (!= ftab 0))
-            (let ((flen i64 (load i64 (i64->ptr ftab) 8))
-                  (fhd i64 (load i64 (i64->ptr ftab) 24)))
-              (if (or (and (>= flen 64) (>= flen (shl (shr fhd 32) 1)))
-                      (>= (and fhd 4294967295) 64))
-                (set! maj_req 1)))))))
-    (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n))
-    (if (and (== os 0) (!= ns 0) (== maj_req 0))
-      (let* ((init_osz i64 (if (and (!= (tc-load sandbox) 2) (u>= nsz 1048576))
-                             (shl nsz 1)
-                             (if (u< nsz 65536) 65536 nsz)))
-             (m i64 (sys mmap 0 init_osz 3 34 -1 0)))
-        (if (or (<= m 0) (u> m -4096))
-          (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))
-        (tc-store old-start m)
-        (tc-store old-bump m)
-        (tc-store old-end (+ m init_osz))
-        (if (== (tc-load semi-size) 0)
-          (tc-store semi-size init_osz))
-        (set! os m)
-        (set! ob m)
-        (set! oe (+ m init_osz))))))
+(def- xa-air-rt-w1s-rt-gc-run-preamble-stmts (acr-pool-p)
+  (append
+    '(
+      (tc-store is-major 0)
+      (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
+        (progn
+          (call-void "rt_w1s_ring_leave" os oe)
+          (set! alt_s 0)
+          (set! alt_e 0)))
+      (if (== maj_req 0)
+        (progn
+          (if (!= (load i64 (i64->ptr (+ tc 69648)) 0) 0)
+            (let ((sb_bytes i64 (load i64 (i64->ptr (+ tc 69704)) 0))
+                  (sb_cnt i64 (load i64 (i64->ptr (+ tc 69712)) 0))
+                  (sb_thresh i64 (if (u> nsz 16777216) nsz 16777216)))
+              (if (or (u>= sb_bytes sb_thresh) (u>= sb_cnt 128))
+                (set! maj_req 1))))
+          (let ((ftab i64 (load i64 (i64->ptr (+ tc 69720)) 0)))
+            (if (and (== maj_req 0) (!= ftab 0))
+              (let ((flen i64 (load i64 (i64->ptr ftab) 8))
+                    (fhd i64 (load i64 (i64->ptr ftab) 24)))
+                (if (or (and (>= flen 64) (>= flen (shl (shr fhd 32) 1)))
+                        (>= (and fhd 4294967295) 64))
+                  (set! maj_req 1)))))))
+      (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)))
+    (list (xa-air-rt-w1s-rt-gc-run-init-old-stmt acr-pool-p))))
 
 ;; Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
 (def- xa-air-rt-w1s-rt-gc-run-path-a-form ()
@@ -80677,8 +80699,38 @@
          (call-void "rt_w1s_sync_arenas" tc ns)
          (ret)))))
 
-;; Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space mmap); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
-(def- xa-air-rt-w1s-rt-gc-run-path-c-form ()
+;; Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-alloc (acr-pool-p)
+  (if acr-pool-p
+    '(if (== new_old 0)
+       (progn
+         (if (u<= new_sz 65536) (set! new_sz 65536)
+           (if (u<= new_sz 131072) (set! new_sz 131072)
+             (if (u<= new_sz 262144) (set! new_sz 262144)
+               (if (u<= new_sz 524288) (set! new_sz 524288)))))
+         (set! new_old (call "rt_acr_old_alloc" new_sz))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
+             (if (u< min_sz new_sz)
+               (progn
+                 (set! new_sz min_sz)
+                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))
+    '(if (== new_old 0)
+       (progn
+         (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
+             (if (u< min_sz new_sz)
+               (progn
+                 (set! new_sz min_sz)
+                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
+         (if (or (<= new_old 0) (u> new_old -4096))
+           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))))
+
+;; Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space allocation); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-form (acr-pool-p)
   (list 'let*
     '((old_used i64 (if (u>= ob os) (- ob os) 0))
       (extra_need i64 (if (> maj_req 1) maj_req 0))
@@ -80715,37 +80767,47 @@
            (progn
              (set! new_old rm)
              (set! ring_use 1)))))
-    '(if (== new_old 0)
-       (progn
-         (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
-         (if (or (<= new_old 0) (u> new_old -4096))
-           (let ((min_sz i64 (if (== (arch-id) 1) (and (+ need0 16383) -16384) (and (+ need0 4095) -4096))))
-             (if (u< min_sz new_sz)
-               (progn
-                 (set! new_sz min_sz)
-                 (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))))
-         (if (or (<= new_old 0) (u> new_old -4096))
-           (progn (tc-store is-major 0) (call-void "rt_gc_oom") (ret)))))
+    (xa-air-rt-w1s-rt-gc-run-path-c-alloc acr-pool-p)
     '(call-void "rt_w1s_thp_hint_heap" new_old new_sz)
-    (list 'progn (xa-air-rt-w1s-rt-gc-run-path-c-inner))))
+    (list 'progn (xa-air-rt-w1s-rt-gc-run-path-c-inner acr-pool-p))))
+
+;; Path C old-space release statement: stock unmaps os directly; ACR checks the VMA-split flag at TC+184 and recycles unsplit slabs via rt_acr_old_free.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-free-os (acr-pool-p)
+  (if acr-pool-p
+    '(if (== ring_keep 0)
+       (let ((os_split i64 (load i64 (i64->ptr (+ tc 184)) 0)))
+         (if (!= os_split 0)
+           (store i64 (i64->ptr (+ tc 184)) 0 0))
+         (if (and (!= os 0) (u> oe os))
+           (if (!= os_split 0)
+             (sys-void munmap os (- oe os))
+             (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os)))))))
+    '(if (and (!= os 0) (u> oe os) (== ring_keep 0))
+       (sys-void munmap os (- oe os)))))
+
+;; Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+(def- xa-air-rt-w1s-rt-gc-run-path-c-trim (acr-pool-p)
+  (if acr-pool-p
+    '(if (or (u> new_sz 524288) (u< new_sz 65536) (!= (and new_sz (- new_sz 1)) 0))
+       (call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz))
+    '(call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz)))
 
 ;; Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
-(def- xa-air-rt-w1s-rt-gc-run-path-c-inner ()
-  '(let* ((tmp_slot ptr (alloca 8))
+(def- xa-air-rt-w1s-rt-gc-run-path-c-inner (acr-pool-p)
+  `(let* ((tmp_slot ptr (alloca 8))
           (to_slot i64 (ptr->i64 tmp_slot))
           (nsz_cur i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0))
           (osz_cur i64 (if (and (!= os 0) (u> oe os)) (- oe os) 0)))
      (store i64 tmp_slot 0 new_old)
      (call-void "rt_w1s_gc_scan_all_roots" tc ns ne os oe to_slot 1 0)
-     (let* ((to_p0 i64 (load i64 tmp_slot 0))
+     (let* ((to_p0 i64 ,(if acr-pool-p '(load i64 (i64->ptr to_slot) 0) '(load i64 tmp_slot 0)))
             (final_to i64 (if (== (load i64 (i64->ptr (+ tc 69648)) 0) 0)
                             (call "rt_w1s_gc_scan_major_loop" new_old to_p0 ns nsz_cur os osz_cur)
                             (call "rt_w1s_gc_scan_major_loop_sbin" new_old to_p0 ns nsz_cur os osz_cur))))
        (call-void "rt_w1s_gc_sweep_syms_2gen" tc ns ne os oe 1)
        (call-void "rt_w1s_fut_weak_sweep" tc ns ne os oe 1)
        (call-void "rt_w1s_sbin_sweep" tc)
-       (if (and (!= os 0) (u> oe os) (== ring_keep 0))
-         (sys-void munmap os (- oe os)))
+       ,(xa-air-rt-w1s-rt-gc-run-path-c-free-os acr-pool-p)
        (tc-store old-start new_old)
        (tc-store old-end (+ new_old new_sz))
        (tc-store old-bump final_to)
@@ -80786,7 +80848,7 @@
            (call-void "rt_w1s_sync_arenas" tc ns)))
        (let ((ysz i64 (if (!= ns 0) (- ne ns) 0)))
          (if (== ring_use 0)
-           (call-void "rt_w1s_old_trim" new_old new_sz (- final_to new_old) extra_need ysz)
+           ,(xa-air-rt-w1s-rt-gc-run-path-c-trim acr-pool-p)
            (progn
              (tc-store old-end (+ new_old (call "rt_w1s_old_keep" new_sz (- final_to new_old) extra_need ysz)))
              (if (!= ring_keep 0)
@@ -80805,12 +80867,16 @@
                      (if (u< te (+ new_old 1073741824))
                        (sys-void munmap te (- (+ new_old 1073741824) te)))))))))))))
 
-;; Rebuilds the oversized `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
-(def- xa-air-rt-w1s-rt-gc-run-form ()
+;; Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
+(def xa-air-rt-w1s-rt-gc-run-form-for (acr-pool-p)
   (append
-    '(routine "rt_gc_run" () -> ())
+    (list 'routine (if acr-pool-p "rt_acr_gc_run" "rt_gc_run") nil '-> nil)
     (xa-air-rt-w1s-rt-gc-run-piece-1)
-    (xa-air-rt-w1s-rt-gc-run-piece-2)))
+    (xa-air-rt-w1s-rt-gc-run-piece-2 acr-pool-p)))
+
+;; Rebuilds the oversized stock `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
+(def- xa-air-rt-w1s-rt-gc-run-form ()
+  (xa-air-rt-w1s-rt-gc-run-form-for nil))
 
 ;; Piece 1 of the oversized `rt_w1s_parse_lisp_core` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-parse-lisp-core-form.
 (def- xa-air-rt-w1s-rt-w1s-parse-lisp-core-piece-1 ()
@@ -259476,20 +259542,44 @@ BF U2 ^ !BF0 xA8w
            (rs (if (and (fx>= (at p 1) 0) (fx< (at p 2) e)) (cons (list (at p 2) e (at p 1)) (at p 3)) (at p 3))))
       (xa-dwl-close (cdr ps) e (cons (reverse rs) acc)))))
 
-;; Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets).
-(def xa-dwl-walk (s off fnlen i tm ps)
-  (if (or (fx>= i fnlen) (and (fx> i 0) (has tm i)))
+;; True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+;; that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+(def xa-dwl-call-stub-p (s off fnlen nxt pk tcnt)
+  (if (and (fx= (xa-dwc-pk-kind pk) 10) (equal (get tcnt nxt) 1))
+    (let ((ctgt (fx+ nxt (xa-dwc-pk-arg pk))))
+      (if (and (fx>= ctgt 0) (fx< ctgt fnlen) (equal (get tcnt ctgt) 1))
+        (let ((pk1 (xa-dwc-decode s (fx+ off ctgt) (fx+ off fnlen))))
+          (if (and (not (fx= pk1 0)) (fx= (xa-dwc-pk-kind pk1) 18))
+            (let* ((c2 (fx+ ctgt (xa-dwc-pk-len pk1)))
+                   (pk2 (xa-dwc-decode s (fx+ off c2) (fx+ off fnlen))))
+              (and (not (fx= pk2 0))
+                   (fx= (xa-dwc-pk-kind pk2) 9)
+                   (fx= (fx+ (fx+ c2 (xa-dwc-pk-len pk2)) (xa-dwc-pk-arg pk2)) nxt)))
+            nil))
+        nil))
+    nil))
+
+;; Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+;; `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+(def xa-dwl-walk (s off fnlen i tcnt skip-p ps)
+  (if (or (fx>= i fnlen) (and (not skip-p) (fx> i 0) (has tcnt i)))
     (xa-dwl-close ps i nil)
     (let ((pk (xa-dwc-decode s (fx+ off i) (fx+ off fnlen))))
       (if (fx= pk 0)
         (xa-dwl-close ps i nil)
         (let* ((nxt (fx+ i (xa-dwc-pk-len pk)))
-               (eff (xa-dwl-effect s (fx+ off i) (fx+ off nxt)))
+               (stub-p (xa-dwl-call-stub-p s off fnlen nxt pk tcnt))
+               (eff (if stub-p (list 3) (xa-dwl-effect s (fx+ off i) (fx+ off nxt))))
                (ps2 (xa-dwl-step-all ps eff i nxt nil)))
-          (if (fx= (car eff) 0) (xa-dwl-close ps2 nxt nil) (xa-dwl-walk s off fnlen nxt tm ps2)))))))
+          (if (fx= (car eff) 0) (xa-dwl-close ps2 nxt nil) (xa-dwl-walk s off fnlen nxt tcnt stub-p ps2)))))))
 
-;; Set (map) of the integers `xs`.
-(def xa-dwl-set (xs m) (if (null xs) m (xa-dwl-set (cdr xs) (put m (car xs) t))))
+;; Count occurrences of each internal branch target offset in `xs`.
+(def xa-dwl-target-counts (xs m)
+  (if (null xs)
+    m
+    (let* ((k (car xs))
+           (c (get m k)))
+      (xa-dwl-target-counts (cdr xs) (put m k (if (null c) 1 (fx+ c 1)))))))
 
 ;; Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
 ;; function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
@@ -259497,8 +259587,8 @@ BF U2 ^ !BF0 xA8w
   (let ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil nil)))
     (if (not (car dec))
       nil
-      (xa-dwl-walk s off fnlen 0 (xa-dwl-set (xa-dwc-fn-targets (reverse (cdr dec)) fnlen nil) (map))
-        (xa-dwl-init 0 n nil)))))
+      (xa-dwl-walk s off fnlen 0 (xa-dwl-target-counts (xa-dwc-fn-targets (reverse (cdr dec)) fnlen nil) (map))
+        nil (xa-dwl-init 0 n nil)))))
 
 ;; ---------------------------------------------------------------------------
 ;; `.debug_loc` and the parameter DIEs
@@ -262432,7 +262522,8 @@ BF U2 ^ !BF0 xA8w
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
-;;; (head, count); the rest is free.
+;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K); actor TC+184 (inside the live
+;;; snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled); the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -262671,6 +262762,14 @@ BF U2 ^ !BF0 xA8w
     (label "acr_cap_lock") (quad-data 0)
     (label "acr_cap_free") (quad-data 0)
     (label "acr_cap_cnt") (quad-data 0)
+    ;; Byte-capped power-of-2 ACR old-gen slab pool (4 buckets: 64K, 128K, 256K, 512K; default cap 64 MiB).
+    (label "acr_old_pool_lock") (quad-data 0)
+    (label "acr_old_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_cap") (quad-data 0)
+    (label "acr_old_pool_bytes") (quad-data 0)
+    (label "acr_old_pool_hits") (quad-data 0)
+    (label "acr_old_pool_misses") (quad-data 0)
     ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
     (label "acr_vdso_clock_fn") (quad-data 0)
     (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
@@ -262716,6 +262815,8 @@ BF U2 ^ !BF0 xA8w
     "acr_conn_fl_lock" "acr_conn_fl_head"
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+    "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -262868,6 +262969,7 @@ BF U2 ^ !BF0 xA8w
     (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
     (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
+    (data "acr_d_env_old_pool_cap" "raw" "ALIEN_ACR_OLD_POOL_CAP=")
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
@@ -263282,7 +263384,9 @@ BF U2 ^ !BF0 xA8w
               (if (>= sp 4096)
                 (progn
                   (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
-                    (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1))
+                    (progn
+                      (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1)
+                      (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
                   (xchg i64 (i64->ptr act) 120 1)
                   (if (> dl_ns 0)
                     (let* ((rem i64 (- dl_ns now))
@@ -263796,7 +263900,10 @@ BF U2 ^ !BF0 xA8w
                   (memcpy (i64->ptr pg) (i64->ptr a) len)
                   ;; Drop the consumed lanes' whole pages, as after a DONTUNMAP move, so RSS stays flat; never a page
                   ;; shared with the head/tail bytes copied below or with a neighbor object (rt_acr_madvise_inward).
-                  (call-void "rt_acr_madvise_inward" a b)))
+                  (call-void "rt_acr_madvise_inward" a b))
+                ;; MREMAP_DONTUNMAP split the source VMA; if it was this actor's old-gen, never recycle it to the pool.
+                (if (and (!= os 0) (u>= obj os) (u<= (+ obj totb) (tc-load old-bump)))
+                  (store i64 (i64->ptr (+ (tc-load base) 184)) 0 1)))
               (memcpy (i64->ptr (+ tok 64)) (i64->ptr obj) h)
               (memcpy (i64->ptr (+ (+ tok 64) h)) (i64->ptr b) tl)
               ;; The consumed sender object reads as an empty vector; the rest is a skippable pointer-free filler.
@@ -263957,13 +264064,16 @@ BF U2 ^ !BF0 xA8w
                                -22
                                (call "rt_acr_sys_mremap" pg len len 3 dst)))))
               (if (== rc dst)
-                (store i64 (i64->ptr m) 24 0)
+                (progn
+                  (store i64 (i64->ptr (+ tc 184)) 0 1)
+                  (store i64 (i64->ptr m) 24 0))
                 (progn
                   ;; EINVAL, EPERM, ENOSYS and EACCES fail before MREMAP_FIXED unmaps dst, so dst is still mapped
                   ;; and the copy fallback succeeds directly; other failures may leave a hole at dst.
                   (if (and (!= rc -22) (!= rc -1) (!= rc -38) (!= rc -13))
                     ;; MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
                     (let ((rr i64 (sys mmap dst len 3 1048610 -1 0)))
+                      (store i64 (i64->ptr (+ tc 184)) 0 1)
                       (if (!= rr dst)
                         (progn
                           (if (and (> rr 0) (u<= rr -4096)) (sys-void munmap rr len))
@@ -264311,9 +264421,10 @@ BF U2 ^ !BF0 xA8w
       (xa-acr-rt-core-routines)
       (xa-acr-rt-sched-routines)
       (xa-acr-rt-abi-routines)
-      (xa-acr-links-routines))))
+      (xa-acr-links-routines)
+      (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
 
-;; Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (list
     (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
@@ -264325,6 +264436,13 @@ BF U2 ^ !BF0 xA8w
     (list "rt_acr_cap_copy_one_small"
       (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
+    (list "rt_acr_old_bucket" (list "i64") (list "i64"))
+    (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_alloc" (list "i64") (list "i64"))
+    (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_old_pool_drain" nil nil)
+    (list "rt_acr_gc_run" nil nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
     (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))
@@ -264852,6 +264970,7 @@ BF U2 ^ !BF0 xA8w
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0) 0)
         (progn
           (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl -1)
+          (call-void "rt_acr_old_pool_trim_idle" w wseq_s dl -1)
           (ret)))
       (let* ((ssz i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
@@ -264957,8 +265076,9 @@ BF U2 ^ !BF0 xA8w
                       (set! tail (load i64 (i64->ptr (+ tail 122952)) 0)))
                     (store i64 (i64->ptr (+ tail 122952)) 0 tb))))
               (call-void "rt_spin_unlock" tlk))))
-        ;; 4. Trim excess idle nodes from the ACR message-node pool down to the 1 MiB warm floor.
-        (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl epfd)))))
+        ;; 4. Trim excess idle nodes from the ACR message-node pool (1 MiB warm floor) and old-gen slab pool (4 MiB global floor).
+        (call-void "rt_acr_msg_pool_trim_idle" w wseq_s dl epfd)
+        (call-void "rt_acr_old_pool_trim_idle" w wseq_s dl epfd)))))
 
 ;; Emit batch and TC acquisition plus cold-page advice.
 (def- xa-acr-rt-core-tc-pool-get ()
@@ -265114,20 +265234,24 @@ BF U2 ^ !BF0 xA8w
         (ret tc)))
 
     ;; Count every TC checked out of the pool and preserve its demand-zero freshness flag.
+    ;; Clears any pooled-TC cold-batch marker (+122992) on reused TCs before handing them to an actor.
     (routine "rt_acr_tc_alloc_ex" () -> (i64 i64)
       (attrs noguard)
       (let-mv ((tc i64) (fresh i64)) (call "rt_acr_tc_get_ex")
         (if (!= tc 0)
-          (let ((mslot i64 (call "rt_acr_mag_slot" 124088)))
-            (if (and (!= mslot 0) (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 64))
-              (let* ((dp ptr (i64->ptr (+ mslot 24)))
-                     (d i64 (+ (load i64 dp 0) 1)))
-                (if (>= d 16)
-                  (progn
-                    (store i64 dp 0 0)
-                    (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
-                  (store i64 dp 0 d)))
-              (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 1))))
+          (progn
+            (if (== fresh 0)
+              (store i64 (i64->ptr (+ tc 122992)) 0 0))
+            (let ((mslot i64 (call "rt_acr_mag_slot" 124088)))
+              (if (and (!= mslot 0) (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 64))
+                (let* ((dp ptr (i64->ptr (+ mslot 24)))
+                       (d i64 (+ (load i64 dp 0) 1)))
+                  (if (>= d 16)
+                    (progn
+                      (store i64 dp 0 0)
+                      (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 d))
+                    (store i64 dp 0 d)))
+                (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 1)))))
         (ret tc fresh)))
 
     ;; Count every TC checked out of the pool, including reuse from a magazine or global batch.
@@ -265155,7 +265279,8 @@ BF U2 ^ !BF0 xA8w
         (ret (if (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
                      (!= (load i64 tp 400) 0) (!= (load i64 tp 65472) 0) (!= (load i64 tp 65496) 0)
                      (!= (load i64 tp 69632) 0) (!= (load i64 tp 70040) 0)
-                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0) (!= (load i64 tp 122984) 0)) 0 1))))
+                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0)
+                     (!= (load i64 tp 122984) 0)) 0 1))))
 
     ;; Save or restore the five live TC ranges (same as rt_acr_clear_tc, except the base word).
     ;; HP/HL and stack roots remain on the suspended actor's stack; pointed-to heap mappings do not move.
@@ -265603,16 +265728,21 @@ BF U2 ^ !BF0 xA8w
         (if (== (and (load i64 (i64->ptr (+ s (shl (shr idx 6) 3))) 0) (shl 1 (and idx 63))) 0) (ret 0))
         (ret (load i64 (i64->ptr q) 0))))
 
-    ;; Release what a stack-detached actor that can never run again still owns: its old generation (TC+40/+48 in the
-    ;; sparse snapshot, bits 18/19; rt_acr_park_evac admitted no grown nursery, remset, old-alt, futures or shared
-    ;; binaries) and its compact block.
+    ;; Release what a stack-detached actor that can never run again still owns: its old generation (TC+40/+48/+56/+184
+    ;; in the sparse snapshot, bits 18/19/20/36; rt_acr_park_evac admitted no grown nursery, remset, old-alt, futures
+    ;; or shared binaries) and its compact block.
     (routine "rt_acr_stk_drop" ((act i64)) -> ()
       (attrs noguard)
       (let* ((blk i64 (load i64 (i64->ptr act) 248))
              (sn i64 (+ blk (load i64 (i64->ptr blk) 48)))
              (os i64 (call "rt_acr_snap_word" sn 18))
-             (oe i64 (call "rt_acr_snap_word" sn 19)))
-        (if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os)))
+             (oe i64 (call "rt_acr_snap_word" sn 19))
+             (ob i64 (call "rt_acr_snap_word" sn 20))
+             (os_split i64 (call "rt_acr_snap_word" sn 36)))
+        (if (and (!= os 0) (u> oe os))
+          (if (!= os_split 0)
+            (sys-void munmap os (- oe os))
+            (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os)))))
         (store i64 (i64->ptr act) 248 0)
         (call-void "rt_acr_cblk_free" blk)))
 
@@ -266682,6 +266812,9 @@ BF U2 ^ !BF0 xA8w
               (let* ((mdef i64 (if (== (arch-id) 1) 1024 4096))
                      (mcap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_msg_pool_cap")) 23 mdef 0 65536)))
                 (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ mcap 1))))
+            (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0) 0)
+              (let ((ocap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824)))
+                (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ ocap 1))))
             (ret act)))))
 
     ;; Return current AcrActor* (TC+122888 for green actors, lazy main descriptor for native main).
@@ -266944,6 +267077,213 @@ BF U2 ^ !BF0 xA8w
                   (tailcall "rt_w2p_copy_capture" clo dst_tc)))
               (ret (i64->val ncw) blk (load i64 (i64->ptr bump_slot) 0) end_lim))))))))
 
+;; Emit byte-capped power-of-2 ACR old-gen slab pool allocation and release (buckets: 64K, 128K, 256K, 512K).
+(def- xa-acr-rt-core-old-pool ()
+  '(
+    ;; Map exact power-of-2 old-gen slab sizes {64K, 128K, 256K, 512K} to bucket index 0..3, else -1.
+    (routine "rt_acr_old_bucket" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (if (== sz 65536) (ret 0))
+      (if (== sz 131072) (ret 1))
+      (if (== sz 262144) (ret 2))
+      (if (== sz 524288) (ret 3))
+      (ret -1))
+
+    ;; Atomically reserve sz bytes in acr_old_pool_bytes without exceeding cap; returns 1 on success, 0 if full.
+    (routine "rt_acr_old_pool_reserve" ((sz i64) (cap i64)) -> (i64)
+      (attrs noguard)
+      (let ((bp ptr (i64->ptr (sym-addr "acr_old_pool_bytes"))))
+        (while (== 1 1)
+          (let ((cur i64 (load-acq i64 bp 0)))
+            (if (or (< cur 0) (u> (+ cur sz) cap)) (ret 0))
+            (let-mv ((_old i64) (ok b1)) (cas i64 bp 0 cur (+ cur sz))
+              (if ok (ret 1)))))))
+
+    ;; Allocate a zero-filled old-gen slab of sz bytes from the worker magazine or global bucket pool, else mmap.
+    (routine "rt_acr_old_alloc" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let* ((b i64 (call "rt_acr_old_bucket" sz))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+        (if (and (>= b 0) (> cap 0))
+          (progn
+            (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4)))))
+              (if (!= mslot 0)
+                (let ((hd i64 (load i64 (i64->ptr mslot) 0)))
+                  (if (!= hd 0)
+                    (progn
+                      (store i64 (i64->ptr mslot) 0 (load i64 (i64->ptr hd) 0))
+                      (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                      (store i64 (i64->ptr hd) 0 0)
+                      (xadd i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 (- 0 sz))
+                      (xadd i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 1)
+                      (ret hd))))))
+            (let* ((lk i64 (sym-addr "acr_old_pool_lock"))
+                   (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                   (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3))))
+              (if (!= (load-acq i64 (i64->ptr fp) 0) 0)
+                (progn
+                  (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                    (call-void "rt_spin_lock" lk))
+                  (let ((hd i64 (load i64 (i64->ptr fp) 0)))
+                    (if (!= hd 0)
+                      (progn
+                        (store i64 (i64->ptr fp) 0 (load i64 (i64->ptr hd) 0))
+                        (store i64 (i64->ptr cp) 0 (- (load i64 (i64->ptr cp) 0) 1))
+                        (store-rel i64 (i64->ptr lk) 0 0)
+                        (store i64 (i64->ptr hd) 0 0)
+                        (xadd i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 (- 0 sz))
+                        (xadd i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 1)
+                        (ret hd))))
+                  (store-rel i64 (i64->ptr lk) 0 0))))
+            (xadd i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 1)))
+        (ret (sys mmap 0 sz 3 34 -1 0))))
+
+    ;; Return a clean (non-ring, non-VMA-split) old-gen slab to the pool, delegating pgz capture blocks to cap_release.
+    ;; Zeroes only the used prefix [p, p + used) rounded up to 8 B (or full sz when used < 0 or > sz) so untouched
+    ;; demand-zero tail pages stay unfaulted.
+    (routine "rt_acr_old_free" ((p i64) (sz i64) (used i64)) -> ()
+      (attrs noguard)
+      (if (or (== p 0) (<= sz 0)) (ret))
+      (if (== sz (call "rt_acr_cap_pgz"))
+        (tailcall "rt_acr_cap_release" p sz))
+      (let* ((b i64 (call "rt_acr_old_bucket" sz))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864))))
+        (if (and (>= b 0) (> cap 0))
+          (if (!= (call "rt_acr_old_pool_reserve" sz cap) 0)
+            (progn
+              (let ((zlen i64 (if (or (< used 0) (u> used sz)) sz (and (+ used 7) -8))))
+                (if (u> zlen sz) (set! zlen sz))
+                (if (> zlen 0)
+                  (memset (i64->ptr p) (trunc i8 0) zlen)))
+              (let ((mslot i64 (call "rt_acr_mag_slot" (+ 127536 (shl b 4))))
+                    (wcap i64 (shr 8 b)))
+                (if (!= mslot 0)
+                  (let ((cnt i64 (load i64 (i64->ptr mslot) 8)))
+                    (if (< cnt wcap)
+                      (progn
+                        (store i64 (i64->ptr p) 0 (load i64 (i64->ptr mslot) 0))
+                        (store i64 (i64->ptr mslot) 0 p)
+                        (store i64 (i64->ptr mslot) 8 (+ cnt 1))
+                        (ret))))))
+              (let* ((lk i64 (sym-addr "acr_old_pool_lock"))
+                     (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                     (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3))))
+                (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                  (call-void "rt_spin_lock" lk))
+                (store i64 (i64->ptr p) 0 (load i64 (i64->ptr fp) 0))
+                (store i64 (i64->ptr fp) 0 p)
+                (store i64 (i64->ptr cp) 0 (+ (load i64 (i64->ptr cp) 0) 1))
+                (store-rel i64 (i64->ptr lk) 0 0)
+                (ret))))))
+      (sys-void munmap p sz)
+      (ret))))
+
+;; Emit ACR old-gen slab pool idle trimmer and no-TC shutdown drain (for --acr --lib 0-byte teardown).
+(def- xa-acr-rt-core-old-pool-maint ()
+  '(
+    ;; Trim excess idle slabs from acr_old_pool_free down to a 4 MiB global warm floor (1 MiB when cap < 4 MiB, 0 under
+    ;; low cap), evicting largest buckets first while yielding to worker wakes, timers, or ready epoll events.
+    (routine "rt_acr_old_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
+      (attrs noguard)
+      (let* ((pcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_pool_cap")) 0))
+             (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (< raw_cap 0) 0 67108864)))
+             (keep_b i64 (if (<= pcap 16) 0 (if (<= cap 1048576) 0 (if (< cap 4194304) 1048576 4194304))))
+             (ba i64 (sym-addr "acr_old_pool_bytes"))
+             (lk i64 (sym-addr "acr_old_pool_lock"))
+             (done i64 0))
+        (if (and (!= w 0) (== keep_b 0))
+          (let ((b i64 0))
+            (while (< b 4)
+              (let ((mslot i64 (+ (load i64 (i64->ptr w) 48) (+ 127536 (shl b 4))))
+                    (sz i64 (shl 65536 b)))
+                (while (and (!= (load i64 (i64->ptr mslot) 0) 0)
+                            (== (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+                  (let* ((hd i64 (load i64 (i64->ptr mslot) 0))
+                         (nx i64 (load i64 (i64->ptr hd) 0)))
+                    (store i64 (i64->ptr mslot) 0 nx)
+                    (store i64 (i64->ptr mslot) 8 (- (load i64 (i64->ptr mslot) 8) 1))
+                    (xadd i64 (i64->ptr ba) 0 (- 0 sz))
+                    (sys-void munmap hd sz))))
+              (set! b (+ b 1)))))
+        (while (> (load-acq i64 (i64->ptr ba) 0) keep_b)
+          (if (and (== w 0) (>= done 16)) (ret))
+          (if (and (!= w 0) (!= (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
+            (ret))
+          (let ((b i64 3)
+                (popped i64 0))
+            (while (>= b 0)
+              (let* ((sz i64 (shl 65536 b))
+                     (fp i64 (+ (sym-addr "acr_old_pool_free") (shl b 3)))
+                     (cp i64 (+ (sym-addr "acr_old_pool_cnt") (shl b 3)))
+                     (batch i64 0)
+                     (n i64 0))
+                (if (!= (load-acq i64 (i64->ptr fp) 0) 0)
+                  (progn
+                    (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                      (call-void "rt_spin_lock" lk))
+                    (let ((cur_b i64 (load-acq i64 (i64->ptr ba) 0))
+                          (cur i64 (load i64 (i64->ptr fp) 0))
+                          (cnt i64 (load i64 (i64->ptr cp) 0)))
+                      (if (or (== w 0) (== (load-acq i64 (i64->ptr w) 32) wseq_s))
+                        (while (and (> cur_b keep_b) (!= cur 0) (< n 4))
+                          (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                            (store i64 (i64->ptr cur) 0 batch)
+                            (set! batch cur)
+                            (set! cur nx)
+                            (set! cnt (- cnt 1))
+                            (set! cur_b (- cur_b sz))
+                            (set! n (+ n 1)))))
+                      (store i64 (i64->ptr fp) 0 cur)
+                      (store i64 (i64->ptr cp) 0 cnt))
+                    (store-rel i64 (i64->ptr lk) 0 0)
+                    (if (> n 0)
+                      (progn
+                        (xadd i64 (i64->ptr ba) 0 (- 0 (* n sz)))
+                        (set! done (+ done n))
+                        (set! popped (+ popped n))
+                        (while (!= batch 0)
+                          (let ((nx i64 (load i64 (i64->ptr batch) 0)))
+                            (sys-void munmap batch sz)
+                            (set! batch nx))))))))
+              (set! b (- b 1)))
+            (if (== popped 0) (ret))))))
+
+    ;; Drain every global bucket of acr_old_pool_free on --acr --lib shutdown and reset all pool counters. No-TC.
+    (routine "rt_acr_old_pool_drain" () -> ()
+      (attrs noguard no-tc)
+      (let* ((lp i64 (sym-addr "acr_old_pool_lock"))
+             (fbase i64 (sym-addr "acr_old_pool_free"))
+             (cbase i64 (sym-addr "acr_old_pool_cnt"))
+             (hds i64 (ptr->i64 (alloca 32)))
+             (b i64 0))
+        (while (!= (xchg i64 (i64->ptr lp) 0 1) 0)
+          (while (!= (load-acq i64 (i64->ptr lp) 0) 0)
+            (spin-hint)))
+        (while (< b 4)
+          (storex i64 (i64->ptr hds) b 8 0 (load i64 (i64->ptr (+ fbase (shl b 3))) 0))
+          (store i64 (i64->ptr (+ fbase (shl b 3))) 0 0)
+          (store i64 (i64->ptr (+ cbase (shl b 3))) 0 0)
+          (set! b (+ b 1)))
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_bytes")) 0 0)
+        ;; Mark pool disabled (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 -1)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_hits")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_misses")) 0 0)
+        (store-rel i64 (i64->ptr lp) 0 0)
+        (set! b 0)
+        (while (< b 4)
+          (let ((cur i64 (loadx i64 (i64->ptr hds) b 8 0))
+                (sz i64 (shl 65536 b)))
+            (while (!= cur 0)
+              (let ((nx i64 (load i64 (i64->ptr cur) 0)))
+                (call-void "rt_pal_munmap_raw" cur sz)
+                (set! cur nx))))
+          (set! b (+ b 1)))
+        (ret)))))
+
 ;; Return Alien-S v2 routines for env config parsing, the refcounted descriptor pool,
 ;; 65536-bucket actor hash table, runqueue helpers, and lazy main actor setup.
 (def xa-acr-rt-core-routines ()
@@ -266956,6 +267296,8 @@ BF U2 ^ !BF0 xA8w
     ,@(xa-acr-rt-core-tc-pool-state)
     ,@(xa-acr-rt-core-cap-pool)
     ,@(xa-acr-rt-core-cap-copy)
+    ,@(xa-acr-rt-core-old-pool)
+    ,@(xa-acr-rt-core-old-pool-maint)
     ,@(xa-acr-rt-core-compact-blocks)
     ,@(xa-acr-rt-core-msg-pool)
     ,@(xa-acr-rt-core-msg-pool-maint)
@@ -267042,6 +267384,7 @@ BF U2 ^ !BF0 xA8w
         (store i64 (i64->ptr (+ tc 122960)) 0 0)
         (store i64 (i64->ptr (+ tc 122968)) 0 0)
         (store i64 (i64->ptr (+ tc 122976)) 0 0)
+        (store i64 (i64->ptr (+ tc 184)) 0 0)
         (ret (call "rt_acr_ctx_init_frame" top (sym-addr "rt_acr_actor_entry") ns (+ ns nsz)))))))
 
 ;; Build locked mailbox admission, inline publication, and enqueue forms.
@@ -267634,12 +267977,19 @@ BF U2 ^ !BF0 xA8w
       (let ((tc i64 (load i64 (i64->ptr act) 32)))
         (if (!= tc 0)
           (let ((os i64 (load i64 (i64->ptr tc) 40))
-                (oe i64 (load i64 (i64->ptr tc) 48)))
+                (oe i64 (load i64 (i64->ptr tc) 48))
+                (ob i64 (load i64 (i64->ptr tc) 56)))
             (call-void "rt_w2p_sbin_release_all_tc" tc 1)
             (call-void "rt_w1s_fut_weak_release_all" tc 0)
             (call-void "rt_w2p_fut_drain_dead" tc)
             (call-void "rt_w1s_fut_weak_unmap_tab" tc)
-            (if (and (!= os 0) (u> oe os)) (call-void "rt_acr_cap_release" os (- oe os)))
+            (let ((os_split i64 (load i64 (i64->ptr (+ tc 184)) 0)))
+              (if (!= os_split 0)
+                (store i64 (i64->ptr (+ tc 184)) 0 0))
+              (if (and (!= os 0) (u> oe os))
+                (if (!= os_split 0)
+                  (sys-void munmap os (- oe os))
+                  (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os))))))
             (store i64 (i64->ptr tc) 40 0)
             (store i64 (i64->ptr tc) 48 0)
             (store i64 (i64->ptr tc) 56 0)))
@@ -268499,6 +268849,8 @@ BF U2 ^ !BF0 xA8w
                ;; Page-size-aware ACR message-node pool cap: default 16 MiB (4,096 x 4 KiB x64, 1,024 x 16 KiB AArch64).
                (msg_cap_def i64 (if (== (arch-id) 1) 1024 4096))
                (msg_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_msg_pool_cap")) 23 msg_cap_def 0 65536))
+               ;; Byte-capped ACR old-gen slab pool cap: default 64 MiB (0 disables pooling).
+               (old_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
@@ -268516,6 +268868,7 @@ BF U2 ^ !BF0 xA8w
           (store-rel i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0 nur_bytes)
           (store-rel i64 (i64->ptr (sym-addr "acr_tc_cache")) 0 tc_cache)
           (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ msg_cap 1))
+          (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ old_cap 1))
           (store-rel i64 (i64->ptr (sym-addr "acr_pool_cap")) 0 pool_cap)
           (store-rel i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0 steal_en)
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
@@ -268543,8 +268896,14 @@ BF U2 ^ !BF0 xA8w
               (rb i64 (tc-load remset-buf))
               (rc i64 (tc-load remset-cap))
               (ns i64 (tc-load nursery-start)))
-          (if (and (!= os 0) (u> oe os))
-            (call-void "rt_acr_cap_release" os (- oe os)))
+          (let ((os_split i64 (load i64 (i64->ptr (+ tc 184)) 0)))
+            (if (!= os_split 0)
+              (store i64 (i64->ptr (+ tc 184)) 0 0))
+            (if (and (!= os 0) (u> oe os))
+              (if (!= os_split 0)
+                (sys-void munmap os (- oe os))
+                ;; Error/catch unwind: pass used = -1 to zero the full slab conservatively (e.g. aborted arena evac).
+                (call-void "rt_acr_old_free" os (- oe os) -1))))
           (tc-store old-start 0)
           (tc-store old-end 0)
           (tc-store old-bump 0)
@@ -268744,6 +269103,7 @@ BF U2 ^ !BF0 xA8w
                 (nsz i64 (tc-load nursery-size))
                 (os i64 (tc-load old-start))
                 (oe i64 (tc-load old-end))
+                (ob i64 (tc-load old-bump))
                 (alt_s i64 (tc-load old-alt-start))
                 (alt_e i64 (tc-load old-alt-end))
                 (rb i64 (tc-load remset-buf))
@@ -268781,7 +269141,13 @@ BF U2 ^ !BF0 xA8w
                 (progn
                   (store i64 (i64->ptr (+ tc1 122976)) 0 0)
                   (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3))))))
-            (if (and (!= os 0) (u> oe os)) (call-void "rt_acr_cap_release" os (- oe os)))
+            (let ((os_split i64 (load i64 (i64->ptr (+ tc1 184)) 0)))
+              (if (!= os_split 0)
+                (store i64 (i64->ptr (+ tc1 184)) 0 0))
+              (if (and (!= os 0) (u> oe os))
+                (if (!= os_split 0)
+                  (sys-void munmap os (- oe os))
+                  (call-void "rt_acr_old_free" os (- oe os) (if (u>= ob os) (- ob os) (- oe os))))))
             (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
               (sys-void munmap alt_s (- alt_e alt_s))))
           (if (and (== is_err 0) (== (load-acq i64 (i64->ptr act) 192) 2))
@@ -283253,33 +283619,145 @@ BF U2 ^ !BF0 xA8w
          nil)))
     (t nil)))
 
+;; Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
+(def xa-acr-inline-dec-bytes-gs ()
+  (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 1))))
+
+;; Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1.
+(def xa-acr-inline-dec-bytes-r15 ()
+  (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1))))
+
+;; Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname.
+(def- xa-acr-fn-poll-tag (ir fname)
+  (if (and (pairp ir) (pairp (car ir))
+           (or (equal (car (car ir)) 0) (eq (car (car ir)) 'lbl))
+           (pairp (cdr (car ir))) (stringp (nth 1 (car ir))))
+    (nth 1 (car ir))
+    fname))
+
+;; Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+;; fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+(def- xa-acr-inline-poll-x64-loop (xs tag dec-b idx acc stubs orig)
+  (if (null xs)
+    (if (null stubs) orig (xa-append-fast (reverse acc) (reverse stubs)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 9) (pairp (cdr ins)) (equal (nth 1 ins) "rt_acr_poll"))
+        (let* ((sfx (cat tag (cat "_" (str idx))))
+               (cold-lbl (cat ".Lacr_p_" sfx))
+               (res-lbl (cat ".Lacr_pr_" sfx))
+               (acc1 (cons (list 0 res-lbl) (cons (list 5 "le" cold-lbl) (cons (list 48 dec-b) acc))))
+               (st1 (cons (list 7 res-lbl) (cons (list 9 "rt_acr_poll_slow") (cons (list 0 cold-lbl) stubs)))))
+          (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b (fx+ idx 1) acc1 st1 orig))
+        (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b idx (cons ins acc) stubs orig)))))
+
+;; Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy).
+(def xa-acr-inline-poll-x64 (ir fname r15-p)
+  (xa-acr-inline-poll-x64-loop ir (xa-acr-fn-poll-tag ir fname)
+    (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)) 0 nil nil ir))
+
+;; Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+;; using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+(def- xa-acr-inline-poll-a64-loop (xs tag idx acc stubs orig)
+  (if (null xs)
+    (if (null stubs) orig (xa-append-fast (reverse acc) (reverse stubs)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (eq (car ins) 'bl) (pairp (cdr ins)) (equal (nth 1 ins) "rt_acr_poll"))
+        (let* ((sfx (cat tag (cat "_" (str idx))))
+               (cold-lbl (cat ".Lacr_p_" sfx))
+               (res-lbl (cat ".Lacr_pr_" sfx))
+               (acc1 (cons (list 'lbl res-lbl)
+                       (cons (list 'bcond "le" cold-lbl)
+                         (cons (list 'str-x 17 16 0)
+                           (cons (list 'subs-i 17 17 1)
+                             (cons (list 'ldr-x 17 16 0)
+                               (cons (list 'add-i12 16 28 30) acc)))))))
+               (st1 (cons (list 'b res-lbl) (cons (list 'bl "rt_acr_poll_slow") (cons (list 'lbl cold-lbl) stubs)))))
+          (xa-acr-inline-poll-a64-loop (cdr xs) tag (fx+ idx 1) acc1 st1 orig))
+        (xa-acr-inline-poll-a64-loop (cdr xs) tag idx (cons ins acc) stubs orig)))))
+
+;; Inline preemption fast paths in compiled AArch64 user function IR.
+(def xa-acr-inline-poll-a64 (ir fname)
+  (xa-acr-inline-poll-a64-loop ir (xa-acr-fn-poll-tag ir fname) 0 nil nil ir))
+
+;; True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence.
+(def- xa-acr-cfg-inline-dec-p (ins dec-b)
+  (and (pairp ins) (fx= (car ins) 48) (pairp (cdr ins)) (stringp (nth 1 ins))
+       (equal (nth 1 ins) dec-b)))
+
+;; Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+;; Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+(def- xa-acr-cfg-scan-cold-stubs (xs addr-refs cm)
+  (if (null xs)
+    cm
+    (let* ((ins (car xs))
+           (rest (cdr xs)))
+      (if (and (pairp ins) (fx= (car ins) 0) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((xa-sb-has-p lbl cm)
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))
+            ((and (stringp lbl) (xa-acr-p-starts-with-p lbl ".L") (not (xa-sb-has-p lbl addr-refs))
+                  (pairp rest) (pairp (cdr rest))
+                  (equal (car rest) (list 9 "rt_acr_poll_slow"))
+                  (pairp (car (cdr rest)))
+                  (or (equal (car (car (cdr rest))) 7) (equal (car (car (cdr rest))) 8))
+                  (pairp (cdr (car (cdr rest))))
+                  (xa-acr-cfg-local-lbl-p (nth 1 (car (cdr rest)))))
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl (cons 'ok (nth 1 (car (cdr rest)))) cm)))
+            (t
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))))
+        (xa-acr-cfg-scan-cold-stubs rest addr-refs cm)))))
+
+;; Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+;; Returns resume-lbl on exact match, or nil.
+(def- xa-acr-cfg-match-inline-poll (ins rest cold-map dec-b)
+  (if (and (xa-acr-cfg-inline-dec-p ins dec-b) (pairp rest) (pairp (cdr rest)))
+    (let ((jins (car rest))
+          (lins (car (cdr rest))))
+      (if (and (pairp jins) (or (equal (car jins) 5) (equal (car jins) 6))
+               (pairp (cdr jins)) (equal (nth 1 jins) "le") (pairp (cdr (cdr jins)))
+               (pairp lins) (equal (car lins) 0) (pairp (cdr lins)))
+        (let* ((cold-lbl (nth 2 jins))
+               (res-lbl (nth 1 lins))
+               (st (xa-sb-get-val cold-lbl cold-map)))
+          (if (and (pairp st) (eq (car st) 'ok) (equal (cdr st) res-lbl)) res-lbl nil))
+        nil))
+    nil))
+
 ;; Construct a raw machine basic block record before local-label resolution:
 ;; (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
 (def- xa-acr-cfg-mk-raw (bid icnt poll-p tkind targ fall-p lbls-rev)
   (list bid icnt poll-p tkind targ fall-p lbls-rev))
 
 ;; Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
-;; (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
-(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc)
+;; (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
+(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
       (cons (reverse (cons (xa-acr-cfg-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
       (cons (reverse raw-acc) lbl-map))
     (let* ((ins (car xs))
            (rest (cdr xs))
-           (op (if (pairp ins) (car ins) -1)))
+           (op (if (pairp ins) (car ins) -1))
+           (in-res (if (fx= op 48) (xa-acr-cfg-match-inline-poll ins rest cold-map dec-b) nil)))
       (cond
+        ;; Verified inline 2-instruction preemption fast path: dec + jle cold-stub + resume-lbl.
+        ((not (null in-res))
+         (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 2) t 'poll nil nil lbls-rev))
+               (nbid (fx+ bid 1)))
+           (xa-acr-cfg-split (cdr (cdr rest)) nbid 0 nil (list in-res)
+             (xa-sb-put in-res nbid lbl-map) (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 0: (label name)
         ((fx= op 0)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
              (let ((blk (xa-acr-cfg-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc)))
-             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc))))
+               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) cold-map dec-b))
+             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc cold-map dec-b))))
         ;; Alignment directives emit 0 instructions.
         ((or (fx= op 50) (fx= op 51))
-         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc))
+         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc cold-map dec-b))
         ;; Opcode 9: (call target) -- split immediately after rt_acr_poll, and terminate on known noreturn traps.
         ((fx= op 9)
          (let ((tgt (nth 1 ins))
@@ -283287,37 +283765,37 @@ BF U2 ^ !BF0 xA8w
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-cfg-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
              ((xa-acr-cfg-known-trap-p tgt)
               (let* ((has-ud2 (and (pairp rest) (pairp (car rest)) (fx= (car (car rest)) 75)))
                      (rest1 (if has-ud2 (cdr rest) rest))
                      (nic1 (if has-ud2 (fx+ nic 1) nic))
                      (blk (xa-acr-cfg-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
              (t
-              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc)))))
+              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc cold-map dec-b)))))
         ;; Opcode 5 (jcc) / 6 (jcc-s): conditional branch + fallthrough.
         ((or (fx= op 5) (fx= op 6))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 7 (jmp) / 8 (jmp-s): unconditional jump.
         ((or (fx= op 7) (fx= op 8))
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 21 (ret): function return.
         ((fx= op 21)
          (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
         ((fx= op 60)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (car jst) 'loaded) (fx= (nth 1 jst) r)))
                 (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r)
                        (if is-jtbl (nth 2 jst) r) nil lbls-rev)))
-           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) cold-map dec-b)))
         ;; Any other instruction.
         (t
-         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc))))))
+         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc cold-map dec-b))))))
 
 ;; True iff any label in lbls starts with pfx.
 (def- xa-acr-cfg-lbls-has-pfx-p (lbls pfx)
@@ -283578,12 +284056,16 @@ BF U2 ^ !BF0 xA8w
        (xa-acr-cfg-all-paths (fx+ b 1) nb (car r) (cdr r) icnt-v succs-v fn-name prefix)))))
 
 ;; Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+;; r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
 ;; An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map)
+(def xa-acr-verify-post-ra-cfg-norm (fn-name insts jtbl-map r15-p)
   (let ((insts insts))
     (if (null insts)
       (error (cat "acr-cfg: empty IR for " fn-name))
-      (let* ((sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil))
+      (let* ((addr-refs (xa-acr-cfg-addr-refs insts (map)))
+             (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map)))
+             (dec-b (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)))
+             (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b))
              (raw-blks (car sr))
              (lbl-map (cdr sr))
              (raw-vec (xa-air-list-to-vec raw-blks))
@@ -283596,7 +284078,7 @@ BF U2 ^ !BF0 xA8w
                  (ext-v (nth 2 rr))
                  (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
                  (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
-                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb (xa-acr-cfg-addr-refs insts (map)) nil))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                        "acr-cfg: poll-free cycle detected in ")))
@@ -283604,9 +284086,9 @@ BF U2 ^ !BF0 xA8w
               (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
               (cons t mx))))))))
 
-;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+;; Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 (def xa-acr-verify-post-ra-cfg-opts (fn-name ir-list jtbl-map)
-  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map))
+  (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir-list) jtbl-map nil))
 
 ;; Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
 (def xa-acr-verify-post-ra-cfg (fn-name ir-list)
@@ -283727,6 +284209,14 @@ BF U2 ^ !BF0 xA8w
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-acr-st-assert-hook-cap (cdr fns) rt-name c
         (xa-acr-st-cap-blks blks 0 (xa-air-v-nblks blks) rt-name c acc)))))
+
+;; Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed.
+(def- xa-acr-st-expect-cfg-err-mode (label fn-name ir r15-p) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm fn-name (xa-norm-insts ir) nil r15-p)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:"))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject for "
+               (cat label (cat "): " (format-sexp r))))))))
 
 ;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
 (def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
@@ -284172,6 +284662,63 @@ BF U2 ^ !BF0 xA8w
       (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
     (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch")))
 
+;; Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
+(def- xa-acr-st-inline-poll-cases () !try
+  (let* ((gs-b (xa-acr-inline-dec-bytes-gs))
+         (r15-b (xa-acr-inline-dec-bytes-r15))
+         (bad-off-b (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122888) (bytes-byte 1))))
+         (bad-imm-b (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 0))))
+         (loop-src (list (list 0 "xfn_ip_ok") (list 9 "rt_acr_poll")
+                         (list 0 ".Lhdr") (list 9 "rt_acr_poll") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
+                         (list 21)))
+         (gs-ir (xa-acr-inline-poll-x64 loop-src "ip_ok" nil))
+         (r15-ir (xa-acr-inline-poll-x64 loop-src "ip_ok_r15" t))
+         (gs-v (xa-acr-verify-post-ra-cfg-norm "ip_ok" gs-ir nil nil))
+         (r15-v (xa-acr-verify-post-ra-cfg-norm "ip_ok_r15" r15-ir nil t)))
+    (xa-acr-st-assert (eq (car gs-v) t) "valid GS inline poll loop rejected")
+    (xa-acr-st-assert (eq (car r15-v) t) "valid tc-r15 inline poll loop rejected")
+    ;; Cross-mode fail-closed checks: r15 bytes must fail under GS mode, and GS bytes must fail under tc-r15 mode.
+    (xa-acr-st-expect-cfg-err-mode "inline-r15-loop-in-gs-mode" "ip_r15_gs" r15-ir nil)
+    (xa-acr-st-expect-cfg-err-mode "inline-gs-loop-in-r15-mode" "ip_gs_r15" gs-ir t)
+    (xa-acr-st-expect-cfg-err-mode "inline-r15-tail-in-gs-mode" "ip_r15_t_gs"
+      (list (list 0 "xfn_ip_rg") (list 48 r15-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0"))
+      nil)
+    (xa-acr-st-expect-cfg-err-mode "inline-gs-tail-in-r15-mode" "ip_gs_t_r15"
+      (list (list 0 "xfn_ip_gr") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0"))
+      t)
+    (xa-acr-st-expect-cfg-err "inline-missing-dec" "ip_no_dec"
+      (list (list 0 "xfn_ip_nd") (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-off" "ip_bad_off"
+      (list (list 0 "xfn_ip_bo") (list 48 bad-off-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-imm" "ip_bad_imm"
+      (list (list 0 "xfn_ip_bi") (list 48 bad-imm-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-cc" "ip_bad_cc"
+      (list (list 0 "xfn_ip_cc") (list 48 gs-b) (list 5 "l" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-wrong-callee" "ip_bad_callee"
+      (list (list 0 "xfn_ip_cal") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_self") (list 7 ".Lacr_pr_0")))
+    (xa-acr-st-expect-cfg-err "inline-missing-resume-jmp" "ip_no_jmp"
+      (list (list 0 "xfn_ip_nj") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-wrong-resume-target" "ip_bad_res"
+      (list (list 0 "xfn_ip_br") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_other") (list 0 ".Lacr_other") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-dup-cold-lbl" "ip_dup_cold"
+      (list (list 0 "xfn_ip_dc") (list 48 gs-b) (list 5 "le" ".Lacr_p_0") (list 0 ".Lacr_pr_0") (list 7 "xfn_other")
+            (list 0 ".Lacr_p_0") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_0")
+            (list 0 ".Lacr_p_0") (list 21)))
+    (xa-acr-st-expect-cfg-err "inline-loop-bad-cc" "ip_loop_cc"
+      (list (list 0 "xfn_ip_lc") (list 9 "rt_acr_poll")
+            (list 0 ".Lhdr") (list 48 gs-b) (list 5 "l" ".Lacr_p_1") (list 0 ".Lacr_pr_1")
+            (list 12 7 8) (list 5 "ne" ".Lhdr") (list 21)
+            (list 0 ".Lacr_p_1") (list 9 "rt_acr_poll_slow") (list 7 ".Lacr_pr_1")))))
+
 ;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 (def xa-acr-selftest-pass () (!jit !io !try)
   (xa-acr-st-audit-cases)
@@ -284179,6 +284726,7 @@ BF U2 ^ !BF0 xA8w
          (cv (car r))
          (stats (cdr r)))
     (xa-acr-st-cfg-cases)
+    (xa-acr-st-inline-poll-cases)
     ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
     ;; malformed hook stub there with the canonical message.
     (xa-acr-st-front-fast-path)
@@ -284260,11 +284808,11 @@ BF U2 ^ !BF0 xA8w
     (xa-peephole-o2 ir-list)
     (xa-peephole-for-mod ir-list cmod)))
 
-;; Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
-(def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p)
+;; Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
+(def- xa-acr-c-verify-user-ir (fname ir-list jtbl-map preempt-p r15-p)
   (if (null preempt-p)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg-norm fname ir-list jtbl-map)))
+    (let ((vr (xa-acr-verify-post-ra-cfg-norm fname ir-list jtbl-map r15-p)))
       (if (and (pairp vr) (car vr))
         t
         (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
@@ -284302,12 +284850,13 @@ BF U2 ^ !BF0 xA8w
       (error (cdr res))
       (let* ((payload (cdr res))
              (new-cmod (nth 1 payload))
-             (opt (xa-acr-c-peephole (car payload) new-cmod o2-p))
+             (opt0 (xa-acr-c-peephole (car payload) new-cmod o2-p))
+             (opt (if preempt-p (xa-acr-inline-poll-x64 opt0 (xa-air-fn-name afn) nil) opt0))
              (jtbl-map (if preempt-p
                          (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
                          nil)))
         (xa-acr-c-verify-user-ir (xa-air-fn-name afn)
-          (if (null (xa-cmod-xcmdbg new-cmod)) opt (xa-acr-c-drop-dbg-lbls opt nil)) jtbl-map preempt-p)
+          (if (null (xa-cmod-xcmdbg new-cmod)) opt (xa-acr-c-drop-dbg-lbls opt nil)) jtbl-map preempt-p nil)
         (cons opt (xa-par-reset-code new-cmod))))))
 
 ;; `-g` IR without its zero-size `xdbg_*` statement labels, which encode no bytes and no instruction targets, so the
@@ -284341,6 +284890,22 @@ BF U2 ^ !BF0 xA8w
       (xa-acr-c-par-compile-user-loop (cdr funcs) fn-lbl-map data-map nmod o2-p preempt-p target
         (car streamed) (cdr streamed) (xa-acr-c-max-frame mf opt)))))
 
+;; Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+(def- xa-acr-c-push-str-pk-rev (s i acc)
+  (if (fx< i 0)
+    acc
+    (xa-acr-c-push-str-pk-rev s (fx- i 1) (cons (xa-pk1 (char-code-at s i)) acc))))
+
+;; Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+;; for xa-par-pack-cacc without modifying stock xa_comp_mod.
+(def- xa-acr-c-norm-cacc-strs (cacc acc)
+  (if (null cacc)
+    (reverse acc)
+    (let ((el (car cacc)))
+      (if (stringp el)
+        (xa-acr-c-norm-cacc-strs (cdr cacc) (xa-acr-c-push-str-pk-rev el (fx- (len el) 1) acc))
+        (xa-acr-c-norm-cacc-strs (cdr cacc) (cons el acc))))))
+
 ;; Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
 (def xa-acr-c-par-compile-user-chunk (task)
   (let* ((base-id (nth 0 task))
@@ -284362,7 +284927,7 @@ BF U2 ^ !BF0 xA8w
          (cpos0 (car csst))
          (cpad (xa-align16-pad cpos0))
          (cpos (fx+ cpos0 cpad))
-         (cacc (xa-push-nops cpad (nth 2 csst)))
+         (cacc (xa-acr-c-norm-cacc-strs (xa-push-nops cpad (nth 2 csst)) nil))
          (packed (xa-par-pack-cacc cacc 0 nil nil)))
     (list cpos
           (nth 0 packed)
@@ -284563,6 +285128,34 @@ BF U2 ^ !BF0 xA8w
       (list fn-lbl-map (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0)
             (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)) (xa-air-opt-compile-hmod nil hmod)))))
 
+;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+(def- xa-acr-c-gc-run-gate-x64 (ir seen acc)
+  (cond
+    ((null ir)
+     (if seen (reverse acc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing")))
+    ((or (equal (car ir) (list 9 "rt_gc_run")) (equal (car ir) (list "call" "rt_gc_run")))
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) t (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
+    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) seen (cons (car ir) acc)))))
+
+;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+(def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
+  (let* ((bclo-tbl (xa-air-rt-bclo-table))
+         (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil nil))
+         (rt-data (nth 0 raw))
+         (rt-rforms (nth 1 raw))
+         (rt-fn-lbl-map (nth 3 raw))
+         (cli-main-p (xa-air-m4b-main-export-p cmod0b))
+         (tramp (xa-acr-c-gc-run-gate-x64 (xa-air-m4b-trampoline-ir-opts cli-main-p) nil nil))
+         (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new 176 nil)))
+         (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
+         (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
+         (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) bclo-tbl
+                rt-data rt-fn-lbl-map nil cmod0b sst1 index))
+         (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0
+                      (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data nil bclo-tbl))))
+    (list (nth 0 rpr) (nth 1 rpr) bclo-refs)))
+
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 ;; Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 ;; live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
@@ -284599,7 +285192,9 @@ BF U2 ^ !BF0 xA8w
               (data-norm0 (nth 5 vv))
               (user-lfuncs (xa-air-mod-funcs lmod1))
               (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-              (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (opt-user-refs1 (cons "rt_acr_gc_run" opt-user-refs0))
+              (opt-user-refs (if preempt-p (cons "rt_acr_poll_slow" opt-user-refs1) opt-user-refs1))
               (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
               (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "x86-64"))
               (opt-rforms (nth 0 shaken))
@@ -284618,7 +285213,7 @@ BF U2 ^ !BF0 xA8w
                   (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
                   (asm-refs (xa-acr-rt-stock-asm-refs))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                  (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b nil bclo-refs1 nil nil nil))
+                  (s2 (xa-acr-c-stage2-rt u-refs cmod0b bclo-refs1))
                   (cmod0d (nth 0 s2))
                   (sst2 (nth 1 s2))
                   (bclo-refs (nth 2 s2))
@@ -284843,6 +285438,7 @@ BF U2 ^ !BF0 xA8w
                   (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (+ tc 127520)) 0))
                   (store i64 (i64->ptr (+ tc 127520)) 0 0)
                   (store i64 (i64->ptr (+ tc 127520)) 8 0)
+                  (call-void "rt_acr_lib_drain_old_mags" tc)
                   (call-void "rt_lib_tc_free" tc)
                   (if (!= etc 0) (call-void "rt_pal_munmap_raw" etc 131072))))
               (set! i (+ i 1)))
@@ -284937,6 +285533,23 @@ BF U2 ^ !BF0 xA8w
             (set! hd nx)))
         (ret)))
 
+    ;; Unmap every pooled old-gen slab retained in worker TC tc's four magazines (+127536 + b*16). No-TC.
+    (routine "rt_acr_lib_drain_old_mags" ((tc i64)) -> ()
+      (attrs noguard no-tc)
+      (let ((b i64 0))
+        (while (< b 4)
+          (let* ((mslot i64 (+ tc (+ 127536 (shl b 4))))
+                 (hd i64 (load i64 (i64->ptr mslot) 0))
+                 (sz i64 (shl 65536 b)))
+            (store i64 (i64->ptr mslot) 0 0)
+            (store i64 (i64->ptr mslot) 8 0)
+            (while (!= hd 0)
+              (let ((nx i64 (load i64 (i64->ptr hd) 0)))
+                (call-void "rt_pal_munmap_raw" hd sz)
+                (set! hd nx))))
+          (set! b (+ b 1)))
+        (ret)))
+
     ;; Release the scheduler once its workers are joined: per-worker timer heaps and the worker array, the actor
     ;; table, cold-slot pages, every ledger chunk (pooled-TC chunks only with slab slots: the legacy layout may unmap
     ;; pooled TCs one by one) and the thread table, then reset the allocator globals so a later ensure starts afresh.
@@ -284976,6 +285589,7 @@ BF U2 ^ !BF0 xA8w
         (let ((tab i64 (load i64 (i64->ptr (sym-addr "acr_lib_thr_tab")) 0)))
           (if (!= tab 0) (call-void "rt_pal_munmap_raw" tab 4096)))
         (call-void "rt_acr_msg_pool_drain")
+        (call-void "rt_acr_old_pool_drain")
         (tailcall "rt_acr_lib_reset_sched")))
    ))
 
@@ -285166,6 +285780,7 @@ BF U2 ^ !BF0 xA8w
     (list "rt_acr_lib_free_reactor" nil nil)
     (list "rt_acr_lib_zero_words" (list "i64" "i64") nil)
     (list "rt_acr_lib_drain_cap_list" (list "i64") nil)
+    (list "rt_acr_lib_drain_old_mags" (list "i64") nil)
     (list "rt_acr_lib_free_sched" nil nil)
     (list "rt_acr_lib_reset_sched" nil nil)
     (list "rt_acr_lib_precheck" nil (list "i64"))
@@ -285199,6 +285814,10 @@ BF U2 ^ !BF0 xA8w
   (let ((h (if lib-p (get lbls "rt_acr_lib_init_rollback") nil)))
     (if (null h) rt-lbls (xa-sb-put "rt_acr_lib_init_rollback" h rt-lbls))))
 
+;; Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+(def xa-acr-add-core-opt-roots (preempt-p refs)
+  (cons "rt_acr_gc_run" (if preempt-p (cons "rt_acr_poll_slow" refs) refs)))
+
 ;; Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 (def xa-acr-lib-lbls (lib-p lbls)
   (if lib-p (xa-sb-put "rt_pal_thread_spawn_tc" (list "rt_acr_lib_spawn_tc" nil 4) lbls) lbls))
@@ -285224,11 +285843,12 @@ BF U2 ^ !BF0 xA8w
         (error (cdr res))
         (let* ((payload (cdr res))
                (new-cmod (nth 1 payload))
-               (ir (xa-peephole-for-mod (nth 0 payload) new-cmod))
+               (ir0 (xa-peephole-for-mod (nth 0 payload) new-cmod))
+               (ir (if preempt-p (xa-acr-inline-poll-x64 ir0 (xa-air-fn-name afn) t) ir0))
                (jtbl-map (if preempt-p
                            (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
                            nil)))
-          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p)
+          (xa-acr-c-verify-user-ir (xa-air-fn-name afn) ir jtbl-map preempt-p t)
           (xa-acr-x64-obj-compile-user (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil)
             preempt-p ra-tgt td (cons ir irs) (xa-acr-c-max-frame mf ir)))))))
 
@@ -285285,8 +285905,7 @@ BF U2 ^ !BF0 xA8w
                   (data-norm0 (nth 5 vv))
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
-                  (opt-user-refs (xa-acr-lib-user-refs lib-p opt-user-refs0))
+                  (opt-user-refs (xa-acr-lib-user-refs lib-p (xa-acr-add-core-opt-roots preempt-p (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))))
                   (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
@@ -285345,7 +285964,7 @@ BF U2 ^ !BF0 xA8w
                   (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-append-fast (reverse (xa-air-m4b-tramp-shani-ir t2)) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -285811,24 +286430,94 @@ BF U2 ^ !BF0 xA8w
      (xa-sb-put (nth 1 ins) t refs))
     (t refs)))
 
+;; Pre-scan AArch64 IR for exact cold poll stubs: (lbl .L...) (bl "rt_acr_poll_slow") (b|b-far resume-lbl).
+;; Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+(def- xa-acr-a64-scan-cold-stubs (xs cm)
+  (if (null xs)
+    cm
+    (let* ((ins (car xs))
+           (rest (cdr xs)))
+      (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((xa-sb-has-p lbl cm)
+             (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))
+            ((and (stringp lbl) (xa-acr-a64-starts-with-p lbl ".L")
+                  (pairp rest) (pairp (cdr rest))
+                  (equal (car rest) (list 'bl "rt_acr_poll_slow"))
+                  (pairp (car (cdr rest)))
+                  (or (eq (car (car (cdr rest))) 'b) (eq (car (car (cdr rest))) 'b-far))
+                  (pairp (cdr (car (cdr rest))))
+                  (xa-acr-a64-local-lbl-p (nth 1 (car (cdr rest)))))
+             (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl (cons 'ok (nth 1 (car (cdr rest)))) cm)))
+            (t
+             (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))))
+        (xa-acr-a64-scan-cold-stubs rest cm)))))
+
+;; Collect address-taken AArch64 label refs in one pre-pass so cold poll stubs cannot be address-taken.
+(def- xa-acr-a64-scan-addr-refs (xs refs)
+  (if (null xs)
+    refs
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (xa-acr-a64-scan-addr-refs (cdr xs)
+        (if (eq op 'bl)
+          (xa-sb-put (nth 1 ins) t refs)
+          (xa-acr-a64-add-addr-ref op ins refs))))))
+
+;; Match an exact verified AArch64 inline poll sequence starting at ins/rest:
+;; (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond|bcond-far "le" cold) (lbl resume)
+;; where cold is not address-taken and resolves in cold-map to (ok . resume). Returns (cons resume tail) or nil.
+(def- xa-acr-a64-match-inline-poll (ins rest cold-map addr-refs)
+  (if (and (equal ins (list 'add-i12 16 28 30))
+           (pairp rest) (equal (car rest) (list 'ldr-x 17 16 0)))
+    (let ((r1 (cdr rest)))
+      (if (and (pairp r1) (equal (car r1) (list 'subs-i 17 17 1))
+               (pairp (cdr r1)) (equal (car (cdr r1)) (list 'str-x 17 16 0)))
+        (let ((r2 (cdr (cdr r1))))
+          (if (and (pairp r2) (pairp (cdr r2)))
+            (let ((bi (car r2))
+                  (li (car (cdr r2))))
+              (if (and (pairp bi) (or (eq (car bi) 'bcond) (eq (car bi) 'bcond-far))
+                       (pairp (cdr bi)) (equal (nth 1 bi) "le") (pairp (cdr (cdr bi)))
+                       (pairp li) (eq (car li) 'lbl) (pairp (cdr li)))
+                (let* ((cold-lbl (nth 2 bi))
+                       (res-lbl (nth 1 li))
+                       (st (xa-sb-get-val cold-lbl cold-map)))
+                  (if (and (not (xa-sb-has-p cold-lbl addr-refs))
+                           (pairp st) (eq (car st) 'ok) (equal (cdr st) res-lbl))
+                    (cons res-lbl (cdr (cdr r2)))
+                    nil))
+                nil))
+            nil))
+        nil))
+    nil))
+
 ;; Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
-;; label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
-(def- xa-acr-a64-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc refs)
+;; label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")` or verified inline poll.
+(def- xa-acr-a64-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc refs cold-map addr-refs)
   (if (null xs)
     (if (or (fx> icnt 0) (not (null lbls-rev)))
       (list (reverse (cons (xa-acr-a64-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map refs)
       (list (reverse raw-acc) lbl-map refs))
     (let* ((ins (car xs))
            (rest (cdr xs))
-           (op (if (pairp ins) (car ins) nil)))
+           (op (if (pairp ins) (car ins) nil))
+           (in-hit (if (eq op 'add-i12) (xa-acr-a64-match-inline-poll ins rest cold-map addr-refs) nil)))
       (cond
+        ((not (null in-hit))
+         (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 5) t 'poll nil nil lbls-rev))
+               (nbid (fx+ bid 1))
+               (res-lbl (car in-hit)))
+           (xa-acr-a64-cfg-split (cdr in-hit) nbid 0 nil (list res-lbl)
+             (xa-sb-put res-lbl nbid lbl-map) (cons blk raw-acc) refs cold-map addr-refs)))
         ((eq op 'lbl)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
              (let ((blk (xa-acr-a64-mk-raw bid icnt nil 'fall nil t lbls-rev))
                    (nbid (fx+ bid 1)))
-               (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) refs))
-             (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc refs))))
+               (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) refs cold-map addr-refs))
+             (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc refs cold-map addr-refs))))
         ((eq op 'bl)
          (let ((tgt (nth 1 ins))
                (nic (fx+ icnt 1))
@@ -285836,30 +286525,30 @@ BF U2 ^ !BF0 xA8w
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-a64-mk-raw bid nic t 'poll nil nil lbls-rev)))
-                (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1)))
+                (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1 cold-map addr-refs)))
              ((xa-acr-a64-known-trap-p tgt)
               (let* ((has-brk (and (pairp rest) (pairp (car rest)) (eq (car (car rest)) 'brk)))
                      (rest1 (if has-brk (cdr rest) rest))
                      (nic1 (if has-brk (fx+ nic 1) nic))
                      (blk (xa-acr-a64-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
-                (xa-acr-a64-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1)))
+                (xa-acr-a64-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs1 cold-map addr-refs)))
              (t
-              (xa-acr-a64-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc refs1)))))
+              (xa-acr-a64-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc refs1 cold-map addr-refs)))))
         ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 3 ins) t lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         ((or (eq op 'b) (eq op 'b-far))
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         ((eq op 'ret)
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         ((eq op 'brk)
          (let ((blk (xa-acr-a64-mk-raw bid (fx+ icnt 1) nil 'trap "brk" nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         ((eq op 'br)
          (let* ((r (nth 1 ins))
                 (is-jtbl (and (pairp jst) (eq (nth 0 jst) 'loaded) (fx= (nth 1 jst) r)))
@@ -285867,10 +286556,10 @@ BF U2 ^ !BF0 xA8w
                        (if is-jtbl 'jtbl 'br-ind)
                        (if is-jtbl (nth 2 jst) r)
                        nil lbls-rev)))
-           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs)))
+           (xa-acr-a64-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc) refs cold-map addr-refs)))
         (t
          (xa-acr-a64-cfg-split rest bid (fx+ icnt 1) (xa-acr-a64-step-jtbl op ins jst) lbls-rev lbl-map raw-acc
-           (xa-acr-a64-add-addr-ref op ins refs)))))))
+           (xa-acr-a64-add-addr-ref op ins refs) cold-map addr-refs))))))
 
 ;; True iff any label in lbls starts with prefix pfx.
 (def- xa-acr-a64-lbls-has-pfx-p (lbls pfx)
@@ -286021,7 +286710,9 @@ BF U2 ^ !BF0 xA8w
 (def xa-acr-verify-post-ra-cfg-a64-opts (fn-name ir-list jtbl-map)
   (if (null ir-list)
     (error (cat "acr-cfg-a64: empty IR for " fn-name))
-    (let* ((sr (xa-acr-a64-cfg-split ir-list 0 0 nil nil (map) nil (map)))
+    (let* ((cold-map (xa-acr-a64-scan-cold-stubs ir-list (map)))
+           (addr-refs0 (xa-acr-a64-scan-addr-refs ir-list (map)))
+           (sr (xa-acr-a64-cfg-split ir-list 0 0 nil nil (map) nil (map) cold-map addr-refs0))
            (raw-blks (nth 0 sr))
            (lbl-map (nth 1 sr))
            (addr-refs (nth 2 sr))
@@ -286148,7 +286839,8 @@ BF U2 ^ !BF0 xA8w
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
+               (ir-list0 (nth 0 payload))
+               (ir-list (if preempt-p (xa-acr-inline-poll-a64 ir-list0 fname) ir-list0))
                (new-cmod (nth 1 payload))
                (jtbl-map (if preempt-p
                            (xa-acr-a64-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
@@ -286215,6 +286907,15 @@ BF U2 ^ !BF0 xA8w
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
+;; Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+(def- xa-acr-a64-gc-run-gate (ir seen acc)
+  (cond
+    ((null ir)
+     (if seen (reverse acc) (error "acr-compile-a64: rt_gc_entry bl to rt_gc_run missing")))
+    ((equal (car ir) (list 'bl "rt_gc_run"))
+     (xa-acr-a64-gc-run-gate (cdr ir) t (cons (list 'bl "rt_acr_gc_run") acc)))
+    (t (xa-acr-a64-gc-run-gate (cdr ir) seen (cons (car ir) acc)))))
+
 ;; Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 ;; static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 ;; the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
@@ -286251,7 +286952,9 @@ BF U2 ^ !BF0 xA8w
               (data-norm0 (nth 5 vv))
               (user-lfuncs (xa-air-mod-funcs lmod1))
               (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-              (opt-user-refs (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
+              (opt-user-refs1 (cons "rt_acr_gc_run" opt-user-refs0))
+              (opt-user-refs (if preempt-p (cons "rt_acr_poll_slow" opt-user-refs1) opt-user-refs1))
               (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
               (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map "aarch64"))
               (opt-rforms (nth 0 shaken))
@@ -286317,7 +287020,7 @@ BF U2 ^ !BF0 xA8w
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-be-a64-trampoline-ir) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -286411,7 +287114,8 @@ BF U2 ^ !BF0 xA8w
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
+               (ir-list0 (nth 0 payload))
+               (ir-list (if preempt-p (xa-acr-inline-poll-a64 ir-list0 fname) ir-list0))
                (new-cmod (nth 1 payload))
                (jtbl-map (if preempt-p
                            (xa-acr-a64-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
@@ -286491,9 +287195,8 @@ BF U2 ^ !BF0 xA8w
                   (data-norm0 (nth 5 vv))
                   (user-lfuncs (xa-air-mod-funcs lmod1))
                   (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
-                  (opt-user-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))
                   ;; Libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
-                  (opt-user-refs (xa-acr-lib-user-refs lib-p1 opt-user-refs0))
+                  (opt-user-refs (xa-acr-lib-user-refs lib-p1 (xa-acr-add-core-opt-roots preempt-p (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
                   (opt-rforms (nth 0 shaken))
@@ -286549,7 +287252,7 @@ BF U2 ^ !BF0 xA8w
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b)))
@@ -286803,6 +287506,37 @@ BF U2 ^ !BF0 xA8w
        (error "acr-a64-selftest: >1GiB frame overflow accepted"))
       (t t))))
 
+;; Verify AArch64 inline preemption fast-path acceptance and fail-closed mutation rejection.
+(def- xa-acr-a64-st-inline-poll () !try
+  (let* ((loop-src (list (list 'lbl "xfn_a64_ip") (list 'bl "rt_acr_poll")
+                         (list 'lbl ".Lhdr") (list 'bl "rt_acr_poll")
+                         (list 'subs-i 0 0 1) (list 'bcond "ne" ".Lhdr") (list 'ret)))
+         (in-ir (xa-acr-inline-poll-a64 loop-src "a64_ip"))
+         (ok (xa-acr-verify-post-ra-cfg-a64 "a64_ip" in-ir)))
+    (if (not (and (pairp ok) (eq (car ok) t)))
+      (error "acr-a64-selftest: valid AArch64 inline poll loop rejected"))
+    (xa-acr-a64-st-expect-cfg-err "a64-inline-wrong-off" "a64_ip_off"
+      (list (list 'lbl "xfn_a64_bo") (list 'add-i12 16 28 31) (list 'ldr-x 17 16 0) (list 'subs-i 17 17 1)
+            (list 'str-x 17 16 0) (list 'bcond "le" ".Lacr_p_0") (list 'lbl ".Lacr_pr_0") (list 'b "xfn_other")
+            (list 'lbl ".Lacr_p_0") (list 'bl "rt_acr_poll_slow") (list 'b ".Lacr_pr_0")))
+    (xa-acr-a64-st-expect-cfg-err "a64-inline-wrong-cc" "a64_ip_cc"
+      (list (list 'lbl "xfn_a64_cc") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0) (list 'subs-i 17 17 1)
+            (list 'str-x 17 16 0) (list 'bcond "lt" ".Lacr_p_0") (list 'lbl ".Lacr_pr_0") (list 'b "xfn_other")
+            (list 'lbl ".Lacr_p_0") (list 'bl "rt_acr_poll_slow") (list 'b ".Lacr_pr_0")))
+    (xa-acr-a64-st-expect-cfg-err "a64-inline-wrong-callee" "a64_ip_cal"
+      (list (list 'lbl "xfn_a64_cal") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0) (list 'subs-i 17 17 1)
+            (list 'str-x 17 16 0) (list 'bcond "le" ".Lacr_p_0") (list 'lbl ".Lacr_pr_0") (list 'b "xfn_other")
+            (list 'lbl ".Lacr_p_0") (list 'bl "rt_acr_self") (list 'b ".Lacr_pr_0")))
+    (xa-acr-a64-st-expect-cfg-err "a64-inline-missing-str" "a64_ip_str"
+      (list (list 'lbl "xfn_a64_str") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0) (list 'subs-i 17 17 1)
+            (list 'bcond "le" ".Lacr_p_0") (list 'lbl ".Lacr_pr_0") (list 'b "xfn_other")
+            (list 'lbl ".Lacr_p_0") (list 'bl "rt_acr_poll_slow") (list 'b ".Lacr_pr_0")))
+    (xa-acr-a64-st-expect-cfg-err "a64-inline-wrong-res" "a64_ip_res"
+      (list (list 'lbl "xfn_a64_res") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0) (list 'subs-i 17 17 1)
+            (list 'str-x 17 16 0) (list 'bcond "le" ".Lacr_p_0") (list 'lbl ".Lacr_pr_0") (list 'b "xfn_other")
+            (list 'lbl ".Lacr_p_0") (list 'bl "rt_acr_poll_slow") (list 'b ".Lother") (list 'lbl ".Lother") (list 'ret)))
+    t))
+
 ;; Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards.
 (def xa-acr-selftest-a64 () (!jit !io !try)
   (xa-acr-a64-st-android)
@@ -286826,6 +287560,7 @@ BF U2 ^ !BF0 xA8w
         (if (null (nth 0 ver))
           (error (cat "acr-a64-selftest: AIR verify failed: " (xa-be-a64-join-errs (nth 1 ver))))
           (let* ((_cfg (xa-acr-a64-st-cfg-cases))
+                 (_ip (xa-acr-a64-st-inline-poll))
                  (_frame (xa-acr-a64-st-frame-guard)))
             (cat "acr-a64-selftest ok ("
                  (str (xa-list-len opt-fns)) " aarch64 routines, "
