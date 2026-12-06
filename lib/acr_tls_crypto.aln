@@ -1,16 +1,18 @@
-;;; lib/acr_tls_crypto.aln -- Macro-free TLS 1.3 crypto primitives shared by lib/acr_tls.aln
+;;; lib/acr_tls_crypto.aln -- TLS 1.3 crypto primitives shared by lib/acr_tls.aln
 ;;; Byte helpers, field encoding for X25519, Poly1305, AES-128 key schedule and GHASH helpers, HKDF-SHA256 and the
 ;;; TLS 1.3 key schedule, SHA-512, Ed25519 table helpers, NIST P-256 ECDSA, RSA-PSS/PKCS1-SHA256 and DER builders.
+;;; Its few macros only emit constants and lane expressions: the Ed25519 base-point comb table (computed at compile
+;;; time with exact integers), the SHA-512 constant tables and the SHA-512 32-bit lane rotations.
 ;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file.
 
 (module acr_tls_crypto
   (export
-    bytes-ct-eq ascii-lower-byte random32 bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
+    bytes-ct-eq ascii-lower-byte random32 random32-pair bytes-xor bytes-u16-be bytes-u24-be bytes-u32-be Word64 make-word64
     word64-hi word64-lo word64-be u16-be-at u24-be-at decimal-to-le32 le32-decimal u32 zero-bytes Field
     fp-small fp-load fp-to-bytes fp-eq fp-select-limb scalar-bit x25519-clamp-scalar tls-cipher-key-len
     hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
     tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl ed-d2 ed-d
-    ed-By ed-sqrt-minus-one ed-Bx ed-identity ed-table-store ed-table-entry ed-expand-secret
+    ed-By ed-sqrt-minus-one ed-Bx ed-identity ed-table-store ed-table-entry ed-comb-digits ed-comb-entry ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
     ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
@@ -49,6 +51,12 @@
   ;; Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
   (def random32 () -> str !fs-ro
     (sha256 (cat (random-uuid) (random-uuid) (random-uuid))))
+
+  ;; Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
+  ;; random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+  (def random32-pair () -> (pair str str) !fs-ro
+    (let ((seed (random32)))
+      (cons (hkdf-expand-label-impl seed "alien key share" "" 32) (hkdf-expand-label-impl seed "alien hello random" "" 32))))
 
   ;; XOR equal-length byte strings from end to front to produce a forward byte list.
   (def- bytes-xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
@@ -288,90 +296,71 @@
     (let ((lo (fx+ (word64-lo a) (word64-lo b))))
       (make-word64 (u32 (fx+ (fx+ (word64-hi a) (word64-hi b)) (fxshr lo 32))) (u32 lo))))
 
-  ;; Rotate right across the two lanes; SHA-512 never requests a multiple of 32.
-  (def- word64-rotr ((v Word64) (n i64)) -> Word64
-    (let* ((lo (word64-lo v)) (hi (word64-hi v))
-           (a (if (fx< n 32) hi lo)) (b (if (fx< n 32) lo hi)) (k (fxand n 31)))
-      (make-word64 (u32 (fxor (fxshr a k) (fxshl b (fx- 32 k))))
-                   (u32 (fxor (fxshr b k) (fxshl a (fx- 32 k)))))))
-
-  ;; Shift by the public schedule count, which is always strictly between zero and 32.
-  (def- word64-shr ((v Word64) (n i64)) -> Word64
-    (make-word64 (fxshr (word64-hi v) n)
-      (u32 (fxor (fxshr (word64-lo v) n) (fxshl (word64-hi v) (fx- 32 n))))))
-
-  ;; XOR the three outputs of a SHA-512 sigma function without extra intermediate words.
-  (def- word64-xor3 ((a Word64) (b Word64) (c Word64)) -> Word64
-    (make-word64 (fxxor (fxxor (word64-hi a) (word64-hi b)) (word64-hi c))
-                 (fxxor (fxxor (word64-lo a) (word64-lo b)) (word64-lo c))))
-
   ;; Select y or z bitwise with x as the per-lane mask.
   (def- choose32 ((x i64) (y i64) (z i64)) -> i64 (fxxor z (fxand x (fxxor y z))))
 
-  ;; Apply SHA-512's choose operation independently to the two lanes.
-  (def- sha512-ch ((x Word64) (y Word64) (z Word64)) -> Word64
-    (make-word64 (choose32 (word64-hi x) (word64-hi y) (word64-hi z))
-                 (choose32 (word64-lo x) (word64-lo y) (word64-lo z))))
-
   ;; Take the majority of three bits in parallel across a lane.
   (def- majority32 ((x i64) (y i64) (z i64)) -> i64 (fxor (fxand x y) (fxand (fxor x y) z)))
-
-  ;; Apply SHA-512's majority operation independently to the two lanes.
-  (def- sha512-maj ((x Word64) (y Word64) (z Word64)) -> Word64
-    (make-word64 (majority32 (word64-hi x) (word64-hi y) (word64-hi z))
-                 (majority32 (word64-lo x) (word64-lo y) (word64-lo z))))
-
-  ;; SHA-512 lowercase sigma0 combines shifts used by the message schedule.
-  (def- sha512-s0 ((x Word64)) -> Word64
-    (word64-xor3 (word64-rotr x 1) (word64-rotr x 8) (word64-shr x 7)))
-
-  ;; SHA-512 lowercase sigma1 combines shifts used by the message schedule.
-  (def- sha512-s1 ((x Word64)) -> Word64
-    (word64-xor3 (word64-rotr x 19) (word64-rotr x 61) (word64-shr x 6)))
-
-  ;; SHA-512 uppercase Sigma0 mixes the a lane of the compressor.
-  (def- sha512-cap-s0 ((x Word64)) -> Word64
-    (word64-xor3 (word64-rotr x 28) (word64-rotr x 34) (word64-rotr x 39)))
-
-  ;; SHA-512 uppercase Sigma1 mixes the e lane of the compressor.
-  (def- sha512-cap-s1 ((x Word64)) -> Word64
-    (word64-xor3 (word64-rotr x 14) (word64-rotr x 18) (word64-rotr x 41)))
 
   ;; Read a 32-bit word in SHA-512's big-endian wire order.
   (def- u32-be-at ((s str) (i i64)) -> i64
     (fxor (fxshl (u16-be-at s i) 16) (u16-be-at s (fx+ i 2))))
 
-  ;; Read a full packed word without needing an unsigned integer type.
-  (def- get-u64-be ((s str) (i i64)) -> Word64
-    (make-word64 (u32-be-at s i) (u32-be-at s (fx+ i 4))))
+  ;; Emit one 32-bit lane (half 0 high, 1 low) of the 64-bit word hi:lo rotated right by n (shift when shr is true).
+  ;; Bits shifted past bit 31 are masked off, so the fixnum's own upper bits never matter.
+  (defmacro w64-rot (hi lo n half shr)
+    (let* ((swap (>= n 32)) (k (if swap (- n 32) n)) (a (if swap lo hi)) (b (if swap hi lo)))
+      (cond
+        ((and shr (= half 0)) (list 'fxshr hi n))
+        (shr (list 'fxand (list 'fxor (list 'fxshr lo n) (list 'fxshl hi (- 32 n))) 4294967295))
+        ((= half 0) (list 'fxand (list 'fxor (list 'fxshr a k) (list 'fxshl b (- 32 k))) 4294967295))
+        (t (list 'fxand (list 'fxor (list 'fxshr b k) (list 'fxshl a (- 32 k))) 4294967295)))))
 
-  ;; SHA-512 round constants.
-  (def- sha512-k () -> (vec Word64 80) (vec
-    (make-word64 1116352408 3609767458) (make-word64 1899447441 602891725) (make-word64 3049323471 3964484399) (make-word64 3921009573 2173295548)
-    (make-word64 961987163 4081628472) (make-word64 1508970993 3053834265) (make-word64 2453635748 2937671579) (make-word64 2870763221 3664609560)
-    (make-word64 3624381080 2734883394) (make-word64 310598401 1164996542) (make-word64 607225278 1323610764) (make-word64 1426881987 3590304994)
-    (make-word64 1925078388 4068182383) (make-word64 2162078206 991336113) (make-word64 2614888103 633803317) (make-word64 3248222580 3479774868)
-    (make-word64 3835390401 2666613458) (make-word64 4022224774 944711139) (make-word64 264347078 2341262773) (make-word64 604807628 2007800933)
-    (make-word64 770255983 1495990901) (make-word64 1249150122 1856431235) (make-word64 1555081692 3175218132) (make-word64 1996064986 2198950837)
-    (make-word64 2554220882 3999719339) (make-word64 2821834349 766784016) (make-word64 2952996808 2566594879) (make-word64 3210313671 3203337956)
-    (make-word64 3336571891 1034457026) (make-word64 3584528711 2466948901) (make-word64 113926993 3758326383) (make-word64 338241895 168717936)
-    (make-word64 666307205 1188179964) (make-word64 773529912 1546045734) (make-word64 1294757372 1522805485) (make-word64 1396182291 2643833823)
-    (make-word64 1695183700 2343527390) (make-word64 1986661051 1014477480) (make-word64 2177026350 1206759142) (make-word64 2456956037 344077627)
-    (make-word64 2730485921 1290863460) (make-word64 2820302411 3158454273) (make-word64 3259730800 3505952657) (make-word64 3345764771 106217008)
-    (make-word64 3516065817 3606008344) (make-word64 3600352804 1432725776) (make-word64 4094571909 1467031594) (make-word64 275423344 851169720)
-    (make-word64 430227734 3100823752) (make-word64 506948616 1363258195) (make-word64 659060556 3750685593) (make-word64 883997877 3785050280)
-    (make-word64 958139571 3318307427) (make-word64 1322822218 3812723403) (make-word64 1537002063 2003034995) (make-word64 1747873779 3602036899)
-    (make-word64 1955562222 1575990012) (make-word64 2024104815 1125592928) (make-word64 2227730452 2716904306) (make-word64 2361852424 442776044)
-    (make-word64 2428436474 593698344) (make-word64 2756734187 3733110249) (make-word64 3204031479 2999351573) (make-word64 3329325298 3815920427)
-    (make-word64 3391569614 3928383900) (make-word64 3515267271 566280711) (make-word64 3940187606 3454069534) (make-word64 4118630271 4000239992)
-    (make-word64 116418474 1914138554) (make-word64 174292421 2731055270) (make-word64 289380356 3203993006) (make-word64 460393269 320620315)
-    (make-word64 685471733 587496836) (make-word64 852142971 1086792851) (make-word64 1017036298 365543100) (make-word64 1126000580 2618297676)
-    (make-word64 1288033470 3409855158) (make-word64 1501505948 4234509866) (make-word64 1607167915 987167468) (make-word64 1816402316 1246189591)))
+  ;; Emit one lane of a SHA-512 sigma: the XOR of rotations r1 and r2 and a rotation (or, for the message schedule's
+  ;; lowercase sigmas, a shift) r3.
+  (defmacro w64-sigma (hi lo r1 r2 r3 half shr)
+    (list 'fxxor (list 'fxxor (list 'w64-rot hi lo r1 half nil) (list 'w64-rot hi lo r2 half nil))
+          (list 'w64-rot hi lo r3 half shr)))
 
-  ;; SHA-512 initial hash values.
-  (def- sha512-h0 () -> (vec Word64 8) (vec
-    (make-word64 1779033703 4089235720) (make-word64 3144134277 2227873595) (make-word64 1013904242 4271175723) (make-word64 2773480762 1595750129)
-    (make-word64 1359893119 2917565137) (make-word64 2600822924 725511199) (make-word64 528734635 4215389547) (make-word64 1541459225 327033209)))
+  ;; Emit a static byte string of 32-bit words, four little-endian bytes each, for indexed bytes-u32-at reads.
+  (defmacro u32-table-lit (&rest words)
+    (let ((go (lambda (self ws acc)
+                (if (null ws) (bytes-concat (reverse acc))
+                  (let ((w (car ws)))
+                    (self self (cdr ws) (cons (cat (bytes-byte (mod w 256)) (bytes-byte (mod (/ w 256) 256))
+                                                   (bytes-byte (mod (/ w 65536) 256)) (bytes-byte (/ w 16777216)))
+                                              acc)))))))
+      (go go words nil)))
+
+  ;; SHA-512 round constants as (high, low) 32-bit word pairs.
+  (def- sha512-k () -> str
+    (u32-table-lit
+      1116352408 3609767458 1899447441 602891725 3049323471 3964484399 3921009573 2173295548
+      961987163 4081628472 1508970993 3053834265 2453635748 2937671579 2870763221 3664609560
+      3624381080 2734883394 310598401 1164996542 607225278 1323610764 1426881987 3590304994
+      1925078388 4068182383 2162078206 991336113 2614888103 633803317 3248222580 3479774868
+      3835390401 2666613458 4022224774 944711139 264347078 2341262773 604807628 2007800933
+      770255983 1495990901 1249150122 1856431235 1555081692 3175218132 1996064986 2198950837
+      2554220882 3999719339 2821834349 766784016 2952996808 2566594879 3210313671 3203337956
+      3336571891 1034457026 3584528711 2466948901 113926993 3758326383 338241895 168717936
+      666307205 1188179964 773529912 1546045734 1294757372 1522805485 1396182291 2643833823
+      1695183700 2343527390 1986661051 1014477480 2177026350 1206759142 2456956037 344077627
+      2730485921 1290863460 2820302411 3158454273 3259730800 3505952657 3345764771 106217008
+      3516065817 3606008344 3600352804 1432725776 4094571909 1467031594 275423344 851169720
+      430227734 3100823752 506948616 1363258195 659060556 3750685593 883997877 3785050280
+      958139571 3318307427 1322822218 3812723403 1537002063 2003034995 1747873779 3602036899
+      1955562222 1575990012 2024104815 1125592928 2227730452 2716904306 2361852424 442776044
+      2428436474 593698344 2756734187 3733110249 3204031479 2999351573 3329325298 3815920427
+      3391569614 3928383900 3515267271 566280711 3940187606 3454069534 4118630271 4000239992
+      116418474 1914138554 174292421 2731055270 289380356 3203993006 460393269 320620315
+      685471733 587496836 852142971 1086792851 1017036298 365543100 1126000580 2618297676
+      1288033470 3409855158 1501505948 4234509866 1607167915 987167468 1816402316 1246189591))
+
+  ;; SHA-512 initial hash values as (high, low) 32-bit word pairs.
+  (def- sha512-h0 () -> str
+    (u32-table-lit
+      1779033703 4089235720 3144134277 2227873595 1013904242 4271175723 2773480762 1595750129
+      1359893119 2917565137 2600822924 725511199 528734635 4215389547 1541459225 327033209))
 
   ;; Pad message for SHA-512.
   (def- sha512-pad ((msg str)) -> str
@@ -385,41 +374,75 @@
            (padded (cat padded (bytes-u64 0) (bytes-u32-be (/ ml-bits 4294967296)) (bytes-u32-be (mod ml-bits 4294967296)))))
       padded))
 
-  ;; Fill the 80-word message schedule, with the first 16 words loaded from the block.
-  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (vec Word64 80))) -> (vec Word64 80)
-    (if (fx= i 80) w
-      (let ((x (if (fx< i 16) (get-u64-be msg (fx+ off (fx* i 8)))
-                 (word64-add (word64-add (sha512-s1 (at w (fx- i 2))) (at w (fx- i 7)))
-                             (word64-add (sha512-s0 (at w (fx- i 15))) (at w (fx- i 16)))))))
-        (sha512-schedule msg off (fx+ i 1) (put w i x)))))
+  ;; Fill the 80-word schedule in place as (high, low) lanes, the first 16 words loaded big-endian from the block.
+  (def- sha512-schedule ((msg str) (off i64) (i i64) (w (!i64-vec 160))) -> (i64-vec 160)
+    (cond
+      ((fx= i 80) w)
+      ((fx< i 16)
+       (let* ((p (fx+ off (fx* i 8)))
+              ((w (!i64-vec 160)) (put w (fx* i 2) (u32-be-at msg p)))
+              ((w (!i64-vec 160)) (put w (fx+ (fx* i 2) 1) (u32-be-at msg (fx+ p 4)))))
+         (sha512-schedule msg off (fx+ i 1) w)))
+      (t
+       (let* ((j (fx* i 2))
+              (ah (i64-vec-ref w (fx- j 4))) (al (i64-vec-ref w (fx- j 3)))
+              (bh (i64-vec-ref w (fx- j 30))) (bl (i64-vec-ref w (fx- j 29)))
+              (lo (fx+ (fx+ (w64-sigma ah al 19 61 6 1 t) (i64-vec-ref w (fx- j 13)))
+                       (fx+ (w64-sigma bh bl 1 8 7 1 t) (i64-vec-ref w (fx- j 31)))))
+              (hi (fx+ (fx+ (w64-sigma ah al 19 61 6 0 t) (i64-vec-ref w (fx- j 14)))
+                       (fx+ (fx+ (w64-sigma bh bl 1 8 7 0 t) (i64-vec-ref w (fx- j 32))) (fxshr lo 32))))
+              ((w (!i64-vec 160)) (put w j (u32 hi)))
+              ((w (!i64-vec 160)) (put w (fx+ j 1) (u32 lo))))
+         (sha512-schedule msg off (fx+ i 1) w)))))
 
-  ;; Compress 80 rounds, then add the chaining state modulo 2^64.
-  (def- sha512-rounds ((k (vec Word64 80)) (w (vec Word64 80)) (h (vec Word64 8)) (i i64)
-                       (a Word64) (b Word64) (c Word64) (d Word64) (e Word64) (f Word64) (g Word64) (hh Word64)) -> (vec Word64 8)
-    (if (fx= i 80)
-      (vec (word64-add (at h 0) a) (word64-add (at h 1) b) (word64-add (at h 2) c) (word64-add (at h 3) d)
-           (word64-add (at h 4) e) (word64-add (at h 5) f) (word64-add (at h 6) g) (word64-add (at h 7) hh))
-      (let* ((t1 (word64-add (word64-add (word64-add hh (sha512-cap-s1 e)) (sha512-ch e f g))
-                            (word64-add (at k i) (at w i))))
-             (t2 (word64-add (sha512-cap-s0 a) (sha512-maj a b c))))
-        (sha512-rounds k w h (fx+ i 1) (word64-add t1 t2) a b c (word64-add d t1) e f g))))
+  ;; Run rounds i..79 on the working variables a..h held as (high, low) 32-bit lanes in locals, so a round allocates
+  ;; nothing; returns the final working variables.
+  (def- sha512-rounds ((k str) (w (i64-vec 160)) (i i64) (ah i64) (al i64) (bh i64) (bl i64) (ch i64) (cl i64)
+                       (dh i64) (dl i64) (eh i64) (el i64) (fh i64) (fl i64) (gh i64) (gl i64) (hh i64) (hl i64))
+                       -> (i64-vec 16)
+    (if (fx= i 80) (i64-vec-from-list (list ah al bh bl ch cl dh dl eh el fh fl gh gl hh hl))
+      (let* ((t1l (fx+ (fx+ (fx+ hl (w64-sigma eh el 14 18 41 1 nil)) (choose32 el fl gl))
+                       (fx+ (bytes-u32-at k (fx+ (fx* i 8) 4)) (i64-vec-ref w (fx+ (fx* i 2) 1)))))
+             (t1h (fx+ (fx+ (fx+ hh (w64-sigma eh el 14 18 41 0 nil)) (choose32 eh fh gh))
+                       (fx+ (fx+ (bytes-u32-at k (fx* i 8)) (i64-vec-ref w (fx* i 2))) (fxshr t1l 32))))
+             (t2l (fx+ (w64-sigma ah al 28 34 39 1 nil) (majority32 al bl cl)))
+             (t2h (fx+ (fx+ (w64-sigma ah al 28 34 39 0 nil) (majority32 ah bh ch)) (fxshr t2l 32)))
+             (nel (fx+ dl (u32 t1l)))
+             (nal (fx+ (u32 t1l) (u32 t2l))))
+        (sha512-rounds k w (fx+ i 1) (u32 (fx+ (fx+ t1h t2h) (fxshr nal 32))) (u32 nal) ah al bh bl ch cl
+          (u32 (fx+ (fx+ dh t1h) (fxshr nel 32))) (u32 nel) eh el fh fl gh gl))))
 
-  ;; Walk SHA-512 blocks without copying a block or rebuilding round constants.
-  (def- sha512-loop ((msg str) (off i64) (k (vec Word64 80)) (h (vec Word64 8))) -> str
-    (if (fx>= off (len msg))
-      (cat (word64-be (at h 0)) (word64-be (at h 1)) (word64-be (at h 2)) (word64-be (at h 3))
-           (word64-be (at h 4)) (word64-be (at h 5)) (word64-be (at h 6)) (word64-be (at h 7)))
-      (let* ((z (make-word64 0 0))
-             (w (sha512-schedule msg off 0 (vec z z z z z z z z z z z z z z z z z z z z
-                      z z z z z z z z z z z z z z z z z z z z
-                      z z z z z z z z z z z z z z z z z z z z
-                      z z z z z z z z z z z z z z z z z z z z))))
+  ;; Add the working variables to the chaining state lane pair by lane pair, modulo 2^64.
+  (def- sha512-add ((h (i64-vec 16)) (v (i64-vec 16)) (i i64) (out (!i64-vec 16))) -> (i64-vec 16)
+    (if (fx= i 16) out
+      (let* ((lo (fx+ (i64-vec-ref h (fx+ i 1)) (i64-vec-ref v (fx+ i 1))))
+             ((out (!i64-vec 16)) (put out i (u32 (fx+ (fx+ (i64-vec-ref h i) (i64-vec-ref v i)) (fxshr lo 32)))))
+             ((out (!i64-vec 16)) (put out (fx+ i 1) (u32 lo))))
+        (sha512-add h v (fx+ i 2) out))))
+
+  ;; Serialize the sixteen state lanes big-endian.
+  (def- sha512-out ((h (i64-vec 16)) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc) (sha512-out h (fx- i 1) (cons (bytes-u32-be (i64-vec-ref h i)) acc))))
+
+  ;; Compress each 128-byte block of the padded message into the state h.
+  (def- sha512-loop ((msg str) (off i64) (k str) (h (i64-vec 16))) -> str
+    (if (fx>= off (len msg)) (sha512-out h 15 nil)
+      (let ((w (sha512-schedule msg off 0 (i64-vec-make 160 0))))
         (sha512-loop msg (fx+ off 128) k
-          (sha512-rounds k w h 0 (at h 0) (at h 1) (at h 2) (at h 3) (at h 4) (at h 5) (at h 6) (at h 7))))))
+          (sha512-add h (sha512-rounds k w 0 (i64-vec-ref h 0) (i64-vec-ref h 1) (i64-vec-ref h 2) (i64-vec-ref h 3)
+                          (i64-vec-ref h 4) (i64-vec-ref h 5) (i64-vec-ref h 6) (i64-vec-ref h 7) (i64-vec-ref h 8)
+                          (i64-vec-ref h 9) (i64-vec-ref h 10) (i64-vec-ref h 11) (i64-vec-ref h 12) (i64-vec-ref h 13)
+                          (i64-vec-ref h 14) (i64-vec-ref h 15))
+            0 (i64-vec-make 16 0))))))
+
+  ;; Initial state lanes read from the static table.
+  (def- sha512-init ((t0 str) (i i64) (v (!i64-vec 16))) -> (i64-vec 16)
+    (if (fx= i 16) v
+      (let (((v (!i64-vec 16)) (put v i (bytes-u32-at t0 (fx* i 4))))) (sha512-init t0 (fx+ i 1) v))))
 
   ;; Compute the raw, 64-byte SHA-512 digest.
   (def sha512-impl ((msg str)) -> str
-    (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-h0)))
+    (sha512-loop (sha512-pad msg) 0 (sha512-k) (sha512-init (sha512-h0) 0 (i64-vec-make 16 0))))
 
   ;; Twice the Edwards constant, used in the extended-coordinate addition formula.
   (def ed-d2 () -> Field (i64-vec-from-list (list 45281625 27714825 36363642 13898781 229458 15978800 54557047 27058993 29715967 9444199)))
@@ -471,6 +494,100 @@
     (let ((masks (if secret (ed-digit-masks digit (i64-vec-make 16 0) 0) nil)))
       (list (ed-table-coord tbl masks digit 0 (i64-vec-make 10 0) 0) (ed-table-coord tbl masks digit 1 (i64-vec-make 10 0) 0)
             (ed-table-coord tbl masks digit 2 (i64-vec-make 10 0) 0) (ed-table-coord tbl masks digit 3 (i64-vec-make 10 0) 0))))
+
+  ;; Emit, at compile time with exact integers, the radix-16 comb table for the Ed25519 base point B as one byte
+  ;; string: for j = 0..31 and k = 1..8 the affine Niels form (y+x, y-x, 2dxy) of [k * 256^j]B, each coordinate as
+  ;; ten radix-2^25.5 limbs of four little-endian bytes (120 bytes per entry, 30,720 bytes in all).
+  (defmacro ed-comb-table-lit ()
+    (let* ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+           (pow (lambda (self b e acc)
+                  (if (= e 0) acc
+                    (self self (mod (* b b) p) (/ e 2) (if (= (mod e 2) 1) (mod (* acc b) p) acc)))))
+           (inv (lambda (x) (pow pow (mod x p) (- p 2) 1)))
+           (d (mod (* -121665 (inv 121666)) p))
+           (add (lambda (a b)
+                  (let* ((x1 (car a)) (y1 (cdr a)) (x2 (car b)) (y2 (cdr b))
+                         (k (mod (* d x1 x2 y1 y2) p))
+                         (q (inv (* (+ 1 k) (- 1 k)))))
+                    (cons (mod (* (+ (* x1 y2) (* y1 x2)) (- 1 k) q) p)
+                          (mod (* (+ (* y1 y2) (* x1 x2)) (+ 1 k) q) p)))))
+           (limbs (lambda (self v i acc)
+                    (if (= i 10) acc
+                      (let* ((w (if (= (mod i 2) 0) 67108864 33554432)) (l (mod v w)))
+                        (self self (/ v w) (+ i 1)
+                          (cons (bytes-byte (/ l 16777216)) (cons (bytes-byte (mod (/ l 65536) 256))
+                            (cons (bytes-byte (mod (/ l 256) 256)) (cons (bytes-byte (mod l 256)) acc)))))))))
+           (niels (lambda (pt acc)
+                    (let ((x (car pt)) (y (cdr pt)))
+                      (limbs limbs (mod (* 2 d x y) p) 0
+                        (limbs limbs (mod (- y x) p) 0 (limbs limbs (mod (+ y x) p) 0 acc))))))
+           (dbl (lambda (self pt n) (if (= n 0) pt (self self (add pt pt) (- n 1)))))
+           (entries (lambda (self base cur k acc)
+                      (let ((acc (niels cur acc)))
+                        (if (= k 8) (cons (dbl dbl cur 5) acc) (self self base (add cur base) (+ k 1) acc)))))
+           (tables (lambda (self base j acc)
+                     (if (= j 32) acc
+                       (let ((r (entries entries base base 1 acc))) (self self (car r) (+ j 1) (cdr r))))))
+           (b (cons 15112221349535400772501151409588531511454012693041857206046113283949847762202
+                    46316835694926478169428394003475163141307993866256225615783033603165251855960)))
+      (bytes-concat (reverse (tables tables b 0 nil)))))
+
+  ;; The comb table above as a static constant string.
+  (def- ed-comb-table () -> str (ed-comb-table-lit))
+
+  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits in [-8, 8) (the top digit in [0, 8]) with
+  ;; arithmetic carries only, so no step branches on a secret nibble.
+  (def- ed-comb-recode ((s str) (i i64) (carry i64) (e (!i64-vec 64))) -> (i64-vec 64)
+    (if (fx= i 64) e
+      (let* ((v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) 15) carry))
+             (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
+             ((e (!i64-vec 64)) (put e i (fx- v (fxshl c 4)))))
+        (ed-comb-recode s (fx+ i 1) c e))))
+
+  ;; Signed radix-16 digits of a 32-byte little-endian scalar below 2^255; every caller passes a clamped or reduced
+  ;; scalar, so the range check never depends on secret data.
+  (def ed-comb-digits ((s str)) -> (i64-vec 64)
+    (if (or (not (fx= (len s) 32)) (fx>= (byte s 31) 128)) (error "Ed25519 comb scalar must be below 2^255")
+      (ed-comb-recode s 0 0 (i64-vec-make 64 0))))
+
+  ;; All-ones when a equals b (both in 0..15), else zero, without a branch.
+  (def- ct-eq-mask ((a i64) (b i64)) -> i64
+    (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
+
+  ;; One limb at byte offset off of every entry of a comb row, each under its mask; all eight are always read.
+  (def- ed-comb-limb ((tbl str) (off i64) (m (i64-vec 9))) -> i64
+    (fxor (fxor (fxor (fxand (i64-vec-ref m 1) (bytes-u32-at tbl off))
+                      (fxand (i64-vec-ref m 2) (bytes-u32-at tbl (fx+ off 120))))
+                (fxor (fxand (i64-vec-ref m 3) (bytes-u32-at tbl (fx+ off 240)))
+                      (fxand (i64-vec-ref m 4) (bytes-u32-at tbl (fx+ off 360)))))
+          (fxor (fxor (fxand (i64-vec-ref m 5) (bytes-u32-at tbl (fx+ off 480)))
+                      (fxand (i64-vec-ref m 6) (bytes-u32-at tbl (fx+ off 600))))
+                (fxor (fxand (i64-vec-ref m 7) (bytes-u32-at tbl (fx+ off 720)))
+                      (fxand (i64-vec-ref m 8) (bytes-u32-at tbl (fx+ off 840)))))))
+
+  ;; Coordinate limbs i.. read from byte offset off; the identity's (1, 1, 0) is or-ed in under mask m[0].
+  (def- ed-comb-coord ((tbl str) (off i64) (m (i64-vec 9)) (one i64) (v (!i64-vec 10)) (i i64)) -> Field
+    (if (fx= i 10) v
+      (let (((v (!i64-vec 10)) (put v i (fxor (ed-comb-limb tbl (fx+ off (fx* i 4)) m)
+                                              (if (fx= i 0) (fxand one (i64-vec-ref m 0)) 0)))))
+        (ed-comb-coord tbl off m one v (fx+ i 1)))))
+
+  ;; Masks selecting entry |digit| (0 meaning the identity) of a comb row.
+  (def- ed-comb-masks ((a i64) (m (!i64-vec 9)) (j i64)) -> (i64-vec 9)
+    (if (fx= j 9) m
+      (let (((m (!i64-vec 9)) (put m j (ct-eq-mask a j)))) (ed-comb-masks a m (fx+ j 1)))))
+
+  ;; Niels coordinates (y+x, y-x, 2dxy) of [|digit| * 256^row]B and the digit's sign bit (1 when negative), read
+  ;; with a full masked scan of the row; the caller applies the sign with masked selection.
+  (def ed-comb-entry ((row i64) (digit i64)) -> (pair (list Field) i64)
+    (let* ((neg (fxxor (fxshr (fx+ digit 16) 4) 1))
+           (a (fx- digit (fx* (fx* 2 neg) digit)))
+           (m (ed-comb-masks a (i64-vec-make 9 0) 0))
+           (tbl (ed-comb-table))
+           (base (fx* row 960)))
+      (cons (list (ed-comb-coord tbl base m 1 (i64-vec-make 10 0) 0) (ed-comb-coord tbl (fx+ base 40) m 1 (i64-vec-make 10 0) 0)
+                  (ed-comb-coord tbl (fx+ base 80) m 0 (i64-vec-make 10 0) 0))
+            neg)))
 
   ;; Expand Ed25519 secret: returns (cons scalar prefix).
   (def ed-expand-secret ((seed str)) -> (pair str str)
