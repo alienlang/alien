@@ -24,6 +24,8 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 
 ## Why Formal Verification (and Why Lean 4)?
 
+In plain terms, Alien's built-in verification lets you effortlessly get strong, machine-checked prevention for entire classes of bugs common in other languages (use-after-free, data races, integer overflow, SQL/HTML injection, out-of-bounds access, and broken business invariants) across **every possible input**, not just the few inputs unit tests happen to try. You do not need to know Lean or formal-methods theory to use it: write ordinary pure functions with short one-line contracts, and Alien's verifiers prove they hold automatically. When you see **"zero `sorry`"** in Alien's docs or output, it simply means every step of the proof was checked by a small mathematical kernel with zero unproven assumptions or skipped cases.
+
 Most software engineers are used to catching bugs with **unit tests**, **fuzzing**, and **type checkers**. Formal verification solves a different problem: proving that a rule holds for **every possible input**, not just the inputs you tested.
 
 | Approach | What It Guarantees | What It Can Still Miss |
