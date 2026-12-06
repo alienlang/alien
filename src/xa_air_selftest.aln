@@ -1,4 +1,3 @@
-
 ;;; xa_air_selftest.aln: AIR region and ownership dataflow checks and the M4a regression suite (Stage-0)
 
 ;;; ============================================================================
@@ -574,6 +573,7 @@
 ;; Lists low-level store/atomic opcodes that bypass the GC write barrier and require a young base for val stores.
 (def xa-air-v-wb-op-p (opstr)
   (or (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.storex")
       (equal opstr "l.store.rel")
       (equal opstr "l.store.sc")
@@ -586,7 +586,7 @@
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args)))
     (cond
-      ((or (equal opstr "l.store") (equal opstr "l.store.rel")
+      ((or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.store.rel")
            (equal opstr "l.store.sc") (equal opstr "l.xchg"))
        (if (and (pairp rem) (pairp (cdr (cdr rem)))) (list (nth 2 rem)) nil))
       ((equal opstr "l.cas")
@@ -1357,7 +1357,8 @@
                       u1)))
            (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u2 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
 
-        ((or (equal opstr "l.store") (equal opstr "l.store.rel") (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
+        ((or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.store.rel")
+             (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
          (let* ((mops (xa-air-v-mem-operands args))
                 (base-op (nth 1 mops))
                 (bnm (if (eq (xa-air-v-op-tag base-op) 'var) (xa-air-v-op-arg1 base-op) nil))
@@ -2630,6 +2631,24 @@
          (e8 (xa-air-m4a-check-pass-all ow-pos nil e7)))
     e8))
 
+;; Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant.
+(def xa-air-m4a-mmio-stage (errs)
+  (let* ((prefix "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()
+                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) ")
+         (suffix " (ret))))")
+         (good (list (list "volatile-store-and-fence"
+                       (cat prefix "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)" suffix))))
+         (bad (list (list "volatile-val-store-needs-wb" (cat prefix "(l.store.vol val dst (i 8) v)" suffix))
+                    (list "io-order-is-not-atomic-order" (cat prefix "(l.store.rel i64 p (i 0) n (ord io-rel))" suffix))
+                    (list "fence-has-no-result" (cat prefix "(= (u i64) (l.fence) (ord io-acq))" suffix))
+                    (list "mixed-fence-orders" (cat prefix "(l.fence io-acq (ord io-seq))" suffix))
+                    (list "fence-does-not-ignore-operand" (cat prefix "(l.fence (i 42) (ord io-seq))" suffix))
+                    (list "fence-must-name-order" (cat prefix "(l.fence n)" suffix))
+                    (list "volatile-store-has-no-order" (cat prefix "(l.store.vol i64 p (i 0) n (ord sc))" suffix))
+                    (list "io-order-cannot-hide" (cat prefix "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))" suffix))
+                    (list "term-has-no-order" (cat prefix "(ret (ord io-seq)))))")))))
+    (xa-air-m4a-check-reject-all bad nil (xa-air-m4a-check-pass-all good nil errs))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 (def xa-air-m4a-selftest ()
   (let* ((e0 (xa-air-m4a-check-tc-slots
@@ -2640,5 +2659,6 @@
                      (list "equal-depth" 440) (list "fmt-depth" 448) (list "errbuf" 65536)
                      (list "efw" 66560))
                nil))
-         (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0))))))))
-         (if (null e8) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e8)))))
+         (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
+         (e9 (xa-air-m4a-mmio-stage e8)))
+    (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))

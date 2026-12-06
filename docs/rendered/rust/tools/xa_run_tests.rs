@@ -2688,6 +2688,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/dwarf_debuginfo_test.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
+        "tests/run_alien_s_s2_mmio_test.aln",
+        "tests/alien_s_s2_mmio_test.aln",
         "tests/run_air_selftest.aln",
         "tests/run_air_m1_selftest.aln",
         "tests/run_air_m2_selftest.aln",
@@ -2949,6 +2951,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
         xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", vec![repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "dwarf-debuginfo (-g)", "", vec![repo, need_cd, "dwarf", xrt_aln_script(repo, "tests/dwarf_debuginfo_test.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", vec![repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "alien-s-s2-mmio-test", "", vec![
+            repo,
+            need_cd,
+            "alien-s-mmio",
+            xrt_aln_script(repo, "tests/run_alien_s_s2_mmio_test.aln", None),
+            env_s
+        ]),
         xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", vec!["--use-compiler", "build/alien-compiler"]), env_s, wd, None),
         xrt_mk_job(sym("temp-cmd"), "air-selftest", "", vec![repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", vec![repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]),

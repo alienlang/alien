@@ -1,10 +1,11 @@
-// [Alien pure view (ts) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -1250,6 +1251,9 @@ export function xaAirRtSExprType(x: unknown, env: unknown, fs: unknown): unknown
       const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
       const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
       return cons(sym("i64"), [sym("xa-s-load-w"), w, 0n, mode, head(sl), nth(1n, sl), idx]);
+    } else if (((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
+      al_truthy(xaAirRtSFormP(x, 3n)))) {
+      return cons(sym("i64"), xaAirRtSMmioForm(x, env, fs, null));
     } else if ((al_eq(op, sym("sizeof")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
       return cons(sym("i64"), nth(0n, xaAirRtSLookupStruct(nth(1n, x), env)));
     } else if ((al_eq(op, sym("offsetof")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
@@ -1549,6 +1553,20 @@ export function xaAirRtSWhileFix(x: unknown, env: unknown, base: unknown, cands:
   }
 }
 
+/** Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer. */
+export function xaAirRtSMmioForm(x: unknown, env: unknown, fs: unknown, writeP: unknown): unknown {
+  const op = head(x);
+  const w = ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) ? 4n : 8n);
+  const sl = (al_truthy(writeP) ? xaAirRtSMutSlice(nth(1n, x), env) : xaAirRtSSlice(nth(1n, x), env));
+  const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+  const args = [w, head(sl), nth(1n, sl), nth(3n, sl), idx];
+  if (al_truthy(writeP)) {
+    return cons(sym("xa-s-mmio-put"), append(args, [xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs)]));
+  } else {
+    return cons(sym("xa-s-mmio-load"), args);
+  }
+}
+
 /**
  * Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
  * of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
@@ -1594,6 +1612,19 @@ export function xaAirRtSStmt(x: unknown, env: unknown, fs: unknown, brk: unknown
       return [
         [sym("xa-s-put-w"), w, 0n, mode, head(sl), nth(1n, sl), idx, val],
         xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs),
+        null,
+        brk
+      ];
+    } else if (((al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!"))) && (n === 4n))) {
+      return [xaAirRtSMmioForm(x, env, fs, true), fs, null, brk];
+    } else if (((n === 1n) &&
+      al_truthy(xaAirRtInListP(op, [sym("fence-acq"), sym("fence-rel"), sym("fence-seq")])))) {
+      return [
+        [
+          sym("fence"),
+          (al_eq(op, sym("fence-acq")) ? sym("io-acq") : (al_eq(op, sym("fence-rel")) ? sym("io-rel") : sym("io-seq")))
+        ],
+        fs,
         null,
         brk
       ];
@@ -1824,7 +1855,7 @@ export function xaAirRtSCallArgs(args: unknown, kinds: unknown, env: unknown, fs
   }
 }
 
-/** Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`. */
+/** Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O. */
 export function xaAirRtSExpandCallLeaf(callee: unknown, args: unknown, env: unknown, fs: unknown): unknown {
   const cnm = xaAirRtSName(callee);
   const ftbl = xaSbGetVal("xa-s-fns", env);
@@ -1832,29 +1863,89 @@ export function xaAirRtSExpandCallLeaf(callee: unknown, args: unknown, env: unkn
   if ((e === null)) {
     throw new Error(("Alien-S: unknown call-leaf callee " + cnm));
   } else {
-    return cons(sym("xa-s-call-leaf"), cons(cnm, xaAirRtSCallArgs(args, tail(e), env, fs, new Map(), null)));
+    const syncs = xaSbGetVal("xa-s-syncs", env);
+    const op = (
+      al_eq(xaSbGetVal(cnm, syncs), sym("sync"))
+        ? sym("xa-s-call-leaf-sync")
+        : sym("xa-s-call-leaf")
+    );
+    return cons(op, cons(cnm, xaAirRtSCallArgs(args, tail(e), env, fs, new Map(), null)));
   }
 }
 
-/** Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`. */
-export function xaAirRtSCollectCalls(stk: unknown, acc: unknown): unknown {
-  if ((stk === null)) {
-    return acc;
-  } else if ((!pairp(head(stk)))) {
-    return xaAirRtSCollectCalls(tail(stk), acc);
-  } else if ((al_truthy(xaAirProperListP(head(stk))) &&
-    (xaListLen(head(stk)) >= 2n) &&
-    al_eq(head(head(stk)), sym("call-leaf")) &&
-    symbolp(nth(1n, head(stk))))) {
-    const cnm = symbolToString(nth(1n, head(stk)));
-    const acc1 = (al_truthy(xaAirRtInListP(cnm, acc)) ? acc : cons(cnm, acc));
-    return xaAirRtSCollectCalls(xaAppendFast(tail(tail(head(stk))), tail(stk)), acc1);
+/** Identifies the Typed Alien-S operations that introduce hardware I/O synchronization. */
+export function xaAirRtSIoOpP(op: unknown): unknown {
+  return (
+    al_eq(op, sym("fence-acq")) ||
+    (
+      al_eq(op, sym("fence-rel")) ||
+      (
+        al_eq(op, sym("fence-seq")) ||
+        (
+          al_eq(op, sym("mmio-load-u32")) ||
+          (
+            al_eq(op, sym("mmio-load-u64")) ||
+            (al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!")))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Pushes let initializers, not bindings themselves: a variable name is not an operator. */
+export function xaAirRtSPushInits(bindings: unknown, stk: unknown): unknown {
+  if ((!pairp(bindings))) {
+    return stk;
   } else {
-    return xaAirRtSCollectCalls(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+    const b = head(bindings);
+    return xaAirRtSPushInits(tail(bindings), (
+      (pairp(b) && al_truthy(xaAirProperListP(b)) && (xaListLen(b) === 3n))
+        ? cons(nth(2n, b), stk)
+        : stk
+    ));
   }
 }
 
-/** Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS. */
+/** Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes. */
+export function xaAirRtSCollectDeps(stk: unknown, callees: unknown, sync: unknown): unknown {
+  if ((stk === null)) {
+    return cons(callees, sync);
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if ((!(pairp(x) && al_truthy(xaAirProperListP(x))))) {
+      return xaAirRtSCollectDeps(rest, callees, sync);
+    } else {
+      const op = head(x);
+      const args = tail(x);
+      if (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && pairp(args))) {
+        return xaAirRtSCollectDeps(xaAirRtSPushInits(head(args), xaAppendFast(tail(args), rest)), callees, sync);
+      } else if ((al_eq(op, sym("call-leaf")) && pairp(args) && symbolp(head(args)))) {
+        const nm = symbolToString(head(args));
+        const cs = (al_truthy(xaAirRtInListP(nm, callees)) ? callees : cons(nm, callees));
+        return xaAirRtSCollectDeps(xaAppendFast(tail(args), rest), cs, sync);
+      } else {
+        const tail_2 = xaAppendFast(args, rest);
+        const todo = (pairp(op) ? cons(op, tail_2) : tail_2);
+        return xaAirRtSCollectDeps(todo, callees, (al_truthy(sync) ? sync : xaAirRtSIoOpP(op)));
+      }
+    }
+  }
+}
+
+/** Queries already-completed callees in dependency order to propagate synchronization transitively. */
+export function xaAirRtSSyncCalleeP(callees: unknown, state: unknown): unknown {
+  if ((callees === null)) {
+    return null;
+  } else if (al_eq(xaSbGetVal(head(callees), state), sym("sync"))) {
+    return true;
+  } else {
+    return xaAirRtSSyncCalleeP(tail(callees), state);
+  }
+}
+
+/** Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers. */
 export function xaAirRtSDagDfs(stk: unknown, edges: unknown, state: unknown): unknown {
   if ((stk === null)) {
     return state;
@@ -1862,15 +1953,18 @@ export function xaAirRtSDagDfs(stk: unknown, edges: unknown, state: unknown): un
     const top = head(stk);
     const kind = head(top);
     const nm = tail(top);
+    const mark = xaSbGetVal(nm, state);
     if (al_eq(kind, sym("done"))) {
-      return xaAirRtSDagDfs(tail(stk), edges, xaSbPut(nm, sym("black"), state));
-    } else if (al_eq(xaSbGetVal(nm, state), sym("gray"))) {
+      const dep = xaSbGetVal(nm, edges);
+      const sync = (pairp(dep) ? al_or(tail(dep), () => xaAirRtSSyncCalleeP(head(dep), state)) : null);
+      return xaAirRtSDagDfs(tail(stk), edges, xaSbPut(nm, (al_truthy(sync) ? sym("sync") : sym("nosync")), state));
+    } else if (al_eq(mark, sym("gray"))) {
       throw new Error(("Alien-S: recursive call-leaf cycle involving " + nm));
-    } else if (al_eq(xaSbGetVal(nm, state), sym("black"))) {
+    } else if ((!(mark === null))) {
       return xaAirRtSDagDfs(tail(stk), edges, state);
     } else {
-      const callees = xaSbGetVal(nm, edges);
-      return xaAirRtSDagDfs(xaAirRtSPushVisits(callees, cons(cons(sym("done"), nm), tail(stk))), edges, xaSbPut(nm, sym("gray"), state));
+      const dep = xaSbGetVal(nm, edges);
+      return xaAirRtSDagDfs(xaAirRtSPushVisits((pairp(dep) ? head(dep) : null), cons(cons(sym("done"), nm), tail(stk))), edges, xaSbPut(nm, sym("gray"), state));
     }
   }
 }
@@ -1884,10 +1978,10 @@ export function xaAirRtSPushVisits(cs: unknown, stk: unknown): unknown {
   }
 }
 
-/** Checks every leaf in `names` for acyclicity in `edges`. */
+/** Checks every leaf and returns the finalized name-to-sync-mark map. */
 export function xaAirRtSCheckDag(names: unknown, edges: unknown, state: unknown): unknown {
   if ((names === null)) {
-    return true;
+    return state;
   } else {
     return xaAirRtSCheckDag(tail(names), edges, xaAirRtSDagDfs([cons(sym("visit"), head(names))], edges, state));
   }
@@ -1916,8 +2010,8 @@ export function xaAirRtSScanMod(forms: unknown, stbl: unknown, ftbl: unknown, ed
       );
       const kinds = xaAirRtSParamKinds(nth(2n, f), null, 0n);
       const src = tail(tail(tail(tail(tail(f)))));
-      const cs = xaAirRtSCollectCalls(src, null);
-      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, kinds, ftbl), xaSbPut(nm, cs, edges), cons(f, defs), cons(nm, names));
+      const dep = xaAirRtSCollectDeps(src, null, null);
+      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, kinds, ftbl), xaSbPut(nm, dep, edges), cons(f, defs), cons(nm, names));
     } else {
       throw new Error("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
     }
@@ -1925,7 +2019,7 @@ export function xaAirRtSScanMod(forms: unknown, stbl: unknown, ftbl: unknown, ed
 }
 
 /** Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form. */
-export function xaAirRtSExpandIn(form: unknown, stbl: unknown, ftbl: unknown): unknown {
+export function xaAirRtSExpandIn(form: unknown, stbl: unknown, ftbl: unknown, syncs: unknown): unknown {
   if ((!(pairp(form) &&
     al_truthy(xaAirProperListP(form)) &&
     (xaListLen(form) >= 6n) &&
@@ -1940,7 +2034,7 @@ export function xaAirRtSExpandIn(form: unknown, stbl: unknown, ftbl: unknown): u
     const src = tail(tail(tail(tail(tail(form)))));
     const env0 = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
     const env1 = ((stbl === null) ? env0 : xaSbPut("xa-s-structs", stbl, env0));
-    const env = ((ftbl === null) ? env1 : xaSbPut("xa-s-fns", ftbl, env1));
+    const env = ((ftbl === null) ? env1 : xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)));
     const body = nth(0n, xaAirRtSStmts(src, env, null, sym("none"), null, null));
     const ptrs = nth(2n, p);
     const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
@@ -1964,15 +2058,15 @@ export function xaAirRtSExpandIn(form: unknown, stbl: unknown, ftbl: unknown): u
 
 /** Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form. */
 export function xaAirRtSExpand(form: unknown): unknown {
-  return xaAirRtSExpandIn(form, null, null);
+  return xaAirRtSExpandIn(form, null, null, null);
 }
 
 /** Expands all def forms in a scanned module into routine ASTs in declaration order. */
-export function xaAirRtSExpandDefs(defs: unknown, stbl: unknown, ftbl: unknown, acc: unknown): unknown {
+export function xaAirRtSExpandDefs(defs: unknown, stbl: unknown, ftbl: unknown, syncs: unknown, acc: unknown): unknown {
   if ((defs === null)) {
     return reverse(acc);
   } else {
-    return xaAirRtSExpandDefs(tail(defs), stbl, ftbl, cons(xaAirRtSExpandIn(head(defs), stbl, ftbl), acc));
+    return xaAirRtSExpandDefs(tail(defs), stbl, ftbl, syncs, cons(xaAirRtSExpandIn(head(defs), stbl, ftbl, syncs), acc));
   }
 }
 
@@ -1984,7 +2078,7 @@ export function xaAirRtSExpandMod(forms: unknown): unknown {
   const edges = nth(2n, sc);
   const defs = nth(3n, sc);
   const names = nth(4n, sc);
-  const dagOk = xaAirRtSCheckDag(names, edges, new Map());
-  return xaAirRtSExpandDefs(defs, stbl, ftbl, null);
+  const syncs = xaAirRtSCheckDag(names, edges, new Map());
+  return xaAirRtSExpandDefs(defs, stbl, ftbl, syncs, null);
 }
 

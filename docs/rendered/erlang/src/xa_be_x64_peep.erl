@@ -1252,7 +1252,8 @@ xa_be_x64_peep_feeds_fx_guard_p(D, Xs, Fuel) ->
                         (Op =:= 8) orelse
                         (Op =:= 9) orelse
                         (Op =:= 21) orelse
-                        (Op =:= 75)) of
+                        (Op =:= 75) orelse
+                        (Op =:= 186)) of
                         true -> nil;
                         false -> case al_truthy(xa_be_x64_peep_overwrites_gpr_p(Ins, D)) of
                             true -> nil;

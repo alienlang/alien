@@ -3460,7 +3460,7 @@ def xa_be_a64_chk_one_inst_g2(ins, idx, errs, op):
             return errs
         else:
             return cons(("invalid single-reg operand at #" + str(idx)), errs)
-    elif al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")):
+    elif al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("dmb-oshld")) or al_equal(__xar_case_k, sym("dmb-osh")) or al_equal(__xar_case_k, sym("dmb-ishld")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("dsb-sy")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")):
         return errs
     elif al_equal(__xar_case_k, sym("svc")) or al_equal(__xar_case_k, sym("brk")):
         if (al_truthy(xa_be_a64_chk_fx_p(nth(1, ins))) and (nth(1, ins) >= 0) and (nth(1, ins) <= 65535)):

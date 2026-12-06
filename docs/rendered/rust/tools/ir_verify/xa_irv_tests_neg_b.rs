@@ -8908,6 +8908,36 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![20, 1515870755],
             vec![12, 4, 24],
             vec![9, "rt_err_type"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-3",
+            "xfn_s2_684",
+            0,
+            true,
+            vec![0, "xfn_s2_684"],
+            vec![1, 0, 7],
+            vec![186, 3],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-kind-float",
+            "xfn_s2_685",
+            0,
+            true,
+            vec![0, "xfn_s2_685"],
+            vec![1, 0, 7],
+            vec![186, 1.5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s2-fence-extra-arg",
+            "xfn_s2_686",
+            0,
+            true,
+            vec![0, "xfn_s2_686"],
+            vec![1, 0, 7],
+            vec![186, 1, 2],
+            vec![21]
         )
     ]
 }

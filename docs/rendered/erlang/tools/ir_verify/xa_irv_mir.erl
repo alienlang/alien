@@ -644,8 +644,8 @@ xav_amir_rt_data_lbl_p(Lbl) ->
     end.
 
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
-%% Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
-%% rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+%% Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+%% I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set(), xai_str_set(), boolean()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
@@ -655,12 +655,14 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 183) orelse
+                (Op > 186) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
-                (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..183: " ++ al_str(Op));
+                (Op =:= 182) orelse
+                (Op =:= 184) orelse
+                (Op =:= 185)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..186: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -818,6 +820,13 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             (xav_i2(Ins) =< 63)) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rotate immediate out of 0..63 in op 183")
+                        end;
+                        186 -> case ((Alen =:= 2) andalso
+                            al_truthy(fixnump(xav_i1(Ins))) andalso
+                            (xav_i1(Ins) >= 0) andalso
+                            (xav_i1(Ins) =< 2)) of
+                            true -> nil;
+                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": fence kind out of 0..2 in op 186")
                         end;
                         _ -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
                     end
@@ -997,7 +1006,7 @@ xav_amir_rw_masks(Ins) ->
         144 -> {values, (xav_bitm(xav_i1(Ins)) bor xav_bitm(xav_i3(Ins))), 0, 0, 0};
         145 -> {values, xav_bitm(xav_i3(Ins)), xav_bitm(xav_i2(Ins)), 0, 0};
         148 -> {values, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins)), 0, 0};
-        150 -> {values, 0, 0, 0, 0};
+        AlCase_1 when AlCase_1 =:= 150; AlCase_1 =:= 186 -> {values, 0, 0, 0, 0};
         _ -> xav_inst_rw_masks(Ins)
     end.
 

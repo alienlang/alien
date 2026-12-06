@@ -21,6 +21,36 @@ Alien-S is intended to feel like Alien at the source level and like C at the mem
 - Multi-leaf modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) add fixed-layout plain-data structs over normal-memory slices (`(struct-layout [:packed] Name (field u8|u16|u32|u64|i64) ...)`, `sizeof <= 65536`, `(sizeof Name)`, `(offsetof Name field)`, `(field-get Name field slice base-off)`, `(field-put! Name field mut-slice base-off val)` checking `base-off` against `offset + width` before adding `offset`) and acyclic non-GC leaf calls (`(call-leaf callee args...)` capped at 6 flattened ABI words, permitting `(slice u8 mut) -> (slice u8)` narrowing, rejecting direct/mutual recursion cycles, reserved prefixes, and same-variable double-`mut` passes, and lowering to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64; see [`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln); [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln) differentially fuzzes every S1 form, trap boundary and bounds-check elision on both targets against a C reference). No allocation, tagged values, raw pointer casts, or inline assembly are permitted in this typed subset; every routine remains a `noguard` leaf with no GC safepoint on the normal path. Module leaves use a raw, single-result ABI (`no-tc`) and do not update Alien's multiple-value thread state. Standalone runtime leaves retain the runtime ABI. The runtime's lower-level Alien-S v2 `routine` forms handle allocation, tag operations, and target-specific intrinsics.
 - Leaf code generation: a checked field access with a variable base forms `ptr + base` once and folds the field offset into the memory operand (the address is reused along the guard chain that dominates it); an in-range literal stored to a narrow field needs no value guard; and an index proven nonnegative with a small upper bound needs only the single guard `len < idx + width`. On x86-64, [`xa-be-x64-leaf-call-p`](../src/xa_be_x64_api.aln) treats a `call-leaf` site as a call-graph edge, so callers of no-heap-regs leaves also unlock `r12`/`r13`. A leaf compiled earlier in the same module records the caller-saved registers its final code can write ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api.aln)). Later calls to it then clobber only those registers, its argument registers, `rax`, and the flags. Any unaudited instruction, FP/SIMD write, or unknown call target falls back to the full caller-saved set. Leaves called from inside the module start on a 16-byte boundary.
 
+## Checked MMIO and hardware fences
+
+On x86-64 and AArch64, typed leaves can access a caller-supplied device mapping through a byte slice. Use these explicit MMIO operations, not the normal-memory `at`, `load-u*`, `put*!`, or struct field operations:
+
+| Operation | Result or value |
+|---|---|
+| `(mmio-load-u32 regs off)` | Zero-extended `i64` |
+| `(mmio-load-u64 regs off)` | Raw `i64` bit pattern |
+| `(mmio-put-u32! regs off val)` | Store unsigned `0..4294967295` |
+| `(mmio-put-u64! regs off val)` | Store any `i64` bit pattern |
+
+Loads accept `(slice u8)` or `(slice u8 mut)`; writes require `(slice u8 mut)`. Offsets and lengths are **bytes**. Both the mapping base and `off` must be multiples of the register width, and `len >= width` and `0 <= off <= len - width` must hold. Misalignment, an out-of-range offset, or an out-of-range `u32` value traps with `bounds` before that register is touched. For example, offset 4 is aligned for a 32-bit register but not a 64-bit register. A valid access emits one little-endian, exact-width volatile operation (`l.load.vol` or `l.store.vol`), even if its result is ignored or the same register was just accessed. The compiler cannot merge, eliminate, or hoist the access. Volatility does not itself provide hardware ordering or make an access an atomic read-modify-write.
+
+| Statement | x86-64 | AArch64 |
+|---|---|---|
+| `(fence-acq)` | `lfence` | `dmb oshld` |
+| `(fence-rel)` | `sfence` | `dmb osh` |
+| `(fence-seq)` | `mfence` | `dsb sy` |
+
+These are hardware and compiler barriers. Use acquire after a device read before consuming data and release to order publication stores before a notification store. On x86-64, `fence-rel` (`sfence`) orders stores only, including write-combining stores. Regular write-back loads already stay ordered before later stores under x86-64 TSO; `sfence` itself does not order loads. Use `fence-seq` (`mfence`) when the protocol needs a full load/store barrier, for example with earlier loads from write-combining memory. On AArch64, `dmb oshld` orders prior loads and `dmb osh` orders prior loads and stores at Outer Shareable scope. Use `dsb sy` for Full System scope or when the core must wait for prior memory accesses to complete.
+
+No fence configures memory attributes, performs cache maintenance, or substitutes for a device-specific readback. The caller must supply a live device mapping with suitable memory attributes and use only widths and directions the device supports. The checked path is `noguard`, allocation-free and has no GC safepoints. `call-leaf` carries synchronization effects only for callees that perform MMIO or fences directly or through another leaf.
+
+```lisp
+(def notify-queue ((regs (slice u8 mut)) (queue i64)) -> i64
+  (fence-rel)
+  (mmio-put-u32! regs 80 queue) ;; virtio-mmio QueueNotify register, byte offset 0x50
+  (return 0))
+```
+
 ## How Alien builds with it
 
 ```text
@@ -29,7 +59,7 @@ Alien source → AIR-H ─── legalize ──┐
 Typed Alien-S → runtime `routine` ──┘
 ```
 
-[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L1228) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
+[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L1282) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
 
 Typed Alien-S runtime leaves:
 
@@ -40,4 +70,4 @@ Typed Alien-S runtime leaves:
 
 On x86-64, all runtime routines (including these Typed Alien-S leaves) are preassembled into the generated template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) (regenerate them with `make templates` after changing them, and check them with `make templates-check`); on AArch64 (`--target aarch64-linux`), runtime lowering runs as part of compilation.
 
-Next: freestanding bare-metal targets (`x86_64-none` / `aarch64-none`), `volatile` aligned MMIO slice views, atomic slice ops, ISR calling conventions, and Lean 4 extraction for Typed Alien-S modules (see [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md)).
+Next: freestanding bare-metal targets (`x86_64-none` / `aarch64-none`), atomic slice ops, ISR calling conventions, and Lean 4 extraction for Typed Alien-S modules (see [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md)).

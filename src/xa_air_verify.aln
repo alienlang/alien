@@ -333,6 +333,7 @@
       (equal opstr "l.load.imm")
       (equal opstr "l.load.vol")
       (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.store.wb")
       (equal opstr "v.load")
       (equal opstr "v.store")
@@ -452,8 +453,8 @@
 
 ;; Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 (def xa-air-v-ptr-mem-store-op-p (opstr)
-  (or (equal opstr "l.store") (equal opstr "l.storex") (equal opstr "l.store.rel") (equal opstr "l.store.sc")
-      (equal opstr "l.tc.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")))
+  (or (equal opstr "l.store") (equal opstr "l.store.vol") (equal opstr "l.storex")
+      (equal opstr "l.store.rel") (equal opstr "l.store.sc") (equal opstr "l.tc.store") (equal opstr "l.cas") (equal opstr "l.xchg") (equal opstr "l.xadd")))
 
 ;; Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 (def xa-air-v-last-arg (args)
@@ -555,6 +556,7 @@
 ;; Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 (def xa-air-v-atomic-ord-bad-p (opstr ostr)
   (cond
+    ((xa-air-io-ord-p ostr) (not (equal opstr "l.fence")))
     ((equal opstr "l.load.acq")
      (or (equal ostr "rel") (equal ostr "release")
          (equal ostr "acqrel") (equal ostr "acq_rel")
@@ -608,23 +610,42 @@
           (let ((ki (xa-air-kind-info (cdr kh))))
             (if (null ki) nil (nth 1 ki))))))))
 
+;; Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+(def xa-air-v-explicit-ord (opstr args attrs)
+  (let* ((oa1 (xa-air-v-get-attr attrs "ord"))
+         (oa2 (if (null oa1) (xa-air-v-get-attr attrs "ordering") oa1)))
+    (if (and (null oa2) (equal opstr "l.fence") (pairp args)
+             (or (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                 (eq (xa-air-v-op-tag (car args)) 'imm-str)))
+      (cons t (xa-air-v-op-arg1 (car args)))
+      oa2)))
+
+;; Returns the hardware I/O fence order for both canonical attributes and positional spelling.
+(def xa-air-v-io-fence-ord (args attrs)
+  (let* ((oa (xa-air-v-explicit-ord "l.fence" args attrs))
+         (ord (if (null oa) nil (str (cdr oa)))))
+    (if (xa-air-io-ord-p ord) ord nil)))
+
+;; Count both spellings so extra ordering clauses cannot be silently ignored.
+(def xa-air-v-ord-attr-count (attrs)
+  (fx+ (xa-air-v-count-tag attrs "ord" 0) (xa-air-v-count-tag attrs "ordering" 0)))
+
 ;; Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 (def xa-air-v-check-atomic (opstr flags args attrs valtbl blocks fn-name blk-name src errs)
   (if (fx= (fxand flags 8) 0)
-    errs
-    (let* ((ord-cnt (fx+ (xa-air-v-count-tag attrs "ord" 0)
-                         (xa-air-v-count-tag attrs "ordering" 0)))
-           (e0 (if (fx> ord-cnt 1)
-                 (xa-air-v-push-err errs fn-name blk-name src
-                   (cat "Duplicate ord attribute on atomic op " opstr))
-                 errs))
-           (oa1 (xa-air-v-get-attr attrs "ord"))
-           (oa2 (if (null oa1) (xa-air-v-get-attr attrs "ordering") oa1))
-           (oa (if (and (null oa2) (equal opstr "l.fence") (pairp args)
-                        (or (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                            (eq (xa-air-v-op-tag (car args)) 'imm-str)))
-                 (cons t (xa-air-v-op-arg1 (car args)))
-                 oa2))
+    (if (and (pairp attrs) (fx> (xa-air-v-ord-attr-count attrs) 0))
+      (xa-air-v-push-err errs fn-name blk-name src "Ordering attributes are only valid on atomic ops and l.fence")
+      errs)
+    (let* ((ord-cnt (xa-air-v-ord-attr-count attrs))
+           (e0 (cond
+                 ((fx> ord-cnt 1)
+                  (xa-air-v-push-err errs fn-name blk-name src
+                    (cat "Duplicate ord attribute on atomic op " opstr)))
+                 ((and (equal opstr "l.fence") (pairp args) (fx> ord-cnt 0))
+                  (xa-air-v-push-err errs fn-name blk-name src
+                    "l.fence cannot mix a positional ordering and an ordering attribute"))
+                 (t errs)))
+           (oa (xa-air-v-explicit-ord opstr args attrs))
            (e1
              (cond
                ((null oa)
@@ -815,6 +836,7 @@
       (equal opstr "l.load.sc")
       (equal opstr "l.loadx")
       (equal opstr "l.store")
+      (equal opstr "l.store.vol")
       (equal opstr "l.store.rel")
       (equal opstr "l.store.sc")
       (equal opstr "l.storex")
@@ -871,7 +893,8 @@
                     e2 (xa-air-v-push-err e2 fn-name blk-name src "l.loadx base must be val or ptr"))))
          (if (and (not (null ity)) (xa-air-v-type-is-p ity "i64"))
            e3 (xa-air-v-push-err e3 fn-name blk-name src "l.loadx index must be i64"))))
-      ((or (equal opstr "l.store") (equal opstr "l.store.rel") (equal opstr "l.store.sc"))
+      ((or (equal opstr "l.store") (equal opstr "l.store.vol")
+           (equal opstr "l.store.rel") (equal opstr "l.store.sc"))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
               (rem (if has-ty (cdr args) args))
@@ -1687,6 +1710,9 @@
 (def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let ((opstr (str (xa-air-inst-op inst))))
     (cond
+      ((equal opstr "l.fence")
+       (if (null (xa-air-inst-dsts inst)) errs
+         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) "l.fence cannot have dsts")))
       ((xa-air-v-typing-mem-op-p opstr)
        (xa-air-v-check-inst-typing-mem inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-conv-op-p opstr)
@@ -2119,7 +2145,11 @@
                                 (xa-cat5 "Terminator arg count mismatch for " opstr ": got " (str nargs)
                                   (xa-cat5 ", expected [" (str min-a) ".." (str max-a) "]"))))))
                    eb)))
-           (e2a (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1))
+           (attrs (xa-air-term-attrs term))
+           (e1a (if (and (pairp attrs) (fx> (xa-air-v-ord-attr-count attrs) 0))
+                  (xa-air-v-push-err e1 fn-name blk-name src "Ordering attributes are not valid on terminators")
+                  e1))
+           (e2a (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1a))
            (e2 (if (and (not (xa-air-v-tailcall-op-p opstr))
                         (not (null (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))))
                  (xa-air-v-push-err e2a fn-name blk-name src

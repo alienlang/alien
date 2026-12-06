@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/5, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/16, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_ra_remat/5, xa_be_a64_remat_st_loop/3, xa_be_a64_remat_selftest/0, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_compile_full_rt_packed/5, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4]).
 
@@ -2571,6 +2571,36 @@ xa_be_a64_peep_final_reloads_loop(Xs, SafeSlotMin, Acc) ->
             end
     end.
 
+%% Check whether one block contains any volatile memory op (`l.load.vol` or `l.store.vol`).
+% local
+xa_be_a64_blk_has_vol_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = xa_air_inst_op(xa_air_v_inst_at(Insts, I)),
+            ((Op =:= 'l.load.vol') orelse
+                (Op =:= "l.load.vol") orelse
+                (Op =:= 'l.store.vol') orelse
+                (Op =:= "l.store.vol"))
+        end) of
+            true -> true;
+            false -> xa_be_a64_blk_has_vol_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Check whether any block in `blks` contains a volatile load or store, so post-peephole LDP/STP pairing stays frame-only.
+% local
+xa_be_a64_fn_has_vol_p(Blks, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, I)),
+            case al_truthy(xa_be_a64_blk_has_vol_p(Insts, 0, xa_air_v_ninsts(Insts))) of
+                true -> true;
+                false -> xa_be_a64_fn_has_vol_p(Blks, al_wrap((I + 1)), N)
+            end
+    end.
+
 %% MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 %% their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
 %% spilled constants rematerialized (xa-air-ra-remat-fn) when that keeps the frame no larger. The O(N) fast
@@ -2741,7 +2771,8 @@ xa_be_a64_compile_fn_with_tgt_sv(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
             SwRes = xa_be_a64_shrink_wrap(IrCcsw, Fr, NoguardP, HasFp, al_cdr(Em)),
             IrScm = xa_be_a64_peep_sink_cold_mov(al_car(SwRes)),
             IrThr = xa_be_a64_peep_thread_jmps_late(IrScm),
-            IrPair = xa_be_a64_peep_pair_ldst(IrThr, nil),
+            HasVol = xa_be_a64_fn_has_vol_p(Blks, 0, Nblks),
+            IrPair = xa_be_a64_peep_pair_ldst_ex(IrThr, nil, HasVol),
             IrList = xa_be_a64_peep_final_reloads(IrPair, SafeSlotMin, nil),
             NewCmod = al_cdr(SwRes),
             NGcSlots = xa_be_a64_fr_n_tot(Fr),

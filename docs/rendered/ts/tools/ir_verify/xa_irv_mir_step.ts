@@ -2944,7 +2944,7 @@ export function xavAmirJtblsShapeErr(jtbls: unknown, fnName: string): unknown {
 /**
  * AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
  * nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
- * instruction (opcodes in 0..183), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+ * instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
  */
 export function xavAmirShapeErr(fents: unknown): unknown {
   if ((!pairp(fents))) {
@@ -2955,7 +2955,7 @@ export function xavAmirShapeErr(fents: unknown): unknown {
     const okEnt = (al_bool((flen === 5n)) || al_bool((flen === 6n)));
     const ngc = (al_truthy(okEnt) ? nth(1n, fe) : 0n);
     const e = ((!al_truthy(okEnt)) ? null : ((!(numberp(ngc) && (ngc >= 0n) && (ngc <= 2147483647n))) ? (al_str(nth(0n, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + al_str(ngc)) : (() => {
-      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 183n);
+      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 186n);
       if ((!(ie === null))) {
         return ie;
       } else if ((flen === 6n)) {

@@ -534,22 +534,25 @@ def xa_air_op_takes_type0_p(op):
                 (
                     al_equal(op, "l.store") or
                     (
-                        al_equal(op, "l.loadx") or
+                        al_equal(op, "l.store.vol") or
                         (
-                            al_equal(op, "l.storex") or
+                            al_equal(op, "l.loadx") or
                             (
-                                al_equal(op, "l.load.acq") or
+                                al_equal(op, "l.storex") or
                                 (
-                                    al_equal(op, "l.load.sc") or
+                                    al_equal(op, "l.load.acq") or
                                     (
-                                        al_equal(op, "l.store.rel") or
+                                        al_equal(op, "l.load.sc") or
                                         (
-                                            al_equal(op, "l.store.sc") or
+                                            al_equal(op, "l.store.rel") or
                                             (
-                                                al_equal(op, "l.cas") or
+                                                al_equal(op, "l.store.sc") or
                                                 (
-                                                    al_equal(op, "l.xchg") or
-                                                    (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))
+                                                    al_equal(op, "l.cas") or
+                                                    (
+                                                        al_equal(op, "l.xchg") or
+                                                        (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))
+                                                    )
                                                 )
                                             )
                                         )

@@ -8714,6 +8714,36 @@ function xavAirNegGroup38() {
       [20n, 1515870755n],
       [12n, 4n, 24n],
       [9n, "rt_err_type"]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-s2-fence-kind-3",
+      "xfn_s2_684",
+      0n,
+      true,
+      [0n, "xfn_s2_684"],
+      [1n, 0n, 7n],
+      [186n, 3n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-s2-fence-kind-float",
+      "xfn_s2_685",
+      0n,
+      true,
+      [0n, "xfn_s2_685"],
+      [1n, 0n, 7n],
+      [186n, 1.5],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-s2-fence-extra-arg",
+      "xfn_s2_686",
+      0n,
+      true,
+      [0n, "xfn_s2_686"],
+      [1n, 0n, 7n],
+      [186n, 1n, 2n],
+      [21n]
     )
   ];
 }

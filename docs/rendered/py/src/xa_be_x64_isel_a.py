@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1269,7 +1269,7 @@ def xa_be_x64_load_i16_safe(dst_xloc, base_reg, disp, fr, st):
         __th_4 = xa_be_x64_store_gpr(dst_xloc, t0, __th_3)
         return xa_be_x64_emit([2, t0, 5, tmp1], __th_4)
 
-# Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol)
+# Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
 def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data_map, st):
     dg = xa_be_x64_op_gpr_id(dst_xloc)
     need_save_rcx = al_bool((not al_num_eq(dg, 1)))
@@ -1428,6 +1428,28 @@ def xa_be_x64_emit_sc_fence(fr, st):
     __th_1 = st
     __th_2 = xa_be_x64_emit([4, 11, 0], __th_1)
     return xa_be_x64_emit([73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
+
+# Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+# preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+def xa_be_x64_emit_fence(ins, args, fr, st):
+    io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins))
+    if al_equal(io_ord, "io-acq"):
+        return xa_be_x64_emit([186, 0], st)
+    elif al_equal(io_ord, "io-rel"):
+        return xa_be_x64_emit([186, 1], st)
+    elif al_equal(io_ord, "io-seq"):
+        return xa_be_x64_emit([186, 2], st)
+    else:
+        ord = (
+            lambda h:
+                ("sc" if (h is None) else str(tail(h)))
+        )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord"))
+        if (al_equal(ord, "sc") or al_equal(ord, "acqrel")):
+            __th_1 = st
+            __th_2 = xa_be_x64_emit([4, 11, 0], __th_1)
+            return xa_be_x64_emit([73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
+        else:
+            return st
 
 # Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
 # trailing SC fence when sequential consistency is required.
@@ -1661,7 +1683,7 @@ def xa_be_x64_store_to_mem(ty, base_reg, disp, op_val, sc_p, loc_map, vmap, fr, 
     else:
         return st1
 
-# Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
+# Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
 def xa_be_x64_emit_store(args, sc_p, loc_map, vmap, fr, data_map, st):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
     rem = (tail(args) if al_truthy(has_ty) else args)

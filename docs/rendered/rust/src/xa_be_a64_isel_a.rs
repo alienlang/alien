@@ -1553,7 +1553,7 @@ pub fn xa_be_a64_store_to_mem(ty: Val, base_reg: Val, disp: Val, op_val: Val, at
     }
 }
 
-/// Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+/// Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 pub fn xa_be_a64_emit_store(args: Val, atom_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
     let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });

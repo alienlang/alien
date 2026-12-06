@@ -744,7 +744,7 @@
       (cond
         ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
         ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
-        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75)) nil)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 75) (fx= op 186)) nil)
         ((xa-be-x64-peep-overwrites-gpr-p ins d) nil)
         (t (xa-be-x64-peep-feeds-fx-guard-p d (cdr xs) (fx- fuel 1)))))))
 

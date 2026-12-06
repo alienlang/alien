@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -581,20 +581,23 @@ pub fn xa_air_v_mem_op_p(opstr: Val) -> Val {
                 (
                     (opstr == "l.store") ||
                     (
-                        (opstr == "l.store.wb") ||
+                        (opstr == "l.store.vol") ||
                         (
-                            (opstr == "v.load") ||
+                            (opstr == "l.store.wb") ||
                             (
-                                (opstr == "v.store") ||
+                                (opstr == "v.load") ||
                                 (
-                                    (opstr == "l.load.acq") ||
+                                    (opstr == "v.store") ||
                                     (
-                                        (opstr == "l.load.sc") ||
+                                        (opstr == "l.load.acq") ||
                                         (
-                                            (opstr == "l.store.rel") ||
+                                            (opstr == "l.load.sc") ||
                                             (
-                                                (opstr == "l.store.sc") ||
-                                                ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                                                (opstr == "l.store.rel") ||
+                                                (
+                                                    (opstr == "l.store.sc") ||
+                                                    ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                                                )
                                             )
                                         )
                                     )
@@ -800,14 +803,17 @@ pub fn xa_air_v_ptr_mem_store_op_p(opstr: Val) -> Val {
     (
         (opstr == "l.store") ||
         (
-            (opstr == "l.storex") ||
+            (opstr == "l.store.vol") ||
             (
-                (opstr == "l.store.rel") ||
+                (opstr == "l.storex") ||
                 (
-                    (opstr == "l.store.sc") ||
+                    (opstr == "l.store.rel") ||
                     (
-                        (opstr == "l.tc.store") ||
-                        ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                        (opstr == "l.store.sc") ||
+                        (
+                            (opstr == "l.tc.store") ||
+                            ((opstr == "l.cas") || ((opstr == "l.xchg") || (opstr == "l.xadd")))
+                        )
                     )
                 )
             )
@@ -1014,7 +1020,9 @@ pub fn xa_air_v_check_tc_op(opstr: Val, args: Val, dsts: Val, valtbl: Val, priv_
 
 /// Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 pub fn xa_air_v_atomic_ord_bad_p(opstr: Val, ostr: Val) -> Val {
-    if (opstr == "l.load.acq") {
+    if al_truthy(&(xa_air_io_ord_p(ostr))) {
+        (!(opstr == "l.fence"))
+    } else if (opstr == "l.load.acq") {
         (
             (ostr == "rel") ||
             (
@@ -1119,34 +1127,67 @@ pub fn xa_air_v_val_tag_num(bname: Val, valtbl: Val, blocks: Val) -> Val {
     }
 }
 
+/// Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+pub fn xa_air_v_explicit_ord(opstr: Val, args: Val, attrs: Val) -> Val {
+    let oa1 = xa_air_v_get_attr(attrs, "ord");
+    let oa2 = (if oa1.is_none() { xa_air_v_get_attr(attrs, "ordering") } else { oa1 });
+    if (oa2.is_none() &&
+        (opstr == "l.fence") &&
+        pairp(args) &&
+        (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) ||
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")))) {
+        cons(true, xa_air_v_op_arg1(head(args)))
+    } else {
+        oa2
+    }
+}
+
+/// Returns the hardware I/O fence order for both canonical attributes and positional spelling.
+pub fn xa_air_v_io_fence_ord(args: Val, attrs: Val) -> Val {
+    let oa = xa_air_v_explicit_ord("l.fence", args, attrs);
+    let ord = (if oa.is_none() { None } else { tail(oa).to_string() });
+    if al_truthy(&(xa_air_io_ord_p(ord))) {
+        ord
+    } else {
+        None
+    }
+}
+
+/// Count both spellings so extra ordering clauses cannot be silently ignored.
+pub fn xa_air_v_ord_attr_count(attrs: Val) -> Val {
+    al_wrap((xa_air_v_count_tag(attrs, "ord", 0) + xa_air_v_count_tag(attrs, "ordering", 0)))
+}
+
 /// Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 pub fn xa_air_v_check_atomic(opstr: Val, flags: Val, args: Val, attrs: Val, valtbl: Val, blocks: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
     if ((flags & 8) == 0) {
-        errs
-    } else {
-        let ord_cnt = al_wrap((xa_air_v_count_tag(attrs, "ord", 0) + xa_air_v_count_tag(attrs, "ordering", 0)));
-        let e0 = if (ord_cnt > 1) {
+        if (pairp(attrs) && (xa_air_v_ord_attr_count(attrs) > 0)) {
             xa_air_v_push_err(
                 errs,
                 fn_name,
                 blk_name,
                 src,
-                concat("Duplicate ord attribute on atomic op ", opstr)
+                "Ordering attributes are only valid on atomic ops and l.fence"
             )
         } else {
             errs
-        };
-        let oa1 = xa_air_v_get_attr(attrs, "ord");
-        let oa2 = (if oa1.is_none() { xa_air_v_get_attr(attrs, "ordering") } else { oa1 });
-        let oa = if (oa2.is_none() &&
-                (opstr == "l.fence") &&
-                pairp(args) &&
-                (al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) ||
-                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-str")))) {
-            cons(true, xa_air_v_op_arg1(head(args)))
-        } else {
-            oa2
-        };
+        }
+    } else {
+        let ord_cnt = xa_air_v_ord_attr_count(attrs);
+        let e0 = (if (ord_cnt > 1) { xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            src,
+            concat("Duplicate ord attribute on atomic op ", opstr)
+        ) } else { (if ((opstr == "l.fence") && pairp(args) && (ord_cnt > 0)) { xa_air_v_push_err(
+            errs,
+            fn_name,
+            blk_name,
+            src,
+            "l.fence cannot mix a positional ordering and an ordering attribute"
+        ) } else { errs }) });
+        let oa = xa_air_v_explicit_ord(opstr, args, attrs);
         let e1 = (if oa.is_none() { if al_truthy(&(xa_air_v_atomic_needs_ord_p(opstr))) {
             xa_air_v_push_err(
                 e0,
@@ -1716,8 +1757,11 @@ pub fn xa_air_v_typing_mem_op_p(opstr: Val) -> bool {
                             (
                                 (opstr == "l.store") ||
                                 (
-                                    (opstr == "l.store.rel") ||
-                                    ((opstr == "l.store.sc") || ((opstr == "l.storex") || (opstr == "l.store.wb")))
+                                    (opstr == "l.store.vol") ||
+                                    (
+                                        (opstr == "l.store.rel") ||
+                                        ((opstr == "l.store.sc") || ((opstr == "l.storex") || (opstr == "l.store.wb")))
+                                    )
                                 )
                             )
                         )
@@ -1808,7 +1852,10 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
         }
-    } else if ((opstr == "l.store") || (opstr == "l.store.rel") || (opstr == "l.store.sc")) {
+    } else if ((opstr == "l.store") ||
+        (opstr == "l.store.vol") ||
+        (opstr == "l.store.rel") ||
+        (opstr == "l.store.sc")) {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { None });
         let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
@@ -3524,7 +3571,13 @@ pub fn xa_air_v_check_inst_typing_sys(inst: Val, valtbl: Val, blocks: Val, data_
 /// Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
 pub fn xa_air_v_check_inst_typing(inst: Val, valtbl: Val, blocks: Val, data_map: Val, fn_map: Val, priv_p: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
     let opstr = xa_air_inst_op(inst).to_string();
-    if al_truthy(&(xa_air_v_typing_mem_op_p(opstr))) {
+    if (opstr == "l.fence") {
+        if xa_air_inst_dsts(inst).is_none() {
+            errs
+        } else {
+            xa_air_v_push_err(errs, fn_name, blk_name, xa_air_inst_src(inst), "l.fence cannot have dsts")
+        }
+    } else if al_truthy(&(xa_air_v_typing_mem_op_p(opstr))) {
         xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     } else if al_truthy(&(xa_air_v_typing_conv_op_p(opstr))) {
         xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
@@ -4281,7 +4334,13 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
                 eb
             }
         };
-        let e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1);
+        let attrs = xa_air_term_attrs(term);
+        let e1a = if (pairp(attrs) && (xa_air_v_ord_attr_count(attrs) > 0)) {
+            xa_air_v_push_err(e1, fn_name, blk_name, src, "Ordering attributes are not valid on terminators")
+        } else {
+            e1
+        };
+        let e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1a);
         let e2 = if ((!al_truthy(&(xa_air_v_tailcall_op_p(opstr)))) &&
                 (!(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none())) {
             xa_air_v_push_err(

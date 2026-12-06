@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 8: AIR-H / AIR-L CFG, SSA Dominance & Rule P1 GC-Root Verifier
 ;;; ============================================================================
@@ -632,7 +631,8 @@
   (if (null insts)
     nil
     (let* ((ins (car insts))
-           (uvs (xav-air-opnds-vars-loop (nth 2 ins) nil))
+           ;; Positional l.fence arguments name an ordering, never an SSA value.
+           (uvs (if (equal (nth 1 ins) "l.fence") nil (xav-air-opnds-vars-loop (nth 2 ins) nil)))
            (e1 (xav-air-check-uses-list uvs bid idx dom-b def-blk def-pos fn-name bname)))
       (if (not (null e1))
         e1
@@ -927,7 +927,8 @@
     ("l.not" 1 1 nil) ("l.or" 2 2 nil) ("l.popcnt" 1 1 nil) ("l.ptr.to.i64" 1 1 t) ("l.ptr.add" 2 2 t)
     ("l.rotr32" 2 2 nil) ("l.sar" 2 2 nil) ("l.sdiv" 2 2 nil) ("l.select" 3 3 nil) ("l.sext" 1 2 nil)
     ("l.shl" 2 2 nil) ("l.shr" 2 2 nil) ("l.spin-hint" 0 0 nil) ("l.srem" 2 2 nil) ("l.store" 4 4 nil)
-    ("l.storex" 5 6 nil) ("l.store.wb" 3 4 nil) ("l.store.rel" 4 4 nil) ("l.store.sc" 4 4 nil) ("l.sub" 2 2 nil)
+    ("l.storex" 5 6 nil) ("l.store.wb" 3 4 nil) ("l.store.rel" 4 4 nil) ("l.store.sc" 4 4 nil)
+    ("l.store.vol" 4 4 nil) ("l.sub" 2 2 nil)
     ("l.sub.ovf" 2 2 nil) ("l.sub.c" 2 2 nil) ("l.sym.addr" 1 1 t) ("l.sys" 1 7 nil) ("l.tag" 2 2 nil)
     ("l.tc.load" 1 3 nil) ("l.tc.store" 2 4 nil) ("l.trunc" 1 2 nil) ("l.udiv" 2 2 nil) ("l.uge" 2 2 nil)
     ("l.ugt" 2 2 nil) ("l.ule" 2 2 nil) ("l.ult" 2 2 nil) ("l.umulh" 2 2 nil) ("l.urem" 2 2 nil)
@@ -1187,7 +1188,8 @@
 
 ;; Memory and atomic ops whose first operand is a mandatory (type T) (xa-air-op-takes-type0-p).
 (def xav-air-type0-op-p ((op str)) -> bool
-  (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol") (equal op "l.store") (equal op "l.loadx")
+  (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol") (equal op "l.loadx")
+      (equal op "l.store") (equal op "l.store.vol")
       (equal op "l.storex") (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.store.rel")
       (equal op "l.store.sc") (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd") (equal op "v.load")
       (equal op "v.store")))
@@ -1200,7 +1202,8 @@
 ;; Memory ops (loads, stores and atomics) whose base operand must be a `val` or `ptr`.
 (def xav-air-mem-base-op-p ((op str)) -> bool
   (or (xav-air-mem-load-op-p op)
-      (equal op "l.store") (equal op "l.storex") (equal op "l.store.wb") (equal op "l.store.rel")
+      (equal op "l.store") (equal op "l.store.vol") (equal op "l.storex")
+      (equal op "l.store.wb") (equal op "l.store.rel")
       (equal op "l.store.sc") (equal op "l.cas") (equal op "l.xadd") (equal op "l.xchg") (equal op "v.store")))
 
 ;; Raw-integer ALU ops taking and producing i8..i64 only (never a val or ptr, so neither can be laundered).
@@ -1261,7 +1264,7 @@
          ((and (equal op "v.load") (not (equal d0 "vec"))) "v.load must produce a vec destination")
          ((not (equal d0 mty)) (cat op " destination type " (xav-air-ty-name d0) " mismatches (type " mty ")"))
          (t nil)))
-      ((or (equal op "l.store") (equal op "l.store.rel") (equal op "l.store.sc"))
+      ((or (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc"))
        (or (xav-air-no-dst-err dsts op)
            (xav-air-opnd-in-err (xav-air-nth-opnd rem 2) mty val-ty (cat op " stored value"))))
       ((equal op "l.storex")
@@ -1756,6 +1759,8 @@
                (cat op " moves a raw ptr through memory or the TC block, which Rule P1 cannot track"))
               (t
                (or (xav-air-dsts-valid-err dsts op)
+                   (if (or (pairp cls) (equal op "l.fence"))
+                     (xav-air-fence-order-err op args (xav-air-order-clauses cls nil)) nil)
                    (xav-air-op-typing-err dsts op args val-ty (at env 1) (at env 6))
                    (xav-air-ptr-opnds-err op args args val-ty 0)
                    (if (and (xav-air-has-ptr-dst-p dsts) (not (xav-air-ptr-dst-ok-p op ffi-i2p-p)))
@@ -1805,6 +1810,42 @@
        (and (pairp c) (equal (xav-air-id (car c)) "attr") (pairp (cdr c)) (equal (xav-air-id (nth 1 c)) key)))
      (cons t (if (pairp (cdr (cdr (car cls)))) (nth 2 (car cls)) nil)))
     (t (xav-air-clause-attr (cdr cls) key))))
+
+;; Collect explicit order clauses, preserving missing values so malformed input cannot hide duplicates.
+(def- xav-air-order-clauses (cls acc) -> list
+  (if (not (pairp cls))
+    acc
+    (let* ((c (car cls))
+           (hd (if (pairp c) (xav-air-id (car c)) nil))
+           (k (if (and (equal hd "attr") (pairp (cdr c))) (xav-air-id (nth 1 c)) nil)))
+      (cond
+        ((and (equal hd "ord") (pairp (cdr c)) (null (cddr c)))
+         (xav-air-order-clauses (cdr cls) (cons (nth 1 c) acc)))
+        ((and (or (equal k "ord") (equal k "ordering")) (pairp (cddr c)) (null (cdr (cddr c))))
+         (xav-air-order-clauses (cdr cls) (cons (nth 2 c) acc)))
+        ((or (equal hd "ord") (equal k "ord") (equal k "ordering"))
+         (xav-air-order-clauses (cdr cls) (cons nil acc)))
+        (t (xav-air-order-clauses (cdr cls) acc))))))
+
+;; Validate fence syntax and reserve I/O order names for fences, not atomics or plain ops.
+(def- xav-air-fence-order-err ((op str) args (orders list)) -> (? str)
+  (let* ((fence-p (equal op "l.fence"))
+         (raw
+           (cond
+             ((pairp orders) (car orders))
+             ((and fence-p (pairp args)) (car args))
+             (t nil)))
+         (ord (if (and fence-p (null orders) (pairp raw) (pairp (cdr raw)) (null (cddr raw))
+                       (member (xav-air-id (car raw)) '("sym" "str")))
+                (xav-air-id (nth 1 raw)) (xav-air-id raw)))
+         (io-p (member ord '("io-acq" "io-rel" "io-seq"))))
+    (cond
+      ((and (pairp orders) (or (pairp (cdr orders)) (and fence-p (pairp args)))) "multiple ordering clauses")
+      (fence-p (if (or io-p (member ord '("acq" "rel" "acqrel" "sc"))) nil "invalid or missing l.fence ordering"))
+      (io-p "I/O ordering is only valid on l.fence")
+      ((and (pairp orders) (not (member op '("l.load.acq" "l.load.sc" "l.store.rel" "l.store.sc" "l.cas" "l.xchg" "l.xadd"))))
+       "ordering attributes are only valid on atomic ops and l.fence")
+      (t nil))))
 
 ;; Whether a tailcall.rt ret-guard target returns a tagged val (xa-air-v-rt-returns-val-p): an all-val module
 ;; function, rt_call_clo(_vec), or an rt_b_* builtin.
@@ -1863,6 +1904,7 @@
          (nargs (xav-list-len args))
          (e (cond
               ((null info) (cat "unknown AIR terminator '" op "'"))
+              ((and (pairp (nth 3 term)) (pairp (xav-air-order-clauses (nth 3 term) nil))) "ordering attributes are not valid on terminators")
               ((or (fx< nargs (at info 0)) (and (fx>= (at info 1) 0) (fx> nargs (at info 1))))
                (cat "AIR terminator '" op "' arity mismatch (got " (str nargs) " operands)"))
               ((equal op "br") (xav-air-opnd-in-err (xav-air-nth-opnd args 0) "b1" val-ty "br condition"))

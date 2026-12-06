@@ -2372,7 +2372,15 @@
     ;; 683. W10A no-heap-regs: trapping after push 0x5A5A5A__ before saving declared r12/r13 slots is rejected
     (xav-amir-neg "air-mir-neg-w10-nhr-trap-before-save" "xfn_w10_683" 0 t
       (list 0 "xfn_w10_683") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-      (list 9 "rt_err_type"))))
+      (list 9 "rt_err_type"))
+    ;; 684. S2 hardware fence op 186 accepts only mode 0/1/2 (lfence/sfence/mfence)
+    (xav-amir-neg "air-mir-neg-s2-fence-kind-3" "xfn_s2_684" 0 t
+      (list 0 "xfn_s2_684") (list 1 0 7) (list 186 3) (list 21))
+    ;; 685..686. In-range fractional modes and malformed arity must also fail.
+    (xav-amir-neg "air-mir-neg-s2-fence-kind-float" "xfn_s2_685" 0 t
+      (list 0 "xfn_s2_685") (list 1 0 7) (list 186 1.5) (list 21))
+    (xav-amir-neg "air-mir-neg-s2-fence-extra-arg" "xfn_s2_686" 0 t
+      (list 0 "xfn_s2_686") (list 1 0 7) (list 186 1 2) (list 21))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()

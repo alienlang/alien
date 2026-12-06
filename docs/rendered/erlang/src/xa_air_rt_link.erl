@@ -1385,7 +1385,11 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                     BcloTbl,
                                                                     al_cons("rt_div_zero", Acc)
                                                                 );
-                                                                false -> case ((Hd =:= "xa-s-byte-at") orelse (Hd =:= "xa-s-load-u64") orelse (Hd =:= "xa-s-byte-put")) of
+                                                                false -> case ((Hd =:= "xa-s-byte-at") orelse
+                                                                    (Hd =:= "xa-s-load-u64") orelse
+                                                                    (Hd =:= "xa-s-byte-put") orelse
+                                                                    (Hd =:= "xa-s-mmio-load") orelse
+                                                                    (Hd =:= "xa-s-mmio-put")) of
                                                                     true -> xa_air_rt_raw_scan_body(
                                                                         xa_air_rt_raw_push_list(al_cdr(al_cdr(Form)), Rem),
                                                                         Target,
@@ -1405,7 +1409,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                                 false -> al_cons("rt_prim_oob", Acc)
                                                                             end
                                                                         );
-                                                                        false -> case (Hd =:= "xa-s-call-leaf") of
+                                                                        false -> case ((Hd =:= "xa-s-call-leaf") orelse (Hd =:= "xa-s-call-leaf-sync")) of
                                                                             true -> Nm_2 = xa_air_rt_lbl_str(al_nth(1, Form)),
                                                                             xa_air_rt_raw_scan_body(
                                                                                 xa_air_rt_raw_push_list(al_cdr(al_cdr(Form)), Rem),

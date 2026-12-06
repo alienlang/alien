@@ -768,7 +768,8 @@
              ((or (equal hd "sdiv") (equal hd "udiv") (equal hd "srem") (equal hd "urem"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl
                 (cons "rt_div_zero" acc)))
-             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put"))
+             ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put")
+                  (equal hd "xa-s-mmio-load") (equal hd "xa-s-mmio-put"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
              ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
@@ -779,7 +780,7 @@
                   (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
                     acc
                     (cons "rt_prim_oob" acc)))))
-             ((equal hd "xa-s-call-leaf")
+             ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync"))
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                   (if (stringp nm) (cons nm acc) acc))))
