@@ -701,6 +701,8 @@ func xaAirVUniqueAllocRtP(cname any) any {
 	return (alEqual(cname, "rt_b_map_put") ||
 		alEqual(cname, "rt_b_vec_set") ||
 		alEqual(cname, "rt_b_vec") ||
+		alEqual(cname, "rt_b_vec_make") ||
+		alEqual(cname, "rt_b_f64_vec_make") ||
 		alEqual(cname, "rt_str_append2") ||
 		alEqual(cname, "rt_b_string_append") ||
 		alEqual(cname, "rt_f64_box"))

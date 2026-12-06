@@ -393,14 +393,15 @@
          (check-sibling-keys-map cs (map))))
       (t (check-sibling-keys-small cs nil))))
 
-  ;; Validate tree depth, sibling key uniqueness, and globally unique live field_id/list_id, each in 1..2^32-1
+  ;; Validate tree depth (roots are depth 1; deeper than AM_MAX_TREE_DEPTH is INVALID, as am_layout.c lay_fill),
+  ;; sibling key uniqueness, and globally unique live field_id/list_id, each in 1..2^32-1
   ;; (the u32 wire field, so two live ids can never alias on the host).
   ;; Threads an Ok (fids . lids) state box unchanged across non-field/non-list nodes (zero allocs).
   (def- validate-layout-node ((ln lay/LayoutNode) (depth i64)
                               (st (res/Result (pair (map i64 bool) (map i64 bool)) i64)))
     -> (res/Result (pair (map i64 bool) (map i64 bool)) i64)
     (if (> depth (p/AM-MAX-TREE-DEPTH))
-      (res/Err (p/AM-ERR-STACK))
+      (res/Err (p/AM-ERR-INVALID))
       (let* ((vn (lay/layoutnode-vnode ln))
              (kind (ui/vnode-kind vn))
              (is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
@@ -457,47 +458,43 @@
           ((res/Err e) (res/Err e))
           ((res/Ok _) (validate-layout-children (cdr cs) depth st1))))))
 
-  ;; Check presentation entries in stack order as am_layout.c lay_build_roots does: a u32 screen id, a
-  ;; NAV/SHEET/ALERT kind and a title of at most 65,535 bytes (else INVALID), and a screen id no earlier entry
-  ;; uses (else DUP-KEY), so two entries never share or alias one mounted root that a later entry could destroy
-  ;; while an earlier entry still presents it.
-  (def- validate-pres-entries ((pres (list (tuple i64 lay/LayoutNode i64 str))) (seen (!map i64 bool)))
-    -> (res/Result i64 i64)
+  ;; Replay the per-screen order of am_layout.c lay_build_roots: each entry needs a u32 screen id, a
+  ;; NAV/SHEET/ALERT kind and a title of at most 65,535 bytes (else INVALID) and a screen id no earlier entry
+  ;; uses (else DUP-KEY, so two entries never share or alias one mounted root), all checked before lay_fill
+  ;; charges that screen's NATIVE_CONFIG bytes; sums holds the running aggregate after each screen tree.
+  (def- pres-roots-err ((pres (list (tuple i64 lay/LayoutNode i64 str))) (sums (list i64)) (seen (!map i64 bool)))
+    -> i64
     (if (null pres)
-      (res/Ok 0)
+      0
       (let* ((e (car pres))
              (sid (at e 0))
              (pk (at e 2)))
         (cond
-          ((or (< sid 0) (> sid 4294967295)) (res/Err (p/AM-ERR-INVALID)))
-          ((or (< pk (p/AM-PRES-NAV)) (> pk (p/AM-PRES-ALERT))) (res/Err (p/AM-ERR-INVALID)))
-          ((> (len (at e 3)) 65535) (res/Err (p/AM-ERR-INVALID)))
-          ((has seen sid) (res/Err (p/AM-ERR-DUP-KEY)))
-          (t (validate-pres-entries (cdr pres) (put seen sid t)))))))
+          ((or (< sid 0) (> sid 4294967295)) (p/AM-ERR-INVALID))
+          ((or (< pk (p/AM-PRES-NAV)) (> pk (p/AM-PRES-ALERT))) (p/AM-ERR-INVALID))
+          ((> (len (at e 3)) 65535) (p/AM-ERR-INVALID))
+          ((has seen sid) (p/AM-ERR-DUP-KEY))
+          ((> (car sums) (p/AM-NATIVE-CONFIG-AGG-LARGE)) (p/AM-ERR-OOM))
+          (t (pres-roots-err (cdr pres) (cdr sums) (put seen sid t)))))))
 
-  ;; Validate the presentation entries (at most AM_MAX_PRESENT_DEPTH, else INVALID, as am_layout.c lay_build_roots),
-  ;; then the optional root and every screen tree for uniqueness and depth.
+  ;; Validate the optional root and every screen tree (each root at depth 1) for uniqueness and depth; the
+  ;; presentation entries were already checked by validate-profile-all in lay_build_roots order.
   (def- validate-layout-all ((root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
-    (match (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
-             (res/Err (p/AM-ERR-INVALID))
-             (validate-pres-entries pres (map)))
-      ((res/Err e) (res/Err e))
-      ((res/Ok _)
-       (let* ((st0 (res/Ok (cons (map) (map))))
-              (st1 (match root
-                     ((res/None) st0)
-                     ((res/Some rn) (validate-layout-node rn 0 st0)))))
-         (match st1
-           ((res/Err e) (res/Err e))
-           ((res/Ok _) (validate-pres-nodes pres st1)))))))
+    (let* ((st0 (res/Ok (cons (map) (map))))
+           (st1 (match root
+                  ((res/None) st0)
+                  ((res/Some rn) (validate-layout-node rn 1 st0)))))
+      (match st1
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (validate-pres-nodes pres st1)))))
 
   ;; Validate all presentation stack root trees sharing live field_id/list_id sets.
   (def- validate-pres-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str)))
                              (st (res/Result (pair (map i64 bool) (map i64 bool)) i64))) -> (res/Result i64 i64)
     (if (null pres)
       (res/Ok 0)
-      (let ((st1 (validate-layout-node (at (car pres) 1) 0 st)))
+      (let ((st1 (validate-layout-node (at (car pres) 1) 1 st)))
         (match st1
           ((res/Err e) (res/Err e))
           ((res/Ok _) (validate-pres-nodes (cdr pres) st1))))))
@@ -507,44 +504,49 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Admit LayoutNodes depth-first (LazyList rows included) with the am_rt_mk_str / am_rt_mk_vnode rules
-  ;; (lay/vnode-profile-err, skipped when admit is false), threading the aggregate AM_PROP_NATIVE_CONFIG byte
-  ;; count; returns (error-or-0 . aggregate-bytes).
-  (def- profile-admit-nodes ((profile i64) (admit bool) (ns (list lay/LayoutNode)) (agg i64)) -> (pair i64 i64)
+  ;; (lay/vnode-profile-err), threading the aggregate AM_PROP_NATIVE_CONFIG byte count; returns
+  ;; (error-or-0 . aggregate-bytes).
+  (def- profile-admit-nodes ((profile i64) (ns (list lay/LayoutNode)) (agg i64)) -> (pair i64 i64)
     (if (null ns)
       (cons 0 agg)
       (let* ((vn (lay/layoutnode-vnode (car ns)))
-             (e (if admit (lay/vnode-profile-err profile vn) 0)))
+             (e (lay/vnode-profile-err profile vn)))
         (if (not (= e 0))
           (cons e agg)
-          (let ((r (profile-admit-nodes profile admit (lay/layoutnode-children (car ns))
+          (let ((r (profile-admit-nodes profile (lay/layoutnode-children (car ns))
                                         (+ agg (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-CONFIG)))))))
-            (if (= (car r) 0) (profile-admit-nodes profile admit (cdr ns) (cdr r)) r))))))
+            (if (= (car r) 0) (profile-admit-nodes profile (cdr ns) (cdr r)) r))))))
 
-  ;; Collect presentation root LayoutNodes in stack order.
-  (def- pres-root-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str))) (acc (list lay/LayoutNode)))
-    -> (list lay/LayoutNode)
-    (if (null pres) (reverse acc) (pres-root-nodes (cdr pres) (cons (at (car pres) 1) acc))))
+  ;; Admit each presentation entry in stack order the way the view builds it, its title string (am_rt_mk_str,
+  ;; AM_ERR_UTF8) and then its tree (profile-admit-nodes), threading the aggregate; returns (error-or-0 . running
+  ;; aggregate after each screen tree, in stack order).
+  (def- pres-admit-roots ((profile i64) (pres (list (tuple i64 lay/LayoutNode i64 str))) (agg i64) (sums (list i64)))
+    -> (pair i64 (list i64))
+    (cond
+      ((null pres) (cons 0 (reverse sums)))
+      ((not (cod/utf8-valid? (at (car pres) 3))) (cons (p/AM-ERR-UTF8) nil))
+      (t (let ((r (profile-admit-nodes profile (list (at (car pres) 1)) agg)))
+           (if (= (car r) 0)
+             (pres-admit-roots profile (cdr pres) (cdr r) (cons (cdr r) sums))
+             (cons (car r) nil))))))
 
-  ;; True iff every presentation title is UTF-8 (am_rt_mk_str rejects a bad one before lay_fill runs).
-  (def- pres-titles-utf8? ((pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
-    (or (null pres)
-        (and (cod/utf8-valid? (at (car pres) 3)) (pres-titles-utf8? (cdr pres)))))
-
-  ;; Admit the staged main and presentation trees under profile (unless admit is false: lay/layout-tree already
-  ;; did), reject a non-UTF-8 screen title, then enforce the unconditional aggregate NATIVE_CONFIG cap of the
-  ;; AM_SLAB_MAX tier this engine models (64 KiB, AM_ERR_OOM).
-  (def- validate-profile-all ((profile i64) (admit bool) (root (res/Option lay/LayoutNode))
+  ;; Admit the staged main tree, then each presentation entry, under profile in the order am_rt_mk_str and
+  ;; am_rt_mk_vnode see them while the view is built, then replay lay_build_roots: more than AM_MAX_PRESENT_DEPTH
+  ;; screens is INVALID, then the main tree's aggregate NATIVE_CONFIG bytes, then each screen's entry checks ahead
+  ;; of its own bytes, against the 64 KiB cap of the AM_SLAB_MAX tier this engine models (OOM).
+  (def- validate-profile-all ((profile i64) (root (res/Option lay/LayoutNode))
                               (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
-    (let* ((nodes (match root
-                    ((res/None) (pres-root-nodes pres nil))
-                    ((res/Some rn) (cons rn (pres-root-nodes pres nil)))))
-           (r (profile-admit-nodes profile admit nodes 0)))
-      (cond
-        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
-        ((not (= (car r) 0)) (res/Err (car r)))
-        ((not (pres-titles-utf8? pres)) (res/Err (p/AM-ERR-UTF8)))
-        ((> (cdr r) (p/AM-NATIVE-CONFIG-AGG-LARGE)) (res/Err (p/AM-ERR-OOM)))
-        (t (res/Ok 0)))))
+    (let* ((m (match root
+                ((res/None) (cons 0 0))
+                ((res/Some rn) (profile-admit-nodes profile (list rn) 0))))
+           (r (if (= (car m) 0) (pres-admit-roots profile pres (cdr m) nil) (cons (car m) nil)))
+           (e (cond
+                ((not (p/am-profile-valid-p profile)) (p/AM-ERR-INVALID))
+                ((not (= (car r) 0)) (car r))
+                ((> (len pres) (p/AM-MAX-PRESENT-DEPTH)) (p/AM-ERR-INVALID))
+                ((> (cdr m) (p/AM-NATIVE-CONFIG-AGG-LARGE)) (p/AM-ERR-OOM))
+                (t (pres-roots-err pres (cdr r) (map))))))
+      (if (= e 0) (res/Ok 0) (res/Err e))))
 
   ;; ---------------------------------------------------------------------------
   ;; Property, binding, frame, and scroll diff helpers (sorted ascending prop_id)
@@ -1565,7 +1567,7 @@
           (dry-run-props-i32 profile (cdr ps) acc)))))
 
   ;; Dry-run count and validate string props into packed (bytes << 20 | ops), or -1 on fallback; their UTF-8
-  ;; was already admitted (validate-profile-all or lay/layout-tree).
+  ;; was already admitted (validate-profile-all, or layout's view admission).
   (def- dry-run-props-str ((profile i64) (ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
@@ -1580,15 +1582,15 @@
               (if (reset-cost-fits? na) (dry-run-props-str profile (cdr ps) is-tf na) -1)))
           (dry-run-props-str profile (cdr ps) is-tf acc)))))
 
-  ;; Dry-run count and validate event bindings into packed (bytes << 20 | ops), or -1 on fallback.
+  ;; Dry-run count and validate event bindings into packed (bytes << 20 | ops), or -1 on fallback; a handler-0 binding
+  ;; costs nothing, as am_rt_mk_vnode drops it (sort-binds) before any OP_BIND_EVENT.
   (def- dry-run-binds ((profile i64) (bs (list ui/EventBind)) (acc i64)) -> i64
-    (if (or (null bs) (< acc 0))
-      acc
-      (let ((evk (ui/eventbind-ev-kind (car bs))))
-        (if (not (p/am-profile-event-admitted-p profile evk))
-          -1
-          (let ((na (+ acc (reset-cost 10 1))))
-            (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1))))))
+    (cond
+      ((or (null bs) (< acc 0)) acc)
+      ((= (ui/eventbind-handler-id (car bs)) 0) (dry-run-binds profile (cdr bs) acc))
+      ((not (p/am-profile-event-admitted-p profile (ui/eventbind-ev-kind (car bs)))) -1)
+      (t (let ((na (+ acc (reset-cost 10 1))))
+           (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1)))))
 
   ;; Dry-run count and validate one LayoutNode subtree into packed (bytes << 20 | ops), or -1.
   (def- dry-run-node ((profile i64) (ln lay/LayoutNode) (is-child bool) (acc i64)) -> i64
@@ -1654,7 +1656,7 @@
       (dry-run-children profile (cdr cs) (dry-run-node profile (car cs) t acc))))
 
   ;; Dry-run count and validate presentation entries and their subtrees into packed (bytes << 20 | ops); titles
-  ;; were already admitted as UTF-8 by validate-profile-all.
+  ;; were already admitted as UTF-8 (validate-profile-all, or layout's view admission).
   (def- dry-run-pres ((profile i64) (ps (list (tuple i64 lay/LayoutNode i64 str))) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
@@ -1781,13 +1783,14 @@
          (res/Ok (make-reconcileoutput (at out 0) (at out 1) (at out 2) nil next-view-epoch))))))
 
   ;; Reconcile next laid-out tree against prev under profile with the always-resettable check and
-  ;; auto-promotion, after am_rt_mk_vnode/lay_fill-equivalent profile admission of every node (admit) or of
-  ;; only the trees' titles and aggregate NATIVE_CONFIG (lay/layout-tree admitted the nodes).
+  ;; auto-promotion, after am_rt_mk_vnode/lay_build_roots-equivalent admission of every node, title and entry
+  ;; (validate-profile-all) unless admit is false (lay/view-admit-err already admitted the view), then the sibling
+  ;; key and live field/list id checks of am_reconcile.c (validate-layout-all).
   (def- reconcile-trees-in ((profile i64) (admit bool) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
                             (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
                             (force-full-reset bool) (next-view-epoch i64)
                             (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
-    (match (match (validate-profile-all profile admit next-root next-pres)
+    (match (match (if admit (validate-profile-all profile next-root next-pres) (res/Ok 0))
              ((res/Err e) (res/Err e))
              ((res/Ok _) (validate-layout-all next-root next-pres)))
       ((res/Err e) (res/Err e))
@@ -1818,8 +1821,9 @@
                                 (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
     (reconcile-trees-in profile t prev next-root next-pres force-full-reset next-view-epoch measure-env-gen edits))
 
-  ;; reconcile-trees-profile for trees lay/layout-tree laid out under a LayoutCtx of this same profile, which
-  ;; admitted every node (lazy rows included) in construction order: skips only that per-node re-admission.
+  ;; reconcile-trees-profile for a view lay/view-admit-err admitted under this same profile (or a lone main tree
+  ;; lay/layout-tree admitted) and laid out under a LayoutCtx of it, which also admitted and filled every lazy row:
+  ;; skips only that admission (nodes, titles, screen count and entries, aggregate NATIVE_CONFIG).
   (def reconcile-admitted-trees-profile ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
                                          (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
                                          (force-full-reset bool) (next-view-epoch i64) (measure-env-gen i64)
