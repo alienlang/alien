@@ -519,6 +519,213 @@
     (say (cat (if ok "  [PASS] " "  [FAIL] ") "40001 auto-aborts txn in SsiMgr (blocks commit & unpins min-active-snap)"))
     ok))
 
+;; ---------------------------------------------------------------------------
+;; 4. R70 Regressions: ROLLBACK-after-COMMIT and Multi-Op Randomized Serializability
+;; ---------------------------------------------------------------------------
+
+;; Return the val of the committed row pk, or -1 when absent.
+(def- r70-val ((mgr ssi/SsiMgr) (pk i64)) -> i64
+  (match (st/db-snap-get (ssi/ssimgr-snap mgr) 1 pk)
+    ((res/Ok r) (row-val r))
+    ((res/Err _) -1)))
+
+;; Test 6d: ssi-abort on an already-committed txn must be a no-op. Before R70 it relabeled the committed writer
+;; Aborted and stripped its rw-edges, so the concurrent half of a doctor write skew committed (v1 = v2 = 0).
+(def- test-abort-after-commit-noop () -> bool !io
+  (let* ((m0 (make-kv-mgr (list (cons 1 1) (cons 2 1))))
+         (b1 (ssi/ssi-begin m0)) (t1 (cdr b1))
+         (b2 (ssi/ssi-begin (car b1))) (t2 (cdr b2))
+         (m3 (match (ssi/ssi-get (car b2) t1 1 1) ((res/Ok p) (car p)) ((res/Err _) (car b2))))
+         (m4 (match (ssi/ssi-get m3 t1 1 2) ((res/Ok p) (car p)) ((res/Err _) m3)))
+         (m5 (match (ssi/ssi-get m4 t2 1 1) ((res/Ok p) (car p)) ((res/Err _) m4)))
+         (m6 (match (ssi/ssi-get m5 t2 1 2) ((res/Ok p) (car p)) ((res/Err _) m5)))
+         (m7 (match (ssi/ssi-put m6 t1 1 (kv-row 1 0)) ((res/Ok x) x) ((res/Err _) m6)))
+         (c1 (ssi/ssi-commit m7 t1))
+         (m8 (match c1 ((res/Ok x) x) ((res/Err _) m7)))
+         ;; A client ROLLBACK arriving after COMMIT (or a retry wrapper) aborts t1 again.
+         (m9 (ssi/ssi-abort m8 t1))
+         (still-committed (match (ssi/ssi-txn-state m9 t1) (ssi/SsiCommitted t) (_ nil)))
+         (no-count (fx= (ssi/ssimgr-aborted-count m9) (ssi/ssimgr-aborted-count m8)))
+         (c2 (match (ssi/ssi-put m9 t2 1 (kv-row 2 0))
+               ((res/Ok m10) (ssi/ssi-commit m10 t2))
+               ((res/Err e) (res/Err e))))
+         (t2-40001 (match c2 ((res/Err e) (equal (ssi/ssi-err-sqlstate e) "40001")) ((res/Ok _) nil)))
+         (m11 (match c2 ((res/Ok x) x) ((res/Err e) (ssi/ssi-err-mgr e m9))))
+         ;; Double abort of an aborted txn counts once.
+         (b3 (ssi/ssi-begin m11)) (t3 (cdr b3))
+         (m12 (ssi/ssi-abort (car b3) t3))
+         (m13 (ssi/ssi-abort m12 t3))
+         (once (fx= (ssi/ssimgr-aborted-count m13) (ssi/ssimgr-aborted-count m12)))
+         (inv (fx>= (fx+ (r70-val m11 1) (r70-val m11 2)) 1))
+         (ok (and (res/ok-p c1) still-committed no-count t2-40001 once inv)))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "ssi-abort after commit is a no-op (write skew still aborts 40001)"))
+    ok))
+
+;; One recorded SSI operation: kind 0 get, 1 range scan [a, b], 2 put a := wv, 3 delete a, 4 table scan.
+(struct R70Op (kind i64) (a i64) (b i64) (wv i64) (obs str))
+
+;; Simulated transaction: executed ops (reversed), remaining plan, and status 0 active, 1 committed, 2 aborted.
+(struct R70Tx (id i64) (done (list R70Op)) (plan (list R70Op)) (status i64))
+
+;; xorshift step over 60 bits for deterministic schedules.
+(def- r70-rng ((s i64)) -> i64
+  (let* ((a (fxxor s (fxshl s 13)))
+         (b (fxxor a (fxshr a 7))))
+    (fxand (fxxor b (fxshl b 17)) 1152921504606846975)))
+
+;; Uniform pick in [0, n) from RNG state s.
+(def- r70-pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 8) n))
+
+;; Canonical "pk=val;" signature of map m restricted to keys lo..hi.
+(def- r70-sig ((m (map i64 i64)) (lo i64) (hi i64) (acc str)) -> str
+  (if (fx> lo hi)
+    acc
+    (r70-sig m (fx+ lo 1) hi (if (has m lo) (cat acc (str lo) "=" (str (get m lo)) ";") acc))))
+
+;; Fold rows into a pk -> val map.
+(def- r70-rows-map ((rows (list dbt/DbRow)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null rows) m (r70-rows-map (cdr rows) (put m (dbt/dbrow-pk (car rows)) (row-val (car rows))))))
+
+;; Generate n random ops for txn tag (read-only txns only read).
+(def- r70-gen ((s i64) (n i64) (ro bool) (tag i64) (acc (list R70Op))) -> (pair i64 (list R70Op))
+  (if (fx<= n 0)
+    (cons s (reverse acc))
+    (let* ((s1 (r70-rng s))
+           (s2 (r70-rng s1))
+           (s3 (r70-rng s2))
+           (k (r70-pick s1 5))
+           (kind
+             (if ro
+               (cond
+                 ((fx= k 3) 1)
+                 ((fx= k 2) 4)
+                 (t 0))
+               k))
+           (a (r70-pick s2 4)))
+      (r70-gen s3 (fx- n 1) ro tag (cons (make-r70op kind a (fx+ a (r70-pick s3 3)) (fx+ (fx* tag 100) n) "") acc)))))
+
+;; Record an aborted outcome for tx (ssi-err-mgr carries the auto-abort; fall back to ssi-abort).
+(def- r70-fail ((mgr ssi/SsiMgr) (tx R70Tx) (e ssi/SsiErr)) -> (pair ssi/SsiMgr R70Tx)
+  (cons (ssi/ssi-err-mgr e (ssi/ssi-abort mgr (r70tx-id tx))) (make-r70tx (r70tx-id tx) (r70tx-done tx) nil 2)))
+
+;; Record a successful op with its observation.
+(def- r70-ok ((mgr ssi/SsiMgr) (tx R70Tx) (op R70Op) (obs str)) -> (pair ssi/SsiMgr R70Tx)
+  (cons mgr (make-r70tx (r70tx-id tx) (cons (make-r70op (r70op-kind op) (r70op-a op) (r70op-b op) (r70op-wv op) obs)
+                                             (r70tx-done tx))
+                        (cdr (r70tx-plan tx)) 0)))
+
+;; Execute the next planned op of tx.
+(def- r70-exec ((mgr ssi/SsiMgr) (tx R70Tx) (op R70Op)) -> (pair ssi/SsiMgr R70Tx)
+  (let ((tid (r70tx-id tx)) (k (r70op-kind op)))
+    (cond
+      ((fx= k 0)
+       (match (ssi/ssi-get mgr tid 1 (r70op-a op))
+         ((res/Ok p) (r70-ok (car p) tx op (if (null (cdr p)) "nil" (str (row-val (cdr p))))))
+         ((res/Err e) (r70-fail mgr tx e))))
+      ((or (fx= k 1) (fx= k 4))
+       (match (if (fx= k 1) (ssi/ssi-range-scan mgr tid 1 (r70op-a op) (r70op-b op)) (ssi/ssi-table-scan mgr tid 1))
+         ((res/Ok p)
+          (let ((m (r70-rows-map (cdr p) (map))))
+            (r70-ok (car p) tx op (if (fx= k 1) (r70-sig m (r70op-a op) (r70op-b op) "") (r70-sig m 0 6 "")))))
+         ((res/Err e) (r70-fail mgr tx e))))
+      ((fx= k 2)
+       (match (ssi/ssi-put mgr tid 1 (kv-row (r70op-a op) (r70op-wv op)))
+         ((res/Ok m2) (r70-ok m2 tx op ""))
+         ((res/Err e) (r70-fail mgr tx e))))
+      (t
+       (match (ssi/ssi-del mgr tid 1 (r70op-a op))
+         ((res/Ok m2) (r70-ok m2 tx op ""))
+         ((res/Err e) (r70-fail mgr tx e)))))))
+
+;; Replay committed ops on m serially; nil when any observation differs.
+(def- r70-replay ((ops (list R70Op)) (m (map i64 i64))) -> (? (map i64 i64))
+  (if (null ops)
+    m
+    (let* ((op (car ops)) (k (r70op-kind op)) (a (r70op-a op)))
+      (cond
+        ((fx= k 0) (if (equal (if (has m a) (str (get m a)) "nil") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 1) (if (equal (r70-sig m a (r70op-b op) "") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 4) (if (equal (r70-sig m 0 6 "") (r70op-obs op)) (r70-replay (cdr ops) m) nil))
+        ((fx= k 2) (r70-replay (cdr ops) (put m a (r70op-wv op))))
+        (t (r70-replay (cdr ops) (del m a)))))))
+
+;; Drop element i of a list of op lists.
+(def- r70-drop ((xs (list (list R70Op))) (i i64)) -> (list (list R70Op))
+  (cond ((null xs) nil) ((fx= i 0) (cdr xs)) (t (cons (car xs) (r70-drop (cdr xs) (fx- i 1))))))
+
+;; True when some serial order of rem reproduces every observation and the final state.
+(def- r70-serial-p ((rem (list (list R70Op))) (i i64) (n i64) (m (map i64 i64)) (target str)) -> bool
+  (cond
+    ((null rem) (equal (r70-sig m 0 6 "") target))
+    ((fx>= i n) nil)
+    (t (let ((m2 (r70-replay (nth i rem) m)))
+         (or (and (not (null m2)) (r70-serial-p (r70-drop rem i) 0 (fx- n 1) m2 target))
+             (r70-serial-p rem (fx+ i 1) n m target))))))
+
+;; Replace element i of txs with tx.
+(def- r70-set ((txs (list R70Tx)) (i i64) (tx R70Tx)) -> (list R70Tx)
+  (cond ((null txs) nil) ((fx= i 0) (cons tx (cdr txs))) (t (cons (car txs) (r70-set (cdr txs) (fx- i 1) tx)))))
+
+;; Index of the first active txn at or after start (cyclically), or -1.
+(def- r70-active ((txs (list R70Tx)) (start i64) (k i64) (n i64)) -> i64
+  (if (fx>= k n)
+    -1
+    (let ((i (fxmod (fx+ start k) n)))
+      (if (fx= (r70tx-status (nth i txs)) 0) i (r70-active txs start (fx+ k 1) n)))))
+
+;; Run up to maxs random scheduling steps (one op, commit, or occasional ssi-gc per step).
+(def- r70-sched ((mgr ssi/SsiMgr) (txs (list R70Tx)) (s i64) (steps i64) (maxs i64)) -> (pair ssi/SsiMgr (list R70Tx))
+  (let* ((s1 (r70-rng s))
+         (i (if (fx> steps maxs) -1 (r70-active txs (r70-pick s1 (len txs)) 0 (len txs)))))
+    (if (fx< i 0)
+      (cons mgr txs)
+      (let* ((tx (nth i txs))
+             (m0 (if (fx= (r70-pick (r70-rng s1) 4) 0) (ssi/ssi-gc mgr) mgr))
+             (r (if (null (r70tx-plan tx))
+                  (match (ssi/ssi-commit m0 (r70tx-id tx))
+                    ((res/Ok m2) (cons m2 (make-r70tx (r70tx-id tx) (r70tx-done tx) nil 1)))
+                    ((res/Err e) (r70-fail m0 tx e)))
+                  (r70-exec m0 tx (car (r70tx-plan tx))))))
+        (r70-sched (car r) (r70-set txs i (cdr r)) s1 (fx+ steps 1) maxs)))))
+
+;; Begin n txns (about 1 in 4 read-only) with 1..5 random ops each.
+(def- r70-begin ((mgr ssi/SsiMgr) (s i64) (n i64) (acc (list R70Tx))) -> (tuple ssi/SsiMgr i64 (list R70Tx))
+  (if (fx<= n 0)
+    (vec mgr s (reverse acc))
+    (let* ((s1 (r70-rng s))
+           (ro (fx= (r70-pick s1 4) 0))
+           (b (if ro (ssi/ssi-begin-ro mgr) (ssi/ssi-begin mgr)))
+           (g (r70-gen (r70-rng (r70-rng s1)) (fx+ 1 (r70-pick (r70-rng s1) 5)) ro (cdr b) nil)))
+      (r70-begin (car b) (car g) (fx- n 1) (cons (make-r70tx (cdr b) nil (cdr g) 0) acc)))))
+
+;; Committed op lists of txs in begin order.
+(def- r70-committed ((txs (list R70Tx)) (acc (list (list R70Op)))) -> (list (list R70Op))
+  (if (null txs)
+    (reverse acc)
+    (r70-committed (cdr txs) (if (fx= (r70tx-status (car txs)) 1) (cons (reverse (r70tx-done (car txs))) acc) acc))))
+
+;; One seed: 4 txns start, run a few steps, 3 more txns start mid-flight, then all finish; check serializability.
+(def- r70-seed ((seed i64)) -> bool
+  (let* ((m0 (make-kv-mgr (list (cons 0 0) (cons 1 10) (cons 2 20))))
+         (w1 (r70-begin m0 seed 4 nil))
+         (r1 (r70-sched (at w1 0) (at w1 2) (at w1 1) 0 (r70-pick (r70-rng (fx+ seed 5)) 9)))
+         (w2 (r70-begin (car r1) (r70-rng (at w1 1)) 3 nil))
+         (r2 (r70-sched (at w2 0) (append (cdr r1) (at w2 2)) (at w2 1) 0 400))
+         (cops (r70-committed (cdr r2) nil))
+         (init (r70-rows-map (st/db-snap-all-rows (ssi/ssimgr-snap m0) 1) (map)))
+         (target (r70-sig (r70-rows-map (st/db-snap-all-rows (ssi/ssimgr-snap (car r2)) 1) (map)) 0 6 "")))
+    (r70-serial-p cops 0 (len cops) init target)))
+
+;; Test 8: 2,000 multi-op schedules (point/range/table reads, inserts, updates, deletes, read-only txns, staggered
+;; snapshots, interleaved ssi-gc) must each have a serial order reproducing every read and the final state.
+(def- test-r70-multiop-stress ((i i64) (n i64) (fails i64)) -> bool !io
+  (if (fx>= i n)
+    (let ((ok (fx= fails 0)))
+      (say (cat (if ok "  [PASS] " "  [FAIL] ") "2000-schedule multi-op SSI serializability stress (fails=" (str fails) ")"))
+      ok)
+    (test-r70-multiop-stress (fx+ i 1) n (if (r70-seed (fx+ 77 (fx* i 7919))) fails (fx+ fails 1)))))
+
 ;; Run all SSI verification tests.
 (def main () -> str !io
   (let* ((_ (say "=== AlienDB True SSI Test Suite ==="))
@@ -530,10 +737,12 @@
          (ok6 (test-siread-gc))
          (ok6b (test-gc-fekete-read-only-anomaly))
          (ok6c (test-40001-marks-txn-aborted))
+         (ok6d (test-abort-after-commit-noop))
          (f50 (test-50-seeds-loop 0 50 0))
          (ok7 (fx= f50 0))
          (_ (say (cat (if ok7 "  [PASS] " "  [FAIL] ") "50-seed randomized brute-force serializability checker (fails="
-                      (str f50) ")"))))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok7)
+                      (str f50) ")")))
+         (ok8 (test-r70-multiop-stress 0 2000 0)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8)
       "SSI_ALL_PASS"
       (error "SSI test suite failed"))))
