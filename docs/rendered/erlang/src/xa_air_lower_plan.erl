@@ -1464,7 +1464,11 @@ xa_air_l_finish_args_call_fn(Data, Vnames, Kstk, St) ->
                                                         true -> ["kind", "raw-f64-struct"];
                                                         false -> case (al_car(Rg0) =:= 'raw-i64-struct') of
                                                             true -> ["kind", "raw-i64-struct"];
-                                                            false -> nil
+                                                            false -> case (al_truthy(xa_air_l_gk_symlit_p(Rg0)) orelse
+                                                                (al_truthy(xa_air_l_gk_or_p(Rg0)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(Rg0))))) of
+                                                                true -> ["kind", "symbol"];
+                                                                false -> nil
+                                                            end
                                                         end
                                                     end
                                                 end

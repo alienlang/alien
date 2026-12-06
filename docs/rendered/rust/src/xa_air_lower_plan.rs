@@ -1624,7 +1624,8 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         let rfact = (if stringp(rg0) { (if (rg0 == "fix") { "fix" } else { (if al_truthy(&(xa_air_l_gk_int_p(rg0))) { None } else { (if (!xa_air_kind_info(rg0).is_none()) { vec!["kind", rg0] } else { None }) }) }) } else { (if pairp(rg0) { (if (al_eq(head(rg0), sym("tup")) ||
             al_eq(head(rg0), sym("struct")) ||
             al_eq(head(rg0), sym("adt")) ||
-            al_eq(head(rg0), sym("pvec"))) { vec!["kind", "vec"] } else { (if al_eq(head(rg0), sym("tvec")) { vec!["kind", nth(1, rg0)] } else { (if al_eq(head(rg0), sym("raw-f64-struct")) { vec!["kind", "raw-f64-struct"] } else { (if al_eq(head(rg0), sym("raw-i64-struct")) { vec!["kind", "raw-i64-struct"] } else { None }) }) }) }) } else { None }) });
+            al_eq(head(rg0), sym("pvec"))) { vec!["kind", "vec"] } else { (if al_eq(head(rg0), sym("tvec")) { vec!["kind", nth(1, rg0)] } else { (if al_eq(head(rg0), sym("raw-f64-struct")) { vec!["kind", "raw-f64-struct"] } else { (if al_eq(head(rg0), sym("raw-i64-struct")) { vec!["kind", "raw-i64-struct"] } else { (if (al_truthy(&(xa_air_l_gk_symlit_p(rg0))) ||
+            (al_truthy(&(xa_air_l_gk_or_p(rg0))) && al_truthy(&(xa_air_l_cw_all_symlit_p(tail(rg0)))))) { vec!["kind", "symbol"] } else { None }) }) }) }) }) } else { None }) });
         let r = if rfact.is_none() {
             xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st0)
         } else {
