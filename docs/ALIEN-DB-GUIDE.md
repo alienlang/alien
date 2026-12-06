@@ -430,10 +430,11 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 | **AlienDB IVF-SQ8 (`-O2`, nprobe=8)** | 284 | **29,143** (0.502) | 284 | 20,532 |
 | **DuckDB 1.1.3 (exact scan)** | 5,531 | 230-278 (1.000) | -- | -- |
 
-**100k x 128-d Multi-Core Scaling (`10,000` queries, 8 pinned cores):**
+**100k x 128-d Multi-Core Scaling & Compressed Quantization (`10,000` HNSW / `1,000` quant queries, 8 pinned cores):**
 - **1 core**: AlienDB beats `hnswlib` on all 4 metrics - Clustered build **7.76-8.10 s** vs `9.24 s`, Clustered QPS **14,585-14,884** vs `11,695`, Uniform build **18.7-20.8 s** vs `23.9 s`, Uniform QPS **9,725-10,347** vs `7,878`.
-- **4 cores**: AlienDB ACR pool beats 4-thread `hnswlib` on both Clustered (**49,008-53,574** vs `42,485` QPS) and Uniform (**33,562-33,897** vs `30,282` QPS).
-- **8 cores**: AlienDB `pmap` shared-index search beats 8-thread `hnswlib` on both Clustered (**82,014-115,763** vs `83,520` QPS) and Uniform (**51,972-74,735** vs `62,035` QPS).
+- **4 cores**: AlienDB beats 4-thread `hnswlib` on both Clustered (`vec-shared-pool` **55,186**, `--acr` replicated **54,794** vs `42,485` QPS) and Uniform (`vec-shared-pool` **37,189**, `--acr` replicated **34,104** vs `30,282` QPS).
+- **8 cores**: Zero-copy `vec-shared-pool` (`67.6 MB` total RAM, `0.7 ms` start, bounded width `min(nq, w)`) beats 8-thread `hnswlib` on both Clustered (**111,499** vs `83,520` QPS, **+33.5%**) and Uniform (**76,128** vs `62,035` QPS, **+22.8%**); `--acr` replicated dynamic micro-batch pool (`vec-acr-pool-*`) hits **66,715** Clustered / **48,888** Uniform with chunked `<= 32 MiB` flat+graph transfer supporting `> 64 MiB` indexes.
+- **100k x 128-d Compressed Quantization (`bench/db/bench_vector_quant.aln`, raw `f32` = `51.2 MB`)**: `Bq1Index` (`1.6 MB` codes = **32x smaller**) hits **25,082 QPS** raw / **8,965 QPS** (`nl=64, np=8, os=20`) + rerank (**+52.1%**); `Pq8Index` hits **0.9705** Recall@10 at `3.2 MB` (**16x smaller**) and **1.0000** Recall@10 at `6.4 MB` (**8x smaller**).
 
 ### W9 Pure BM25 Full-Text Search, Hybrid RRF & Binary JSONB (`exp.db.fts`, `exp.db.jsonb`, 5-run median, pinned core)
 
@@ -449,14 +450,16 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 
 ### W10 Larger-than-RAM 4 KiB Buffer-Pool B+Tree (`exp.db.pager`, 1M rows in fixed 16 MiB pool) & Live `pgbench` TCP OLTP
 
-**1,000,000 rows, fixed 16 MiB buffer pool (`bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`, identical checksums):**
+**1,000,000 rows, fixed 16 MiB buffer pool (`bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp`, 5 interleaved runs, identical checksums):**
 
 | Engine | Load 1M (ms) | Point Get 1M (ms) | Range Scan 10k x 100 (ms) | Random Update 200k (ms) |
 |---|---:|---:|---:|---:|
-| **AlienDB `pager.aln` (16 MiB CLOCK pool)** | **1,380-1,465** | **1,028-1,090** | **23-25** | **472-494** |
-| SQLite3 (16 MiB cache) | 1,761-1,800 | 1,265-1,282 | 73 | 1,013-1,038 |
+| **AlienDB `pager.aln` (16 MiB CLOCK pool, B*-redist)** | **1,264-1,309** | **675-730** | **13.9-16.0** | **234-251** |
+| SQLite3 (16 MiB cache) | 1,685-1,794 | 1,223-1,288 | 70.2-82.1 | 953-1,026 |
 | LMDB (whole-file mmap) | 1,465-1,491 | 529-597 | 19 | 515-532 |
 | RocksDB (16 MiB cache + 16 MiB memtable) | 688-731 | 2,602-2,892 | 142-149 | 153-162 |
+
+- **Larger-than-pool scaling (`--run scale`, fixed 16 MiB pool)**: **2M rows** (`2.2x` pool: load `5.63 s` = `355k puts/s`, get `1.87 s` = `535k gets/s`, scan `32.1 ms`, update `947 ms`, `fd 3->3, err=0`) and **5M rows** (`5.5x` pool: `22,606` pages, `2.58 s` 1M gets, `44.8 ms` scan, `fd 3->3, err=0`). Hardened by 45-check mutation-tested `tests/db/pager_chaos_test.aln`.
 
 **Live `pgbench`-style OLTP (`bench/db/bench_pgbench_alndb.py`, real `pg8000` 1.31.8 over loopback TCP + `DurableTier2Sync` per-shard group commit vs in-process SQLite3 WAL FULL, 200 txns/client):**
 - **1 client**: AlienDB **1,440.60 TPS** (p50 `0.674 ms`, 0 retries) vs SQLite3 `1,208.05 TPS` (**1.19x**).
