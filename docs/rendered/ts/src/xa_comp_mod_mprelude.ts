@@ -590,7 +590,20 @@ export function xaXaoRunBaseWaves(forms: unknown, baseMset: unknown, startId: un
       const hasauth = nth(2n, pmInfo);
       const authcounts = (al_truthy(hasauth) ? nth(3n, pmInfo) : null);
       const preMset = (al_truthy(allowPre) ? xaXaoBeforeSepMacs(forms, null) : null);
-      const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null);
+      const crMacs = xaUmacCompileReady(
+        ready,
+        0n,
+        null,
+        null,
+        null,
+        null,
+        privmap,
+        hasauth,
+        authcounts,
+        preMset,
+        null,
+        xaUmacMresTable(forms, ready, preMset)
+      );
       const macFns = head(crMacs);
       const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);
       const walker = xaStdParseLisp(xaUmacWalkerSrc());
@@ -2635,7 +2648,8 @@ export function xaAirLowerSrcLText(src: unknown): unknown {
 
 /**
  * Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
- * jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+ * jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+ * so `alien-ir-verify` derives exact table span from the slot manifest length.
  */
 export function xaDumpAirMirExtractJtbls(cur: unknown, stopTail: unknown, tgts: unknown, tseen: unknown, acc: unknown): unknown {
   if (((cur === null) || al_eq(cur, stopTail))) {
@@ -2645,11 +2659,7 @@ export function xaDumpAirMirExtractJtbls(cur: unknown, stopTail: unknown, tgts: 
     const op = ((pairp(it) && numberp(head(it))) ? head(it) : -1n);
     if (((op === 47n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
       const tgt = nth(1n, it);
-      if (tseen.has(tgt)) {
-        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, tgts, tseen, acc);
-      } else {
-        return xaDumpAirMirExtractJtbls(tail(cur), stopTail, cons(tgt, tgts), mapPut(tseen, tgt, true), acc);
-      }
+      return xaDumpAirMirExtractJtbls(tail(cur), stopTail, cons(tgt, tgts), tseen, acc);
     } else if (((op === 0n) &&
       pairp(tail(it)) &&
       stringp(nth(1n, it)) &&

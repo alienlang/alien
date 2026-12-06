@@ -1735,6 +1735,11 @@
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
           (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
      (xa-air-h2l-lower-rt-push-byte args valtbl blocks st0 kmap dst ak2))
+    ((xa-air-h2l-word-f2b-p cname args valtbl dst)
+     (xa-air-h2l-word-emit-f2b (nth 1 args) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64") dst st0))
+    ((xa-air-h2l-word-b2f-p cname args valtbl)
+     (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs
+       st0))
     ((xa-air-h2l-word-f64-p cname args valtbl)
      (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)

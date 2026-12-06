@@ -484,58 +484,18 @@
     ((<= k -64) (xaire-f64-ldexp (f64/ x (xaire-f64-two64)) (+ k 64)))
     (t (xaire-f64-ldexp (f64/ x (f64 2)) (+ k 1)))))
 
-;; Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
+;; Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+;; payloads included, as AIR-L `l.bitcast` does on hardware.
 (def xaire-bits-to-f64 ((u64 any)) -> f64
-  (let* ((u (xaire-uwrap u64 64))
-         (sign (/ u (xaire-i64-half)))
-         (rem1 (mod u (xaire-i64-half)))
-         (p52 4503599627370496)
-         (exp (/ rem1 p52))
-         (frac (mod rem1 p52))
-         (mag
-           (cond
-             ((= exp 2047)
-              (if (= frac 0) (xaire-f64-inf) (xaire-f64-nan)))
-             ((= exp 0)
-              (if (= frac 0) (f64 0) (xaire-f64-ldexp (f64 frac) -1074)))
-             (t
-              (xaire-f64-ldexp (f64 (+ p52 frac)) (- exp 1075))))))
-    (cond
-      ((xaire-f64-nan-p mag) mag)
-      ((= sign 1) (f64* mag (f64 -1)))
-      (t mag))))
+  (bits->f64 (xaire-uwrap u64 64)))
 
-;; Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-(def xaire-f64-scale-step ((ax f64) (e i64) (lo f64) (hi f64)) -> (pair f64 i64)
-  (cond
-    ((f64< ax lo) (xaire-f64-scale-step (f64* ax (f64 2)) (- e 1) lo hi))
-    ((not (f64< ax hi)) (xaire-f64-scale-step (f64/ ax (f64 2)) (+ e 1) lo hi))
-    (t (cons ax e))))
+;; Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+;; callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+(def- xaire-untyped (v) v)
 
-;; Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
+;; Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included).
 (def xaire-f64-to-bits ((x f64))
-  (cond
-    ((xaire-f64-nan-p x) 9221120237041090560)
-    ((f64= x (xaire-f64-inf)) 9218868437227405312)
-    ((f64= x (xaire-f64-ninf)) 18442240474082181120)
-    ((f64= x (f64 0))
-     (if (xaire-f64-neg-zero-p x) (xaire-i64-half) 0))
-    (t
-     (let* ((sign (if (f64< x (f64 0)) 1 0))
-            (ax (if (= sign 1) (f64* x (f64 -1)) x))
-            (p52 4503599627370496)
-            (min-norm (xaire-f64-ldexp (f64 1) -1022))
-            (sign-bit (* sign (xaire-i64-half))))
-       (if (f64< ax min-norm)
-         (let ((frac (f64->int (xaire-f64-ldexp ax 1074))))
-           (+ sign-bit frac))
-         (let* ((lo (f64 p52))
-                (hi (f64 (* p52 2)))
-                (sc (xaire-f64-scale-step ax 1075 lo hi))
-                (mant (f64->int (car sc)))
-                (exp (cdr sc))
-                (frac (- mant p52)))
-           (+ sign-bit (+ (* exp p52) frac))))))))
+  (xaire-untyped (f64->bits x)))
 
 ;; Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.
 (def xaire-bits32-to-f64 ((u32 any)) -> f64

@@ -459,7 +459,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f64_sqrt") ||
 		alEqual(rtn, "rt_f64_box") ||
 		alEqual(rtn, "rt_b_f64_vec_ref") ||
-		alTruthy(xaWordRtF64P(rtn)) ||
+		alEqual(xaWordRtKind(rtn), "f64") ||
 		alEqual(rtn, "rt_b_f32_vec_ref") ||
 		alEqual(rtn, "rt_b_f32_vec_sum") ||
 		alEqual(rtn, "rt_b_f32_vec_dot") ||

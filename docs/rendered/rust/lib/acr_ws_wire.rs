@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 59 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -255,37 +255,19 @@ pub mod acr_ws_wire {
         }
     }
 
-    /// Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
+    /// Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error.
     // local
     // !caps: !fs-ro
-    fn kernel_random_uuid() -> String {
-        let u = read_file("/proc/sys/kernel/random/uuid");
-        if (u.len() == 37) {
-            u
-        } else {
-            panic!("{}", "acr_ws: could not read kernel CSPRNG UUID");
-        }
-    }
-
-    /// Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
-    // local
-    // !caps: !fs-ro
-    fn rand_bytes_loop(rem: i64, ctr: i64, acc: Vec<String>) -> String {
+    fn rand_bytes_loop(rem: i64, acc: Vec<String>) -> String {
         if (rem <= 0) {
             bytes_concat(reverse(acc))
         } else {
-            let u0 = kernel_random_uuid();
-            let u1 = (if (rem > 16) { kernel_random_uuid() } else { "" });
-            let blk = sha256(concat(u0, ":", u1, ":", ctr.to_string()));
-            if (rem <= 32) {
-                bytes_concat(reverse(cons((&blk[0..rem] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
-            } else {
-                rand_bytes_loop(al_wrap((rem - 32)), al_wrap((ctr + 1)), cons(blk, acc))
-            }
+            let k = (if (rem > 256) { 256 } else { rem });
+            rand_bytes_loop(al_wrap((rem - k)), cons(sys_random_bytes(k), acc))
         }
     }
 
-    /// Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+    /// Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
     // !caps: !fs-ro
     pub fn acr_ws_rand_bytes(n: i64) -> String {
         if (n <= 0) {
@@ -293,7 +275,7 @@ pub mod acr_ws_wire {
         } else if (n > 1048576) {
             panic!("{}", "acr_ws: acr-ws-rand-bytes n exceeds maximum");
         } else {
-            rand_bytes_loop(n, 0, None)
+            rand_bytes_loop(n, None)
         }
     }
 

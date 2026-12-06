@@ -585,8 +585,8 @@ func xavAmirRtDataLblP(lbl any) bool {
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
 // FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
-// `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
-func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet) any {
+// `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls); `strict-p` enables Tier B policy.
+func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
@@ -786,14 +786,14 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 				return alCat(fnName, "@", alStr(idx), ": rotate immediate out of 0..63 in op 183")
 			}
 		} else {
-			return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, op, alen)
+			return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, op, alen)
 		}
 	}
 }
 
 // Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds.
 // local
-func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet, op any, alen int64) any {
+func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, op any, alen int64) any {
 	if ((op == 0) && (alen == 2) && alTruthy(xavAmirRtReservedLblP(nth(1, ins)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden label definition in a runtime-reserved namespace: ", alStr(nth(1, ins)))
 	} else if ((op == 0) &&
@@ -818,6 +818,13 @@ func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiSt
 			return alCat(fnName, "@", alStr(idx), ": rip-relative reference to another function's internal code label: ", alStr(nth(2, ins)))
 		} else if (!(alTruthy(xavAmirLripLblOkP(nth(2, ins), localLbls, fnEntries, codeLbls)))) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden lea-rip of a label outside the user code and static data namespaces: ", alStr(nth(2, ins)))
+		} else if (alTruthy(strictP) && (!(alTruthy(xavAmirCloStrictUnprivP(nth(2, ins)))))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden lea-rip of effectful builtin closure under --strict-unpriv: ", alStr(nth(2, ins)))
+		} else if (alTruthy(strictP) &&
+			stringp(nth(2, ins)) &&
+			(alTruthy(xavAmirUserNsP(nth(2, ins), "xfn_")) || alTruthy(xavAmirUserNsP(nth(2, ins), "xfn:"))) &&
+			(!(alHas(fnEntries, xavLblKey(nth(2, ins)))))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit lea-rip under --strict-unpriv: ", alStr(nth(2, ins)))
 		} else {
 			return nil
 		}
@@ -854,7 +861,12 @@ func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiSt
 				return (alHas(codeLbls, k) && (!(alHas(fnEntries, k))))
 			}()) ||
 			alTruthy(xavAmirForbidLripP(nth(1, ins), localLbls)) ||
-			(!(alTruthy(xavAmirLripLblOkP(nth(1, ins), localLbls, fnEntries, codeLbls)))))) {
+			(!(alTruthy(xavAmirLripLblOkP(nth(1, ins), localLbls, fnEntries, codeLbls)))) ||
+			(alTruthy(strictP) && (!(alTruthy(xavAmirCloStrictUnprivP(nth(1, ins)))))) ||
+			(alTruthy(strictP) &&
+				stringp(nth(1, ins)) &&
+				(alTruthy(xavAmirUserNsP(nth(1, ins), "xfn_")) || alTruthy(xavAmirUserNsP(nth(1, ins), "xfn:"))) &&
+				(!(alHas(fnEntries, xavLblKey(nth(1, ins)))))))) {
 		return alCat(fnName, "@", alStr(idx), ": quad-label data word names a non-entry code label or forbidden runtime label: ", alStr(nth(1, ins)))
 	} else if (((op == 7) || (op == 8) || (op == 9)) &&
 		(alen == 2) &&
@@ -864,21 +876,62 @@ func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiSt
 		(alen == 2) &&
 		alTruthy(xavAmirRtDataLblP(nth(1, ins)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden branch/call to a runtime data label: ", alStr(nth(1, ins)))
+	} else if (((op == 7) || (op == 8) || (op == 9)) &&
+		(alen == 2) &&
+		stringp(nth(1, ins)) &&
+		alTruthy(xavStrStartsWithP(nth(1, ins), "rt_")) &&
+		(!(alTruthy(xavAmirRtCallableP(nth(1, ins)))))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden branch/call to non-user-callable runtime routine: ", alStr(nth(1, ins)))
+	} else if (alTruthy(strictP) &&
+		((op == 7) || (op == 8) || (op == 9)) &&
+		(alen == 2) &&
+		stringp(nth(1, ins)) &&
+		alTruthy(xavStrStartsWithP(nth(1, ins), "rt_")) &&
+		(!(alTruthy(xavAmirRtStrictUnprivP(nth(1, ins)))))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden effectful runtime routine under --strict-unpriv: ", alStr(nth(1, ins)))
+	} else if (alTruthy(strictP) &&
+		((op == 7) || (op == 8) || (op == 9)) &&
+		(alen == 2) &&
+		stringp(nth(1, ins)) &&
+		(alTruthy(xavAmirUserNsP(nth(1, ins), "xfn_")) || alTruthy(xavAmirUserNsP(nth(1, ins), "xfn:"))) &&
+		(!(alHas(fnEntries, xavLblKey(nth(1, ins)))))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit call/jump under --strict-unpriv: ", alStr(nth(1, ins)))
+	} else if (((op == 5) || (op == 6)) &&
+		(alen == 3) &&
+		stringp(nth(2, ins)) &&
+		alTruthy(xavStrStartsWithP(nth(2, ins), "rt_")) &&
+		(!(alTruthy(func() any { if alTruthy(strictP) { return xavAmirRtStrictUnprivP(nth(2, ins)) }; return xavAmirRtCallableP(nth(2, ins)) }())))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden conditional branch to non-user-callable runtime routine: ", alStr(nth(2, ins)))
+	} else if (alTruthy(strictP) &&
+		((op == 5) || (op == 6)) &&
+		(alen == 3) &&
+		stringp(nth(2, ins)) &&
+		(alTruthy(xavAmirUserNsP(nth(2, ins), "xfn_")) || alTruthy(xavAmirUserNsP(nth(2, ins), "xfn:"))) &&
+		(!(alHas(fnEntries, xavLblKey(nth(2, ins)))))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden cross-unit conditional branch under --strict-unpriv: ", alStr(nth(2, ins)))
 	} else {
 		return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
 	}
 }
 
 // Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-func xavAmirCheckBoundsLoop(insts []any, idx int64, fnName string, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet) any {
+func xavAmirCheckBoundsLoop(insts []any, idx int64, fnName string, localLbls XaiStrSet, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
 	if (insts == nil) {
 		return nil
 	} else {
-		e := xavAmirCheckInstBounds(alHead(insts), fnName, idx, localLbls, fnEntries, codeLbls)
+		e := xavAmirCheckInstBounds(alHead(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP)
 		if (!(e == nil)) {
 			return e
 		} else {
-			return xavAmirCheckBoundsLoop(alTail(insts), alWrap((idx + 1)), fnName, localLbls, fnEntries, codeLbls)
+			return xavAmirCheckBoundsLoop(
+				alTail(insts),
+				alWrap((idx + 1)),
+				fnName,
+				localLbls,
+				fnEntries,
+				codeLbls,
+				strictP,
+			)
 		}
 	}
 }
@@ -3107,15 +3160,17 @@ func xavAmirHandlerSt(s []any, rspH int64, rest []any) []any {
 	f0 := alPut(fc, 36, (alMapGetOr(fc, 36, 0) | 2048))
 	f1 := xavFpmTcTaintMask(xavFpmDelMask(f0, 3585), 1536, 0)
 	f2 := xavFpmTcTaintMask(xavFpmTaintMask(f1, 49160, 0), 49160, 0)
-	f3 := func() any {
-		if pairp(rest) {
-			return alPut(f2, 35, rest)
-		} else if alHas(f2, 35) {
-			return alDel(f2, 35)
-		} else {
-			return f2
-		}
-	}()
+	f3 := xavUbndClearAll(
+		func() any {
+			if pairp(rest) {
+				return alPut(f2, 35, rest)
+			} else if alHas(f2, 35) {
+				return alDel(f2, 35)
+			} else {
+				return f2
+			}
+		}(),
+	)
 	return xavAmirMkSt(
 		rspH,
 		nth(1, s),

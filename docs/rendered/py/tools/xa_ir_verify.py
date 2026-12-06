@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 13 fns, 0 structs | 7 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -42,7 +42,13 @@ def xav_print_help():
     print("Usage: alien-ir-verify [options]")
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
+    print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
+    print("  --ct-check <fn>:<i,j,...>")
+    print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
+    print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file")
+    print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
+    print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
     print(xav_self_test_usage())
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
@@ -110,8 +116,12 @@ def xav_default_cfg() -> XaiCfgMap:
     m_6 = map_put(m_5, "compiler", None)
     m_7 = map_put(m_6, "jobs", 8)
     m_8 = map_put(m_7, "verbose", None)
-    m_9 = map_put(m_8, "help", None)
-    return m_9
+    m_9 = map_put(m_8, "strict-unpriv", None)
+    m_10 = map_put(m_9, "help", None)
+    m_11 = map_put(m_10, "ct-specs", None)
+    m_12 = map_put(m_11, "ct-declass", None)
+    m_13 = map_put(m_12, "ct-level", "both")
+    return m_13
 
 # Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
@@ -133,8 +143,12 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
         rem = tail(args)
         if (al_equal(a, "--help") or al_equal(a, "-h")):
             return xav_parse_args_loop(rem, map_put(cfg, "help", True))
-        elif (al_equal(a, "--verbose") or al_equal(a, "-v")):
+        elif al_equal(a, "--verbose"):
             return xav_parse_args_loop(rem, map_put(cfg, "verbose", True))
+        elif al_equal(a, "-v"):
+            return xav_parse_args_loop(rem, map_put(cfg, "verbose", True))
+        elif al_equal(a, "--strict-unpriv"):
+            return xav_parse_args_loop(rem, map_put(cfg, "strict-unpriv", True))
         elif al_equal(a, "--check-encoder"):
             return xav_parse_args_loop(rem, map_put(cfg, "check-encoder", True))
         elif al_equal(a, "--self-test"):
@@ -159,6 +173,22 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "missing value for --air-file")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "air-file", head(rem)))
+        elif al_equal(a, "--ct-check"):
+            if (rem is None):
+                return cons(None, "missing value for --ct-check")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), [head(rem)])))
+        elif al_equal(a, "--ct-declassify"):
+            if (rem is None):
+                return cons(None, "missing value for --ct-declassify")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-declass", cons(head(rem), cfg.get("ct-declass"))))
+        elif al_equal(a, "--ct-level"):
+            if ((rem is None) or
+                (not (al_equal(head(rem), "a") or al_equal(head(rem), "b") or al_equal(head(rem), "both")))):
+                return cons(None, "invalid --ct-level value (expected a, b or both)")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "ct-level", head(rem)))
         elif al_equal(a, "--compiler"):
             if (rem is None):
                 return cons(None, "missing value for --compiler")
@@ -187,7 +217,7 @@ def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
     if (not al_truthy(xav_file_exists_p(lp))):
         return xav_finish(td, t0, None, ("source file not found: " + lp))
     else:
-        rt_tbls = xav_make_rt_tables()
+        rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
         ok1, m1, af1, mf1, mi1 = xav_verify_lisp_air_rt(comp, lp, td, "file_air", None, rt_tbls)
         if (ok1 is None):
             return xav_finish(td, t0, None, (lp + " (AIR): " + m1))
@@ -202,6 +232,36 @@ def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
                 else:
                     return xav_finish(td, t0, True, ("file=" + lp + " air(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " air-m4b(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")" + " air-o2(air_fns=" + str(af3) + ",mir_fns=" + str(mf3) + ",mir_insts=" + str(mi3) + ")"))
 
+# Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
+# --file produced by the compiler; returns exit code 0 only when every check passes.
+# !caps: (!io !fs-ro !exec !try)
+def xav_run_ct_mode(cfg: XaiCfgMap, t0) -> int:
+    specs = cfg.get("ct-specs")
+    lvl = cfg.get("ct-level")
+    dc = cfg.get("ct-declass")
+    if (not (cfg.get("air-file") is None)):
+        if al_truthy(xcb_run_dump(cfg.get("air-file"), specs, "dump", lvl, dc, xav_make_rt_tables())):
+            return 0
+        else:
+            return 1
+    elif (cfg.get("file") is None):
+        return xav_err("--ct-check requires --file <aln> or --air-file <dump>")
+    elif (not al_truthy(xav_file_exists_p(cfg.get("file")))):
+        return xav_err(("source file not found: " + cfg.get("file")))
+    elif (not al_truthy(xav_file_exists_p(cfg.get("compiler")))):
+        return xav_err(("compiler not found: " + cfg.get("compiler")))
+    else:
+        td_res = xav_mktemp_dir()
+        if (head(td_res) is None):
+            return xav_err(tail(td_res))
+        else:
+            ok = xcb_run_file(cfg.get("compiler"), cfg.get("file"), tail(td_res), specs, lvl, dc)
+            xav_rm_rf(tail(td_res))
+            if al_truthy(ok):
+                return 0
+            else:
+                return 1
+
 # Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
@@ -213,9 +273,12 @@ def xa_cli_main():
         cfg = xav_fill_defaults(tail(pres))
         if al_truthy(cfg.get("help")):
             return xav_print_help()
+        elif (not (cfg.get("ct-specs") is None)):
+            return xav_run_ct_mode(cfg, t0)
         elif (not (cfg.get("air-file") is None)):
             ap = cfg.get("air-file")
-            ok, msg, af, mf, mi = xav_verify_air_file(ap)
+            rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
+            ok, msg, af, mf, mi = xav_verify_air_file_rt(ap, rt_tbls)
             if al_truthy(ok):
                 return xav_finish(None, t0, True, ("air-file=" + ap + " air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi)))
             else:

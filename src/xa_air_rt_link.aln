@@ -109,35 +109,47 @@
     (xa-sb-put "rt_lib_run_init_on_tc" (list "rt_lib_run_init_on_tc" nil 1))
     (xa-sb-put "xa_init_program" (list "xa_init_program" nil 0))
     (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))
-    (xa-sb-put "rt_crc32c_hw" (list "rt_crc32c_hw" nil 3))))
+    (xa-sb-put "rt_crc32c_hw" (list "rt_crc32c_hw" nil 3))
+    (xa-sb-put "rt_aead_hw_probe" (list "rt_aead_hw_probe" nil 1))
+    (xa-sb-put "rt_aead_aes128_ecb_hw" (list "rt_aead_aes128_ecb_hw" nil 1))
+    (xa-sb-put "rt_aead_aes128_gcm_hw" (list "rt_aead_aes128_gcm_hw" nil 1))
+    (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))))
 
-;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+;; True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+(def xa-air-rt-target-x64-sysv-p (target)
+  (and (stringp target) (string-eq-at target 0 "x86-64") (not (xa-air-rt-target-windows-p target))))
+
+;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
 (def xa-air-rt-full-merged-forms-for (target)
-  (if (xa-air-rt-target-windows-p target)
-    (let* ((data-list (list (xa-air-rt-core-data)
-                            (xa-air-rt-w1n-data)
-                            (xa-air-rt-w1d-data)
-                            (xa-air-rt-w1s-data)
-                            (xa-air-rt-w1f-data)
-                            (xa-air-rt-w1u-data)
-                            (xa-air-rt-w2s-data)
-                            (xa-air-rt-w2p-data)
-                            (xa-air-rt-pal-data)
-                            (xa-air-rt-pal-win-data)))
-           (routine-lists (list (xa-air-rt-core-routines)
-                                (xa-air-rt-w1n-routines)
-                                (xa-air-rt-w1d-routines)
-                                (xa-air-rt-w1s-routines)
-                                (xa-air-rt-w1f-routines)
-                                (xa-air-rt-w1u-routines)
-                                (xa-air-rt-w2s-routines)
-                                (xa-air-rt-w2p-routines)
-                                (xa-air-rt-pal-routines)
-                                (xa-air-rt-pal-win-routines)))
-           (dlist (xa-air-rt-flatten-data data-list nil))
-           (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
-      (xa-append-fast dlist routines))
-    (xa-air-rt-full-merged-forms)))
+  (cond
+    ((xa-air-rt-target-windows-p target)
+     (let* ((data-list (list (xa-air-rt-core-data)
+                             (xa-air-rt-w1n-data)
+                             (xa-air-rt-w1d-data)
+                             (xa-air-rt-w1s-data)
+                             (xa-air-rt-w1f-data)
+                             (xa-air-rt-w1u-data)
+                             (xa-air-rt-w2s-data)
+                             (xa-air-rt-w2p-data)
+                             (xa-air-rt-pal-data)
+                             (xa-air-rt-pal-win-data)))
+            (routine-lists (list (xa-air-rt-core-routines)
+                                 (xa-air-rt-w1n-routines)
+                                 (xa-air-rt-w1d-routines)
+                                 (xa-air-rt-w1d-aead-nonx64-stubs)
+                                 (xa-air-rt-w1s-routines)
+                                 (xa-air-rt-w1f-routines)
+                                 (xa-air-rt-w1u-routines)
+                                 (xa-air-rt-w2s-routines)
+                                 (xa-air-rt-w2p-routines)
+                                 (xa-air-rt-pal-routines)
+                                 (xa-air-rt-pal-win-routines)))
+            (dlist (xa-air-rt-flatten-data data-list nil))
+            (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
+       (xa-append-fast dlist routines)))
+    ((not (xa-air-rt-target-x64-sysv-p target))
+     (xa-append-fast (xa-air-rt-full-merged-forms) (xa-air-rt-w1d-aead-nonx64-stubs)))
+    (t (xa-air-rt-full-merged-forms))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -278,6 +290,8 @@
                  ("ffi_f64_dot_norm_ptr" 3 "rt_ffi_f64_dot_norm_ptr")
                  ("ffi_alloc_buf" 1 "rt_ffi_alloc_buf")
                  ("ffi_free_buf" 2 "rt_ffi_free_buf")
+                 ("ffi_secret_alloc" 1 "rt_ffi_secret_alloc")
+                 ("ffi_zeroize" 2 "rt_ffi_zeroize")
                  ("sys_fd_read_ptr" 3)
                  ("sys_fd_read_exact_ptr" 3)
                  ("sys_fd_write_ptr" 3)
@@ -318,7 +332,10 @@
                  ("bytes_f64_at" 2) ("bytes_f32_at" 2) ("bytes_f64be_at" 2) ("f64_vec_make" 2) ("vec_make" 2)
                  ("bytes_ascii_upcase" 1) ("bytes_ascii_downcase" 1)
                  ("bytes_xxh32" 4) ("bytes_xxh64" 4) ("bytes_xxh64_low" 4)
-                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2))
+                 ("bytes_aes128_ecb_block" 2)
+                 ("bytes_aes128_gcm_seal" 4) ("bytes_aes128_gcm_open" 4)
+                 ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
+                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1))
                m3)))
     m4))
 
@@ -738,6 +755,18 @@
              ((or (equal hd "xa-s-byte-at") (equal hd "xa-s-load-u64") (equal hd "xa-s-byte-put"))
               (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                 (cons "rt_prim_oob" acc)))
+             ((or (equal hd "xa-s-load-w") (equal hd "xa-s-put-w"))
+              (let ((mode (xa-air-rt-kw-str (nth 3 form)))
+                    (w (nth 1 form))
+                    (args-rem (cdr (cdr (cdr (cdr form))))))
+                (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list args-rem rem) target bclo-tbl
+                  (if (and (equal mode "none") (or (equal hd "xa-s-load-w") (= w 8)))
+                    acc
+                    (cons "rt_prim_oob" acc)))))
+             ((equal hd "xa-s-call-leaf")
+              (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
+                (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
+                  (if (stringp nm) (cons nm acc) acc))))
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl
@@ -898,13 +927,16 @@
          (fns (if fix-eff-p (xa-air-l-fix-effects-opts fns0 t) fns0)))
     (cons (xa-air-mk-mod "xa_rt_full" (nth 0 raw) fns (list "privileged")) (nth 3 raw))))
 
-;; Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
-;; lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
-(def xa-air-rt-full-raw-and-lbl-map ()
-  (let* ((forms (xa-air-rt-full-merged-forms))
+;; Split the target's complete runtime without lowering it, including its platform-specific stubs.
+(def xa-air-rt-full-raw-and-lbl-map-for (target)
+  (let* ((forms (xa-air-rt-full-merged-forms-for target))
          (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
          (dr (xa-air-rt-split-mod-items forms nil nil)))
     (list (car dr) (cdr dr) sigs (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop forms (map))))))
+
+;; Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+(def xa-air-rt-full-raw-and-lbl-map ()
+  (xa-air-rt-full-raw-and-lbl-map-for "x86-64"))
 
 ;; Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 (def xa-air-rt-rform-names-map (rforms m)
@@ -1202,6 +1234,8 @@
                        "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
                        "rt_sha256_blocks_shani" "rt_crc32c_hw"
+                       "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+                       "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
@@ -1370,20 +1404,8 @@
          (e0 (if (car vx64) nil (cons (cat "x64 full verify failed: " (str (nth 1 vx64))) nil)))
          (e1 (if (car va64) e0 (cons (cat "a64 full verify failed: " (str (nth 1 va64))) e0)))
          (lmap (xa-air-rt-full-fn-lbl-map))
-         (lowered-lmap
-           (->> (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))
-             (xa-sb-put "rt_gc_entry" (list "rt_gc_entry" nil 0))
-             (xa-sb-put "rt_call_clo" (list "rt_call_clo" nil 3))
-             (xa-sb-put "rt_call_clo_vec" (list "rt_call_clo_vec" nil 2))
-             (xa-sb-put "rt_b_xa_try" (list "rt_b_xa_try" nil 1))
-             (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
-             (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
-             (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
-             (xa-sb-put "rt_lib_run_init_on_tc" (list "rt_lib_run_init_on_tc" nil 1))
-             (xa-sb-put "xa_init_program" (list "xa_init_program" nil 0))
-             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))
-             (xa-sb-put "rt_crc32c_hw" (list "rt_crc32c_hw" nil 3))))
+         (lowered-lmap (xa-air-rt-add-tramp-lbls
+                         (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))
@@ -1394,7 +1416,11 @@
                       (equal (cdr (xa-sb-get "rt_jit_invoke_tramp" lmap)) (list "rt_jit_invoke_tramp" nil 7))
                       (equal (cdr (xa-sb-get "rt_call_clo_vec" lmap)) (list "rt_call_clo_vec" nil 2))
                       (equal (cdr (xa-sb-get "rt_lib_run_init_on_tc" lmap)) (list "rt_lib_run_init_on_tc" nil 1))
-                      (equal (cdr (xa-sb-get "xa_init_program" lmap)) (list "xa_init_program" nil 0)))
+                      (equal (cdr (xa-sb-get "xa_init_program" lmap)) (list "xa_init_program" nil 0))
+                      (equal (cdr (xa-sb-get "rt_aead_hw_probe" lmap)) (list "rt_aead_hw_probe" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes128_ecb_hw" lmap)) (list "rt_aead_aes128_ecb_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes128_gcm_hw" lmap)) (list "rt_aead_aes128_gcm_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_chacha20_avx2" lmap)) (list "rt_aead_chacha20_avx2" nil 1)))
                e1
                (cons "full fn-lbl-map check failed" e1)))
          (shk-x64 (xa-air-rt-shake-mod nil m-x64 nil))

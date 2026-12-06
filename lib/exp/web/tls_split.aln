@@ -7,6 +7,8 @@
 ;;;         or already stopped, closes cfd cleanly and exits without serving any post-shutdown HTTP/1.1 requests.
 ;;;       * H2 ('h2): calls grpc-h2-tls-transport FIRST, then sends TlsAccH2Transferred so acceptor marks cfd=-1 and
 ;;;         never force-kills or double-closes H2 actors/sockets.
+;;;   - One-shot H2 handoff: grpc-h2-tls-transport consumes the handshaken TLSConnection through acr-tls-handoff, so
+;;;     the pre-split state (and any copy) is rejected for every later read, write or close_notify.
 ;;;   - O(N) incremental TLS header scanning via 3-byte overlap tail (zero O(N^2) allocations).
 ;;;   - Nonce-safe TLS error close (threads updated TLSConnection into close_notify; zero AEAD nonce reuse).
 ;;;   - Full Content-Length body reading (411 chunked, 413 oversize, Expect: 100-continue / 417) on HTTPS H1.

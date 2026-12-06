@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 47 effectful]
-% effects: sys-exec=25
+% [Alien pure view (erlang) | 72 fns, 0 structs | 57 effectful]
+% effects: sys-exec=28
 -module(alien_mod).
--export([xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/9, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_stamp/2, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4]).
+-export([xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/11, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/12, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_stamp/2, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_entry_checks/4, xar_st_run_safety_and_speed/4, xar_run_self_test/4]).
 
 %% Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 % !caps: !exec
@@ -368,6 +368,127 @@ xar_sources_still_match_p(Key, Opts, ToolFp, ScriptPath, LibDir) ->
         false -> nil
     end.
 
+%% Push the path of each resolved module file onto acc.
+% local
+% -spec xar_stamp_mod_paths(list(xar_vecres()), xar_strlist()) -> xar_strlist().
+xar_stamp_mod_paths(Mods, Acc) ->
+    case (Mods =:= nil orelse Mods =:= []) of
+        true -> Acc;
+        false -> xar_stamp_mod_paths(al_cdr(Mods), al_cons(al_vec_get_or(al_car(Mods), 1, ""), Acc))
+    end.
+
+%% Kernel identity stamps (dev, inode, size, and mtime and ctime in ns) of every file a compile reads, the script and
+%% each transitively resolved module, or nil when the sources or their metadata cannot be read. Any write updates
+%% ctime, which no user call can set back (a rename-over save also changes the inode), so equal stamps before and
+%% after a compile prove no source changed in between, even an edit undone before the content re-hash (an A-B-A edit
+%% that a content check alone would miss): such a compile is retried on the new sources. Directories are not stamped:
+%% unrelated files coming and going in a busy script directory such as /tmp must not force recompiles.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xar_source_stamps(string(), any()) -> any().
+xar_source_stamps(ScriptPath, LibDir) ->
+    Dr = xar_collect_script_deps(ScriptPath, LibDir),
+    case (not al_truthy(al_car(Dr))) of
+        true -> nil;
+        false ->
+            Sr = xar_stat_batch(true, xar_stamp_mod_paths(al_vec_get_or(al_cdr(Dr), 1, nil), [ScriptPath])),
+            case al_truthy(al_car(Sr)) of
+                true -> xar_stamp_fps(al_cdr(Sr), nil);
+                false -> nil
+            end
+    end.
+
+%% The fingerprint field of each stat record, in order.
+% local
+% -spec xar_stamp_fps(any(), xar_strlist()) -> xar_strlist().
+xar_stamp_fps(Recs, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xar_stamp_fps(al_cdr(Recs), al_cons(al_at(al_car(Recs), 3), Acc))
+    end.
+
+%% Create directory `dir` below a private staging directory unless it already exists; true when it is a directory.
+% local
+% !caps: (!fs !try)
+% -spec xar_snap_mkdir(string()) -> boolean().
+xar_snap_mkdir(Dir) ->
+    case xar_dir_stat_p(xar_try_lstat(Dir)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                _R = al_try(fun() -> sys_mkdir(Dir) end),
+                xar_dir_stat_p(xar_try_lstat(Dir))
+            end
+    end.
+
+%% Write the source bytes `txt` to the new mode-0600 file `path`; true on success.
+% local
+% !caps: (!fs !try)
+% -spec xar_snap_write(string(), string()) -> boolean().
+xar_snap_write(Path, Txt) ->
+    (al_vec_get_or(al_try(fun() -> bytes_write_file(Txt, Path, 384) end), 0, err) =:= ok).
+
+%% Snapshot path of the module with name segments `segs` below `dir` (`a.b.c` -> dir/a/b/c.aln), creating its
+%% directories; nil when one cannot be created.
+% local
+% !caps: (!fs !try)
+% -spec xar_snap_mod_path(string(), xar_strlist()) -> any().
+xar_snap_mod_path(Dir, Segs) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Segs)) of
+            true -> xar_path_join(Dir, (al_car(Segs) ++ ".aln"));
+            false -> Sub = xar_path_join(Dir, al_car(Segs)),
+            case al_truthy(xar_snap_mkdir(Sub)) of
+                true -> xar_snap_mod_path(Sub, al_cdr(Segs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Write each resolved module's bytes at its module path below `root`; nil, or the error.
+% local
+% !caps: (!fs !try)
+% -spec xar_snap_write_mods(string(), list(xar_vecres())) -> any().
+xar_snap_write_mods(Root, Mods) ->
+    case (Mods =:= nil orelse Mods =:= []) of
+        true -> nil;
+        false ->
+            Name = al_vec_get_or(al_car(Mods), 0, ""),
+            Path = xar_snap_mod_path(Root, xar_split_mod_segs(Name)),
+            case (Path =:= nil orelse Path =:= []) of
+                true -> ("cannot stage module " ++ Name);
+                false -> case (not al_truthy(xar_snap_write(Path, al_vec_get_or(al_car(Mods), 2, "")))) of
+                    true -> ("cannot stage module file " ++ Path);
+                    false -> xar_snap_write_mods(Root, al_cdr(Mods))
+                end
+            end
+    end.
+
+%% Write the compile snapshot into stage-dir/src: the script bytes `src` as `0-entry.aln` (a name no module path
+%% segment can take) and each resolved module (`mods`) at its module path, the exact bytes the cache key hashes. The
+%% compiler then resolves every import inside this private directory first, so no symlink retarget, module created in
+%% the script's directory (shadowing a --lib-dir module) or edit of a user file can change what it compiles. Returns
+%% (t . entry-path) or (nil . error).
+% local
+% !caps: (!fs !try)
+% -spec xar_write_snapshot(string(), string(), list(xar_vecres())) -> xar_result().
+xar_write_snapshot(StageDir, Src, Mods) ->
+    Root = xar_path_join(StageDir, "src"),
+    case (not al_truthy(xar_snap_mkdir(Root))) of
+        true -> al_cons(nil, ("cannot create compile snapshot directory " ++ Root));
+        false ->
+            Err = xar_snap_write_mods(Root, Mods),
+            Entry = xar_path_join(Root, "0-entry.aln"),
+            case (not (Err =:= nil orelse Err =:= [])) of
+                true -> al_cons(nil, Err);
+                false -> case (not al_truthy(xar_snap_write(Entry, Src))) of
+                    true -> al_cons(nil, ("cannot stage script file " ++ Entry));
+                    false -> al_cons(true, Entry)
+                end
+            end
+    end.
+
 %% True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
 % local
 % -spec xar_stale_temp_name_p(string()) -> boolean().
@@ -428,11 +549,14 @@ xar_sweep_stale_temps(CacheDir, StageDir) ->
         false -> nil
     end.
 
-%% Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
-%% hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+%% Compile a snapshot of exactly the script and module bytes `key` hashes (`src`, `mods`, see xar-write-snapshot) into a
+%% private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint, so the binary
+%% cached under `key` is always built from the sources `key` names. Returns #(changed) without publishing when a user
+%% source changed while compiling (its content no longer hashes to key, or its stamps moved or could not be read, see
+%% xar-source-stamps), so the caller re-hashes and compiles the new sources.
 % !caps: (!fs !exec !try)
-% -spec xar_cache_compile_store(string(), string(), any(), string(), string(), any(), xar_opts(), string(), string()) -> xar_vecres().
-xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, ScriptPath, ToolFp) ->
+% -spec xar_cache_compile_store(string(), string(), any(), string(), string(), any(), xar_opts(), string(), string(), string(), list(xar_vecres())) -> xar_vecres().
+xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, ScriptPath, ToolFp, Src, Mods) ->
     xar_let_ok_with(
         e(al_vec(['sys-err', e])),
         (stage_dir(xar_mktemp_dir_in(CacheDir, ".tmp.stage")))(),
@@ -442,11 +566,18 @@ xar_cache_compile_store(CacheDir, Key, HintKey, Cli, Compiler, LibDir, Opts, Scr
             StagedSha = xar_path_join('stage-dir', "script.sha256"),
             Entry = xar_path_join(CacheDir, ("script-" ++ Key)),
             Sidecar = (Entry ++ ".sha256"),
-            Cres = xar_compile_to_bin(Cli, Compiler, LibDir, Opts, ScriptPath, StagedBin),
+            Stamps = xar_source_stamps(ScriptPath, LibDir),
+            Snap = xar_write_snapshot('stage-dir', Src, Mods),
+            Cres = case al_truthy(al_car(Snap)) of
+                true -> xar_compile_to_bin(Cli, Compiler, LibDir, Opts, al_cdr(Snap), StagedBin);
+                false -> al_vec(['sys-err', al_cdr(Snap)])
+            end,
             case (not (al_vec_get_or(Cres, 0, err) =:= ok)) of
                 true -> xar_rm_temp_dir('stage-dir'),
                 Cres;
-                false -> case (not al_truthy(xar_sources_still_match_p(Key, Opts, ToolFp, ScriptPath, LibDir))) of
+                false -> case (not ((not (Stamps =:= nil orelse Stamps =:= [])) andalso
+                    al_truthy(xar_sources_still_match_p(Key, Opts, ToolFp, ScriptPath, LibDir)) andalso
+                    (xar_source_stamps(ScriptPath, LibDir) =:= Stamps))) of
                     true -> xar_rm_temp_dir('stage-dir'),
                     al_vec([changed, nil]);
                     false -> xar_cache_publish_staged('stage-dir', StagedBin, StagedSha, Entry, Sidecar, CacheDir, HintKey, Key)
@@ -873,7 +1004,19 @@ xar_run_cached_try(Opts, Cli, Compiler, LibDir, RepoRoot, ProcEnv, ProcSt, Mnts,
                                     case (not (Diag =:= nil orelse Diag =:= [])) of
                                         true -> xar_err(Diag, 1);
                                         false ->
-                                            Sres = xar_cache_compile_store('cache-dir', Key, Hkey, Cli, Compiler, LibDir, Opts, ScriptPath, 'tool-fp'),
+                                            Sres = xar_cache_compile_store(
+                                                'cache-dir',
+                                                Key,
+                                                Hkey,
+                                                Cli,
+                                                Compiler,
+                                                LibDir,
+                                                Opts,
+                                                ScriptPath,
+                                                'tool-fp',
+                                                Src,
+                                                Mods
+                                            ),
                                             case (al_vec_get_or(Sres, 0, 'sys-err') =:= ok) of
                                                 true -> BinPath_2 = al_vec_get_or(Sres, 1, ""),
                                                 case al_truthy(BuildOnly) of
@@ -1596,6 +1739,203 @@ xar_st_run_entry_checks(Cli, Base, Work, St0) ->
     ),
     St26.
 
+%% Run self-test checks 27 and 28: an edit to only a transitively imported --lib-dir module (same size, mtime put back) is
+%% seen at once by a run, by --build-only and by the built binary; and a module edited and restored while the compiler
+%% runs (an A-B-A edit whose content re-hash matches; only its ctime moves) never caches the binary of the transient
+%% content under the restored content's key.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xar_st_run_libcache_checks(string(), xar_strlist(), string(), list(integer())) -> list(integer()).
+xar_st_run_libcache_checks(Cli, Base, Work, St0) ->
+    LcDir = xar_path_join(Work, "libcache"),
+    LcLib = xar_path_join(LcDir, "lib"),
+    LcCache = xar_path_join(LcDir, "cache"),
+    LcScript = xar_path_join(LcDir, "app.aln"),
+    LcLeaf = xar_path_join(xar_path_join(LcLib, "ab"), "leaf.aln"),
+    _Md = begin
+        sys_mkdir(LcDir),
+        sys_mkdir(LcLib),
+        sys_mkdir(xar_path_join(LcLib, "ab"))
+    end,
+    _Wl = write_file(LcLeaf, "(module ab.leaf\n  (export leaf)\n  (def leaf () 1))\n"),
+    _Wm = write_file(
+        xar_path_join(LcLib, "ab.aln"),
+        "(module ab\n  (export ab-val)\n  (import ab.leaf)\n  (def ab-val () (+ (leaf) 40)))\n"
+    ),
+    _Ws = write_file(
+        LcScript,
+        "(import ab)\n(def xa-cli-main () !io\n  (print (cat \"ab=\" (str (ab-val))))\n  0)\n"
+    ),
+    LcArgs = ["--lib-dir", LcLib, "--cache-dir", LcCache],
+    R27a = xar_st_exec((Base ++ (LcArgs ++ [LcScript]))),
+    R27e = xar_st_exec(
+        [
+            "/bin/sh",
+            "-c",
+            ("set -eu; f=\"$1\"; cp -p -- \"$f\" \"$f.ref\"; " ++ "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 2))' > \"$f\"; " ++ "touch -r \"$f.ref\" -- \"$f\"; rm -f -- \"$f.ref\""),
+            "_",
+            LcLeaf
+        ]
+    ),
+    R27b = xar_st_exec((Base ++ (LcArgs ++ [LcScript]))),
+    B27 = xar_st_exec((Base ++ (LcArgs ++ ["--build-only", LcScript]))),
+    D27 = case al_truthy(xar_m_rc0(B27)) of
+        true -> xar_st_exec([xar_m_out1(B27)]);
+        false -> al_vec([1, "", "", 0])
+    end,
+    Ok27 = case al_truthy(xar_m_ok_out(R27a, "ab=41\n")) of
+        true ->
+            case al_truthy(xar_m_rc0(R27e)) of
+                true ->
+                    case al_truthy(xar_m_ok_out(R27b, "ab=42\n")) of
+                        true ->
+                            xar_m_ok_out(D27, "ab=42\n");
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    St27 = xar_st_record(
+        Ok27,
+        "edit to only an imported --lib-dir module is seen by run, --build-only and its binary",
+        case al_truthy(Ok27) of
+            true -> "same-size leaf edit with mtime restored recompiled";
+            false -> ("run1=" ++ xar_m_out1(R27a) ++ " edit=" ++ xar_m_rc_str(R27e) ++ " run2=" ++ xar_m_out1(R27b) ++ " built=" ++ xar_m_out1(D27) ++ " " ++ al_vec_get_or(R27b, 2, ""))
+        end,
+        St0
+    ),
+    AbCli = xar_path_join(LcDir, "abacli"),
+    _Wc = write_file(
+        AbCli,
+        ("#!/bin/sh\n" ++ "if [ ! -e \"$XAR_AB_DIR/marker\" ]; then : > \"$XAR_AB_DIR/marker\"; f=\"$XAR_AB_LEAF\"; " ++ "cp -p -- \"$f\" \"$f.keep\"; " ++ "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 7))' > \"$f\"; " ++ "\"$XAR_AB_CLI\" \"$@\"; rc=$?; cp -p -- \"$f.keep\" \"$f\"; rm -f -- \"$f.keep\"; exit $rc; fi\n" ++ "exec \"$XAR_AB_CLI\" \"$@\"\n")
+    ),
+    _Cc = sys_exec(["chmod", "--", "755", AbCli], ""),
+    AbEnv = ["/usr/bin/env", ("XAR_AB_DIR=" ++ LcDir), ("XAR_AB_LEAF=" ++ LcLeaf), ("XAR_AB_CLI=" ++ Cli)],
+    AbArgs = ["--cli", AbCli, "--lib-dir", LcLib, "--cache-dir", xar_path_join(LcDir, "abacache")],
+    R28a = xar_st_exec((AbEnv ++ (Base ++ (AbArgs ++ [LcScript])))),
+    R28b = xar_st_exec((AbEnv ++ (Base ++ (AbArgs ++ [LcScript])))),
+    B28 = xar_st_exec((AbEnv ++ (Base ++ (AbArgs ++ ["--build-only", LcScript])))),
+    D28 = case al_truthy(xar_m_rc0(B28)) of
+        true -> xar_st_exec([xar_m_out1(B28)]);
+        false -> al_vec([1, "", "", 0])
+    end,
+    Ok28 = case al_truthy(xar_m_ok_out(R28a, "ab=42\n")) of
+        true ->
+            case al_truthy(xar_m_ok_out(R28b, "ab=42\n")) of
+                true ->
+                    xar_m_ok_out(D28, "ab=42\n");
+                false -> nil
+            end;
+        false -> nil
+    end,
+    xar_st_record(
+        Ok28,
+        "module edited and restored mid-compile (A-B-A, same content hash) is never cached stale",
+        case al_truthy(Ok28) of
+            true -> "ctime stamp mismatch re-hashed & recompiled the restored source";
+            false -> ("run1=" ++ xar_m_out1(R28a) ++ " run2=" ++ xar_m_out1(R28b) ++ " built=" ++ xar_m_out1(D28) ++ " " ++ al_vec_get_or(R28a, 2, ""))
+        end,
+        St27
+    ).
+
+%% Write an executable wrapper CLI that runs the shell fragments `once-pre` before and `once-post` after the first real
+%% compile only (with $D the case directory), then delegates every later compile unchanged to $XAR_SN_CLI.
+% local
+% !caps: (!fs !exec)
+% -spec xar_st_write_once_cli(string(), string(), string()) -> any().
+xar_st_write_once_cli(Path, OncePre, OncePost) ->
+    _W = write_file(
+        Path,
+        ("#!/bin/sh\n" ++ "D=\"$XAR_SN_DIR\"\n" ++ "if [ ! -e \"$D/marker\" ]; then : > \"$D/marker\"; " ++ OncePre ++ " \"$XAR_SN_CLI\" \"$@\"; rc=$?; " ++ OncePost ++ " exit $rc; fi\n" ++ "exec \"$XAR_SN_CLI\" \"$@\"\n")
+    ),
+    sys_exec(["chmod", "--", "755", Path], "").
+
+%% Run one snapshot case with wrapper `wcli` (run, run again, --build-only and the built binary), true when every run
+%% prints `want`; `detail` collects the outputs for the failure report.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xar_st_snap_case(string(), xar_strlist(), string(), string(), xar_strlist(), string(), string()) -> any().
+xar_st_snap_case(Cli, Base, Dir, Wcli, Extra, Script, Want) ->
+    Env = ["/usr/bin/env", ("XAR_SN_DIR=" ++ Dir), ("XAR_SN_CLI=" ++ Cli)],
+    Args = (["--cli", Wcli, "--cache-dir", xar_path_join(Dir, "cache")] ++ Extra),
+    R1 = xar_st_exec((Env ++ (Base ++ (Args ++ [Script])))),
+    R2 = xar_st_exec((Env ++ (Base ++ (Args ++ [Script])))),
+    B = xar_st_exec((Env ++ (Base ++ (Args ++ ["--build-only", Script])))),
+    D = case al_truthy(xar_m_rc0(B)) of
+        true -> xar_st_exec([xar_m_out1(B)]);
+        false -> al_vec([1, "", "", 0])
+    end,
+    al_cons(case al_truthy(xar_m_ok_out(R1, Want)) of
+    true ->
+        case al_truthy(xar_m_ok_out(R2, Want)) of true -> xar_m_ok_out(D, Want); false -> nil end;
+    false -> nil
+end, ("run1=" ++ xar_m_out1(R1) ++ " run2=" ++ xar_m_out1(R2) ++ " built=" ++ xar_m_out1(D) ++ " " ++ al_vec_get_or(R1, 2, ""))).
+
+%% Run self-test checks 29 and 30: the binary cached under a key is built from exactly the sources the key hashes, even
+%% when, during the first compile only, the symlinked script is retargeted to another file and back (#29) or a module
+%% shadowing the --lib-dir one appears in the script's directory and is removed again (#30).
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xar_st_run_snapshot_checks(string(), xar_strlist(), string(), list(integer())) -> list(integer()).
+xar_st_run_snapshot_checks(Cli, Base, Work, St0) ->
+    SlDir = xar_path_join(Work, "snaplink"),
+    ShDir = xar_path_join(Work, "snapshadow"),
+    ShLib = xar_path_join(ShDir, "lib"),
+    _Md = begin
+        sys_mkdir(SlDir),
+        sys_mkdir(ShDir),
+        sys_mkdir(ShLib),
+        sys_mkdir(xar_path_join(ShLib, "ab"))
+    end,
+    _W1 = write_file(xar_path_join(SlDir, "s1.aln"), "(def xa-cli-main () !io\n  (print \"S1\")\n  0)\n"),
+    _W2 = write_file(xar_path_join(SlDir, "s2.aln"), "(def xa-cli-main () !io\n  (print \"S2\")\n  0)\n"),
+    _Ln = sys_exec(["ln", "-s", "--", "s1.aln", xar_path_join(SlDir, "app.aln")], ""),
+    SlCli = xar_path_join(SlDir, "swapcli"),
+    _C1 = xar_st_write_once_cli(SlCli, "ln -sfn s2.aln \"$D/app.aln\";", "ln -sfn s1.aln \"$D/app.aln\";"),
+    R29 = xar_st_snap_case(Cli, Base, SlDir, SlCli, nil, xar_path_join(SlDir, "app.aln"), "S1\n"),
+    St29 = xar_st_record(
+        al_car(R29),
+        "script symlink retargeted and restored mid-compile never caches the other file",
+        case al_truthy(al_car(R29)) of
+            true -> "compiled the hashed snapshot of the symlink target";
+            false -> al_cdr(R29)
+        end,
+        St0
+    ),
+    _Wl = write_file(
+        xar_path_join(xar_path_join(ShLib, "ab"), "leaf.aln"),
+        "(module ab.leaf\n  (export leaf)\n  (def leaf () 10))\n"
+    ),
+    _Ws = write_file(
+        xar_path_join(ShDir, "app.aln"),
+        "(import ab.leaf)\n(def xa-cli-main () !io\n  (print (str (leaf)))\n  0)\n"
+    ),
+    ShCli = xar_path_join(ShDir, "shadowcli"),
+    _C2 = xar_st_write_once_cli(
+        ShCli,
+        "mkdir -p -- \"$D/ab\"; printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 99))' > \"$D/ab/leaf.aln\";",
+        "rm -rf -- \"$D/ab\";"
+    ),
+    R30 = xar_st_snap_case(
+        Cli,
+        Base,
+        ShDir,
+        ShCli,
+        ["--lib-dir", ShLib],
+        xar_path_join(ShDir, "app.aln"),
+        "10\n"
+    ),
+    xar_st_record(
+        al_car(R30),
+        "module shadowing a --lib-dir module in the script directory mid-compile never caches it",
+        case al_truthy(al_car(R30)) of
+            true -> "compiled the hashed --lib-dir module snapshot";
+            false -> al_cdr(R30)
+        end,
+        St29
+    ).
+
 %% Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 % !caps: (!io !fs !exec !try)
 % -spec xar_st_run_safety_and_speed(xar_strlist(), string(), string(), list(integer())) -> list(integer()).
@@ -2130,7 +2470,7 @@ xar_st_run_typecheck_checks(Base, Work, CacheDir, TmpRoot, ArgsScript, NotcScrip
         St14
     ).
 
-%% Execute the 26-check built-in self-test suite in an isolated temporary workspace.
+%% Execute the 30-check built-in self-test suite in an isolated temporary workspace.
 % !caps: (!io !fs !exec !try)
 % -spec xar_run_self_test(xar_opts(), string(), string(), any()) -> integer().
 xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
@@ -2228,7 +2568,12 @@ xar_run_self_test(Opts, SelfExe, SelfDir, Mnts) ->
                 xar_path_join(work, "fast_hello.aln"),
                 St15s
             ),
-            StFinal = xar_st_run_entry_checks(CliAbs, Base, work, St23),
+            StFinal = xar_st_run_snapshot_checks(
+                CliAbs,
+                Base,
+                work,
+                xar_st_run_libcache_checks(CliAbs, Base, work, xar_st_run_entry_checks(CliAbs, Base, work, St23))
+            ),
             xar_rm_temp_dir(work),
             print(("alien-run self-test: " ++ al_str(al_vec_get_or(StFinal, 0, 0)) ++ " passed, " ++ al_str(al_vec_get_or(StFinal, 1, 1)) ++ " failed")),
             case (al_vec_get_or(StFinal, 1, 1) =:= 0) of

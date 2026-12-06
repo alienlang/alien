@@ -587,6 +587,10 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_bytes_ascii_upcase"
 	case "bytes-ascii-downcase":
 		return "rt_b_bytes_ascii_downcase"
+	case "f64->bits":
+		return "rt_b_f64_to_bits"
+	case "bits->f64":
+		return "rt_b_bits_to_f64"
 	case "strbuf-clear!":
 		return "rt_b_strbuf_clear"
 	case "vec-len":

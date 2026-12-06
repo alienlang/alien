@@ -316,7 +316,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f64_sqrt") ||
         (rtn == "rt_f64_box") ||
         (rtn == "rt_b_f64_vec_ref") ||
-        al_truthy(&(xa_word_rt_f64_p(rtn))) ||
+        (xa_word_rt_kind(rtn) == "f64") ||
         (rtn == "rt_b_f32_vec_ref") ||
         (rtn == "rt_b_f32_vec_sum") ||
         (rtn == "rt_b_f32_vec_dot") ||

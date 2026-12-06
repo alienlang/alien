@@ -1817,8 +1817,8 @@
       (xaire-st-check "62f.first_class_map_error_clo_msgs" m62 "clo_errs" nil 10000 nil 'done
         "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))"))))
 
-;; Runs self-test cases `63a` to `63c` for recent builtin closures, byte scan bounds parity and the float appends'
-;; native type name of a closure value.
+;; Runs self-test cases `63a` to `63d` for recent builtin closures, byte scan bounds parity, the float appends'
+;; native type name of a closure value and the IEEE-754 bit casts (a BigInt pattern, a closure and both errors).
 (def- xaire-tests-18 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
   (let ((m63 "(air-module m63
                 (func oob_clo_4 () -> (val)
@@ -1840,6 +1840,18 @@
                 (func xa_pushf () -> (val val)
                   (block entry () (= t0 (h.clo.new pushf_clo)) (= t1 (h.clo.new pushf32_clo))
                     (= r0 (call.rt (sym rt_b_xa_try) t0)) (= r1 (call.rt (sym rt_b_xa_try) t1)) (ret r0 r1)))
+                (func bits_err () -> (val)
+                  (block entry () (= n5 (h.const 5)) (= r (call.rt (sym rt_b_f64_to_bits) n5)) (ret r)))
+                (func bits_rng () -> (val)
+                  (block entry () (= m1 (h.const -1)) (= r (call.rt (sym rt_b_bits_to_f64) m1)) (ret r)))
+                (func xa_bits () -> (val val val val val)
+                  (block entry ()
+                    (= n5 (h.const 5)) (= f5 (call.rt (sym rt_b_f64) n5))
+                    (= b5 (call.rt (sym rt_b_f64_to_bits) f5)) (= g5 (call.rt (sym rt_b_bits_to_f64) b5))
+                    (= bc (h.clo.new bits->f64)) (= one (h.const 1)) (= tiny (call.clo bc one))
+                    (= t0 (h.clo.new bits_err)) (= t1 (h.clo.new bits_rng))
+                    (= e0 (call.rt (sym rt_b_xa_try) t0)) (= e1 (call.rt (sym rt_b_xa_try) t1))
+                    (ret b5 g5 tiny e0 e1)))
                 (func xa_main () -> (val val val val val val val val val val)
                   (block entry ()
                     (= ic (h.clo.new integerp))
@@ -1887,7 +1899,10 @@
       (xaire-st-check "63b.non_ascii_oob_bounds" m63 "xa_oob" nil 10000 nil 'done
         "(values #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\"))")
       (xaire-st-check "63c.float_append_closure_type_name" m63 "xa_pushf" nil 10000 nil 'done
-        "(values #(err \"expected an f64 value, got function\\n\") #(err \"expected an f64 value, got function\\n\"))"))))
+        "(values #(err \"expected an f64 value, got function\\n\") #(err \"expected an f64 value, got function\\n\"))")
+      (xaire-st-check "63d.f64_bits_casts" m63 "xa_bits" nil 10000 nil 'done
+        (cat "(values 4617315517961601024 5.0 5.0e-324 #(err \"expected an f64 value, got integer\\n\") "
+             "#(err \"bits->f64 expects an integer from 0 to 18446744073709551615\\n\"))")))))
 
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.

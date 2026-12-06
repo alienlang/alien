@@ -1728,6 +1728,7 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_w1_data_pvec.aln",
 		"src/xa_air_rt_w1_data_bytes.aln",
 		"src/xa_air_rt_w1_data_poly.aln",
+		"src/xa_air_rt_w1_data_aead.aln",
 		"src/xa_air_rt_w1_sys.aln",
 		"src/xa_air_rt_w1_sys_gc.aln",
 		"src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1824,6 +1825,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_mod_obj.aln",
 		"src/xa_comp_modscope.aln",
 		"src/xa_comp_word.aln",
+		"src/xa_comp_aead_x64.aln",
 		"src/xa_dwarf_cfi.aln",
 		"src/xa_dwarf.aln",
 		"src/xa_dwarf_obj.aln",
@@ -2835,6 +2837,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/raft/driver.aln",
 		"bench/crypto_proto/alien_arm.aln",
 		"bench/crypto_proto/run.aln",
+		"bench/rope_crdt/workload.aln",
+		"bench/rope_crdt/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -2967,6 +2971,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_stats_test.aln",
 		"tests/exp_stats_numeric_review_test.aln",
 		"tests/exp_trees_test.aln",
+		"tests/exp_combopt_test.aln",
+		"tests/exp_combopt_edge_test.aln",
+		"tests/exp_combopt_milp_review_test.aln",
 		"tests/exp_flatbuffers_test.aln",
 		"tests/exp_arrow_ipc_test.aln",
 		"tests/exp_arrow_ipc_hostile_test.aln",
@@ -3011,6 +3018,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_gif_oracle_test.aln",
 		"tests/exp_raft_test.aln",
 		"tests/exp_raft_hostile_test.aln",
+		"tests/exp_rope_crdt_test.aln",
+		"tests/exp_rope_crdt_hostile_test.aln",
+		"tests/exp_rope_crdt_oracle_test.aln",
+		"tests/exp_rope_crdt_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3629,6 +3640,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-combopt-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"combopt"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-arrow-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"arrow"}),
@@ -3760,6 +3779,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-cryptoproto-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cryptoproto"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-ropecrdt-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ropecrdt"}),
 			envS,
 			wd,
 			nil,
