@@ -1549,7 +1549,7 @@
              (smap1 (xae-prescan-type-decls-loop expanded (xae-genv-structs genv)))
              (_smv (xae-smv-program expanded smap1))
              (_tchk (xae-validate-top-types expanded smap1))
-             (_t12 (xae-t12-static-program expanded smap1))
+             (_t12 (xae-t12-static-program expanded smap1 privmap))
              (smap1d (xae-xat-prescan-defs expanded smap1))
              (g1 (xae-genv-with-structs genv smap1d))
              (g2 (if (eq (at genv 17) 'check-maps)

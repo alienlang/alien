@@ -950,6 +950,7 @@
                    " may not name a parameter result (result names the return value in contracts)")))))))
                  t))
          (_p (xa-tr-chk-params ips (nth 2 mrec) tp tysym mdisp tdisp tydisp 0 ctx))
+         (_cc (xa-tr-chk-ctr-capture (xa-nth-safe 6 mrec) (nth 2 mrec) ips mdisp tdisp tydisp))
          (want (xa-tr-subst-tp (nth 3 mrec) tp tysym))
          (_rt (if (equal (xa-tr-ty-key (xa-tr-exp-ty rawret nil ctx)) (xa-tr-ty-key want))
                 t
@@ -984,6 +985,46 @@
 ;; Pushes the reversed prefix back onto a list tail, rebuilding a list in source order.
 (def xa-tr-rev-onto (acc tail)
   (if (null acc) tail (xa-tr-rev-onto (cdr acc) (cons (car acc) tail))))
+
+;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call. The
+;; clauses run inside the impl method, where that parameter shadows the function: a trait method refined with `Even`,
+;; or written `(requires (even-p y))`, called an impl parameter `even-p` instead, waiving the contract or trapping
+;; "Not callable" on valid data. A trait parameter's name is exempt, since the carried clause rebinds it to the impl
+;; argument in its slot (`xa-tr-ctr-binds`).
+(def xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp)
+  (let ((hit (xa-tr-ctr-capture-hit cs (xa-tr-pname-set tps nil) (xa-ref-fv-add-names ips nil))))
+    (if (null hit)
+      t
+      (error (cat "Impl error: a contract of method " (cat mdisp (cat " of trait " (cat tdisp (cat " carried onto its impl for "
+        (cat tydisp (cat " calls " (cat hit ", which an impl parameter of the same name shadows there; rename that parameter"))))))))))))
+
+;; Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
+(def xa-tr-pname-set (tps acc)
+  (if (null (pairp tps)) acc (xa-tr-pname-set (cdr tps) (xa-avl-put (car (car tps)) t acc))))
+
+;; First function name a `requires` / `ensures` clause of `cs` calls that an impl parameter of `iset` binds and no trait
+;; parameter of `tset` does, or nil.
+(def xa-tr-ctr-capture-hit (cs tset iset)
+  (cond
+    ((null (pairp cs)) nil)
+    ((and (pairp (car cs)) (symbolp (car (car cs))) (xa-str-in (string-downcase (str (car (car cs)))) "requires" "ensures"))
+     (let ((hit (xa-tr-capture-preds (cdr (car cs)) tset iset)))
+       (if (null hit) (xa-tr-ctr-capture-hit (cdr cs) tset iset) hit)))
+    (t (xa-tr-ctr-capture-hit (cdr cs) tset iset))))
+
+;; `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`).
+(def xa-tr-capture-preds (ps tset iset)
+  (if (null (pairp ps))
+    nil
+    (let ((hit (xa-tr-capture-key (xa-avl-keys-stk (list (xa-ref-hy-heads (car ps) nil)) nil) tset iset)))
+      (if (null hit) (xa-tr-capture-preds (cdr ps) tset iset) hit))))
+
+;; First key of `ks` that `iset` binds and `tset` does not, or nil.
+(def xa-tr-capture-key (ks tset iset)
+  (cond
+    ((null ks) nil)
+    ((and (not (null (xa-sb-has-p (car ks) iset))) (null (xa-sb-has-p (car ks) tset))) (car ks))
+    (t (xa-tr-capture-key (cdr ks) tset iset))))
 
 ;; Wraps every predicate of one contract clause in the `let` of `binds`.
 (def xa-tr-wrap-preds (ps binds acc)
