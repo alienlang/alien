@@ -562,8 +562,8 @@
 ;; checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
 ;; `rt_b_vec_ref` when unreachable).
 (def xa-air-h2l-emit-vec-ref (v-op idx-op is-i64-idx known-fix-idx known-vec-new known-vec const-k dst st)
-  (let ((inb (and (not (null const-k)) (xa-air-h2l-vs-inb-p dst st))))
-    (if (and known-vec-new inb)
+  (let ((inb (and (or (not (null const-k)) (not is-i64-idx)) (xa-air-h2l-vs-inb-p dst st))))
+    (if (and known-vec-new inb (not (null const-k)))
       (xa-air-h2l-emit-dst dst "val" "l.load"
         (list (list 'imm-type "val") v-op (list 'imm-i (+ 11 (* 8 const-k)))) nil st)
       (let* ((src (xa-air-h2l-st-src st))
@@ -1525,7 +1525,8 @@
          (known (if (equal cname "rt_b_at")
                   (not (null tvk0))
                   (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (xa-air-h2l-tvec-kind-str tvk))))
-         (inb (and (not (null ck)) (xa-air-h2l-vs-inb-p dst st0))))
+         (vinb (xa-air-h2l-vs-inb-p dst st0))
+         (inb (cond ((not (null ck)) vinb) (vinb 'var) (t nil))))
     (xa-air-h2l-emit-tvec-ref tvk cname (nth 1 args) a1 known ck kf2 inb dst facts attrs st0)))
 
 ;; Dispatch polymorphic len using known string, vector, or typed-vector facts.

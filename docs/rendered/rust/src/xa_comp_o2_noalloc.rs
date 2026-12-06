@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1514,7 +1514,7 @@ pub fn xa_o2_bce_has_pj_in_pairs_p(pj: Val, pnames: Val, lepairs: Val) -> Val {
 }
 
 /// Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
-/// `ge0` and upper-bounded.
+/// `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
 pub fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, pnames: Val) -> Val {
     if (pairp(arg).is_none() || symbolp(head(arg)).is_none()) {
         None
@@ -1531,12 +1531,15 @@ pub fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepai
             if (numberp(k) && (k >= 1) && (k <= 1024)) {
                 let lhit = xa_avl_get(pn, xa_o2_bce_env_ltbnd(benv));
                 let ge0 = xa_o2_bce_env_ge0(benv);
-                if (!lhit.is_none()) {
-                    if al_truthy(&(xa_o2_bce_avl_true(pn, ge0))) {
-                        xa_o2_bce_self_lelen_ub_p(tail(lhit), pshad, ge0, lepairs, pnames)
-                    } else {
-                        None
-                    }
+                if al_truthy(&(xa_o2_bce_avl_true(pn, ge0))) {
+                    al_or(
+                        xa_o2_bce_avl_true(pn, xa_o2_bce_env_maxk(benv)),
+                        || if (!lhit.is_none()) {
+                            xa_o2_bce_self_lelen_ub_p(tail(lhit), pshad, ge0, lepairs, pnames)
+                        } else {
+                            None
+                        }
+                    )
                 } else {
                     None
                 }
@@ -1550,17 +1553,18 @@ pub fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepai
 }
 
 /// Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
-/// or guarded `i + k` steps.
-pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, pnames: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, acc: Val) -> Val {
+/// or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+/// whole list, which the step bound check searches.
+pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, ps: Val, pnames: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, acc: Val) -> Val {
     if flags.is_none() {
         reverse(acc)
     } else {
         let flg = head(flags);
         if (flg == 0) {
-            xa_o2_bce_merge_self_ge0(tail(flags), tail(args), pnames, pshad, benv, lepairs, funs, cons(0, acc))
+            xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons(0, acc))
         } else {
             let a0 = head(args);
-            let pn = head(pnames);
+            let pn = head(ps);
             let ok = if (symbolp(a0) && (a0.to_string() == pn) && (xa_sb_has_p(pn, pshad)).is_none()) {
                 true
             } else {
@@ -1569,7 +1573,7 @@ pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, pnames: Val, pshad: Val, 
                     || xa_o2_bce_self_step_ge0_p(a0, pn, pshad, benv, lepairs, funs, pnames)
                 )
             };
-            xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(pnames), pshad, benv, lepairs, funs, cons((if al_truthy(&(ok)) { 1 } else { 0 }), acc))
+            xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons((if al_truthy(&(ok)) { 1 } else { 0 }), acc))
         }
     }
 }
@@ -1598,7 +1602,7 @@ pub fn xa_o2_bce_mark_esc(nm: Val, tbl: Val) -> Val {
     } else if al_truthy(&(nth(0, ent))) {
         tbl
     } else {
-        xa_sb_put(nm, vec![true, nth(1, ent), None, None], tbl)
+        xa_sb_put(nm, vec![true, nth(1, ent), None, None, None, None], tbl)
     }
 }
 
@@ -1614,7 +1618,7 @@ pub fn xa_o2_bce_flags_all_zero_p(fs: Val) -> Val {
 }
 
 /// Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tbl: Val) -> Val {
+pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tstate: Val, tbl: Val) -> Val {
     let ent = xa_sb_get_val(hn, tbl);
     if ent.is_none() {
         tbl
@@ -1628,33 +1632,38 @@ pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Va
             let olel = nth(2, ent);
             let oge0 = nth(3, ent);
             let oseen = nth(1, ent);
-            if (al_truthy(&(oseen)) && olel.is_none() && al_truthy(&(xa_o2_bce_flags_all_zero_p(oge0)))) {
+            if (al_truthy(&(oseen)) &&
+                olel.is_none() &&
+                al_truthy(&(xa_o2_bce_flags_all_zero_p(oge0))) &&
+                (nth(4, ent)).is_none() &&
+                (nth(5, ent)).is_none()) {
                 tbl
             } else {
                 let fi = xa_sb_get_val(hn, finfo);
                 let pnames = nth(0, fi);
                 let ptypes = nth(1, fi);
+                let rel = xa_o2_bce_rel_merge(hn, args, curfn, ent, pshad, mset, funs, finfo, tstate);
                 if al_eq(mode, sym("both")) {
                     let nlel = (if olel.is_none() { None } else { (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) }) });
                     let nge0 = if (hn == curfn) {
-                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None)
+                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pnames, pshad, benv, nlel, funs, None)
                     } else {
                         xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None)
                     };
                     let nseen = (if al_truthy(&(oseen)) { oseen } else { (!(hn == curfn)) });
-                    xa_sb_put(hn, vec![None, nseen, nlel, nge0], tbl)
+                    xa_sb_put(hn, xa_append_fast(vec![None, nseen, nlel, nge0], rel), tbl)
                 } else if al_eq(mode, sym("lelen")) {
                     let nlel = (if olel.is_none() { None } else { (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) }) });
                     let nseen = (if al_truthy(&(oseen)) { oseen } else { (!(hn == curfn)) });
-                    xa_sb_put(hn, vec![None, nseen, nlel, oge0], tbl)
+                    xa_sb_put(hn, xa_append_fast(vec![None, nseen, nlel, oge0], rel), tbl)
                 } else {
                     let nge0 = if (hn == curfn) {
-                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None)
+                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pnames, pshad, benv, olel, funs, None)
                     } else {
                         xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None)
                     };
                     let nseen = (if al_truthy(&(oseen)) { oseen } else { (!(hn == curfn)) });
-                    xa_sb_put(hn, vec![None, nseen, olel, nge0], tbl)
+                    xa_sb_put(hn, xa_append_fast(vec![None, nseen, olel, nge0], rel), tbl)
                 }
             }
         }
@@ -1890,7 +1899,7 @@ pub fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: V
                             xa_o2_bce_scan_loop((if pairp(tail(args)) { cons(vec![nth(1, args), benv, pshad], rem) } else { rem }), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
                         } else {
                             let tbl2 = if (al_truthy(&(xa_sb_has_p(hn, tbl))) && (xa_sb_has_p(hn, shad)).is_none()) {
-                                xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                                xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                             } else {
                                 tbl
                             };
@@ -1898,7 +1907,7 @@ pub fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: V
                         }
                     } else {
                         let tbl2 = if (al_truthy(&(xa_sb_has_p(hn, tbl))) && (xa_sb_has_p(hn, shad)).is_none()) {
-                            xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                            xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                         } else {
                             tbl
                         };
@@ -2000,6 +2009,269 @@ pub fn xa_o2_bce_any_ge0_p(flags: Val) -> Val {
     }
 }
 
+/// True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+pub fn xa_o2_bce_vec_typ_p(pt: Val) -> Val {
+    if (pt == 0) {
+        true
+    } else {
+        al_or(xa_o2_bce_ctr_typ_p(pt), || (if stringp(pt) { xa_typ_is_vecn_p(pt) } else { None }))
+    }
+}
+
+/// Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+pub fn xa_o2_bce_seed_eql(pnames: Val, ptypes: Val, mset: Val) -> Val {
+    if (xa_list_len(pnames) > 8) {
+        None
+    } else {
+        xa_o2_bce_seed_eql_j(pnames, ptypes, 0, pnames, ptypes, mset, None)
+    }
+}
+
+/// Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+pub fn xa_o2_bce_seed_eql_j(ps: Val, pts: Val, j: Val, allnames: Val, alltypes: Val, mset: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_o2_bce_seed_eql_j(tail(ps), (if pairp(pts) { tail(pts) } else { None }), al_wrap((j + 1)), allnames, alltypes, mset, if al_truthy(&(xa_o2_bce_rel_param_ok_p(head(ps), (if pairp(pts) { head(pts) } else { 0 }), allnames, mset))) {
+            xa_o2_bce_seed_eql_k(tail(ps), (if pairp(pts) { tail(pts) } else { None }), j, al_wrap((j + 1)), allnames, mset, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+pub fn xa_o2_bce_seed_eql_k(ps: Val, pts: Val, j: Val, k: Val, allnames: Val, mset: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        xa_o2_bce_seed_eql_k(tail(ps), (if pairp(pts) { tail(pts) } else { None }), j, al_wrap((k + 1)), allnames, mset, if al_truthy(&(xa_o2_bce_rel_param_ok_p(head(ps), (if pairp(pts) { head(pts) } else { 0 }), allnames, mset))) {
+            cons(cons(j, k), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+pub fn xa_o2_bce_rel_param_ok_p(pn: Val, pt: Val, allnames: Val, mset: Val) -> Val {
+    if (!(pn == "nil")) {
+        if (!(pn == "t")) {
+            if (xa_sb_has_p(pn, mset)).is_none() {
+                (if (xa_o2_bce_name_count(pn, allnames, 0) == 1) { xa_o2_bce_vec_typ_p(pt) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Occurrences of name `nm` in a parameter name list.
+pub fn xa_o2_bce_name_count(nm: Val, names: Val, n: Val) -> Val {
+    if names.is_none() {
+        n
+    } else if (head(names) == nm) {
+        xa_o2_bce_name_count(nm, tail(names), al_wrap((n + 1)))
+    } else {
+        xa_o2_bce_name_count(nm, tail(names), n)
+    }
+}
+
+/// Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+pub fn xa_o2_bce_seed_lenk(ps: Val, pts: Val, j: Val, allnames: Val, mset: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        xa_o2_bce_seed_lenk(tail(ps), (if pairp(pts) { tail(pts) } else { None }), al_wrap((j + 1)), allnames, mset, if al_truthy(&(xa_o2_bce_rel_param_ok_p(head(ps), (if pairp(pts) { head(pts) } else { 0 }), allnames, mset))) {
+            cons(cons(j, None), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+pub fn xa_o2_bce_caller_info(curfn: Val, tstate: Val, funs: Val) -> Val {
+    let frec = (if (curfn == "") { None } else { xa_sb_get_val(curfn, funs) });
+    let fth = (if frec.is_none() { None } else { xa_sb_get_val(curfn, nth(1, tstate)) });
+    if (frec.is_none() || fth.is_none()) {
+        None
+    } else {
+        cons(xa_param_names_list(nth(2, frec), None), head(fth))
+    }
+}
+
+/// Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+/// no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+pub fn xa_o2_bce_arg_ptype(arg: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
+    if (cinfo.is_none() || symbolp(arg).is_none()) {
+        None
+    } else {
+        let nm = arg.to_string();
+        if (al_truthy(&(xa_sb_has_p(nm, pshad))) ||
+            al_truthy(&(xa_sb_has_p(nm, mset))) ||
+            (!(xa_o2_bce_name_count(nm, head(cinfo), 0) == 1))) {
+            None
+        } else {
+            xa_o2_bce_ptype_of(nm, head(cinfo), tail(cinfo))
+        }
+    }
+}
+
+/// Type paired with name `nm` in parallel name/type lists.
+pub fn xa_o2_bce_ptype_of(nm: Val, pnames: Val, ptypes: Val) -> Val {
+    if (pnames.is_none() || (!pairp(ptypes))) {
+        None
+    } else if (head(pnames) == nm) {
+        head(ptypes)
+    } else {
+        xa_o2_bce_ptype_of(nm, tail(pnames), tail(ptypes))
+    }
+}
+
+/// True when two call arguments are the same unmutated variable.
+pub fn xa_o2_bce_same_var_p(a1: Val, a2: Val, mset: Val) -> Val {
+    (
+        symbolp(a1) &&
+        (
+            symbolp(a2) &&
+            (
+                (a1.to_string() == a2.to_string()) &&
+                (
+                    (!(a1.to_string() == "nil")) &&
+                    ((!(a1.to_string() == "t")) && (xa_sb_has_p(a1.to_string(), mset)).is_none())
+                )
+            )
+        )
+    )
+}
+
+/// True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+pub fn xa_o2_bce_ext_eql_p(a1: Val, a2: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
+    al_or(
+        xa_o2_bce_same_var_p(a1, a2, mset),
+        || {
+            let t1 = xa_o2_bce_arg_ptype(a1, pshad, mset, cinfo);
+            let t2 = xa_o2_bce_arg_ptype(a2, pshad, mset, cinfo);
+            if stringp(t1) {
+                if stringp(t2) {
+                    {
+                        let s1 = xa_vecn_desc_sym_name(t1);
+                        let s2 = xa_vecn_desc_sym_name(t2);
+                        let l1 = xa_typ_vecn_len(t1);
+                        let l2 = xa_typ_vecn_len(t2);
+                        ((stringp(s1) && (s1 == s2)) || (numberp(l1) && (numberp(l2) && (l1 == l2))))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    )
+}
+
+/// True when a self call passes parameter `j` through unchanged (its own unrebound name).
+pub fn xa_o2_bce_self_pass_p(args: Val, pnames: Val, j: Val, pshad: Val) -> Val {
+    let a = nth(j, args);
+    let pn = nth(j, pnames);
+    (symbolp(a) && ((a.to_string() == pn) && (xa_sb_has_p(pn, pshad)).is_none()))
+}
+
+/// `eql` pairs one call keeps.
+pub fn xa_o2_bce_eql_filter(prs: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
+    if prs.is_none() {
+        reverse(acc)
+    } else {
+        let j = head(head(prs));
+        let k = tail(head(prs));
+        let ok = if al_truthy(&(self_)) {
+            al_or(
+                if al_truthy(&(xa_o2_bce_self_pass_p(args, pnames, j, pshad))) {
+                    xa_o2_bce_self_pass_p(args, pnames, k, pshad)
+                } else {
+                    None
+                },
+                || xa_o2_bce_same_var_p(nth(j, args), nth(k, args), mset)
+            )
+        } else {
+            xa_o2_bce_ext_eql_p(nth(j, args), nth(k, args), pshad, mset, cinfo)
+        };
+        xa_o2_bce_eql_filter(tail(prs), args, pnames, self_, pshad, mset, cinfo, (if al_truthy(&(ok)) { cons(head(prs), acc) } else { acc }))
+    }
+}
+
+/// `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+/// parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+pub fn xa_o2_bce_lenk_filter(ens: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
+    if ens.is_none() {
+        reverse(acc)
+    } else {
+        let j = head(head(ens));
+        let k = tail(head(ens));
+        let l = if al_truthy(&(self_)) {
+            None
+        } else {
+            {
+                let pt = xa_o2_bce_arg_ptype(nth(j, args), pshad, mset, cinfo);
+                if stringp(pt) {
+                    xa_typ_vecn_len(pt)
+                } else {
+                    None
+                }
+            }
+        };
+        let nk = (if al_truthy(&(self_)) { if al_truthy(&(xa_o2_bce_self_pass_p(args, pnames, j, pshad))) {
+            cons(sym("keep"), k)
+        } else {
+            None
+        } } else { (if (!numberp(l)) { None } else { (if k.is_none() { cons(sym("keep"), l) } else { (if (k == l) { cons(sym("keep"), k) } else { None }) }) }) });
+        xa_o2_bce_lenk_filter(tail(ens), args, pnames, self_, pshad, mset, cinfo, (if nk.is_none() { acc } else { cons(cons(j, tail(nk)), acc) }))
+    }
+}
+
+/// New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`.
+pub fn xa_o2_bce_rel_merge(hn: Val, args: Val, curfn: Val, ent: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tstate: Val) -> Val {
+    let oeq = nth(4, ent);
+    let olk = nth(5, ent);
+    if (oeq.is_none() && olk.is_none()) {
+        vec![None, None]
+    } else {
+        let pnames = nth(0, xa_sb_get_val(hn, finfo));
+        let self_ = (hn == curfn);
+        let cinfo = (if al_truthy(&(self_)) { None } else { xa_o2_bce_caller_info(curfn, tstate, funs) });
+        vec![
+            xa_o2_bce_eql_filter(oeq, args, pnames, self_, pshad, mset, cinfo, None),
+            xa_o2_bce_lenk_filter(olk, args, pnames, self_, pshad, mset, cinfo, None)
+        ]
+    }
+}
+
+/// Maps finalized `eql` index pairs to parameter-name pairs.
+pub fn xa_o2_bce_collect_eql(pnames: Val, prs: Val, acc: Val) -> Val {
+    if prs.is_none() {
+        reverse(acc)
+    } else {
+        xa_o2_bce_collect_eql(pnames, tail(prs), cons(cons(nth(head(head(prs)), pnames), nth(tail(head(prs)), pnames)), acc))
+    }
+}
+
+/// Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+pub fn xa_o2_bce_collect_lenk(pnames: Val, ens: Val, acc: Val) -> Val {
+    if ens.is_none() {
+        reverse(acc)
+    } else if numberp(tail(head(ens))) {
+        xa_o2_bce_collect_lenk(pnames, tail(ens), cons(cons(nth(head(head(ens)), pnames), tail(head(ens))), acc))
+    } else {
+        xa_o2_bce_collect_lenk(pnames, tail(ens), acc)
+    }
+}
+
 /// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 /// skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
 pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Val, tfn: Val, funs: Val, ftypes: Val, mres_tbl: Val, finfo: Val, tbl: Val) -> Val {
@@ -2025,7 +2297,8 @@ pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Va
                 body.is_none() ||
                 al_truthy(&(xa_trace_matches_p(tfn, fn_))) ||
                 (fn_ == "xa-std-lparen") ||
-                (fn_ == "xa-std-rparen")) {
+                (fn_ == "xa-std-rparen") ||
+                al_truthy(&(xa_air_l_cw_hook_name_p(fn_)))) {
                 xa_o2_bce_init_cands_with(tail(names), mod_, hasexps, expset, tfn, funs, ftypes, mres_tbl, finfo, tbl)
             } else {
                 let mhit = xa_sb_get_val(fn_, mres_tbl);
@@ -2036,13 +2309,15 @@ pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Va
                 let ptypes = (if fthit.is_none() { None } else { head(fthit) });
                 let le0 = xa_o2_bce_seed_lelen(pnames, ptypes, 0, pnames, ptypes, mset, None, None);
                 let ge0 = xa_o2_bce_seed_ge0(pnames, ptypes, mset, None, None);
-                if (le0.is_none() && xa_o2_bce_any_ge0_p(ge0).is_none()) {
+                let eq0 = xa_o2_bce_seed_eql(pnames, ptypes, mset);
+                let lk0 = xa_o2_bce_seed_lenk(pnames, ptypes, 0, pnames, mset, None);
+                if (le0.is_none() && xa_o2_bce_any_ge0_p(ge0).is_none() && eq0.is_none() && lk0.is_none()) {
                     xa_o2_bce_init_cands_with(tail(names), mod_, hasexps, expset, tfn, funs, ftypes, mres_tbl, finfo, tbl)
                 } else {
                     let shad0 = xa_sym_set_add_list(params, None);
                     let tenv0 = xa_typ_env_bind_params(params, ptypes, None);
                     let nfinfo = xa_sb_put(fn_, vec![pnames, ptypes, mset, shad0, tenv0], finfo);
-                    let ntbl = xa_sb_put(fn_, vec![None, None, le0, ge0], tbl);
+                    let ntbl = xa_sb_put(fn_, vec![None, None, le0, ge0, eq0, lk0], tbl);
                     xa_o2_bce_init_cands_with(tail(names), mod_, hasexps, expset, tfn, funs, ftypes, mres_tbl, nfinfo, ntbl)
                 }
             }
@@ -2147,7 +2422,9 @@ pub fn xa_o2_bce_changed_names(names: Val, t1: Val, t2: Val, acc: Val) -> Val {
                 (!h2.is_none()) &&
                 (nth(0, h1) == nth(0, h2)) &&
                 (nth(2, h1) == nth(2, h2)) &&
-                (nth(3, h1) == nth(3, h2)))) {
+                (nth(3, h1) == nth(3, h2)) &&
+                (nth(4, h1) == nth(4, h2)) &&
+                (nth(5, h1) == nth(5, h2)))) {
             xa_o2_bce_changed_names(tail(names), t1, t2, acc)
         } else {
             xa_o2_bce_changed_names(tail(names), t1, t2, cons(fn_, acc))
@@ -2204,7 +2481,7 @@ pub fn xa_o2_bce_collect_lelen(pnames: Val, pairs: Val, acc: Val) -> Val {
     }
 }
 
-/// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`.
+/// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
 pub fn xa_o2_bce_finalize(names: Val, tbl: Val, finfo: Val, out: Val) -> Val {
     if names.is_none() {
         out
@@ -2219,10 +2496,12 @@ pub fn xa_o2_bce_finalize(names: Val, tbl: Val, finfo: Val, out: Val) -> Val {
             let pnames = nth(0, xa_sb_get_val(fn_, finfo));
             let ge0s = xa_o2_bce_collect_ge0(pnames, nth(3, ent), None);
             let lelens = xa_o2_bce_collect_lelen(pnames, nth(2, ent), None);
-            if (ge0s.is_none() && lelens.is_none()) {
+            let eqls = xa_o2_bce_collect_eql(pnames, nth(4, ent), None);
+            let lenks = xa_o2_bce_collect_lenk(pnames, nth(5, ent), None);
+            if (ge0s.is_none() && lelens.is_none() && eqls.is_none() && lenks.is_none()) {
                 xa_o2_bce_finalize(tail(names), tbl, finfo, out)
             } else {
-                xa_o2_bce_finalize(tail(names), tbl, finfo, xa_sb_put(fn_, cons(ge0s, lelens), out))
+                xa_o2_bce_finalize(tail(names), tbl, finfo, xa_sb_put(fn_, vec![ge0s, lelens, eqls, lenks], out))
             }
         }
     }

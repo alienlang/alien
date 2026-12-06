@@ -74,7 +74,7 @@ export function xaAirParseType(form: unknown): unknown {
   }
 }
 
-/** Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation. */
+/** Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation. */
 export function xaAirParseFact(form: unknown): unknown {
   if (symbolp(form)) {
     const s = symbolToString(form);
@@ -120,6 +120,13 @@ export function xaAirParseFact(form: unknown): unknown {
         return xaAirOk(["len-of", vn]);
       } else {
         return xaAirErr("air-parse: invalid len-of in fact");
+      }
+    } else if (((al_equal(hd, "len-is") || al_equal(hd, "len-class")) && al_equal(n, 2n))) {
+      const f = [hd, (al_equal(hd, "len-is") ? nth(1n, form) : xaAirIdentStr(nth(1n, form)))];
+      if (al_truthy(xaAirFactValidP(f))) {
+        return xaAirOk(f);
+      } else {
+        return xaAirErr(("air-parse: invalid " + (hd + " in fact")));
       }
     } else {
       return xaAirErr("air-parse: invalid fact form");
@@ -2028,7 +2035,7 @@ export function xaAirFmtType(ty: unknown): string {
   }
 }
 
-/** Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text. */
+/** Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text. */
 export function xaAirFmtFact(f: unknown): string {
   if (stringp(f)) {
     return xaAirSymRepr(f);
@@ -2042,6 +2049,10 @@ export function xaAirFmtFact(f: unknown): string {
       return xaCat5("(range ", numberToString(nth(1n, f)), " ", numberToString(nth(2n, f)), ")");
     } else if (al_equal(hd, "len-of")) {
       return ("(len-of " + (xaAirSymRepr(nth(1n, f)) + ")"));
+    } else if (al_equal(hd, "len-is")) {
+      return ("(len-is " + (numberToString(nth(1n, f)) + ")"));
+    } else if (al_equal(hd, "len-class")) {
+      return ("(len-class " + (xaAirSymRepr(nth(1n, f)) + ")"));
     } else {
       return xaStdFormatSexp(f);
     }

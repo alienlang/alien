@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1322,7 +1322,7 @@ def xa_o2_bce_has_pj_in_pairs_p(pj, pnames, lepairs):
             return xa_o2_bce_has_pj_in_pairs_p(pj, pnames, tail(lepairs))
 
 # Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
-# `ge0` and upper-bounded.
+# `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
 def xa_o2_bce_self_step_ge0_p(arg, pn, pshad, benv, lepairs, funs, pnames):
     if ((pairp(arg) is None) or (symbolp(head(arg)) is None)):
         return None
@@ -1340,12 +1340,15 @@ def xa_o2_bce_self_step_ge0_p(arg, pn, pshad, benv, lepairs, funs, pnames):
                 lhit = xa_avl_get(pn, xa_o2_bce_env_ltbnd(benv))
                 ge0 = xa_o2_bce_env_ge0(benv)
                 return (
-                    (
-                        xa_o2_bce_self_lelen_ub_p(tail(lhit), pshad, ge0, lepairs, pnames)
-                        if al_truthy(xa_o2_bce_avl_true(pn, ge0))
-                        else None
+                    al_or(
+                        xa_o2_bce_avl_true(pn, xa_o2_bce_env_maxk(benv)),
+                        lambda: (
+                            xa_o2_bce_self_lelen_ub_p(tail(lhit), pshad, ge0, lepairs, pnames)
+                            if (not (lhit is None))
+                            else None
+                        )
                     )
-                    if (not (lhit is None))
+                    if al_truthy(xa_o2_bce_avl_true(pn, ge0))
                     else None
                 )
             else:
@@ -1354,17 +1357,18 @@ def xa_o2_bce_self_step_ge0_p(arg, pn, pshad, benv, lepairs, funs, pnames):
             return None
 
 # Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
-# or guarded `i + k` steps.
-def xa_o2_bce_merge_self_ge0(flags, args, pnames, pshad, benv, lepairs, funs, acc):
+# or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+# whole list, which the step bound check searches.
+def xa_o2_bce_merge_self_ge0(flags, args, ps, pnames, pshad, benv, lepairs, funs, acc):
     if (flags is None):
         return reverse(acc)
     else:
         flg = head(flags)
         if al_equal(flg, 0):
-            return xa_o2_bce_merge_self_ge0(tail(flags), tail(args), pnames, pshad, benv, lepairs, funs, cons(0, acc))
+            return xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons(0, acc))
         else:
             a0 = head(args)
-            pn = head(pnames)
+            pn = head(ps)
             ok = (
                 True
                 if (symbolp(a0) and al_equal(str(a0), pn) and (xa_sb_has_p(pn, pshad) is None))
@@ -1373,7 +1377,7 @@ def xa_o2_bce_merge_self_ge0(flags, args, pnames, pshad, benv, lepairs, funs, ac
                     lambda: xa_o2_bce_self_step_ge0_p(a0, pn, pshad, benv, lepairs, funs, pnames)
                 )
             )
-            return xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(pnames), pshad, benv, lepairs, funs, cons((1 if al_truthy(ok) else 0), acc))
+            return xa_o2_bce_merge_self_ge0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons((1 if al_truthy(ok) else 0), acc))
 
 # Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
 def xa_o2_bce_merge_ext_ge0(flags, args, benv, funs, mset, acc):
@@ -1396,7 +1400,7 @@ def xa_o2_bce_mark_esc(nm, tbl):
     elif al_truthy(nth(0, ent)):
         return tbl
     else:
-        return xa_sb_put(nm, [True, nth(1, ent), None, None], tbl)
+        return xa_sb_put(nm, [True, nth(1, ent), None, None, None, None], tbl)
 
 # Return true if every flag in a BCE `ge0` flag list is already `0`.
 def xa_o2_bce_flags_all_zero_p(fs):
@@ -1408,7 +1412,7 @@ def xa_o2_bce_flags_all_zero_p(fs):
         return xa_o2_bce_flags_all_zero_p(tail(fs))
 
 # Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-def xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl):
+def xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl):
     ent = xa_sb_get_val(hn, tbl)
     if (ent is None):
         return tbl
@@ -1422,33 +1426,38 @@ def xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo,
             olel = nth(2, ent)
             oge0 = nth(3, ent)
             oseen = nth(1, ent)
-            if (al_truthy(oseen) and (olel is None) and al_truthy(xa_o2_bce_flags_all_zero_p(oge0))):
+            if (al_truthy(oseen) and
+                (olel is None) and
+                al_truthy(xa_o2_bce_flags_all_zero_p(oge0)) and
+                (nth(4, ent) is None) and
+                (nth(5, ent) is None)):
                 return tbl
             else:
                 fi = xa_sb_get_val(hn, finfo)
                 pnames = nth(0, fi)
                 ptypes = nth(1, fi)
+                rel = xa_o2_bce_rel_merge(hn, args, curfn, ent, pshad, mset, funs, finfo, tstate)
                 if al_eq(mode, sym("both")):
                     nlel = (None if (olel is None) else (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None)))
                     nge0 = (
-                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None)
+                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pnames, pshad, benv, nlel, funs, None)
                         if al_equal(hn, curfn)
                         else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None)
                     )
                     nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
-                    return xa_sb_put(hn, [None, nseen, nlel, nge0], tbl)
+                    return xa_sb_put(hn, xa_append_fast([None, nseen, nlel, nge0], rel), tbl)
                 elif al_eq(mode, sym("lelen")):
                     nlel = (None if (olel is None) else (xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) if al_equal(hn, curfn) else xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None)))
                     nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
-                    return xa_sb_put(hn, [None, nseen, nlel, oge0], tbl)
+                    return xa_sb_put(hn, xa_append_fast([None, nseen, nlel, oge0], rel), tbl)
                 else:
                     nge0 = (
-                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None)
+                        xa_o2_bce_merge_self_ge0(oge0, args, pnames, pnames, pshad, benv, olel, funs, None)
                         if al_equal(hn, curfn)
                         else xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None)
                     )
                     nseen = (oseen if al_truthy(oseen) else al_bool((not al_equal(hn, curfn))))
-                    return xa_sb_put(hn, [None, nseen, olel, nge0], tbl)
+                    return xa_sb_put(hn, xa_append_fast([None, nseen, olel, nge0], rel), tbl)
 
 # Pushes expressions paired with `(benv pshad)` onto the BCE call-site scanner stack.
 def xa_o2_bce_push_list(xs, benv, pshad, stk):
@@ -1658,14 +1667,14 @@ def xa_o2_bce_scan_loop(stk, curfn, mode, tstate, funs, globs, mset, finfo, tbl)
                             return xa_o2_bce_scan_loop((cons([nth(1, args), benv, pshad], rem) if pairp(tail(args)) else rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl)
                         else:
                             tbl2 = (
-                                xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                                xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                                 if (al_truthy(xa_sb_has_p(hn, tbl)) and (xa_sb_has_p(hn, shad) is None))
                                 else tbl
                             )
                             return xa_o2_bce_scan_loop(xa_o2_bce_push_list_tbl(args, benv, pshad, tbl2, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl2)
                     else:
                         tbl2 = (
-                            xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                            xa_o2_bce_record_call(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                             if (al_truthy(xa_sb_has_p(hn, tbl)) and (xa_sb_has_p(hn, shad) is None))
                             else tbl
                         )
@@ -1749,6 +1758,228 @@ def xa_o2_bce_any_ge0_p(flags):
     else:
         return xa_o2_bce_any_ge0_p(tail(flags))
 
+# True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+def xa_o2_bce_vec_typ_p(pt):
+    return (
+        True
+        if al_equal(pt, 0)
+        else al_or(xa_o2_bce_ctr_typ_p(pt), lambda: (xa_typ_is_vecn_p(pt) if stringp(pt) else None))
+    )
+
+# Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+def xa_o2_bce_seed_eql(pnames, ptypes, mset):
+    if (xa_list_len(pnames) > 8):
+        return None
+    else:
+        return xa_o2_bce_seed_eql_j(pnames, ptypes, 0, pnames, ptypes, mset, None)
+
+# Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+def xa_o2_bce_seed_eql_j(ps, pts, j, allnames, alltypes, mset, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_o2_bce_seed_eql_j(tail(ps), (tail(pts) if pairp(pts) else None), al_wrap((j + 1)), allnames, alltypes, mset, (
+            xa_o2_bce_seed_eql_k(tail(ps), (tail(pts) if pairp(pts) else None), j, al_wrap((j + 1)), allnames, mset, acc)
+            if al_truthy(xa_o2_bce_rel_param_ok_p(head(ps), (head(pts) if pairp(pts) else 0), allnames, mset))
+            else acc
+        ))
+
+# Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+def xa_o2_bce_seed_eql_k(ps, pts, j, k, allnames, mset, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_o2_bce_seed_eql_k(tail(ps), (tail(pts) if pairp(pts) else None), j, al_wrap((k + 1)), allnames, mset, (
+            cons(cons(j, k), acc)
+            if al_truthy(xa_o2_bce_rel_param_ok_p(head(ps), (head(pts) if pairp(pts) else 0), allnames, mset))
+            else acc
+        ))
+
+# A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+def xa_o2_bce_rel_param_ok_p(pn, pt, allnames, mset):
+    return (
+        (
+            (
+                (xa_o2_bce_vec_typ_p(pt) if al_num_eq(xa_o2_bce_name_count(pn, allnames, 0), 1) else None)
+                if (xa_sb_has_p(pn, mset) is None)
+                else None
+            )
+            if (not al_equal(pn, "t"))
+            else None
+        )
+        if (not al_equal(pn, "nil"))
+        else None
+    )
+
+# Occurrences of name `nm` in a parameter name list.
+def xa_o2_bce_name_count(nm, names, n):
+    if (names is None):
+        return n
+    elif al_equal(head(names), nm):
+        return xa_o2_bce_name_count(nm, tail(names), al_wrap((n + 1)))
+    else:
+        return xa_o2_bce_name_count(nm, tail(names), n)
+
+# Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+def xa_o2_bce_seed_lenk(ps, pts, j, allnames, mset, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        return xa_o2_bce_seed_lenk(tail(ps), (tail(pts) if pairp(pts) else None), al_wrap((j + 1)), allnames, mset, (
+            cons(cons(j, None), acc)
+            if al_truthy(xa_o2_bce_rel_param_ok_p(head(ps), (head(pts) if pairp(pts) else 0), allnames, mset))
+            else acc
+        ))
+
+# `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+def xa_o2_bce_caller_info(curfn, tstate, funs):
+    frec = (None if al_equal(curfn, "") else xa_sb_get_val(curfn, funs))
+    fth = (None if (frec is None) else xa_sb_get_val(curfn, nth(1, tstate)))
+    if ((frec is None) or (fth is None)):
+        return None
+    else:
+        return cons(xa_param_names_list(nth(2, frec), None), head(fth))
+
+# Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+# no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+def xa_o2_bce_arg_ptype(arg, pshad, mset, cinfo):
+    if ((cinfo is None) or (symbolp(arg) is None)):
+        return None
+    else:
+        nm = str(arg)
+        if (al_truthy(xa_sb_has_p(nm, pshad)) or
+            al_truthy(xa_sb_has_p(nm, mset)) or
+            (not al_num_eq(xa_o2_bce_name_count(nm, head(cinfo), 0), 1))):
+            return None
+        else:
+            return xa_o2_bce_ptype_of(nm, head(cinfo), tail(cinfo))
+
+# Type paired with name `nm` in parallel name/type lists.
+def xa_o2_bce_ptype_of(nm, pnames, ptypes):
+    if ((pnames is None) or (not pairp(ptypes))):
+        return None
+    elif al_equal(head(pnames), nm):
+        return head(ptypes)
+    else:
+        return xa_o2_bce_ptype_of(nm, tail(pnames), tail(ptypes))
+
+# True when two call arguments are the same unmutated variable.
+def xa_o2_bce_same_var_p(a1, a2, mset):
+    return (
+        symbolp(a1) and
+        (
+            symbolp(a2) and
+            (
+                al_equal(str(a1), str(a2)) and
+                (
+                    al_bool((not al_equal(str(a1), "nil"))) and
+                    (al_bool((not al_equal(str(a1), "t"))) and al_bool((xa_sb_has_p(str(a1), mset) is None)))
+                )
+            )
+        )
+    )
+
+# True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+def xa_o2_bce_ext_eql_p(a1, a2, pshad, mset, cinfo):
+    return al_or(
+        xa_o2_bce_same_var_p(a1, a2, mset),
+        lambda: (
+            lambda t1, t2:
+                (
+                    (
+                        (
+                            lambda s1, s2, l1, l2:
+                                (
+                                    (stringp(s1) and al_equal(s1, s2)) or
+                                    (numberp(l1) and (numberp(l2) and al_bool(al_num_eq(l1, l2))))
+                                )
+                        )(xa_vecn_desc_sym_name(t1), xa_vecn_desc_sym_name(t2), xa_typ_vecn_len(t1), xa_typ_vecn_len(t2))
+                        if stringp(t2)
+                        else None
+                    )
+                    if stringp(t1)
+                    else None
+                )
+        )(xa_o2_bce_arg_ptype(a1, pshad, mset, cinfo), xa_o2_bce_arg_ptype(a2, pshad, mset, cinfo))
+    )
+
+# True when a self call passes parameter `j` through unchanged (its own unrebound name).
+def xa_o2_bce_self_pass_p(args, pnames, j, pshad):
+    a = nth(j, args)
+    pn = nth(j, pnames)
+    return (symbolp(a) and (al_equal(str(a), pn) and al_bool((xa_sb_has_p(pn, pshad) is None))))
+
+# `eql` pairs one call keeps.
+def xa_o2_bce_eql_filter(prs, args, pnames, self, pshad, mset, cinfo, acc):
+    if (prs is None):
+        return reverse(acc)
+    else:
+        j = head(head(prs))
+        k = tail(head(prs))
+        ok = (
+            al_or(
+                (
+                    xa_o2_bce_self_pass_p(args, pnames, k, pshad)
+                    if al_truthy(xa_o2_bce_self_pass_p(args, pnames, j, pshad))
+                    else None
+                ),
+                lambda: xa_o2_bce_same_var_p(nth(j, args), nth(k, args), mset)
+            )
+            if al_truthy(self)
+            else xa_o2_bce_ext_eql_p(nth(j, args), nth(k, args), pshad, mset, cinfo)
+        )
+        return xa_o2_bce_eql_filter(tail(prs), args, pnames, self, pshad, mset, cinfo, (cons(head(prs), acc) if al_truthy(ok) else acc))
+
+# `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+# parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+def xa_o2_bce_lenk_filter(ens, args, pnames, self, pshad, mset, cinfo, acc):
+    if (ens is None):
+        return reverse(acc)
+    else:
+        j = head(head(ens))
+        k = tail(head(ens))
+        l = (
+            None
+            if al_truthy(self)
+            else (
+                lambda pt:
+                    (xa_typ_vecn_len(pt) if stringp(pt) else None)
+            )(xa_o2_bce_arg_ptype(nth(j, args), pshad, mset, cinfo))
+        )
+        nk = ((cons(sym("keep"), k) if al_truthy(xa_o2_bce_self_pass_p(args, pnames, j, pshad)) else None) if al_truthy(self) else (None if (not numberp(l)) else (cons(sym("keep"), l) if (k is None) else (cons(sym("keep"), k) if al_num_eq(k, l) else None))))
+        return xa_o2_bce_lenk_filter(tail(ens), args, pnames, self, pshad, mset, cinfo, (acc if (nk is None) else cons(cons(j, tail(nk)), acc)))
+
+# New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`.
+def xa_o2_bce_rel_merge(hn, args, curfn, ent, pshad, mset, funs, finfo, tstate):
+    oeq = nth(4, ent)
+    olk = nth(5, ent)
+    if ((oeq is None) and (olk is None)):
+        return [None, None]
+    else:
+        pnames = nth(0, xa_sb_get_val(hn, finfo))
+        self = al_equal(hn, curfn)
+        cinfo = (None if al_truthy(self) else xa_o2_bce_caller_info(curfn, tstate, funs))
+        return [
+            xa_o2_bce_eql_filter(oeq, args, pnames, self, pshad, mset, cinfo, None),
+            xa_o2_bce_lenk_filter(olk, args, pnames, self, pshad, mset, cinfo, None)
+        ]
+
+# Maps finalized `eql` index pairs to parameter-name pairs.
+def xa_o2_bce_collect_eql(pnames, prs, acc):
+    if (prs is None):
+        return reverse(acc)
+    else:
+        return xa_o2_bce_collect_eql(pnames, tail(prs), cons(cons(nth(head(head(prs)), pnames), nth(tail(head(prs)), pnames)), acc))
+
+# Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+def xa_o2_bce_collect_lenk(pnames, ens, acc):
+    if (ens is None):
+        return reverse(acc)
+    elif numberp(tail(head(ens))):
+        return xa_o2_bce_collect_lenk(pnames, tail(ens), cons(cons(nth(head(head(ens)), pnames), tail(head(ens))), acc))
+    else:
+        return xa_o2_bce_collect_lenk(pnames, tail(ens), acc)
+
 # Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 # skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
 def xa_o2_bce_init_cands_with(names, mod, hasexps, expset, tfn, funs, ftypes, mres_tbl, finfo, tbl):
@@ -1774,7 +2005,8 @@ def xa_o2_bce_init_cands_with(names, mod, hasexps, expset, tfn, funs, ftypes, mr
                 (body is None) or
                 al_truthy(xa_trace_matches_p(tfn, fn)) or
                 al_equal(fn, "xa-std-lparen") or
-                al_equal(fn, "xa-std-rparen")):
+                al_equal(fn, "xa-std-rparen") or
+                al_truthy(xa_air_l_cw_hook_name_p(fn))):
                 return xa_o2_bce_init_cands_with(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mres_tbl, finfo, tbl)
             else:
                 mhit = xa_sb_get_val(fn, mres_tbl)
@@ -1785,13 +2017,15 @@ def xa_o2_bce_init_cands_with(names, mod, hasexps, expset, tfn, funs, ftypes, mr
                 ptypes = (None if (fthit is None) else head(fthit))
                 le0 = xa_o2_bce_seed_lelen(pnames, ptypes, 0, pnames, ptypes, mset, None, None)
                 ge0 = xa_o2_bce_seed_ge0(pnames, ptypes, mset, None, None)
-                if ((le0 is None) and (xa_o2_bce_any_ge0_p(ge0) is None)):
+                eq0 = xa_o2_bce_seed_eql(pnames, ptypes, mset)
+                lk0 = xa_o2_bce_seed_lenk(pnames, ptypes, 0, pnames, mset, None)
+                if ((le0 is None) and (xa_o2_bce_any_ge0_p(ge0) is None) and (eq0 is None) and (lk0 is None)):
                     return xa_o2_bce_init_cands_with(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mres_tbl, finfo, tbl)
                 else:
                     shad0 = xa_sym_set_add_list(params, None)
                     tenv0 = xa_typ_env_bind_params(params, ptypes, None)
                     nfinfo = xa_sb_put(fn, [pnames, ptypes, mset, shad0, tenv0], finfo)
-                    ntbl = xa_sb_put(fn, [None, None, le0, ge0], tbl)
+                    ntbl = xa_sb_put(fn, [None, None, le0, ge0, eq0, lk0], tbl)
                     return xa_o2_bce_init_cands_with(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mres_tbl, nfinfo, ntbl)
 
 # Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
@@ -1879,7 +2113,9 @@ def xa_o2_bce_changed_names(names, t1, t2, acc):
                 (not (h2 is None)) and
                 al_equal(nth(0, h1), nth(0, h2)) and
                 al_equal(nth(2, h1), nth(2, h2)) and
-                al_equal(nth(3, h1), nth(3, h2)))):
+                al_equal(nth(3, h1), nth(3, h2)) and
+                al_equal(nth(4, h1), nth(4, h2)) and
+                al_equal(nth(5, h1), nth(5, h2)))):
             return xa_o2_bce_changed_names(tail(names), t1, t2, acc)
         else:
             return xa_o2_bce_changed_names(tail(names), t1, t2, cons(fn, acc))
@@ -1923,7 +2159,7 @@ def xa_o2_bce_collect_lelen(pnames, pairs, acc):
         pr = head(pairs)
         return xa_o2_bce_collect_lelen(pnames, tail(pairs), cons(cons(nth(head(pr), pnames), nth(tail(pr), pnames)), acc))
 
-# Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`.
+# Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
 def xa_o2_bce_finalize(names, tbl, finfo, out):
     if (names is None):
         return out
@@ -1938,10 +2174,12 @@ def xa_o2_bce_finalize(names, tbl, finfo, out):
             pnames = nth(0, xa_sb_get_val(fn, finfo))
             ge0s = xa_o2_bce_collect_ge0(pnames, nth(3, ent), None)
             lelens = xa_o2_bce_collect_lelen(pnames, nth(2, ent), None)
-            if ((ge0s is None) and (lelens is None)):
+            eqls = xa_o2_bce_collect_eql(pnames, nth(4, ent), None)
+            lenks = xa_o2_bce_collect_lenk(pnames, nth(5, ent), None)
+            if ((ge0s is None) and (lelens is None) and (eqls is None) and (lenks is None)):
                 return xa_o2_bce_finalize(tail(names), tbl, finfo, out)
             else:
-                return xa_o2_bce_finalize(tail(names), tbl, finfo, xa_sb_put(fn, cons(ge0s, lelens), out))
+                return xa_o2_bce_finalize(tail(names), tbl, finfo, xa_sb_put(fn, [ge0s, lelens, eqls, lenks], out))
 
 # Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
 def xa_o2_compute_bcetbl_with(mod, hasexps, expset, mres_tbl):

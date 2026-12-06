@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4126,6 +4126,131 @@ pub fn xa_air_l_sacc_apply(sd: Val, cmod: Val) -> Val {
     }
 }
 
+/// Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+/// `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+/// `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+/// every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+/// self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+pub fn xa_air_l_bce_apply(sd: Val, cmod: Val) -> Val {
+    let bt = (if al_truthy(&(xa_cmod_o2_p(cmod))) { xa_lintbl_bce(xa_cmod_lintbl(cmod)) } else { None });
+    if bt.is_none() {
+        sd
+    } else {
+        vec![nth(0, sd), xa_air_l_bce_defs(nth(1, sd), bt, None)]
+    }
+}
+
+/// Rebuild every definition record that has a `bcetbl` entry.
+pub fn xa_air_l_bce_defs(defs: Val, bt: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(defs);
+        let ent = (if (pairp(d) && stringp(nth(0, d))) { xa_sb_get_val(nth(0, d), bt) } else { None });
+        xa_air_l_bce_defs(tail(defs), bt, cons((if pairp(ent) { xa_air_l_bce_def(d, ent) } else { d }), acc))
+    }
+}
+
+/// One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+pub fn xa_air_l_bce_def(d: Val, ent: Val) -> Val {
+    let groups = xa_air_l_bce_classes(nth(2, ent), None);
+    cons(
+        nth(0, d),
+        cons(xa_air_l_bce_params(nth(1, d), nth(0, ent), nth(3, ent), groups, None), tail(tail(d)))
+    )
+}
+
+/// Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+pub fn xa_air_l_bce_classes(prs: Val, groups: Val) -> Val {
+    if prs.is_none() {
+        groups
+    } else {
+        xa_air_l_bce_classes(tail(prs), xa_air_l_bce_link(head(head(prs)), tail(head(prs)), groups))
+    }
+}
+
+/// Merge the classes of names `a` and `b`.
+pub fn xa_air_l_bce_link(a: Val, b: Val, groups: Val) -> Val {
+    let ga = xa_air_l_bce_group_of(a, groups);
+    let gb = xa_air_l_bce_group_of(b, groups);
+    if ((!ga.is_none()) && (ga == gb)) {
+        groups
+    } else {
+        cons(
+            xa_air_h2l_bce_union(
+                (if ga.is_none() { vec![a] } else { ga }),
+                (if gb.is_none() { vec![b] } else { gb })
+            ),
+            xa_air_l_bce_drop_groups(groups, ga, gb, None)
+        )
+    }
+}
+
+/// The class containing `nm`, else nil.
+pub fn xa_air_l_bce_group_of(nm: Val, groups: Val) -> Val {
+    if groups.is_none() {
+        None
+    } else if al_truthy(&(xa_air_h2l_bce_mem_p(nm, head(groups)))) {
+        head(groups)
+    } else {
+        xa_air_l_bce_group_of(nm, tail(groups))
+    }
+}
+
+/// `groups` without classes `ga` and `gb`.
+pub fn xa_air_l_bce_drop_groups(groups: Val, ga: Val, gb: Val, acc: Val) -> Val {
+    if groups.is_none() {
+        reverse(acc)
+    } else if ((head(groups) == ga) || (head(groups) == gb)) {
+        xa_air_l_bce_drop_groups(tail(groups), ga, gb, acc)
+    } else {
+        xa_air_l_bce_drop_groups(tail(groups), ga, gb, cons(head(groups), acc))
+    }
+}
+
+/// Index of the class containing `nm` in `groups`, else nil.
+pub fn xa_air_l_bce_group_idx(nm: Val, groups: Val, i: Val) -> Val {
+    if groups.is_none() {
+        None
+    } else if al_truthy(&(xa_air_h2l_bce_mem_p(nm, head(groups)))) {
+        i
+    } else {
+        xa_air_l_bce_group_idx(nm, tail(groups), al_wrap((i + 1)))
+    }
+}
+
+/// Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
+pub fn xa_air_l_bce_assoc(nm: Val, al: Val) -> Val {
+    if al.is_none() {
+        None
+    } else if (head(head(al)) == nm) {
+        tail(head(al))
+    } else {
+        xa_air_l_bce_assoc(nm, tail(al))
+    }
+}
+
+/// Parameter specs `(name type facts)` with the facts of each name added.
+pub fn xa_air_l_bce_params(ps: Val, ge0s: Val, lenks: Val, groups: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let pn = (if pairp(p) { xa_air_ident_str(nth(0, p)) } else { None });
+        let f0 = (if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) { nth(2, p) } else { None });
+        let lk = (if stringp(pn) { xa_air_l_bce_assoc(pn, lenks) } else { None });
+        let gi = (if stringp(pn) { xa_air_l_bce_group_idx(pn, groups, 0) } else { None });
+        let f1 = if (stringp(pn) && al_truthy(&(xa_air_h2l_bce_mem_p(pn, ge0s)))) {
+            cons(vec!["range", 0, 1152921504606846975], f0)
+        } else {
+            f0
+        };
+        let f2 = (if numberp(lk) { cons(vec!["len-is", lk], f1) } else { f1 });
+        let f3 = (if numberp(gi) { cons(vec!["len-class", concat("c", number_to_string(gi))], f2) } else { f2 });
+        xa_air_l_bce_params(tail(ps), ge0s, lenks, groups, cons((if (al_eq(f3, f0) || (!pairp(tail(p)))) { p } else { vec![nth(0, p), nth(1, p), f3] }), acc))
+    }
+}
+
 /// Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 /// and resolve return arities.
 pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
@@ -4158,7 +4283,7 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             sr
         } else {
-            xa_air_ok(xa_air_l_sacc_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod))
+            xa_air_ok(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod))
         }
     }
 }

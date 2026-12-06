@@ -3561,7 +3561,8 @@ pub fn xav_air_o2_self_test_targets() -> XaiStrPairList {
         cons("multicore_actors", "examples/multicore_actors.aln"),
         cons("verif_targets", "bench/verify/verif_targets.aln"),
         cons("mini_alien", "bench/mini_alien.aln"),
-        cons("funcall_mv", xav_air_funcall_mv_path())
+        cons("funcall_mv", xav_air_funcall_mv_path()),
+        cons("vecn_bce", "tests/regress/t14_vecn_bce_dot_ok.aln")
     ]
 }
 
@@ -4193,6 +4194,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
         vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
+        vec![sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
         vec![sym("gcd"), "gcd"],
         vec![sym("sh"), "sh"],
         vec![sym("neg-air"), "neg:air"]
@@ -4226,7 +4228,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                         if (al_at(renc, 0)).is_none() {
                             (None, concat("encoder cross-check failed: ", al_at(renc, 1)))
                         } else {
-                            xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+5xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
+                            xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string()), al_at(renc, 1))
                         }
                     }
                 }

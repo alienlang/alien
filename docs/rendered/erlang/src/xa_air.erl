@@ -1589,7 +1589,7 @@ xa_air_tc_slot_qwords(Slot) ->
         end
     end.
 
-%% Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
+%% Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 xa_air_fact_valid_p(F) ->
     case is_list(F) of
         true -> ((F =:= "fix") orelse
@@ -1612,7 +1612,14 @@ xa_air_fact_valid_p(F) ->
                         (is_number(Lo) andalso is_number(Hi) andalso (Lo =< Hi));
                         false -> case ((Hd =:= "len-of") andalso (N =:= 2)) of
                             true -> (is_list(al_nth(1, F)) andalso (al_len(al_nth(1, F)) > 0));
-                            false -> nil
+                            false -> case ((Hd =:= "len-is") andalso (N =:= 2)) of
+                                true -> K = al_nth(1, F),
+                                (is_number(K) andalso al_null(is_float(K)) andalso (K >= 0) andalso (K =< 1048576));
+                                false -> case ((Hd =:= "len-class") andalso (N =:= 2)) of
+                                    true -> (is_list(al_nth(1, F)) andalso (al_len(al_nth(1, F)) > 0));
+                                    false -> nil
+                                end
+                            end
                         end
                     end
                 end
@@ -1627,7 +1634,10 @@ xa_air_fact_dyn_p(F) ->
         true -> nil;
         false -> case is_list(F) of
             true -> ((F =:= "fix") orelse (F =:= "nonzero"));
-            false -> true
+            false -> case ((al_car(F) =:= "len-is") orelse (al_car(F) =:= "len-class")) of
+                true -> nil;
+                false -> true
+            end
         end
     end.
 

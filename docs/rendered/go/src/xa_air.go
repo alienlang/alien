@@ -1500,7 +1500,7 @@ func xaAirTcSlotQwords(slot any) any {
 	}
 }
 
-// Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
+// Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 func xaAirFactValidP(f any) any {
 	if stringp(f) {
 		return (alEqual(f, "fix") ||
@@ -1523,6 +1523,11 @@ func xaAirFactValidP(f any) any {
 			return (numberp(lo) && numberp(hi) && (lo <= hi))
 		} else if (alEqual(hd, "len-of") && alEqual(n, 2)) {
 			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
+		} else if (alEqual(hd, "len-is") && alEqual(n, 2)) {
+			k := nth(1, f)
+			return (numberp(k) && (f64p(k) == nil) && (k >= 0) && (k <= 1048576))
+		} else if (alEqual(hd, "len-class") && alEqual(n, 2)) {
+			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
 		} else {
 			return nil
 		}
@@ -1537,6 +1542,8 @@ func xaAirFactDynP(f any) any {
 		return nil
 	} else if stringp(f) {
 		return (alEqual(f, "fix") || alEqual(f, "nonzero"))
+	} else if (alEqual(alHead(f), "len-is") || alEqual(alHead(f), "len-class")) {
+		return nil
 	} else {
 		return true
 	}

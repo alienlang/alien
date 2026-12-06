@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4271,6 +4271,130 @@ function xaAirLSaccApply(sd, cmod) {
 }
 
 /**
+ * Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+ * `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+ * `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+ * every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+ * self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+ */
+function xaAirLBceApply(sd, cmod) {
+  const bt = (al_truthy(xaCmodO2P(cmod)) ? xaLintblBce(xaCmodLintbl(cmod)) : null);
+  if ((bt === null)) {
+    return sd;
+  } else {
+    return [nth(0n, sd), xaAirLBceDefs(nth(1n, sd), bt, null)];
+  }
+}
+
+/** Rebuild every definition record that has a `bcetbl` entry. */
+function xaAirLBceDefs(defs, bt, acc) {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    const ent = ((pairp(d) && stringp(nth(0n, d))) ? xaSbGetVal(nth(0n, d), bt) : null);
+    return xaAirLBceDefs(tail(defs), bt, cons((pairp(ent) ? xaAirLBceDef(d, ent) : d), acc));
+  }
+}
+
+/** One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`. */
+function xaAirLBceDef(d, ent) {
+  const groups = xaAirLBceClasses(nth(2n, ent), null);
+  return cons(
+    nth(0n, d),
+    cons(xaAirLBceParams(nth(1n, d), nth(0n, ent), nth(3n, ent), groups, null), tail(tail(d)))
+  );
+}
+
+/** Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes. */
+function xaAirLBceClasses(prs, groups) {
+  if ((prs === null)) {
+    return groups;
+  } else {
+    return xaAirLBceClasses(tail(prs), xaAirLBceLink(head(head(prs)), tail(head(prs)), groups));
+  }
+}
+
+/** Merge the classes of names `a` and `b`. */
+function xaAirLBceLink(a, b, groups) {
+  const ga = xaAirLBceGroupOf(a, groups);
+  const gb = xaAirLBceGroupOf(b, groups);
+  if (((!(ga === null)) && al_equal(ga, gb))) {
+    return groups;
+  } else {
+    return cons(
+      xaAirH2lBceUnion(((ga === null) ? [a] : ga), ((gb === null) ? [b] : gb)),
+      xaAirLBceDropGroups(groups, ga, gb, null)
+    );
+  }
+}
+
+/** The class containing `nm`, else nil. */
+function xaAirLBceGroupOf(nm, groups) {
+  if ((groups === null)) {
+    return null;
+  } else if (al_truthy(xaAirH2lBceMemP(nm, head(groups)))) {
+    return head(groups);
+  } else {
+    return xaAirLBceGroupOf(nm, tail(groups));
+  }
+}
+
+/** `groups` without classes `ga` and `gb`. */
+function xaAirLBceDropGroups(groups, ga, gb, acc) {
+  if ((groups === null)) {
+    return reverse(acc);
+  } else if ((al_equal(head(groups), ga) || al_equal(head(groups), gb))) {
+    return xaAirLBceDropGroups(tail(groups), ga, gb, acc);
+  } else {
+    return xaAirLBceDropGroups(tail(groups), ga, gb, cons(head(groups), acc));
+  }
+}
+
+/** Index of the class containing `nm` in `groups`, else nil. */
+function xaAirLBceGroupIdx(nm, groups, i) {
+  if ((groups === null)) {
+    return null;
+  } else if (al_truthy(xaAirH2lBceMemP(nm, head(groups)))) {
+    return i;
+  } else {
+    return xaAirLBceGroupIdx(nm, tail(groups), al_wrap((i + 1n)));
+  }
+}
+
+/** Value paired with name `nm` in an association list of `(name . value)` cells, else nil. */
+function xaAirLBceAssoc(nm, al) {
+  if ((al === null)) {
+    return null;
+  } else if (al_equal(head(head(al)), nm)) {
+    return tail(head(al));
+  } else {
+    return xaAirLBceAssoc(nm, tail(al));
+  }
+}
+
+/** Parameter specs `(name type facts)` with the facts of each name added. */
+function xaAirLBceParams(ps, ge0s, lenks, groups, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const pn = (pairp(p) ? xaAirIdentStr(nth(0n, p)) : null);
+    const f0 = ((pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) ? nth(2n, p) : null);
+    const lk = (stringp(pn) ? xaAirLBceAssoc(pn, lenks) : null);
+    const gi = (stringp(pn) ? xaAirLBceGroupIdx(pn, groups, 0n) : null);
+    const f1 = (
+      (stringp(pn) && al_truthy(xaAirH2lBceMemP(pn, ge0s)))
+        ? cons(["range", 0n, 1152921504606846975n], f0)
+        : f0
+    );
+    const f2 = (numberp(lk) ? cons(["len-is", lk], f1) : f1);
+    const f3 = (numberp(gi) ? cons(["len-class", ("c" + numberToString(gi))], f2) : f2);
+    return xaAirLBceParams(tail(ps), ge0s, lenks, groups, cons(((al_eq(f3, f0) || (!pairp(tail(p)))) ? p : [nth(0n, p), nth(1n, p), f3]), acc));
+  }
+}
+
+/**
  * Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
  * and resolve return arities.
  */
@@ -4304,7 +4428,7 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
-      return xaAirOk(xaAirLSaccApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod));
+      return xaAirOk(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod));
     }
   }
 }

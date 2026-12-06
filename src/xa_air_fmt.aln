@@ -25,7 +25,7 @@
          (xa-air-err "air-parse: invalid type form"))))
     (t (xa-air-err "air-parse: invalid type form"))))
 
-;; Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+;; Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 (def xa-air-parse-fact (form)
   (cond
     ((symbolp form)
@@ -58,6 +58,9 @@
             (if (stringp vn)
               (xa-air-ok (list "len-of" vn))
               (xa-air-err "air-parse: invalid len-of in fact"))))
+         ((and (or (equal hd "len-is") (equal hd "len-class")) (equal n 2))
+          (let ((f (list hd (if (equal hd "len-is") (nth 1 form) (xa-air-ident-str (nth 1 form))))))
+            (if (xa-air-fact-valid-p f) (xa-air-ok f) (xa-air-err (cat "air-parse: invalid " (cat hd " in fact"))))))
          (t (xa-air-err "air-parse: invalid fact form")))))
     (t (xa-air-err "air-parse: invalid fact form"))))
 
@@ -1271,7 +1274,7 @@
      (xa-cat5 "(v " (xa-air-sym-repr (nth 1 ty)) " " (number-to-string (nth 2 ty)) ")"))
     (t "val")))
 
-;; Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+;; Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
 (def xa-air-fmt-fact (f) -> str
   (cond
     ((stringp f) (xa-air-sym-repr f))
@@ -1283,6 +1286,8 @@
          ((equal hd "range")
           (xa-cat5 "(range " (number-to-string (nth 1 f)) " " (number-to-string (nth 2 f)) ")"))
          ((equal hd "len-of") (cat "(len-of " (cat (xa-air-sym-repr (nth 1 f)) ")")))
+         ((equal hd "len-is") (cat "(len-is " (cat (number-to-string (nth 1 f)) ")")))
+         ((equal hd "len-class") (cat "(len-class " (cat (xa-air-sym-repr (nth 1 f)) ")")))
          (t (xa-std-format-sexp f)))))
     (t (xa-std-format-sexp f))))
 

@@ -58,7 +58,7 @@ def xa_air_parse_type(form):
     else:
         return xa_air_err("air-parse: invalid type form")
 
-# Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+# Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 def xa_air_parse_fact(form):
     if symbolp(form):
         s = symbol_to_string(form)
@@ -99,6 +99,12 @@ def xa_air_parse_fact(form):
                 return xa_air_ok(["len-of", vn])
             else:
                 return xa_air_err("air-parse: invalid len-of in fact")
+        elif ((al_equal(hd, "len-is") or al_equal(hd, "len-class")) and al_equal(n, 2)):
+            f = [hd, (nth(1, form) if al_equal(hd, "len-is") else xa_air_ident_str(nth(1, form)))]
+            if al_truthy(xa_air_fact_valid_p(f)):
+                return xa_air_ok(f)
+            else:
+                return xa_air_err(("air-parse: invalid " + (hd + " in fact")))
         else:
             return xa_air_err("air-parse: invalid fact form")
     else:
@@ -1752,7 +1758,7 @@ def xa_air_fmt_type(ty) -> str:
     else:
         return "val"
 
-# Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+# Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
 def xa_air_fmt_fact(f) -> str:
     if stringp(f):
         return xa_air_sym_repr(f)
@@ -1766,6 +1772,10 @@ def xa_air_fmt_fact(f) -> str:
             return xa_cat5("(range ", number_to_string(nth(1, f)), " ", number_to_string(nth(2, f)), ")")
         elif al_equal(hd, "len-of"):
             return ("(len-of " + (xa_air_sym_repr(nth(1, f)) + ")"))
+        elif al_equal(hd, "len-is"):
+            return ("(len-is " + (number_to_string(nth(1, f)) + ")"))
+        elif al_equal(hd, "len-class"):
+            return ("(len-class " + (xa_air_sym_repr(nth(1, f)) + ")"))
         else:
             return xa_std_format_sexp(f)
     else:
