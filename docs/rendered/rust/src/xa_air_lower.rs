@@ -3020,10 +3020,20 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![3, 3, "rt_b_fd_pread_u8", "fs-ro"]
     } else if (hn == "fd-pwrite-u8") {
         vec![5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
+    } else if (hn == "fd-pwrite-u8-slice") {
+        vec![5, 5, "rt_b_fd_pwrite_u8", "fs-rw"]
+    } else if (hn == "crc32c-u8-vec") {
+        vec![4, 4, "rt_b_crc32c_u8_vec", None]
+    } else if (hn == "crc32c-str") {
+        vec![4, 4, "rt_b_crc32c_str", None]
     } else if (hn == "fd-fdatasync") {
         vec![1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     } else if (hn == "fd-ftruncate") {
         vec![2, 2, "rt_b_fd_ftruncate", "fs-rw"]
+    } else if (hn == "fd-fallocate") {
+        vec![3, 3, "rt_b_fd_fallocate", "fs-rw"]
+    } else if (hn == "fd-fallocate-keep-size") {
+        vec![3, 3, "rt_b_fd_fallocate_keep_size", "fs-rw"]
     } else if (hn == "fd-fsync-dir") {
         vec![1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
     } else if (hn == "fd-flock") {

@@ -416,6 +416,8 @@ func xaBeA64RtDataGlobalsBase() any {
 		[]any{alSym("u64"), 1},
 		[]any{alSym("lbl"), "rt_has_sha_ni"},
 		[]any{alSym("u64"), 0},
+		[]any{alSym("lbl"), "rt_has_sse42"},
+		[]any{alSym("u64"), 2},
 	}
 }
 
@@ -2954,6 +2956,8 @@ func xaBeA64TrampSbIrP4() any {
 		[]any{alSym("ldr-x"), 16, 28, 360},
 		[]any{alSym("br"), 16},
 		[]any{alSym("lbl"), "rt_sha256_blocks_shani"},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_crc32c_hw"},
 		[]any{alSym("ret")},
 	}
 }

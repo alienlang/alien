@@ -1552,6 +1552,7 @@ function xaBeWasmUnsupSysMsg(nm, wasi) {
     al_equal(nm, "readlinkat") ||
     al_equal(nm, "getcwd") ||
     al_equal(nm, "ftruncate") ||
+    al_equal(nm, "fallocate") ||
     al_equal(nm, "lseek"))) {
     return ("unsupported on " + (al_truthy(wasi) ? "wasm32-wasi" : "wasm32") + ": filesystem access (" + (al_equal(nm, "openat") ? "open" : (al_equal(nm, "statx") ? "stat" : nm)) + ")");
   } else {

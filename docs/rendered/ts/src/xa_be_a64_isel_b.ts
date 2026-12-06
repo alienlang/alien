@@ -2138,6 +2138,8 @@ export function xaBeA64SysNum(sname: unknown): unknown {
     return 38n;
   } else if (al_equal(sname, "ftruncate")) {
     return 46n;
+  } else if (al_equal(sname, "fallocate")) {
+    return 47n;
   } else if (al_equal(sname, "chdir")) {
     return 49n;
   } else if (al_equal(sname, "fchmod")) {

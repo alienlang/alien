@@ -176,7 +176,8 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8)
     __th_10 = xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9)
     __th_11 = xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10)
-    return xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
+    __th_12 = xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
+    return xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", None, 3], __th_12)
 
 # Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
 def xa_air_rt_full_merged_forms_for(target):
@@ -555,6 +556,11 @@ def xa_air_rt_bclo_table():
         ["fd_pwrite_u8", 5],
         ["fd_fdatasync", 1],
         ["fd_ftruncate", 2],
+        ["fd_fallocate", 3],
+        ["fd_fallocate_keep_size", 3],
+        ["fd_pwrite_u8_slice", 5, "rt_b_fd_pwrite_u8"],
+        ["crc32c_u8_vec", 4],
+        ["crc32c_str", 4],
         ["fd_fsync_dir", 1],
         ["fd_flock", 2],
         ["fd_mmap_ro", 3],
@@ -1750,6 +1756,7 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_jit_invoke_tramp",
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
+        "rt_crc32c_hw",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -1854,6 +1861,7 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_proc_tab",
         "rt_has_avx2_fma",
         "rt_has_sha_ni",
+        "rt_has_sse42",
         "rt_mmap_tab",
         "rt_uring_tab"
     ]
@@ -2074,7 +2082,10 @@ def xa_air_rt_m4b_selftest():
                                                                                 lambda __th_10:
                                                                                     (
                                                                                         lambda __th_11:
-                                                                                            xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11)
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    xa_sb_put("rt_crc32c_hw", ["rt_crc32c_hw", None, 3], __th_12)
+                                                                                            )(xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_11))
                                                                                     )(xa_sb_put("xa_init_program", ["xa_init_program", None, 0], __th_10))
                                                                             )(xa_sb_put("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", None, 1], __th_9))
                                                                     )(xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8))

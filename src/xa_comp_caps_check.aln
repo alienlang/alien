@@ -948,7 +948,9 @@
                       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
-                        (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p")))
+                        (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
+                        (and (equal argc 4) (equal bhn "crc32c-u8-vec"))
+                        (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      (t
                       (let ((tidx (xa-uq-upd-target-idx bhn argc)))

@@ -541,7 +541,7 @@ xa_air_rt_parse_routine_hdr(Form) ->
 
 %% Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 xa_air_rt_nogc_ext_p(Fnm) ->
-    (Fnm =:= "rt_sha256_blocks_shani").
+    ((Fnm =:= "rt_sha256_blocks_shani") orelse (Fnm =:= "rt_crc32c_hw")).
 
 %% Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 xa_air_rt_default_sigs() ->
@@ -555,11 +555,12 @@ xa_air_rt_default_sigs() ->
     M_7 = xa_sb_put("rt_jit_invoke_tramp", ["val"], M_6),
     M_8 = xa_sb_put("rt_sb_longjmp", nil, M_7),
     M_9 = xa_sb_put("rt_sha256_blocks_shani", nil, M_8),
-    M_10 = xa_sb_put("rt_b_xa_try", ["val"], M_9),
-    M_11 = xa_sb_put("rt_unwind_return", nil, M_10),
-    M_12 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_11),
-    M_13 = xa_sb_put("xa_init_program", nil, M_12),
-    M_13.
+    M_10 = xa_sb_put("rt_crc32c_hw", ["i64"], M_9),
+    M_11 = xa_sb_put("rt_b_xa_try", ["val"], M_10),
+    M_12 = xa_sb_put("rt_unwind_return", nil, M_11),
+    M_13 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_12),
+    M_14 = xa_sb_put("xa_init_program", nil, M_13),
+    M_14.
 
 %% Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 xa_air_rt_scan_mod_sigs(Forms, Sigs) ->
@@ -850,15 +851,18 @@ xa_air_rt_sys_pal_name(Sname) ->
                                                                                                                                                                                                                     true -> "rt_pal_sys_enosys1";
                                                                                                                                                                                                                     false -> case (Sname =:= "ftruncate") of
                                                                                                                                                                                                                         true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                        false -> case (Sname =:= "fsync") of
-                                                                                                                                                                                                                            true -> "rt_pal_sys_enosys1";
-                                                                                                                                                                                                                            false -> case (Sname =:= "flock") of
-                                                                                                                                                                                                                                true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                                false -> case (Sname =:= "io_uring_setup") of
+                                                                                                                                                                                                                        false -> case (Sname =:= "fallocate") of
+                                                                                                                                                                                                                            true -> "rt_pal_sys_enosys4";
+                                                                                                                                                                                                                            false -> case (Sname =:= "fsync") of
+                                                                                                                                                                                                                                true -> "rt_pal_sys_enosys1";
+                                                                                                                                                                                                                                false -> case (Sname =:= "flock") of
                                                                                                                                                                                                                                     true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                                    false -> case (Sname =:= "io_uring_enter") of
-                                                                                                                                                                                                                                        true -> "rt_pal_sys_enosys6";
-                                                                                                                                                                                                                                        false -> "rt_pal_sys_enosys0"
+                                                                                                                                                                                                                                    false -> case (Sname =:= "io_uring_setup") of
+                                                                                                                                                                                                                                        true -> "rt_pal_sys_enosys2";
+                                                                                                                                                                                                                                        false -> case (Sname =:= "io_uring_enter") of
+                                                                                                                                                                                                                                            true -> "rt_pal_sys_enosys6";
+                                                                                                                                                                                                                                            false -> "rt_pal_sys_enosys0"
+                                                                                                                                                                                                                                        end
                                                                                                                                                                                                                                     end
                                                                                                                                                                                                                                 end
                                                                                                                                                                                                                             end

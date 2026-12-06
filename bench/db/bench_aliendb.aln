@@ -208,7 +208,7 @@
          ;; W4b (WAL-buffered): 2,000 single-row ADBW v1 binary WAL commits on disk
          (wdir (cat "/tmp/alndb_wal_bench_" (str (sys-time-ns))))
          (ddb0 (res/result-unwrap-or (stor/disk-db-create wdir "0123456789abcdef" (stor/DurableWalBuffered) 100000 67108864)
-                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1)))
+                                     (stor/make-diskdb wdir (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
          (ddb1 (match (stor/disk-db-exec-txn ddb0
                         (lambda ((tx st/DbTxn))
                           (match (st/db-txn-create-table tx (acct-schema))
@@ -230,7 +230,7 @@
          ;; W4b Tier 2 fdatasync: 2,000 single-row commits with real fdatasync
          (wdir2 (cat "/tmp/alndb_t2_bench_" (str (sys-time-ns))))
          (ddb0t2 (res/result-unwrap-or (stor/disk-db-create wdir2 "0123456789abcdef" (stor/DurableTier2Sync) 100000 67108864)
-                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1)))
+                                       (stor/make-diskdb wdir2 (stor/DurableMemory) 1 0 0 (st/db-empty-engine "0123456789abcdef" 100000) (dbt/crc32c-make-table) -1 -1 (u8-vec-make 4096 0) 0)))
          (ddb1t2 (match (stor/disk-db-exec-txn ddb0t2
                           (lambda ((tx st/DbTxn))
                             (match (st/db-txn-create-table tx (acct-schema))

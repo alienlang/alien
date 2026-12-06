@@ -381,7 +381,7 @@
 
 ;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 (def xa-air-rt-nogc-ext-p (fnm)
-  (equal fnm "rt_sha256_blocks_shani"))
+  (or (equal fnm "rt_sha256_blocks_shani") (equal fnm "rt_crc32c_hw")))
 
 ;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
@@ -395,6 +395,7 @@
          (m (xa-sb-put "rt_jit_invoke_tramp" (list "val") m))
          (m (xa-sb-put "rt_sb_longjmp" nil m))
          (m (xa-sb-put "rt_sha256_blocks_shani" nil m))
+         (m (xa-sb-put "rt_crc32c_hw" (list "i64") m))
          (m (xa-sb-put "rt_b_xa_try" (list "val") m))
          (m (xa-sb-put "rt_unwind_return" nil m))
          (m (xa-sb-put "rt_lib_run_init_on_tc" (list "i64") m))
@@ -559,6 +560,7 @@
     ((equal sname "pwrite64") "rt_pal_sys_enosys4")
     ((equal sname "fdatasync") "rt_pal_sys_enosys1")
     ((equal sname "ftruncate") "rt_pal_sys_enosys2")
+    ((equal sname "fallocate") "rt_pal_sys_enosys4")
     ((equal sname "fsync") "rt_pal_sys_enosys1")
     ((equal sname "flock") "rt_pal_sys_enosys2")
     ((equal sname "io_uring_setup") "rt_pal_sys_enosys2")

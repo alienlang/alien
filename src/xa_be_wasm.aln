@@ -790,6 +790,7 @@
     (list "rt_call_clo" (list "val" "i64" "ptr") (list "val") (list 126 126 126) (list 126))
     (list "rt_call_clo_vec" (list "val" "val") (list "val") (list 126 126) (list 126))
     (list "rt_sha256_blocks_shani" (list "i64" "i64" "i64") nil (list 126 126 126) nil)
+    (list "rt_crc32c_hw" (list "i64" "i64" "i64") (list "i64") (list 126 126 126) (list 126))
     (list "rt_wasm_memory_size" nil (list "i64") nil (list 126))
     (list "rt_wasm_memory_grow" (list "i64") (list "i64") (list 126) (list 126))
     (list "rt_wasm_host_write" (list "i64" "i64" "i64") (list "i64") (list 126 126 126) (list 126))
@@ -890,6 +891,8 @@
       ("rt_call_clo_vec" (xa-be-wasm-call-vector-body mc))
       (("rt_sha256_blocks_shani" "rt_sb_longjmp" "rt_jit_invoke_tramp" "rt_lib_run_init_on_tc")
        (list nil (xa-obj-wasm-unreachable nil)))
+      ;; No SSE4.2 leaf on wasm32: its probe mode reports 0, so rt_crc32c_raw keeps the portable loop.
+      ("rt_crc32c_hw" (list nil (xa-obj-wasm-i64-const 0 nil)))
       ("rt_clone_thread" (list nil (xa-obj-wasm-i64-const -38 nil)))
       ("rt_wasm_memory_size"
        ;; An embedding host can also grow the exported memory. Resync checked accesses even if we need no grow.
