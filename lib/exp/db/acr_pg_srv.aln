@@ -335,19 +335,23 @@
            (res/Err "result exceeds 10000-row cap")
            (res/Ok (make-pgsrvexec c (sqlc/sqlcompatresult-cols qr) rows (cat "SELECT " (str (len rows))))))))))
 
+  ;; PostgreSQL command tag for n rows changed by an INSERT, UPDATE or DELETE.
+  (def- dml-tag ((kind str) (n i64)) -> str
+    (cond ((equal kind "insert") (cat "INSERT 0 " (str n)))
+          ((equal kind "update") (cat "UPDATE " (str n)))
+          (t (cat "DELETE " (str n)))))
+
   ;; Stage DML in tx and return the updated connection plus PostgreSQL command tag.
   (def- stage-dml ((c PgSrvConn) (tx st/DbTxn) (kind str) (sql str) (params (list dbt/DbVal)))
       -> (res/Result PgSrvExec str)
     (match (sqlc/db-sql-stage tx sql params)
       ((res/Err e) (res/Err (dbt/db-err-msg e)))
       ((res/Ok pr)
-       (let* ((tx2 (car pr)) (qr (cdr pr)) (n (sqlc/sqlcompatresult-changes qr))
-              (tag (cond ((equal kind "insert") (cat "INSERT 0 " (str n)))
-                         ((equal kind "update") (cat "UPDATE " (str n)))
-                         (t (cat "DELETE " (str n)))))
+       (let* ((tx2 (car pr))
+              (n (sqlc/sqlcompatresult-changes (cdr pr)))
               (c2 (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c)
                                    (pgsrvconn-tx-status c) tx2 (pgsrvconn-skip-until-sync c))))
-         (res/Ok (make-pgsrvexec c2 nil nil tag))))))
+         (res/Ok (make-pgsrvexec c2 nil nil (dml-tag kind n)))))))
 
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   ;; Begin an explicit connection-local transaction from the authoritative shard snapshot.
@@ -375,29 +379,19 @@
                                        (pgsrvconn-skip-until-sync c))))
                (res/Ok (make-pgsrvexec c2 nil nil "COMMIT")))))))))
 
-  ;; Stage DML locally or publish it immediately as one atomic shard transaction.
+  ;; Stage DML in the explicit transaction, or run autocommit DML inside the shard's single-writer lane: evaluating
+  ;; it on a separately fetched snapshot and then applying the ops let a concurrent commit in between (lost updates).
   (def- exec-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
                    (params (list dbt/DbVal)) (tmo i64)) -> (res/Result PgSrvExec str) (!actors !io)
-    (let* ((in-tx (fx= (pgsrvconn-tx-status c) 84))
-           (snap (if in-tx nil (sh/db-shard-snap shard tmo)))
-           (tx (cond (in-tx (pgsrvconn-txn c))
-                     ((null snap) nil)
-                     (t (st/db-txn-begin snap 0 0)))))
-      (if (null tx)
-        (res/Err "shard transaction unavailable")
-        (match (stage-dml c tx kind sql params)
-          ((res/Err e) (res/Err e))
-          ((res/Ok out)
-           (if in-tx
-             (res/Ok out)
-             (let ((otx (pgsrvconn-txn (pgsrvexec-conn out))))
-               (if (null otx) (res/Err "staged transaction unavailable")
-                 (match (sh/db-shard-apply-ops shard (reverse (st/dbtxn-ops otx)) tmo)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok _)
-                    (let ((c2 (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil
-                                              (pgsrvconn-skip-until-sync c))))
-                      (res/Ok (make-pgsrvexec c2 nil nil (pgsrvexec-tag out))))))))))))))
+    (if (fx= (pgsrvconn-tx-status c) 84)
+      (let ((tx (pgsrvconn-txn c)))
+        (if (null tx) (res/Err "shard transaction unavailable") (stage-dml c tx kind sql params)))
+      (match (sh/db-shard-exec-sql shard sql params tmo)
+        ((res/Err e) (res/Err e))
+        ((res/Ok n)
+         (res/Ok (make-pgsrvexec (make-pgsrvconn (pgsrvconn-stmts c) (pgsrvconn-portals c) 73 nil
+                                                 (pgsrvconn-skip-until-sync c))
+                                 nil nil (dml-tag kind n)))))))
 
   ;; Execute one SQL statement against authoritative shard or connection-local transaction state.
   (def- exec-sql ((c PgSrvConn) (shard sh/DbShard) (sql str) (params (list dbt/DbVal)) (tmo i64))
@@ -661,18 +655,26 @@
     (t (let* ((fc (fail-conn c)) (_ (send-pg-error-status h "0A000" "unsupported PG message type"
                                                               (pgsrvconn-tx-status fc) nil tmo))) fc))))
 
+  ;; Releases the SI lease of a transaction left open when the connection ends (Terminate, disconnect, timeout or
+  ;; a bad frame); its deadline never expires, so a leaked lease pins the shard's conflict history forever.
+  (def- end-conn ((shard sh/DbShard) (c PgSrvConn) (ok bool)) -> bool !actors
+    (let* ((tx (pgsrvconn-txn c))
+           (_ (if (null tx) nil (sh/db-shard-release-si shard tx))))
+      ok))
+
   ;; Handle bounded PostgreSQL frontend frames until Terminate or disconnect.
   (def- conn-query-loop ((h i64) (shard sh/DbShard) (c PgSrvConn) (buf str) (tmo i64)) -> bool (!actors !io)
     (let ((b1 (read-at-least h buf 5 tmo)))
-      (if (null b1) nil
+      (if (null b1) (end-conn shard c nil)
         (let* ((mtype (at b1 0)) (mlen (be-u32-at b1 1)) (total (fx+ 1 mlen)))
           (cond
             ((or (fx< mlen 4) (fx> total (PG-SRV-MAX-FRAME)))
-             (let ((_ (send-pg-error-status h "08P01" "invalid or oversized PG frame" (pgsrvconn-tx-status c) nil tmo))) nil))
-            ((fx= mtype 88) t)
+             (let ((_ (send-pg-error-status h "08P01" "invalid or oversized PG frame" (pgsrvconn-tx-status c) nil tmo)))
+               (end-conn shard c nil)))
+            ((fx= mtype 88) (end-conn shard c t))
             (t
              (let ((b2 (read-at-least h b1 total tmo)))
-               (if (null b2) nil
+               (if (null b2) (end-conn shard c nil)
                  (let* ((next (process-frame h shard c b2 mtype total tmo))
                         (c2 (if (null next) c next))
                         (rem (sub b2 total (len b2))))
