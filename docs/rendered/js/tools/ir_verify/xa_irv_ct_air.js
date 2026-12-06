@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -655,6 +655,22 @@ function xctObjrel(base, disp, idxP, idxNn) {
   }
 }
 
+/**
+ * Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+ * strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+ */
+/** @param {bigint} w */
+function xctOrelW(objrel, w) {
+  if ((!numberp(objrel))) {
+    return objrel;
+  } else if ((((objrel < 16n) && (al_wrap((objrel + w)) > 16n)) ||
+    ((objrel < 24n) && (al_wrap((objrel + w)) > 24n)))) {
+    return [objrel];
+  } else {
+    return objrel;
+  }
+}
+
 /** True when [base + objrel] is a header/length word of every region base may point into (a bounded public length). */
 /** @param {XaiCfgMap} c @returns {boolean} */
 function xctMetaLoadP(c, base, objrel) {
@@ -919,7 +935,7 @@ function xctRtApply(c, name, args, site, where) {
   } else if (al_equal(kind, "meta0")) {
     return [xctNeedPub(c, xctArg(args, 0n), ("pointer passed to " + name), where), xctMk(null, 65534n, 0n, true, true, null, null), true];
   } else if (al_equal(kind, "mulhi")) {
-    return [c, xctFixnumAv(al_or(xctS(xctArg(args, 0n)), () => xctS(xctArg(args, 1n)))), true];
+    return [xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0n), name, where), xctArg(args, 1n), name, where), xctFixnumAv(al_or(xctS(xctArg(args, 0n)), () => xctS(xctArg(args, 1n)))), true];
   } else {
     const [c2, r] = xctRtWrite(c, kind, name, args, site, where);
     return [c2, r, true];
@@ -1403,24 +1419,82 @@ function xctLoaded(ty, s, fx) {
   }
 }
 
+/**
+ * Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+ * ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+ * [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+ */
+/** @param {string} op @param {readonly unknown[]} args @returns {readonly unknown[]} */
+function xctMemShape(op, args) {
+  const typed = (pairp(head(args)) && al_equal(xavAirId(head(head(args))), "type"));
+  const rem = ((al_equal(op, "l.store.wb") && (!al_truthy(typed))) ? args : tail(args));
+  const n = xavListLen(rem);
+  if (al_equal(op, "l.loadx")) {
+    return [nth(0n, rem), nth(1n, rem), nth(2n, rem), nth(3n, rem), null];
+  } else if (al_equal(op, "l.storex")) {
+    return [
+      nth(0n, rem),
+      nth(1n, rem),
+      nth(2n, rem),
+      ((n > 4n) ? nth(3n, rem) : null),
+      nth(al_wrap((n - 1n)), rem)
+    ];
+  } else {
+    return [nth(0n, rem), null, null, nth(1n, rem), nth(2n, rem)];
+  }
+}
+
+/** Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position). */
+function xctDispOf(x) {
+  if ((x === null)) {
+    return 0n;
+  } else if (al_truthy(xctImm(x))) {
+    return xctImm(x);
+  } else {
+    return null;
+  }
+}
+
+/** Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate). */
+/** @param {XaiCfgMap} c */
+function xctDispAv(c, x) {
+  if (((x === null) || al_truthy(xctImm(x)))) {
+    return xctConst(0n);
+  } else {
+    return xctOpnd(c, x);
+  }
+}
+
+/** Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address. */
+/** @param {XaiCfgMap} c @param {string} op @returns {XaiCfgMap} */
+function xctAddrCheck(c, op, base, idx, dav) {
+  const c1 = (al_truthy(xctS(base)) ? xctViol(c, (xctWhere(c) + ": secret base address in " + op)) : c);
+  const c2 = (
+    al_truthy(xctS(idx))
+      ? xctViol(c1, (xctWhere(c) + ": secret index in " + op + " (secret table lookup)"))
+      : c1
+  );
+  if (al_truthy(xctS(dav))) {
+    return xctViol(c2, (xctWhere(c) + ": secret address offset in " + op + " (secret table lookup)"));
+  } else {
+    return c2;
+  }
+}
+
 /** Transfer and sink checks for l.load / l.loadx and their ordered variants. */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} dsts @param {readonly unknown[]} args */
 function xctEvalLoad(c, op, dsts, args) {
+  const sh = xctMemShape(op, args);
   const indexed = al_equal(op, "l.loadx");
   const ty = xctTypeOf(nth(0n, args));
-  const base = xctOpnd(c, nth(1n, args));
-  const idx = (al_truthy(indexed) ? xctOpnd(c, nth(2n, args)) : xctConst(0n));
-  const disp = (al_truthy(indexed) ? xctImm(nth(4n, args)) : xctImm(nth(2n, args)));
-  if ((!(al_truthy(xctAllP([base, idx]))))) {
+  const base = xctOpnd(c, nth(0n, sh));
+  const idx = (al_truthy(indexed) ? xctOpnd(c, nth(1n, sh)) : xctConst(0n));
+  const dav = xctDispAv(c, nth(3n, sh));
+  if ((!(al_truthy(xctAllP([base, idx, dav]))))) {
     return c;
   } else {
-    const c1 = (al_truthy(xctS(base)) ? xctViol(c, (xctWhere(c) + ": secret base address in " + op)) : c);
-    const c2 = (
-      al_truthy(xctS(idx))
-        ? xctViol(c1, (xctWhere(c) + ": secret index in " + op + " (secret table lookup)"))
-        : c1
-    );
-    const orel = xctObjrel(base, ((disp === null) ? 0n : disp), indexed, xctIdxNnP(c, nth(2n, args), idx));
+    const c2 = xctAddrCheck(c, op, base, idx, dav);
+    const orel = xctOrelW(xctObjrel(base, xctDispOf(nth(3n, sh)), indexed, xctIdxNnP(c, nth(1n, sh), idx)), (al_wrap((xctTyWidth(ty) + 7n)) >> 3n));
     const [s, fx] = xctRgReadLoop(c2, xctBaseIds(base), orel, null, true);
     const v = xctLoaded(ty, s, fx);
     return xctDefDsts(c2, dsts, (((!al_truthy(indexed)) && al_truthy(xctMetaLoadP(c2, base, orel))) ? xctWithNn(v) : v));
@@ -1439,24 +1513,21 @@ function xctIdxNnP(c, x, idx) {
 /** Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants. */
 /** @param {XaiCfgMap} c @param {string} op @param {readonly unknown[]} args */
 function xctEvalStore(c, op, args) {
+  const sh = xctMemShape(op, args);
   const indexed = al_equal(op, "l.storex");
-  const wb = al_equal(op, "l.store.wb");
-  const ty = (al_truthy(wb) ? "val" : xctTypeOf(nth(0n, args)));
-  const base = xctOpnd(c, nth((al_truthy(wb) ? 0n : 1n), args));
-  const idx = (al_truthy(indexed) ? xctOpnd(c, nth(2n, args)) : xctConst(0n));
-  const disp = (al_truthy(indexed) ? xctImm(nth(4n, args)) : (al_truthy(wb) ? xctImm(nth(1n, args)) : xctImm(nth(2n, args))));
-  const val = xctOpnd(c, (al_truthy(indexed) ? nth(5n, args) : (al_truthy(wb) ? nth(al_wrap((xavListLen(args) - 1n)), args) : nth(3n, args))));
-  if ((!(al_truthy(xctAllP([base, idx, val]))))) {
+  const ty = (al_equal(op, "l.store.wb") ? "val" : xctTypeOf(nth(0n, args)));
+  const base = xctOpnd(c, nth(0n, sh));
+  const idx = (al_truthy(indexed) ? xctOpnd(c, nth(1n, sh)) : xctConst(0n));
+  const dav = xctDispAv(c, nth(3n, sh));
+  const val = ((nth(4n, sh) === null) ? null : xctOpnd(c, nth(4n, sh)));
+  if ((nth(4n, sh) === null)) {
+    return xctViol(c, (xctWhere(c) + ": malformed " + op + " (no stored value)"));
+  } else if ((!(al_truthy(xctAllP([base, idx, dav, val]))))) {
     return c;
   } else {
-    const c1 = (al_truthy(xctS(base)) ? xctViol(c, (xctWhere(c) + ": secret base address in " + op)) : c);
-    const c2 = (
-      al_truthy(xctS(idx))
-        ? xctViol(c1, (xctWhere(c) + ": secret index in " + op + " (secret table store)"))
-        : c1
-    );
+    const c2 = xctAddrCheck(c, op, base, idx, dav);
     const fx = (al_equal(ty, "i64") ? xctFx(val) : null);
-    return xctRgWriteLoop(c2, xctBaseIds(base), xctObjrel(base, ((disp === null) ? 0n : disp), indexed, (al_truthy(indexed) ? xctIdxNnP(c, nth(2n, args), idx) : null)), xctStoreTaint(c2, val), fx);
+    return xctRgWriteLoop(c2, xctBaseIds(base), xctOrelW(xctObjrel(base, xctDispOf(nth(3n, sh)), indexed, (al_truthy(indexed) ? xctIdxNnP(c, nth(1n, sh), idx) : null)), (al_wrap((xctTyWidth(ty) + 7n)) >> 3n)), xctStoreTaint(c2, val), fx);
   }
 }
 
@@ -1502,7 +1573,7 @@ function xctEvalShift(c, op, dst, args) {
   }
 }
 
-/** Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets). */
+/** Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets). */
 /** @param {XaiCfgMap} c @param {string} op @param {string} dst @param {readonly unknown[]} args */
 function xctEvalBinop(c, op, dst, args) {
   const a = xctOpnd(c, nth(0n, args));
@@ -1521,6 +1592,8 @@ function xctEvalBinop(c, op, dst, args) {
     return xctDef(c, dst, xctOr(a, b));
   } else if (al_equal(op, "l.xor")) {
     return xctDef(c, dst, xctXor(a, b));
+  } else if ((al_equal(op, "l.rotr32") && (xctImm(nth(1n, args)) === null) && al_truthy(xctS(b)))) {
+    return xctDef(xctViol(c, (xctWhere(c) + ": secret variable shift count in " + op)), dst, xctData([a, b]));
   } else if ((al_equal(op, "l.sdiv") ||
     al_equal(op, "l.udiv") ||
     al_equal(op, "l.srem") ||
@@ -1612,7 +1685,23 @@ function xctEvalAlloc(c, op, dst, args) {
     return c;
   } else {
     const c1 = (al_truthy(xctS(sz)) ? xctViol(c, (xctWhere(c) + ": secret allocation size in " + op)) : c);
-    return xctDef(xctRgPut(c1, site, null, null, null, "obj"), dst, xctWithPo(xctMk(null, 7n, 0n, null, null, mapPut(new Map(), site, true), null), 0n));
+    if (al_equal(op, "l.alloc.fill")) {
+      return xctEvalAllocFill(c1, dst, site, args);
+    } else {
+      return xctDef(xctRgPut(c1, site, null, null, null, "obj"), dst, xctWithPo(xctMk(null, 7n, 0n, null, null, mapPut(new Map(), site, true), null), 0n));
+    }
+  }
+}
+
+/** l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v. */
+/** @param {XaiCfgMap} c @param {string} dst @param {string} site @param {readonly unknown[]} args @returns {XaiCfgMap} */
+function xctEvalAllocFill(c, dst, site, args) {
+  const hdr = xctOpnd(c, nth(1n, args));
+  const v = xctOpnd(c, nth(2n, args));
+  if ((!(al_truthy(xctAllP([hdr, v]))))) {
+    return c;
+  } else {
+    return xctDef(xctRgPut(c, site, xctS(hdr), xctStoreTaint(c, v), null, "obj"), dst, xctWithPo(xctMk(null, 7n, 0n, null, null, mapPut(new Map(), site, true), null), 0n));
   }
 }
 
@@ -2410,7 +2499,7 @@ function xctCallFn(c, name, avs0) {
   } else {
     const [c1, pf] = xctGetParsed(mapPut(mapPut(c, "nctx", mapPut(c.get("nctx"), name, al_wrap((n + 1n)))), "inprog", mapPut(c.get("inprog"), key, true)), name);
     if (stringp(pf)) {
-      return [xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), xctTop()];
+      return [mapPut(xctViol(mapPut(c1, "check", true), ("[A] unparsable AIR-L function " + pf)), "check", c1.get("check")), xctTop()];
     } else {
       const [c2, r] = xctRunFn(c1, pf, avs);
       const old = c2.get("memo").get(key);
