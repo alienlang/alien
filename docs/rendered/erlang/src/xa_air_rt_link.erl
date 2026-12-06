@@ -2160,9 +2160,6 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
         "rt_aead_chacha20_avx2",
-        "rt_ffi_bmi2_probe",
-        "rt_ffi_leb128_dec_bmi2",
-        "rt_ffi_leb128_enc_bmi2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2190,7 +2187,6 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_val_empty_str",
         "rt_user_cli_list",
         "rt_cli_call_args",
-        "rt_ffi_state_root",
         "rt_static_roots_end",
         "rt_str_empty",
         "rt_jit_symtab",
@@ -2272,11 +2268,8 @@ xa_air_rt_jit_syms_from(Lmap) ->
         "rt_mmap_tab",
         "rt_uring_tab"
     ],
-    All = xa_append_fast(
-        xa_air_rt_jit_filter_keys(maps:keys(Lmap), nil),
-        xa_append_fast(Tramps, xa_append_fast(Globals, xa_air_rt_jit_filter_keys(maps:keys(Bclo), nil)))
-    ),
-    xa_air_rt_jit_syms_dedup(All, #{}, nil).
+    All = xa_append_fast(maps:keys(Lmap), xa_append_fast(Tramps, xa_append_fast(Globals, maps:keys(Bclo)))),
+    xa_air_rt_jit_syms_dedup(xa_air_rt_jit_filter_keys(All, nil), #{}, nil).
 
 %% Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 xa_air_rt_jit_syms() ->

@@ -1,0 +1,548 @@
+;;; ============================================================================
+;;; Section 10c: AArch64 MIR Verifier Positive, Negative & Real-Dump Self-Tests
+;;; ============================================================================
+;;; Exercises the AArch64 MIR verifier (`xa_irv_a64.aln`) across synthetic
+;;; positive cases, 34 negative fault-injection cases (privileged ops, stack
+;;; alignment/balance, x29/x30 corruption, below-SP writes, callee-saved leaks,
+;;; x26/x27/x28 heap/TC invariants, Tier A & Tier B --strict-unpriv policies,
+;;; indirect br/blr, and jump-table/branch bounds), plus live compiled AArch64
+;;; dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln`
+;;; (--strict-unpriv), and `tests/alien_s_os_selftest.aln` (--strict-unpriv).
+
+;; Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
+(def- xav-a64-dump ((fname str) (insts list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fname 0 32 t insts))))
+
+;; Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata.
+(def- xav-a64-jtbl-dump ((fname str) (insts list) (jtbls list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fname 0 32 t insts jtbls))))
+
+;; Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
+(def- xav-a64-pos-cases () -> list
+  (list
+    ;; P1: frameless leaf with ALU and barrier
+    (list "a64-pos-frameless-leaf" t
+      (xav-a64-dump "xfn_a64p1"
+        '((lbl "xfn_a64p1") (add-i 0 0 8) (dmb-ish) (ret))))
+    ;; P2: framed function with callee-saved x19/x20 save/restore and pure rt_b_cons call
+    (list "a64-pos-framed-cs-call" t
+      (xav-a64-dump "xfn_a64p2"
+        '((lbl "xfn_a64p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (stp-off 20 19 29 -3) (mov-rr 19 0) (mov-rr 20 1)
+          (bl "rt_b_cons")
+          (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    ;; P3: guarded jump-table dispatch with cmp-i + bcond cs
+    (list "a64-pos-jtbl-cmp-cs" t
+      (xav-a64-jtbl-dump "xfn_a64p3"
+        '((lbl "xfn_a64p3") (cmp-i 0 2) (bcond "cs" "xjtd_p3")
+          (adr-lbl 16 "xjtbl_p3") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_p3") (movz 0 7 0) (ret)
+          (lbl "xjtd_p3") (movz 0 15 0) (ret))
+        '(("xjtbl_p3" "xjta_p3" "xjtd_p3"))))
+    ;; P4: bitmask-bounded jump-table dispatch with and-bm (0..3 into 4-slot table)
+    (list "a64-pos-jtbl-and-bm" t
+      (xav-a64-jtbl-dump "xfn_a64p4"
+        '((lbl "xfn_a64p4") (and-bm 1 0 0 1)
+          (adr-lbl 16 "xjtbl_p4") (ldr-rx 16 16 1 1) (br 16)
+          (lbl "xjta_p4") (movz 0 7 0) (ret)
+          (lbl "xjtd_p4") (movz 0 15 0) (ret))
+        '(("xjtbl_p4" "xjta_p4" "xjtd_p4" "xjtd_p4" "xjtd_p4"))))
+    ;; P5: guarded x27 nursery bump allocation (x16 = x27 + 24; cmp x16, x26; b.hi slow; mov x27, x16)
+    (list "a64-pos-heap-bump-alloc" t
+      (xav-a64-dump "xfn_a64p5"
+        '((lbl "xfn_a64p5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (add-i 16 27 24) (cmp-r 16 26) (bcond "hi" ".Lslow")
+          (mov-rr 0 27) (mov-rr 27 16) (b ".Ldone")
+          (lbl ".Lslow") (movz 0 24 0) (bl "rt_alloc")
+          (lbl ".Ldone") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    ;; P6: verified tag-4 closure indirect call blr
+    (list "a64-pos-verified-clo-blr" t
+      (xav-a64-dump "xfn_a64p6"
+        '((lbl "xfn_a64p6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lslow")
+          (mov-rr 9 0) (ldur-x 16 9 4) (blr 16) (b ".Ldone")
+          (lbl ".Lslow") (movz 0 7 0)
+          (lbl ".Ldone") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    ;; P7: pure builtin closure materialization allowed under --strict-unpriv
+    (list "a64-pos-strict-pure-clo" t
+      (xav-a64-dump "xfn_a64p7"
+        '((lbl "xfn_a64p7") (adr-lbl-add 0 "rt_clo_car" 4) (ret))))
+    ;; P8: FFI helper allowed in Tier A (tested rejected under Tier B below)
+    (list "a64-pos-tierA-ffi" nil
+      (xav-a64-dump "xfn_a64p8"
+        '((lbl "xfn_a64p8") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_ffi_read_u8") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+
+;; Negative AArch64 MIR fixtures group 1: privileged/system ops, standalone brk, x18, and unvalidated br/blr.
+(def- xav-a64-neg-priv-cases () -> list
+  (list
+    ;; N1: privileged svc syscall instruction
+    (list "a64-neg-priv-svc" nil
+      (xav-a64-dump "xfn_a64n1" '((lbl "xfn_a64n1") (movz 8 93 0) (svc 0) (ret)))
+      "forbidden privileged/system instruction: svc")
+    ;; N2: privileged hvc hypervisor call
+    (list "a64-neg-priv-hvc" nil
+      (xav-a64-dump "xfn_a64n2" '((lbl "xfn_a64n2") (hvc 0) (ret)))
+      "forbidden privileged/system instruction: hvc")
+    ;; N3: privileged smc secure monitor call
+    (list "a64-neg-priv-smc" nil
+      (xav-a64-dump "xfn_a64n3" '((lbl "xfn_a64n3") (smc 0) (ret)))
+      "forbidden privileged/system instruction: smc")
+    ;; N4: privileged msr-tpidr system register write
+    (list "a64-neg-priv-msr-tpidr" nil
+      (xav-a64-dump "xfn_a64n4" '((lbl "xfn_a64n4") (msr-tpidr 0) (ret)))
+      "forbidden privileged/system instruction: msr-tpidr")
+    ;; N5: privileged mrs-tpidr system register read
+    (list "a64-neg-priv-mrs-tpidr" nil
+      (xav-a64-dump "xfn_a64n5" '((lbl "xfn_a64n5") (mrs-tpidr 0) (ret)))
+      "forbidden privileged/system instruction: mrs-tpidr")
+    ;; N6: cache maintenance dc-cvau
+    (list "a64-neg-priv-dc-cvau" nil
+      (xav-a64-dump "xfn_a64n6" '((lbl "xfn_a64n6") (dc-cvau 0) (ret)))
+      "forbidden privileged/system instruction: dc-cvau")
+    ;; N7: standalone brk outside trap stub
+    (list "a64-neg-standalone-brk" nil
+      (xav-a64-dump "xfn_a64n7" '((lbl "xfn_a64n7") (brk 0) (ret)))
+      "forbidden standalone brk")
+    ;; N8: forbidden write to platform register x18
+    (list "a64-neg-write-x18" nil
+      (xav-a64-dump "xfn_a64n8" '((lbl "xfn_a64n8") (movz 18 1 0) (ret)))
+      "forbidden write to platform register x18")
+    ;; N9: unvalidated indirect branch br x0
+    (list "a64-neg-unvalidated-br" nil
+      (xav-a64-dump "xfn_a64n9" '((lbl "xfn_a64n9") (br 0)))
+      "unvalidated indirect branch br x0")
+    ;; N10: unvalidated indirect call blr x0
+    (list "a64-neg-unvalidated-blr" nil
+      (xav-a64-dump "xfn_a64n10"
+        '((lbl "xfn_a64n10") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (blr 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unvalidated indirect call blr x0")))
+
+;; Negative AArch64 MIR fixtures group 2: stack alignment, frame pairing, below-SP writes, x29/x30 & callee-saved.
+(def- xav-a64-neg-frame-cases () -> list
+  (list
+    ;; N11: unaligned stack pointer sp (-8)
+    (list "a64-neg-unaligned-sp" nil
+      (xav-a64-dump "xfn_a64n11"
+        '((lbl "xfn_a64n11") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (sub-i 31 31 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unaligned stack pointer sp")
+    ;; N12: direct write below stack pointer sp ([sp - 8])
+    (list "a64-neg-write-below-sp" nil
+      (xav-a64-dump "xfn_a64n12"
+        '((lbl "xfn_a64n12") (stur-x 0 31 -8) (ret)))
+      "write below stack pointer sp")
+    ;; N13: store through x29 overwriting saved x30 at [x29 + 8]
+    (list "a64-neg-x29-clobber-saved-lr" nil
+      (xav-a64-dump "xfn_a64n13"
+        '((lbl "xfn_a64n13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (stur-x 0 29 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "overwrites saved x29/x30")
+    ;; N14: store through x29 below active sp ([x29 - 32] when frame size is only 16)
+    (list "a64-neg-x29-below-sp" nil
+      (xav-a64-dump "xfn_a64n14"
+        '((lbl "xfn_a64n14") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (stur-x 0 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "write below stack pointer sp")
+    ;; N15: corrupted frame pointer x29 via movz
+    (list "a64-neg-corrupt-x29" nil
+      (xav-a64-dump "xfn_a64n15" '((lbl "xfn_a64n15") (movz 29 0 0) (ret)))
+      "corrupted frame pointer x29")
+    ;; N16: corrupted link register x30 via movz
+    (list "a64-neg-corrupt-x30" nil
+      (xav-a64-dump "xfn_a64n16" '((lbl "xfn_a64n16") (movz 30 0 0) (ret)))
+      "corrupted link register x30")
+    ;; N17: ret without epilogue ldp-post x29/x30
+    (list "a64-neg-unbalanced-ret" nil
+      (xav-a64-dump "xfn_a64n17"
+        '((lbl "xfn_a64n17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ret)))
+      "unbalanced x29/x30 frame")
+    ;; N18: call in frameless function clobbers unsaved x30
+    (list "a64-neg-call-unsaved-x30" nil
+      (xav-a64-dump "xfn_a64n18" '((lbl "xfn_a64n18") (bl "rt_b_cons") (ret)))
+      "clobbers unsaved link register x30")
+    ;; N19: callee-saved x19 clobbered without restore before ret
+    (list "a64-neg-unrestored-x19" nil
+      (xav-a64-dump "xfn_a64n19"
+        '((lbl "xfn_a64n19") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (movz 19 42 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register")))
+
+;; Negative AArch64 MIR fixtures group 3: heap/TC integrity (x26/x27/x28), Tier A/B call policy, and branches/jtbls.
+(def- xav-a64-neg-policy-cases () -> list
+  (list
+    ;; N20: modification of TC pointer x28
+    (list "a64-neg-clobber-x28" nil
+      (xav-a64-dump "xfn_a64n20" '((lbl "xfn_a64n20") (movz 28 0 0) (ret)))
+      "forbidden modification of TC register x28")
+    ;; N21: write to private TC stack-limit slot [x28 + 504]
+    (list "a64-neg-private-tc-store" nil
+      (xav-a64-dump "xfn_a64n21" '((lbl "xfn_a64n21") (str-x 0 28 504) (ret)))
+      "forbidden write to private TC slot [x28 + 504]")
+    ;; N22: modification of heap-limit register x26
+    (list "a64-neg-clobber-x26" nil
+      (xav-a64-dump "xfn_a64n22" '((lbl "xfn_a64n22") (movz 26 0 0) (ret)))
+      "forbidden modification of heap-limit register x26")
+    ;; N23: arbitrary overwrite of heap pointer x27
+    (list "a64-neg-corrupt-x27" nil
+      (xav-a64-dump "xfn_a64n23" '((lbl "xfn_a64n23") (movz 27 0 0) (ret)))
+      "corrupted heap pointer x27")
+    ;; N24: unaligned nursery bump on x27 (+3)
+    (list "a64-neg-unaligned-x27" nil
+      (xav-a64-dump "xfn_a64n24" '((lbl "xfn_a64n24") (add-i 27 27 3) (ret)))
+      "unaligned or non-positive heap pointer bump on x27")
+    ;; N25: unguarded mov x27, x16 without cmp-r x16, x26 + bcond hi
+    (list "a64-neg-unguarded-x27-mov" nil
+      (xav-a64-dump "xfn_a64n25" '((lbl "xfn_a64n25") (add-i 16 27 24) (mov-rr 27 16) (ret)))
+      "corrupted heap pointer x27")
+    ;; N26: Tier A rejects privileged PAL wrapper rt_pal_mprotect
+    (list "a64-neg-call-rt-pal" nil
+      (xav-a64-dump "xfn_a64n26"
+        '((lbl "xfn_a64n26") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_pal_mprotect") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_pal_mprotect")
+    ;; N27: Tier A rejects internal GC entrypoint rt_gc_run
+    (list "a64-neg-call-rt-gc-run" nil
+      (xav-a64-dump "xfn_a64n27"
+        '((lbl "xfn_a64n27") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_gc_run") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_gc_run")
+    ;; N28: Tier B --strict-unpriv rejects effectful rt_b_write_file
+    (list "a64-neg-strict-write-file" t
+      (xav-a64-dump "xfn_a64n28"
+        '((lbl "xfn_a64n28") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_b_write_file") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_write_file")
+    ;; N29: Tier B --strict-unpriv rejects rt_ffi_read_u8
+    (list "a64-neg-strict-ffi" t
+      (xav-a64-dump "xfn_a64n29"
+        '((lbl "xfn_a64n29") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_ffi_read_u8") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_read_u8")
+    ;; N30: Tier B --strict-unpriv rejects effectful builtin closure adr-lbl
+    (list "a64-neg-strict-clo-write" t
+      (xav-a64-dump "xfn_a64n30"
+        '((lbl "xfn_a64n30") (adr-lbl-add 0 "rt_clo_write_file" 4) (ret)))
+      "forbidden adr-lbl of effectful builtin closure under --strict-unpriv: rt_clo_write_file")
+    ;; N31: Tier B --strict-unpriv rejects cross-unit bl to unverified external xfn
+    (list "a64-neg-strict-cross-unit" t
+      (xav-a64-dump "xfn_a64n31"
+        '((lbl "xfn_a64n31") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "xfn_external_unverified") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden cross-unit call/jump under --strict-unpriv: xfn_external_unverified")
+    ;; N32: branch to undefined local label
+    (list "a64-neg-undef-local-br" nil
+      (xav-a64-dump "xfn_a64n32" '((lbl "xfn_a64n32") (b ".Lmissing_target")))
+      "branch to undefined local label: .Lmissing_target")
+    ;; N33: jump-table index bound exceeds table span (cmp-i 0 3; bcond cs into 2-slot table)
+    (list "a64-neg-jtbl-oob" nil
+      (xav-a64-jtbl-dump "xfn_a64n33"
+        '((lbl "xfn_a64n33") (cmp-i 0 3) (bcond "cs" "xjtd_n33")
+          (adr-lbl 16 "xjtbl_n33") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_n33") (movz 0 7 0) (ret)
+          (lbl "xjtd_n33") (movz 0 15 0) (ret))
+        '(("xjtbl_n33" "xjta_n33" "xjtd_n33")))
+      "exceeds table span 2")
+    ;; N34: signed bcond ge does not prove unsigned jump-table bound
+    (list "a64-neg-jtbl-signed-ge" nil
+      (xav-a64-jtbl-dump "xfn_a64n34"
+        '((lbl "xfn_a64n34") (cmp-i 0 2) (bcond "ge" "xjtd_n34")
+          (adr-lbl 16 "xjtbl_n34") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_n34") (movz 0 7 0) (ret)
+          (lbl "xjtd_n34") (movz 0 15 0) (ret))
+        '(("xjtbl_n34" "xjta_n34" "xjtd_n34")))
+      "not proven in [0, 2)")
+    ;; N35: missing jump-table metadata fails closed
+    (list "a64-neg-jtbl-nometa" nil
+      (xav-a64-dump "xfn_a64n35"
+        '((lbl "xfn_a64n35") (movz 0 0 0) (adr-lbl 16 "xjtbl_n35") (ldr-rx 16 16 0 1) (br 16)
+          (lbl "xjta_n35") (ret)))
+      "missing jump-table metadata for xjtbl_n35")
+    ;; N36: derived frame pointer copy overwriting saved x30 at [x29 + 8]
+    (list "a64-neg-fp-copy-clobber-lr" nil
+      (xav-a64-dump "xfn_a64n36"
+        '((lbl "xfn_a64n36") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (add-i 17 29 8) (str-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "overwrites saved x29/x30")
+    ;; N37: derived frame pointer copy writing below active sp
+    (list "a64-neg-fp-copy-below-sp" nil
+      (xav-a64-dump "xfn_a64n37"
+        '((lbl "xfn_a64n37") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (sub-i 17 29 512) (str-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "write below stack pointer sp")
+    ;; N38: derived TC pointer copy writing private stack-limit slot [x28 + 504]
+    (list "a64-neg-tc-copy-private-store" nil
+      (xav-a64-dump "xfn_a64n38"
+        '((lbl "xfn_a64n38") (add-i 17 28 504) (str-x 0 17 0) (ret)))
+      "forbidden write to private TC slot [x28 + 504]")
+    ;; N39: adr-str-x writing a runtime global symbol
+    (list "a64-neg-adr-str-rt-global" nil
+      (xav-a64-dump "xfn_a64n39"
+        '((lbl "xfn_a64n39") (adr-str-x 0 17 "rt_sa_main_tc") (ret)))
+      "forbidden adr-str-x to non-global/counter label: rt_sa_main_tc")))
+
+;; Negative AArch64 MIR fixtures group 4: adversarial red-team hardening (C1-C4, H1-H3, M1-M4).
+(def- xav-a64-neg-hardening-cases () -> list
+  (list
+    ;; C1a: stp-pre writeback on non-sp base x28
+    (list "a64-neg-c1-stp-pre-x28" nil
+      (xav-a64-dump "xfn_a64c1a" '((lbl "xfn_a64c1a") (stp-pre 0 1 28 8) (ret)))
+      "forbidden stp-pre writeback on non-sp base x28")
+    ;; C1b: ldp-post writeback on non-sp base x28
+    (list "a64-neg-c1-ldp-post-x28" nil
+      (xav-a64-dump "xfn_a64c1b" '((lbl "xfn_a64c1b") (ldp-post 0 1 28 2) (ret)))
+      "forbidden ldp-post writeback on non-sp base x28")
+    ;; C2a: provenance laundering of x28 via orr-r
+    (list "a64-neg-c2-launder-orr-x28" nil
+      (xav-a64-dump "xfn_a64c2a" '((lbl "xfn_a64c2a") (orr-r 0 31 28) (str-x 1 0 504) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; C2b: provenance laundering of x28 via add-r-lsl
+    (list "a64-neg-c2-launder-add-lsl-x28" nil
+      (xav-a64-dump "xfn_a64c2b" '((lbl "xfn_a64c2b") (movz 1 0 0) (add-r-lsl 0 28 1 0) (str-x 1 0 504) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; C2c: provenance laundering of x29 via csel
+    (list "a64-neg-c2-launder-csel-x29" nil
+      (xav-a64-dump "xfn_a64c2c"
+        '((lbl "xfn_a64c2c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (csel 0 29 1 "eq") (str-x 2 0 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; C2d: provenance laundering of x28 through FP register via fmov-dx
+    (list "a64-neg-c2-launder-fmov-x28" nil
+      (xav-a64-dump "xfn_a64c2d" '((lbl "xfn_a64c2d") (fmov-dx 0 28) (fmov-xd 1 0) (str-x 2 1 504) (ret)))
+      "forbidden move of TC/frame/stack pointer into FP/SIMD")
+    ;; C2e: escaping x28 into unchecked memory
+    (list "a64-neg-c2-escape-x28-mem" nil
+      (xav-a64-dump "xfn_a64c2e" '((lbl "xfn_a64c2e") (str-x 28 0 0) (ret)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; C2f: reloading TC base from [x28 + 0] to bypass TC write checks
+    (list "a64-neg-c2-tc-base-reload" nil
+      (xav-a64-dump "xfn_a64c2f" '((lbl "xfn_a64c2f") (ldr-x 0 28 0) (str-x 1 0 504) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; C3: unframed sp alias writing below sp
+    (list "a64-neg-c3-unframed-sp-alias" nil
+      (xav-a64-dump "xfn_a64c3" '((lbl "xfn_a64c3") (mov-rr 0 31) (stur-x 1 0 -16) (ret)))
+      "write below stack pointer sp")
+    ;; C4: one-sided TC pointer in edge B lost at CFG merge
+    (list "a64-neg-c4-onesided-ptr-merge" nil
+      (xav-a64-dump "xfn_a64c4"
+        '((lbl "xfn_a64c4") (cbz 1 ".Lc4_b") (movz 0 0 0) (b ".Lc4_m")
+          (lbl ".Lc4_b") (mov-rr 0 28) (lbl ".Lc4_m") (str-x 2 0 504) (ret)))
+      "store through unknown-offset frame/TC pointer x0")
+    ;; H1a: sp-relative store at [sp + 0] overwriting saved x29/x30 when sp == fp-off
+    (list "a64-neg-h1-sp-clobber-saved-fp" nil
+      (xav-a64-dump "xfn_a64h1a"
+        '((lbl "xfn_a64h1a") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (str-x 0 31 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "overwrites saved x29/x30 or caller frame")
+    ;; H1b: sp-relative store invalidating saved callee-saved x19 slot
+    (list "a64-neg-h1-sp-clobber-cs-save" nil
+      (xav-a64-dump "xfn_a64h1b"
+        '((lbl "xfn_a64h1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+          (stur-x 19 29 -16) (movz 19 99 0) (str-x 0 31 0) (ldur-x 19 29 -16)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unrestored callee-saved register")
+    ;; H2: unknown-offset TC pointer in x2 must not bypass store checks
+    (list "a64-neg-h2-unk-x2-store" nil
+      (xav-a64-dump "xfn_a64h2" '((lbl "xfn_a64h2") (orr-r 2 31 28) (str-x 0 2 0) (ret)))
+      "store through unknown-offset frame/TC pointer x2")
+    ;; H3a: mid-block ldr x29 / mov sp, x16 outside atomic 5-insn catch unwind tail
+    (list "a64-neg-h3-flag-sp-escape" nil
+      (xav-a64-dump "xfn_a64h3a"
+        '((lbl "xfn_a64h3a") (ldr-x 9 28 208) (cbz 9 ".Lh3a")
+          (ldr-x 29 9 8) (mov-rr 31 16) (ret) (lbl ".Lh3a") (ret)))
+      "corrupted frame pointer x29")
+    ;; H3b: atomic catch unwind tail without verified non-null catch-top in x9
+    (list "a64-neg-h3-fake-unwind-tail" nil
+      (xav-a64-dump "xfn_a64h3b"
+        '((lbl "xfn_a64h3b") (ldr-x 29 9 8) (ldr-x 16 9 16) (mov-rr 31 16) (ldr-x 16 9 24) (br 16)))
+      "catch unwind tail without verified non-null catch-top in x9")
+    ;; M1: unchecked x27 bump without cmp-r x26 limit proof
+    (list "a64-neg-m1-unchecked-x27-bump" nil
+      (xav-a64-dump "xfn_a64m1" '((lbl "xfn_a64m1") (add-i 27 27 16) (ret)))
+      "unchecked heap pointer bump on x27 without x26 limit proof")
+    ;; M3: PAC / BTI / cache-maintenance / timer / sys mnemonics
+    (list "a64-neg-m3-paciasp" nil (xav-a64-dump "xfn_a64m3a" '((lbl "xfn_a64m3a") (paciasp) (ret)))
+      "forbidden privileged/system instruction: paciasp")
+    (list "a64-neg-m3-autiasp" nil (xav-a64-dump "xfn_a64m3b" '((lbl "xfn_a64m3b") (autiasp) (ret)))
+      "forbidden privileged/system instruction: autiasp")
+    (list "a64-neg-m3-bti" nil (xav-a64-dump "xfn_a64m3c" '((lbl "xfn_a64m3c") (bti) (ret)))
+      "forbidden privileged/system instruction: bti")
+    (list "a64-neg-m3-retaa" nil (xav-a64-dump "xfn_a64m3d" '((lbl "xfn_a64m3d") (retaa)))
+      "forbidden privileged/system instruction: retaa")
+    (list "a64-neg-m3-braa" nil (xav-a64-dump "xfn_a64m3e" '((lbl "xfn_a64m3e") (braa 0 1)))
+      "forbidden privileged/system instruction: braa")
+    (list "a64-neg-m3-dc-zva" nil (xav-a64-dump "xfn_a64m3f" '((lbl "xfn_a64m3f") (dc-zva 0) (ret)))
+      "forbidden privileged/system instruction: dc-zva")
+    (list "a64-neg-m3-dc-civac" nil (xav-a64-dump "xfn_a64m3g" '((lbl "xfn_a64m3g") (dc-civac 0) (ret)))
+      "forbidden privileged/system instruction: dc-civac")
+    (list "a64-neg-m3-mrs-cntvct" nil (xav-a64-dump "xfn_a64m3h" '((lbl "xfn_a64m3h") (mrs-cntvct 0) (ret)))
+      "forbidden privileged/system instruction: mrs-cntvct")
+    (list "a64-neg-m3-sys" nil (xav-a64-dump "xfn_a64m3i" '((lbl "xfn_a64m3i") (sys 0 0 0 0) (ret)))
+      "forbidden privileged/system instruction: sys")
+    ;; M4: logical bitmask immediate with rd=31 writes SP on ARM64 hardware
+    (list "a64-neg-m4-and-bm-sp" nil (xav-a64-dump "xfn_a64m4" '((lbl "xfn_a64m4") (and-bm 31 0 0 3) (ret)))
+      "invalid logical bitmask operand (rd=31 writes sp)")
+    ;; Wide 32-byte stp-q-off starting at [x28+256] spills into private TC [264..288)
+    (list "a64-neg-tc-wide-stp-spill" nil
+      (xav-a64-dump "xfn_a64tw" '((lbl "xfn_a64tw") (stp-q-off 0 1 28 16) (ret)))
+      "forbidden write to private TC slot [x28 + 256]")
+    ;; Self-clobbering tag-4 and-bm dst==src must NOT validate closure pointer
+    (list "a64-neg-clo-self-clobber-and" nil
+      (xav-a64-dump "xfn_a64csc"
+        '((lbl "xfn_a64csc") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (and-bm 0 0 0 2) (cmp-i 0 4) (bcond "ne" ".Lbad")
+          (ldur-x 16 0 4) (blr 16) (lbl ".Lbad")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "unvalidated indirect call blr x16")))
+
+;; Negative AArch64 MIR fixtures group 5: Round-2 adversarial fixes (A-1..A-3, B-H1, B-H2).
+(def- xav-a64-neg-round2-cases () -> list
+  (list
+    ;; A-1: one-sided catch-record provenance merged with non-pointer must taint into unk-m
+    (list "a64-neg-a1-crec-merge-launder" nil
+      (xav-a64-dump "xfn_a64a1"
+        '((lbl "xfn_a64a1") (cbz 1 ".La1_b") (movz 17 8704 0) (add-r 2 28 17) (b ".La1_m")
+          (lbl ".La1_b") (movz 2 0 0) (lbl ".La1_m") (str-x 0 2 0) (ret)))
+      "store through unknown-offset frame/TC pointer x2")
+    ;; A-2: adr-str-x escaping TC pointer x28 into module global
+    (list "a64-neg-a2-adr-str-escape-x28" nil
+      (xav-a64-dump "xfn_a64a2" '((lbl "xfn_a64a2") (adr-str-x 28 17 "xglb_leak") (ret)))
+      "forbidden adr-str-x escaping TC/frame/stack pointer")
+    ;; A-3a: ARM64 CASAL writes Rs (nth 1), so casal-x 28 ... clobbers TC pointer x28
+    (list "a64-neg-a3-casal-clobber-x28" nil
+      (xav-a64-dump "xfn_a64a3a" '((lbl "xfn_a64a3a") (casal-x 28 0 1) (ret)))
+      "forbidden modification of TC register x28")
+    ;; A-3b: ARM64 CASAL writes Rs (nth 1), so casal-x 19 ... dirties callee-saved x19
+    (list "a64-neg-a3-casal-clobber-x19" nil
+      (xav-a64-dump "xfn_a64a3c" '((lbl "xfn_a64a3c") (casal-x 19 0 1) (ret)))
+      "unrestored callee-saved register")
+    ;; A-3c: ARM64 CASAL stores Rt (nth 2), so casal-x 0 28 ... leaks x28 into memory
+    (list "a64-neg-a3-casal-escape-x28" nil
+      (xav-a64-dump "xfn_a64a3b" '((lbl "xfn_a64a3b") (casal-x 0 28 1) (ret)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    ;; B-H1: stale hp-pre surviving an x27 bump must NOT re-lift hp-rem on a second cmp x16, x26
+    (list "a64-neg-bh1-stale-hp-pre" nil
+      (xav-a64-dump "xfn_a64bh1"
+        '((lbl "xfn_a64bh1") (add-i 16 27 2048) (cmp-r 16 26) (bcond "hi" ".Lbh1_s")
+          (add-i 27 27 2048) (cmp-r 16 26) (bcond "hi" ".Lbh1_s")
+          (add-i 27 27 2048) (ret) (lbl ".Lbh1_s") (ret)))
+      "unchecked heap pointer bump on x27 without x26 limit proof")
+    ;; B-H2: overwriting saved x9 stack spill before ldp-post invalidates catch-top provenance
+    (list "a64-neg-bh2-clobber-saved-x9" nil
+      (xav-a64-dump "xfn_a64bh2"
+        '((lbl "xfn_a64bh2") (ldr-x 9 28 208) (cbz 9 ".Lbh2_z")
+          (stp-pre 9 30 31 -2) (str-x 0 31 0) (ldp-post 9 30 31 2)
+          (ldr-x 29 9 8) (ldr-x 16 9 16) (mov-rr 31 16) (ldr-x 16 9 24) (br 16)
+          (lbl ".Lbh2_z") (ret)))
+      "catch unwind tail without verified non-null catch-top in x9")))
+
+;; Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
+(def- xav-a64-run-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
+  (if (null cases)
+    (values t cnt nil)
+    (let* ((c (car cases)) (nm (nth 0 c)) (also-b (nth 1 c)) (dump (nth 2 c)))
+      (bind (ok1 m1 _a1 _f1 _i1) (xav-a64-verify-form-rt dump rt-a)
+        (cond
+          ((null ok1) (values nil cnt (cat "A64 positive failed (Tier A): " nm " -> " m1)))
+          (also-b
+           (bind (ok2 m2 _a2 _f2 _i2) (xav-a64-verify-form-rt dump rt-b)
+             (if (null ok2)
+               (values nil cnt (cat "A64 positive failed (Tier B): " nm " -> " m2))
+               (xav-a64-run-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1)))))
+          (t (xav-a64-run-pos-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
+
+;; Run all synthetic negative AArch64 fixtures and verify every case fails with its expected substring.
+(def- xav-a64-run-neg-loop ((cases list) (rt-a list) (rt-b list) (cnt i64)) -> (values bool i64 (? str))
+  (if (null cases)
+    (values t cnt nil)
+    (let* ((c (car cases)) (nm (nth 0 c)) (strict-only (nth 1 c)) (dump (nth 2 c)) (want (nth 3 c))
+           (tbls (if strict-only rt-b rt-a)))
+      (bind (ok msg _a _f _i) (xav-a64-verify-form-rt dump tbls)
+        (cond
+          (ok (values nil cnt (cat "A64 negative unexpectedly passed: " nm)))
+          ((not (xav-str-contains-p msg want))
+           (values nil cnt (cat "A64 negative wrong reason: " nm " (want \"" want "\", got \"" msg "\")")))
+          (t (xav-a64-run-neg-loop (cdr cases) rt-a rt-b (fx+ cnt 1))))))))
+
+;; Extract the quoted Typed Alien-S module list from `(def xa-os-s-kernel-mod-src () '(...))` in `forms`.
+(def- xav-a64-find-os-s-mod (forms)
+  (cond
+    ((not (pairp forms)) nil)
+    ((let ((f (car forms)))
+       (and (pairp f) (fx>= (xav-list-len f) 4)
+            (equal (xav-air-id (nth 0 f)) "def")
+            (equal (xav-air-id (nth 1 f)) "xa-os-s-kernel-mod-src")
+            (pairp (nth 3 f)) (equal (xav-air-id (car (nth 3 f))) "quote")))
+     (nth 1 (nth 3 (car forms))))
+    (t (xav-a64-find-os-s-mod (cdr forms)))))
+
+;; Serialize a list of top-level forms into newline-separated S-expression source text.
+(def- xav-a64-forms-to-src-loop ((xs list) (acc list)) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (xav-a64-forms-to-src-loop (cdr xs) (cons "\n" (cons (format-sexp (car xs)) acc)))))
+
+;; Verify real compiled AArch64 MIR dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln`
+;; (Tier B --strict-unpriv), and `tests/alien_s_os_selftest.aln` Layer-0 kernel module (Tier B --strict-unpriv).
+(def- xav-a64-run-real-dumps ((comp str) (td str) (rt-a list) (rt-b list) verbose)
+  -> (values bool i64 i64 list (? str)) (!fs !exec !try)
+  (let* ((os-path "examples/alien_os/os_kernel.aln")
+         (s-path "tests/alien_s_os_selftest.aln")
+         (hp-path "examples/hello_pure.aln")
+         (os-bundle (xav-path-join td "a64_os_kernel_bundle.aln"))
+         (s-mod-file (xav-path-join td "a64_alien_s_os_mod.aln")))
+    (cond
+      ((not (and (xav-file-exists-p hp-path) (xav-file-exists-p os-path) (xav-file-exists-p s-path)
+                 (xav-file-exists-p "lib/exp/json_scan.aln") (xav-file-exists-p "lib/exp/json.aln")))
+       (values nil 0 0 nil "missing real AArch64 self-test source file"))
+      (t
+       (let* ((os-src (bytes-concat (list (read-file "lib/exp/json_scan.aln") "\n"
+                                          (read-file "lib/exp/json.aln") "\n"
+                                          (read-file os-path))))
+              (_w1 (write-file os-bundle os-src))
+              (s-parsed (parse-lisp (read-file s-path)))
+              (s-mod (xav-a64-find-os-s-mod s-parsed)))
+         (if (not (pairp s-mod))
+           (values nil 0 0 nil "could not extract xa-os-s-kernel-mod-src from tests/alien_s_os_selftest.aln")
+           (let ((_w2 (write-file s-mod-file (xav-a64-forms-to-src-loop s-mod nil))))
+             (bind (ok1 m1 _a1 mf1 mi1) (xav-a64-verify-lisp-rt comp hp-path td "st_a64_hp" nil rt-a)
+               (if (null ok1)
+                 (values nil 0 0 nil (cat "A64 real dump hello_pure -O1 failed: " m1))
+                 (bind (ok2 m2 _a2 mf2 mi2) (xav-a64-verify-lisp-rt comp os-bundle td "st_a64_os_o1" nil rt-b)
+                   (if (null ok2)
+                     (values nil 0 0 nil (cat "A64 real dump os_kernel -O1 (--strict-unpriv) failed: " m2))
+                     (bind (ok3 m3 _a3 mf3 mi3) (xav-a64-verify-lisp-rt comp os-bundle td "st_a64_os_o2" t rt-b)
+                       (if (null ok3)
+                         (values nil 0 0 nil (cat "A64 real dump os_kernel -O2 (--strict-unpriv) failed: " m3))
+                         (bind (ok4 m4 _a4 mf4 mi4) (xav-a64-verify-s-lisp-rt comp s-mod-file td "st_a64_s_os" rt-b)
+                           (if (null ok4)
+                             (values nil 0 0 nil (cat "A64 real dump alien_s_os_selftest (--strict-unpriv) failed: " m4))
+                             (let ((tot-f (fx+ mf1 (fx+ mf2 (fx+ mf3 mf4))))
+                                   (tot-i (fx+ mi1 (fx+ mi2 (fx+ mi3 mi4))))
+                                   (logs (if verbose
+                                           (list (cat "  [OK] A64 hello_pure -O1: fns=" (str mf1) " insts=" (str mi1))
+                                                 (cat "  [OK] A64 os_kernel -O1 (--strict-unpriv): fns=" (str mf2) " insts=" (str mi2))
+                                                 (cat "  [OK] A64 os_kernel -O2 (--strict-unpriv): fns=" (str mf3) " insts=" (str mi3))
+                                                 (cat "  [OK] A64 alien_s_os_selftest (--strict-unpriv): fns=" (str mf4) " insts=" (str mi4)))
+                                           nil)))
+                               (values t tot-f tot-i logs nil)))))))))))))))))
+
+;; Run the complete AArch64 MIR verifier self-test suite (positives + 73 negatives + real compiled dumps).
+;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
+(def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
+  (let ((rt-b (xav-make-rt-tables-opts t))
+        (negs (append (xav-a64-neg-priv-cases)
+                (append (xav-a64-neg-frame-cases)
+                  (append (xav-a64-neg-policy-cases)
+                    (append (xav-a64-neg-hardening-cases) (xav-a64-neg-round2-cases)))))))
+    (bind (okp np errp) (xav-a64-run-pos-loop (xav-a64-pos-cases) rt-a rt-b 0)
+      (if (null okp)
+        (vec nil 0 np nil errp)
+        (bind (okn nn errn) (xav-a64-run-neg-loop negs rt-a rt-b 0)
+          (if (null okn)
+            (vec nil nn np nil errn)
+            (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
+              (if (null okr)
+                (vec nil nn np logs errr)
+                (vec t nn np logs (cat "a64_fns=" (str rf) " a64_insts=" (str ri)))))))))))
