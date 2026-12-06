@@ -18,6 +18,8 @@
 ;;;     mistyped value was never repaired (ops = 0).
 ;;; (6) Round 97: db-sql-query returned +/-Inf (SELECT 1e308 + 1e308) although row writes and CHECK arithmetic reject
 ;;;     non-finite reals.
+;;; (7) Round 97: a CHECK string literal holding a backslash rendered as '...\...', which PostgreSQL with
+;;;     standard_conforming_strings off reads as an escape (\' ends no string), so render and eval now refuse it.
 
 (import result :as res)
 (import exp.db.types :as dbt)
@@ -397,7 +399,13 @@
             (chk "(!= on nil) accepts true" (ok-p (lit-exec "" "(!= on nil)" "INSERT INTO lit VALUES (1, 'x', true)")))
             (chk "string literal with a quote enforced"
                  (constraint-err-p (lit-exec "(!= owner \"a'b\")" "" "INSERT INTO lit VALUES (1, 'a''b', true)")
-                                   "CHECK constraint failed on owner"))))))
+                                   "CHECK constraint failed on owner"))
+            (chk "render refuses a string literal holding a backslash"
+                 (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "(!= owner \"a\\\\');--\")" ""))
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "backslash"))
+                   (_ nil)))
+            (chk "eval refuses a string literal holding a backslash"
+                 (constraint-err-p (lit-exec "(!= owner \"a\\\\b\")" "" "INSERT INTO lit VALUES (1, 'x', true)") "backslash"))))))
 
 ;; Table bc(id, active bool with CHECK b-chk, n i64 with CHECK n-chk) with table id 19.
 (def- bc-schema ((b-chk str) (n-chk str)) -> dbt/TableSchema

@@ -258,9 +258,11 @@
          ((eq ty 'bytes) (res/Ok "BLOB"))
          (t (res/Err (dbt/DbErrSql (cat "unsupported column type: " (str ty)))))))))
 
-  ;; Value of one CHECK AST literal: an integer inside 61 bits, a finite f64, a NUL-free UTF-8 string, or the booleans
-  ;; t and nil; Err for any other atom. render-check-sexp renders and exp.db.sql_compat evaluates exactly this set,
-  ;; so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the reverse.
+  ;; Value of one CHECK AST literal: an integer inside 61 bits, a finite f64, a UTF-8 string without NUL bytes or
+  ;; backslashes, or the booleans t and nil; Err for any other atom. render-check-sexp renders and exp.db.sql_compat
+  ;; evaluates exactly this set, so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the
+  ;; reverse. A backslash is refused because PostgreSQL with standard_conforming_strings off reads \' inside '...' as
+  ;; an escaped quote, so no single rendering of such a string is unambiguous in both dialects.
   (def check-literal ((e any)) -> (res/Result dbt/DbVal str)
     (cond
       ((null e) (res/Ok (dbt/DbBool nil)))
@@ -269,9 +271,9 @@
       ((numberp e) (res/Err "CHECK literal outside 61 bits"))
       ((f64p e) (if (dbt/db-f64-finite-p e) (res/Ok (dbt/DbReal e)) (res/Err "CHECK literal is not a finite number")))
       ((stringp e)
-       (if (and (dbt/utf8-valid-p e) (not (dbt/has-nul-byte-p e)))
+       (if (and (dbt/utf8-valid-p e) (not (dbt/has-nul-byte-p e)) (fx< (bytes-find-byte e 0 92) 0))
          (res/Ok (dbt/DbText e))
-         (res/Err "CHECK string literal holds a NUL byte or invalid UTF-8")))
+         (res/Err "CHECK string literal holds a NUL byte, a backslash or invalid UTF-8")))
       (t (res/Err "unsupported CHECK literal"))))
 
   ;; SQL text of a CHECK literal value: TRUE or FALSE, a number, or a single-quoted string with each ' doubled.
