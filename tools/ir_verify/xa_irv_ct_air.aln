@@ -204,7 +204,7 @@
                ((and (not (null (xct-so a))) (xct-known-p b)) (if sub-p (fx- (xct-so a) (xct-ko b)) (fx+ (xct-so a) (xct-ko b))))
                ((and (not sub-p) (not (null (xct-so b))) (xct-known-p a)) (fx+ (xct-so b) (xct-ko a)))
                (t nil)))
-         (rs (xct-rs-union (xct-rs a) (if sub-p nil (xct-rs b))))
+         (rs (xct-rs-union (xct-rs a) (xct-rs b)))
          (rs2 (if (and (null so) (or (not (null (xct-so a))) (not (null (xct-so b))))) (xct-rs-add-unk rs) rs)))
     (xct-with-po
       (if (and (xct-known-p a) (xct-known-p b))
@@ -216,10 +216,11 @@
 (def xct-mul (a b)
   (let* ((za (xct-tz a 0))
          (zb (xct-tz b 0))
-         (z (if (fx> (fx+ za zb) 16) 16 (fx+ za zb))))
+         (z (if (fx> (fx+ za zb) 16) 16 (fx+ za zb)))
+         (rs (xct-rs-union (xct-rs a) (xct-rs b))))
     (if (and (xct-known-p a) (xct-known-p b))
-      (xct-const (* (xct-ko a) (xct-ko b)))
-      (xct-mk (or (xct-s a) (xct-s b)) (xct-lomask z) 0 nil nil nil nil))))
+      (xct-with-rs (xct-const (* (xct-ko a) (xct-ko b))) rs nil)
+      (xct-mk (or (xct-s a) (xct-s b)) (xct-lomask z) 0 nil nil rs nil))))
 
 ;; Number of consecutive known-zero low bits of v (0..16).
 (def xct-tz ((v any) (i i64)) -> i64
@@ -232,38 +233,41 @@
 (def xct-shl-k (a (k i64))
   (cond
     ((fx<= k 0) a)
-    ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil nil nil))
+    ((fx>= k 16) (xct-mk (xct-s a) 65535 0 nil nil (xct-rs a) nil))
     (t (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535) (fxand (fxshl (xct-ko a) k) 65535)
-               nil nil nil nil))))
+               nil nil (xct-rs a) nil))))
 
 ;; Arithmetic (arith-p) or logical right shift by the constant k.
 (def xct-shr-k (a (k i64) (arith-p bool))
-  (let ((fx (or (and arith-p (fx>= k 3)) (fx>= k 4) (xct-hz a) (and arith-p (xct-fx a)))))
+  (let ((fx (or (and arith-p (fx>= k 3)) (fx>= k 4) (xct-hz a) (and arith-p (xct-fx a))))
+        (rs (xct-rs a)))
     (cond
       ((fx<= k 0) a)
-      ((and (fx>= k 16) (xct-hz a)) (xct-const 0))
-      ((fx>= k 16) (xct-mk (xct-s a) 0 0 nil fx nil nil))
+      ((and (fx>= k 16) (xct-hz a)) (xct-with-rs (xct-const 0) rs nil))
+      ((fx>= k 16) (xct-mk (xct-s a) 0 0 nil fx rs nil))
       ((xct-hz a)
-       (xct-mk (xct-s a) (fxor (fxshr (xct-kz a) k) (fxxor 65535 (fxshr 65535 k))) (fxshr (xct-ko a) k) t t nil nil))
-      ((or arith-p (not (xct-nn a))) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx nil nil))
-      (t (xct-with-nn (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx nil nil))))))
+       (xct-mk (xct-s a) (fxor (fxshr (xct-kz a) k) (fxxor 65535 (fxshr 65535 k))) (fxshr (xct-ko a) k) t t rs nil))
+      ((or arith-p (not (xct-nn a))) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))
+      (t (xct-with-nn (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))))))
 
 ;; Bitwise not.
 (def xct-not (a)
-  (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) nil nil))
+  (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) (xct-rs a) nil))
 
 ;; A data-dependent scalar result of the given operands with no known bits.
 (def xct-data ((avs list))
-  (xct-mk (xav-list-any-p (lambda (v) -> bool (not (null (xct-s v)))) avs) 0 0 nil nil nil nil))
+  (let ((rs (xav-list-fold (lambda (acc v) (xct-rs-union acc (xct-rs v))) nil avs)))
+    (xct-mk (xav-list-any-p (lambda (v) -> bool (not (null (xct-s v)))) avs) 0 0 nil nil rs nil)))
 
 ;; Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 (def xct-zext (a (w i64))
-  (cond
-    ((fx<= w 1) (xct-mk (xct-s a) (fxor (xct-kz a) 65534) (fxand (xct-ko a) 1) t t nil nil))
-    ((fx<= w 8) (xct-mk (xct-s a) (fxor (xct-kz a) 65280) (fxand (xct-ko a) 255) t t nil nil))
-    ((fx<= w 16) (xct-mk (xct-s a) (xct-kz a) (xct-ko a) t t nil nil))
-    ((fx<= w 32) (xct-with-nn (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil t nil nil)))
-    (t a)))
+  (let ((rs (xct-rs a)))
+    (cond
+      ((fx<= w 1) (xct-mk (xct-s a) (fxor (xct-kz a) 65534) (fxand (xct-ko a) 1) t t rs nil))
+      ((fx<= w 8) (xct-mk (xct-s a) (fxor (xct-kz a) 65280) (fxand (xct-ko a) 255) t t rs nil))
+      ((fx<= w 16) (xct-mk (xct-s a) (xct-kz a) (xct-ko a) t t rs nil))
+      ((fx<= w 32) (xct-with-nn (xct-mk (xct-s a) (xct-kz a) (xct-ko a) nil t rs nil)))
+      (t a))))
 
 ;; Width in bits of an AIR scalar type name (64 when unknown).
 (def xct-ty-width (ty) -> i64
