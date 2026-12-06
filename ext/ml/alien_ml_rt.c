@@ -2524,6 +2524,15 @@ static bool rt_batch_ensure_op_toks(size_t need) {
     return true;
 }
 
+/* CR3-W1: true when a successful batch TOPK_F32 stored indices into a caller tensor. The op was
+ * validated (0 <= K <= N, indices[B*K]), so it wrote exactly when B*K > 0 and the destination is
+ * a handle; an empty TOPK, or one into a batch register, mutates nothing outside the batch. */
+static bool rt_batch_topk_wrote_ext(char **toks, int ntoks) {
+    int64_t b = 0, k = 0;
+    return ntoks == 6 && toks[5][0] == 'h' && toks[5][1] == ':' && rt_parse_i64(toks[2], &b) &&
+           rt_parse_i64(toks[4], &k) && b > 0 && k > 0;
+}
+
 static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                                  char *raw, size_t raw_len, bool free_raw, bool allow_semi) {
     if (!allow_semi && (memchr(raw, '\0', raw_len) || memchr(raw, '\r', raw_len))) {
@@ -2942,10 +2951,9 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
             }
             step_ok = exec_compute_op(st, op_toks[i], op_ntoks[i], true, reg_h, (int)i,
                                       &out_h, errcode, errbuf, sizeof(errbuf));
-            /* CR3-W1: TOPK_F32 writes its indices into an existing tensor; once it ran on a
+            /* CR3-W1: TOPK_F32 writes its indices into an existing tensor; once it stored into a
              * caller handle (not a batch register) a later failure must poison the session. */
-            if (step_ok && v[0] == 'T' && strcmp(v, "TOPK_F32") == 0 && op_ntoks[i] == 6 &&
-                op_toks[i][5][0] == 'h' && op_toks[i][5][1] == ':')
+            if (step_ok && v[0] == 'T' && strcmp(v, "TOPK_F32") == 0 && rt_batch_topk_wrote_ext(op_toks[i], op_ntoks[i]))
                 mutated_external = true;
         }
 
