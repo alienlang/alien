@@ -731,6 +731,11 @@ func xaAirRtBcloTable() any {
 			[]any{"f64_vec_make", 2},
 			[]any{"bytes_ascii_upcase", 1},
 			[]any{"bytes_ascii_downcase", 1},
+			[]any{"bytes_xxh32", 4},
+			[]any{"bytes_xxh64", 4},
+			[]any{"bytes_xxh64_low", 4},
+			[]any{"strbuf_push_f64", 2},
+			[]any{"strbuf_push_f32", 2},
 		},
 		m3,
 	)

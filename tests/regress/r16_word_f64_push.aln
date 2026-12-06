@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; strbuf-push-f64! and strbuf-push-f32!: exact IEEE-754 bits (signed zero, subnormals, infinities, a NaN payload),
+;; integers (BigInts included) converted like f64-vec-set, single rounding (an integer rounds once to single precision
+;; like f32-vec-set, never through f64), the inline append with a boxed and with an unboxed (box-elided) value, a shared
+;; builder left untouched, the first-class closures and the value (a function included) and builder errors.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Append every value as f64 (inline affine append with a checked f64 box, integers on the cold path).
+(def- push64 ((xs (list any)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (push64 (cdr xs) (strbuf-push-f64! sb (car xs)))))
+
+;; Append every value rounded to single precision.
+(def- push32 ((xs (list any)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (push32 (cdr xs) (strbuf-push-f32! sb (car xs)))))
+
+;; Read back the doubles (k 8) or singles (k 4) of s.
+(def- back ((s str) (i i64) (k i64) (acc (list f64))) -> (list f64)
+  (if (fx> (fx+ i k) (len s)) (reverse acc)
+    (back s (fx+ i k) k (cons (if (fx= k 8) (bytes-f64-at s i) (bytes-f32-at s i)) acc))))
+
+;; Append x + 1.0 for every double of s: the sum stays unboxed into the inline append.
+(def- incs ((s str) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx> (fx+ i 8) (len s)) sb (incs s (fx+ i 8) (strbuf-push-f64! sb (f64+ (bytes-f64-at s i) 1.0)))))
+
+;; NaN shows as the symbol nan (NaN is never f64= to itself).
+(def- shown ((xs (list f64))) -> (list any)
+  (if (null xs) nil (cons (if (f64= (car xs) (car xs)) (car xs) 'nan) (shown (cdr xs)))))
+
+(def main () !try
+  (let* ((nan (bytes-f64-at (bytes-u64 9221120237041090561) 0))
+         (vals (list 1.5 -0.0 5.0e-324 (f64/ 1.0 0.0) (f64/ -1.0 0.0) 7 -3 100000000000000000000 3.141592653589793 nan))
+         (s (strbuf-to-str (push64 vals (strbuf-new 4))))
+         (s32 (strbuf-to-str (push32 vals (strbuf-new 4))))
+         (shared (strbuf-push-str! (strbuf-new 8) "ab"))
+         (copy (strbuf-push-f64! shared 2.0))
+         ;; 2^55 + 2^32 + 2^31 - 1 rounds once to 0x5b000001 (0x5b000002 through f64), and 2^128 - 2^103 - 1 to the
+         ;; finite FLT_MAX 0x7f7fffff (+inf through f64).
+         (n1 36028803461414911)
+         (n2 340282356779733661637539395458142568447)
+         (w (strbuf-to-str (push32 (list n1 n2 (- 0 n1)) (strbuf-new 0)))))
+    (list (len s) (shown (back s 0 8 nil)) (bytes-u64-at s 72) (len s32) (shown (back s32 0 4 nil)) (bytes-u32-at s32 36)
+          (shown (back (strbuf-to-str (incs s 0 (strbuf-new 0))) 0 8 nil))
+          (strbuf-to-str shared) (bytes-f64-at (strbuf-to-str copy) 2)
+          (bytes-f64-at (strbuf-to-str (funcall (dyn strbuf-push-f64!) (strbuf-new 1) -2.5)) 0)
+          (bytes-f32-at (strbuf-to-str (funcall (dyn strbuf-push-f32!) (strbuf-new 1) 0.1)) 0)
+          (xa-try (lambda () (strbuf-push-f64! (strbuf-new 1) (dyn "x"))))
+          (xa-try (lambda () (strbuf-push-f32! (strbuf-new 1) (dyn nil))))
+          (xa-try (lambda () (strbuf-push-f64! (dyn 5) 1.0)))
+          (list (bytes-u32-at w 0) (bytes-u32-at w 4) (bytes-u32-at w 8))
+          (bytes-u32-at (strbuf-to-str (strbuf-push-f32! shared (dyn n2))) 2)
+          (f64= (bytes-f32-at w 0) (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 (dyn n1)) 0))
+          (xa-try (lambda () (strbuf-push-f64! (strbuf-new 1) (dyn back))))
+          (xa-try (lambda () (strbuf-push-f32! (strbuf-new 1) (dyn back)))))))

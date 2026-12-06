@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 31 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_bytes_routines/0]).
 
@@ -5939,6 +5939,419 @@ xa_air_rt_w1d_f32_gather() ->
         ]
     ).
 
+%% Float appends: the 8 little-endian IEEE-754 bytes of a number as f64, or the 4 of its single rounding, appended
+%% with strbuf-push-byte! ownership semantics (the shared form copies the builder, the rt_fbip_ form extends a
+%% writable unique builder in place).
+% local
+xa_air_rt_w1d_bytes_pushf() ->
+    [
+        [
+            routine,
+            "rt_w1d_strbuf_push_raw",
+            [[sb, val], [v, i64], [k, i64], [unique, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let-mv',
+                [[out, val], [n, i64]],
+                [call, "rt_w1d_strbuf_reserve", sb, k, unique],
+                [tailcall, "rt_w1d_strbuf_word_commit", out, v, k, n]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_strbuf_push_raw_fbip",
+            [[sb, val], [v, i64], [k, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', sb]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', ws, 7], 5], ['==', ['tc-load', sandbox], 2]],
+                    [tailcall, "rt_w1d_strbuf_push_raw", sb, v, k, 1]
+                ],
+                [
+                    'let',
+                    [[p, ptr, ['i64->ptr', ws]]],
+                    [
+                        'if',
+                        ['!=', ['and', [load, i64, p, -5], 248], 208],
+                        [tailcall, "rt_w1d_strbuf_push_raw", sb, v, k, 1]
+                    ],
+                    [
+                        'let',
+                        [[n, i64, [load, i64, p, 3]]],
+                        [
+                            'if',
+                            ['or', ['u>', ['+', n, k], [load, i64, p, 11]], ['==', [call, "rt_w1d_strbuf_writable", sb], 0]],
+                            [tailcall, "rt_w1d_strbuf_push_raw", sb, v, k, 1]
+                        ],
+                        [tailcall, "rt_w1d_strbuf_word_commit", sb, v, k, n]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_f64",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_raw", sb, ['f64->bits', [call, "rt_w1d_val_to_f64", x]], 8, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_f64",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_raw_fbip", sb, ['f64->bits', [call, "rt_w1d_val_to_f64", x]], 8]
+        ],
+        [
+            routine,
+            "rt_w1d_f32_push_bits",
+            [[x, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[tg, i64, ['and', ['val->i64', x], 7]]],
+                [
+                    'if',
+                    ['or', ['==', tg, 0], ['==', tg, 6]],
+                    [ret, [zext, i64, [call, "rt_w1d_val_to_f32_bits", x]]]
+                ],
+                [ret, [zext, i64, ['f32->bits', ['f64->f32', [call, "rt_w1d_val_to_f64", x]]]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_strbuf_push_f32",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_raw", sb, [call, "rt_w1d_f32_push_bits", x], 4, 0]
+        ],
+        [
+            routine,
+            "rt_fbip_strbuf_push_f32",
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_strbuf_push_raw_fbip", sb, [call, "rt_w1d_f32_push_bits", x], 4]
+        ]
+    ].
+
+%% XXH32 and XXH64 of a checked string range: the shared entry checks and the XXH32 stripe loop over untagged
+%% 32-bit words (no tagging or allocation inside the loop, the same code on every target).
+% local
+xa_air_rt_w1d_bytes_xxh32() ->
+    [
+        [
+            routine,
+            "rt_w1d_xxh_entry",
+            [[s, val], [start, val], ['end', val], [seed, val], [mode, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [ws, i64, ['val->i64', s]],
+                    [ta, i64, ['and', ['val->i64', start], 7]],
+                    [tb, i64, ['and', ['val->i64', 'end'], 7]],
+                    [tk, i64, ['and', ['val->i64', seed], 7]]
+                ],
+                ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['or', ['and', ['!=', ta, 0], ['!=', ta, 6]], ['and', ['!=', tb, 0], ['!=', tb, 6]]],
+                        ['and', ['!=', tk, 0], ['!=', tk, 6]]
+                    ],
+                    [tailcall, "rt_w1d_err_not_num_val"]
+                ],
+                ['if', ['!=', ['or', ta, tb], 0], [tailcall, "rt_prim_oob_val"]],
+                [
+                    'let',
+                    [[lo, i64, [sar, ['val->i64', start], 3]], [hi, i64, [sar, ['val->i64', 'end'], 3]]],
+                    [
+                        'if',
+                        ['or', ['or', ['<', lo, 0], ['<', hi, lo]], ['>', hi, [load, i64, ['i64->ptr', ws], 6]]],
+                        [tailcall, "rt_prim_oob_val"]
+                    ],
+                    [
+                        'let',
+                        [[k, i64, ['if', ['==', tk, 0], [sar, ['val->i64', seed], 3], [call, "rt_w1d_val_to_low_u64", seed]]]],
+                        [
+                            'if',
+                            ['==', ['tc-load', sandbox], 2],
+                            ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['-', hi, lo], 6]]]
+                        ],
+                        [
+                            'let',
+                            [[p, ptr, ['i64->ptr', ['+', ['val->i64', s], ['+', lo, 14]]]]],
+                            [
+                                'if',
+                                ['==', mode, 0],
+                                [ret, ['fix-word', [shl, [call, "rt_w1d_xxh32_core", p, ['-', hi, lo], ['and', k, 4294967295]], 3]]]
+                            ],
+                            [
+                                'let',
+                                [
+                                    [
+                                        h,
+                                        i64,
+                                        [call, "rt_w1d_xxh64_core", p, ['-', hi, lo], k, -7046029288634856825, -4417276706812531889]
+                                    ]
+                                ],
+                                ['if', ['==', mode, 2], [ret, ['fix-word', [shl, ['and', h, 4294967295], 3]]]],
+                                [tailcall, "rt_w1d_u64_to_val", h]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_bytes_xxh32",
+            [[s, val], [start, val], ['end', val], [seed, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_xxh_entry", s, start, 'end', seed, 0]
+        ],
+        [
+            routine,
+            "rt_b_bytes_xxh64",
+            [[s, val], [start, val], ['end', val], [seed, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_xxh_entry", s, start, 'end', seed, 1]
+        ],
+        [
+            routine,
+            "rt_b_bytes_xxh64_low",
+            [[s, val], [start, val], ['end', val], [seed, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_xxh_entry", s, start, 'end', seed, 2]
+        ],
+        [
+            routine,
+            "rt_w1d_xxh32_core",
+            [[p, ptr], [n, i64], [k, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[h, i64, ['+', k, 374761393]], [q, ptr, p], [m, i64, n]],
+                [
+                    'if',
+                    ['>=', n, 16],
+                    [
+                        'let',
+                        [
+                            [v1, i64, ['+', k, 606290984]],
+                            [v2, i64, ['+', k, 2246822519]],
+                            [v3, i64, k],
+                            [v4, i64, ['+', k, 1640531535]],
+                            [c, i64, [shr, n, 4]]
+                        ],
+                        [
+                            while,
+                            ['>', c, 0],
+                            [
+                                'set!',
+                                v1,
+                                ['*', [rotr32, ['+', v1, ['*', [zext, i64, [load, i32, q, 0]], -2048144777]], 19], -1640531535]
+                            ],
+                            [
+                                'set!',
+                                v2,
+                                ['*', [rotr32, ['+', v2, ['*', [zext, i64, [load, i32, q, 4]], -2048144777]], 19], -1640531535]
+                            ],
+                            [
+                                'set!',
+                                v3,
+                                ['*', [rotr32, ['+', v3, ['*', [zext, i64, [load, i32, q, 8]], -2048144777]], 19], -1640531535]
+                            ],
+                            [
+                                'set!',
+                                v4,
+                                ['*', [rotr32, ['+', v4, ['*', [zext, i64, [load, i32, q, 12]], -2048144777]], 19], -1640531535]
+                            ],
+                            ['set!', q, ['ptr+', q, 16]],
+                            ['set!', c, ['-', c, 1]]
+                        ],
+                        [
+                            'set!',
+                            h,
+                            ['+', ['+', [rotr32, v1, 31], [rotr32, v2, 25]], ['+', [rotr32, v3, 20], [rotr32, v4, 14]]]
+                        ],
+                        ['set!', m, ['and', n, 15]]
+                    ]
+                ],
+                ['set!', h, ['+', h, n]],
+                [
+                    while,
+                    ['>=', m, 4],
+                    [
+                        'set!',
+                        h,
+                        ['*', [rotr32, ['+', h, ['*', [zext, i64, [load, i32, q, 0]], -1028477379]], 15], 668265263]
+                    ],
+                    ['set!', q, ['ptr+', q, 4]],
+                    ['set!', m, ['-', m, 4]]
+                ],
+                [
+                    while,
+                    ['>', m, 0],
+                    [
+                        'set!',
+                        h,
+                        ['*', [rotr32, ['+', h, ['*', [zext, i64, [load, i8, q, 0]], 374761393]], 21], -1640531535]
+                    ],
+                    ['set!', q, ['ptr+', q, 1]],
+                    ['set!', m, ['-', m, 1]]
+                ],
+                ['set!', h, ['and', h, 4294967295]],
+                ['set!', h, ['and', ['*', ['xor', h, [shr, h, 15]], -2048144777], 4294967295]],
+                ['set!', h, ['and', ['*', ['xor', h, [shr, h, 13]], -1028477379], 4294967295]],
+                [ret, ['xor', h, [shr, h, 16]]]
+            ]
+        ]
+    ].
+
+%% XXH64 stripe loop over untagged 64-bit words (wrapping multiplies and rotates, no allocation or call).
+% local
+xa_air_rt_w1d_bytes_xxh64() ->
+    [
+        [
+            routine,
+            "rt_w1d_xxh64_core",
+            [[p, ptr], [n, i64], [k, i64], [p1, i64], [p2, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[h, i64, ['+', k, 2870177450012600261]], [q, ptr, p], [m, i64, n]],
+                [
+                    'if',
+                    ['>=', n, 32],
+                    [
+                        'let',
+                        [
+                            [v1, i64, ['+', ['+', k, p1], p2]],
+                            [v2, i64, ['+', k, p2]],
+                            [v3, i64, k],
+                            [v4, i64, ['-', k, p1]],
+                            [c, i64, [shr, n, 5]]
+                        ],
+                        [
+                            while,
+                            ['>', c, 0],
+                            ['set!', v1, ['+', v1, ['*', [load, i64, q, 0], p2]]],
+                            ['let', [[true, i64, [shr, v1, 33]]], ['set!', v1, ['*', ['or', [shl, v1, 31], true], p1]]],
+                            ['set!', v2, ['+', v2, ['*', [load, i64, q, 8], p2]]],
+                            ['let', [[true, i64, [shr, v2, 33]]], ['set!', v2, ['*', ['or', [shl, v2, 31], true], p1]]],
+                            ['set!', v3, ['+', v3, ['*', [load, i64, q, 16], p2]]],
+                            ['let', [[true, i64, [shr, v3, 33]]], ['set!', v3, ['*', ['or', [shl, v3, 31], true], p1]]],
+                            ['set!', v4, ['+', v4, ['*', [load, i64, q, 24], p2]]],
+                            ['let', [[true, i64, [shr, v4, 33]]], ['set!', v4, ['*', ['or', [shl, v4, 31], true], p1]]],
+                            ['set!', q, ['ptr+', q, 32]],
+                            ['set!', c, ['-', c, 1]]
+                        ],
+                        [
+                            'set!',
+                            h,
+                            [
+                                '+',
+                                ['+', ['or', [shl, v1, 1], [shr, v1, 63]], ['or', [shl, v2, 7], [shr, v2, 57]]],
+                                ['+', ['or', [shl, v3, 12], [shr, v3, 52]], ['or', [shl, v4, 18], [shr, v4, 46]]]
+                            ]
+                        ],
+                        ['set!', v1, ['*', v1, p2]],
+                        [
+                            'set!',
+                            h,
+                            ['+', ['*', ['xor', h, ['*', ['or', [shl, v1, 31], [shr, v1, 33]], p1]], p1], -8796714831421723037]
+                        ],
+                        ['set!', v2, ['*', v2, p2]],
+                        [
+                            'set!',
+                            h,
+                            ['+', ['*', ['xor', h, ['*', ['or', [shl, v2, 31], [shr, v2, 33]], p1]], p1], -8796714831421723037]
+                        ],
+                        ['set!', v3, ['*', v3, p2]],
+                        [
+                            'set!',
+                            h,
+                            ['+', ['*', ['xor', h, ['*', ['or', [shl, v3, 31], [shr, v3, 33]], p1]], p1], -8796714831421723037]
+                        ],
+                        ['set!', v4, ['*', v4, p2]],
+                        [
+                            'set!',
+                            h,
+                            ['+', ['*', ['xor', h, ['*', ['or', [shl, v4, 31], [shr, v4, 33]], p1]], p1], -8796714831421723037]
+                        ],
+                        ['set!', m, ['and', n, 31]]
+                    ]
+                ],
+                ['set!', h, ['+', h, n]],
+                [
+                    while,
+                    ['>=', m, 8],
+                    [
+                        'let',
+                        [[w, i64, ['*', [load, i64, q, 0], p2]]],
+                        ['set!', h, ['xor', h, ['*', ['or', [shl, w, 31], [shr, w, 33]], p1]]],
+                        ['set!', h, ['+', ['*', ['or', [shl, h, 27], [shr, h, 37]], p1], -8796714831421723037]]
+                    ],
+                    ['set!', q, ['ptr+', q, 8]],
+                    ['set!', m, ['-', m, 8]]
+                ],
+                [
+                    'if',
+                    ['>=', m, 4],
+                    [
+                        progn,
+                        ['set!', h, ['xor', h, ['*', [zext, i64, [load, i32, q, 0]], p1]]],
+                        ['set!', h, ['+', ['*', ['or', [shl, h, 23], [shr, h, 41]], p2], 1609587929392839161]],
+                        ['set!', q, ['ptr+', q, 4]],
+                        ['set!', m, ['-', m, 4]]
+                    ]
+                ],
+                [
+                    while,
+                    ['>', m, 0],
+                    ['set!', h, ['xor', h, ['*', [zext, i64, [load, i8, q, 0]], 2870177450012600261]]],
+                    ['set!', h, ['*', ['or', [shl, h, 11], [shr, h, 53]], p1]],
+                    ['set!', q, ['ptr+', q, 1]],
+                    ['set!', m, ['-', m, 1]]
+                ],
+                ['set!', h, ['*', ['xor', h, [shr, h, 33]], p2]],
+                ['set!', h, ['*', ['xor', h, [shr, h, 29]], 1609587929392839161]],
+                [ret, ['xor', h, [shr, h, 32]]]
+            ]
+        ]
+    ].
+
 %% Returns Wave 1 Data raw byte-buffer routines for little-endian integer packing/patching,
 %% word-at-a-time byte scanning, whitespace/atom skipping, and binary file output.
 xa_air_rt_w1d_bytes_routines() ->
@@ -5948,6 +6361,9 @@ xa_air_rt_w1d_bytes_routines() ->
             xa_air_rt_w1d_bytes_part_02(),
             xa_air_rt_w1d_bytes_word(),
             xa_air_rt_w1d_bytes_word2(),
+            xa_air_rt_w1d_bytes_xxh32(),
+            xa_air_rt_w1d_bytes_xxh64(),
+            xa_air_rt_w1d_bytes_pushf(),
             xa_air_rt_w1d_bytes_part_03(),
             xa_air_rt_w1d_bytes_part_04(),
             xa_air_rt_w1d_bytes_part_05(),

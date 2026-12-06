@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 182 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3003,6 +3003,12 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_strbuf_push_u64" | "rt_fbip_strbuf_push_u64" => {
             cons(2, strbuf_push_u64_bang)
         }
+        "rt_b_strbuf_push_f64" | "rt_fbip_strbuf_push_f64" => {
+            cons(2, strbuf_push_f64_bang)
+        }
+        "rt_b_strbuf_push_f32" | "rt_fbip_strbuf_push_f32" => {
+            cons(2, strbuf_push_f32_bang)
+        }
         "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear" => {
             cons(1, strbuf_clear_bang)
         }
@@ -3162,12 +3168,8 @@ pub fn xaire_packed_apply(rname: String, f: Val, args: XaaeAnyList, astk: XaaeAr
                 (msg.len() >= 24) &&
                 ((&msg[0..24] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "Vector size out of range"))) { "bounds" } else { (if (msg == "Expected pair") { "pair" } else { "type" }) });
         let strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), || string_eq_at(rname, 0, "rt_fbip_strbuf_"));
-        let prefix = "strbuf: expected builder, got ";
-        let virtual_type = if (al_truthy(&(strbuf_op)) && stringp(msg) && al_truthy(&(string_eq_at(msg, 0, prefix)))) {
-            xaire_virtual_type_name(head(args), mem)
-        } else {
-            None
-        };
+        let prefix = (if (!(al_truthy(&(strbuf_op)) && stringp(msg))) { None } else { (if al_truthy(&(string_eq_at(msg, 0, "strbuf: expected builder, got "))) { "strbuf: expected builder, got " } else { (if (al_truthy(&(string_eq_at(msg, 0, "expected an f64 value, got "))) && pairp(tail(args))) { "expected an f64 value, got " } else { (if al_truthy(&(else_)) { None } else { None }) }) }) });
+        let virtual_type = (if prefix.is_none() { None } else { (if al_truthy(&(string_eq_at(prefix, 0, "strbuf"))) { xaire_virtual_type_name(head(args), mem) } else { (if al_truthy(&(else_)) { xaire_virtual_type_name(head(tail(args)), mem) } else { None }) }) });
         (None, vec![
             sym("trap"),
             kind,
@@ -3282,9 +3284,59 @@ pub fn xaire_byte_op(key: String) -> Val {
         "bytes-write-file" | "rt_b_bytes_write_file" => {
             vec!["rt_b_bytes_write_file", 3, sym("write")]
         }
+        "bytes-xxh32" | "rt_b_bytes_xxh32" => {
+            vec!["rt_b_bytes_xxh32", 4, sym("xxh32")]
+        }
+        "bytes-xxh64" | "rt_b_bytes_xxh64" => {
+            vec!["rt_b_bytes_xxh64", 4, sym("xxh64")]
+        }
+        "bytes-xxh64-low" | "rt_b_bytes_xxh64_low" => {
+            vec!["rt_b_bytes_xxh64_low", 4, sym("xxh64-low")]
+        }
         _ => {
             None
         }
+    }
+}
+
+/// Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+/// integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+/// XXH64 is arena-wrapped like every interpreted allocation.
+pub fn xaire_byte_xxh(op: Symbol, args: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack, mem: XaaeMemMap) -> Val {
+    let (ok_s, s) = xaire_deref_mem(nth(0, args), dgen, mem);
+    let (ok_a, a) = xaire_deref_mem(nth(1, args), dgen, mem);
+    let (ok_b, b) = xaire_deref_mem(nth(2, args), dgen, mem);
+    let (ok_k, k) = xaire_deref_mem(nth(3, args), dgen, mem);
+    if ok_s.is_none() {
+        (None, s)
+    } else if ok_a.is_none() {
+        (None, a)
+    } else if ok_b.is_none() {
+        (None, b)
+    } else if ok_k.is_none() {
+        (None, k)
+    } else if (!stringp(s)) {
+        (None, vec![sym("trap"), "type", "Expected string"])
+    } else if (!(al_truthy(&(integerp(a))) && al_truthy(&(integerp(b))) && al_truthy(&(integerp(k))))) {
+        (None, vec![sym("trap"), "type", "Expected integer"])
+    } else if ((!al_truthy(&(fixnump(a)))) ||
+        (!al_truthy(&(fixnump(b)))) ||
+        (a < 0) ||
+        (b < a) ||
+        (b > s.len())) {
+        (None, vec![sym("trap"), "bounds", "Index out of bounds"])
+    } else {
+        let h = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("xxh32") {
+                bytes_xxh32(s, a, b, k)
+            } else if __xar_case_k == sym("xxh64") {
+                bytes_xxh64(s, a, b, k)
+            } else {
+                bytes_xxh64_low(s, a, b, k)
+            }
+        };
+        (true, vec![(if al_truthy(&(fixnump(h))) { h } else { xaire_wrap_arena(h, astk) })])
     }
 }
 
@@ -3413,6 +3465,8 @@ pub fn xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState) -
         } else {
             (true, vec![xaire_wrap_arena(text, astk)])
         }
+    } else if (al_eq(op, sym("xxh32")) || al_eq(op, sym("xxh64")) || al_eq(op, sym("xxh64-low"))) {
+        xaire_byte_xxh(op, args, dgen, astk, mem)
     } else if al_eq(op, sym("find-in")) {
         let (ok_byte, n) = xaire_deref_mem(nth(3, args), dgen, mem);
         if ok_byte.is_none() {

@@ -517,8 +517,8 @@ function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
 }
 
 /**
- * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
- * `'bin`) that can read `f64-unbox-map` directly.
+ * Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, `'f64-set`,
+ * `'f64-push` (an inline float append) or `'bin`) that can read `f64-unbox-map` directly.
  */
 function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
   if ((al_equal(op, "h.f64.unbox") &&
@@ -555,6 +555,8 @@ function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
       al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
       al_equal(xaAirVOpType(nth(3n, args), valtbl), "val"))) {
       return sym("f64-set");
+    } else if (al_truthy(xaAirH2lWordPushfP(cname, args, valtbl, nth(0n, head(dsts))))) {
+      return sym("f64-push");
     } else if ((((!(xaAirH2lF64BinLop(cname) === null)) || (!(xaAirH2lF64CmpPred(cname) === null))) &&
       (xaListLen(args) === 3n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
@@ -743,10 +745,13 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
     const nmb = (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-set")) ? (() => {
       const mb1 = xaAirH2lMarkVarsStk([nth(1n, origArgs), nth(2n, origArgs)], subst, mustBox);
       return xaAirH2lMarkF64Arg(nth(3n, args), nth(3n, origArgs), b, null, null, null, defBlk, kmap, pbox, mb1);
+    })() : (al_eq(ckind, sym("f64-push")) ? (() => {
+      const mb1 = xaAirH2lMarkVarsStk([nth(1n, origArgs)], subst, mustBox);
+      return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, null, null, null, defBlk, kmap, pbox, mb1);
     })() : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
       return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mb1);
-    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox))))));
+    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox)))))));
     return xaAirH2lScanF64UsesInsts(insts, al_wrap((i + 1n)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb);
   }
 }

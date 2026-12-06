@@ -629,7 +629,12 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_f64be_at", 2],
         vec!["f64_vec_make", 2],
         vec!["bytes_ascii_upcase", 1],
-        vec!["bytes_ascii_downcase", 1]
+        vec!["bytes_ascii_downcase", 1],
+        vec!["bytes_xxh32", 4],
+        vec!["bytes_xxh64", 4],
+        vec!["bytes_xxh64_low", 4],
+        vec!["strbuf_push_f64", 2],
+        vec!["strbuf_push_f32", 2]
     ], m3);
     m4
 }

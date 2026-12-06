@@ -1051,7 +1051,8 @@ pub fn xal_builtin_arity_problem(hd: Val, args: Val) -> Val {
 }
 
 /// Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-/// bytes; the word and float loads, strbuf integer appends, ASCII case maps and fxmulhi have no AVal definition yet).
+/// bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
+/// AVal definition yet).
 // local
 fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
     if al_eq(op, sym("bytes-find-non-ascii")) {
@@ -1065,7 +1066,7 @@ fn xal_unmodeled_bytes_p(op: Symbol) -> bool {
             } else {
                 {
                     let __xar_case_k = op;
-                    if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("bytes-f64-at") || __xar_case_k == sym("bytes-f32-at") || __xar_case_k == sym("bytes-f64be-at") || __xar_case_k == sym("bytes-ascii-upcase") || __xar_case_k == sym("bytes-ascii-downcase") {
+                    if __xar_case_k == sym("bytes-u16-at") || __xar_case_k == sym("bytes-u56-at") || __xar_case_k == sym("bytes-u16be-at") || __xar_case_k == sym("bytes-u32be-at") || __xar_case_k == sym("fxmulhi") || __xar_case_k == sym("strbuf-push-u16!") || __xar_case_k == sym("strbuf-push-u32!") || __xar_case_k == sym("strbuf-push-u56!") || __xar_case_k == sym("strbuf-push-u64!") || __xar_case_k == sym("bytes-f64-at") || __xar_case_k == sym("bytes-f32-at") || __xar_case_k == sym("bytes-f64be-at") || __xar_case_k == sym("bytes-ascii-upcase") || __xar_case_k == sym("bytes-ascii-downcase") || __xar_case_k == sym("bytes-xxh32") || __xar_case_k == sym("bytes-xxh64") || __xar_case_k == sym("bytes-xxh64-low") || __xar_case_k == sym("strbuf-push-f64!") || __xar_case_k == sym("strbuf-push-f32!") {
                         true
                     } else {
                         None

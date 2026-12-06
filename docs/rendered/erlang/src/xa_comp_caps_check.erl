@@ -2265,7 +2265,9 @@ xa_uq_cont3(Kind, Fr, Val, Dead, Uid, Rem, State) ->
     end.
 
 %% Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
-%% `*-set`/`put` ownership transfers.
+%% `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
+%% place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
+%% own fallback too) always returns a freshly allocated vector, an empty one included.
 xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
     case (Kind =:= 'upd-sym-axpy') of
         true -> Targ = al_nth(1, Fr),
@@ -2291,10 +2293,12 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
             end,
             C1 = xa_uq_sym_readable_ent(al_str(Targ_1), nil, Env_1, al_cdr(Cs)),
             case ((is_list(C1) andalso C1 =/= []) andalso (al_car(C1) =:= uvar)) of
-                true ->
-                    Cu = xa_uq_consume_any(C1, Env_1, al_cdr(Cs), al_nth(3, State)),
-                    xa_uq_cont([ufresh, xa_uq_upd_result_base(Hn, al_nth(1, C1))], al_cdr(Cu), Uid, Rem, State);
-                false -> xa_uq_cont(shared, al_cdr(Cs), Uid, Rem, State)
+                true -> Cu = xa_uq_consume_any(C1, Env_1, al_cdr(Cs), al_nth(3, State)),
+                xa_uq_cont([ufresh, xa_uq_upd_result_base(Hn, al_nth(1, C1))], al_cdr(Cu), Uid, Rem, State);
+                false -> case (Hn =:= "f64-vec-axpy") of
+                    true -> xa_uq_cont([ufresh, "f64-vec"], al_cdr(Cs), Uid, Rem, State);
+                    false -> xa_uq_cont(shared, al_cdr(Cs), Uid, Rem, State)
+                end
             end;
             false -> case (Kind =:= 'upd-cmpd-axpy') of
                 true -> A1_1 = al_nth(1, Fr),
@@ -2329,24 +2333,13 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                         State
                     );
                     false -> case (Kind =:= 'upd-cmpd-axpy3') of
-                        true -> Env_4 = al_nth(1, Fr),
-                        C_3 = xa_uq_consume_any(Val, Env_4, Dead, al_nth(3, State)),
-                        Wasu = (al_pairp(al_car(C_3)) andalso (al_car(al_car(C_3)) =:= ufresh)),
-                        xa_uq_cont(
-                            case al_truthy(Wasu) of
-                                true -> [ufresh, "f64-vec"];
-                                false -> shared
-                            end,
-                            al_cdr(C_3),
-                            Uid,
-                            Rem,
-                            State
-                        );
+                        true -> C_3 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
+                        xa_uq_cont([ufresh, "f64-vec"], al_cdr(C_3), Uid, Rem, State);
                         false -> case (Kind =:= 'upd-cmpd-target') of
                             true -> Hn_1 = al_nth(1, Fr),
                             Rest = al_nth(2, Fr),
-                            Env_5 = al_nth(3, Fr),
-                            C_4 = xa_uq_consume_any(Val, Env_5, Dead, al_nth(3, State)),
+                            Env_4 = al_nth(3, Fr),
+                            C_4 = xa_uq_consume_any(Val, Env_4, Dead, al_nth(3, State)),
                             V0 = al_car(C_4),
                             Resbase = case ((is_list(V0) andalso V0 =/= []) andalso (al_car(V0) =:= ufresh)) of
                                 true -> xa_uq_upd_result_base(Hn_1, al_nth(1, V0));
@@ -2357,7 +2350,7 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                                 0,
                                 nil,
                                 nil,
-                                Env_5,
+                                Env_4,
                                 al_cdr(C_4),
                                 Uid,
                                 al_cons(['upd-cmpd-done', Resbase], Rem),
