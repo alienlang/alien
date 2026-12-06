@@ -720,7 +720,7 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_bytes_skip_ws") ||
       al_equal(rtn, "rt_b_bytes_scan_atom") ||
       al_equal(rtn, "rt_b_bytes_find_byte") ||
-      al_equal(rtn, "rt_b_bytes_u32_at") ||
+      al_truthy(xaWordRtFixP(rtn)) ||
       al_equal(rtn, "rt_b_bytes_find_byte_in") ||
       al_equal(rtn, "rt_b_bytes_find_json_special") ||
       al_equal(rtn, "rt_b_bytes_skip_json_ws") ||

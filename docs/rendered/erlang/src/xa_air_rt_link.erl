@@ -536,7 +536,21 @@ xa_air_rt_bclo_table() ->
         ],
         M2
     ),
-    M3.
+    M4 = xa_air_rt_bclo_add_specs(
+        [
+            ["bytes_u16_at", 2],
+            ["bytes_u56_at", 2],
+            ["bytes_u16be_at", 2],
+            ["bytes_u32be_at", 2],
+            ["fxmulhi", 2],
+            ["strbuf_push_u16", 2],
+            ["strbuf_push_u32", 2],
+            ["strbuf_push_u56", 2],
+            ["strbuf_push_u64", 2]
+        ],
+        M3
+    ),
+    M4.
 
 %% Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
 xa_air_rt_new_bclo_p(Lbl, Tbl, Seen) ->

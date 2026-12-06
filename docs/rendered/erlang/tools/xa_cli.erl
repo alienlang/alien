@@ -124,6 +124,7 @@ xac_compiler_modules() ->
         "xa_comp_refine.aln",
         "xa_comp_mod.aln",
         "xa_comp_modscope.aln",
+        "xa_comp_word.aln",
         "xa_dwarf_cfi.aln",
         "xa_dwarf.aln",
         "xa_dwarf_obj.aln",

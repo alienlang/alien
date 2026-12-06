@@ -568,7 +568,18 @@ def xa_air_rt_bclo_table():
         ["uring_batch_pwrite_sync", 4],
         ["uring_batch_pread_u8", 3]
     ], m2)
-    return m3
+    m4 = xa_air_rt_bclo_add_specs([
+        ["bytes_u16_at", 2],
+        ["bytes_u56_at", 2],
+        ["bytes_u16be_at", 2],
+        ["bytes_u32be_at", 2],
+        ["fxmulhi", 2],
+        ["strbuf_push_u16", 2],
+        ["strbuf_push_u32", 2],
+        ["strbuf_push_u56", 2],
+        ["strbuf_push_u64", 2]
+    ], m3)
+    return m4
 
 # Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
 def xa_air_rt_new_bclo_p(lbl, tbl, seen):

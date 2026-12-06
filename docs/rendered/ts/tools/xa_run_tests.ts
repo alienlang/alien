@@ -1738,6 +1738,7 @@ export function xrtCompilerModules(): unknown {
     "src/xa_comp_refine.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_modscope.aln",
+    "src/xa_comp_word.aln",
     "src/xa_dwarf_cfi.aln",
     "src/xa_dwarf.aln",
     "src/xa_dwarf_obj.aln",

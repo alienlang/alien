@@ -530,6 +530,22 @@ function xaireBuiltinRtAlias(bname: string): string | null {
     {
       return "rt_b_strbuf_push_backref";
     }
+    case "strbuf-push-u16!":
+    {
+      return "rt_b_strbuf_push_u16";
+    }
+    case "strbuf-push-u32!":
+    {
+      return "rt_b_strbuf_push_u32";
+    }
+    case "strbuf-push-u56!":
+    {
+      return "rt_b_strbuf_push_u56";
+    }
+    case "strbuf-push-u64!":
+    {
+      return "rt_b_strbuf_push_u64";
+    }
     case "strbuf-clear!":
     {
       return "rt_b_strbuf_clear";
@@ -932,6 +948,7 @@ export function xaireCallBuiltinVals(bname: string, vals: XaaeAnyList, st: XaaeS
       case "fxxor":
       case "fxshl":
       case "fxshr":
+      case "fxmulhi":
       {
         return xaireRtFx(bname, vals, dgen);
       }

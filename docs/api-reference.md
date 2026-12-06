@@ -24,9 +24,10 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
-- [5. Byte Scanners & Immutable Binary Operations (`13`)](#5-byte-scanners--immutable-binary-operations-13)
+- [5. Byte Scanners & Immutable Binary Operations (`17`)](#5-byte-scanners--immutable-binary-operations-17)
+  - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
 - [6. Cryptography (`2`)](#6-cryptography-2)
-- [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
+- [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
 - [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-24--xa-write-elf-raw)
@@ -147,19 +148,19 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`cons`](../src/xa_air_rt_core.aln#L1118) | `(cons a d)` | `pure` | Construct a pair `(a . d)`. |
-| [`car`](../src/xa_air_rt_core.aln#L1132) | `(car p)` | `pure` | First element of pair (`nil` -> `nil`). |
-| [`cdr`](../src/xa_air_rt_core.aln#L1139) | `(cdr p)` | `pure` | Rest of pair (`nil` -> `nil`). |
+| [`cons`](../src/xa_air_rt_core.aln#L1127) | `(cons a d)` | `pure` | Construct a pair `(a . d)`. |
+| [`car`](../src/xa_air_rt_core.aln#L1141) | `(car p)` | `pure` | First element of pair (`nil` -> `nil`). |
+| [`cdr`](../src/xa_air_rt_core.aln#L1148) | `(cdr p)` | `pure` | Rest of pair (`nil` -> `nil`). |
 | [`caar`](../src/xa_air_rt_w1_sys.aln#L294) | `(caar p)` | `pure` | `(car (car p))`. |
 | [`cadr`](../src/xa_air_rt_w1_sys.aln#L304) | `(cadr p)` | `pure` | `(car (cdr p))`. |
 | [`cdar`](../src/xa_air_rt_w1_sys.aln#L314) | `(cdar p)` | `pure` | `(cdr (car p))`. |
 | [`cddr`](../src/xa_air_rt_w1_sys.aln#L329) | `(cddr p)` | `pure` | `(cdr (cdr p))`. |
-| [`list`](../src/xa_air_rt_core.aln#L1290) | `(list x ...)` | `pure` | Build a proper list from 0 or more elements (variadic; unbounded via `apply`). |
-| [`append`](../src/xa_air_rt_core.aln#L1327) | `(append xs ...)` | `pure` | Concatenate 0 or more lists (variadic; unbounded via `apply`). |
-| [`reverse`](../src/xa_air_rt_core.aln#L1261) | `(reverse xs)` | `pure` | Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L442) in `-O2`). |
-| [`length`](../src/xa_air_rt_core.aln#L1148) | `(length xs)` | `pure` | Number of elements in a proper list. |
-| [`nth`](../src/xa_air_rt_core.aln#L1183) | `(nth i xs)` | `pure` | 0-based `i`-th element of list `xs` (note argument order: index first). |
-| [`elt`](../src/xa_air_rt_core.aln#L1220) | `(elt xs i)` | `pure` | 0-based `i`-th element of list/sequence `xs` (sequence first). |
+| [`list`](../src/xa_air_rt_core.aln#L1299) | `(list x ...)` | `pure` | Build a proper list from 0 or more elements (variadic; unbounded via `apply`). |
+| [`append`](../src/xa_air_rt_core.aln#L1336) | `(append xs ...)` | `pure` | Concatenate 0 or more lists (variadic; unbounded via `apply`). |
+| [`reverse`](../src/xa_air_rt_core.aln#L1270) | `(reverse xs)` | `pure` | Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L442) in `-O2`). |
+| [`length`](../src/xa_air_rt_core.aln#L1157) | `(length xs)` | `pure` | Number of elements in a proper list. |
+| [`nth`](../src/xa_air_rt_core.aln#L1192) | `(nth i xs)` | `pure` | 0-based `i`-th element of list `xs` (note argument order: index first). |
+| [`elt`](../src/xa_air_rt_core.aln#L1229) | `(elt xs i)` | `pure` | 0-based `i`-th element of list/sequence `xs` (sequence first). |
 | [`assoc`](../src/xa_air_rt_w1_sys.aln#L379) | `(assoc key alist)` | `pure` | First pair `(k . v)` in `alist` where `(equal k key)`, or `nil`. |
 | [`member`](../src/xa_air_rt_w1_sys.aln#L352) | `(member item xs)` | `pure` | First tail of `xs` whose `car` is `equal` to `item`, or `nil`. |
 
@@ -169,9 +170,9 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`+`](../src/xa_air_rt_core.aln#L982) | `(+ x ...)` | `pure` | Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
-| [`-`](../src/xa_air_rt_core.aln#L1058) | `(- x y ...)` | `pure` | Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`). |
-| [`*`](../src/xa_air_rt_core.aln#L1027) | `(* x ...)` | `pure` | Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| [`+`](../src/xa_air_rt_core.aln#L991) | `(+ x ...)` | `pure` | Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
+| [`-`](../src/xa_air_rt_core.aln#L1067) | `(- x y ...)` | `pure` | Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`). |
+| [`*`](../src/xa_air_rt_core.aln#L1036) | `(* x ...)` | `pure` | Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args. |
 | [`/`](../src/xa_air_rt_core.aln#L796) | `(/ a b)` | `pure` | Floored integer division (traps on zero); also binary `f64` division. |
 | [`mod`](../src/xa_air_rt_core.aln#L812) | `(mod a b)` | `pure` | Floored integer remainder (sign matches divisor `b`; traps on zero). |
 | [`<`](../src/xa_air_rt_core.aln#L827) | `(< a b)` | `pure` | Strictly less than (`t`/`nil`); also `f64`. |
@@ -204,16 +205,16 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`null`](../src/xa_air_rt_core.aln#L935) | `(null x)` | `pure` | `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch. |
-| [`not`](../src/xa_air_rt_core.aln#L936) | `(not x)` | `pure` | Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing. |
-| [`pairp`](../src/xa_air_rt_core.aln#L939) | `(pairp x)` | `pure` | `t` iff `x` is a cons pair (narrows `(? T)` / `any`). |
-| [`symbolp`](../src/xa_air_rt_core.aln#L943) | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol (narrows `(? T)` / `any`). |
-| [`stringp`](../src/xa_air_rt_core.aln#L947) | `(stringp x)` | `pure` | `t` iff `x` is a string (narrows `(? T)` / `any`). |
-| [`numberp`](../src/xa_air_rt_core.aln#L930) | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case. |
-| `fixnump` | `(fixnump x)` | `pure` | `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-15) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing. |
-| [`functionp`](../src/xa_air_rt_core.aln#L951) | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value (narrows `(? T)` / `any`). |
-| [`eq`](../src/xa_air_rt_core.aln#L962) | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
-| [`equal`](../src/xa_air_rt_core.aln#L1734) | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
+| [`null`](../src/xa_air_rt_core.aln#L944) | `(null x)` | `pure` | `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch. |
+| [`not`](../src/xa_air_rt_core.aln#L945) | `(not x)` | `pure` | Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing. |
+| [`pairp`](../src/xa_air_rt_core.aln#L948) | `(pairp x)` | `pure` | `t` iff `x` is a cons pair (narrows `(? T)` / `any`). |
+| [`symbolp`](../src/xa_air_rt_core.aln#L952) | `(symbolp x)` | `pure` | `t` iff `x` is an interned symbol (narrows `(? T)` / `any`). |
+| [`stringp`](../src/xa_air_rt_core.aln#L956) | `(stringp x)` | `pure` | `t` iff `x` is a string (narrows `(? T)` / `any`). |
+| [`numberp`](../src/xa_air_rt_core.aln#L939) | `(numberp x)` | `pure` | `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case. |
+| `fixnump` | `(fixnump x)` | `pure` | `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing. |
+| [`functionp`](../src/xa_air_rt_core.aln#L960) | `(functionp x)` | `pure` | `t` iff `x` is a closure/function value (narrows `(? T)` / `any`). |
+| [`eq`](../src/xa_air_rt_core.aln#L971) | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
+| [`equal`](../src/xa_air_rt_core.aln#L1743) | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
 
 **Multi-value returns & typed closures (`values`, `bind`/`mv-let`, `lambda`)**: Functions returning multiple values declare `-> (values T1 T2 ...)` (1-arg `(values T)` unifies with `T`), and callers destructure them with `(bind ((a T1) (b T2)) producer body...)` (`!` unique annotations are rejected in `bind` and `lambda`). Closures support `(lambda ((x T1) y) -> RetType body...)` with shadow-proof runtime guards on both compiled targets and in `alien-eval`. See [Language Guide: Data Types](language-guide.md#statically-checked-multiple-values-values--typed-bindmv-let).
 
@@ -221,7 +222,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L154) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1024)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L154) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1028)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L162) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2272) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -252,7 +253,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
 |---|---|---|---|
 | [`#(...)`](../src/xa_air_lower_expr.aln#L42) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt_core_str.aln#L937) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
-| [`vecp`](../src/xa_air_rt_core.aln#L955) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
+| [`vecp`](../src/xa_air_rt_core.aln#L964) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt_core_str.aln#L978) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
 | [`vec-ref`](../src/xa_air_rt_core_str.aln#L1011) | `(vec-ref v i)` | `pure` | Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`). |
 | [`vec-set`](../src/xa_air_rt_core_str.aln#L1115) | `(vec-set v i val)` | `pure` | Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`). |
@@ -438,25 +439,42 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 ---
 
-## 5. Byte Scanners & Immutable Binary Operations (`13`)
+## 5. Byte Scanners & Immutable Binary Operations (`17`)
 
-Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii` and `u8-vec-copy-str` are not currently modeled by the proof tools; verified code cannot rely on them.
+Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii`, `u8-vec-copy-str` and the word builtins added with the 16-bit, 56-bit and big-endian loads (`bytes-u16-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends and `fxmulhi`) are not currently modeled by the proof tools; verified code cannot rely on them.
+
+The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`) are unaligned reads that always return a non-negative fixnum. Each requires a string and a fixnum offset with the whole word inside the string: a non-string raises `Expected string`, and a non-fixnum, negative or too-large offset raises `Index out of bounds`. On a string proven by its type (a `str` parameter, for example) `-O1` and `-O2` lower them inline to two bounds compares and one load: x86-64 `movzx`/`mov` (plus `bswap` for big-endian) and AArch64 `ldrh`/`ldr` (plus `rev`).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-skip-ws`](../src/xa_air_rt_w1_data_bytes.aln#L391) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
-| [`bytes-scan-atom`](../src/xa_air_rt_w1_data_bytes.aln#L516) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
-| [`bytes-find-byte`](../src/xa_air_rt_w1_data_bytes.aln#L347) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
+| [`bytes-skip-ws`](../src/xa_air_rt_w1_data_bytes.aln#L509) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
+| [`bytes-scan-atom`](../src/xa_air_rt_w1_data_bytes.aln#L634) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
+| [`bytes-find-byte`](../src/xa_air_rt_w1_data_bytes.aln#L465) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
 | `bytes-find-non-ascii` | `(bytes-find-non-ascii s idx)` | `pure` | Return the first byte index at or after `idx` with the high bit set, or `len(s)` if absent. Requires `0 <= idx <= len(s)`. |
 | [`bytes-byte`](../src/xa_air_rt_w1_data_bytes.aln#L29) | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
 | [`bytes-u32`](../src/xa_air_rt_w1_data_bytes.aln#L47) | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
 | [`bytes-u64`](../src/xa_air_rt_w1_data_bytes.aln#L73) | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
+| [`bytes-u16-at`](../src/xa_air_rt_w1_data_bytes.aln#L241) | `(bytes-u16-at s idx)` | `pure` | Decode unsigned 16-bit little-endian integer at byte offset `idx` (`0 <= idx <= len - 2`). |
 | [`bytes-u32-at`](../src/xa_air_rt_w1_data_bytes.aln#L129) | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
+| [`bytes-u56-at`](../src/xa_air_rt_w1_data_bytes.aln#L254) | `(bytes-u56-at s idx)` | `pure` | Decode the 7 bytes at `idx` as an unsigned little-endian integer (`0 <= idx <= len - 7`): the widest load that is always a fixnum (below `2^56`), for bit readers and 7-byte SWAR. It never reads past the last string byte. |
+| [`bytes-u16be-at`](../src/xa_air_rt_w1_data_bytes.aln#L266) | `(bytes-u16be-at s idx)` | `pure` | Decode unsigned 16-bit big-endian integer at byte offset `idx`. |
+| [`bytes-u32be-at`](../src/xa_air_rt_w1_data_bytes.aln#L278) | `(bytes-u32be-at s idx)` | `pure` | Decode unsigned 32-bit big-endian integer at byte offset `idx`. |
 | [`bytes-u64-at`](../src/xa_air_rt_w1_data_bytes.aln#L145) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
 | [`bytes-i64-at`](../src/xa_air_rt_w1_data_bytes.aln#L158) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
 | [`bytes-concat`](../src/xa_air_rt_w1_data_bytes.aln#L89) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
-| [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1432) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+| [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1550) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+
+### String Builder Integer Appends (`4`)
+
+A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append to a shared builder returns a new builder, while an affine `!strbuf` is extended in place. Each append below equals `strbuf-push-str!` of `(bytes-u64 n)` cut to its width: a BigInt contributes its low 64 bits, and a non-integer raises `Expected integer` before the builder is checked. On a writable affine builder (in the nursery or the current arena, or in old space outside arenas), `-O1` and `-O2` lower the append inline to one store and a length bump when the builder has room (8 spare bytes for `strbuf-push-u56!`, which stores a whole word; the stated width for the others). Other cases call the runtime, which still reuses a unique, writable buffer.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `strbuf-push-u16!` | `(strbuf-push-u16! sb n)` | `pure` | Append the low 16 bits of exact integer `n` as 2 little-endian bytes. |
+| `strbuf-push-u32!` | `(strbuf-push-u32! sb n)` | `pure` | Append the low 32 bits of `n` as 4 little-endian bytes. |
+| `strbuf-push-u56!` | `(strbuf-push-u56! sb n)` | `pure` | Append the low 56 bits of `n` as 7 little-endian bytes, the widest unsigned word a fixnum holds (Base64 and DEFLATE output words). |
+| `strbuf-push-u64!` | `(strbuf-push-u64! sb n)` | `pure` | Append the low 64 bits of `n` (two's complement) as 8 little-endian bytes. |
 
 The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance count)`. It appends `count` bytes from `distance` bytes back, copying forward so overlap repeats the pattern. A positive distance must point into initialized data, the count must be nonnegative, and the result must fit the builder capacity limit. Shared builders retain their original value; an affine `!strbuf` can reuse its storage. The operation is not modeled by Lean extraction.
 
@@ -473,7 +491,7 @@ Both primitives are implemented in Alien-S runtime IR, verified in `make test` a
 
 ---
 
-## 7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)
+## 7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)
 
 Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 2^60 - 1`). Arithmetic ops (`fx+`, `fx-`, `fx*`, `fxshl`) wrap modulo 61 bits without promoting to BigInt; passing a BigInt traps at runtime.
 
@@ -494,6 +512,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 | [`fxxor`](../src/xa_air_rt_core.aln#L912) | `(fxxor a b)` | `pure` | Bitwise XOR. |
 | [`fxshl`](../src/xa_air_rt_core.aln#L918) | `(fxshl a n)` | `pure` | Bitwise left shift by `n` (wraps at 61 bits). |
 | [`fxshr`](../src/xa_air_rt_core.aln#L924) | `(fxshr a n)` | `pure` | Arithmetic right shift by `n`. |
+| [`fxmulhi`](../src/xa_air_rt_core.aln#L933) | `(fxmulhi a b)` | `pure` | High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops. |
 
 ---
 

@@ -637,7 +637,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_bytes_skip_ws") ||
             (rtn == "rt_b_bytes_scan_atom") ||
             (rtn == "rt_b_bytes_find_byte") ||
-            (rtn == "rt_b_bytes_u32_at") ||
+            al_truthy(&(xa_word_rt_fix_p(rtn))) ||
             (rtn == "rt_b_bytes_find_byte_in") ||
             (rtn == "rt_b_bytes_find_json_special") ||
             (rtn == "rt_b_bytes_skip_json_ws") ||

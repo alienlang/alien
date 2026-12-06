@@ -1348,13 +1348,13 @@
   (if (equal hn "fx-")
     (or (equal argc 1) (equal argc 2))
     (and (equal argc 2)
-         (xa-str-in hn "fx+" "fx*" "fxand" "fxor" "fxxor" "fxshl" "fxshr"))))
+         (xa-str-in hn "fx+" "fx*" "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi"))))
 
 ;; Small-integer element/char-code builtins whose results always fit in a 61-bit tagged fixnum.
 (def xa-o2-sf-small-int-bi-p (hn argc)
   (or (and (equal argc 1) (equal hn "char-code"))
       (and (equal argc 2)
-           (xa-str-in hn "i32-vec-ref" "u8-vec-ref" "char-code-at" "byte"))))
+           (or (xa-word-pure2-p hn) (xa-str-in hn "i32-vec-ref" "u8-vec-ref" "char-code-at" "byte")))))
 
 ;; Collects `cond` branch tails up to an unconditional default (`t`/`else`/`otherwise`) for strict-fixnum proof.
 (def xa-o2-sf-cond-exprs (cls lex funs globs acc)
@@ -1577,7 +1577,7 @@
     (or (equal argc 1) (equal argc 2))
     (and (equal argc 2)
          (xa-str-in hn "fx+" "fx*" "fx<" "fx>" "fx<=" "fx>=" "fx="
-           "fxand" "fxor" "fxxor" "fxshl" "fxshr"))))
+           "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi"))))
 
 ;; Matches each `*-len`/`len` builtin to the container types for which it is guaranteed never to raise a type error.
 (def xa-o2-tf-len-typ-p (hn ty)
@@ -1875,14 +1875,14 @@
        (or (and (equal t0 "vec") (null hasraw))
            (xa-o2-cse-boxed-struct-or-adt-p t0 (nth 3 ctxinfo)))))
     (t
-     (xa-str-in hn
+     (or (xa-word-pure2-p hn) (xa-str-in hn
        "char-code-at" "byte" "i32-vec-ref" "u8-vec-ref"
        "map-get" "get" "map-has" "has"
        "fx+" "fx-" "fx*" "fx/" "fxmod"
        "fx<" "fx>" "fx<=" "fx>=" "fx="
        "fxand" "fxor" "fxxor" "fxshl" "fxshr"
        "eq" "equal" "<" ">" "<=" ">=" "="
-       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at"))))
+       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at")))))
 
 ;; Limits `-O2` CSE to scalar, pure non-allocating calls so a temporary cannot drop secondary values.
 (def xa-o2-cse-op-ok-p (opname args argc oshad rtenv mset ctxinfo)

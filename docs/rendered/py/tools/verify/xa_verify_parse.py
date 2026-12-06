@@ -1654,7 +1654,7 @@ def xan_pure_builtin_p(op):
     else:
         return None
 
-# Reserve the native byte primitives without treating them as proved or exempting their range checks.
+# Reserve the native byte and word primitives without treating them as proved or exempting their range checks.
 def xan_reserved_op_p(sym_2):
     return al_or(
         xan_special_head_p(sym_2),
@@ -1662,7 +1662,15 @@ def xan_reserved_op_p(sym_2):
             xan_pure_builtin_p(sym_2),
             lambda: al_or(
                 xan_impure_op_p(sym_2),
-                lambda: (al_eq(sym_2, sym("bytes-find-non-ascii")) or al_eq(sym_2, sym("u8-vec-copy-str")))
+                lambda: (
+                    True
+                    if al_eq(sym_2, sym("bytes-find-non-ascii"))
+                    else (
+                        True
+                        if al_eq(sym_2, sym("u8-vec-copy-str"))
+                        else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) else None))(sym_2)
+                    )
+                )
             )
         )
     )

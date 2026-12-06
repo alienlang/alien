@@ -17465,7 +17465,7 @@
       sys-fd-read-bytes sys-fd-write-bytes)
      (xae-raise (cat "IO error: cannot execute raw-fd I/O builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
-    (else (xae-raise (cat "Unknown builtin: " (str bname))))))
+    (else (xae-dispatch-word bname arg-vals genv))))
 
 ;; First-stage pure builtin case dispatcher covering pairs, arithmetic, strings, vecs, maps, bytes, and formatting.
 (def xae-dispatch-pure-1 (bname arg-vals genv)
@@ -17632,7 +17632,7 @@
     (pfold (xae-b-pfold arg-vals genv))
     (force (xae-b-force arg-vals genv))
     ((strbuf-new strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
-      strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear!)
+      strbuf-push-i64! strbuf-push-backref! strbuf-to-str strbuf-clear! strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!)
      (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
@@ -17718,7 +17718,7 @@
                  ffi-alloc-buf ffi-free-buf
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
-    (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
+    (vec (xae-word-reg-builtins m2) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
 (def (xae-del-syms k v) ((m (map k v)) (syms (list k))) -> (map k v)

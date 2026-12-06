@@ -833,7 +833,7 @@ xa_builtin_info_b(Name) ->
                                                                         true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
                                                                         false -> case (Name =:= "bytes-i64-at") of
                                                                             true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                            false -> nil
+                                                                            false -> xa_word_builtin_info(Name)
                                                                         end
                                                                     end
                                                                 end
@@ -938,7 +938,7 @@ xa_builtin_info_fx(Name) ->
                                                             true -> [2, "rt_b_fxshl", "rt_clo_fxshl"];
                                                             false -> case (Name =:= "fxshr") of
                                                                 true -> [2, "rt_b_fxshr", "rt_clo_fxshr"];
-                                                                false -> nil
+                                                                false -> xa_word_builtin_info(Name)
                                                             end
                                                         end
                                                     end
@@ -1442,7 +1442,7 @@ xa_builtin_info_st(Name) ->
                                                                                     true -> [3, "rt_b_string_find", "rt_clo_string_find"];
                                                                                     false -> case (Name =:= "string-join") of
                                                                                         true -> [2, "rt_b_string_join", "rt_clo_string_join"];
-                                                                                        false -> nil
+                                                                                        false -> xa_word_builtin_info(Name)
                                                                                     end
                                                                                 end
                                                                             end
@@ -3770,10 +3770,11 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> 0
             end;
             false -> case (Argc =:= 2) of
-                true -> case al_truthy(xa_str_in(
-                    Hname,
-                    ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
-                )) of
+                true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
+                    al_truthy(xa_str_in(
+                        Hname,
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
+                    ))) of
                     true -> 1;
                     false -> 0
                 end;

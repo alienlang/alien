@@ -579,9 +579,14 @@
           nil
           (xal-arity-error-text (str hd) rng n))))))
 
-;; Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+;; Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+;; bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
-  (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)))
+  (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
+      (case op
+        ((bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
+          strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!) t)
+        (else nil))))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
 (def xal-pure-builtin-p (op)
@@ -1083,7 +1088,7 @@
      (cons nil (cat "purity violation in " ctx ": pure code cannot call effectful function "
                     (str hd) " (" (get effects hd) ")")))
     ((and (xal-unmodeled-bytes-p hd) (not (has bnd hd)))
-     (cons nil (cat "No Lean model for native byte primitive " (str hd) " in " ctx)))
+     (cons nil (cat "No Lean model for native primitive " (str hd) " in " ctx)))
     ((and (eq hd 'ffi-callback) (not (has bnd hd)))
      (cons nil (cat "purity violation in " ctx ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")))
     ((and (xal-proper-list-p (cdr expr))

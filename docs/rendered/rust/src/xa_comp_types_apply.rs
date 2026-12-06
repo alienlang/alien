@@ -1254,7 +1254,20 @@ fn xa_gtyp_apcv_fast_bi(hn: Val, argc: Val, arg_vals: Val, state: Val) -> Val {
                     let t0 = nth(0, arg_vals);
                     let t1 = nth(1, arg_vals);
                     if ((t0.is_none() || (t0 == "i64")) && (t1.is_none() || (t1 == "i64"))) {
-                        if al_truthy(&(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr"))) {
+                        if al_truthy(&(xa_str_in(
+                            hn,
+                            "fx+",
+                            "fx-",
+                            "fx*",
+                            "fx/",
+                            "fxmod",
+                            "fxand",
+                            "fxor",
+                            "fxxor",
+                            "fxshl",
+                            "fxshr",
+                            "fxmulhi"
+                        ))) {
                             "i64"
                         } else if al_truthy(&(xa_str_in(hn, "fx=", "fx<", "fx>", "fx<=", "fx>="))) {
                             "bool"

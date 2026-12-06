@@ -730,84 +730,6 @@
 (def xa-air-h2l-emit-str-byte (s-op idx-op is-i64-idx known-str known-fix-idx const-k dst st)
   (xa-air-h2l-emit-str-word s-op idx-op is-i64-idx known-str known-fix-idx const-k "i8" "rt_b_char_code_at" dst st))
 
-;; Share tag and index guards between byte reads and unaligned little-endian u32 reads.
-(def xa-air-h2l-emit-str-word (s-op idx-op is-i64-idx known-str known-fix-idx const-k ty rtn dst st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (has-const-k (not (null const-k)))
-         (idx-known (or is-i64-idx known-fix-idx has-const-k))
-         (brf (xa-air-h2l-fresh-blk st))
-         (fblk (car brf))
-         (brs (xa-air-h2l-fresh-blk (cdr brf)))
-         (sblk (car brs))
-         (brj (xa-air-h2l-fresh-blk (cdr brs)))
-         (jblk (car brj))
-         (st1 (cdr brj))
-         (st4 (cond
-                ((and known-str idx-known) st1)
-                (known-str
-                 (let* ((brl (xa-air-h2l-fresh-blk st1))
-                        (lblk (car brl))
-                        (wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx-op) (cdr brl)))
-                        (itr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wir)) (list 'imm-i 7)) (cdr wir)))
-                        (ifr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car itr)) (list 'imm-i 0)) (cdr itr)))
-                        (s0 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) lblk nil sblk nil src) (cdr ifr))))
-                   (xa-air-h2l-open-blk lblk nil nil s0)))
-                (t
-                 (let* ((brl (xa-air-h2l-fresh-blk st1))
-                        (lblk (car brl))
-                        (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list s-op) (cdr brl)))
-                        (tgr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
-                        (i2r (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 2)) (cdr tgr)))
-                        (s0 (if idx-known
-                              (xa-air-h2l-close-blk (xa-air-h2l-br-term (car i2r) lblk nil sblk nil src) (cdr i2r))
-                              (let* ((brix (xa-air-h2l-fresh-blk (cdr i2r)))
-                                     (ixblk (car brix))
-                                     (s0a (xa-air-h2l-close-blk (xa-air-h2l-br-term (car i2r) ixblk nil sblk nil src) (cdr brix)))
-                                     (s0b (xa-air-h2l-open-blk ixblk nil nil s0a))
-                                     (wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx-op) s0b))
-                                     (itr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wir)) (list 'imm-i 7)) (cdr wir)))
-                                     (ifr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car itr)) (list 'imm-i 0)) (cdr itr))))
-                                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) lblk nil sblk nil src) (cdr ifr))))))
-                   (xa-air-h2l-open-blk lblk nil nil s0)))))
-         (uir (cond
-                (has-const-k (cons (list 'imm-i const-k) st4))
-                (is-i64-idx (cons idx-op st4))
-                (t
-                 (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx-op) st4))
-                        (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
-                   (cons (list 'var (car sr)) (cdr sr))))))
-         (ui-op (car uir))
-         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") s-op (list 'imm-i 6)) (cdr uir)))
-         (bndr (if (equal ty "i8")
-                 (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr))
-                 ;; After the unsigned index check, adding 3 cannot wrap (a nonnegative fixnum is at most 2^60-1).
-                 (let* ((first (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
-                        (more (xa-air-h2l-fresh-blk (cdr first)))
-                        (sb (->> (cdr more)
-                              (xa-air-h2l-close-blk (xa-air-h2l-br-term (car first) (car more) nil sblk nil src))
-                              (xa-air-h2l-open-blk (car more) nil nil)))
-                        (last (xa-air-h2l-emit-fresh "i64" "l.add" (list ui-op (list 'imm-i 3)) sb)))
-                   (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car last)) (list 'var (car lr))) (cdr last)))))
-         (st5 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car bndr) fblk nil sblk nil src) (cdr bndr)))
-         (st6 (xa-air-h2l-open-blk fblk nil nil st5))
-         (b8r (if has-const-k
-                (xa-air-h2l-emit-fresh ty "l.load"
-                  (list (list 'imm-type ty) s-op (list 'imm-i (+ 14 const-k))) st6)
-                (xa-air-h2l-emit-fresh ty "l.loadx"
-                  (list (list 'imm-type ty) s-op ui-op (list 'imm-i 1) (list 'imm-i 14)) st6)))
-         (zr (xa-air-h2l-emit-fresh "i64" "l.zext"
-               (list (list 'imm-type "i64") (list 'var (car b8r))) (cdr b8r)))
-         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car zr)) (list 'imm-i 3)) (cdr zr)))
-         (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))
-         (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
-         (st8 (xa-air-h2l-open-blk sblk nil (list "cold") st7))
-         (boxr (if is-i64-idx
-                 (xa-air-h2l-box-i64-idx idx-op st8)
-                 (cons idx-op st8)))
-         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) s-op (car boxr)) (cdr boxr)))
-         (st9 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
-    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st9)))
-
 ;; Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
 ;; rt_equal_bool treats equal words as equal for these kinds and differing words (any tag) as unequal.
 (def xa-air-h2l-eqv-imm-bits (opnd valtbl blocks)
@@ -1643,14 +1565,6 @@
                  (xa-air-h2l-op-known-fix-p b-op valtbl blocks))))
     (xa-air-h2l-emit-strbuf-push-byte args kf dst st0)))
 
-;; Fold a proven nonnegative index before lowering a four-byte string read.
-(def- xa-air-h2l-lower-rt-u32-at (args valtbl blocks st0 dst ak2 cname)
-  (let* ((idx (nth 2 args))
-         (c (xa-air-h2l-const-fixnum idx valtbl blocks))
-         (ck (xa-air-h2l-const-nonneg-idx idx nil c 268435450))
-         (kf (or (equal ak2 "fix") (xa-air-h2l-op-known-fix-p idx valtbl blocks))))
-    (xa-air-h2l-emit-str-word (nth 1 args) idx nil t kf ck "i32" cname dst st0)))
-
 ;; Resolve string and fixnum kind facts before entering the inline whitespace scan.
 (def- xa-air-h2l-lower-rt-skip-ws (orig-args args valtbl blocks st0 kmap dst ak1 ak2)
   (let* ((a0 (nth 1 args))
@@ -1774,11 +1688,8 @@
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
           (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
      (xa-air-h2l-lower-rt-push-byte args valtbl blocks st0 kmap dst ak2))
-    ((and (equal cname "rt_b_bytes_u32_at") (fx= (xa-list-len args) 3)
-          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-          (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
-          (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "string"))
-     (xa-air-h2l-lower-rt-u32-at args valtbl blocks st0 dst ak2 cname))
+    ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)
+     (xa-air-h2l-word-emit cname args orig-args ak1 ak2 kmap valtbl blocks dst st0))
     ((and (equal cname "rt_b_bytes_skip_ws") (fx= (xa-list-len args) 3)
           (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")

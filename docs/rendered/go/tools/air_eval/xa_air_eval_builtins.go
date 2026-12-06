@@ -567,6 +567,14 @@ func xaireBuiltinRtAlias(bname string) *string {
 		return "rt_b_strbuf_push_i64"
 	case "strbuf-push-backref!":
 		return "rt_b_strbuf_push_backref"
+	case "strbuf-push-u16!":
+		return "rt_b_strbuf_push_u16"
+	case "strbuf-push-u32!":
+		return "rt_b_strbuf_push_u32"
+	case "strbuf-push-u56!":
+		return "rt_b_strbuf_push_u56"
+	case "strbuf-push-u64!":
+		return "rt_b_strbuf_push_u64"
 	case "strbuf-clear!":
 		return "rt_b_strbuf_clear"
 	case "vec-len":
@@ -804,7 +812,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 					)
 				}(),
 			)
-		case "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr":
+		case "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi":
 			return xaireRtFx(bname, vals, dgen)
 		default:
 			rname := xairePackedBuiltinLabel(bname, 0, nil)

@@ -589,7 +589,7 @@
      (list 3 "rt_b_string_eq_at" "rt_clo_string_eq_at"))
     ((equal name "bytes-i64-at")
      (list 2 "rt_b_bytes_i64_at" "rt_clo_bytes_i64_at"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`c*`): cons/list/char/cli primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-c (name)
@@ -635,7 +635,7 @@
     ((equal name "fxxor") (list 2 "rt_b_fxxor" "rt_clo_fxxor"))
     ((equal name "fxshl") (list 2 "rt_b_fxshl" "rt_clo_fxshl"))
     ((equal name "fxshr") (list 2 "rt_b_fxshr" "rt_clo_fxshr"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`f64*`): scalar f64 math and unboxed f64-vec SIMD/vector ops.
 (def xa-builtin-info-f64 (name)
@@ -862,7 +862,7 @@
      (list 3 "rt_b_string_find" "rt_clo_string_find"))
     ((equal name "string-join")
      (list 2 "rt_b_string_join" "rt_clo_string_join"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 (def xa-builtin-info-sy (name)
@@ -2225,9 +2225,9 @@
            "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len" "ffi-alloc-buf")
        1 0))
     ((equal argc 2)
-     (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
+     (if (or (xa-word-pure2-p hname) (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64" "ffi-read-u8")
+           "slice-ref" "i32-vec-ref" "u8-vec-ref" "ffi-ptr-add" "ffi-read-i64" "ffi-read-u8"))
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find" "ffi-write-bytes"

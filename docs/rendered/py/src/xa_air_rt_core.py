@@ -2381,6 +2381,30 @@ def xa_air_rt_core_num_part_2():
         ],
         [
             sym("routine"),
+            "rt_b_fxmulhi",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), [sym("or"), sym("wa"), sym("wb")], 7], 0],
+                    [sym("tailcall"), "rt_err_not_num_val"]
+                ],
+                [
+                    sym("ret"),
+                    [sym("fix-word"), [sym("and"), [sym("shl"), [sym("mulh"), sym("wa"), sym("wb")], 1], -8]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_b_numberp",
             [[sym("x"), sym("val")]],
             sym("->"),

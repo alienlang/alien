@@ -1541,7 +1541,20 @@ xa_gtyp_apcv_fast_bi(Hn, Argc, ArgVals, State) ->
                         case (((T0_2 =:= nil orelse T0_2 =:= []) orelse (T0_2 =:= "i64")) andalso
                             ((T1_2 =:= nil orelse T1_2 =:= []) orelse (T1_2 =:= "i64"))) of
                             true ->
-                                case al_truthy(xa_str_in(Hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr")) of
+                                case al_truthy(xa_str_in(
+                                    Hn,
+                                    "fx+",
+                                    "fx-",
+                                    "fx*",
+                                    "fx/",
+                                    "fxmod",
+                                    "fxand",
+                                    "fxor",
+                                    "fxxor",
+                                    "fxshl",
+                                    "fxshr",
+                                    "fxmulhi"
+                                )) of
                                     true -> "i64";
                                     false -> case al_truthy(xa_str_in(Hn, "fx=", "fx<", "fx>", "fx<=", "fx>=")) of
                                         true -> "bool";
