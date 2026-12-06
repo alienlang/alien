@@ -1115,7 +1115,7 @@ def acr_quic__cli_on_sh(c: AcrQuic__QConn, body: str, raw: str) -> AcrQuic__QCon
     else:
         cipher = head(sh)
         shared = tls.x25519_scalarmult(qhs_priv(hs), tail(sh))
-        if al_equal(shared, zeros(32)):
+        if al_truthy(ct_eq(shared, zeros(32))):
             return acr_quic__fail(c, 303, "degenerate X25519 share")
         else:
             tr = (qhs_transcript(hs) + raw)
@@ -1212,7 +1212,7 @@ def acr_quic__srv_on_ch(c: AcrQuic__QConn, body: str, raw: str) -> AcrQuic__QCon
         shared = tls.x25519_scalarmult(qhs_priv(hs), qc.tlschparsed_peer_pub(ch))
         if (tpm is None):
             return acr_quic__fail(c, 8, "malformed transport parameters")
-        elif al_equal(shared, zeros(32)):
+        elif al_truthy(ct_eq(shared, zeros(32))):
             return acr_quic__fail(c, 303, "degenerate X25519 share")
         else:
             return acr_quic__srv_flight(acr_quic__apply_peer_tp(c, tpm), hs, shared, ch, raw)
