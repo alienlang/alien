@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -124,15 +124,37 @@ def xa_air_opt_licm_no_vars_p(args):
     else:
         return xa_air_opt_licm_no_vars_p(tail(args))
 
-# True when the divisor operand of a division is an integer immediate other than zero.
-def xa_air_opt_licm_nonzero_imm_p(opnd):
-    return (
-        pairp(opnd) and
-        (
-            al_eq(head(opnd), sym("imm-i")) and
-            (pairp(tail(opnd)) and (numberp(nth(1, opnd)) and al_bool((not al_num_eq(nth(1, opnd), 0)))))
-        )
+# Bit mask of an integer type narrower than 64 bits, 0 for `i64` (full width) and -1 for any other type.
+def xa_air_opt_licm_width_mask(dty):
+    if al_equal(dty, "i8"):
+        return 255
+    elif al_equal(dty, "i16"):
+        return 65535
+    elif al_equal(dty, "i32"):
+        return 4294967295
+    elif al_equal(dty, "i64"):
+        return 0
+    else:
+        return -1
+
+# True when the divisor operand of a `dty` division is an integer immediate that stays non-zero after truncation
+# to the `dty` width (so `(i 256)` divides an `i8` by zero and is rejected). Non-integer types, float immediates
+# and narrow-type immediates outside +-2^32 are conservatively rejected.
+def xa_air_opt_licm_nonzero_imm_p(opnd, dty):
+    mask = xa_air_opt_licm_width_mask(dty)
+    n = (
+        nth(1, opnd)
+        if (pairp(opnd) and al_eq(head(opnd), sym("imm-i")) and pairp(tail(opnd)))
+        else None
     )
+    if ((not numberp(n)) or f64p(n) or al_num_eq(mask, -1)):
+        return None
+    elif al_num_eq(mask, 0):
+        return al_bool((not al_num_eq(n, 0)))
+    elif ((n < -4294967296) or (n > 4294967296)):
+        return None
+    else:
+        return al_bool((not al_num_eq((n & mask), 0)))
 
 # True when an item list (attributes, facts) contains a bare or keyed entry named `key`.
 def xa_air_opt_licm_tag_p(items, key):
@@ -536,12 +558,12 @@ def xa_air_opt_licm_all_stable_p(origs, mapped, cx):
         return None
 
 # True when the opcode class and loop summary allow executing the instruction once in the preheader.
-def xa_air_opt_licm_class_ok_p(cls, args, cx, prefix_ok):
+def xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok):
     if al_eq(cls, sym("pure")):
         return True
     elif al_eq(cls, sym("div")):
         return (
-            (xa_air_opt_licm_nonzero_imm_p(nth(1, args)) if pairp(tail(args)) else None)
+            (xa_air_opt_licm_nonzero_imm_p(nth(1, args), dty) if pairp(tail(args)) else None)
             if pairp(args)
             else None
         )
@@ -574,7 +596,7 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
     cls = xa_air_opt_licm_op_class(op)
     args = xa_air_inst_args(ins)
     if ((cls is None) or
-        (not al_truthy(xa_air_opt_licm_class_ok_p(cls, args, cx, prefix_ok))) or
+        (not al_truthy(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok))) or
         (not al_truthy(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(ins), cx, sel)))):
         return None
     else:
@@ -651,23 +673,35 @@ def xa_air_opt_licm_add_uses(args, need):
     else:
         return xa_air_opt_licm_add_uses(tail(args), need)
 
+# Adds the variables named by `len-of` facts to a name set (a hoisted fact must keep its referent dominating it).
+def xa_air_opt_licm_add_fact_uses(facts, need):
+    if (facts is None):
+        return need
+    elif (pairp(head(facts)) and al_equal(head(head(facts)), "len-of") and pairp(tail(head(facts)))):
+        return xa_air_opt_licm_add_fact_uses(tail(facts), map_put(need, nth(1, head(facts)), True))
+    else:
+        return xa_air_opt_licm_add_fact_uses(tail(facts), need)
+
 # Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-# kept instruction uses them. Returns the kept instructions in original order.
+# kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
+# later kept load move ahead of it. Returns the kept instructions in original order.
 def xa_air_opt_licm_keep(sel_rev, need, acc):
     if (sel_rev is None):
         return acc
     else:
         ins = head(sel_rev)
         args = xa_air_inst_args(ins)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
         dn = nth(0, head(xa_air_inst_dsts(ins)))
-        free = al_or(
-            xa_air_opt_licm_no_vars_p(args),
-            lambda: xa_air_opt_licm_free_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+        free = (
+            al_or(xa_air_opt_licm_no_vars_p(args), lambda: xa_air_opt_licm_free_op_p(op))
+            if (not al_eq(xa_air_opt_licm_op_class(op), sym("load")))
+            else None
         )
         if (al_truthy(free) and (not (dn in need))):
             return xa_air_opt_licm_keep(tail(sel_rev), need, acc)
         else:
-            return xa_air_opt_licm_keep(tail(sel_rev), xa_air_opt_licm_add_uses(args, need), cons(ins, acc))
+            return xa_air_opt_licm_keep(tail(sel_rev), xa_air_opt_licm_add_fact_uses(xa_air_inst_facts(ins), xa_air_opt_licm_add_uses(args, need)), cons(ins, acc))
 
 # Name set of the destinations of a list of instructions.
 def xa_air_opt_licm_dst_set(insts, m):
@@ -981,9 +1015,14 @@ def xa_air_opt_licm_st_pos_src():
 def xa_air_opt_licm_st_neg_src():
     return ("  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n" + "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n" + "  (func licm_div ((n i64) (d i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((n i64) (d i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c chk done))\n" + "    (block chk ()\n" + "      (= (nz b1) (l.ne d (i 0)))\n" + "      (br nz dv skip))\n" + "    (block dv ()\n" + "      (= (qd i64) (l.sdiv n d))\n" + "      (= (q0 i64) (l.sdiv n (i 0)))\n" + "      (= (s i64) (l.add qd q0))\n" + "      (jump (lt s)))\n" + "    (block skip ()\n" + "      (jump (lt acc)))\n" + "    (block lt ((a2 i64))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 a2)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_store ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read write div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (l.store (type i64) p (i 8) i)\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_call ((x val) (fx val (fix)) (n i64)) -> (i64)\n" + "    (attrs (effects read alloc move hp trap div))\n" + "    (block entry ((x val) (fx val (fix)) (n i64))\n" + "      (jump (hdr (i 0) (i 0))))\n" + "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n" + "      (= (ln i64) (l.load (type i64) x (i 7)))\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (xm i64) (l.and xb (i 4095)))\n" + "      (= (fb i64) (l.val.bits fx))\n" + "      (= (fm i64) (l.sar fb (i 3)))\n" + "      (= (r val) (call helper x))\n" + "      (= (s1 i64) (l.add acc xm))\n" + "      (= (s2 i64) (l.add s1 fm))\n" + "      (= (s i64) (l.add s2 ln))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2 s)))\n" + "    (block done ()\n" + "      (ret acc)))\n" + "  (func licm_nopre ((n i64) (k i64) (f b1)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((n i64) (k i64) (f b1))\n" + "      (br f a b))\n" + "    (block a ()\n" + "      (jump (hdr (i 0))))\n" + "    (block b ()\n" + "      (jump (hdr (i 1))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (kk i64) (l.mul k (i 7)))\n" + "      (= (i2 i64) (l.add i kk))\n" + "      (= (c b1) (l.lt i2 n))\n" + "      (br c (hdr i2) done))\n" + "    (block done ()\n" + "      (ret i)))\n")
 
+# Round-2 regression fixtures: narrow divisors that truncate to zero, a hoisted `len-of` fact whose referent is a
+# free re-tag, and an all-immediate header load ahead of a variable header load.
+def xa_air_opt_licm_st_r2_src():
+    return ("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n" + "    (attrs (effects trap div))\n" + "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (q8 i8) (l.sdiv x8 (i 256)))\n" + "      (= (q16 i16) (l.udiv x16 (i 65536)))\n" + "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n" + "      (= (q8n i8) (l.urem x8 (i -256)))\n" + "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n" + "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n" + "    (attrs (effects div))\n" + "    (block entry ((x val) (k i64) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (xb i64) (l.val.bits x))\n" + "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n" + "      (= (i2 i64) (l.add i y))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n" + "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n" + "    (attrs (effects read div))\n" + "    (block entry ((p ptr) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n" + "      (= (ln i64) (l.load (type i64) p (i 8)))\n" + "      (= (c b1) (l.lt i ln))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret i)))\n")
+
 # Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 def xa_air_opt_licm_st_mod():
-    src = ("(air-module licm_st (attrs privileged)\n" + (xa_air_opt_licm_st_pos_src() + (xa_air_opt_licm_st_neg_src() + ")\n")))
+    src = ("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n" + (xa_air_opt_licm_st_pos_src() + (xa_air_opt_licm_st_neg_src() + (xa_air_opt_licm_st_r2_src() + ")\n"))))
     pr = xa_air_parse_str(src)
     if al_truthy(xa_air_err_p(pr)):
         return None
@@ -1000,6 +1039,22 @@ def xa_air_opt_licm_st_at_p(m, fname, dn, bname):
         al_bool((not (fn is None))) and
         al_equal(xa_air_opt_licm_st_def_blk(fn, dn), (xa_air_blk_name(xa_air_fn_blocks(fn)[0]) if (bname is None) else bname))
     )
+
+# Round-2 checks over the transformed module `m`: truncated-zero divisors stay, non-zero ones move, a `len-of`
+# referent moves with its user, and an immediate header load stays ordered before the variable load it precedes.
+def xa_air_opt_licm_st_r2_checks(m):
+    return [
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q8", "body"), "licm-div-i8-256"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q16", "body"), "licm-div-i16-65536"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q32", "body"), "licm-div-i32-2^32"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q8n", "body"), "licm-div-i8-neg256"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q8ok", "entry"), "licm-div-i8-3"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_divw", "q64ok", "entry"), "licm-div-i64-2^32"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_lenof", "y", "entry"), "licm-lenof-user"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_lenof", "xb", "entry"), "licm-lenof-referent"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_ldimm", "g", "entry"), "licm-ldimm-kept"),
+        xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_ldimm", "ln", "entry"), "licm-ldimm-next")
+    ]
 
 # Runs the LICM self-test: positive hoists land in the expected preheaders, every negative stays put, and the
 # transformed module passes the privileged AIR verifier. Returns nil on success or a list of failing check names.
@@ -1036,5 +1091,5 @@ def xa_air_opt_licm_selftest():
             xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
             xa_air_opt_licm_st_check(xa_air_opt_licm_st_at_p(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader")
         ]
-        return xa_air_opt_licm_st_fails(checks, None)
+        return xa_air_opt_licm_st_fails(append(checks, xa_air_opt_licm_st_r2_checks(m)), None)
 

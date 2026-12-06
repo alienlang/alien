@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 168 fns, 0 structs | 89 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 89 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1742,6 +1742,7 @@ function xrtCompilerModules() {
     "src/xa_comp_o2_fbip.aln",
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
+    "src/xa_comp_caps_check.aln",
     "src/xa_comp_effclaim.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_modscope.aln",
@@ -2698,6 +2699,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_regex_perf_time.aln",
     "tests/exp_deflate_test.aln",
     "tests/exp_deflate_bomb_time.aln",
+    "tests/exp_zstd_test.aln",
+    "tests/exp_lz4_test.aln",
+    "tests/exp_compression_scale_test.aln",
+    "tests/exp_compression_mutations_test.aln",
     "tests/exp_crypto_test.aln",
     "tests/exp_crypto_mem_test.aln",
     "tests/exp_webauth_test.aln",
@@ -2768,6 +2773,17 @@ function xrtFmtCheckFiles(repoRoot) {
       )
     )
   );
+}
+
+/** Adds the experimental compression gates to the regular test wave. */
+function xrtCompressionJobs(cfg) {
+  const repo = cfg.get("repo");
+  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
+  const env = [cons("PATH", cfg.get("script-path"))];
+  return [
+    xrtCmdJob("exp-zstd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, null),
+    xrtCmdJob("exp-lz4-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, null)
+  ];
 }
 
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
@@ -2982,7 +2998,7 @@ function xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog) {
   if ((testConfig === null)) {
     return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
   } else {
-    const w1 = xrtWave1Jobs(cfg, irvLog);
+    const w1 = append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg));
     const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
     const st2 = ((jobs >= 6n) ? (() => {
       const q = al_div(jobs, 4n);

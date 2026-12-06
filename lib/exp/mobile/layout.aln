@@ -218,7 +218,13 @@
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
       ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
-      ((and in-row (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))) (res/Err (p/AM-ERR-INVALID)))
+      ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
+                       (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
+       (res/Err (p/AM-ERR-INVALID)))
+      ((and (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))
+            (or (not (null (ui/vnode-children n)))
+                (= (len (ui/vnode-get-str n (p/AM-PROP-NATIVE-KIND))) 0)))
+       (res/Err (p/AM-ERR-INVALID)))
       (t
        (let* ((st (ui/vnode-style n))
               (kind (ui/vnode-kind n))

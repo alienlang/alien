@@ -3651,9 +3651,10 @@ def xa_air_opt_l_kind_guard_fold(fn):
             )
 
 # Public AIR-L Entry Points
-# Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-# availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-# and alloc coalescing, followed by natural-loop invariant code motion (xa-air-opt-licm-fn).
+# Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+# folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+# merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
+# motion (xa-air-opt-licm-fn).
 def xa_air_opt_l_fn(fn0):
     return xa_air_opt_licm_fn(xa_air_opt_l_fn_core(fn0))
 
@@ -3672,10 +3673,21 @@ def xa_air_opt_l_fn_core(fn0):
     has_hcase = nth(3, sr)
     tr = (cons(sr_blks, None) if (nb <= 1) else xa_air_opt_l_jump_thread_core_opt(sr_blks, has_hcase))
     rr0 = (None if (al_truthy(tail(tr)) or al_truthy(has_hcase)) else sr_rr)
-    sc = (
-        [head(tr), blkidx0, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(nb, 1) else None)]
+    sp = (
+        cons(head(tr), None)
         if (nb <= 1)
-        else xa_air_opt_l_simp_cfg_core(head(tr), blocks0, blkidx0, valtbl0, rr0, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
+        else xa_air_opt_l_sb_pos_core(head(tr), blkidx0, rr0, has_hnd, has_hcase)
+    )
+    tr0 = (
+        xa_air_opt_l_jump_thread_core_opt(head(sp), has_hcase)
+        if al_truthy(tail(sp))
+        else cons(head(sp), None)
+    )
+    rr1 = (None if al_truthy(tail(sp)) else rr0)
+    sc = (
+        [head(tr0), blkidx0, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(nb, 1) else None)]
+        if (nb <= 1)
+        else xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx0, valtbl0, rr1, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
     )
     sc_blks = nth(0, sc)
     sc_blkidx = nth(1, sc)
@@ -3697,6 +3709,8 @@ def xa_air_opt_l_fn_core(fn0):
     cr = xa_air_opt_l_coalesce_blks(head(dr), 0, al_len(head(dr)), None, None)
     if (al_truthy(sr_chg) or
         al_truthy(tail(tr)) or
+        al_truthy(tail(sp)) or
+        al_truthy(tail(tr0)) or
         al_truthy(sc_chg) or
         al_truthy(nth(1, gv)) or
         al_truthy(tail(tr1)) or

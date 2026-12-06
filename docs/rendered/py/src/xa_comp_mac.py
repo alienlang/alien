@@ -996,6 +996,10 @@ def xa_builtin_info_ffi(name):
         return [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
     elif al_equal(name, "ffi-copy-at"):
         return [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
+    elif al_equal(name, "ffi-scan-copy-json-str"):
+        return [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
+    elif al_equal(name, "ffi-parse-i64-to"):
+        return [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
     elif al_equal(name, "ffi-read-f64-vec"):
         return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     elif al_equal(name, "ffi-read-f64-vec-into!"):
@@ -1214,6 +1218,8 @@ def xa_builtin_info_st(name):
         return [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
     elif al_equal(name, "strbuf-push-slice!"):
         return [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    elif al_equal(name, "strbuf-push-backref!"):
+        return [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
     elif al_equal(name, "strbuf-push-i64!"):
         return [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
     elif al_equal(name, "strbuf-to-str"):
@@ -3181,7 +3187,9 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 1
         else:
             return 0
-    elif (al_equal(argc, 5) and al_equal(hname, "ffi-copy-at")):
+    elif (al_equal(argc, 5) and al_truthy(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to"))):
+        return 1
+    elif (al_equal(argc, 6) and al_equal(hname, "ffi-scan-copy-json-str")):
         return 1
     else:
         return 0

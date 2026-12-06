@@ -1,0 +1,167 @@
+;;; Zstandard literal sections and Huffman trees (RFC 8878, Sections 3.1.1.3.1 and 4.2).
+(module exp.zstd_huff
+  (export Huff no-huff read-huff literals)
+  (import exp.compress_bytes :as b)
+  (import exp.zstd_fse :as f)
+
+  ;; A full-width lookup maps a prefix to (symbol * 16 + width).
+  (struct Huff (depth i64) (tab i64-vec))
+
+  ;; An empty Huffman table prohibits treeless literals until initialized.
+  (def no-huff () -> Huff (make-huff 0 (i64-vec-make 0 0)))
+
+  ;; Unpacks direct four-bit weights in natural symbol order.
+  (def- direct ((s str) (p i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i n) out
+      (let ((x (byte s (fx+ p (fxshr i 1)))))
+        (direct s p (fx+ i 1) n (i64-vec-set out i (if (fx= (fxand i 1) 0) (fxshr x 4) (fxand x 15)))))))
+
+  ;; Alternates the FSE lanes; only the final two values may be emitted without a full transition.
+  (def- weight-loop ((s str) (end i64) (floor i64) (cur i64) (tab i64-vec) (a i64) (c i64)
+                     (i i64) (out !i64-vec)) -> (values i64 i64-vec)
+    (if (fx>= i 254) (values -1 out)
+      (let* ((entry (i64-vec-ref tab a)) (width (f/fse-width entry)) (next (fx- cur width))
+             ((out1 !i64-vec) (i64-vec-set out i (f/fse-symbol entry))))
+        (if (fx< next floor)
+          (values (fx+ i 2) (i64-vec-set out1 (fx+ i 1) (f/fse-symbol (i64-vec-ref tab c))))
+          (weight-loop s end floor next tab c (fx+ (f/fse-base entry) (f/bits-at s end next width)) (fx+ i 1) out1)))))
+
+  ;; Decompresses the weights using the table's two initial reverse-stream states.
+  (def- encoded-weights ((s str) (p i64) (end i64)) -> (values i64 i64-vec)
+    (bind ((table f/Fse) (q i64)) (f/read-fse s p end 12 6)
+      (let* ((lg (f/fse-log table)) (cur (f/reverse-end s (if (fx< q 0) end q) end))
+             (floor (fxshl q 3)) (first (fx- cur lg)) (second (fx- first lg)))
+        (if (or (fx< q 0) (fx< cur 0) (fx< second floor)) (values -1 (i64-vec-make 0 0))
+          (weight-loop s end floor second (f/fse-tab table) (f/bits-at s end first lg) (f/bits-at s end second lg)
+                       0 (i64-vec-make 256 0))))))
+
+  ;; Computes occupied Kraft slots and rejects weights beyond the format's tree depth.
+  (def- weight-total ((ws i64-vec) (i i64) (n i64) (sum i64) (ones i64)) -> (values i64 i64)
+    (cond ((fx= i n) (values sum ones))
+          (t (let ((w (i64-vec-ref ws i)))
+               (cond ((fx> w 11) (values -1 ones))
+                     ((fx= w 0) (weight-total ws (fx+ i 1) n sum ones))
+                     (t (weight-total ws (fx+ i 1) n (fx+ sum (fxshl 1 (fx- w 1))) (if (fx= w 1) (fx+ ones 1) ones))))))))
+
+  ;; Fills the consecutive table slots sharing this prefix.
+  (def- fill ((tab !i64-vec) (p i64) (end i64) (entry i64)) -> !i64-vec
+    (if (fx= p end) tab (fill (i64-vec-set tab p entry) (fx+ p 1) end entry)))
+
+  ;; Assigns canonical prefixes by ascending weight and then ascending symbol.
+  (def- canonical ((ws i64-vec) (n i64) (last i64) (depth i64) (w i64) (i i64) (p i64)
+                    (tab !i64-vec)) -> i64-vec
+    (cond ((fx> w depth) tab)
+          ((fx> i n) (canonical ws n last depth (fx+ w 1) 0 p tab))
+          ((fx= (if (fx= i n) last (i64-vec-ref ws i)) w)
+           (let ((end (fx+ p (fxshl 1 (fx- w 1)))) (entry (fxor (fxshl i 4) (fx- (fx+ depth 1) w))))
+             (canonical ws n last depth w (fx+ i 1) end (fill tab p end entry))))
+          (t (canonical ws n last depth w (fx+ i 1) p tab))))
+
+  ;; Recovers the implicit last weight and checks that the tree exactly fills its prefix space.
+  (def- from-weights ((ws i64-vec) (n i64) (p i64)) -> (values Huff i64)
+    (if (fx< n 1) (values (no-huff) -1)
+      (bind ((sum i64) (ones i64)) (weight-total ws 0 n 0 0)
+        (if (or (fx<= sum 0) (fx>= sum 2048)) (values (no-huff) -1)
+          (let* ((depth (b/bit-length sum)) (size (fxshl 1 depth)) (gap (fx- size sum))
+                 (rank1 (fx+ ones (if (fx= gap 1) 1 0))))
+            (if (or (fx< rank1 2) (fx= (fxand rank1 1) 1) (fx> (fxand gap (fx- gap 1)) 0))
+              (values (no-huff) -1)
+              (values (make-huff depth (canonical ws n (b/bit-length gap) depth 1 0 0 (i64-vec-make size 0))) p)))))))
+
+  ;; Decodes either Huffman tree header representation without reading past its enclosing section.
+  (def read-huff ((s str) (p i64) (end i64)) -> (values Huff i64)
+    (if (fx>= p end) (values (no-huff) -1)
+      (let* ((h (byte s p)) (q (fx+ p 1)) (n (fx- h 127))
+             (r (fx+ q (if (fx< h 128) h (fxshr (fx+ n 1) 1)))))
+        (cond ((fx> r end) (values (no-huff) -1))
+              ((fx< h 128)
+               (bind ((count i64) (ws i64-vec)) (encoded-weights s q r) (from-weights ws count r)))
+              (t (from-weights (direct s q 0 n (i64-vec-make n 0)) n r))))))
+
+  ;; Decodes exactly the advertised number of symbols, with zero padding for lookup only.
+  (def- huff-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i64-vec)
+                   (left i64) (out !strbuf)) -> (values bool str)
+    (cond ((fx= left 0) (if (fx= cur floor) (values t (strbuf-to-str out)) (values nil "")))
+          ((fx<= cur floor) (values nil ""))
+          (t (let* ((n (b/min-size depth (fx- cur floor)))
+                    (key (fxshl (f/bits-at s end (fx- cur n) n) (fx- depth n)))
+                    (entry (i64-vec-ref tab key)) (width (fxand entry 15)))
+               (if (or (fx= width 0) (fx> width n)) (values nil "")
+                 (huff-loop s end floor (fx- cur width) depth tab (fx- left 1)
+                            (strbuf-push-byte! out (fxshr entry 4))))))))
+
+  ;; Consumes a 56-bit reverse reservoir, refilling only when a full lookup no longer fits.
+  (def- reservoir ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64)
+                    (tab i64-vec) (left i64) (out !strbuf)) -> (values bool str)
+    (cond ((fx= left 0) (if (fx= (fx+ base avail) floor) (values t (strbuf-to-str out)) (values nil "")))
+          ((fx< avail depth) (refill s end floor (fx+ base avail) depth tab left out))
+          (t (let* ((key (fxand (fxshr word (fx- avail depth)) (fx- (fxshl 1 depth) 1)))
+                    (entry (i64-vec-ref tab key)) (width (fxand entry 15)))
+               (if (fx= width 0) (values nil "")
+                 (reservoir s end floor base word (fx- avail width) depth tab (fx- left 1)
+                            (strbuf-push-byte! out (fxshr entry 4))))))))
+
+  ;; Uses two overlapping 32-bit loads, avoiding both unbounded look-behind and a boxed u64.
+  (def- refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i64-vec)
+                 (left i64) (out !strbuf)) -> (values bool str)
+    (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
+      (if (fx< base floor) (huff-loop s end floor cur depth tab left out)
+        (let ((word (fxor (fxand (bytes-u32-at s p) 16777215) (fxshl (bytes-u32-at s (fx+ p 3)) 24))))
+          (reservoir s end floor base word (fx- cur base) depth tab left out)))))
+
+  ;; A stream's end marker bounds every prefix lookup, including those near the first byte.
+  (def- huff-stream ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool str)
+    (let ((cur (f/reverse-end s p end)))
+      (if (fx< cur 0) (values nil "")
+        (refill s end (fxshl p 3) cur (huff-depth tree) (huff-tab tree) n (strbuf-new n)))))
+
+  ;; Reads the jump table and decodes four independently delimited Huffman streams.
+  (def- four-streams ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool str)
+    (if (or (fx< n 6) (fx> (fx+ p 6) end)) (values nil "")
+      (let* ((a (fx+ p 6)) (c (fx+ a (b/le16 s p))) (d (fx+ c (b/le16 s (fx+ p 2))))
+             (e (fx+ d (b/le16 s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
+        (if (or (fx< last 0) (fx>= e end)) (values nil "")
+          (bind ((ok-a bool) (x str)) (huff-stream s a c tree k)
+            (if (not ok-a) (values nil "")
+              (bind ((ok-b bool) (y str)) (huff-stream s c d tree k)
+                (if (not ok-b) (values nil "")
+                  (bind ((ok-c bool) (z str)) (huff-stream s d e tree k)
+                    (if (not ok-c) (values nil "")
+                      (bind ((ok-d bool) (w str)) (huff-stream s e end tree last)
+                        (if ok-d (values t (bytes-concat (list x y z w))) (values nil "")))))))))))))
+
+  ;; Returns the tree and byte range of regenerated literals, or a nonempty decoding error.
+  (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
+    (if (fx>= p end)
+      (values "zstd: missing literals header" p prev "" 0 0)
+      (let* ((x (byte s p))
+             (kind (fxand x 3))
+             (fmt (fxand (fxshr x 2) 3))
+             (raw (fx< kind 2))
+             (hs
+               (cond
+                 (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1)))
+                 ((fx< fmt 2) 3)
+                 (t (fx+ fmt 2))))
+             (q (fx+ p hs)))
+        (if (fx> q end)
+          (values "zstd: truncated literals header" p prev "" 0 0)
+          (let* ((h (b/le s p hs))
+                 (bits
+                   (cond
+                     ((fx< fmt 2) 10)
+                     ((fx= fmt 2) 14)
+                     (t 18)))
+                 (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
+                 (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
+                 (r (fx+ q k)))
+            (cond ((fx> n max) (values msg p prev "" 0 0))
+                  ((fx> r end) (values "zstd: truncated literals" p prev "" 0 0))
+                  ((fx= kind 0) (values "" r prev s q n))
+                  ((fx= kind 1) (values "" r prev (b/repeat-byte (byte s q) n) 0 n))
+                  (t (bind ((tree Huff) (start i64)) (if (fx= kind 2) (read-huff s q r) (values prev q))
+                       (if (or (fx< start 0) (fx= (huff-depth tree) 0)) (values "zstd: invalid Huffman tree" p prev "" 0 0)
+                         (bind ((ok bool) (decoded str))
+                           (if (fx= fmt 0) (huff-stream s start r tree n) (four-streams s start r tree n))
+                           (if ok (values "" r tree decoded 0 n)
+                             (values "zstd: invalid Huffman literals" p prev "" 0 0)))))))))))))

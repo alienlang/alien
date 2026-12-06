@@ -1815,6 +1815,7 @@
     (("rt_b_strbuf_push_byte" "rt_fbip_strbuf_push_byte") (cons 2 strbuf-push-byte!))
     (("rt_b_strbuf_push_str" "rt_fbip_strbuf_push_str") (cons 2 strbuf-push-str!))
     (("rt_b_strbuf_push_slice" "rt_fbip_strbuf_push_slice") (cons 4 strbuf-push-slice!))
+    (("rt_b_strbuf_push_backref" "rt_fbip_strbuf_push_backref") (cons 3 strbuf-push-backref!))
     (("rt_b_strbuf_push_i64" "rt_fbip_strbuf_push_i64") (cons 2 strbuf-push-i64!))
     (("rt_b_strbuf_clear" "rt_fbip_strbuf_clear") (cons 1 strbuf-clear!))
     (else nil)))

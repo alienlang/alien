@@ -1,7 +1,7 @@
 // [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
 
 /// Returns static data forms for uring/mmap error strings.
-/// The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+/// The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
 pub fn xa_air_rt_w1u_data() -> Val {
     vec![
         vec![sym("data"), "rt_d_w1u_bad_vec", "string", "uring: expected vec"],
@@ -125,7 +125,7 @@ pub fn xa_air_rt_w1u_fd_mmap_ro_routine() -> Val {
                     ],
                     vec![
                         sym("let"),
-                        vec![vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 24]]],
+                        vec![vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 8]]],
                         vec![
                             sym("if"),
                             vec![

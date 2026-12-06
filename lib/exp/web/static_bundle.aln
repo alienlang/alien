@@ -1,0 +1,223 @@
+;;; lib/exp/web/static_bundle.aln -- Pure verified static bundle serving for Alien-UI and WebAssembly apps
+;;; 100% pure (--caps none --strict-types). Uses startup-manifest VerifiedAsset records only (zero runtime
+;;; path traversal), exact MIME mapping, raw SVG rejection, mandatory X-Content-Type-Options: nosniff,
+;;; ETag + If-None-Match 304 Not Modified, Profile A Wasm CSP via exp.web.mw, and generation-pinned PWA
+;;; Cache-Control / Service-Worker-Allowed headers per docs/ALIEN-UI-DESIGN.md sections 7.1 and 7.3.
+
+(module exp.web.static_bundle
+  (export
+    StaticBundle staticbundle-assets staticbundle-contents staticbundle-csp-cfg
+    staticbundle-sw-scope staticbundle-default-index
+    static-bundle-empty static-bundle-with-csp static-bundle-with-sw-scope static-bundle-with-default-index
+    static-bundle-mime-for-path static-bundle-cache-control-for-path
+    static-bundle-add-asset static-bundle-add-manifest-asset
+    static-bundle-handle-req static-bundle-handler)
+
+  (import result :as res)
+  (import exp.web.types :as wt)
+  (import exp.web.mw :as mw)
+
+  ;; Immutable startup-verified static web bundle manifest with Profile A Wasm CSP and PWA headers.
+  (struct StaticBundle
+    (assets (map str wt/VerifiedAsset))
+    (contents (map str str))
+    (csp-cfg mw/CspCfg)
+    (sw-scope str)
+    (default-index str))
+
+  ;; Construct an empty StaticBundle defaulting to Profile A Wasm CSP (allow-wasm-eval = t) and "/index.html".
+  (def static-bundle-empty () -> StaticBundle
+    (make-staticbundle (map) (map) (mw/wasm-csp-cfg 0) "" "/index.html"))
+
+  ;; Return a copy of bundle using an explicit CspCfg (e.g. wasm-csp-cfg with a loopback dev WS port).
+  (def static-bundle-with-csp ((b StaticBundle) (cfg mw/CspCfg)) -> StaticBundle
+    (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) cfg
+      (staticbundle-sw-scope b) (staticbundle-default-index b)))
+
+  ;; Return a copy of bundle configuring the Service-Worker-Allowed scope header emitted on sw.js responses.
+  (def static-bundle-with-sw-scope ((b StaticBundle) (scope str)) -> (res/Result StaticBundle str)
+    (if (and (fx> (len scope) 0) (not (wt/valid-header-val-p scope)))
+      (res/Err "static-bundle: invalid Service-Worker-Allowed scope header value")
+      (res/Ok (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
+                (staticbundle-csp-cfg b) scope (staticbundle-default-index b)))))
+
+  ;; Return a copy of bundle configuring the default index asset path mapped from "/".
+  (def static-bundle-with-default-index ((b StaticBundle) (idx str)) -> StaticBundle
+    (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
+      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx))
+
+  ;; True iff path ends with lowercase ASCII suffix suf.
+  (def- ends-with-ci-p ((path str) (suf str)) -> bool
+    (let ((pl (len path))
+          (sl (len suf)))
+      (and (fx>= pl sl)
+           (equal (wt/ascii-lower (sub path (fx- pl sl) pl)) suf))))
+
+  ;; Reject control bytes, backslash, query/fragment delimiters, and ".." traversal in URL paths.
+  (def- safe-url-path-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx<= b 31) (fx= b 127) (fx= b 92) (fx= b 63) (fx= b 35)) nil)
+          ((and (fx= b 46) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
+          (t (safe-url-path-loop s (fx+ i 1) n))))))
+
+  ;; True iff path is a normalized absolute URL path with zero traversal, backslash, or control bytes.
+  (def- safe-url-path-p ((path str)) -> bool
+    (let ((n (len path)))
+      (and (fx> n 0) (fx= (byte path 0) 47) (safe-url-path-loop path 0 n))))
+
+  ;; True iff path refers to a Service Worker script (sw.js).
+  (def- sw-script-path-p ((path str)) -> bool
+    (or (equal (wt/ascii-lower path) "/sw.js") (ends-with-ci-p path "/sw.js")))
+
+  ;; True iff path refers to the Service Worker state blob (__sw_state.json).
+  (def- sw-state-path-p ((path str)) -> bool
+    (or (equal (wt/ascii-lower path) "/__sw_state.json") (ends-with-ci-p path "/__sw_state.json")))
+
+  ;; True iff path is an HTML document (.html or .htm).
+  (def- html-path-p ((path str)) -> bool
+    (or (ends-with-ci-p path ".html") (ends-with-ci-p path ".htm")))
+
+  ;; Resolve canonical MIME Content-Type for Alien-UI and WebAssembly static bundle assets.
+  (def static-bundle-mime-for-path ((path str)) -> str
+    (cond
+      ((ends-with-ci-p path ".wasm") "application/wasm")
+      ((or (ends-with-ci-p path ".mjs") (ends-with-ci-p path ".js")) "text/javascript; charset=utf-8")
+      ((ends-with-ci-p path ".webmanifest") "application/manifest+json")
+      ((html-path-p path) "text/html; charset=utf-8")
+      ((ends-with-ci-p path ".ambc") "application/octet-stream")
+      ((ends-with-ci-p path ".css") "text/css; charset=utf-8")
+      ((ends-with-ci-p path ".json") "application/json; charset=utf-8")
+      ((ends-with-ci-p path ".png") "image/png")
+      ((or (ends-with-ci-p path ".jpg") (ends-with-ci-p path ".jpeg")) "image/jpeg")
+      ((ends-with-ci-p path ".webp") "image/webp")
+      ((ends-with-ci-p path ".svg") "image/svg+xml")
+      (t "application/octet-stream")))
+
+  ;; Compute Cache-Control policy for path: no-cache for sw.js/__sw_state.json/HTML/manifest, immutable for /v/ hashed assets.
+  (def static-bundle-cache-control-for-path ((path str)) -> str
+    (cond
+      ((or (sw-script-path-p path) (sw-state-path-p path)
+           (html-path-p path) (ends-with-ci-p path ".webmanifest"))
+       "no-cache")
+      ((fx>= (string-find path "/v/" 0) 0)
+       "public, max-age=31536000, immutable")
+      (t "public, max-age=3600")))
+
+  ;; Validate asset path and MIME, rejecting raw SVG and active XML/XHTML even if allow-html is truthy.
+  (def- register-verified-asset ((root-dir str) (url-path str) (size i64) (etag str) (allow-html bool))
+    -> (res/Result wt/VerifiedAsset str)
+    (if (not (safe-url-path-p url-path))
+      (res/Err "static-bundle: unsafe url-path rejected")
+      (let* ((ct (static-bundle-mime-for-path url-path))
+             (is-html (html-path-p url-path)))
+        (cond
+          ((and (wt/forbidden-html-mime-p ct) (not is-html))
+           (res/Err "static-bundle: raw SVG/XML assets are rejected (active script risk)"))
+          (t
+           (wt/verified-asset-create root-dir url-path ct size etag (and allow-html is-html)))))))
+
+  ;; Register an in-memory VerifiedAsset into bundle via verified-asset-create (rejecting traversal and raw SVG).
+  (def static-bundle-add-asset ((b StaticBundle) (root-dir str) (url-path str)
+                                (body str) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
+    (match (register-verified-asset root-dir url-path (len body) etag allow-html)
+      ((res/Err e) (res/Err e))
+      ((res/Ok va)
+       (res/Ok (make-staticbundle
+                 (put (staticbundle-assets b) url-path va)
+                 (put (staticbundle-contents b) url-path body)
+                 (staticbundle-csp-cfg b)
+                 (staticbundle-sw-scope b)
+                 (staticbundle-default-index b))))))
+
+  ;; Register a disk-backed RespAssetId VerifiedAsset into bundle without storing body bytes in memory.
+  (def static-bundle-add-manifest-asset ((b StaticBundle) (root-dir str) (url-path str)
+                                         (size i64) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
+    (match (register-verified-asset root-dir url-path size etag allow-html)
+      ((res/Err e) (res/Err e))
+      ((res/Ok va)
+       (res/Ok (make-staticbundle
+                 (put (staticbundle-assets b) url-path va)
+                 (staticbundle-contents b)
+                 (staticbundle-csp-cfg b)
+                 (staticbundle-sw-scope b)
+                 (staticbundle-default-index b))))))
+
+  ;; Strip optional RFC 9110 weak ETag prefix "W/" for conditional If-None-Match comparison.
+  (def- strip-weak-etag ((s str)) -> str
+    (let ((t0 (wt/trim-ows s)))
+      (if (and (fx>= (len t0) 2) (string-eq-at t0 0 "W/"))
+        (sub t0 2 (len t0))
+        t0)))
+
+  ;; Scan comma-separated If-None-Match tags for a match against want or wildcard "*".
+  (def- etag-match-loop ((inm str) (pos i64) (n i64) (want str)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((c0 (bytes-find-byte inm pos 44))
+             (end (if (fx< c0 0) n c0))
+             (tok (strip-weak-etag (sub inm pos end))))
+        (if (or (equal tok "*") (equal tok want))
+          t
+          (etag-match-loop inm (fx+ end 1) n want)))))
+
+  ;; True iff If-None-Match header matches asset-etag.
+  (def- if-none-match-p ((inm (? str)) (asset-etag str)) -> bool
+    (if (null inm)
+      nil
+      (etag-match-loop inm 0 (len inm) (strip-weak-etag asset-etag))))
+
+  ;; Attach mandatory nosniff, ETag, Cache-Control, Profile A CSP (no per-request nonce because static HTML is served verbatim), framing, and optional SW scope headers.
+  (def- apply-bundle-headers ((resp wt/WebResp) (b StaticBundle) (path str) (etag str)) -> wt/WebResp
+    (let* ((r1 (wt/resp-with-header resp "etag" etag))
+           (r2 (wt/resp-with-header r1 "cache-control" (static-bundle-cache-control-for-path path)))
+           (r3 (wt/resp-with-header r2 "x-content-type-options" "nosniff"))
+           (r4 (wt/resp-with-header r3 "x-frame-options" "DENY"))
+           (r5 (wt/resp-with-header r4 "referrer-policy" "strict-origin-when-cross-origin"))
+           (r6 (wt/resp-with-header r5 "content-security-policy" (mw/csp-policy-str-opt "" (staticbundle-csp-cfg b))))
+           (scope (staticbundle-sw-scope b)))
+      (if (and (sw-script-path-p path) (fx> (len scope) 0))
+        (wt/resp-with-header r6 "service-worker-allowed" scope)
+        r6)))
+
+  ;; Resolve request path against bundle, mapping "/" to default-index when "/" is not explicitly registered.
+  (def- resolve-bundle-path ((b StaticBundle) (req-path str)) -> str
+    (let ((assets (staticbundle-assets b)))
+      (if (and (equal req-path "/") (null (get assets "/")))
+        (staticbundle-default-index b)
+        req-path)))
+
+  ;; Serve a GET or HEAD request from a verified StaticBundle manifest with ETag/304, nosniff, and Profile A CSP.
+  (def static-bundle-handle-req ((b StaticBundle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((meth (wt/webreq-method req))
+          (raw-path (wt/webreq-path req)))
+      (cond
+        ((and (not (equal meth "GET")) (not (equal meth "HEAD")))
+         (wt/resp-with-header
+           (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD")
+           "x-content-type-options" "nosniff"))
+        ((not (safe-url-path-p raw-path))
+         (wt/resp-with-header (wt/resp-text 400 "Bad Request: unsafe asset path") "x-content-type-options" "nosniff"))
+        (t
+         (let* ((path (resolve-bundle-path b raw-path))
+                (va (get (staticbundle-assets b) path)))
+           (if (null va)
+             (wt/resp-with-header (wt/resp-text 404 "Asset Not Found") "x-content-type-options" "nosniff")
+             (let ((etag (wt/verifiedasset-etag va))
+                   (ct (wt/verifiedasset-content-type va)))
+               (if (if-none-match-p (wt/req-header-get req "if-none-match") etag)
+                 (apply-bundle-headers (wt/resp-empty 304) b path etag)
+                 (let* ((body0 (get (staticbundle-contents b) path))
+                        (r0 (cond
+                              ((null body0) (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct))
+                              ((and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
+                               (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body0) "content-type" ct))
+                              (t (wt/resp-bytes 200 ct body0)))))
+                   (apply-bundle-headers r0 b path etag))))))))))
+
+  ;; Adapt a StaticBundle into a pure exp.web.mw WebHandler for direct use with exp.web.server.
+  (def static-bundle-handler ((b StaticBundle)) -> (mw/WebHandler !pure)
+    (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+      (static-bundle-handle-req b req env))))

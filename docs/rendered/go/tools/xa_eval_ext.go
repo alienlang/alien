@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1457 fns, 0 structs | 161 effectful]
+// [Alien pure view (go) | 1459 fns, 0 structs | 161 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 package alien
 
@@ -15093,6 +15093,10 @@ func init() {
 	xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any)
 }
 
+func init() {
+	xaeDefB(xaeBStrbufPushBackref, "strbuf-push-backref!", strbufPushBackrefBang, any, any, any)
+}
+
 // Delegate span validation and copy-on-write to the native shared append.
 // local
 func xaeBStrbufPushSlice(args []any, genv any) Strbuf {
@@ -23568,22 +23572,16 @@ func xaeNflPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
 	} else {
-		return xaeNflPk3(
-			alTail(rev),
-			alWrap((i - 1)),
-			ma,
-			mb,
-			mc,
-			alCons(alCons(func() any {
-				if (i == 0) {
-					return ma
-				} else if (i == 1) {
-					return mb
-				} else {
-					return mc
-				}
-			}(), alHead(rev)), stk),
-		)
+		m := func() any {
+			if (i == 0) {
+				return ma
+			} else if (i == 1) {
+				return mb
+			} else {
+				return mc
+			}
+		}()
+		return xaeNflPk3(alTail(rev), alWrap((i - 1)), ma, mb, mc, alCons(alCons(m, alHead(rev)), stk))
 	}
 }
 
@@ -23611,6 +23609,31 @@ func xaeNflPopN(n int64, vals []any, acc any) AlPair {
 		return alCons(acc, vals)
 	} else {
 		return xaeNflPopN(alWrap((n - 1)), alTail(vals), alCons(alHead(vals), acc))
+	}
+}
+
+// True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+func xaeNflSameP(a any, b any) any {
+	if alEq(a, b) {
+		return true
+	} else if (pairp(a) && pairp(b) && alEq(alHead(a), alHead(b))) {
+		return xaeNflSameP(alTail(a), alTail(b))
+	} else {
+		return nil
+	}
+}
+
+// True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+func xaeNflVecSameP(xs any, v any, i any) any {
+	if (xs == nil) {
+		return true
+	} else {
+		return alAnd(
+			alEq(alHead(xs), alAt(v, i)),
+			func() any {
+				return xaeNflVecSameP(alTail(xs), v, alWrap((i + 1)))
+			},
+		)
 	}
 }
 
@@ -23666,26 +23689,23 @@ func xaeNflVisitQqPair(kind any, x any, stk any, vals any) any {
 	if alEqual(hn, "__xa_vec_lit") {
 		n := xaeNflListLen(x, 0)
 		dtl := xaeNflListTail(x)
-		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, nil)), stk) }()
+		stk1 := func() any { if (!(dtl == nil)) { return alCons(alCons(kind, dtl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, nil, x}), stk) }()
 		return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), kind, kind, kind, stk1), vals)
 	} else if ((alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) &&
 		pairp(tl) &&
 		(alTail(tl) == nil)) {
 		nk := func() any { if (kind == 10) { return 1 }; return alWrap((kind - 1)) }()
 		return xaeNflLoop(
-			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons(nk, alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else if (alEqual(hn, "quasiquote") && pairp(tl) && (alTail(tl) == nil)) {
 		return xaeNflLoop(
-			alCons(alCons(1, hd), alCons(alCons(alWrap((kind + 1)), alHead(tl)), alCons(alCons(2, alCons(2, nil)), stk))),
+			alCons(alCons(1, hd), alCons(alCons(alWrap((kind + 1)), alHead(tl)), alCons(alCons(2, []any{2, nil, x}), stk))),
 			vals,
 		)
 	} else {
-		return xaeNflLoop(
-			alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, nil), stk))),
-			vals,
-		)
+		return xaeNflLoop(alCons(alCons(kind, hd), alCons(alCons(kind, tl), alCons(alCons(8, x), stk))), vals)
 	}
 }
 
@@ -23698,7 +23718,7 @@ func xaeNflVisitPair(kind any, x any, stk any, vals any) any {
 		tl := xaeNflListTail(x)
 		hn := func() any { if symbolp(alHead(x)) { return stringDowncase(alStr(alHead(x))) }; return "" }()
 		md := xaeNflModes(kind, hn)
-		stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, n), stk)) }; return alCons(alCons(2, alCons(n, tl)), stk) }()
+		stk1 := func() any { if ((!(tl == nil)) && ((kind == 4) || ((kind == 6) && f64p(tl)))) { return alCons(alCons(nth(2, md), tl), alCons(alCons(7, alCons(n, x)), stk)) }; return alCons(alCons(2, []any{n, tl, x}), stk) }()
 		return xaeNflLoop(
 			xaeNflPk3(xaeNflRevKids(x, nil), alWrap((n - 1)), alHead(md), nth(1, md), nth(2, md), stk1),
 			vals,
@@ -23713,7 +23733,12 @@ func xaeNflVisit(kind any, x any, stk any, vals any) any {
 	} else if vecp(x) {
 		n := alLen(x)
 		return xaeNflLoop(
-			xaeNflPushVecElems(x, alWrap((n - 1)), xaeNflVecMode(kind), alCons(alCons(3, n), stk)),
+			xaeNflPushVecElems(
+				x,
+				alWrap((n - 1)),
+				xaeNflVecMode(kind),
+				alCons(alCons(3, alCons(n, x)), stk),
+			),
 			vals,
 		)
 	} else if f64p(x) {
@@ -23723,7 +23748,8 @@ func xaeNflVisit(kind any, x any, stk any, vals any) any {
 	}
 }
 
-// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+// reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 func xaeNflLoop(stk any, vals any) any {
 	if (stk == nil) {
 		return alHead(vals)
@@ -23732,18 +23758,29 @@ func xaeNflLoop(stk any, vals any) any {
 		kind := alHead(fr)
 		x := alTail(fr)
 		if (kind == 2) {
-			pr := xaeNflPopN(alHead(x), vals, alTail(x))
-			return xaeNflLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
-		} else if (kind == 3) {
-			pr := xaeNflPopN(x, vals, nil)
-			return xaeNflLoop(alTail(stk), alCons(alApply(vec, alHead(pr)), alTail(pr)))
-		} else if (kind == 7) {
-			pr := xaeNflPopN(x, alTail(vals), alHead(vals))
-			return xaeNflLoop(alTail(stk), alCons(alHead(pr), alTail(pr)))
-		} else if (kind == 8) {
+			pr := xaeNflPopN(alHead(x), vals, nth(1, x))
 			return xaeNflLoop(
 				alTail(stk),
-				alCons(alCons(alHead(alTail(vals)), alHead(vals)), alTail(alTail(vals))),
+				alCons(func() any { if alTruthy(xaeNflSameP(alHead(pr), nth(2, x))) { return nth(2, x) }; return alHead(pr) }(), alTail(pr)),
+			)
+		} else if (kind == 3) {
+			pr := xaeNflPopN(alHead(x), vals, nil)
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaeNflVecSameP(alHead(pr), alTail(x), 0)) { return alTail(x) }; return alApply(vec, alHead(pr)) }(), alTail(pr)),
+			)
+		} else if (kind == 7) {
+			pr := xaeNflPopN(alHead(x), alTail(vals), alHead(vals))
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if alTruthy(xaeNflSameP(alHead(pr), alTail(x))) { return alTail(x) }; return alHead(pr) }(), alTail(pr)),
+			)
+		} else if (kind == 8) {
+			a := alHead(alTail(vals))
+			d := alHead(vals)
+			return xaeNflLoop(
+				alTail(stk),
+				alCons(func() any { if (alEq(a, alHead(x)) && alEq(d, alTail(x))) { return x }; return alCons(a, d) }(), alTail(alTail(vals))),
 			)
 		} else {
 			return xaeNflVisit(kind, x, alTail(stk), vals)
@@ -27781,6 +27818,8 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBStrbufPushStr(argVals, genv)
 	case alSym("strbuf-push-slice!"):
 		return xaeBStrbufPushSlice(argVals, genv)
+	case alSym("strbuf-push-backref!"):
+		return xaeBStrbufPushBackref(argVals, genv)
 	case alSym("strbuf-push-i64!"):
 		return xaeBStrbufPushI64(argVals, genv)
 	case alSym("strbuf-to-str"):
@@ -27989,7 +28028,7 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
 		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -28329,7 +28368,7 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBPfold(argVals, genv)
 	case alSym("force"):
 		return xaeBForce(argVals, genv)
-	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"):
+	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-push-backref!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"):
 		return xaeDispatchStrbuf(bname, argVals, genv)
 	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("sha256"), alSym("hmac-sha256"):
 		if (xaeGenvTryDepth(genv) > 0) {
@@ -28522,6 +28561,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("strbuf-push-str!"),
 			alSym("strbuf-push-slice!"),
 			alSym("strbuf-push-i64!"),
+			alSym("strbuf-push-backref!"),
 			alSym("strbuf-to-str"),
 			alSym("strbuf-clear!"),
 			alSym("slice"),
@@ -28636,6 +28676,8 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-write-f64"),
 			alSym("ffi-span-eq"),
 			alSym("ffi-copy-at"),
+			alSym("ffi-scan-copy-json-str"),
+			alSym("ffi-parse-i64-to"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),
@@ -28742,6 +28784,8 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-write-f64"),
 			alSym("ffi-span-eq"),
 			alSym("ffi-copy-at"),
+			alSym("ffi-scan-copy-json-str"),
+			alSym("ffi-parse-i64-to"),
 			alSym("ffi-read-u8"),
 			alSym("ffi-write-u8"),
 			alSym("ffi-memcpy"),

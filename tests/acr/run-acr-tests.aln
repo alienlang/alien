@@ -744,6 +744,7 @@
                                     "t37_acr_observer"
                                     "t_w8g_obs_dns_rebind"
                                     "t_w8g_obs_engine_cascade"
+                                    "t_w8h_obs_engine_restart"
                                     "t38_acr_quic_h3"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"

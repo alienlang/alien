@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 89 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -1786,6 +1786,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_o2_fbip.aln",
 		"src/xa_comp_o2_noalloc.aln",
 		"src/xa_comp_caps.aln",
+		"src/xa_comp_caps_check.aln",
 		"src/xa_comp_effclaim.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_comp_modscope.aln",
@@ -2810,6 +2811,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_regex_perf_time.aln",
 		"tests/exp_deflate_test.aln",
 		"tests/exp_deflate_bomb_time.aln",
+		"tests/exp_zstd_test.aln",
+		"tests/exp_lz4_test.aln",
+		"tests/exp_compression_scale_test.aln",
+		"tests/exp_compression_mutations_test.aln",
 		"tests/exp_crypto_test.aln",
 		"tests/exp_crypto_mem_test.aln",
 		"tests/exp_webauth_test.aln",
@@ -2883,6 +2888,31 @@ func xrtFmtCheckFiles(repoRoot any) any {
 			),
 		),
 	)
+}
+
+// Adds the experimental compression gates to the regular test wave.
+func xrtCompressionJobs(cfg any) any {
+	repo := alGet(cfg, "repo")
+	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
+	env := []any{alCons("PATH", alGet(cfg, "script-path"))}
+	return []any{
+		xrtCmdJob(
+			"exp-zstd-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"zstd"}),
+			env,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-lz4-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"lz4"}),
+			env,
+			wd,
+			nil,
+		),
+	}
 }
 
 // Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
@@ -3620,7 +3650,7 @@ func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any 
 	if (testConfig == nil) {
 		return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
 	} else {
-		w1 := xrtWave1Jobs(cfg, irvLog)
+		w1 := append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg))
 		st1 := func() any { if (jobs > 1) { return xrtRunWave(st, jobs, w1) }; return xrtRunSerialList(st, w1) }()
 		st2 := func() any {
 			if (jobs >= 6) {
