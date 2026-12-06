@@ -2041,18 +2041,8 @@
       (xa-be-a64-emit (list mop rd ra rb rc))
       (xa-be-a64-store-gpr dst-xloc rd))))
 
-;; Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
-;; (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
-(def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st ins op0 c0)
-  (let ((rot (if (and (fx= c0 108) (fx> (len op0) 2) (fx= (char-code-at op0 2) 115))
-               (xa-be-a64-try-rotate insts i n air-fn ctx st)
-               nil)))
-    (if (null rot)
-      (xa-be-a64-lower-blk-insts-fuse insts i n bstart air-fn ctx st ins op0 c0)
-      (xa-be-a64-lower-blk-insts insts (fx+ i 3) n bstart air-fn ctx rot))))
-
 ;; Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
-(def- xa-be-a64-lower-blk-insts-fuse (insts i n bstart air-fn ctx st ins op0 c0)
+(def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st ins op0 c0)
   (cond
     ((fx>= i n) st)
     ((fx< (fx+ i 1) n)
@@ -2157,30 +2147,6 @@
            (op0 (xa-be-a64-op-str (xa-air-inst-op ins)))
            (c0 (if (fx> (len op0) 0) (char-code-at op0 0) 0)))
       (xa-be-a64-lower-blk-insts-op insts i n bstart air-fn ctx st ins op0 c0))))
-
-;; Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
-;; one `ror xd, xn, #(64-k)` (EXTR) from x's register into the destination's (x16 when spilled). Returns the new
-;; state, or nil. Writing d two instructions early is safe: only x and the dead halves end their lives in the window.
-(def xa-be-a64-try-rotate (insts i n air-fn ctx st)
-  (let ((m (xa-air-rotl-match insts i n (xa-air-fn-valtbl air-fn))))
-    (if (or (null m)
-            (not (equal (xa-be-a64-use-cnt-get (at ctx 8) (nth 3 m)) 1))
-            (not (equal (xa-be-a64-use-cnt-get (at ctx 8) (nth 4 m)) 1)))
-      nil
-      (let* ((loc-map (at ctx 2))
-             (vmap (at ctx 3))
-             (fr (at ctx 4))
-             (d-xloc (xa-be-a64-vreg-loc (nth 2 m) loc-map vmap fr))
-             (dg (xa-be-a64-op-gpr-id d-xloc))
-             (rd (if (fx>= dg 0) dg 16))
-             (xg (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (car m) loc-map vmap fr)))
-             (rn (if (fx>= xg 0) xg rd))
-             (st1 (if (fx>= xg 0)
-                    st
-                    (xa-be-a64-load-op-gpr (list 'var (car m)) rd loc-map vmap fr nil (at ctx 1) st))))
-        (->> st1
-          (xa-be-a64-emit (list 'ror-i64 rd rn (fx- 64 (nth 1 m))))
-          (xa-be-a64-store-gpr d-xloc rd))))))
 
 ;; Single-dispatch branch-fusion classifier checking `last-ins` and `br-cond-only-in-term-p` at most once per `br` block.
 ;; Returns `(cons 'tbz m)`, `(cons 'tst m)`, `(cons 'shc m)`, `'fuse`, or `nil`.
@@ -2432,12 +2398,6 @@
                   (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 31))
            errs
            (cons (cat "invalid ror-i32 operand at #" (str idx)) errs)))
-        (ror-i64
-         (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
-                  (xa-be-a64-chk-reg31-p (nth 2 ins))
-                  (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 63))
-           errs
-           (cons (cat "invalid ror-i64 operand at #" (str idx)) errs)))
         ((and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 ubfm sbfm)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
                   (xa-be-a64-chk-reg31-p (nth 2 ins))

@@ -1123,7 +1123,9 @@ function xaFncapFnNomEvarsP(fn, stypes) {
 
 /**
  * Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
- * projection out of one, or a call to a function whose declared return type publishes an effect variable.
+ * projection out of one (seen through a `__xa_uniq` binder tag), an ADT `match` field read whose accessor would be
+ * tracked (the checker types the binder as that accessor call), or a call to a function whose declared return type
+ * publishes an effect variable.
  * The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
  * dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
  */
@@ -1146,6 +1148,20 @@ function xaFncapEffTrackedP(e, bnd, stypes, depth) {
     return null;
   } else if ((!(xaSbHasP(al_str(head(e)), bnd) === null))) {
     return null;
+  } else if ((al_equal(al_str(head(e)), "__xa_uniq") && pairp(tail(tail(e))))) {
+    const spec = xaGtypMfldSpec(tail(e));
+    return al_or(
+      (
+        (!(spec === null))
+          ? (
+            (xaSbHasP(al_str(head(spec)), bnd) === null)
+              ? xaFncapFnRetEvarsP(al_str(head(spec)), stypes)
+              : null
+          )
+          : null
+      ),
+      () => xaFncapEffTrackedP(nth(2n, e), bnd, stypes, (depth + 1n))
+    );
   } else {
     const hn = stringDowncase(al_str(head(e)));
     if (al_truthy(xaFncapFnRetEvarsP(hn, stypes))) {

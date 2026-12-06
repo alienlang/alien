@@ -2045,7 +2045,6 @@ function xaBeA64PeepRunR6G7(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("rorv"):
     case sym("rorv32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("rbit"):
     case sym("clz"):
     case sym("rev"):
@@ -2839,7 +2838,6 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -3138,7 +3136,6 @@ function xaBeA64PeepPureDceP(ins) {
     case sym("rorv"):
     case sym("rorv32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("ubfm"):
     case sym("sbfm"):
     case sym("rbit"):
@@ -3233,7 +3230,6 @@ function xaBeA64PeepRetargetableP(ins) {
     case sym("rorv"):
     case sym("rorv32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("ubfm"):
     case sym("sbfm"):
     case sym("rbit"):

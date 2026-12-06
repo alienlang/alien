@@ -1200,7 +1200,6 @@ func xatCompilerModules() any {
 		"xa_air_opt_licm",
 		"xa_air_opt_kb",
 		"xa_air_opt_airl_b",
-		"xa_air_opt_pwf",
 		"xa_air_opt_selftest",
 		"xa_air_ra",
 		"xa_air_ra_live",

@@ -225,15 +225,6 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 						alValues(true, []any{xaireMkF64(fv)}),
 					),
 				)
-			case "rt_b_f64_vec_sum_u", "rt_b_f64_vec_dot_u":
-				bname := func() any { if alEqual(rname, "rt_b_f64_vec_sum_u") { return "rt_b_f64_vec_sum" }; return "rt_b_f64_vec_dot" }()
-				return xaireOkStar(
-					(rs(xaireCallPackedRt(bname, xairePackedRtSpec(bname), vals, st)))(),
-					xaireOkStar(
-						(fv(xaireRtUnboxF64(alHead(rs), dgen, mem)))(),
-						alValues(true, []any{xaireMkF64(fv)}),
-					),
-				)
 			case "rt_val_to_i64", "rt_val_to_raw_i64":
 				return xaireReqArity(
 					1,

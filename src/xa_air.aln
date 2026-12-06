@@ -1806,56 +1806,6 @@
     ((eq (xa-air-v-op-tag (car args)) 'imm-data) t)
     (t (xa-air-v-has-imm-data-arg-p (cdr args)))))
 
-;; `(kind x k dst)` for `dst = l.shl|l.shr x k` with an i64 var x and dst and a constant count 1..63 (kind 'shl or
-;; 'shr), else nil: one half of the 64-bit rotate idiom `xa-air-rotl-match` recognizes. The count is compared with
-;; generic `>=`/`<=` because an `imm-i` past the fixnum range (a BigInt such as 2^62) is a valid i64 immediate.
-(def xa-air-rot-half (ins valtbl)
-  (let* ((op (str (xa-air-inst-op ins)))
-         (args (xa-air-inst-args ins))
-         (ds (xa-air-inst-dsts ins)))
-    (if (and (or (equal op "l.shl") (equal op "l.shr"))
-             (pairp ds) (null (cdr ds)) (xa-air-type-eq-p (xa-air-v-dst-type (car ds)) "i64")
-             (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
-             (eq (xa-air-v-op-tag (car args)) 'var)
-             (xa-air-type-eq-p (xa-air-v-op-type (car args) valtbl) "i64")
-             (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-             (numberp (xa-air-v-op-arg1 (nth 1 args)))
-             (>= (xa-air-v-op-arg1 (nth 1 args)) 1) (<= (xa-air-v-op-arg1 (nth 1 args)) 63))
-      (list (if (equal op "l.shl") 'shl 'shr) (xa-air-v-op-arg1 (car args)) (xa-air-v-op-arg1 (nth 1 args))
-            (xa-air-v-dst-name (car ds)))
-      nil)))
-
-;; Destination of `d = l.or|l.xor|l.add a b` (either operand order, i64 d), else nil. The two rotate halves have
-;; disjoint bits, so all three combine ops give the same word.
-(def xa-air-rot-comb (ins a b)
-  (let* ((op (str (xa-air-inst-op ins)))
-         (args (xa-air-inst-args ins))
-         (ds (xa-air-inst-dsts ins)))
-    (if (and (or (equal op "l.or") (equal op "l.xor") (equal op "l.add"))
-             (pairp ds) (null (cdr ds)) (xa-air-type-eq-p (xa-air-v-dst-type (car ds)) "i64")
-             (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
-             (eq (xa-air-v-op-tag (car args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-             (or (and (equal (xa-air-v-op-arg1 (car args)) a) (equal (xa-air-v-op-arg1 (nth 1 args)) b))
-                 (and (equal (xa-air-v-op-arg1 (car args)) b) (equal (xa-air-v-op-arg1 (nth 1 args)) a))))
-      (xa-air-v-dst-name (car ds))
-      nil)))
-
-;; The 64-bit rotate idiom in the three adjacent instructions at index i: `a = l.shl x k` and `b = l.shr x (64 - k)`
-;; in either order, then `d = l.or|l.xor|l.add a b`. Returns `(x k d a b)` (d = rotl(x, k) = rotr(x, 64 - k)) or
-;; nil; a backend may emit one rotate for the three only after proving a and b have no other use.
-(def xa-air-rotl-match (insts i n valtbl)
-  (if (fx> (fx+ i 3) n)
-    nil
-    (let* ((h0 (xa-air-rot-half (xa-air-v-inst-at insts i) valtbl))
-           (h1 (if (null h0) nil (xa-air-rot-half (xa-air-v-inst-at insts (fx+ i 1)) valtbl))))
-      (if (or (null h1) (eq (car h0) (car h1)) (not (equal (nth 1 h0) (nth 1 h1)))
-              (not (fx= (fx+ (nth 2 h0) (nth 2 h1)) 64)))
-        nil
-        (let ((d (xa-air-rot-comb (xa-air-v-inst-at insts (fx+ i 2)) (nth 3 h0) (nth 3 h1))))
-          (if (null d)
-            nil
-            (list (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)) d (nth 3 h0) (nth 3 h1))))))))
-
 ;;; ============================================================================
 ;;; Section 4: CFG Edges, RPO, CHK Dominators, Handler Checks & Unique Edges
 ;;; ============================================================================

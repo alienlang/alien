@@ -682,15 +682,13 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 	case 18:
 		if (alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
-			alEqual(rtName, "rt_b_string_length") ||
-			alEqual(rtName, "rt_b_f64_vec_sum_u")) {
+			alEqual(rtName, "rt_b_string_length")) {
 			return 1
 		} else if (alEqual(rtName, "rt_arena_unwind_to") ||
 			alEqual(rtName, "rt_b_bytes_skip_ws") ||
 			alEqual(rtName, "rt_b_f32_vec_scale") ||
 			alEqual(rtName, "rt_b_f64_vec_scale") ||
-			alEqual(rtName, "rt_b_write_elf_raw") ||
-			alEqual(rtName, "rt_b_f64_vec_dot_u")) {
+			alEqual(rtName, "rt_b_write_elf_raw")) {
 			return 2
 		} else if alEqual(rtName, "rt_b_shm_ring_call") {
 			return 3

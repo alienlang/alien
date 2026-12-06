@@ -885,7 +885,6 @@ export function xaBeX64RtFixedArityBLo(rtName: unknown, c5: unknown): unknown {
         al_equal(rtName, "rt_b_f64_eq") ||
         al_equal(rtName, "rt_b_f64_vec_ref") ||
         al_equal(rtName, "rt_b_f64_vec_dot") ||
-        al_equal(rtName, "rt_b_f64_vec_dot_u") ||
         al_equal(rtName, "rt_b_f64_vec_add") ||
         al_equal(rtName, "rt_b_f64_vec_mul") ||
         al_equal(rtName, "rt_b_f64_vec_scale") ||
@@ -911,7 +910,6 @@ export function xaBeX64RtFixedArityBLo(rtName: unknown, c5: unknown): unknown {
         al_equal(rtName, "rt_b_f64_vec_from_list") ||
         al_equal(rtName, "rt_b_f64_vec_len") ||
         al_equal(rtName, "rt_b_f64_vec_sum") ||
-        al_equal(rtName, "rt_b_f64_vec_sum_u") ||
         al_equal(rtName, "rt_b_f32_vec_from_list") ||
         al_equal(rtName, "rt_b_f32_vec_len") ||
         al_equal(rtName, "rt_b_f32_vec_sum"))) {

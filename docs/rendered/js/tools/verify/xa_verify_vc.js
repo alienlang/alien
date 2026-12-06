@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 203 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1003,6 +1003,8 @@ function xanUnifyOne(fty0, ak0, tpSet, bind) {
       const prev = bind.get(fty);
       if (al_truthy(xanKindCompatP(ak, prev))) {
         return cons(true, bind);
+      } else if ((al_truthy(xanT12RefKP(prev)) && al_truthy(xanKindCompatP(ak, xanT12RefKBase(prev))))) {
+        return cons(true, bind);
       } else if ((al_eq(prev, sym("empty-list")) && al_truthy(xanListKindP(ak)))) {
         return cons(true, mapPut(bind, fty, ak));
       } else if ((al_eq(prev, sym("null")) &&
@@ -1849,7 +1851,9 @@ function xanVcCondEqBrs(brs, tacc, facc) {
       );
     } else if ((((al_eq(ka, sym("bool")) || al_eq(ka, sym("null"))) &&
         (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")))) ||
-      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))))) {
+      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))) ||
+      (al_eq(xanT12SymView(xanStripUtd(ka)), sym("sym")) && al_eq(xanT12SymView(kb), sym("sym"))) ||
+      (al_eq(xanT12SymView(ka), sym("sym")) && al_eq(xanT12SymView(xanStripUtd(kb)), sym("sym"))))) {
       return xanVcCondEqBrs(tail(brs), cons(xanStAddTeq(st0, a, v2), tacc), cons(xanStAddTne(st0, a, v2), facc));
     } else {
       return cons(
@@ -3608,8 +3612,9 @@ function xanPatsAnyWildLikeP(ps, vmap) {
 /**
  * Match an arm against scrutinee (sv, sk0) -> (cons t (vec matched-env-sts fallthrough-sts)) | (cons nil err); a utd
  * scrutinee matches on its stripped kind, binders stay utd, and catch-all or t/nil arms on it fail closed.
+ * `trust-inv` tracks whether the scrutinee comes from a validated ADT value so variant field invariants may be assumed.
  */
-function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop) {
+function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop, trustInv) {
   const u = xanUtdP(sk0);
   const sk = xanStripUtd(sk0);
   if ((al_truthy(u) &&
@@ -3713,51 +3718,78 @@ function xanVcMatchPat(pat, sv, sk0, env, st, genv, fromOr, isTop) {
   } else if ((pairp(pat) && al_truthy(xanProperListP(pat)) && symbolp(head(pat)))) {
     const hd = head(pat);
     if (al_eq(hd, sym("or"))) {
-      return xanVcMatchOrAlts(tail(pat), sv, sk0, env, [st], genv, null);
+      return xanVcMatchOrAlts(tail(pat), sv, sk0, env, [st], genv, trustInv, null);
     } else if (xanGeVmap(genv).has(hd)) {
-      const vrec = xanGeVmap(genv).get(hd);
-      const dname = al_at(vrec, 0n);
-      const fspecs = al_at(vrec, 2n);
-      if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname)))) {
-        return cons(null, ("ADT pattern '" + al_str(hd) + "' does not match scrutinee type " + al_str(sk)));
-      } else {
-        const drec = xanGeDmap(genv).get(dname);
-        const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(sk)), new Map());
-        const fksR = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
-        if ((head(fksR) === null)) {
-          return xanErrCat("Could not resolve ADT field types for ", al_str(hd));
-        } else {
-          const fks = tail(fksR);
-          const bc = xanVcFindBoundCtor(sv, st);
-          if ((!(bc === null))) {
-            if (al_eq(head(bc), hd)) {
-              return xanVcMatchSubpats(tail(pat), tail(bc), fks, [cons(env, st)], null, genv);
-            } else {
-              return cons(true, [null, [st]]);
-            }
-          } else {
-            const ar = xanVcAllocAdtFields(tail(pat), fks, st, null);
-            const fids = head(ar);
-            const s1 = tail(ar);
-            const cr = xanStApp(s1, ("ctor:" + al_str(hd)), cons(sym("ctor"), hd), fids, sk);
-            const cid = head(cr);
-            const s2 = tail(cr);
-            const srSv = xanStSizeof(s2, sv);
-            const s3 = xanVcAddAdtSizeofEq(head(srSv), fids, fks, tail(srSv));
-            const mSt = xanStAddTeq(s3, sv, cid);
-            const fSt = xanStAddTne(s2, sv, cid);
-            return xanLetOk(
-              (mp(xanVcPruneStates([mSt], null)))(fp(xanVcPruneStates([fSt], null))),
-              xanVcMatchSubpats(tail(pat), fids, fks, xanVcTagEnv(env, mp, null), fp, genv)
-            );
-          }
-        }
-      }
+      return xanVcMatchAdtCtor(hd, tail(pat), sv, sk, env, st, genv, trustInv);
     } else {
       return xanErrCat("Unsupported match pattern: ", al_str(hd));
     }
   } else {
     return cons(null, "Unsupported match pattern");
+  }
+}
+
+/**
+ * Match an ADT constructor pattern `(hd pats...)` against scrutinee `(sv, sk)`, assuming declared and instantiated
+ * field invariants on non-wildcard binders whenever `trust-inv` holds and `sv` was not passed unvalidated.
+ */
+function xanVcMatchAdtCtor(hd, pats, sv, sk, env, st, genv, trustInv) {
+  const vrec = xanGeVmap(genv).get(hd);
+  const dname = al_at(vrec, 0n);
+  const fspecs = al_at(vrec, 2n);
+  if ((!(pairp(sk) && al_eq(head(sk), sym("data")) && al_eq(head(tail(sk)), dname)))) {
+    return cons(null, ("ADT pattern '" + al_str(hd) + "' does not match scrutinee type " + al_str(sk)));
+  } else {
+    const drec = xanGeDmap(genv).get(dname);
+    const tpBind = xanBindTparams(al_at(drec, 0n), tail(tail(sk)), new Map());
+    const fksR = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpBind, null);
+    if ((head(fksR) === null)) {
+      return xanErrCat("Could not resolve ADT field types for ", al_str(hd));
+    } else {
+      const fks = tail(fksR);
+      const bc = xanVcFindBoundCtor(sv, st);
+      const effTrust = (al_truthy(trustInv) ? al_bool((!(al_truthy(xanT12EvUtdArgP(sv, st))))) : null);
+      if ((!(bc === null))) {
+        if (al_eq(head(bc), hd)) {
+          return xanLetOk(
+            (msts(
+              (
+                al_truthy(effTrust)
+                  ? xanT12MatchFieldInvs(pats, fspecs, tpBind, tail(bc), fks, [st], genv)
+                  : cons(true, [st])
+              )
+            ))(),
+            xanVcMatchSubpats(pats, tail(bc), fks, xanVcTagEnv(env, msts, null), null, genv, effTrust)
+          );
+        } else {
+          return cons(true, [null, [st]]);
+        }
+      } else {
+        const ar = xanVcAllocAdtFields(pats, fks, st, null);
+        const fids = head(ar);
+        const s1 = tail(ar);
+        const cr = xanStApp(s1, ("ctor:" + al_str(hd)), cons(sym("ctor"), hd), fids, sk);
+        const cid = head(cr);
+        const s2 = tail(cr);
+        const srSv = xanStSizeof(s2, sv);
+        const s3 = xanVcAddAdtSizeofEq(head(srSv), fids, fks, tail(srSv));
+        const mSt = xanStAddTeq(s3, sv, cid);
+        const fSt = xanStAddTne(s2, sv, cid);
+        return xanLetOk(
+          (mp(xanVcPruneStates([mSt], null)))(
+            fp(xanVcPruneStates([fSt], null)),
+            msts(
+              (
+                al_truthy(effTrust)
+                  ? xanT12MatchFieldInvs(pats, fspecs, tpBind, fids, fks, mp, genv)
+                  : cons(true, mp)
+              )
+            )
+          ),
+          xanVcMatchSubpats(pats, fids, fks, xanVcTagEnv(env, msts, null), fp, genv, effTrust)
+        );
+      }
+    }
   }
 }
 
@@ -3820,13 +3852,13 @@ function xanVcSumAdtSizes(fids, fks, st, linAcc) {
 }
 
 /** Match constructor sub-patterns left-to-right against unpacked field IDs, collecting matched and fallthrough states. */
-function xanVcMatchSubpats(pats, fids, fks, ests, fsts, genv) {
+function xanVcMatchSubpats(pats, fids, fks, ests, fsts, genv, trustInv) {
   if (((pats === null) || (ests === null))) {
     return cons(true, [ests, fsts]);
   } else {
     return xanLetOk(
-      (r(xanVcMatchSubpatOne(head(pats), head(fids), head(fks), ests, genv, null, fsts)))(),
-      xanVcMatchSubpats(tail(pats), tail(fids), tail(fks), al_at(r, 0n), al_at(r, 1n), genv)
+      (r(xanVcMatchSubpatOne(head(pats), head(fids), head(fks), ests, genv, trustInv, null, fsts)))(),
+      xanVcMatchSubpats(tail(pats), tail(fids), tail(fks), al_at(r, 0n), al_at(r, 1n), genv, trustInv)
     );
   }
 }
@@ -3835,13 +3867,15 @@ function xanVcMatchSubpats(pats, fids, fks, ests, fsts, genv) {
  * Match one constructor field pattern, expanding nested ADT fields into disjoint variants when refutable.
  * The field value is bound as unvalidated (utd): `match` never checks payload types.
  */
-function xanVcMatchSubpatOne(pat, fid, fk, ests, genv, macc, facc) {
+function xanVcMatchSubpatOne(pat, fid, fk, ests, genv, trustInv, macc, facc) {
   if ((ests === null)) {
     return cons(true, [reverse(macc), facc]);
   } else {
     const es = head(ests);
     const env1 = head(es);
     const st1 = tail(es);
+    const childTrust = (al_truthy(trustInv) ? al_bool((!(al_truthy(xanT12EvUtdArgP(fid, st1))))) : null);
+    const st1_2 = (al_truthy(childTrust) ? xanStAddEvFact(st1, sym("inv-ok"), [fid]) : st1);
     const needExp = (
       pairp(fk) &&
       (
@@ -3850,32 +3884,32 @@ function xanVcMatchSubpatOne(pat, fid, fk, ests, genv, macc, facc) {
       )
     );
     return xanLetOk(
-      (er((al_truthy(needExp) ? xanVcExpandAdtSts(fid, fk, [st1], genv, null) : cons(true, [st1]))))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, null, null, null))),
-      xanVcMatchSubpatOne(pat, fid, fk, tail(ests), genv, xanRevAppend(al_at(sr, 0n), macc), xanRevAppend(al_at(sr, 1n), facc))
+      (er((al_truthy(needExp) ? xanVcExpandAdtSts(fid, fk, [st1_2], genv, null) : cons(true, [st1_2]))))(sr(xanVcMatchArmSts(pat, fid, xanUtdKind(fk), env1, er, genv, null, childTrust, null, null))),
+      xanVcMatchSubpatOne(pat, fid, fk, tail(ests), genv, trustInv, xanRevAppend(al_at(sr, 0n), macc), xanRevAppend(al_at(sr, 1n), facc))
     );
   }
 }
 
 /** Evaluate (or ...) pattern alternatives sequentially, threading unmatched states to subsequent alternatives. */
-function xanVcMatchOrAlts(alts, sv, sk, env, remSts, genv, macc) {
+function xanVcMatchOrAlts(alts, sv, sk, env, remSts, genv, trustInv, macc) {
   if (((alts === null) || (remSts === null))) {
     return cons(true, [reverse(macc), remSts]);
   } else {
     return xanLetOk(
-      (r(xanVcMatchOrStep(head(alts), sv, sk, env, remSts, genv, null, null)))(),
-      xanVcMatchOrAlts(tail(alts), sv, sk, env, al_at(r, 1n), genv, xanRevAppend(al_at(r, 0n), macc))
+      (r(xanVcMatchOrStep(head(alts), sv, sk, env, remSts, genv, trustInv, null, null)))(),
+      xanVcMatchOrAlts(tail(alts), sv, sk, env, al_at(r, 1n), genv, trustInv, xanRevAppend(al_at(r, 0n), macc))
     );
   }
 }
 
 /** Match one (or ...) alternative pattern across all remaining unmatched states. */
-function xanVcMatchOrStep(pat, sv, sk, env, sts, genv, macc, facc) {
+function xanVcMatchOrStep(pat, sv, sk, env, sts, genv, trustInv, macc, facc) {
   if ((sts === null)) {
     return cons(true, [reverse(macc), reverse(facc)]);
   } else {
     return xanLetOk(
-      (r(xanVcMatchPat(pat, sv, sk, env, head(sts), genv, true, null)))(),
-      xanVcMatchOrStep(pat, sv, sk, env, tail(sts), genv, xanRevAppend(al_at(r, 0n), macc), xanRevAppend(al_at(r, 1n), facc))
+      (r(xanVcMatchPat(pat, sv, sk, env, head(sts), genv, true, null, trustInv)))(),
+      xanVcMatchOrStep(pat, sv, sk, env, tail(sts), genv, trustInv, xanRevAppend(al_at(r, 0n), macc), xanRevAppend(al_at(r, 1n), facc))
     );
   }
 }
@@ -4237,7 +4271,10 @@ function xanVcRetypeCtorBrs(brs, expK, genv, acc) {
               const tpE = xanBindTparams(al_at(drec, 0n), tail(tail(ek)), new Map());
               const fkb = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpB, null);
               const fke = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpE, null);
-              if ((al_truthy(head(fkb)) && al_truthy(head(fke)) && al_equal(tail(fkb), tail(fke)))) {
+              if ((al_truthy(head(fkb)) &&
+                al_truthy(head(fke)) &&
+                al_equal(tail(fkb), tail(fke)) &&
+                al_equal(xanT12FieldRefs(fspecs, tpB, null), xanT12FieldRefs(fspecs, tpE, null)))) {
                 return [rid, (al_truthy(xanUtdP(rk)) ? xanUtdKind(ek) : ek), st];
               } else {
                 return b;
@@ -4267,7 +4304,7 @@ function xanVcEvalMatchClausesLoop(cls, sv, sk, env, sts, covAdts, genv, expK, a
       const guard = al_at(sr, 3n);
       const body = al_at(sr, 4n);
       return xanLetOk(
-        (mr(xanVcMatchArmSts(pat, sv, sk, env, sts, genv, true, null, null)))(),
+        (mr(xanVcMatchArmSts(pat, sv, sk, env, sts, genv, true, al_bool((!al_truthy(xanUtdP(sk)))), null, null)))(),
         (() => {
           const mEsts = al_at(mr, 0n);
           const fSts = al_at(mr, 1n);
@@ -4301,13 +4338,13 @@ function xanVcEvalMatchClausesLoop(cls, sv, sk, env, sts, covAdts, genv, expK, a
 }
 
 /** Match a single clause's top-level pattern against every currently surviving fallthrough state. */
-function xanVcMatchArmSts(pat, sv, sk, env, sts, genv, isTop, macc, facc) {
+function xanVcMatchArmSts(pat, sv, sk, env, sts, genv, isTop, trustInv, macc, facc) {
   if ((sts === null)) {
     return cons(true, [reverse(macc), reverse(facc)]);
   } else {
     return xanLetOk(
-      (r(xanVcMatchPat(pat, sv, sk, env, head(sts), genv, null, isTop)))(),
-      xanVcMatchArmSts(pat, sv, sk, env, tail(sts), genv, isTop, xanRevAppend(al_at(r, 0n), macc), xanRevAppend(al_at(r, 1n), facc))
+      (r(xanVcMatchPat(pat, sv, sk, env, head(sts), genv, null, isTop, trustInv)))(),
+      xanVcMatchArmSts(pat, sv, sk, env, tail(sts), genv, isTop, trustInv, xanRevAppend(al_at(r, 0n), macc), xanRevAppend(al_at(r, 1n), facc))
     );
   }
 }

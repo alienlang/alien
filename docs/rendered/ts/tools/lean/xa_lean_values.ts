@@ -968,7 +968,8 @@ export function xalAvalWrapValGuard(ty: unknown, valExpr: unknown, bodyExpr: unk
   const tps = (((!(tenv === null)) && (al_len(tenv) >= 5n)) ? al_at(tenv, 4n) : null);
   const u = xalUnwrapOptType(ty, null);
   const isOpt = head(u);
-  const inner = xalUnwrapStructType(tail(u), tenv);
+  const raw = tail(u);
+  const inner = xalUnwrapStructType((al_truthy(xalT14RefTypeP(raw)) ? head(tail(raw)) : raw), tenv);
   const unmFn = (al_truthy(isOpt) ? "aGuardOptUnmodelled" : "aGuardUnmodelled");
   if ((inner === null)) {
     return bodyExpr;
@@ -2261,7 +2262,12 @@ function xalDarecAllParams(darec: unknown): unknown {
 
 /** Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor. */
 export function xalTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, dmap: unknown, allowAval: unknown): unknown {
-  if ((ty === null)) {
+  if (al_truthy(xalT14RefTypeP(ty))) {
+    return al_or(
+      xalT14RefKind(ty, tpEnv, smap, dmap),
+      () => xalTypeKindIn(head(tail(ty)), tpEnv, smap, dmap, allowAval)
+    );
+  } else if ((ty === null)) {
     if (al_truthy(allowAval)) {
       return sym("aval");
     } else {
@@ -2424,7 +2430,13 @@ export function xalFieldTypeKindIn(ty: unknown, tpEnv: unknown, smap: unknown, d
 
 /** Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard. */
 export function xalAvalFieldGuardedP(ty: unknown, tps: unknown, tpEnv: unknown, smap: unknown, dmap: unknown): unknown {
-  if ((ty === null)) {
+  if (al_truthy(xalT14RefTypeP(ty))) {
+    return (
+      (xalT14RefKind(ty, tpEnv, smap, dmap) === null)
+        ? xalAvalFieldGuardedP(head(tail(ty)), tps, tpEnv, smap, dmap)
+        : null
+    );
+  } else if ((ty === null)) {
     return null;
   } else if ((!(xalVecTypeLen(ty) === null))) {
     return true;
@@ -2473,6 +2485,8 @@ export function xalKindLeanArgs(ks: unknown, acc: unknown): unknown {
 export function xalKindLeanTypeInner(k: unknown, topP: unknown): unknown {
   if ((pairp(k) && al_truthy(xalnTagP(k, sym("utd"))))) {
     return xalKindLeanTypeInner(tail(k), topP);
+  } else if (al_truthy(xalT14RefKindP(k))) {
+    return ("(Subtype (α := " + xalKindLeanType(head(tail(k))) + ") " + head(tail(tail(k))) + ")");
   } else if (al_eq(k, sym("int"))) {
     return "Int";
   } else if (al_eq(k, sym("float"))) {
@@ -2553,7 +2567,14 @@ export function xalTypeToLeanArgs(tys: unknown, tpset: unknown, smap: unknown, d
 
 /** Translates an Alien type expression (with generic type variables in scope) into Lean 4 type syntax. */
 export function xalTypeToLeanInner(ty: unknown, tpset: unknown, smap: unknown, dmap: unknown, topP: unknown): unknown {
-  if ((ty === null)) {
+  if (al_truthy(xalT14RefTypeP(ty))) {
+    const k = xalT14RefKind(ty, null, smap, dmap);
+    if ((k === null)) {
+      return xalTypeToLeanInner(head(tail(ty)), tpset, smap, dmap, topP);
+    } else {
+      return xalKindLeanType(k);
+    }
+  } else if ((ty === null)) {
     return "AVal";
   } else if (symbolp(ty)) {
     if (((!(tpset === null)) && (!(member(ty, tpset) === null)))) {

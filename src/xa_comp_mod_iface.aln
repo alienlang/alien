@@ -1705,7 +1705,7 @@
       ((18 19 57 58 59 60 61 62 63 64 65 66 67 138)
         (xa-lean-push-regreg op (nth 1 ins) (nth 1 ins) acc))
       (20 (xa-lean-push-aluimm 20 0 (nth 1 ins) acc))
-      ((34 35 36 137 183)
+      ((34 35 36 137)
         (xa-lean-push-shiftimm op (nth 1 ins) (nth 2 ins) acc))
       (40 (xa-lean-push-sib 40 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
       (41 (xa-lean-push-sib 41 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))

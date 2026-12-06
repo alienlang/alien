@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -748,6 +748,43 @@ export function xaoIntvarsDelParams(params: readonly unknown[], iv: XaoSymAnyMap
   }
 }
 
+/** Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution. */
+export function xaoMkNonIntIv(ty: unknown, aliases: unknown): unknown {
+  if ((ty === null)) {
+    return sym("non-int");
+  } else {
+    return cons(sym("non-int"), cons(ty, aliases));
+  }
+}
+
+/** Build a typed `'list` type-env entry carrying the declared list type and its defining alias map. */
+export function xaoMkListIv(ty: unknown, aliases: unknown): unknown {
+  if ((ty === null)) {
+    return sym("list");
+  } else {
+    return cons(sym("list"), cons(ty, aliases));
+  }
+}
+
+/** Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`). */
+export function xaoIvkNonIntP(k: unknown): boolean {
+  return (al_eq(k, sym("non-int")) || (pairp(k) && al_eq(head(k), sym("non-int"))));
+}
+
+/** Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`). */
+export function xaoIvkListP(k: unknown): boolean {
+  return (al_eq(k, sym("list")) || (pairp(k) && al_eq(head(k), sym("list"))));
+}
+
+/** Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped. */
+export function xaoIvkTypeEnv(k: unknown): unknown {
+  if ((pairp(k) && (al_eq(head(k), sym("non-int")) || al_eq(head(k), sym("list"))) && pairp(tail(k)))) {
+    return tail(k);
+  } else {
+    return null;
+  }
+}
+
 /**
  * Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
  * a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
@@ -766,7 +803,7 @@ export function xaoIntvarsUpdateBinderParamsLoop(params: readonly unknown[], iv:
       if ((ps === null)) {
         return xaoIntvarsUpdateBinderParamsLoop(tail(params), iv, afterRest, aliases);
       } else {
-        return xaoIntvarsUpdateBinderParamsLoop(tail(params), (al_truthy(afterRest) ? mapPut(iv, ps, sym("non-int")) : ((!(dk === null)) ? mapPut(iv, ps, dk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(iv, ps, sym("non-int")) : mapDel(iv, ps)))), afterRest, aliases);
+        return xaoIntvarsUpdateBinderParamsLoop(tail(params), (al_truthy(afterRest) ? mapPut(iv, ps, sym("non-int")) : ((!(dk === null)) ? mapPut(iv, ps, dk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(iv, ps, xaoMkNonIntIv(pt, aliases)) : mapDel(iv, ps)))), afterRest, aliases);
       }
     }
   }
@@ -1593,9 +1630,9 @@ export function xaoBuiltinTypeCtorP(s: unknown): unknown {
   );
 }
 
-/** Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector. */
+/** Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector. */
 export function xaoTctxEpset(tctx: unknown): unknown {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
+  if ((vecp(tctx) && (al_len(tctx) >= 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
     return al_at(tctx, 1n);
   } else if (pairp(tctx)) {
     return head(tctx);
@@ -1606,7 +1643,7 @@ export function xaoTctxEpset(tctx: unknown): unknown {
 
 /** Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map. */
 export function xaoTctxAliases(tctx: unknown): unknown {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
+  if ((vecp(tctx) && (al_len(tctx) >= 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
     return al_at(tctx, 2n);
   } else if (pairp(tctx)) {
     return tail(tctx);
@@ -1615,13 +1652,54 @@ export function xaoTctxAliases(tctx: unknown): unknown {
   }
 }
 
-/** Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise. */
+/** Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise. */
 // local
 function xaoTctxTpset(tctx: unknown): unknown {
-  if ((vecp(tctx) && (al_len(tctx) === 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
+  if ((vecp(tctx) && (al_len(tctx) >= 4n) && al_eq(al_at(tctx, 0n), sym("tctx")))) {
     return al_at(tctx, 3n);
   } else {
     return null;
+  }
+}
+
+/** Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases. */
+// local
+function xaoDelStrKeysLoop(ks: readonly unknown[], al: unknown): unknown {
+  if ((ks === null)) {
+    return al;
+  } else {
+    return xaoDelStrKeysLoop(tail(ks), mapDel(al, head(ks)));
+  }
+}
+
+/** Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty). */
+export function xaoAliasesWithoutTpset(aliases: unknown, tpset: unknown): unknown {
+  if (((aliases === null) || (tpset === null) || (al_len(tpset) === 0n))) {
+    return aliases;
+  } else {
+    return xaoDelStrKeysLoop(mapKeys(tpset), aliases);
+  }
+}
+
+/** Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out. */
+export function xaoTctxCallerAliases(tctx: unknown): unknown {
+  return xaoAliasesWithoutTpset(xaoTctxAliases(tctx), xaoTctxTpset(tctx));
+}
+
+/** Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent. */
+export function xaoTctxCtors(tctx: unknown): unknown {
+  if ((vecp(tctx) &&
+    (al_len(tctx) >= 5n) &&
+    al_eq(al_at(tctx, 0n), sym("tctx")) &&
+    (!(al_at(tctx, 4n) === null)))) {
+    return al_at(tctx, 4n);
+  } else {
+    const al = xaoTctxAliases(tctx);
+    if ((al === null)) {
+      return new Map();
+    } else {
+      return xaoBuildCtorsFromAliases(al);
+    }
   }
 }
 
@@ -1643,6 +1721,16 @@ function xaoMakeTctxFull(epset: unknown, aliases: unknown, tpset: unknown): unkn
     return cons(epset, aliases);
   } else {
     return [sym("tctx"), epset, aliases, tpset];
+  }
+}
+
+/** Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing. */
+// local
+function xaoMakeTctxFullCtors(epset: unknown, aliases: unknown, tpset: unknown, ctors: unknown): unknown {
+  if ((ctors === null)) {
+    return xaoMakeTctxFull(epset, aliases, tpset);
+  } else {
+    return [sym("tctx"), epset, aliases, tpset, ctors];
   }
 }
 
@@ -2558,7 +2646,7 @@ function xaoProjectExportedTdeclsLoop(ks: unknown, al: unknown, hasExp: unknown,
       return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, acc);
     } else {
       const ent = al.get(k);
-      const e2 = (al_eq(al_at(ent, 0n), sym("alias")) ? [sym("alias"), al_at(ent, 1n), al_at(ent, 2n), al] : ent);
+      const e2 = (al_eq(al_at(ent, 0n), sym("alias")) ? [sym("alias"), al_at(ent, 1n), al_at(ent, 2n), al] : (al_eq(al_at(ent, 0n), sym("nominal")) ? [sym("nominal"), al_at(ent, 1n), al_at(ent, 2n), al_at(ent, 3n), al] : ent));
       return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, mapPut(acc, k, e2));
     }
   }
@@ -3225,7 +3313,7 @@ export function xaoSplitParamInfoLoop(params: unknown, shadow: unknown, iv: unkn
         return xaoSplitParamInfoLoop(tail(params), shadow, iv, allowBig, afterRest, aliases);
       } else {
         const sh1 = mapPut(shadow, ps, true);
-        const iv1 = (al_truthy(afterRest) ? mapPut(iv, ps, sym("non-int")) : ((!(dk === null)) ? mapPut(iv, ps, dk) : (al_truthy(xaoI64TypeP(pt)) ? mapPut(iv, ps, (al_truthy(allowBig) ? sym("int") : sym("fix"))) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(iv, ps, sym("non-int")) : mapDel(iv, ps)))));
+        const iv1 = (al_truthy(afterRest) ? mapPut(iv, ps, sym("non-int")) : ((!(dk === null)) ? mapPut(iv, ps, dk) : (al_truthy(xaoI64TypeP(pt)) ? mapPut(iv, ps, (al_truthy(allowBig) ? sym("int") : sym("fix"))) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(iv, ps, xaoMkNonIntIv(pt, aliases)) : mapDel(iv, ps)))));
         return xaoSplitParamInfoLoop(tail(params), sh1, iv1, allowBig, afterRest, aliases);
       }
     }
@@ -4023,10 +4111,115 @@ export function xaoPureExprP(expr: unknown): unknown {
   return xaoPureExprLoopCtx([cons(expr, new Map())], null, null);
 }
 
-/** Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle. */
+/** Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified. */
+// local
+function xaoKeyModPrefix(k: string): string {
+  const idx = xaoLastSlash(k, al_wrap((al_len(k) - 1n)));
+  if ((idx < 0n)) {
+    return "";
+  } else {
+    return al_sub(k, 0n, al_wrap((idx + 1n)));
+  }
+}
+
+/** Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields. */
+// local
+function xaoExtractFieldTypes(fields: readonly unknown[], acc: unknown): readonly unknown[] {
+  if ((fields === null)) {
+    return reverse(acc);
+  } else {
+    const sp = head(fields);
+    return xaoExtractFieldTypes(tail(fields), cons(
+      (
+        (pairp(sp) && al_truthy(xaoListLenEq(sp, 2n)) && symbolp(head(sp)))
+          ? head(tail(sp))
+          : sym("any")
+      ),
+      acc
+    ));
+  }
+}
+
+/** Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed. */
+// local
+function xaoCtorsPut(ctors: unknown, key: string, info: unknown): unknown {
+  if ((!ctors.has(key))) {
+    return mapPut(ctors, key, info);
+  } else {
+    const prev = ctors.get(key);
+    if (((!(al_eq(prev, sym("ambiguous")))) && al_equal(prev, info))) {
+      return ctors;
+    } else {
+      return mapPut(ctors, key, sym("ambiguous"));
+    }
+  }
+}
+
+/** Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`. */
+// local
+function xaoCtorsAddVariants(vs: readonly unknown[], pfx: string, tname: string, tparams: unknown, defAl: unknown, ctors: unknown): unknown {
+  if ((vs === null)) {
+    return ctors;
+  } else {
+    const v = head(vs);
+    if (al_truthy(xaoNonNilSymP(v))) {
+      const k = (pfx + stringDowncase(al_str(v)));
+      return xaoCtorsAddVariants(tail(vs), pfx, tname, tparams, defAl, xaoCtorsPut(ctors, k, [tname, tparams, null, defAl, null]));
+    } else if ((pairp(v) && al_truthy(xaoProperListP(v)) && al_truthy(xaoNonNilSymP(head(v))))) {
+      const k = (pfx + stringDowncase(al_str(head(v))));
+      const ftys = xaoExtractFieldTypes(tail(v), null);
+      return xaoCtorsAddVariants(tail(vs), pfx, tname, tparams, defAl, xaoCtorsPut(ctors, k, [tname, tparams, ftys, defAl, null]));
+    } else {
+      return xaoCtorsAddVariants(tail(vs), pfx, tname, tparams, defAl, ctors);
+    }
+  }
+}
+
+/** Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table. */
+// local
+function xaoCtorsAddEntry(k: string, ent: unknown, aliases: unknown, ctors: unknown): unknown {
+  if ((!(vecp(ent) && (al_len(ent) >= 4n) && al_eq(al_at(ent, 0n), sym("nominal"))))) {
+    return ctors;
+  } else {
+    const tparams = al_at(ent, 1n);
+    const raw = al_at(ent, 2n);
+    const kind = al_at(ent, 3n);
+    const defAl = (((al_len(ent) > 4n) && (!(al_at(ent, 4n) === null))) ? al_at(ent, 4n) : aliases);
+    if (al_eq(kind, sym("struct"))) {
+      const psets = xaoSplitParamSetsLoop(tparams, new Map(), new Map());
+      const fields = xaoExtractStructFieldsWithAliases(raw, head(psets), defAl);
+      const ftys = xaoExtractFieldTypes(fields, null);
+      return xaoCtorsPut(ctors, k, [k, tparams, ftys, defAl, true]);
+    } else {
+      return xaoCtorsAddVariants(raw, xaoKeyModPrefix(k), k, tparams, defAl, ctors);
+    }
+  }
+}
+
+/** Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing. */
+// local
+function xaoBuildCtorsLoop(ks: readonly unknown[], aliases: unknown, ctors: unknown): unknown {
+  if ((ks === null)) {
+    return ctors;
+  } else {
+    const k = head(ks);
+    return xaoBuildCtorsLoop(tail(ks), aliases, (stringp(k) ? xaoCtorsAddEntry(k, aliases.get(k), aliases, ctors) : ctors));
+  }
+}
+
+/** Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records. */
+export function xaoBuildCtorsFromAliases(aliases: unknown): unknown {
+  if ((aliases === null)) {
+    return new Map();
+  } else {
+    return xaoBuildCtorsLoop(mapKeys(aliases), aliases, new Map());
+  }
+}
+
+/** Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle. */
 // local
 function xaoTdeclsBundleP(env: unknown): boolean {
-  return (vecp(env) && (al_bool((al_len(env) === 4n)) && al_eq(al_at(env, 0n), sym("tdecls"))));
+  return (vecp(env) && (al_bool((al_len(env) >= 4n)) && al_eq(al_at(env, 0n), sym("tdecls"))));
 }
 
 /** Unwrap the active type-declaration map from either a bare map or a type-declaration bundle. */
@@ -4062,10 +4255,20 @@ function xaoEnvTaints(env: unknown): unknown {
   }
 }
 
-/** Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle. */
+/** Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent. */
+// local
+function xaoEnvCtors(env: unknown): unknown {
+  if ((al_truthy(xaoTdeclsBundleP(env)) && (al_len(env) >= 5n))) {
+    return al_at(env, 4n);
+  } else {
+    return null;
+  }
+}
+
+/** Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle. */
 // local
 function xaoPackTdecls(al: unknown, mt: unknown, taints: unknown): unknown {
-  return [sym("tdecls"), al, mt, taints];
+  return [sym("tdecls"), al, mt, taints, xaoBuildCtorsFromAliases(al)];
 }
 
 /** Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`. */
