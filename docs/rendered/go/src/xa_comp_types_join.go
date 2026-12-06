@@ -855,12 +855,13 @@ func xaGtypOrFilterMay(bn any, ms any, acc any) any {
 		return xaGtypOrFilterMay(
 			bn,
 			alTail(ms),
-			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(xaGtypOrRefineMem(bn, alHead(ms)), acc) }; return acc }(),
+			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(xaGtypOrRefineMem(bn, alHead(ms), true), acc) }; return acc }(),
 		)
 	}
 }
 
-// Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+// Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+// `num` member to the half a failed numeric predicate leaves.
 func xaGtypOrFilterKeep(bn any, ms any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
@@ -868,7 +869,7 @@ func xaGtypOrFilterKeep(bn any, ms any, acc any) any {
 		return xaGtypOrFilterKeep(
 			bn,
 			alTail(ms),
-			func() any { if alTruthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(alHead(ms)))) { return acc }; return alCons(alHead(ms), acc) }(),
+			func() any { if alTruthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(alHead(ms)))) { return acc }; return alCons(xaGtypOrRefineMem(bn, alHead(ms), nil), acc) }(),
 		)
 	}
 }
@@ -885,7 +886,7 @@ func xaGtypNarrowOrPred(bn any, ms any, isopt any, truth any) any {
 		}
 	} else {
 		sel := xaGtypOrFilterKeep(bn, ms, nil)
-		if alEqual(xaListLen(sel), xaListLen(ms)) {
+		if alEqual(sel, ms) {
 			return nil
 		} else if ((sel == nil) && (isopt == nil)) {
 			return nil
@@ -1564,7 +1565,7 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 						isStdPvecp := (alEqual(rhn, "pvecp") &&
 							(xaAvlGet("pvecp", alHead(env)) == nil) &&
 							((alVecRef(state, 13) == nil) || (xaSbGetVal(" ?user_std:pvecp", alVecRef(state, 3)) == nil)))
-						biRes := func() any { if (alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) || alTruthy(isStdPvecp)) { return xaGtypNarrowPredType(bn, cur, truth) }; return nil }()
+						biRes := func() any { if (alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) || alTruthy(isStdPvecp)) { return xaGtypNarrowPredNum(bn, cur, truth) }; return nil }()
 						if (!(biRes == nil)) {
 							return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, alTail(biRes), env), state, dyn)
 						} else {

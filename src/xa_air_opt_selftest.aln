@@ -1742,6 +1742,57 @@
     (and fn (fx= (xa-air-opt-st-count-op fn "l.gt") 0)
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
+;; W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards.
+(def- xa-air-opt-st-w9a-store-preserves-sb-p ()
+  (xa-air-opt-st-ffi-sandbox-p
+    "l.gt"
+    "(l.store (type i64) ptr0 (i 0) x) (= (q val) (call.rt (sym rt_ffi_write_i64) x x x))"
+    1))
+
+;; W9A negative: `l.tc.store` STILL kills `sb-not2` (delegates to existing ffi-guard-tc-store-diamond).
+(def- xa-air-opt-st-w9a-tc-store-kills-sb-p ()
+  (xa-air-opt-st-ffi-sandbox-p
+    "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2))
+
+;; W9A: `rt_ffi_write_i64` with non-zero offset unconditionally marks `p1` as `nz`.
+(def- xa-air-opt-st-w9a-nz-unconditional-p ()
+  (let* ((args (list (list 'imm-sym "rt_ffi_write_i64") (list 'var "p")
+                     (list 'var "off") (list 'var "v")))
+         (m (xa-air-opt-l-sbpos-rt-nz-args "rt_ffi_write_i64" args (map) (map)))
+         (args2 (list (list 'imm-sym "rt_ffi_ptr_add") (list 'var "q") (list 'var "d")))
+         (m2 (xa-air-opt-l-sbpos-rt-nz-args "rt_ffi_ptr_add" args2 (map) (map))))
+    (and (has m "p") (fx= (map-len m) 1)
+         (has m2 "q") (fx= (map-len m2) 1))))
+
+;; W9A positive: `(facts fix)` param and `rt_ffi_scan_copy_json_str` return fold `(l.eq (l.and (l.val.bits v) 7) 0)` to true.
+(def- xa-air-opt-st-w9a-fix-tag-fold-p ()
+  (let* ((src "(air-module w9a_fixtag (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (vb i64) (l.val.bits p)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))) (func g ((a val) (b val) (c val) (d val) (e val) (h val)) -> (i64) (attrs (effects read write trap)) (block entry ((a val) (b val) (c val) (d val) (e val) (h val)) (= (rv val) (call.rt (sym rt_ffi_scan_copy_json_str) a b c d e h)) (jump (join rv))) (block join ((jv val fix)) (= (rb i64) (l.val.bits jv)) (= (a7 i64) (l.and rb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))))")
+         (p (xa-air-parse-str src))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f")))
+         (gn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "g"))))
+    (and fn gn (fx= (xa-air-opt-st-count-op fn "l.and") 0)
+         (fx= (xa-air-opt-st-count-op gn "l.and") 0)
+         (car (xa-air-verify-mod-opts (cdr r) t)))))
+
+;; W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix.
+(def- xa-air-opt-st-w9a-nfix-tag-fold-p ()
+  (let* ((src "(air-module w9a_nfix (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (pb i64) (l.val.bits p)) (= (a7 i64) (l.and pb (i 7))) (= (tg b1) (l.ne a7 (i 0))) (br tg cold done)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))")
+         (p (xa-air-parse-str src))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.ne") 0)
+         (car (xa-air-verify-mod-opts (cdr r) t)))))
+
+;; W9A negative: an unknown `val` param does NOT fold fixnum tag checks.
+(def- xa-air-opt-st-w9a-unknown-no-fold-p ()
+  (let* ((src "(air-module w9a_unk (func f ((v val)) -> (i64) (attrs (effects read trap)) (block entry ((v val)) (= (vb i64) (l.val.bits v)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg done cold)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))")
+         (p (xa-air-parse-str src))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 1)
+         (car (xa-air-verify-mod-opts (cdr r) t)))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -1762,7 +1813,7 @@
         (xa-air-opt-st-check (xa-air-opt-h-inline-leaf-rt-p "rt_ffi_find_json_special") "h-inline-leaf-rt-ffi")
         (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_sandbox_tick")) "h-inline-leaf-rt-not-tick")
         (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_b_char_code_at")) "h-inline-leaf-rt-not-non-ffi")
-        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 2) "ffi-guard-store-diamond")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 1) "ffi-guard-store-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2)
           "ffi-guard-tc-store-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-abnormal-p) "ffi-guard-handler-loop")
@@ -1775,7 +1826,13 @@
         (xa-air-opt-st-check (xa-air-opt-st-w8a-fn-fix-map-p) "w8a-fn-slot-fix-map")
         (xa-air-opt-st-check (xa-air-opt-st-w8a-init-fix-v-p) "w8a-init-fix-v-params")
         (xa-air-opt-st-check (xa-air-opt-st-w8a-rt-nz-args-p) "w8a-rt-nz-args-new-ffi")
-        (xa-air-opt-st-check (xa-air-opt-st-w8a-sbpos-param-fold-p) "w8a-sbpos-param-fix-fold")))
+        (xa-air-opt-st-check (xa-air-opt-st-w8a-sbpos-param-fold-p) "w8a-sbpos-param-fix-fold")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-store-preserves-sb-p) "w9a-store-preserves-sb")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-tc-store-kills-sb-p) "w9a-tc-store-kills-sb")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-nz-unconditional-p) "w9a-nz-unconditional")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-fix-tag-fold-p) "w9a-fix-tag-fold")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-nfix-tag-fold-p) "w9a-nfix-tag-fold")
+        (xa-air-opt-st-check (xa-air-opt-st-w9a-unknown-no-fold-p) "w9a-unknown-no-fold")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 36 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1681,5 +1681,183 @@ func xaBeX64TrampClearErrOnto(lSkip any, acc any) any {
 	__th_7 := alCons([]any{4, 10, -1}, __th_6)
 	__th_8 := alCons([]any{72, 11, 0, 10}, __th_7)
 	return alCons([]any{0, lSkip}, __th_8)
+}
+
+// Helper: true if any instruction in `ir` has opcode `op`.
+// local
+func xaBeX64StHasOpP(ir any, op any) any {
+	if (ir == nil) {
+		return nil
+	} else if (alHead(alHead(ir)) == op) {
+		return true
+	} else {
+		return xaBeX64StHasOpP(alTail(ir), op)
+	}
+}
+
+// Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores.
+func xaBeX64PeepSextSelftest() any {
+	p1 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{135, 2, 0, 0},
+			[]any{145, 32, 2, 2},
+			[]any{14, 6, 1, -4},
+			[]any{148, 11, 0, 6, 1, 0},
+			[]any{135, 0, 11, 0},
+			[]any{136, 7, 0, 2},
+			[]any{21},
+		},
+	)
+	p2 := xaBeX64LivenessOpt([]any{[]any{143, 2, 0, 0}, []any{145, 16, 2, 2}, []any{144, 7, 0, 2}, []any{21}})
+	p3 := xaBeX64LivenessOpt([]any{[]any{135, 2, 0, 0}, []any{145, 32, 2, 2}, []any{43, 7, 6, 2}, []any{21}})
+	n1 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{135, 2, 0, 0},
+			[]any{145, 32, 2, 2},
+			[]any{136, 7, 0, 2},
+			[]any{23, 0, 2},
+			[]any{21},
+		},
+	)
+	n2 := xaBeX64LivenessOpt([]any{[]any{135, 2, 0, 0}, []any{145, 32, 2, 2}, []any{136, 2, 0, 2}, []any{21}})
+	n3 := xaBeX64LivenessOpt([]any{[]any{135, 2, 0, 0}, []any{145, 32, 2, 2}, []any{3, 7, 0, 2}, []any{21}})
+	n4 := xaBeX64LivenessOpt([]any{[]any{143, 2, 0, 0}, []any{145, 16, 2, 2}, []any{136, 7, 0, 2}, []any{21}})
+	n5 := xaBeX64LivenessOpt([]any{[]any{135, 2, 0, 0}, []any{145, 32, 2, 2}, []any{43, 7, 2, 2}, []any{21}})
+	if ((!(alTruthy(xaBeX64StHasOpP(p1, 145)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(p2, 145)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(p3, 145)))) &&
+		alTruthy(xaBeX64StHasOpP(n1, 145)) &&
+		alTruthy(xaBeX64StHasOpP(n2, 145)) &&
+		alTruthy(xaBeX64StHasOpP(n3, 145)) &&
+		alTruthy(xaBeX64StHasOpP(n4, 145)) &&
+		alTruthy(xaBeX64StHasOpP(n5, 145))) {
+		return true
+	} else {
+		panic("x64 selftest: dead movs{b,w,l}q peephole regression")
+	}
+}
+
+// Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination.
+func xaBeX64PeepCtzSelftest() any {
+	p1 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 2, 2},
+			[]any{5, "e", ".Lz"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 0},
+			[]any{21},
+		},
+	)
+	p2 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{10, 2, 0},
+			[]any{5, "e", ".Lz"},
+			[]any{4, 11, 127},
+			[]any{139, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{33, 0, 63},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 64},
+			[]any{21},
+		},
+	)
+	p3 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 1, 1},
+			[]any{5, "ne", ".Lhit"},
+			[]any{4, 0, 0},
+			[]any{21},
+			[]any{0, ".Lhit"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 1},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+		},
+	)
+	n1 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 2, 2},
+			[]any{5, "ne", ".Lz"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 0},
+			[]any{21},
+		},
+	)
+	n2 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 6, 6},
+			[]any{5, "e", ".Lmid"},
+			[]any{28, 2, 2},
+			[]any{5, "e", ".Lz"},
+			[]any{0, ".Lmid"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 0},
+			[]any{21},
+		},
+	)
+	n3 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 6, 6},
+			[]any{5, "e", ".Lz"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 0},
+			[]any{21},
+		},
+	)
+	n4 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 2, 2},
+			[]any{5, "e", ".Lz"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 2},
+			[]any{76, "e", 0, 11},
+			[]any{23, 0, 11},
+			[]any{21},
+			[]any{0, ".Lz"},
+			[]any{4, 0, 0},
+			[]any{21},
+		},
+	)
+	n5 := xaBeX64LivenessOpt(
+		[]any{
+			[]any{28, 1, 1},
+			[]any{5, "ne", ".Lhit"},
+			[]any{7, ".Lhit"},
+			[]any{0, ".Lhit"},
+			[]any{4, 11, 64},
+			[]any{78, 0, 1},
+			[]any{76, "e", 0, 11},
+			[]any{21},
+		},
+	)
+	if ((!(alTruthy(xaBeX64StHasOpP(p1, 76)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(p2, 76)))) &&
+		(!(alTruthy(xaBeX64StHasOpP(p3, 76)))) &&
+		alTruthy(xaBeX64StHasOpP(n1, 76)) &&
+		alTruthy(xaBeX64StHasOpP(n2, 76)) &&
+		alTruthy(xaBeX64StHasOpP(n3, 76)) &&
+		alTruthy(xaBeX64StHasOpP(n4, 76)) &&
+		alTruthy(xaBeX64StHasOpP(n5, 76))) {
+		return true
+	} else {
+		panic("x64 selftest: non-zero bsf/bsr cmove peephole regression")
+	}
 }
 

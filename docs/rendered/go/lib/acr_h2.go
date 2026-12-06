@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 143 fns, 19 structs | 82 effectful]
-// effects: spawn=12
+// [Alien pure view (go) | 145 fns, 19 structs | 84 effectful]
+// effects: spawn=11
 package acr_h2
 
 // Alien semantics helpers used below
@@ -1717,56 +1717,96 @@ func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2s
 	}
 }
 
-// Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
-// crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
+// Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+// worker is free, so a stream's handler slot is released only once its response is queued.
 // local
 // !caps: (!io !actors !e)
-func spawnSrvHandler(sid int64, req H2ReqMap, handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg]) bool {
-	spawn(
-		func() any {
-			wme := self()
-			hp_2 := spawn(
-				func() any {
-					resp := handler(req)
-					status := acrH2RespStatus(resp)
-					hdrs := acrH2RespHeaders(resp)
-					body := acrH2RespBody(resp)
-					send(writer, h2wsendresp(sid, status, hdrs, body))
-					send(wme, h2handlerfin())
-					return alSym("done")
-				},
-				nil,
-			)
-			monitor(hp_2)
-			{
-				__xar_msg := alRecv() // recv-match
-				if false {
-					_ = nil
-				} else if ((alIsPair(__xar_msg) &&
-						(alHead(__xar_msg) == alSym("down")) &&
-						(alIsPair(alTail(__xar_msg)) &&
-							(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) &&
-					func() bool { p := alHead(alTail(__xar_msg)); _ = p; return alEqual(p, hp_2) }()) {
-					p := alHead(alTail(__xar_msg))
-					_ = p
-					send(writer, h2wresetifopen(sid, 2))
-				}
-			}
-			send(coord, h2srvhandlerdone(sid))
-			return alSym("watched")
-		},
-		nil,
+func srvWorkerRun(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg], sid int64, req H2ReqMap) bool {
+	resp := handler(req)
+	send(
+		writer,
+		h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), acrH2RespBody(resp)),
 	)
+	send(coord, h2srvworkerdone(sid, self()))
 	return true
 }
 
-// Dispatch a complete request on sid to a watched handler and mark the handler live.
+// Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+// only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+// or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+// local
+// !caps: (!io !actors !e)
+func h2SrvWorkerLoop(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg], retiring bool) AlSym {
+	__xar_msg := alRecvTimeout(func() any { if alTruthy(retiring) { return 5000 }; return 60000 }()) // recv-match
+	if __xar_msg == nil {
+		if alTruthy(retiring) {
+			return alSym("retired")
+		} else {
+			send(coord, h2srvworkeridleexit(self()))
+			return h2SrvWorkerLoop(handler, writer, coord, true)
+		}
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if false {
+			srvWorkerRun(
+				handler,
+				writer,
+				coord,
+				sid,
+				makeReqMap(method, path, scheme, authority, headers, trailers, body),
+			)
+			if alTruthy(srvWorkerVerdict(coord, alWrap((sysTimeNs() + 10000000000)))) {
+				return h2SrvWorkerLoop(handler, writer, coord, nil)
+			} else {
+				return alSym("stopped")
+			}
+		}
+		if false {
+			return alSym("stopped")
+		}
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			p := alHead(alTail(__xar_m))
+			_ = p
+			if alEqual(p, coord) {
+				return alSym("orphaned")
+			}
+		}
+		return h2SrvWorkerLoop(handler, writer, coord, retiring)
+	}
+}
+
+// Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+// rather than once per stream.
+// local
+// !caps: (!io !actors !e)
+func spawnSrvWorker(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd]) AlPid[H2workermsg] {
+	coord := self()
+	var w AlPid[H2workermsg] = spawn(
+		func() any {
+			monitor(coord)
+			return h2SrvWorkerLoop(handler, writer, coord, nil)
+		},
+		nil,
+	)
+	monitor(w)
+	return w
+}
+
+// Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+// mark the handler live.
 // local
 // !caps: (!io !actors !e)
 func srvDispatch(ss H2srvstate, sid int64, method string, path string, scheme string, authority string, headers map[string]string, trailers map[string]string, body string, handler func(H2ReqMap) H2RespMap) H2srvstate {
-	req := makeReqMap(method, path, scheme, authority, headers, trailers, body)
-	spawnSrvHandler(sid, req, handler, h2srvstateWriter(ss), self())
-	return h2srvstateWithActive(srvDropStream(ss, sid), activeSet(h2srvstateActive(ss), sid, 2))
+	pooled := srvWorkerTake(ss)
+	w := func() any { if (pooled == nil) { return spawnSrvWorker(handler, h2srvstateWriter(ss)) }; return pooled }()
+	send(w, h2wkrun(sid, method, path, scheme, authority, headers, trailers, body))
+	return h2srvstateWithActive(
+		srvDropStream(srvWorkerAssign(ss, w, sid), sid),
+		activeSet(h2srvstateActive(ss), sid, 2),
+	)
 }
 
 // Open a new client stream: refuse past max-streams (counting reset streams whose handlers still
@@ -2052,7 +2092,10 @@ func srvOnFrame(ss H2srvstate, frame H2Frame, handler func(H2ReqMap) H2RespMap) 
 			return srvGoaway(ss, 1, "RST_STREAM on idle stream")
 		} else {
 			send(writer, h2wcancelstream(sid))
-			return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1))
+			return srvWorkerCancel(
+				h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1)),
+				sid,
+			)
 		}
 	} else if (ftype == 7) {
 		send(writer, h2wstop(nil))
@@ -2077,16 +2120,19 @@ func h2SrvCoordLoop(ss H2srvstate, handler func(H2ReqMap) H2RespMap) AlSym {
 	if false {
 		send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), 0, "server stopping", nil))
 		srvWakeReader(ss)
+		srvStopWorkers(ss)
 		return alSym("stopped")
 	}
 	if false {
 		send(h2srvstateWriter(ss), h2wstop(nil))
 		srvWakeReader(ss)
+		srvStopWorkers(ss)
 		return alSym("eof")
 	}
 	if false {
 		send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), code, detail, nil))
 		srvWakeReader(ss)
+		srvStopWorkers(ss)
 		return alSym("proto-err")
 	}
 	if false {
@@ -2099,11 +2145,25 @@ func h2SrvCoordLoop(ss H2srvstate, handler func(H2ReqMap) H2RespMap) AlSym {
 		)
 	}
 	if false {
-		return h2SrvCoordLoop(h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2)), handler)
+		return h2SrvCoordLoop(srvWorkerDone(ss, sid, w), handler)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if alHas(h2srvstateWorkers(ss), p) {
+			return h2SrvCoordLoop(srvWorkerDown(ss, p), handler)
+		}
+	}
+	if false {
+		return h2SrvCoordLoop(srvWorkerIdleExit(ss, w), handler)
 	}
 	if false {
 		r := srvOnFrame(ss, frame, handler)
 		if (r == nil) {
+			srvStopWorkers(ss)
 			return alSym("closed")
 		} else {
 			return h2SrvCoordLoop(srvGrantCredit(r), handler)
@@ -2191,6 +2251,9 @@ func acrH2ServeTransportOpts(tr H2Transport, handler func(H2ReqMap) H2RespMap, m
 						0,
 						0,
 						0,
+						map[any]any{},
+						nil,
+						map[any]any{},
 					),
 					handler,
 				)

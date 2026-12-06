@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T11 audit F4 follow-up: dropping the unsound `fixnump` false-branch rule for `(? i64)` keeps every sound
+;; narrowing: a held `fixnump` still proves `i64`, and `null` / `numberp` still split the nullable local.
+(def bump ((x (? i64))) -> i64 (if (fixnump x) (fx+ x 1) -1))
+
+(def pick ((x (? i64))) -> i64
+  (cond
+    ((null x) 0)
+    ((fixnump x) x)
+    (t -2)))
+
+(def main () -> (list i64) (list (bump 41) (bump nil) (pick nil) (pick 7)))

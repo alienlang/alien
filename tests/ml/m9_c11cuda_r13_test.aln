@@ -32,6 +32,7 @@
 (import exp.ml.tensor :as ten)
 (import exp.ml.ops :as ops)
 (import exp.ml.runtime :as rt)
+(import exp.ml.runtime_build :as rb)
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.gpu_ir :as ir)
 (import exp.ml.cuda_ops :as cops)
@@ -976,18 +977,12 @@
       (progn (print (cat "  [OK] " name)) t)
       (progn (print (cat "  [FAIL] " name ": " (format-sexp (at r 1)))) nil))))
 
-;; Returns the first existing compiler path among candidates, or nil.
-(def- first-existing ((cands (list any))) -> any !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (stringp (car cands)) (sh/file-p (car cands))) (car cands))
-    (t (first-existing (cdr cands)))))
-
 ;; Builds the daemon variants and runs every section; raises if any section failed.
 (def- run-suite! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((gcc (sh/which "gcc"))
          (cc (if (null gcc) (error "gcc not found (required for the C11 daemon builds)") gcc))
-         (san-cc (first-existing (list (sh/getenv-or "ALIEN_ML_SAN_CC" "") (sh/which "clang"))))
+         (asan-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
+         (tsan-cc (rb/san-cc-for (list "-fsanitize=thread") tmpdir))
          (flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
          (b-native (build-variant! "gcc -O3 -march=native"
                                    (append (cons cc (cons "-O3" (cons "-march=native" flags)))
@@ -997,17 +992,17 @@
                                     (append (cons cc (cons "-O2" flags))
                                             (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_generic") "-pthread" "-ldl" "-lm"))
                                     (sh/path-join tmpdir "rt_generic")))
-         (b-asan (if (null san-cc)
+         (b-asan (if (equal asan-cc "")
                    nil
                    (build-variant! "ASan+UBSan"
-                                   (append (cons san-cc (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                                              "-fno-omit-frame-pointer"))
+                                   (append (cons asan-cc (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                                               "-fno-omit-frame-pointer"))
                                            (append flags (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_asan") "-pthread" "-ldl" "-lm")))
                                    (sh/path-join tmpdir "rt_asan"))))
-         (b-tsan (if (null san-cc)
+         (b-tsan (if (equal tsan-cc "")
                    nil
                    (build-variant! "TSan"
-                                   (append (cons san-cc (list "-O1" "-g" "-fsanitize=thread"))
+                                   (append (cons tsan-cc (list "-O1" "-g" "-fsanitize=thread"))
                                            (append flags (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_tsan") "-pthread" "-ldl" "-lm")))
                                    (sh/path-join tmpdir "rt_tsan"))))
          (log-n (sh/path-join tmpdir "native.log"))
@@ -1036,7 +1031,7 @@
             (section! "R8 DIST_ALL_TO_ALL_V W != world_size (1 rank)" (lambda () (test-r8-a2av-one-rank! b-native "native")))
             (section! "R8 DIST_ALL_TO_ALL_V W != world_size (2-rank TCP)" (lambda () (test-r8-a2av-two-rank! b-native)))
             (if (null b-asan)
-              (progn (print "  [SKIP] ASan+UBSan sections: clang not found") t)
+              (progn (print "  [SKIP] ASan+UBSan sections: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
               (section! "ASan+UBSan: R1 + R3 + R4 + R5 + R8 hostile cases, clean log"
                         (lambda ()
                           (let* ((w-a (make-wrapper! (sh/path-join tmpdir "asan.sh") b-asan "export ALIEN_ML_THREADS=4\n" log-a))
@@ -1048,7 +1043,7 @@
                             (test-r8-a2av-one-rank! w-a "asan")
                             (assert-log-clean "asan" log-a)))))
             (if (null b-tsan)
-              (progn (print "  [SKIP] TSan section: clang not found") t)
+              (progn (print "  [SKIP] TSan section: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
               (section! "TSan: multi-threaded PAGED_ATTN + QGEMM q8_0, 0 races"
                         (lambda ()
                           (let ((w-t (make-wrapper! (sh/path-join tmpdir "tsan.sh") b-tsan "export ALIEN_ML_THREADS=4\n" log-t)))
