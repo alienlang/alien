@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4343,8 +4343,8 @@ function xaAirLCwApply(sd, cmod, tfn) {
 }
 
 /**
- * True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
- * scalar kind, or an exact boxed struct.
+ * True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
+ * `xa-air-l-sacc-gk-ok-p` accepts.
  */
 function xaAirLSaccRgOkP(rgs) {
   if ((rgs === null)) {
@@ -4353,10 +4353,61 @@ function xaAirLSaccRgOkP(rgs) {
     return null;
   } else if ((!(tail(rgs) === null))) {
     return null;
-  } else if (stringp(head(rgs))) {
-    return xaAirLKindTestableP(head(rgs));
   } else {
-    return (pairp(head(rgs)) && al_eq(head(head(rgs)), sym("struct")));
+    return xaAirLSaccGkOkP(head(rgs));
+  }
+}
+
+/**
+ * True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
+ * (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
+ * or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
+ * nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+ */
+function xaAirLSaccGkOkP(gk) {
+  if (stringp(gk)) {
+    return al_or(xaAirLGkIntP(gk), () => xaAirLKindTestableP(xaAirLGkExpand(gk)));
+  } else if ((!pairp(gk))) {
+    return null;
+  } else if (al_truthy(xaAirLGkOrP(gk))) {
+    return xaAirLSaccGksOkP(tail(gk));
+  } else if (al_eq(head(gk), sym("opt"))) {
+    return xaAirLSaccGkOkP(xaAirLGkOptInner(gk));
+  } else {
+    return (
+      al_eq(head(gk), sym("struct"))
+        ? true
+        : (
+          al_eq(head(gk), sym("raw-f64-struct"))
+            ? true
+            : (
+              al_eq(head(gk), sym("raw-i64-struct"))
+                ? true
+                : (
+                  al_eq(head(gk), sym("adt"))
+                    ? true
+                    : (
+                      al_eq(head(gk), sym("pvec"))
+                        ? true
+                        : (al_eq(head(gk), sym("tup")) ? true : al_or(xaAirLGkTvecP(gk), () => xaAirLGkSymlitP(gk)))
+                    )
+                )
+            )
+        )
+    );
+  }
+}
+
+/** True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`. */
+function xaAirLSaccGksOkP(ms) {
+  if ((ms === null)) {
+    return true;
+  } else if ((!pairp(ms))) {
+    return null;
+  } else if (al_truthy(xaAirLSaccGkOkP(head(ms)))) {
+    return xaAirLSaccGksOkP(tail(ms));
+  } else {
+    return null;
   }
 }
 

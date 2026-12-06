@@ -649,8 +649,13 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         dsts = xa_air_inst_dsts(ins)
         orig_args = xa_air_inst_args(ins)
         args = xa_air_h2l_subst_ops(orig_args, subst)
-        ckind = xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
-        nmb = (xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("unbox")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("sqrt")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("f64-to-str")) else ((
+        ckind = (
+            sym("skip")
+            if (al_equal(op, "h.check") and
+                al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))
+            else xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
+        )
+        nmb = (must_box if al_eq(ckind, sym("skip")) else (xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("unbox")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("sqrt")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("f64-to-str")) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(3, args), nth(3, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
         )(xa_air_h2l_mark_vars_stk([nth(1, orig_args), nth(2, orig_args)], subst, must_box)) if al_eq(ckind, sym("f64-set")) else ((
@@ -659,7 +664,7 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         )(xa_air_h2l_mark_vars_stk([nth(1, orig_args)], subst, must_box)) if al_eq(ckind, sym("f64-push")) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), True, def_blk, kmap, pbox, mb1)
-        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box)))))))
+        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box))))))))
         return xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
 
 # Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
@@ -939,7 +944,8 @@ def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
         op = str(xa_air_inst_op(ins))
         orig_args = xa_air_inst_args(ins)
         args = xa_air_h2l_subst_ops(orig_args, subst)
-        ck = (xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) if (not al_equal(op, "h.refine")) else (None if al_truthy(xa_air_h2l_refine_narrows_p(orig_args, kmap)) else sym("skip")))
+        ck = (sym("skip") if (al_equal(op, "h.check") and
+            al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap))) else (xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) if (not al_equal(op, "h.refine")) else (None if al_truthy(xa_air_h2l_refine_narrows_p(orig_args, kmap)) else sym("skip"))))
         nbad = (bad if (al_eq(ck, sym("skip")) or
             al_eq(ck, sym("unbox")) or
             al_eq(ck, sym("sqrt")) or
@@ -3039,22 +3045,24 @@ def xa_air_h2l_bce_deny_add(ks, deny):
     else:
         return xa_air_h2l_bce_deny_add(tail(ks), xa_sb_put(head(ks), True, deny))
 
-# True when block `x` is dominated by block `b` (an `idom` chain walk bounded by `n` steps).
-def xa_air_h2l_vs_dom_by_p(x, b, idom, n):
+# True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
+# `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+def xa_air_h2l_vs_dom_below_p(x, b, d, idom, n):
     if al_num_eq(x, b):
         return True
-    elif (n <= 0):
+    elif (al_num_eq(x, d) or (n <= 0)):
         return None
     else:
-        d = xa_sb_get_val(x, idom)
-        if (d is None):
+        i = xa_sb_get_val(x, idom)
+        if (i is None):
             return None
         else:
-            return xa_air_h2l_vs_dom_by_p(d, b, idom, al_wrap((n - 1)))
+            return xa_air_h2l_vs_dom_below_p(i, b, d, idom, al_wrap((n - 1)))
 
 # True when the predecessor list `ps` of block `b` is one edge from its immediate dominator `d` plus back edges from
 # blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
-# before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block.
+# before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
+# dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
 def xa_air_h2l_vs_fwd_edge_p(ps, d, b, idom, seen_d):
     if (ps is None):
         return seen_d
@@ -3063,7 +3071,7 @@ def xa_air_h2l_vs_fwd_edge_p(ps, d, b, idom, seen_d):
             return None
         else:
             return xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, True)
-    elif al_truthy(xa_air_h2l_vs_dom_by_p(head(ps), b, idom, 100000)):
+    elif al_truthy(xa_air_h2l_vs_dom_below_p(head(ps), b, d, idom, 100000)):
         return xa_air_h2l_vs_fwd_edge_p(tail(ps), d, b, idom, seen_d)
     else:
         return None

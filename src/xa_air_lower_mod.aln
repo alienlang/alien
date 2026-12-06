@@ -2706,15 +2706,35 @@
 ;;; call is lowered inline (`xa-air-l-emit-sacc-inline`): the same tests guard a constant-offset load, and any failing
 ;;; test calls the accessor itself on a cold path, so errors are exactly the accessor's own.
 
-;; True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
-;; scalar kind, or an exact boxed struct.
+;; True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
+;; `xa-air-l-sacc-gk-ok-p` accepts.
 (def xa-air-l-sacc-rg-ok-p (rgs)
   (cond
     ((null rgs) t)
     ((not (pairp rgs)) nil)
     ((not (null (cdr rgs))) nil)
-    ((stringp (car rgs)) (xa-air-l-kind-testable-p (car rgs)))
-    (t (and (pairp (car rgs)) (eq (car (car rgs)) 'struct)))))
+    (t (xa-air-l-sacc-gk-ok-p (car rgs)))))
+
+;; True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
+;; (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
+;; or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
+;; nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+(def xa-air-l-sacc-gk-ok-p (gk)
+  (cond
+    ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk))))
+    ((not (pairp gk)) nil)
+    ((xa-air-l-gk-or-p gk) (xa-air-l-sacc-gks-ok-p (cdr gk)))
+    ((eq (car gk) 'opt) (xa-air-l-sacc-gk-ok-p (xa-air-l-gk-opt-inner gk)))
+    (t (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct) (eq (car gk) 'adt)
+           (eq (car gk) 'pvec) (eq (car gk) 'tup) (xa-air-l-gk-tvec-p gk) (xa-air-l-gk-symlit-p gk)))))
+
+;; True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+(def xa-air-l-sacc-gks-ok-p (ms)
+  (cond
+    ((null ms) t)
+    ((not (pairp ms)) nil)
+    ((xa-air-l-sacc-gk-ok-p (car ms)) (xa-air-l-sacc-gks-ok-p (cdr ms)))
+    (t nil)))
 
 ;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 ;; `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
