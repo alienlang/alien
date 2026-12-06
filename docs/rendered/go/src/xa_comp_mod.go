@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1112 fns, 0 structs | 124 effectful]
+// [Alien pure view (go) | 1113 fns, 0 structs | 124 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -21578,20 +21578,42 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 }
 
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
-func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, acc any) any {
+// local
+func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, nogc any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
-		res := xaBeX64CompileFnTd(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, td)
+		res := xaBeX64CompileFnTdNogc(alHead(funcs), fnLblMap, dataMap, cmod, nil, nil, raTgt, td, nogc)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
 			pl := alTail(res)
-			ir := xaPeepholeForMod(nth(0, pl), nth(1, pl))
-			ncmod := xaCmodUpd(nth(1, pl), _code, nil)
-			return xaObjX64CompileFnsTd(alTail(funcs), fnLblMap, dataMap, ncmod, raTgt, td, alCons(ir, acc))
+			return xaObjX64CompileFnsTdLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				xaCmodUpd(nth(1, pl), _code, nil),
+				raTgt,
+				td,
+				nogc,
+				alCons(xaPeepholeForMod(nth(0, pl), nth(1, pl)), acc),
+			)
 		}
 	}
+}
+
+// Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, acc any) any {
+	return xaObjX64CompileFnsTdLoop(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		raTgt,
+		td,
+		xaBeX64ComputeNogcFns(funcs),
+		acc,
+	)
 }
 
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
