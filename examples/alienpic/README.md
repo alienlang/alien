@@ -1,0 +1,40 @@
+# AlienPic — Unified Cross-Platform Alien-UI Reference App
+
+**AlienPic** is a single pure-Alien application (`examples/alienpic/alienpic.aln`, `AM_PROFILE_UI_V1`, `~5.0 KiB` gzip AMBC) that runs identically across **iOS**, **Android**, and **Web** from the exact same bytecode, layout engine, and wire protocol:
+
+- **10,000-photo virtualized `LazyList`** across 6 alien worlds (`Europa`, `Mars`, `Kepler`, `Pandora`, `Titan`, `Gliese`) with world filter chips and Cosmic Dark / Light theme switching
+- **Instagram-style transient pinch-to-zoom** on feed cards (`AM_EV_PINCH`, focal-anchored fixed-point transform `[1.0x..4.0x]` with snappy spring snap-back and native `pan-y` vertical scrolling preserved)
+- **Double-tap bouncy heart burst** (`AM_EV_DOUBLE_TAP` + `AM_ANIM_CURVE_SPRING_BOUNCY` + haptic + auto-fade timer)
+- **Pull-to-refresh & header Refresh** (`AM_EV_REFRESH` + timer sync)
+- **Detail Sheet (`AM_PRES_SHEET`)** featuring:
+  - Persistent zoom/pan/double-tap Lightbox (`AM_EV_PINCH` + `AM_EV_PAN` + `AM_EV_DOUBLE_TAP` + `Reset`)
+  - Embedded **`AM_VIEW_NATIVE` (`alienpic.world_card`)** bridged to native **SwiftUI** on iOS, **Jetpack Compose** on Android, and native **DOM** on Web, emitting `AM_EV_NATIVE_EVENT` bookmark toggles back into Alien `State`
+  - Separate `TAP`-only **`Share`** (`native.share`) and **`Copy Link`** (`native.clipboard`) buttons emitting `AM_EFF_NATIVE` effects
+
+## 1. Build Static Web & GitHub Pages PWA Bundle
+
+```sh
+./build/alien-run --lib-dir lib examples/alienpic/build_web.aln --out-dir dist/alienpic
+```
+
+Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js`, and immutable `./v/<bundleSha12>/...` assets including the freestanding `alien_mobile_vm.wasm` runtime, `alienpic.ambc`, 7 zero-dependency ES host modules, and deterministic `photo_0..5.png` artwork). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
+
+Verify end-to-end with Node:
+
+```sh
+node tests/web/alienpic_e2e_test.mjs dist/alienpic
+```
+
+## 2. Build & Install Native iOS App on Your iPhone (UIKit + SwiftUI)
+
+See [`ios/README.md`](./ios/README.md) for the complete personal Apple Developer Team signing workflow:
+
+```sh
+cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/LocalSigning.xcconfig
+# Set your personal DEVELOPMENT_TEAM and PRODUCT_BUNDLE_IDENTIFIER (gitignored)
+./examples/alienpic/ios/install_iphone.sh
+```
+
+## 3. Native Android Host (Views + Compose Bridge)
+
+Android embeds the same `alienpic.ambc` and `photo_0..5.png` assets using `ext/mobile/android/` (`AlienMobileHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/mobile/android/compose/AlienComposeBridge.kt`).
