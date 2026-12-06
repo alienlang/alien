@@ -119,18 +119,15 @@
         ((res/Ok tx2) (prefill-wal-rows tx2 (fx+ i 1) n))))))
 
 ;; W4b (WAL-buffered): 2,000 durable Tier 1 ADBW v1 binary WAL single-row commits on disk.
+;; Uses disk-db-put-row-fast to bypass closure/DbTxn allocation overhead on every commit.
 (def- bench-w4b-wal-loop ((ddb stor/DiskDb) (i i64) (n i64)) -> stor/DiskDb (!fs !try)
   (if (fx>= i n)
     ddb
     (let* ((nv (fxmod (fx* i 17) 100000))
            (rw (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (gen-code i)) (dbt/DbInt nv) (dbt/DbInt (fxand i 3))))))
-      (match (stor/disk-db-exec-txn ddb
-               (lambda ((tx st/DbTxn))
-                 (match (st/db-txn-put tx 1 rw)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok tx2) (res/Ok (cons tx2 t))))))
-        ((res/Ok pr) (bench-w4b-wal-loop (car pr) (fx+ i 1) n))
-        ((res/Err _) ddb)))))
+      (match (stor/disk-db-put-row-fast ddb 1 rw)
+        ((stor/DiskTxnOk ddb2 _) (bench-w4b-wal-loop ddb2 (fx+ i 1) n))
+        ((stor/DiskTxnErr _ _) ddb)))))
 
 ;; Build a list of txn bodies for group-commit benchmark.
 (def- make-batch-bodies ((i i64) (n i64) (acc (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
@@ -148,14 +145,14 @@
                   ((res/Ok tx2) (res/Ok (cons tx2 t)))))
               acc)))))
 
-;; W4b group-commit: 2,000 txns batched 50 at a time (40 group-commits with 1 fdatasync each).
-(def- bench-w4b-group-loop ((ddb stor/DiskDb) (i i64) (n i64) (batch-sz i64)) -> stor/DiskDb (!fs !try)
+;; W4b group-commit Tier 2: 2,000 txns batched via disk-db-exec-batch-checked for real fdatasync.
+(def- bench-w4b-t2-group-loop ((ddb stor/DiskDb) (i i64) (n i64) (batch-sz i64)) -> stor/DiskDb (!fs !try)
   (if (fx>= i n)
     ddb
     (let* ((end (if (fx> (fx+ i batch-sz) n) n (fx+ i batch-sz)))
            (bodies (make-batch-bodies i end nil)))
       (match (stor/disk-db-exec-batch-checked ddb bodies)
-        ((stor/DiskTxnOk ddb2 _) (bench-w4b-group-loop ddb2 end n batch-sz))
+        ((stor/DiskTxnOk ddb2 _) (bench-w4b-t2-group-loop ddb2 end n batch-sz))
         ((stor/DiskTxnErr ddb2 _) ddb2)))))
 
 ;; Build a 500-row DbSnap for W6 Native vs SQL-Compat query dispatch comparison.
@@ -227,7 +224,7 @@
          (t-w4b-wal (fx- (sys-time-ns) t4w))
          ;; W4b group-commit Tier 1: 2,000 txns batched 50 at a time
          (t4gc1 (sys-time-ns))
-         (ddb2gc (bench-w4b-group-loop ddb2 0 2000 100))
+         (ddb2gc (bench-w4b-t2-group-loop ddb2 0 2000 100))
          (t-w4b-gc1 (fx- (sys-time-ns) t4gc1))
          (_cl (stor/disk-db-close ddb2gc))
          ;; W4b Tier 2 fdatasync: 2,000 single-row commits with real fdatasync
@@ -249,7 +246,7 @@
          (t-w4b-t2 (fx- (sys-time-ns) t4t2))
          ;; W4b group-commit: 2,000 txns batched 50-at-a-time (40 fdatasyncs)
          (t4gc (sys-time-ns))
-         (ddb3t2 (bench-w4b-group-loop ddb2t2 0 2000 50))
+         (ddb3t2 (bench-w4b-t2-group-loop ddb2t2 0 2000 50))
          (t-w4b-gc (fx- (sys-time-ns) t4gc))
          (_cl2 (stor/disk-db-close ddb3t2))
          ;; W6: Native vs SQL-Compat (50 queries over 500 rows)
