@@ -384,7 +384,15 @@
           (res/Ok (vec (WAL-OP-SCHEMA-REG) sc-bs
                        (put smap (dbt/tableschema-id schema) (dbt/tableschema-version schema)))))))))
 
-  ;; Encode transaction body frames enforcing the 64 MiB pending transaction budget before writing.
+  ;; Bytes every WAL frame adds around its payload: the 28 B header, the 4 B header CRC and the 4 B payload CRC.
+  (def- WAL-FRAME-OVERHEAD () -> i64 36)
+
+  ;; Encoded size of a transaction's TXN_BEGIN frame (empty payload) plus its TXN_COMMIT frame (12 B payload).
+  (def- WAL-TXN-ENVELOPE-BYTES () -> i64 84)
+
+  ;; Encode transaction body frames, enforcing the 64 MiB pending budget on the transaction's full encoded size:
+  ;; pending-b starts at the BEGIN/COMMIT envelope and every frame adds its overhead, so the joined transaction never
+  ;; passes the 64 MiB string cap and an oversize one is DbErrRange instead of a raise from bytes-concat.
   (def- enc-txn-ops-loop ((tbl i64-vec) (snap st/DbSnap) (smap (map i64 i64)) (ops (list st/TxnOp))
                           (lsn i64) (tx-id i64) (pending-b i64) (acc (list str)))
       -> (res/Result (pair (list str) i64) dbt/DbErr)
@@ -396,7 +404,7 @@
          (let* ((op-code (vec-ref tup 0))
                 (pay (vec-ref tup 1))
                 (smap2 (vec-ref tup 2))
-                (nb (fx+ pending-b (len pay))))
+                (nb (fx+ pending-b (fx+ (WAL-FRAME-OVERHEAD) (len pay)))))
            (if (fx> nb (WAL-MAX-PENDING-BYTES))
              (res/Err (dbt/DbErrRange "transaction exceeds 64 MiB WAL pending budget"))
              (match (enc-frame tbl op-code lsn tx-id pay)
@@ -844,7 +852,7 @@
         (match (enc-frame tbl (WAL-OP-BEGIN) first-lsn tx-id "")
           ((res/Err e) (res/Err e))
           ((res/Ok f-begin)
-           (match (enc-txn-ops-loop tbl snap (map) ops (fx+ first-lsn 1) tx-id 0 nil)
+           (match (enc-txn-ops-loop tbl snap (map) ops (fx+ first-lsn 1) tx-id (WAL-TXN-ENVELOPE-BYTES) nil)
              ((res/Err e) (res/Err e))
              ((res/Ok body-pr)
               (let ((commit-lsn (cdr body-pr)))
