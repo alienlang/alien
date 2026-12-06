@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1221,6 +1221,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_xxh64_low") ||
 			alEqual(nm, "rt_b_bytes_aes128_gcm_seal") ||
 			alEqual(nm, "rt_b_bytes_aes128_gcm_open") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_seal") ||
+			alEqual(nm, "rt_b_bytes_aes256_gcm_open") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open")) {
 			return 4
@@ -1329,7 +1331,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 	__xar_case_k := c5
 	switch __xar_case_k {
 	case 108:
-		if (alEqual(nm, "rt_b_len") || alEqual(nm, "rt_b_length") || alEqual(nm, "rt_b_list_to_vec")) {
+		if (alEqual(nm, "rt_b_len") || alEqual(nm, "rt_b_length")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_lt") || alEqual(nm, "rt_b_le")) {
 			return 2
@@ -1536,276 +1538,6 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 	}
 }
 
-// Exact SysV GPR arity (`0..6`, or `-1` if unknown) for Tier A `rt_ffi_*` helpers (matches `src/xa_air_rt_pal_ffi.aln`
-// and `src/xa_comp_mac.aln`; `rt_ffi_box_f64` takes its `f64` argument in `xmm0`, so its GPR arity is 0).
-// local
-func xavAmirRtArityFfi(nm string) int64 {
-	if (alLen(nm) < 9) {
-		return -1
-	} else {
-		__xar_case_k := alAt(nm, 7)
-		switch __xar_case_k {
-		case 97:
-			if alEqual(nm, "rt_ffi_alloc_buf") {
-				return 1
-			} else {
-				return -1
-			}
-		case 98:
-			if alEqual(nm, "rt_ffi_box_f64") {
-				return 0
-			} else if alEqual(nm, "rt_ffi_bool_to_val") {
-				return 1
-			} else {
-				return -1
-			}
-		case 99:
-			if (alEqual(nm, "rt_ffi_cleanup_pop_one") || alEqual(nm, "rt_ffi_clear_last_err")) {
-				return 0
-			} else if (alEqual(nm, "rt_ffi_cleanup_unwind") || alEqual(nm, "rt_ffi_cstr_to_val")) {
-				return 1
-			} else if alEqual(nm, "rt_ffi_copy_at") {
-				return 5
-			} else {
-				return -1
-			}
-		case 102:
-			if alEqual(nm, "rt_ffi_free_buf") {
-				return 2
-			} else if (alEqual(nm, "rt_ffi_f64_dot_norm_ptr") ||
-				alEqual(nm, "rt_ffi_f64_dot_ptr") ||
-				alEqual(nm, "rt_ffi_find_json_special")) {
-				return 3
-			} else {
-				return -1
-			}
-		case 105:
-			if alEqual(nm, "rt_ffi_i64_to_val") {
-				return 1
-			} else {
-				return -1
-			}
-		case 109:
-			if (alEqual(nm, "rt_ffi_memcpy") || alEqual(nm, "rt_ffi_memset")) {
-				return 3
-			} else if alEqual(nm, "rt_ffi_memeq") {
-				return 5
-			} else {
-				return -1
-			}
-		case 110:
-			if alEqual(nm, "rt_ffi_null_ptr") {
-				return 0
-			} else {
-				return -1
-			}
-		case 112:
-			if alEqual(nm, "rt_ffi_ptr_null_p") {
-				return 1
-			} else if alEqual(nm, "rt_ffi_ptr_add") {
-				return 2
-			} else if (alEqual(nm, "rt_ffi_parse_f64_to") || alEqual(nm, "rt_ffi_parse_i64_to")) {
-				return 5
-			} else {
-				return -1
-			}
-		case 114:
-			if (alEqual(nm, "rt_ffi_read_bytes") ||
-				alEqual(nm, "rt_ffi_read_cstr") ||
-				alEqual(nm, "rt_ffi_read_f64") ||
-				alEqual(nm, "rt_ffi_read_f64_vec") ||
-				alEqual(nm, "rt_ffi_read_i32") ||
-				alEqual(nm, "rt_ffi_read_i64") ||
-				alEqual(nm, "rt_ffi_read_i64_fx") ||
-				alEqual(nm, "rt_ffi_read_i64_vec") ||
-				alEqual(nm, "rt_ffi_read_str") ||
-				alEqual(nm, "rt_ffi_read_u32") ||
-				alEqual(nm, "rt_ffi_read_u8")) {
-				return 2
-			} else if alEqual(nm, "rt_ffi_read_f64_vec_into") {
-				return 3
-			} else if (alEqual(nm, "rt_ffi_read_leb128_to") ||
-				alEqual(nm, "rt_ffi_read_zigzag_array") ||
-				alEqual(nm, "rt_ffi_read_zigzag_to")) {
-				return 5
-			} else {
-				return -1
-			}
-		case 115:
-			if alEqual(nm, "rt_ffi_state_get") {
-				return 0
-			} else if (alEqual(nm, "rt_ffi_secret_alloc") ||
-				alEqual(nm, "rt_ffi_set_last_err_val") ||
-				alEqual(nm, "rt_ffi_state_set")) {
-				return 1
-			} else if alEqual(nm, "rt_ffi_set_last_err") {
-				return 2
-			} else if (alEqual(nm, "rt_ffi_skip_json_ws") || alEqual(nm, "rt_ffi_span_eq")) {
-				return 3
-			} else if alEqual(nm, "rt_ffi_scan_copy_json_str") {
-				return 6
-			} else {
-				return -1
-			}
-		case 117:
-			if alEqual(nm, "rt_ffi_u64_to_val") {
-				return 1
-			} else {
-				return -1
-			}
-		case 118:
-			if (alEqual(nm, "rt_ffi_val_to_bool") ||
-				alEqual(nm, "rt_ffi_val_to_cstr_buf") ||
-				alEqual(nm, "rt_ffi_val_to_f32") ||
-				alEqual(nm, "rt_ffi_val_to_f64") ||
-				alEqual(nm, "rt_ffi_val_to_i32") ||
-				alEqual(nm, "rt_ffi_val_to_i64") ||
-				alEqual(nm, "rt_ffi_val_to_u32") ||
-				alEqual(nm, "rt_ffi_val_to_u64")) {
-				return 1
-			} else {
-				return -1
-			}
-		case 119:
-			if (alEqual(nm, "rt_ffi_write_bytes") ||
-				alEqual(nm, "rt_ffi_write_f64") ||
-				alEqual(nm, "rt_ffi_write_f64_vec") ||
-				alEqual(nm, "rt_ffi_write_i32") ||
-				alEqual(nm, "rt_ffi_write_i64") ||
-				alEqual(nm, "rt_ffi_write_i64_vec") ||
-				alEqual(nm, "rt_ffi_write_u8")) {
-				return 3
-			} else if (alEqual(nm, "rt_ffi_write_leb128") || alEqual(nm, "rt_ffi_write_zigzag")) {
-				return 4
-			} else if (alEqual(nm, "rt_ffi_write_zigzag_array") || alEqual(nm, "rt_ffi_write_zigzag_from")) {
-				return 5
-			} else {
-				return -1
-			}
-		case 122:
-			if alEqual(nm, "rt_ffi_zeroize") {
-				return 2
-			} else {
-				return -1
-			}
-		default:
-			return -1
-		}
-	}
-}
-
-// Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
-// local
-func xavAmirRtArityAcr(nm string) int64 {
-	if (alLen(nm) < 9) {
-		return -1
-	} else if alTruthy(stringEqAt(nm, 7, "io_")) {
-		if (alEqual(nm, "rt_acr_io_read_line") || alEqual(nm, "rt_acr_io_sys_getcwd")) {
-			return 0
-		} else if (alEqual(nm, "rt_acr_io_proc_read_line") ||
-			alEqual(nm, "rt_acr_io_proc_spawn") ||
-			alEqual(nm, "rt_acr_io_proc_wait") ||
-			alEqual(nm, "rt_acr_io_read_file") ||
-			alEqual(nm, "rt_acr_io_sys_lstat") ||
-			alEqual(nm, "rt_acr_io_sys_mkdir") ||
-			alEqual(nm, "rt_acr_io_sys_readdir") ||
-			alEqual(nm, "rt_acr_io_sys_readlink") ||
-			alEqual(nm, "rt_acr_io_sys_stat") ||
-			alEqual(nm, "rt_acr_io_sys_unlink")) {
-			return 1
-		} else if (alEqual(nm, "rt_acr_io_append_file") ||
-			alEqual(nm, "rt_acr_io_proc_write") ||
-			alEqual(nm, "rt_acr_io_sys_exec") ||
-			alEqual(nm, "rt_acr_io_sys_rename") ||
-			alEqual(nm, "rt_acr_io_write_file")) {
-			return 2
-		} else if (alEqual(nm, "rt_acr_io_bytes_write_file") || alEqual(nm, "rt_acr_io_shm_ring_call")) {
-			return 3
-		} else {
-			return -1
-		}
-	} else if alTruthy(stringEqAt(nm, 7, "tcp")) {
-		if (alEqual(nm, "rt_acr_tcp_close") ||
-			alEqual(nm, "rt_acr_tcp_listen") ||
-			alEqual(nm, "rt_acr_tcp_listen_reuseport") ||
-			alEqual(nm, "rt_acr_tcp6_listen") ||
-			alEqual(nm, "rt_acr_tcp6_listen_reuseport")) {
-			return 1
-		} else if alEqual(nm, "rt_acr_tcp_accept") {
-			return 2
-		} else if (alEqual(nm, "rt_acr_tcp_connect") ||
-			alEqual(nm, "rt_acr_tcp6_connect") ||
-			alEqual(nm, "rt_acr_tcp_read") ||
-			alEqual(nm, "rt_acr_tcp_sendfile") ||
-			alEqual(nm, "rt_acr_tcp_write")) {
-			return 3
-		} else if alEqual(nm, "rt_acr_tcp_owner_cas") {
-			return 4
-		} else {
-			return -1
-		}
-	} else if alTruthy(stringEqAt(nm, 7, "udp_")) {
-		if alEqual(nm, "rt_acr_udp_close") {
-			return 1
-		} else if alEqual(nm, "rt_acr_udp_bind") {
-			return 2
-		} else if alEqual(nm, "rt_acr_udp_recv_from") {
-			return 3
-		} else if alEqual(nm, "rt_acr_udp_recv_batch") {
-			return 4
-		} else if (alEqual(nm, "rt_acr_udp_send_batch") || alEqual(nm, "rt_acr_udp_send_to")) {
-			return 5
-		} else {
-			return -1
-		}
-	} else if alTruthy(stringEqAt(nm, 7, "unix_")) {
-		if (alEqual(nm, "rt_acr_unix_accept") ||
-			alEqual(nm, "rt_acr_unix_close") ||
-			alEqual(nm, "rt_acr_unix_connect") ||
-			alEqual(nm, "rt_acr_unix_listen") ||
-			alEqual(nm, "rt_acr_unix_read_line")) {
-			return 1
-		} else if alEqual(nm, "rt_acr_unix_write") {
-			return 2
-		} else if (alEqual(nm, "rt_acr_unix_read_line_bounded") || alEqual(nm, "rt_acr_unix_write_bounded")) {
-			return 3
-		} else {
-			return -1
-		}
-	} else if (alEqual(nm, "rt_acr_poll") || alEqual(nm, "rt_acr_recv") || alEqual(nm, "rt_acr_self")) {
-		return 0
-	} else if (alEqual(nm, "rt_acr_demonitor") ||
-		alEqual(nm, "rt_acr_force") ||
-		alEqual(nm, "rt_acr_future") ||
-		alEqual(nm, "rt_acr_link") ||
-		alEqual(nm, "rt_acr_monitor") ||
-		alEqual(nm, "rt_acr_monotonic_ns") ||
-		alEqual(nm, "rt_acr_par_run") ||
-		alEqual(nm, "rt_acr_pid_alive") ||
-		alEqual(nm, "rt_acr_recv_f64_vec") ||
-		alEqual(nm, "rt_acr_recv_i64_vec") ||
-		alEqual(nm, "rt_acr_recv_mbox_raw") ||
-		alEqual(nm, "rt_acr_recv_timeout") ||
-		alEqual(nm, "rt_acr_trap_exit") ||
-		alEqual(nm, "rt_acr_unlink")) {
-		return 1
-	} else if (alEqual(nm, "rt_acr_exit_signal") ||
-		alEqual(nm, "rt_acr_node_listen") ||
-		alEqual(nm, "rt_acr_pmap") ||
-		alEqual(nm, "rt_acr_pmap_vec") ||
-		alEqual(nm, "rt_acr_send") ||
-		alEqual(nm, "rt_acr_send_move") ||
-		alEqual(nm, "rt_acr_spawn")) {
-		return 2
-	} else if (alEqual(nm, "rt_acr_epoll_wait_fd") || alEqual(nm, "rt_acr_node_connect")) {
-		return 3
-	} else if alEqual(nm, "rt_acr_pfold") {
-		return 4
-	} else {
-		return -1
-	}
-}
-
 // Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
 // false positives on dead scratch registers left by `h.catch.enter` or prior operations).
 // local
@@ -1820,37 +1552,14 @@ func xavAmirRtArity(tgt string) int64 {
 		} else {
 			return 6
 		}
-	} else if ((alLen(tgt) >= 9) && alTruthy(stringEqAt(tgt, 0, "rt_ffi_"))) {
-		ar := xavAmirRtArityFfi(tgt)
-		if (ar >= 0) {
-			return ar
-		} else {
-			return 6
-		}
-	} else if ((alLen(tgt) >= 9) && alTruthy(stringEqAt(tgt, 0, "rt_acr_"))) {
-		ar := xavAmirRtArityAcr(tgt)
-		if (ar >= 0) {
-			return ar
-		} else {
-			return 6
-		}
 	} else if ((alLen(tgt) >= 9) && alTruthy(stringEqAt(tgt, 0, "rt_fbip_"))) {
-		if ((alLen(tgt) >= 13) && alTruthy(stringEqAt(tgt, 8, "ffi_"))) {
-			ar := xavAmirRtArityFfi(alCat("rt_", alSub(tgt, 8, alLen(tgt))))
-			if (ar >= 0) {
-				return ar
-			} else {
-				return 6
-			}
+		bn := alCat("rt_b_", alSub(tgt, 8, alLen(tgt)))
+		c5 := alAt(bn, 5)
+		ar := func() any { if (c5 < 108) { return xavAmirRtArityBLo(bn, c5) }; return xavAmirRtArityBHi(bn, c5) }()
+		if (ar >= 0) {
+			return ar
 		} else {
-			bn := alCat("rt_b_", alSub(tgt, 8, alLen(tgt)))
-			c5 := alAt(bn, 5)
-			ar := func() any { if (c5 < 108) { return xavAmirRtArityBLo(bn, c5) }; return xavAmirRtArityBHi(bn, c5) }()
-			if (ar >= 0) {
-				return ar
-			} else {
-				return 6
-			}
+			return 6
 		}
 	} else if (alEqual(tgt, "rt_arena_enter") ||
 		alEqual(tgt, "rt_arena_exit_mv") ||
@@ -1858,10 +1567,10 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_f64_box_slow") ||
 		alEqual(tgt, "rt_f64_to_str_raw") ||
 		alEqual(tgt, "rt_sandbox_tick") ||
+		alEqual(tgt, "rt_acr_poll") ||
+		alEqual(tgt, "rt_acr_self") ||
 		alEqual(tgt, "rt_freeze_const_globals") ||
-		alEqual(tgt, "rt_gc_entry") ||
-		alEqual(tgt, "rt_prim_oob") ||
-		alEqual(tgt, "rt_prim_oob_val")) {
+		alEqual(tgt, "rt_gc_entry")) {
 		return 0
 	} else if (alEqual(tgt, "rt_alloc") ||
 		alEqual(tgt, "rt_alloc_slow") ||
@@ -1878,7 +1587,8 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_val_to_i64") ||
 		alEqual(tgt, "rt_val_to_raw_i64") ||
 		alEqual(tgt, "rt_neg") ||
-		alEqual(tgt, "rt_fbip_reverse")) {
+		alEqual(tgt, "rt_fbip_reverse") ||
+		alEqual(tgt, "rt_ffi_alloc_buf")) {
 		return 1
 	} else if (alEqual(tgt, "rt_add2") ||
 		alEqual(tgt, "rt_add2_fold") ||
@@ -1894,7 +1604,8 @@ func xavAmirRtArity(tgt string) int64 {
 		alEqual(tgt, "rt_str_append2") ||
 		alEqual(tgt, "rt_rem_slot") ||
 		alEqual(tgt, "rt_f64_both") ||
-		alEqual(tgt, "rt_arena_unwind_to_depth")) {
+		alEqual(tgt, "rt_arena_unwind_to_depth") ||
+		alEqual(tgt, "rt_ffi_free_buf")) {
 		return 2
 	} else if (alEqual(tgt, "rt_slice_chk") ||
 		alEqual(tgt, "rt_str_range_to_str") ||

@@ -1538,6 +1538,7 @@ def xrt_compiler_modules():
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
+        "src/xa_comp_aead_a64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
         "src/xa_dwarf_obj.aln",
@@ -2359,8 +2360,6 @@ def xrt_fmt_check_files(repo_root):
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
         "bench/scicomp/bench_scicomp.aln",
-        "bench/fem/run.aln",
-        "bench/fem/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2374,16 +2373,7 @@ def xrt_fmt_check_files(repo_root):
         "bench/dsp/run.aln",
         "bench/dsp/alien_arm.aln",
         "bench/prob/alien_arm.aln",
-        "bench/prob/run.aln",
-        "bench/spice/alien_arm.aln",
-        "bench/spice/run.aln",
-        "bench/quant/alien_arm.aln",
-        "bench/quant/run.aln",
-        "bench/html5/alien_arm.aln",
-        "bench/html5/run.aln",
-        "bench/jsonschema/run.aln",
-        "bench/jsonschema/alien_arm.aln",
-        "bench/jsonschema/fixtures.aln"
+        "bench/prob/run.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2413,8 +2403,6 @@ def xrt_fmt_check_files(repo_root):
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_bio_test.aln",
         "tests/exp_bio_edge_test.aln",
-        "tests/exp_smt_test.aln",
-        "tests/exp_smt_edge_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2590,8 +2578,6 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
         "tests/exp_scicomp_regress_test.aln",
-        "tests/exp_fem_test.aln",
-        "tests/exp_fem_edge_test.aln",
         "tests/exp_raytrace_test.aln",
         "tests/exp_raytrace_hostile_test.aln",
         "tests/exp_raytrace_regress_test.aln",
@@ -2609,19 +2595,7 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_dsp_hostile_test.aln",
         "tests/exp_dsp_oracle_test.aln",
         "tests/exp_prob_test.aln",
-        "tests/exp_prob_edge_test.aln",
-        "tests/exp_spice_test.aln",
-        "tests/exp_spice_edge_test.aln",
-        "tests/exp_spice_review_test.aln",
-        "tests/exp_quant_test.aln",
-        "tests/exp_quant_hostile_test.aln",
-        "tests/exp_quant_regress_test.aln",
-        "tests/exp_html5_test.aln",
-        "tests/exp_html5_hostile_test.aln",
-        "tests/exp_html5_regress_test.aln",
-        "tests/exp_jsonschema_test.aln",
-        "tests/exp_jsonschema_hostile_test.aln",
-        "tests/exp_jsonschema_regress_test.aln"
+        "tests/exp_prob_edge_test.aln"
     ]
     return append(
         src_fs,
@@ -2766,7 +2740,6 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["audio"]), env_s, wd, None),
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), env_s, wd, None),
         xrt_cmd_job("exp-cp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cp"]), env_s, wd, None),
-        xrt_cmd_job("exp-smt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["smt"]), env_s, wd, None),
         xrt_cmd_job("exp-timeseries-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["timeseries"]), env_s, wd, None),
         xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["search"]), env_s, wd, None),
         xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geo"]), env_s, wd, None),
@@ -2784,19 +2757,12 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-http2-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["http2"]), env_s, wd, None),
         xrt_cmd_job("exp-peg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["peg"]), env_s, wd, None),
         xrt_cmd_job("exp-scicomp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["scicomp"]), env_s, wd, None),
-        xrt_cmd_job("exp-fem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fem"]), env_s, wd, None),
         xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), env_s, wd, None),
         xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["vision"]), env_s, wd, None),
         xrt_cmd_job("exp-pathfind-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), env_s, wd, None),
         xrt_cmd_job("exp-cas-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cas"]), env_s, wd, None),
         xrt_cmd_job("exp-dsp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), env_s, wd, None),
-        xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["spice"]), env_s, wd, None),
-        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
-        xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["html5"]), env_s, wd, None),
-        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None),
-        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), env_s, wd, None)
+        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

@@ -110,6 +110,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"}
 	} else if alEqual(name, "bytes-aes128-gcm-open") {
 		return []any{4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"}
+	} else if alEqual(name, "bytes-aes256-gcm-seal") {
+		return []any{4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"}
+	} else if alEqual(name, "bytes-aes256-gcm-open") {
+		return []any{4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-seal") {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-open") {
@@ -169,6 +173,8 @@ func xaWordAead4P(hn any) any {
 		hn,
 		"bytes-aes128-gcm-seal",
 		"bytes-aes128-gcm-open",
+		"bytes-aes256-gcm-seal",
+		"bytes-aes256-gcm-open",
 		"bytes-chacha20-poly1305-seal",
 		"bytes-chacha20-poly1305-open",
 	)
@@ -196,7 +202,7 @@ func xaWordRetType(hn any, argc any) any {
 			return 1
 		}
 	} else if (alEqual(argc, 4) &&
-		alTruthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))) {
+		alTruthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))) {
 		return "str"
 	} else if (alEqual(argc, 1) && alEqual(hn, "f64->bits")) {
 		return "int"
@@ -263,7 +269,7 @@ func xaWordRtKind(rtn any) any {
 		return "f64"
 	} else if alEqual(rtn, "rt_b_f64_vec_make") {
 		return "f64-vec"
-	} else if (alEqual(rtn, "rt_b_vec_make") || alEqual(rtn, "rt_b_list_to_vec")) {
+	} else if alEqual(rtn, "rt_b_vec_make") {
 		return "vec"
 	} else if alTruthy(xaStrIn(
 		rtn,
@@ -271,6 +277,7 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_ascii_downcase",
 		"rt_b_bytes_aes128_ecb_block",
 		"rt_b_bytes_aes128_gcm_seal",
+		"rt_b_bytes_aes256_gcm_seal",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_strbuf_to_str",
 		"rt_fbip_strbuf_to_str",
@@ -348,6 +355,7 @@ func xaWordRtNogcP(rtn any) any {
 				"rt_aead_hw_probe",
 				"rt_aead_aes128_ecb_hw",
 				"rt_aead_aes128_gcm_hw",
+				"rt_aead_aes256_gcm_hw",
 				"rt_aead_chacha20_avx2",
 			)
 		},
@@ -391,13 +399,13 @@ func xaWordRtArity1P(rtn any) any {
 				rtn,
 				"rt_b_bytes_ascii_upcase",
 				"rt_b_bytes_ascii_downcase",
-				"rt_b_list_to_vec",
 				"rt_w1d_strbuf_writable",
 				"rt_w1d_vec_writable",
 				"rt_w1d_in_nursery",
 				"rt_aead_hw_probe",
 				"rt_aead_aes128_ecb_hw",
 				"rt_aead_aes128_gcm_hw",
+				"rt_aead_aes256_gcm_hw",
 				"rt_aead_chacha20_avx2",
 			)
 		},
@@ -413,6 +421,8 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_bytes_xxh64_low",
 		"rt_b_bytes_aes128_gcm_seal",
 		"rt_b_bytes_aes128_gcm_open",
+		"rt_b_bytes_aes256_gcm_seal",
+		"rt_b_bytes_aes256_gcm_open",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_bytes_chacha20_poly1305_open",
 	)

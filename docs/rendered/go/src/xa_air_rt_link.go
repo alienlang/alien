@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -288,10 +288,11 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_14 := xaSbPut("rt_aead_hw_probe", []any{"rt_aead_hw_probe", nil, 1}, __th_13)
 	__th_15 := xaSbPut("rt_aead_aes128_ecb_hw", []any{"rt_aead_aes128_ecb_hw", nil, 1}, __th_14)
 	__th_16 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"rt_aead_aes128_gcm_hw", nil, 1}, __th_15)
-	__th_17 := xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_16)
-	__th_18 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_17)
-	__th_19 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_18)
-	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_19)
+	__th_17 := xaSbPut("rt_aead_aes256_gcm_hw", []any{"rt_aead_aes256_gcm_hw", nil, 1}, __th_16)
+	__th_18 := xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_17)
+	__th_19 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_18)
+	__th_20 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_19)
+	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_20)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -307,6 +308,15 @@ func xaAirRtTargetX64SysvP(target any) any {
 			)
 		},
 	)
+}
+
+// True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
+// AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
+func xaAirRtTargetA64HwAeadP(target any) any {
+	ch := xaAirRtTargetChain(target)
+	return ((!(xaAirRtInListP("aarch64", ch) == nil)) &&
+		(xaAirRtInListP("windows", ch) == nil) &&
+		(!alTruthy(xaAirRtTargetAppleP(target))))
 }
 
 // True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
@@ -349,7 +359,15 @@ func xaAirRtFullMergedFormsFor(target any) any {
 		return xaAppendFast(dlist, routines)
 	} else {
 		f0 := xaAirRtFullMergedForms()
-		f1 := func() any { if alTruthy(xaAirRtTargetX64SysvP(target)) { return f0 }; return xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()) }()
+		f1 := func() any {
+			if alTruthy(xaAirRtTargetX64SysvP(target)) {
+				return f0
+			} else if alTruthy(xaAirRtTargetA64HwAeadP(target)) {
+				return xaAppendFast(f0, xaAirRtW1dAeadA64Stubs())
+			} else {
+				return xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs())
+			}
+		}()
 		if alTruthy(xaAirRtTargetX64SysvBmi2P(target)) {
 			return f1
 		} else {
@@ -819,6 +837,8 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_aes128_ecb_block", 2},
 			[]any{"bytes_aes128_gcm_seal", 4},
 			[]any{"bytes_aes128_gcm_open", 4},
+			[]any{"bytes_aes256_gcm_seal", 4},
+			[]any{"bytes_aes256_gcm_open", 4},
 			[]any{"bytes_chacha20_poly1305_seal", 4},
 			[]any{"bytes_chacha20_poly1305_open", 4},
 			[]any{"strbuf_push_f64", 2},
@@ -2235,6 +2255,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_aead_hw_probe",
 		"rt_aead_aes128_ecb_hw",
 		"rt_aead_aes128_gcm_hw",
+		"rt_aead_aes256_gcm_hw",
 		"rt_aead_chacha20_avx2",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
@@ -2565,6 +2586,7 @@ func xaAirRtM4bSelftest() any {
 			alEqual(alTail(xaSbGet("rt_aead_hw_probe", lmap)), []any{"rt_aead_hw_probe", nil, 1}) &&
 			alEqual(alTail(xaSbGet("rt_aead_aes128_ecb_hw", lmap)), []any{"rt_aead_aes128_ecb_hw", nil, 1}) &&
 			alEqual(alTail(xaSbGet("rt_aead_aes128_gcm_hw", lmap)), []any{"rt_aead_aes128_gcm_hw", nil, 1}) &&
+			alEqual(alTail(xaSbGet("rt_aead_aes256_gcm_hw", lmap)), []any{"rt_aead_aes256_gcm_hw", nil, 1}) &&
 			alEqual(alTail(xaSbGet("rt_aead_chacha20_avx2", lmap)), []any{"rt_aead_chacha20_avx2", nil, 1})) {
 			return e1
 		} else {
