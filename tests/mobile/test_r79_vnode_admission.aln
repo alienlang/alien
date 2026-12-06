@@ -1,7 +1,7 @@
 ;;; tests/mobile/test_r79_vnode_admission.aln -- BugSwarm R79 (Opus-Rev2) exp.mobile/C core VNode admission parity.
 ;;;
 ;;; am_vm.c am_rt_mk_vnode is the normative VNode admission of the am_vm and aot_c11 legs; the pure mirror (the
-;;; native_alien leg: lay/layout-tree then rec/reconcile-trees) skipped six of its rules, so one view diverged:
+;;; native_alien leg: lay/layout-tree then rec/reconcile-trees) skipped seven of its rules, so one view diverged:
 ;;; R79-1 duplicate prop ids, or duplicate event kinds among nonzero handlers, on one node are INVALID (the pure
 ;;;       sort kept the first entry);
 ;;; R79-2 a handler-0 bind is dropped before that check and never emits OP_BIND_EVENT (pure emitted
@@ -12,7 +12,9 @@
 ;;;       which am_rt_mk_str rejects first (AM_ERR_UTF8);
 ;;; R79-4 FIELD_ID and the RGBA props carry raw u32 bits: FIELD_ID -5 is the live field 4294967291 (pure rejected
 ;;;       it), respelling a value emits nothing, and two live fields spelling one id both ways are DUP_KEY;
-;;; R79-5 a non-container kind with children is INVALID (pure mounted it and dropped the children).
+;;; R79-5 a non-container kind with children is INVALID (pure mounted it and dropped the children);
+;;; R79-6 a SCROLL_VIEW or LAZY_LIST jump needs a target >= 0 and a u32 seq (pure clamped or wrapped them), and
+;;;       a lazy or scroll spec on any other kind is INVALID (pure ignored it).
 ;;; Every case replays the frames of tests/mobile/test_r79_vnode_admission.c through the production kernels and
 ;;; must reproduce the C engine's status and AMBP hex byte for byte. Build with `--lib-dir lib --strict-types
 ;;; --caps io` and run `--call main` (exit 0 and a PASS line).
@@ -134,9 +136,38 @@
     ((= c 24) (field 1 4294967296))
     (t (ui/make-vnode (p/AM-VIEW-SPACER) 1 (ui/default-style) nil nil nil (list (box 2 nil)) (res/None) (res/None)))))
 
+;; A fixed 320 x 160 pt node of kind kind (no props or children) holding the given lazy and scroll specs.
+(def- spec-node ((kind i64) (ls (res/Option ui/LazySpec)) (ss (res/Option ui/ScrollSpec))) -> ui/VNode
+  (ui/make-vnode kind 1 (fixed 5120 2560) nil nil nil nil ls ss))
+
+;; LAZY_LIST spec for list 7 (0 rows of 40 pt) with the given jump target and seq.
+(def- lazy7 ((target i64) (seq i64)) -> (res/Option ui/LazySpec)
+  (res/Some (ui/make-lazyspec 7 0 640 0 0 target seq)))
+
+;; Cases 26..34: SCROLL_VIEW and LAZY_LIST jump specs, specs on a kind that takes none, and a duplicate prop on a
+;; node whose other copy is not UTF-8 (am_rt_mk_str fails first: AM_ERR_UTF8).
+(def- case-root-c ((c i64)) -> ui/VNode
+  (let ((sv (p/AM-VIEW-SCROLL-VIEW))
+        (ll (p/AM-VIEW-LAZY-LIST)))
+    (cond
+      ((= c 26) (spec-node sv (res/None) (res/Some (ui/make-scrollspec -16 0))))
+      ((= c 27) (spec-node sv (res/None) (res/Some (ui/make-scrollspec 0 4294967296))))
+      ((= c 28) (spec-node sv (res/None) (res/Some (ui/make-scrollspec 32 4294967295))))
+      ((= c 29) (spec-node ll (lazy7 -1 0) (res/None)))
+      ((= c 30) (spec-node ll (lazy7 0 4294967296) (res/None)))
+      ((= c 31) (spec-node ll (lazy7 32 4294967295) (res/None)))
+      ((= c 32) (spec-node (p/AM-VIEW-BOX) (lazy7 0 0) (res/None)))
+      ((= c 33) (spec-node (p/AM-VIEW-BOX) (res/None) (res/Some (ui/make-scrollspec 0 0))))
+      (t (ui/make-vnode (p/AM-VIEW-TEXT) 1 (fixed 2560 640) nil
+                        (list (ui/make-propstr (p/AM-PROP-TEXT) "a") (ui/make-propstr (p/AM-PROP-TEXT) (bytes-byte 255)))
+                        nil nil (res/None) (res/None))))))
+
 ;; The main root of case c at frame.
 (def- case-root ((c i64) (frame i64)) -> ui/VNode
-  (if (<= c 12) (case-root-a c frame) (case-root-b c frame)))
+  (cond
+    ((<= c 12) (case-root-a c frame))
+    ((<= c 25) (case-root-b c frame))
+    (t (case-root-c c))))
 
 ;; Frames per case: the multi-frame cases check what an incremental frame emits after a commit.
 (def- frames-in-case ((c i64)) -> i64
@@ -194,7 +225,7 @@
     (list "-1 ")
     (list "-24 ")))
 
-;; C engine output for cases 13..25.
+;; C engine output for cases 13..34.
 (def- expected-b () -> (list (list str))
   (list
     (list "-1 ")
@@ -211,7 +242,16 @@
     (list "0 414d42500100010001000000010000000500000001010000000502010000000300090100000064000100620c01000000000000000000000000190000800c0000")
     (list "0 414d4250010001000100000001000000070000000101000000060201000000030008010000000d00010000000801000000100000000080090100000064000100780c01000000000000000000000000190000800c0000")
     (list "-1 ")
-    (list "-1 ")))
+    (list "-1 ")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d4250010001000100000001000000060000000101000000080201000000030008010000001100000000000c01000000000000000000000000190000800c00000f010000000000000000000000ffffffff")
+    (list "-1 ")
+    (list "-1 ")
+    (list "0 414d425001000100010000000100000005000000010100000009020100000003000c01000000000000000000000000190000800c00000d01000000070000000000000000000000000000008002000000000000000000000000000000000000000000000000000000000000ffffffff")
+    (list "-1 ")
+    (list "-1 ")
+    (list "-24 ")))
 
 ;; Compare one case's frames against the C lines, printing every mismatch; returns the mismatch count.
 (def- check-frames ((c i64) (frame i64) (got (list str)) (want (list str))) -> i64 !io
@@ -231,9 +271,9 @@
     (+ (check-frames c 0 (case-lines c 0 (rec/empty-tree-snapshot) nil) (car want))
        (check-cases (+ c 1) (cdr want)))))
 
-;; Runs all 26 cases; exits non-zero on any C/Alien mismatch.
+;; Runs all 35 cases; exits non-zero on any C/Alien mismatch.
 (def main () -> i64 !io
   (let ((fails (check-cases 0 (append (expected-a) (expected-b)))))
     (if (= fails 0)
-      (progn (print "[PASS] R79 exp.mobile VNode admission == C core (26 cases, byte-identical)") 0)
+      (progn (print "[PASS] R79 exp.mobile VNode admission == C core (35 cases, byte-identical)") 0)
       (error (cat "FAIL R79: " (str fails) " frame(s) differ from the C core")))))
