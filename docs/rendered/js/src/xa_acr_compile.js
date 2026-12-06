@@ -1546,6 +1546,7 @@ function xaAcrLibFreeRoutines() {
           ],
           [sym("if"), [sym("!="), sym("tab"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096n]]
         ],
+        [sym("call-void"), "rt_acr_msg_pool_drain"],
         [sym("tailcall"), "rt_acr_lib_reset_sched"]
       ]
     ]
@@ -1593,6 +1594,7 @@ function xaAcrLibGateRoutines() {
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_ptr"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_end"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cap"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_nappers"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n, 0n],
