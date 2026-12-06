@@ -45,23 +45,36 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
 
 /* Store/load mask of column vector Q in a panel of W vectors whose last vector has mask ml. */
 #define RT_GEMM2_MQ(Q, W) ((Q) == (W) - 1 ? ml : (__mmask16)0xFFFF)
+/* Partial sums of column vector Q of row R read back from C. Lanes of the last vector past the
+ * panel width repeat that vector's first column, as both op(B) packers do, so they replay a real
+ * column's FMA chain whatever a compiler does with the FMA mask: no lane ever computes an
+ * operation the reference kernels do not (an FP-trapping daemon would see +Inf * 0 otherwise). */
+#define RT_GEMM2_CLOAD(R, Q, W)                                                 \
+    (!full_ && (Q) == (W) - 1 ? _mm512_mask_loadu_ps(_mm512_set1_ps(c##R[16 * (Q)]), ml, c##R + 16 * (Q)) \
+                            : _mm512_loadu_ps(c##R + 16 * (Q)))
+/* One FMA of column vector Q; the last vector's is also masked by ml, so its padding lanes
+ * keep their (real-column) value and the masked store drops them. Bodies for full panels
+ * (full_: every lane of the last vector is a real column) skip both the mask and the copies. */
+#define RT_GEMM2_FMA(R, Q, W)                                                   \
+    r##R##Q = !full_ && (Q) == (W) - 1 ? _mm512_mask3_fmadd_ps(av, b##Q, r##R##Q, ml) \
+                                     : _mm512_fmadd_ps(av, b##Q, r##R##Q)
 /* Accumulators for row i + R over the W active column vectors: zero on the first K block,
  * otherwise the partial sums already stored in C. Vectors past W are never touched, and a
  * row pointer is only formed for an existing row (no pointer past the panel's end). */
 #define RT_GEMM2_DECL(R, W)                                                     \
     float *c##R = c + (i + (R)) * ldc;                                          \
     const float *a##R = a + (i + (R)) * lda;                                    \
-    __m512 r##R##0 = first_k ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(0, W), c##R);             \
-    __m512 r##R##1 = first_k || (W) < 2 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(1, W), c##R + 16); \
-    __m512 r##R##2 = first_k || (W) < 3 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(2, W), c##R + 32); \
-    __m512 r##R##3 = first_k || (W) < 4 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(3, W), c##R + 48)
+    __m512 r##R##0 = first_k ? z : RT_GEMM2_CLOAD(R, 0, W);                    \
+    __m512 r##R##1 = first_k || (W) < 2 ? z : RT_GEMM2_CLOAD(R, 1, W);         \
+    __m512 r##R##2 = first_k || (W) < 3 ? z : RT_GEMM2_CLOAD(R, 2, W);         \
+    __m512 r##R##3 = first_k || (W) < 4 ? z : RT_GEMM2_CLOAD(R, 3, W)
 #define RT_GEMM2_STEP(R, W)                                                     \
     do {                                                                        \
         __m512 av = _mm512_set1_ps(a##R[j]);                                    \
-        r##R##0 = _mm512_fmadd_ps(av, b0, r##R##0);                             \
-        if ((W) >= 2) r##R##1 = _mm512_fmadd_ps(av, b1, r##R##1);               \
-        if ((W) >= 3) r##R##2 = _mm512_fmadd_ps(av, b2, r##R##2);               \
-        if ((W) >= 4) r##R##3 = _mm512_fmadd_ps(av, b3, r##R##3);               \
+        RT_GEMM2_FMA(R, 0, W);                                                  \
+        if ((W) >= 2) RT_GEMM2_FMA(R, 1, W);                                    \
+        if ((W) >= 3) RT_GEMM2_FMA(R, 2, W);                                    \
+        if ((W) >= 4) RT_GEMM2_FMA(R, 3, W);                                    \
     } while (0)
 #define RT_GEMM2_STORE(R, W)                                                    \
     do {                                                                        \
@@ -81,8 +94,10 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
  * W = 4, the rt_gemm_f32_panel64_avx512 register block), then the 1..5 remaining rows
  * keeping all W vectors per row, so even two rows run 2 * W independent FMA chains (the
  * generic kernel's single-row path has two). Rows are indexed from the panel base. */
-#define RT_GEMM2_PANEL_BODY(W)                                                  \
+#define RT_GEMM2_PANEL_BODY(W, F)                                               \
     do {                                                                        \
+        const bool full_ = (F);                                                 \
+        (void)full_;                                                            \
         int64_t i = 0;                                                          \
         for (; i + 6 <= mr; i += 6) {                                           \
             RT_GEMM2_DECL(0, W); RT_GEMM2_DECL(1, W); RT_GEMM2_DECL(2, W);      \
@@ -145,20 +160,22 @@ static inline __mmask16 rt_gemm2_m16(int64_t rem) {
  * so no packing of A is needed while keeping the exact ascending-K FMA chain. */
 #define RT_GEMM2_TA_DECL(R, W)                                                  \
     float *c##R = c + (i + (R)) * ldc;                                          \
-    __m512 r##R##0 = first_k ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(0, W), c##R);             \
-    __m512 r##R##1 = first_k || (W) < 2 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(1, W), c##R + 16); \
-    __m512 r##R##2 = first_k || (W) < 3 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(2, W), c##R + 32); \
-    __m512 r##R##3 = first_k || (W) < 4 ? z : _mm512_maskz_loadu_ps(RT_GEMM2_MQ(3, W), c##R + 48)
+    __m512 r##R##0 = first_k ? z : RT_GEMM2_CLOAD(R, 0, W);                    \
+    __m512 r##R##1 = first_k || (W) < 2 ? z : RT_GEMM2_CLOAD(R, 1, W);         \
+    __m512 r##R##2 = first_k || (W) < 3 ? z : RT_GEMM2_CLOAD(R, 2, W);         \
+    __m512 r##R##3 = first_k || (W) < 4 ? z : RT_GEMM2_CLOAD(R, 3, W)
 #define RT_GEMM2_TA_STEP(R, W)                                                  \
     do {                                                                        \
         __m512 av = _mm512_set1_ps(ap[(R)]);                                    \
-        r##R##0 = _mm512_fmadd_ps(av, b0, r##R##0);                             \
-        if ((W) >= 2) r##R##1 = _mm512_fmadd_ps(av, b1, r##R##1);               \
-        if ((W) >= 3) r##R##2 = _mm512_fmadd_ps(av, b2, r##R##2);               \
-        if ((W) >= 4) r##R##3 = _mm512_fmadd_ps(av, b3, r##R##3);               \
+        RT_GEMM2_FMA(R, 0, W);                                                  \
+        if ((W) >= 2) RT_GEMM2_FMA(R, 1, W);                                    \
+        if ((W) >= 3) RT_GEMM2_FMA(R, 2, W);                                    \
+        if ((W) >= 4) RT_GEMM2_FMA(R, 3, W);                                    \
     } while (0)
-#define RT_GEMM2_TA_PANEL_BODY(W)                                               \
+#define RT_GEMM2_TA_PANEL_BODY(W, F)                                            \
     do {                                                                        \
+        const bool full_ = (F);                                                 \
+        (void)full_;                                                            \
         int64_t i = 0;                                                          \
         for (; i + 6 <= mr; i += 6) {                                           \
             RT_GEMM2_TA_DECL(0, W); RT_GEMM2_TA_DECL(1, W); RT_GEMM2_TA_DECL(2, W); \
@@ -228,10 +245,13 @@ static void rt_gemm2_f32_panel64(const float * __restrict__ a, int64_t lda,
                                  int64_t mr, int64_t kc, bool first_k, int w, __mmask16 ml) {
     const __m512 z = _mm512_setzero_ps();
     switch (w) {
-        case 1: RT_GEMM2_PANEL_BODY(1); break;
-        case 2: RT_GEMM2_PANEL_BODY(2); break;
-        case 3: RT_GEMM2_PANEL_BODY(3); break;
-        default: RT_GEMM2_PANEL_BODY(4); break;
+        case 1: RT_GEMM2_PANEL_BODY(1, 0); break;
+        case 2: RT_GEMM2_PANEL_BODY(2, 0); break;
+        case 3: RT_GEMM2_PANEL_BODY(3, 0); break;
+        default:
+            if (ml == (__mmask16)0xFFFF) RT_GEMM2_PANEL_BODY(4, 1);
+            else RT_GEMM2_PANEL_BODY(4, 0);
+            break;
     }
 }
 
@@ -241,13 +261,18 @@ static void rt_gemm2_f32_panel64_ta(const float * __restrict__ a, int64_t lda,
                                     int64_t mr, int64_t kc, bool first_k, int w, __mmask16 ml) {
     const __m512 z = _mm512_setzero_ps();
     switch (w) {
-        case 1: RT_GEMM2_TA_PANEL_BODY(1); break;
-        case 2: RT_GEMM2_TA_PANEL_BODY(2); break;
-        case 3: RT_GEMM2_TA_PANEL_BODY(3); break;
-        default: RT_GEMM2_TA_PANEL_BODY(4); break;
+        case 1: RT_GEMM2_TA_PANEL_BODY(1, 0); break;
+        case 2: RT_GEMM2_TA_PANEL_BODY(2, 0); break;
+        case 3: RT_GEMM2_TA_PANEL_BODY(3, 0); break;
+        default:
+            if (ml == (__mmask16)0xFFFF) RT_GEMM2_TA_PANEL_BODY(4, 1);
+            else RT_GEMM2_TA_PANEL_BODY(4, 0);
+            break;
     }
 }
 #undef RT_GEMM2_MQ
+#undef RT_GEMM2_CLOAD
+#undef RT_GEMM2_FMA
 #undef RT_GEMM2_DECL
 #undef RT_GEMM2_STEP
 #undef RT_GEMM2_STORE
@@ -258,8 +283,10 @@ static void rt_gemm2_f32_panel64_ta(const float * __restrict__ a, int64_t lda,
 #undef RT_GEMM2_TA_PANEL_BODY
 
 /* Transpose-packs nc rows x kc cols of B^T (row stride K) into packB (kc rows x 64 cols,
- * stride 64), zero-padding columns [nc, 16 * w) so masked last-panel FMAs never read
- * uninitialized stack bytes. Row-outer 8x8 blocks keep at most 8 input streams active. */
+ * stride 64), filling columns [nc, 16 * w) with copies of column 16 * (w - 1), the last
+ * vector's first column (see RT_GEMM2_CLOAD), so the padding lanes never hold uninitialized
+ * stack bytes or a zero an infinite A element could meet. Row-outer 8x8 blocks keep at most
+ * 8 input streams active. */
 static inline void rt_gemm2_pack_bt(const float * __restrict__ src, int64_t K,
                                     float * __restrict__ dst, int64_t nc, int64_t kc, int w) {
     const int64_t r8 = nc & ~(int64_t)7;
@@ -278,8 +305,9 @@ static inline void rt_gemm2_pack_bt(const float * __restrict__ src, int64_t K,
         for (int64_t c = 0; c < kc; ++c) dst[c * 64 + r] = src[r * K + c];
     const int64_t pad = (int64_t)w * 16;
     if (nc < pad) {
+        const int64_t c0 = pad - 16;
         for (int64_t c = 0; c < kc; ++c)
-            for (int64_t r = nc; r < pad; ++r) dst[c * 64 + r] = 0.0f;
+            for (int64_t r = nc; r < pad; ++r) dst[c * 64 + r] = dst[c * 64 + c0];
     }
 }
 
@@ -311,8 +339,9 @@ static inline void rt_gemm2_add_bias_panel(float * __restrict__ c, int64_t ldc,
 
 /* Rows [m0, m1) x columns [n0, n1) of C = op(A) @ op(B) (+ optional bias): 64-column panels
  * of B (or B^T) packed once per K block and shared by every row of the tile. A narrower last
- * panel is zero-padded in the pack and written through column masks, so every column keeps
- * the exact ascending-K FMA chain. */
+ * panel pads its last vector with copies of that vector's first column and is written through
+ * column masks, so every column keeps the exact ascending-K FMA chain and no padding lane
+ * computes anything a real column does not. */
 static void rt_gemm2_f32_tile(const float *A, const float *B, const float *bias, float *C,
                               int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
                               int64_t m0, int64_t m1, int64_t n0, int64_t n1) {
@@ -333,7 +362,9 @@ static void rt_gemm2_f32_tile(const float *A, const float *B, const float *bias,
                     const float *src = B + (pc + j) * N + jc;
                     for (int q = 0; q < w; ++q)
                         _mm512_store_ps(packB + j * 64 + 16 * q,
-                                        _mm512_maskz_loadu_ps(q == w - 1 ? ml : (__mmask16)0xFFFF, src + 16 * q));
+                                        q == w - 1 && ml != (__mmask16)0xFFFF
+                                            ? _mm512_mask_loadu_ps(_mm512_set1_ps(src[16 * q]), ml, src + 16 * q)
+                                            : _mm512_loadu_ps(src + 16 * q));
                 }
             } else {
                 rt_gemm2_pack_bt(B + jc * K + pc, K, packB, nc, kc, w);
@@ -402,6 +433,37 @@ static void rt_gemm2_grid(int64_t M, int64_t N, int nt, RtGemm2Ctx *g) {
     }
 }
 
+/* The grid of rt_gemm2_f32_batched for nb > 1 batches: the per-batch grid with the smallest
+ * makespan on nt workers, whose nb * gm * gn tiles run in ceil(tiles / nt) rounds (so batches
+ * are split into tiles whenever that balances the workers). Per K step a tile costs
+ * rows * cols FMAs, a single leftover row runs at half rate (four FMA chains), packing its
+ * op(B) panels adds about pk * cols (a transposing pack costs more than a copy) and streaming
+ * A about 2 * rows. A tile taller than 768 rows no longer keeps its 128-deep op(A) block in L2
+ * next to the packed panel and C, so each further 64-column panel re-reads those rows from L3.
+ * Ties keep fewer tiles. */
+static void rt_gemm2_grid_batched(int64_t nb, int64_t M, int64_t N, int nt, bool tb, RtGemm2Ctx *g) {
+    int64_t un = (N + 31) / 32;
+    double pk = tb ? 12.0 : 4.0, best = -1.0;
+    for (int gm = 1; gm <= nt && (int64_t)gm <= M; ++gm) {
+        for (int gn = 1; gm * gn <= nt && (int64_t)gn <= un; ++gn) {
+            int64_t rows = (M + gm - 1) / gm, cols = 32 * ((un + gn - 1) / gn);
+            if (cols > N) cols = N;
+            int64_t tiles = nb * gm * gn, rounds = (tiles + nt - 1) / nt, panels = (cols + 63) / 64;
+            double spill = rows > 768 ? 8.0 * (double)rows * (double)(panels - 1) : 0.0;
+            double cost = (double)rounds * ((double)cols * ((double)rows + (rows % 6 == 1 ? 1.0 : 0.0) + pk) +
+                                            2.0 * (double)rows + spill);
+            if (best < 0.0 || cost < best ||
+                (cost == best && (int64_t)gm * gn < (int64_t)g->gm * g->gn)) {
+                best = cost;
+                g->gm = gm;
+                g->gn = gn;
+                g->rows = rows;
+                g->cols = cols;
+            }
+        }
+    }
+}
+
 /* Worker count a pooled product would use (initializes the pool like rt_cfo_sdpa_threads). */
 static inline int rt_gemm2_threads(RtState *st) {
     rt_pool_init(&st->pool);
@@ -418,8 +480,8 @@ static inline bool rt_gemm2_f32_covers(int64_t M, int64_t N, int64_t K, bool tra
 }
 
 /* Runs nb covered products (batch strides mk, kn, mn) on the calling thread below the
- * rt_gemm_run / rt_op_bmm work threshold, else on the pool: whole matrices per worker when
- * there are at least as many batches as workers, otherwise a grid over the spare workers. */
+ * rt_gemm_run / rt_op_bmm work threshold, else on the pool as the grid rt_gemm2_grid (one
+ * product) or rt_gemm2_grid_batched (batches) picks. */
 static void rt_gemm2_f32_batched(RtState *st, const float *A, const float *B, const float *bias,
                                  float *C, int64_t nb, int64_t M, int64_t N, int64_t K,
                                  int64_t mk, int64_t kn, int64_t mn, bool trans_a, bool trans_b) {
@@ -427,7 +489,8 @@ static void rt_gemm2_f32_batched(RtState *st, const float *A, const float *B, co
     double work = (double)nb * (double)M * (double)N * (double)K;
     if (work >= RT_GEMM_POOL_MIN_WORK) {
         int nt = rt_gemm2_threads(st);
-        if (nb < nt) rt_gemm2_grid(M, N, (int)(nt / nb), &g);
+        if (nt > 1 && nb == 1) rt_gemm2_grid(M, N, nt, &g);
+        else if (nt > 1) rt_gemm2_grid_batched(nb, M, N, nt, trans_b, &g);
         int64_t tasks = nb * g.gm * g.gn;
         if (tasks > 1) {
             rt_pool_run(&st->pool, tasks < nt ? (int)tasks : nt, rt_gemm2_task, &g);
