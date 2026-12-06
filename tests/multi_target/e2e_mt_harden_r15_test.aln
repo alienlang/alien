@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/e2e_mt_harden_r15_test.aln -- Multi-target --lib/.o C-ABI FFI hardening regressions (r15)
 ;;; Live x86-64 Linux C hosts (gcc -O2 -pthread) for C1 (runtime threads are real pthreads: per-thread TLS, errno and
-;;; malloc tcache; concurrent host threads each own an actor mailbox; actor C calls see the host gs:), H1
+;;; malloc tcache; concurrent host threads each own an actor mailbox; actor C calls see the host gs:; a standalone
+;;; --out-obj swaps in a host-set gs: through wrgsbase and arch_prctl across register and >6-GPR stack-arg calls plus
+;;; ffi-callback/export-c re-entry, and skips the swap when the host never set one), H1
 ;;; (alien_lib_shutdown joins library threads across dlopen/dlclose cycles; a failed alien_lib_init stops the threads
 ;;; its init code started before releasing anything they use), H3 (BigInt runtime roots, standalone export-c
 ;;; defines rt_lib_enter, no unresolved internal symbols), H4 (catch-return in .o objects), M2 (1023-byte error clamp),
@@ -850,6 +852,7 @@
       (list "H2-export-rt-internal" (cat f "(export-c \"rt_alloc_slow\" f ((x i64)) -> i64)\n") "internal runtime namespace")
       (list "H2-export-xa-internal" (cat f "(export-c \"xa_init_program\" f ((x i64)) -> i64)\n") "internal runtime namespace")
       (list "H2-export-reserved-underscore" (cat f "(export-c \"__evil\" f ((x i64)) -> i64)\n") "reserved")
+      (list "H2-export-leading-underscore" (cat f "(export-c \"_evil\" f ((x i64)) -> i64)\n") "reserved")
       (list "H2-export-runtime-import" (cat f "(export-c \"getauxval\" f ((x i64)) -> i64)\n") "reserved")
       (list "H2-export-duplicate"
             (cat f "(export-c \"dup_sym\" f ((x i64)) -> i64)\n(export-c \"dup_sym\" f ((x i64)) -> i64)\n") "collides")
@@ -905,7 +908,248 @@
           r2
           (h-run (cat "run " name) (list "timeout" "120" exe)))))))
 
-;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7.
+;; Standalone --out-obj (non---lib) host gs: preservation across extern-c from main and spawned actors.
+(def h-obj-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(def child ((p any)) (!actors !ffi) (send p (c-get-gs)))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((exp (c-exp-gs))\n"
+    "         (mg (c-get-gs))\n"
+    "         (_s (spawn child (list (self))))\n"
+    "         (ag (recv)))\n"
+    "    (if (and (= mg exp) (= ag exp))\n"
+    "      (progn (print \"OBJ_GS_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_GS_FAIL \" (str exp) \" \" (str mg) \" \" (str ag))) 1))))\n"))
+
+;; C helper setting host %gs in a constructor before standalone Alien main() runs.
+(def h-obj-gs-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "static char g_obj_marker[64];\n"
+    "static uint64_t g_obj_exp = 0;\n"
+    "__attribute__((constructor)) static void set_obj_gs(void) {\n"
+    "  g_obj_exp = (uint64_t)(uintptr_t)g_obj_marker;\n"
+    "  syscall(SYS_arch_prctl, ARCH_SET_GS, g_obj_exp);\n"
+    "}\n"
+    "uint64_t c_exp_gs(void) { return g_obj_exp; }\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"))
+
+;; Standalone --out-obj whose host never sets gs: (the glibc default, TC[70032] == 0): extern-c skips both gs: swaps
+;; (for both register-only call-ext and >6-GPR stack-arg call-ext-td), so C reads a non-zero per-thread Alien TC.
+(def h-obj-gs0-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-add \"c_add\" ((a i64) (b i64)) -> i64)\n"
+    "(extern-c c-sum10 \"c_sum10\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64)\n"
+    "(def- add-loop ((n i64) (acc i64)) -> i64 !ffi (if (fx= n 0) acc (add-loop (fx- n 1) (c-add acc 2))))\n"
+    "(def child ((p any)) (!actors !ffi) (send p (list (c-get-gs) (add-loop 5000 0) (c-sum10 1 2 3 4 5 6 7 8 9 10))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((mg (c-get-gs))\n"
+    "         (ms (add-loop 5000 0))\n"
+    "         (m10 (c-sum10 1 2 3 4 5 6 7 8 9 10))\n"
+    "         (_s (spawn child (list (self))))\n"
+    "         (ar (recv))\n"
+    "         (ag (car ar)))\n"
+    "    (if (and (not (= mg 0)) (not (= ag 0)) (not (= mg ag)) (fx= ms 10000) (fx= m10 55)\n"
+    "             (fx= (cadr ar) 10000) (fx= (nth 2 ar) 55) (= mg (c-get-gs)))\n"
+    "      (progn (print \"OBJ_GS0_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_GS0_FAIL \" (str mg) \" \" (str ag) \" \" (str ms) \" \" (str m10))) 1))))\n"))
+
+;; C helper for h-obj-gs0-src: reads gs: with ARCH_GET_GS and never sets it, plus 10-arg stack-spilled sum.
+(def h-obj-gs0-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"
+    "int64_t c_add(int64_t a, int64_t b) { return a + b; }\n"
+    "int64_t c_sum10(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int64_t i, int64_t j) {\n"
+    "  return a + b + c + d + e + f + g + h + i + j + (c_get_gs() != 0 ? 0 : 100000);\n"
+    "}\n"))
+
+;; Standalone --out-obj with host %gs != 0 exercising ffi-callback, export-c re-entry, nested extern-c inside the
+;; callback, and >6-GPR stack-arg call-ext-td (rev-1-r57 LOW-2).
+(def h-obj-cb-gs-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(extern-c c-drive-cb \"c_drive_cb\" ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64)\n"
+    "(extern-c c-drive10 \"c_drive10\" ((f (c-fn ((x i64)) -> i64)) (a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i i64) (j i64)) -> i64)\n"
+    "(def cb-work ((x i64)) -> i64 !ffi\n"
+    "  (let* ((s (cat (str x) (str (fx* x x))))\n"
+    "         (ok (if (= (c-get-gs) (c-exp-gs)) 1 0)))\n"
+    "    (fx+ (fx* ok 100) (fx+ (len s) x))))\n"
+    "(def exp-work ((x i64)) -> i64 !ffi\n"
+    "  (if (= (c-get-gs) (c-exp-gs)) (fx* x 3) -999))\n"
+    "(export-c \"al_sa_exp_gs\" exp-work ((x i64)) -> i64)\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (let* ((r1 (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 7))\n"
+    "         (r2 (c-drive10 (ffi-callback cb-work ((x i64)) -> i64) 1 2 3 4 5 6 7 8 9))\n"
+    "         (gok (= (c-get-gs) (c-exp-gs))))\n"
+    "    (if (and gok (fx= r1 110) (fx= r2 198))\n"
+    "      (progn (print \"OBJ_CB_GS_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_CB_GS_FAIL \" (str r1) \" \" (str r2) \" \" (str gok))) 1))))\n"))
+
+;; C helper for h-obj-cb-gs-src: sets host %gs in a constructor, verifies %gs before and after invoking an Alien
+;; ffi-callback and export-c re-entry (and from a foreign pthread which must fail closed with 0), plus 10-arg call.
+(def h-obj-cb-gs-c () -> str
+  (cat
+    (h-obj-gs-c)
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_exp_gs(int64_t);\n"
+    "static void *foreign_th(void *a) { return (void *)(intptr_t)al_sa_exp_gs((int64_t)(intptr_t)a); }\n"
+    "int64_t c_drive_cb(int64_t (*f)(int64_t), int64_t x) {\n"
+    "  if (c_get_gs() != g_obj_exp) return -1;\n"
+    "  int64_t r = f(x);\n"
+    "  if (c_get_gs() != g_obj_exp) return -2;\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_th, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -3;\n"
+    "  if (c_get_gs() != g_obj_exp) return -4;\n"
+    "  return r;\n"
+    "}\n"
+    "int64_t c_drive10(int64_t (*f)(int64_t), int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t g, int64_t h, int64_t i, int64_t j) {\n"
+    "  if (c_get_gs() != g_obj_exp) return -10;\n"
+    "  int64_t s = a + b + c + d + e + g + h + i + j;\n"
+    "  int64_t r1 = f(12);\n"
+    "  if (c_get_gs() != g_obj_exp) return -11;\n"
+    "  int64_t r2 = al_sa_exp_gs(12);\n"
+    "  if (c_get_gs() != g_obj_exp) return -12;\n"
+    "  return s + r1 + r2;\n"
+    "}\n"))
+
+;; Standalone --out-obj spawned-actor ffi-callback and export-c re-entry plus LOW-3 TC[70032] non-aliasing check
+;; (neon3-rev-r40 MED-1 & LOW-3): works with both host %gs == 0 and host %gs != 0 across wrgsbase and arch_prctl.
+(def h-obj-actor-cb-src () -> str
+  (cat
+    "(extern-c c-get-gs \"c_get_gs\" () -> u64)\n"
+    "(extern-c c-exp-gs \"c_exp_gs\" () -> u64)\n"
+    "(extern-c c-drive-cb \"c_drive_cb\" ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64)\n"
+    "(extern-c c-call-exp \"c_call_exp\" ((x i64)) -> i64)\n"
+    "(def cb-work ((x i64)) -> i64 !ffi\n"
+    "  (let ((eg (c-exp-gs)))\n"
+    "    (if (or (= eg 0) (= (c-get-gs) eg)) (fx+ x 1) -777)))\n"
+    "(def exp-work ((x i64)) -> i64 !ffi\n"
+    "  (let ((eg (c-exp-gs)))\n"
+    "    (if (or (= eg 0) (= (c-get-gs) eg)) (fx* x 3) -888)))\n"
+    "(export-c \"al_sa_actor_exp\" exp-work ((x i64)) -> i64)\n"
+    "(def gs-probe ((p any)) (!actors !ffi) (send p (c-get-gs)))\n"
+    "(def cb-spawn ((x i64)) -> i64 (!actors !ffi)\n"
+    "  (let* ((_s (spawn gs-probe (list (self))))\n"
+    "         (cg (recv))\n"
+    "         (mg (c-get-gs))\n"
+    "         (eg (c-exp-gs)))\n"
+    "    (if (= eg 0)\n"
+    "      (if (and (not (= mg 0)) (not (= cg 0)) (not (= mg cg))) (fx+ x 1) -991)\n"
+    "      (if (and (= mg eg) (= cg eg)) (fx+ x 1) -992))))\n"
+    "(def actor-child ((p any)) (!actors !ffi)\n"
+    "  (let* ((c1 (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 41))\n"
+    "         (e1 (c-call-exp 5)))\n"
+    "    (send p (list c1 e1))))\n"
+    "(def main () -> i64 (!io !actors !ffi)\n"
+    "  (let* ((mc (c-drive-cb (ffi-callback cb-work ((x i64)) -> i64) 41))\n"
+    "         (me (c-call-exp 5))\n"
+    "         (ms (c-drive-cb (ffi-callback cb-spawn ((x i64)) -> i64) 41))\n"
+    "         (_s (spawn actor-child (list (self))))\n"
+    "         (ar (recv))\n"
+    "         (ac (car ar))\n"
+    "         (ae (cadr ar)))\n"
+    "    (if (and (fx= mc 42) (fx= me 15) (fx= ms 42) (fx= ac 42) (fx= ae 15))\n"
+    "      (progn (print \"OBJ_ACT_CB_OK\") 0)\n"
+    "      (progn (print (cat \"OBJ_ACT_CB_FAIL \" (str mc) \" \" (str me) \" \" (str ms) \" \" (str ac) \" \" (str ae))) 1))))\n"))
+
+;; Shared C helper body for h-obj-actor-cb-src: checks host %gs around callback/export-c on both main and actor threads
+;; and verifies that a genuine foreign pthread spawned from C still fails closed with 0 on both export-c and ffi-callback.
+(def h-obj-actor-cb-common-c () -> str
+  (cat
+    "#include <pthread.h>\n"
+    "extern int64_t al_sa_actor_exp(int64_t);\n"
+    "struct fp_arg { int64_t (*f)(int64_t); int64_t x; };\n"
+    "static void *foreign_exp(void *a) { return (void *)(intptr_t)al_sa_actor_exp((int64_t)(intptr_t)a); }\n"
+    "static void *foreign_cb(void *a) { struct fp_arg *p = (struct fp_arg *)a; return (void *)(intptr_t)p->f(p->x); }\n"
+    "int64_t c_drive_cb(int64_t (*f)(int64_t), int64_t x) {\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -1;\n"
+    "  int64_t r = f(x);\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -2;\n"
+    "  struct fp_arg fa = { f, x };\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_cb, &fa);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -3;\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -4;\n"
+    "  return r;\n"
+    "}\n"
+    "int64_t c_call_exp(int64_t x) {\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -10;\n"
+    "  int64_t r = al_sa_actor_exp(x);\n"
+    "  if (g_obj_exp != 0 && c_get_gs() != g_obj_exp) return -11;\n"
+    "  pthread_t t; void *fr = (void *)1;\n"
+    "  pthread_create(&t, 0, foreign_exp, (void *)(intptr_t)x);\n"
+    "  pthread_join(t, &fr);\n"
+    "  if ((int64_t)(intptr_t)fr != 0) return -12;\n"
+    "  return r;\n"
+    "}\n"))
+
+;; C helper for h-obj-actor-cb-src with default host %gs == 0.
+(def h-obj-actor-cb-gs0-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <sys/syscall.h>\n"
+    "#include <asm/prctl.h>\n"
+    "#include <unistd.h>\n"
+    "static uint64_t g_obj_exp = 0;\n"
+    "uint64_t c_get_gs(void) { uint64_t v = 0; syscall(SYS_arch_prctl, ARCH_GET_GS, &v); return v; }\n"
+    "uint64_t c_exp_gs(void) { return g_obj_exp; }\n"
+    (h-obj-actor-cb-common-c)))
+
+;; C helper for h-obj-actor-cb-src with constructor-set host %gs != 0.
+(def h-obj-actor-cb-gsset-c () -> str
+  (cat (h-obj-gs-c) (h-obj-actor-cb-common-c)))
+
+;; getauxval interposer appended to a standalone helper: hides HWCAP2_FSGSBASE (AT_HWCAP2 bit 1) so the runtime takes
+;; its arch_prctl gs: path, and prints NOFS_HIT at exit once the runtime asked for AT_HWCAP2.
+(def h-nofsgs-c () -> str
+  (cat
+    "#include <dlfcn.h>\n"
+    "static int g_nofs_hit = 0;\n"
+    "unsigned long getauxval(unsigned long t) {\n"
+    "  static unsigned long (*real)(unsigned long) = 0;\n"
+    "  if (!real) real = (unsigned long (*)(unsigned long))dlsym(RTLD_NEXT, \"getauxval\");\n"
+    "  unsigned long v = real ? real(t) : 0;\n"
+    "  if (t == 26) { v &= ~2UL; g_nofs_hit = 1; }\n"
+    "  return v;\n"
+    "}\n"
+    "__attribute__((destructor)) static void nofs_report(void) {\n"
+    "  if (g_nofs_hit) { ssize_t w = write(1, \"NOFS_HIT\\n\", 9); (void)w; }\n"
+    "}\n"))
+
+;; Build and run a standalone x86-64 --out-obj (non---lib) executable linked with C helper `csrc`.
+(def h-live-standalone ((alien str) (tmp str) (name str) (src str) (csrc str)) -> (list any) (!io !fs !exec)
+  (let* ((obj (cat tmp "/" name ".o"))
+         (cpath (cat tmp "/" name "_helper.c"))
+         (exe (cat tmp "/" name "_exe"))
+         (r1 (h-obj alien "x86-64-linux" (cat tmp "/" name ".aln") src obj nil)))
+    (if (not (fx= (nth 0 r1) 0))
+      r1
+      (let* ((_w (write-file cpath csrc))
+             (r2 (h-run (cat "gcc " name) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe obj cpath "-lm" "-pthread" "-ldl"))))
+        (if (not (fx= (nth 0 r2) 0))
+          r2
+          (h-run (cat "run " name) (list "timeout" "60" exe)))))))
+
+;; Run the live x86-64 checks that need gcc: C1 (x3), H1, H3, H4, M2, M3, M4, M5, M6, M7, plus standalone --out-obj gs:
+;; (host gs: set or never set, register and >6-GPR stack-arg calls, and ffi-callback/export-c re-entry across both
+;; wrgsbase and arch_prctl fallback).
 (def h-live-checks ((alien str) (tmp str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((c1a (h-live alien tmp "c1" (h-c1-src) (h-c1-c)))
          (c1-exe (cat tmp "/c1_host"))
@@ -951,8 +1195,37 @@
          (st14 (h-check st13 "M7-xa-try-caught-trap-releases-cstr-host-and-actor" (h-ok-marker-p rtr "TRY_OK")))
          (rib (h-ib-run alien tmp))
          (st15 (h-check st14 "H1-failed-init-stops-actors-and-pool-before-teardown-x3-dlopen"
-                 (h-ok-marker-p (nth 0 rib) "IB_OK"))))
-    (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses" (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK"))))
+                 (h-ok-marker-p (nth 0 rib) "IB_OK")))
+         (st16 (h-check st15 "H1-failed-init-stuck-thread-keeps-globals-shutdown-refuses"
+                 (h-ok-marker-p (nth 1 rib) "IB_STUCK_OK")))
+         (rogs (h-live-standalone alien tmp "obj_gs" (h-obj-gs-src) (h-obj-gs-c)))
+         (st17 (h-check st16 "C1-standalone-out-obj-preserves-host-gs-main-and-actor" (h-ok-marker-p rogs "OBJ_GS_OK")))
+         (rogsn (h-live-standalone alien tmp "obj_gs_nofs" (h-obj-gs-src) (cat (h-obj-gs-c) (h-nofsgs-c))))
+         (st18 (h-check st17 "C1-standalone-out-obj-preserves-host-gs-arch-prctl-fallback"
+                 (and (h-ok-marker-p rogsn "OBJ_GS_OK") (h-ok-marker-p rogsn "NOFS_HIT"))))
+         (rog0 (h-live-standalone alien tmp "obj_gs0" (h-obj-gs0-src) (h-obj-gs0-c)))
+         (st19 (h-check st18 "C1-standalone-out-obj-zero-host-gs-skips-swap-main-and-actor" (h-ok-marker-p rog0 "OBJ_GS0_OK")))
+         (rog0n (h-live-standalone alien tmp "obj_gs0_nofs" (h-obj-gs0-src) (cat (h-obj-gs0-c) (h-nofsgs-c))))
+         (st20 (h-check st19 "C1-standalone-out-obj-zero-host-gs-skips-swap-arch-prctl-fallback"
+                 (and (h-ok-marker-p rog0n "OBJ_GS0_OK") (h-ok-marker-p rog0n "NOFS_HIT"))))
+         (rcb (h-live-standalone alien tmp "obj_cb_gs" (h-obj-cb-gs-src) (h-obj-cb-gs-c)))
+         (st21 (h-check st20 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs"
+                 (h-ok-marker-p rcb "OBJ_CB_GS_OK")))
+         (rcbn (h-live-standalone alien tmp "obj_cb_gs_nofs" (h-obj-cb-gs-src) (cat (h-obj-cb-gs-c) (h-nofsgs-c))))
+         (st22 (h-check st21 "C1-standalone-out-obj-ffi-callback-and-call-ext-td-host-gs-arch-prctl"
+                 (and (h-ok-marker-p rcbn "OBJ_CB_GS_OK") (h-ok-marker-p rcbn "NOFS_HIT"))))
+         (rac0 (h-live-standalone alien tmp "obj_act_cb_gs0" (h-obj-actor-cb-src) (h-obj-actor-cb-gs0-c)))
+         (st23 (h-check st22 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0"
+                 (h-ok-marker-p rac0 "OBJ_ACT_CB_OK")))
+         (rac0n (h-live-standalone alien tmp "obj_act_cb_gs0_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gs0-c) (h-nofsgs-c))))
+         (st24 (h-check st23 "C1-standalone-out-obj-actor-ffi-callback-export-c-gs0-arch-prctl"
+                 (and (h-ok-marker-p rac0n "OBJ_ACT_CB_OK") (h-ok-marker-p rac0n "NOFS_HIT"))))
+         (racs (h-live-standalone alien tmp "obj_act_cb_gsset" (h-obj-actor-cb-src) (h-obj-actor-cb-gsset-c)))
+         (st25 (h-check st24 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs"
+                 (h-ok-marker-p racs "OBJ_ACT_CB_OK")))
+         (racsn (h-live-standalone alien tmp "obj_act_cb_gsset_nofs" (h-obj-actor-cb-src) (cat (h-obj-actor-cb-gsset-c) (h-nofsgs-c)))))
+    (h-check st25 "C1-standalone-out-obj-actor-ffi-callback-export-c-host-gs-arch-prctl"
+      (and (h-ok-marker-p racsn "OBJ_ACT_CB_OK") (h-ok-marker-p racsn "NOFS_HIT")))))
 
 ;; Run every check: H2/H3 compile-time rejects, AArch64 ELF64 + Mach-O catch-return objects, and the live checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -963,11 +1236,16 @@
          (st0 (cons 0 0)))
     (print "=== Multi-target --lib/.o C-ABI FFI hardening (r15) ===")
     (let* ((st1 (h-h2-loop (h-h2-cases) alien tmp st0))
+           ;; H2 leading underscore also rejected on Apple Mach-O (avoids __foo double-underscore export).
+           (lu-src (cat tmp "/h2_lead_u.aln"))
+           (_wlu (write-file lu-src "(def f ((x i64)) -> i64 x)\n(export-c \"_evil\" f ((x i64)) -> i64)\n"))
+           (rlu (sys-exec (list alien "--target" "aarch64-apple-darwin" "--out-obj" (cat tmp "/h2_lead_u.o") "--lib" "--file" lu-src) ""))
+           (st2b (h-check st1 "H2-darwin-export-leading-underscore-rejected" (h-fail-with-p rlu "reserved")))
            ;; H2 positive control: a non-reserved name that merely contains a libc name still compiles.
            (pos-src (cat tmp "/h2_pos.aln"))
            (_wp (write-file pos-src "(def f ((x i64)) -> i64 x)\n(export-c \"my_malloc_stats\" f ((x i64)) -> i64)\n"))
            (rpos (sys-exec (list alien "--target" "x86-64-linux" "--out-obj" (cat tmp "/h2_pos.o") "--lib" "--file" pos-src) ""))
-           (st2 (h-check st1 "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
+           (st2 (h-check st2b "H2-non-reserved-export-compiles" (fx= (nth 0 rpos) 0)))
            ;; H3: a standalone (non --lib) export-c object leaves no undefined rt_lib_enter import: it defines its own
            ;; main-thread rt_lib_enter stub, and the compile-time undefined-internal-symbol check would reject it otherwise.
            (nl-src (cat tmp "/h3_nolib.aln"))

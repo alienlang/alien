@@ -399,7 +399,7 @@
            (same (and (has a k) (has b k) (equal (get a k) (get b k)))))
       (xav-fpm-merge-keys (cdr ks) a b
         (cond
-          ((or (fx= k 36) (fx= k 37))
+          ((or (fx= k 36) (fx= k 37) (fx= k 38))
            (let ((m (fxor (get-or a k 0) (get-or b k 0))))
              (if (fx= m 0) acc (put acc k m))))
           (same (put acc k (get a k)))

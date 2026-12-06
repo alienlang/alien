@@ -59,7 +59,7 @@
   (def cbor-max-bytes-limit () -> i64 67108864)
 
   ;; Reinterprets a dynamic value only after checking its runtime representation.
-  (def- (narrow a b) ((v a)) -> b (vec-ref (vec 0 v) 1))
+  (def- (narrow a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
 
   ;; Reads one guarded pair field without requiring a static list type.
   (def- (pfirst a b) ((v a)) -> b
