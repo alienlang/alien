@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2448,6 +2448,376 @@ function xaAirOptDceFn(fn) {
     return fn;
   } else {
     return xaAirOptRebuildFn(fn, head(dr));
+  }
+}
+
+/** Canonical ordered strict predicate of an `l.fcmp` operand list, "olt" or "ogt" (aliases included), else nil. */
+function xaAirOptLFmmPred(args) {
+  const p = (
+    (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+      ? al_str(xaAirVOpArg1(head(args)))
+      : ""
+  );
+  if ((al_equal(p, "olt") || al_equal(p, "lt") || al_equal(p, "<"))) {
+    return "olt";
+  } else if ((al_equal(p, "ogt") || al_equal(p, "gt") || al_equal(p, ">"))) {
+    return "ogt";
+  } else {
+    return null;
+  }
+}
+
+/** The `l.fcmp` instruction of `insts` that defines `c` (scanning back from index `i`), or nil. */
+/** @param {bigint} i */
+function xaAirOptLFmmDef(insts, i, c) {
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    if ((pairp(ds) && al_equal(al_str(head(head(ds))), al_str(c)))) {
+      if (al_equal(al_str(xaAirInstOp(ins)), "l.fcmp")) {
+        return ins;
+      } else {
+        return null;
+      }
+    } else {
+      return xaAirOptLFmmDef(insts, al_wrap((i - 1n)), c);
+    }
+  }
+}
+
+/** Index of the only position where operand lists `xs` and `ys` (equal length) differ, else -1. */
+/** @param {bigint} i @param {bigint} k @returns {bigint} */
+function xaAirOptLFmmDiff(xs, ys, i, k) {
+  if (((xs === null) && (ys === null))) {
+    return k;
+  } else if (((xs === null) || (ys === null))) {
+    return -1n;
+  } else if (al_equal(head(xs), head(ys))) {
+    return xaAirOptLFmmDiff(tail(xs), tail(ys), al_wrap((i + 1n)), k);
+  } else if ((k >= 0n)) {
+    return -1n;
+  } else {
+    return xaAirOptLFmmDiff(tail(xs), tail(ys), al_wrap((i + 1n)), i);
+  }
+}
+
+/** `(op p q)` computing what a `br` on `l.fcmp pred x y` passes (`tv` when true, `fv` when false), or nil. */
+function xaAirOptLFmmSel(pred, x, y, tv, fv) {
+  if ((al_equal(tv, x) && al_equal(fv, y))) {
+    return [(al_equal(pred, "olt") ? "l.fmin" : "l.fmax"), x, y];
+  } else if ((al_equal(tv, y) && al_equal(fv, x))) {
+    return [(al_equal(pred, "olt") ? "l.fmax" : "l.fmin"), y, x];
+  } else {
+    return null;
+  }
+}
+
+/** Copy of operand list `xs` with position `k` replaced by `op`. */
+/** @param {bigint} k @param {bigint} i */
+function xaAirOptLFmmPut(xs, k, op, i, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptLFmmPut(tail(xs), k, op, al_wrap((i + 1n)), cons(((i === k) ? op : head(xs)), acc));
+  }
+}
+
+/**
+ * `(args k1 k2)` locating the one differing operand of two operand lists: top-level position k1 (k2 = -1), or
+ * position k2 inside the `blk-ref` both lists hold at k1 (same target). Nil unless exactly one operand differs.
+ */
+function xaAirOptLFmmPath(xs, ys) {
+  const k1 = xaAirOptLFmmDiff(xs, ys, 0n, -1n);
+  if ((k1 < 0n)) {
+    return null;
+  } else {
+    const a = nth(k1, xs);
+    const b = nth(k1, ys);
+    if ((al_eq(xaAirVOpTag(a), sym("blk-ref")) &&
+      al_eq(xaAirVOpTag(b), sym("blk-ref")) &&
+      al_equal(xaAirVOpArg1(a), xaAirVOpArg1(b)))) {
+      const k2 = xaAirOptLFmmDiff(xaAirVOpArg2(a), xaAirVOpArg2(b), 0n, -1n);
+      if ((k2 < 0n)) {
+        return null;
+      } else {
+        return [xs, k1, k2];
+      }
+    } else {
+      return [xs, k1, -1n];
+    }
+  }
+}
+
+/** The operand at path `p` (xa-air-opt-l-fmm-path) of operand list `xs`. */
+function xaAirOptLFmmAt(xs, p) {
+  if ((nth(2n, p) < 0n)) {
+    return nth(nth(1n, p), xs);
+  } else {
+    return nth(nth(2n, p), xaAirVOpArg2(nth(nth(1n, p), xs)));
+  }
+}
+
+/** Operand list `xs` with the operand at path `p` replaced by `op`. */
+function xaAirOptLFmmSet(xs, p, op) {
+  const k1 = nth(1n, p);
+  const k2 = nth(2n, p);
+  if ((k2 < 0n)) {
+    return xaAirOptLFmmPut(xs, k1, op, 0n, null);
+  } else {
+    const r = nth(k1, xs);
+    return xaAirOptLFmmPut(xs, k1, [sym("blk-ref"), xaAirVOpArg1(r), xaAirOptLFmmPut(xaAirVOpArg2(r), k2, op, 0n, null)], 0n, null);
+  }
+}
+
+/** The empty, parameterless and attribute-free block the argument-free target `r` names, or nil. */
+function xaAirOptLFmmArm(r, blocks, blkidx) {
+  const bi = ((xaAirVOpArg2(r) === null) ? (blkidx.get(xaAirVOpArg1(r)) ?? null) : null);
+  if ((bi === null)) {
+    return null;
+  } else {
+    const b = al_vec_ref(blocks, bi);
+    if (((xaAirBlkParams(b) === null) &&
+      (al_len(xaAirBlkInsts(b)) === 0n) &&
+      (xaAirBlkAttrs(b) === null) &&
+      (!(xaAirBlkTerm(b) === null)))) {
+      return b;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * `(term-op attrs src t-args f-args path)` of the select a `br` with targets `r1` / `r2` performs (see the section
+ * comment), or nil: one block J reached with different arguments, or two empty arms with matching terminators.
+ */
+function xaAirOptLFmmShape(r1, r2, term, blocks, blkidx) {
+  if (al_equal(xaAirVOpArg1(r1), xaAirVOpArg1(r2))) {
+    const p = xaAirOptLFmmPath([r1], [r2]);
+    if ((p === null)) {
+      return null;
+    } else {
+      return ["jump", null, xaAirTermSrc(term), [r1], [r2], p];
+    }
+  } else {
+    const b1 = xaAirOptLFmmArm(r1, blocks, blkidx);
+    const b2 = ((b1 === null) ? null : xaAirOptLFmmArm(r2, blocks, blkidx));
+    const t1 = ((b2 === null) ? null : xaAirBlkTerm(b1));
+    const t2 = ((b2 === null) ? null : xaAirBlkTerm(b2));
+    const op = ((b2 === null) ? "" : al_str(xaAirTermOp(t1)));
+    if (((!(b2 === null)) &&
+      al_equal(op, al_str(xaAirTermOp(t2))) &&
+      (al_equal(op, "ret") ||
+        al_equal(op, "jump") ||
+        al_equal(op, "tailcall") ||
+        al_equal(op, "tailcall.u")) &&
+      al_equal(xaAirTermAttrs(t1), xaAirTermAttrs(t2)))) {
+      const p = xaAirOptLFmmPath(xaAirTermArgs(t1), xaAirTermArgs(t2));
+      if ((p === null)) {
+        return null;
+      } else {
+        return [op, xaAirTermAttrs(t1), xaAirTermSrc(t1), xaAirTermArgs(t1), xaAirTermArgs(t2), p];
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Name of the block parameter receiving the selected value at path `p` of operand list `xs` (the parameter of the
+ * `blk-ref` target at the inner position), or nil when the value leaves through a `ret` / `tailcall` operand.
+ */
+function xaAirOptLFmmDest(xs, p, blocks, blkidx) {
+  if ((nth(2n, p) < 0n)) {
+    return null;
+  } else {
+    const bi = (blkidx.get(xaAirVOpArg1(nth(nth(1n, p), xs))) ?? null);
+    if ((bi === null)) {
+      return null;
+    } else {
+      return xaAirVParamName(nth(nth(2n, p), xaAirBlkParams(al_vec_ref(blocks, bi))));
+    }
+  }
+}
+
+/** Pushes onto `acc` the names of the parameters of `tparams` that edge arguments `as` pass `(var n)` to. */
+function xaAirOptLFmmFlowArgs(as, tparams, n, acc) {
+  if (((!pairp(as)) || (!pairp(tparams)))) {
+    return acc;
+  } else {
+    return xaAirOptLFmmFlowArgs(tail(as), tail(tparams), n, (
+      (al_eq(xaAirVOpTag(head(as)), sym("var")) && al_equal(xaAirVOpArg1(head(as)), n))
+        ? cons(xaAirVParamName(head(tparams)), acc)
+        : acc
+    ));
+  }
+}
+
+/** Pushes onto `acc` the parameters that the `blk-ref` operands among `ops` pass `(var n)` to. */
+function xaAirOptLFmmFlowRefs(ops, n, blocks, blkidx, acc) {
+  if ((!pairp(ops))) {
+    return acc;
+  } else {
+    const o = head(ops);
+    const bi = (al_eq(xaAirVOpTag(o), sym("blk-ref")) ? (blkidx.get(xaAirVOpArg1(o)) ?? null) : null);
+    return xaAirOptLFmmFlowRefs(tail(ops), n, blocks, blkidx, (
+      (bi === null)
+        ? acc
+        : xaAirOptLFmmFlowArgs(xaAirVOpArg2(o), xaAirBlkParams(al_vec_ref(blocks, bi)), n, acc)
+    ));
+  }
+}
+
+/** Pushes onto `acc` every block parameter some terminator of blocks b..nb-1 passes `(var n)` to. */
+/** @param {bigint} b @param {bigint} nb */
+function xaAirOptLFmmFlows(blocks, b, nb, n, blkidx, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const tm = xaAirBlkTerm(al_vec_ref(blocks, b));
+    return xaAirOptLFmmFlows(blocks, al_wrap((b + 1n)), nb, n, blkidx, ((tm === null) ? acc : xaAirOptLFmmFlowRefs(xaAirTermArgs(tm), n, blocks, blkidx, acc)));
+  }
+}
+
+/**
+ * True when a name of worklist `wl` reaches, through block-parameter edges, operand name `xn` or `yn`: the select is
+ * a loop-carried reduction. A walk past `fuel` names counts as one (keeping the branch is always correct).
+ */
+/** @param {bigint} fuel */
+function xaAirOptLFmmCarriedP(wl, seen, blocks, blkidx, xn, yn, fuel) {
+  if ((wl === null)) {
+    return null;
+  } else if (seen.has(head(wl))) {
+    return xaAirOptLFmmCarriedP(tail(wl), seen, blocks, blkidx, xn, yn, fuel);
+  } else if ((al_equal(head(wl), xn) || al_equal(head(wl), yn) || (fuel <= 0n))) {
+    return true;
+  } else {
+    return xaAirOptLFmmCarriedP(xaAirOptLFmmFlows(blocks, 0n, al_len(blocks), head(wl), blkidx, tail(wl)), mapPut(seen, head(wl), true), blocks, blkidx, xn, yn, al_wrap((fuel - 1n)));
+  }
+}
+
+/** `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil. */
+function xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl) {
+  const term = xaAirBlkTerm(blk);
+  const targs = (((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br")) ? xaAirTermArgs(term) : null);
+  const shp = (
+    (pairp(targs) &&
+      (xaListLen(targs) === 3n) &&
+      al_eq(xaAirVOpTag(nth(0n, targs)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, targs)), sym("blk-ref")) &&
+      al_eq(xaAirVOpTag(nth(2n, targs)), sym("blk-ref")))
+      ? xaAirOptLFmmShape(nth(1n, targs), nth(2n, targs), term, blocks, blkidx)
+      : null
+  );
+  const insts = xaAirBlkInsts(blk);
+  const ci = (
+    (shp === null)
+      ? null
+      : xaAirOptLFmmDef(insts, al_wrap((al_len(insts) - 1n)), xaAirVOpArg1(nth(0n, targs)))
+  );
+  const cargs = ((ci === null) ? null : xaAirInstArgs(ci));
+  const pred = (((ci === null) || (!(xaListLen(cargs) === 3n))) ? null : xaAirOptLFmmPred(cargs));
+  const tv = ((pred === null) ? null : xaAirOptLFmmAt(nth(3n, shp), nth(5n, shp)));
+  const fv = ((pred === null) ? null : xaAirOptLFmmAt(nth(4n, shp), nth(5n, shp)));
+  if (((!(pred === null)) &&
+    al_eq(xaAirVOpTag(tv), sym("var")) &&
+    al_eq(xaAirVOpTag(fv), sym("var")) &&
+    al_truthy(xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) &&
+    al_truthy(xaAirVTypeIsP(xaAirVOpType(fv, valtbl), "f64")))) {
+    const sel = xaAirOptLFmmSel(pred, nth(1n, cargs), nth(2n, cargs), tv, fv);
+    const dst = ((sel === null) ? null : xaAirOptLFmmDest(nth(3n, shp), nth(5n, shp), blocks, blkidx));
+    if ((sel === null)) {
+      return null;
+    } else if (((!(dst === null)) &&
+      al_truthy(xaAirOptLFmmCarriedP([dst], new Map(), blocks, blkidx, xaAirVOpArg1(nth(1n, cargs)), xaAirVOpArg1(nth(2n, cargs)), 64n)))) {
+      return null;
+    } else {
+      return [sel, shp, ci];
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Block `blk` rewritten for match `m` (xa-air-opt-l-fmm-match): the select appended as `(= (nm f64) (op p q))` and
+ * the `br` replaced by the arms' common terminator taking `nm` at the differing operand.
+ */
+function xaAirOptLFmmRewrite(blk, m, nm) {
+  const sel = nth(0n, m);
+  const shp = nth(1n, m);
+  const insts = xaAirBlkInsts(blk);
+  const si = xaAirMkInst(
+    [[nm, "f64"]],
+    nth(0n, sel),
+    [nth(1n, sel), nth(2n, sel)],
+    null,
+    xaAirInstSrc(nth(2n, m)),
+    null
+  );
+  return xaAirMkBlk(
+    xaAirBlkId(blk),
+    xaAirBlkName(blk),
+    xaAirBlkParams(blk),
+    xaAirOptLicmVecAppend(insts, 0n, al_len(insts), [si], null),
+    xaAirMkTerm(
+      nth(0n, shp),
+      xaAirOptLFmmSet(nth(3n, shp), nth(5n, shp), [sym("var"), nm]),
+      nth(2n, shp),
+      nth(1n, shp)
+    ),
+    xaAirBlkAttrs(blk)
+  );
+}
+
+/** First `(name . n)` with name `fmm_<n>` (n counting up) unused by the value table and the block index. */
+/** @param {bigint} n */
+function xaAirOptLFmmFresh(n, valtbl, blkidx) {
+  const nm = ("fmm_" + al_str(n));
+  if (((!((valtbl.get(nm) ?? null) === null)) || (!((blkidx.get(nm) ?? null) === null)))) {
+    return xaAirOptLFmmFresh(al_wrap((n + 1n)), valtbl, blkidx);
+  } else {
+    return cons(nm, n);
+  }
+}
+
+/** Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`. */
+/** @param {bigint} b @param {bigint} nb @param {bigint} n */
+function xaAirOptLFmmScan(blocks, b, nb, valtbl, blkidx, n, acc, changed) {
+  if ((b >= nb)) {
+    return cons(reverse(acc), changed);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const m = xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl);
+    if ((m === null)) {
+      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, n, cons(blk, acc), changed);
+    } else {
+      const nr = xaAirOptLFmmFresh(n, valtbl, blkidx);
+      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1n)), cons(xaAirOptLFmmRewrite(blk, m, head(nr)), acc), true);
+    }
+  }
+}
+
+/**
+ * Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
+ * xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to
+ * two arms the block replicates), so block ids stay valid. Arms left without a predecessor are pruned, and DCE drops
+ * each `l.fcmp` the `br` was its only use of.
+ */
+function xaAirOptLFminmaxFn(fn) {
+  const blocks = xaAirFnBlocks(fn);
+  if ((al_len(blocks) <= 1n)) {
+    return fn;
+  } else {
+    const r = xaAirOptLFmmScan(blocks, 0n, al_len(blocks), xaAirFnValtbl(fn), xaAirFnBlkidx(fn), 0n, null, null);
+    if ((tail(r) === null)) {
+      return fn;
+    } else {
+      return xaAirOptDceFn(xaAirOptPruneUnreachable(xaAirOptRebuildFnBi(fn, xaAirListToVec(head(r)), xaAirFnBlkidx(fn))));
+    }
   }
 }
 

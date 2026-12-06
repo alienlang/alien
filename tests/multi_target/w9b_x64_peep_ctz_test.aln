@@ -112,19 +112,19 @@
       (and
         (run "x86-64 object compile"
           (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
-        (run "disasm rt_ffi_scan_copy_json_str (0 movslq, 0 movsbq, bsf, 0 cmov)"
+        (run "disasm rt_ffi_scan_copy_json_str (0 movslq, 0 movsbq, bsf/tzcnt, 0 cmov)"
           (list "sh" "-c"
                 "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
                  if printf '%s\\n' \"$out\" | grep -E '[[:space:]]movs[bl]q[[:space:]]'; then exit 1; fi
-                 printf '%s\\n' \"$out\" | grep -E '[[:space:]]bsf[[:space:]]' >/dev/null || exit 1
+                 printf '%s\\n' \"$out\" | grep -E '[[:space:]](bsf|tzcnt)[[:space:]]' >/dev/null || exit 1
                  if printf '%s\\n' \"$out\" | grep -E '[[:space:]]cmov[a-z]+[[:space:]]'; then exit 1; fi"
                 "sh" dump obj) "")
-        (run "disasm rt_ffi_find_json_special (bsf, 0 cmov)"
+        (run "disasm rt_ffi_find_json_special (bsf/tzcnt, 0 cmov)"
           (list "sh" "-c"
                 "out=$(\"$1\" -d --disassemble=rt_ffi_find_json_special \"$2\") || exit 1
                  printf '%s\\n' \"$out\" | grep -F '<rt_ffi_find_json_special>:' >/dev/null || exit 1
-                 printf '%s\\n' \"$out\" | grep -E '[[:space:]]bsf[[:space:]]' >/dev/null || exit 1
+                 printf '%s\\n' \"$out\" | grep -E '[[:space:]](bsf|tzcnt)[[:space:]]' >/dev/null || exit 1
                  if printf '%s\\n' \"$out\" | grep -E '[[:space:]]cmov[a-z]+[[:space:]]'; then exit 1; fi"
                 "sh" dump obj) "")))))
 

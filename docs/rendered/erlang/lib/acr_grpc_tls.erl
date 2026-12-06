@@ -82,17 +82,12 @@ tls_dir_next(D) ->
         false -> grpctlsdir_with_seq_lo(D, Lo)
     end.
 
-%% KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+%% KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+%% direction at sequence zero.
 % -spec tls_dir_rotate(grpctlsdir()) -> grpctlsdir().
 tls_dir_rotate(D) ->
-    Sec = acr_tls:hkdf_expand_label(grpctlsdir_secret(D), "traffic upd", "", 32),
-    make_grpctlsdir(
-        Sec,
-        acr_tls:hkdf_expand_label(Sec, "key", "", al_len(grpctlsdir_key(D))),
-        acr_tls:hkdf_expand_label(Sec, "iv", "", 12),
-        0,
-        0
-    ).
+    Nx = acr_tls_pqc:tls_next_traffic(grpctlsdir_secret(D), grpctlsdir_key(D)),
+    make_grpctlsdir(al_at(Nx, 0), al_at(Nx, 1), al_at(Nx, 2), 0, 0).
 
 %% XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
 % local
@@ -132,10 +127,7 @@ tls_record_write(Fd, D, Typ, Body, Until) ->
             Nonce = tls_dir_nonce(D),
             Header = (bytes_byte(23) ++ acr_grpc_codec:u16_be(771) ++ acr_grpc_codec:u16_be(al_wrap((al_len(Body) + 17)))),
             Inner = (Body ++ bytes_byte(Typ)),
-            Wire = (Header ++ case (al_len(Key) =:= 16) of
-    true -> acr_tls:aes128_gcm_encrypt(Key, Nonce, Header, Inner);
-    false -> acr_tls:aead_encrypt(Key, Nonce, Header, Inner)
-end),
+            Wire = (Header ++ acr_tls_pqc:tls_record_seal(Key, Nonce, Header, Inner)),
             Left = tls_left(Until),
             ((not (Left =:= 0)) andalso (acr_net:acr_tcp_write_opt(Fd, Wire, Left) =:= al_len(Wire)))
     end.
@@ -243,10 +235,7 @@ tls_record_read(Fd, D, Raw, Until) ->
                     Wire = al_sub(All, 5, al_wrap((5 + N))),
                     Key = grpctlsdir_key(D),
                     Nonce = tls_dir_nonce(D),
-                    Inner = case (al_len(Key) =:= 16) of
-                        true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Header, Wire);
-                        false -> acr_tls:aead_decrypt(Key, Nonce, Header, Wire)
-                    end,
+                    Inner = acr_tls_pqc:tls_record_open(Key, Nonce, Header, Wire),
                     Rec = case (Inner =:= nil orelse Inner =:= []) of
                         true -> nil;
                         false -> tls_inner(Inner, al_wrap((al_len(Inner) - 1)))

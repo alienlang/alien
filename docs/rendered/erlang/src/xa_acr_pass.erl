@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 14 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 15 effectful]
 -module(alien_mod).
 -export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -1411,12 +1411,13 @@ xa_acr_p_proc_blks(Blocks, I, Nb, FnName, UserFns, Valtbl, Rets, PreemptP, Heade
     end.
 
 %% Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-%% Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-%% safepoint, so no in-place proof may cross it.
+%% Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+%% writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+%% ownership proof made before it.
 % local
 xa_acr_p_proc_fn(Fn0, UserFns, PreemptP, PollInst) ->
     Fn = case al_truthy(PreemptP) of
-        true -> xa_air_pwf_uncarry_fn(Fn0);
+        true -> xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(Fn0));
         false -> Fn0
     end,
     Fname = xa_air_fn_name(Fn),
@@ -2091,13 +2092,10 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
                 true -> [loaded, Dst, al_nth(2, Jst)];
                 false -> nil
             end;
-            false -> case (Op =:= 2) of
-                true -> Dst_1 = al_nth(1, Ins),
-                Base_1 = al_nth(2, Ins),
-                case ((is_list(Jst) andalso Jst =/= []) andalso
+            false -> case ((Op =:= 1) orelse ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5))) of
+                true -> case ((is_list(Jst) andalso Jst =/= []) andalso
                     (al_car(Jst) =:= loaded) andalso
-                    (Base_1 =:= 5) andalso
-                    (not (al_nth(1, Jst) =:= Dst_1))) of
+                    (not (al_nth(1, Jst) =:= al_nth(1, Ins)))) of
                     true -> Jst;
                     false -> nil
                 end;
@@ -3999,6 +3997,25 @@ xa_acr_st_cfg_cases() ->
     ),
     xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch").
 
+%% In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge.
+% local
+% !caps: !try
+xa_acr_st_jtbl_move_cases() ->
+    Prefix = [[0, "xfn_jt_move"], [9, "rt_acr_poll"], [15, 11, "xjtbl_8"], [44, 11, 11, 0]],
+    Suffix = [[60, 11], [0, "xjta_b_3"], [21]],
+    Tables = xa_sb_put("xjtbl_8", ["xjta_b_3"], #{}),
+    Valid = xa_append_fast(Prefix, [[1, 0, 3] | [[1, 1, 11] | al_cons([2, 10, 5, -16], Suffix)]]),
+    Clobber = xa_append_fast(Prefix, [[1, 0, 3] | al_cons([1, 11, 3], Suffix)]),
+    ClobberMem = xa_append_fast(Prefix, al_cons([2, 11, 5, -16], Suffix)),
+    NonFrame = xa_append_fast(Prefix, al_cons([2, 0, 11, 0], Suffix)),
+    xa_acr_st_assert(
+        al_car(xa_acr_verify_post_ra_cfg_opts("jt_move", Valid, Tables)),
+        "unrelated moves invalidated a loaded jump table"
+    ),
+    xa_acr_st_expect_cfg_err_jt("jtbl-loaded-target-clobbered", "jt_move", Clobber, Tables),
+    xa_acr_st_expect_cfg_err_jt("jtbl-restore-clobbers-target", "jt_move", ClobberMem, Tables),
+    xa_acr_st_expect_cfg_err_jt("jtbl-non-frame-load", "jt_move", NonFrame, Tables).
+
 %% Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 % local
 % !caps: !try
@@ -4197,6 +4214,7 @@ xa_acr_selftest_pass() ->
     Cv = al_car(R),
     Stats = al_cdr(R),
     xa_acr_st_cfg_cases(),
+    xa_acr_st_jtbl_move_cases(),
     xa_acr_st_inline_poll_cases(),
     xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).

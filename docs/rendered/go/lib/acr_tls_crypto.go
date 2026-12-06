@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 81 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -192,11 +192,15 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import exp.crypto_field25519
 
 // import exp.crypto_scalar25519
+
+// import result as r
+
+// import exp.x509_crypto as x509c
 
 // Accumulate differences in four lanes where possible; the trip count depends only on length.
 // local
@@ -321,13 +325,79 @@ func zeroBytes(n int64) string {
 	return zeroBytesRun(n)
 }
 
-// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+// AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+// (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
 func tlsCipherKeyLen(cipher int64) int64 {
 	if (cipher == 4865) {
 		return 16
 	} else {
 		return 32
 	}
+}
+
+// Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+func tlsCipherHashLen(cipher int64) int64 {
+	if (cipher == 4866) {
+		return 48
+	} else {
+		return 32
+	}
+}
+
+// Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+func tlsHash(hl int64, msg string) string {
+	if (hl == 48) {
+		return sha384Impl(msg)
+	} else {
+		return sha256(msg)
+	}
+}
+
+// Transcript-Hash(msgs) under the negotiated suite's hash.
+func tlsTh(cipher int64, msgs string) string {
+	return tlsHash(tlsCipherHashLen(cipher), msgs)
+}
+
+// HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+func tlsHmac(hl int64, key string, msg string) string {
+	if (hl == 48) {
+		return hmacSha384Impl(key, msg)
+	} else {
+		return hmacSha256(key, msg)
+	}
+}
+
+// Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+// (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+// 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+func tlsTrafficKey(cipher int64, secret string) string {
+	k := hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "key", "", tlsCipherKeyLen(cipher))
+	if (cipher == 4866) {
+		return alCat(k, bytesByte(2))
+	} else {
+		return k
+	}
+}
+
+// Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+func tlsTrafficIv(cipher int64, secret string) string {
+	return hkdfExpandLabelH(tlsCipherHashLen(cipher), secret, "iv", "", 12)
+}
+
+// Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+func tlsKeyCipher(key string) int64 {
+	if (alLen(key) == 16) {
+		return 4865
+	} else if (alLen(key) == 33) {
+		return 4866
+	} else {
+		return 4867
+	}
+}
+
+// HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+func hkdfExtractH(hl int64, salt string, ikm string) string {
+	return tlsHmac(hl, salt, ikm)
 }
 
 // HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
@@ -337,35 +407,42 @@ func hkdfExtractImpl(salt string, ikm string) string {
 
 // Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
 // local
-func hkdfExpandLoop(prk string, info string, n int64, i int64, prev string, acc string) string {
+func hkdfExpandLoop(hl int64, prk string, info string, n int64, i int64, prev string, acc string) string {
 	if (alLen(acc) >= n) {
 		return alSub(acc, 0, n)
 	} else {
-		block := hmacSha256(prk, alCat(prev, info, bytesByte(i)))
-		return hkdfExpandLoop(prk, info, n, alWrap((i + 1)), block, alCat(acc, block))
+		block := tlsHmac(hl, prk, alCat(prev, info, bytesByte(i)))
+		return hkdfExpandLoop(hl, prk, info, n, alWrap((i + 1)), block, alCat(acc, block))
+	}
+}
+
+// Expand up to 255 hash blocks as required by RFC 5869.
+// local
+func hkdfExpandH(hl int64, prk string, info string, length int64) string {
+	if ((length < 0) || (length > alWrap((255 * hl)))) {
+		panic("Invalid HKDF output length")
+	} else {
+		return hkdfExpandLoop(hl, prk, info, length, 1, "", "")
 	}
 }
 
 // Expand up to 255 SHA-256 blocks as required by RFC 5869.
 func hkdfExpandImpl(prk string, info string, length int64) string {
-	if ((length < 0) || (length > 8160)) {
-		panic("Invalid HKDF output length")
-	} else {
-		return hkdfExpandLoop(prk, info, length, 1, "", "")
-	}
+	return hkdfExpandH(32, prk, info, length)
 }
 
-// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-func hkdfExpandLabelImpl(secret string, label string, context string, length int64) string {
+// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+func hkdfExpandLabelH(hl int64, secret string, label string, context string, length int64) string {
 	tlsLabel := alCat("tls13 ", label)
 	if (alEqual(label, "") ||
 		(alLen(tlsLabel) > 255) ||
 		(alLen(context) > 255) ||
 		(length < 0) ||
-		(length > 8160)) {
+		(length > alWrap((255 * hl)))) {
 		panic("Invalid TLS HKDF label or length")
 	} else {
-		return hkdfExpandImpl(
+		return hkdfExpandH(
+			hl,
 			secret,
 			alCat(bytesU16Be(length), bytesByte(alLen(tlsLabel)), tlsLabel, bytesByte(alLen(context)), context),
 			length,
@@ -373,9 +450,19 @@ func hkdfExpandLabelImpl(secret string, label string, context string, length int
 	}
 }
 
+// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+func hkdfExpandLabelImpl(secret string, label string, context string, length int64) string {
+	return hkdfExpandLabelH(32, secret, label, context, length)
+}
+
+// Derive-Secret(secret, label, messages) for the hl-byte hash.
+func deriveSecretH(hl int64, secret string, label string, messages string) string {
+	return hkdfExpandLabelH(hl, secret, label, tlsHash(hl, messages), hl)
+}
+
 // Derive-Secret for TLS 1.3 key schedule.
 func deriveSecretImpl(secret string, label string, messages string) string {
-	return hkdfExpandLabelImpl(secret, label, sha256(messages), 32)
+	return deriveSecretH(32, secret, label, messages)
 }
 
 // 32 zero bytes for HKDF inputs.
@@ -405,30 +492,28 @@ func tls13DeriveHsSecrets(sharedSecret string, helloHash string, keyLen int64) m
 	}
 }
 
-// Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-func tls13DeriveAppSecrets(hsSecret string, fullHash string, keyLen int64) map[AlSym]string {
-	derived := deriveSecretImpl(hsSecret, "derived", "")
-	master := hkdfExtractImpl(derived, zeroKey())
-	cAp := hkdfExpandLabelImpl(master, "c ap traffic", fullHash, 32)
-	sAp := hkdfExpandLabelImpl(master, "s ap traffic", fullHash, 32)
-	cKey := hkdfExpandLabelImpl(cAp, "key", "", keyLen)
-	cIv := hkdfExpandLabelImpl(cAp, "iv", "", 12)
-	sKey := hkdfExpandLabelImpl(sAp, "key", "", keyLen)
-	sIv := hkdfExpandLabelImpl(sAp, "iv", "", 12)
+// Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
+func tls13DeriveAppSecrets(hsSecret string, fullHash string, cipher int64) map[AlSym]string {
+	hl := tlsCipherHashLen(cipher)
+	derived := deriveSecretH(hl, hsSecret, "derived", "")
+	master := hkdfExtractH(hl, derived, zeroBytes(hl))
+	cAp := hkdfExpandLabelH(hl, master, "c ap traffic", fullHash, hl)
+	sAp := hkdfExpandLabelH(hl, master, "s ap traffic", fullHash, hl)
 	return map[AlSym]string{
-		alSym("c-key"): cKey,
-		alSym("c-iv"): cIv,
-		alSym("s-key"): sKey,
-		alSym("s-iv"): sIv,
+		alSym("c-key"): tlsTrafficKey(cipher, cAp),
+		alSym("c-iv"): tlsTrafficIv(cipher, cAp),
+		alSym("s-key"): tlsTrafficKey(cipher, sAp),
+		alSym("s-iv"): tlsTrafficIv(cipher, sAp),
 		alSym("c-ap"): cAp,
 		alSym("s-ap"): sAp,
 	}
 }
 
-// Compute finished verify data.
+// Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
 func tls13FinishedVerify(baseKey string, th string) string {
-	fk := hkdfExpandLabelImpl(baseKey, "finished", "", 32)
-	return hmacSha256(fk, th)
+	hl := func() any { if (alLen(baseKey) == 48) { return 48 }; return 32 }()
+	fk := hkdfExpandLabelH(hl, baseKey, "finished", "", hl)
+	return tlsHmac(hl, fk, th)
 }
 
 // Add two SHA-512 words, propagating the low-lane carry before truncating.
@@ -864,6 +949,51 @@ func sha512Impl(msg string) string {
 	return sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha512H0(), 0, i64VecMake(16, 0)))
 }
 
+// SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+// local
+func sha384H0() string {
+	return u32TableLit(
+		3418070365,
+		3238371032,
+		1654270250,
+		914150663,
+		2438529370,
+		812702999,
+		355462360,
+		4144912697,
+		1731405415,
+		4290775857,
+		2394180231,
+		1750603025,
+		3675008525,
+		1694076839,
+		1203062813,
+		3204075428,
+	)
+}
+
+// Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+func sha384Impl(msg string) string {
+	return alSub(sha512Loop(sha512Pad(msg), 0, sha512K(), sha512Init(sha384H0(), 0, i64VecMake(16, 0))), 0, 48)
+}
+
+// XOR every byte of s with the constant c.
+// local
+func xorConstBytes(s string, c int64, i int64, acc []string) string {
+	if (i < 0) {
+		return bytesConcat(acc)
+	} else {
+		return xorConstBytes(s, c, alWrap((i - 1)), alCons(bytesByte((alAt(s, i) ^ c)), acc))
+	}
+}
+
+// RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+func hmacSha384Impl(key string, msg string) string {
+	k := func() any { if (alLen(key) > 128) { return sha384Impl(key) }; return key }()
+	kb := alCat(k, zeroBytes(alWrap((128 - alLen(k)))))
+	return sha384Impl(alCat(xorConstBytes(kb, 92, 127, nil), sha384Impl(alCat(xorConstBytes(kb, 54, 127, nil), msg))))
+}
+
 // Ed25519 identity point.
 func edIdentity() []Field {
 	return []any{fpSmall(0), fpSmall(1), fpSmall(1), fpSmall(0)}
@@ -1049,12 +1179,12 @@ func p256Add(p P256Point, q P256Point) P256Point {
 			}
 		} else {
 			h := alMod((u2 - u1), pp)
-			r := alMod((s2 - s1), pp)
+			r_2 := alMod((s2 - s1), pp)
 			hh := alMod((h * h), pp)
 			hhh := alMod((h * hh), pp)
 			v := alMod((u1 * hh), pp)
-			nx := alMod((((r * r) - hhh) - (2 * v)), pp)
-			ny := alMod(((r * alMod((v - nx), pp)) - (s1 * hhh)), pp)
+			nx := alMod((((r_2 * r_2) - hhh) - (2 * v)), pp)
+			ny := alMod(((r_2 * alMod((v - nx), pp)) - (s1 * hhh)), pp)
 			nz := alMod((h * (pz * qz)), pp)
 			return makeP256point(alStr(nx), alStr(ny), alStr(nz))
 		}
@@ -1133,15 +1263,15 @@ func ecdsaDerRs(sig string) *struct{ Head string; Tail string } {
 		(alLen(sig) >= 128)) {
 		return nil
 	} else {
-		r := derPositiveInteger(sig, 2, alLen(sig))
-		if (r == nil) {
+		r_2 := derPositiveInteger(sig, 2, alLen(sig))
+		if (r_2 == nil) {
 			return nil
 		} else {
-			s := derPositiveInteger(sig, alTail(r), alLen(sig))
+			s := derPositiveInteger(sig, alTail(r_2), alLen(sig))
 			if ((s == nil) || (!(alTail(s) == alLen(sig)))) {
 				return nil
 			} else {
-				return alCons(alHead(r), alHead(s))
+				return alCons(alHead(r_2), alHead(s))
 			}
 		}
 	}
@@ -1155,99 +1285,46 @@ func ecdsaP256VerifyImpl(publicKey string, msg string, signature string) bool {
 		return nil
 	} else {
 		pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-		r := alInt(alHead(rs))
+		r_2 := alInt(alHead(rs))
 		s := alInt(alTail(rs))
-		if ((r <= 0) || (r >= pn) || (s <= 0) || (s >= pn)) {
+		if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
 			return nil
 		} else {
 			w := alInt(modPowLoop(alStr(alMod(s, pn)), alStr((pn - 2)), alStr(pn), "1"))
 			z := alInt(beToDecimalLoop(sha256(msg), 0, "0"))
 			u1 := alMod((z * w), pn)
-			u2 := alMod((r * w), pn)
+			u2 := alMod((r_2 * w), pn)
 			g := makeP256point(
 				"48439561293906451759052585252797914202762949526041747995844080717082404635286",
 				"36134250956749795798585127919587881956611106672985015071877198253568414405109",
 				"1",
 			)
 			rpoint := p256Add(p256MulLoop(alStr(u1), g, p256Infinity()), p256MulLoop(alStr(u2), q, p256Infinity()))
-			return ((!(alInt(p256pointZ(rpoint)) == 0)) && (alMod(alInt(p256AffineX(rpoint)), pn) == r))
+			return ((!(alInt(p256pointZ(rpoint)) == 0)) && (alMod(alInt(p256AffineX(rpoint)), pn) == r_2))
 		}
 	}
 }
 
-// The NIST P-256 base point G in Jacobian form.
-// local
-func p256Generator() P256Point {
-	return makeP256point(
-		"48439561293906451759052585252797914202762949526041747995844080717082404635286",
-		"36134250956749795798585127919587881956611106672985015071877198253568414405109",
-		"1",
-	)
-}
-
-// Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-// Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-// local
-func p256Ladder(kb string, i int64, r0 P256Point, r1 P256Point) P256Point {
-	if (i < 0) {
-		return r0
-	} else {
-		bit := (alShr(alAt(kb, alWrap((32 - alShr(i, 3)))), (i & 7)) & 1)
-		sum := p256Add(r0, r1)
-		dbl := p256Double(func() any { if (bit == 1) { return r1 }; return r0 }())
-		if (bit == 1) {
-			return p256Ladder(kb, alWrap((i - 1)), sum, dbl)
-		} else {
-			return p256Ladder(kb, alWrap((i - 1)), dbl, sum)
-		}
-	}
-}
-
-// Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-// congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-// local
-func p256MulBaseSecret(kb string) P256Point {
-	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-	k1 := (alInt(beToDecimalLoop(kb, 0, "0")) + pn)
-	k2 := func() any { if (k1 < alBigInt("115792089237316195423570985008687907853269984665640564039457584007913129639936")) { return (k1 + pn) }; return k1 }()
-	return p256Ladder(
-		intStringToBeLoop(alStr(k2), 33, nil),
-		255,
-		p256Generator(),
-		p256Double(p256Generator()),
-	)
-}
-
-// Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-// local
-func p256EncodeAffine(p P256Point) string {
-	pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
-	zi := alInt(modPowLoop(alStr(alMod(alInt(p256pointZ(p)), pp)), alStr((pp - 2)), alStr(pp), "1"))
-	zi2 := alMod((zi * zi), pp)
-	zi3 := alMod((zi2 * zi), pp)
-	return alCat(bytesByte(4), intStringToBeLoop(alStr(alMod((alInt(p256pointX(p)) * zi2), pp)), 32, nil), intStringToBeLoop(alStr(alMod((alInt(p256pointY(p)) * zi3), pp)), 32, nil))
-}
-
-// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+// A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+// radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 func p256ScalarOk(d string) bool {
-	return ((alLen(d) == 32) &&
-		alTruthy(func() any {
-			v := alInt(beToDecimalLoop(d, 0, "0"))
-			return ((v > 0) &&
-				(v < alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")))
-		}()))
+	return x509c.p256ScalarOkP(d)
 }
 
-// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+// Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+// with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
 func ecdsaP256PublicKeyImpl(privateKey string) *string {
-	if (!alTruthy(p256ScalarOk(privateKey))) {
-		return nil
-	} else {
-		return p256EncodeAffine(p256MulBaseSecret(privateKey))
+	_ = x509c.p256PublicKey(privateKey)
+	if false {
+		return pub
 	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
 }
 
-// Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+// Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
 // local
 func derUint32Bytes(v string, i int64) string {
 	if ((i < 31) && (alAt(v, i) == 0)) {
@@ -1259,58 +1336,17 @@ func derUint32Bytes(v string, i int64) string {
 	}
 }
 
-// One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-// local
-func ecdsaP256SignWith(dBytes string, zBytes string, kb string) *string {
-	pn := alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369")
-	d := alInt(beToDecimalLoop(dBytes, 0, "0"))
-	z := alInt(beToDecimalLoop(zBytes, 0, "0"))
-	k := alInt(beToDecimalLoop(kb, 0, "0"))
-	r := alMod(alInt(p256AffineX(p256MulBaseSecret(kb))), pn)
-	s := alMod((alInt(modPowLoop(alStr(alMod(k, pn)), alStr((pn - 2)), alStr(pn), "1")) * (z + (r * d))), pn)
-	if ((r == 0) || (s == 0)) {
-		return nil
-	} else {
-		return derSeq(alCat(derUint32Bytes(intStringToBeLoop(alStr(r), 32, nil), 0), derUint32Bytes(intStringToBeLoop(alStr(s), 32, nil), 0)))
-	}
-}
-
-// RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-// nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-// local
-func ecdsaRfc6979Loop(d string, z string, kk string, v0 string, tries int64) *string {
-	if (tries <= 0) {
-		return nil
-	} else {
-		v := hmacSha256(kk, v0)
-		sig := func() any { if alTruthy(p256ScalarOk(v)) { return ecdsaP256SignWith(d, z, v) }; return nil }()
-		if (!(sig == nil)) {
-			return sig
-		} else {
-			kk2 := hmacSha256(kk, alCat(v, bytesByte(0)))
-			return ecdsaRfc6979Loop(d, z, kk2, hmacSha256(kk2, v), alWrap((tries - 1)))
-		}
-	}
-}
-
-// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-// outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+// Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+// 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
 func ecdsaP256SignImpl(privateKey string, msg string) *string {
-	if (!alTruthy(p256ScalarOk(privateKey))) {
-		return nil
-	} else {
-		h1 := intStringToBeLoop(
-			alStr(alMod(alInt(beToDecimalLoop(sha256(msg), 0, "0")), alBigInt("115792089210356248762697446949407573529996955224135760342422259061068512044369"))),
-			32,
-			nil,
-		)
-		one := bytesU64(72340172838076673)
-		v0 := alCat(one, one, one, one)
-		k1 := hmacSha256(zeroBytes(32), alCat(v0, bytesByte(0), privateKey, h1))
-		v1 := hmacSha256(k1, v0)
-		k2 := hmacSha256(k1, alCat(v1, bytesByte(1), privateKey, h1))
-		return ecdsaRfc6979Loop(privateKey, h1, k2, hmacSha256(k2, v1), 64)
+	_ = x509c.p256Sign(privateKey, msg)
+	if false {
+		return derSeq(alCat(derUint32Bytes(alHead(rs), 0), derUint32Bytes(alTail(rs), 0)))
 	}
+	if false {
+		return nil
+	}
+	panic("non-exhaustive")
 }
 
 // Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.

@@ -369,7 +369,9 @@
     (check "X25519MLKEM768-only server and client negotiate"
       (probe lfd port leaf "x25519mlkem768" "good.example" (map 'ca-pem root 'groups "x25519mlkem768")))
     (check "X25519-only client cannot reach an X25519MLKEM768-only server"
-      (not (probe lfd port leaf "x25519mlkem768" "good.example" (map 'ca-pem root))))
+      (not (probe lfd port leaf "x25519mlkem768" "good.example" (map 'ca-pem root 'groups "x25519"))))
+    (check "default client (X25519MLKEM768 + X25519 shares) negotiates with an X25519MLKEM768-only server"
+      (probe lfd port leaf "x25519mlkem768" "good.example" (map 'ca-pem root)))
     (check "hybrid-preferring client falls back to an X25519-only server"
       (probe lfd port leaf "x25519" "good.example" (map 'ca-pem root 'groups "x25519mlkem768,x25519")))
     (check "client X25519MLKEM768 against openssl s_server -groups X25519MLKEM768" (s-server-probe dir "x25519mlkem768"))

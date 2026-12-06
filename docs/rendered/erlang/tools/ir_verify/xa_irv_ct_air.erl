@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_write_loop/5, xct_rg_write_all/4, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_vn/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/3, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_eval_inst/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_edge_facts/3, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_write_loop/5, xct_rg_write_all/4, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_vn/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/3, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_edge_facts/3, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -953,7 +953,7 @@ xct_rt_kind(Name) ->
                                 (Name =:= "rt_fbip_strbuf_push_u16") orelse
                                 (Name =:= "rt_fbip_strbuf_push_byte")) of
                                 true -> "sbpush";
-                                false -> case (Name =:= "rt_b_strbuf_to_str") of
+                                false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
                                     true -> "sbstr";
                                     false -> case ((Name =:= "rt_w1d_vec_writable") orelse
                                         (Name =:= "rt_w1d_strbuf_writable") orelse
@@ -964,6 +964,7 @@ xct_rt_kind(Name) ->
                                             false -> case ((Name =:= "rt_prim_oob") orelse
                                                 (Name =:= "rt_b_error") orelse
                                                 (Name =:= "rt_sb_stack_err") orelse
+                                                (Name =:= "rt_div_zero") orelse
                                                 al_truthy(xav_str_starts_with_p(Name, "rt_err_"))) of
                                                 true -> "abort";
                                                 false -> nil
@@ -1077,7 +1078,17 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
                     false -> C1_3 = xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where),
                     {values, Ms, Mfx} = xct_rg_read_loop(C1_3, xct_base_ids(A0), 8, nil, true),
                     {values, Cs, Cfx} = xct_rg_read_loop(C1_3, xct_base_ids(A0), 24, nil, true),
-                    {values, xct_rg_put(C1_3, Site, Ms, Cs, nil, "str"), xct_ptr_av(Site, "str")}
+                    {values, xct_rg_put(
+    case al_truthy(Ms) of
+        true -> xct_viol(C1_3, (Where ++ ": secret buffer length passed to " ++ Name ++ " (length-dependent copy)"));
+        false -> C1_3
+    end,
+    Site,
+    Ms,
+    Cs,
+    nil,
+    "str"
+), xct_ptr_av(Site, "str")}
                 end
             end
         end
@@ -2002,6 +2013,8 @@ xct_float_op_p(Op) ->
         (Op =:= "l.fsqrt") orelse
         (Op =:= "l.fma") orelse
         (Op =:= "l.fmsub") orelse
+        (Op =:= "l.fmin") orelse
+        (Op =:= "l.fmax") orelse
         (Op =:= "l.fcmp") orelse
         (Op =:= "l.cvt.i64.f64") orelse
         (Op =:= "l.cvt.f64.i64") orelse
@@ -2130,13 +2143,44 @@ xct_eval_inst(C, Ins) ->
         end
     end.
 
-%% Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+%% True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+% -spec xct_fix_mul_no_ovf_p(any(), any()) -> boolean().
+xct_fix_mul_no_ovf_p(A, B) ->
+    case al_truthy(xct_fx(A)) of
+        true ->
+            case al_truthy(xct_known_p(B)) of
+                true ->
+                    ((xct_ko(B) >= 0) andalso (xct_ko(B) =< 8));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+%% (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 % -spec xct_eval_multi(xai_cfg_map(), string(), list(), list()) -> any().
 xct_eval_multi(C, Op, Dsts, Args) ->
     Avs = xct_opnds(C, Args),
-    case al_truthy(xct_all_p(Avs)) of
-        true -> xct_def_dsts(C, Dsts, xct_data(Avs));
-        false -> C
+    case (not al_truthy(xct_all_p(Avs))) of
+        true -> C;
+        false -> case ((Op =:= "l.mul.ovf") andalso
+            (xav_list_len(Dsts) =:= 2) andalso
+            (xav_list_len(Avs) =:= 2) andalso
+            (al_truthy(xct_fix_mul_no_ovf_p(al_nth(0, Avs), al_nth(1, Avs))) orelse
+                al_truthy(xct_fix_mul_no_ovf_p(al_nth(1, Avs), al_nth(0, Avs))))) of
+            true -> A = al_nth(0, Avs),
+            B = al_nth(1, Avs),
+            Prod = case (al_truthy(xct_known_p(B)) andalso (xct_ko(B) =:= 8)) of
+                true -> xct_shl_k(A, 3);
+                false -> case (al_truthy(xct_known_p(A)) andalso (xct_ko(A) =:= 8)) of
+                    true -> xct_shl_k(B, 3);
+                    false -> xct_mul(A, B)
+                end
+            end,
+            C1 = xct_def(C, al_car(al_nth(0, Dsts)), Prod),
+            xct_def(C1, al_car(al_nth(1, Dsts)), xct_const(0));
+            false -> xct_def_dsts(C, Dsts, xct_data(Avs))
+        end
     end.
 
 %% A secret store into the thread control block would make later runtime decisions secret: fail closed.
@@ -2565,9 +2609,17 @@ xct_get_parsed(C, Name) ->
             {values, al_put(C, "pfs", al_put(maps:get("pfs", C, nil), Name, Pf)), Pf}
     end.
 
-%% Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+%% Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+%% once a function has many contexts, bounding recursion: the widened values range over a finite set.
 xct_widen(V) ->
-    xct_mk(xct_s(V), (xct_kz(V) band 7), (xct_ko(V) band 7), nil, xct_fx(V), xct_rs(V), xct_so(V)).
+    P = xct_po(V),
+    xct_with_po(
+        xct_mk(xct_s(V), (xct_kz(V) band 7), (xct_ko(V) band 7), nil, xct_fx(V), xct_rs(V), xct_so(V)),
+        case (is_number(P) andalso (P >= 0) andalso (P < 8)) of
+            true -> P;
+            false -> nil
+        end
+    ).
 
 %% Serialize an argument list into a context key suffix.
 % -spec xct_ser_list(list()) -> string().

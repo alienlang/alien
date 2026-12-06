@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -309,26 +310,29 @@ function xaRtAeadProbeOnto(acc) {
   );
 }
 
-/** Expand one AES-128 round key from xmm0 -> xmm0 (clobbers xmm1, xmm2) and store to `[rsp + off]`. */
+/**
+ * Expand one AES round key into xmm `dst` from lane `shuf` of aeskeygenassist(`src`, rcon) and store it to
+ * `[rsp + off]` (clobbers xmm1, xmm2). AES-128 uses dst = src = xmm0 with lane 0xFF.
+ */
 // local
-function xaAeadAes128RkStep(acc, rcon, off) {
-  const a1 = xaAeadAeskeygen(acc, 1n, 0n, rcon);
-  const a2 = xaAsm(a1, pshufdXxi(1n, 1n, 255n), movdqaXx(2n, 0n));
+function xaAeadRkStep(acc, dst, src, rcon, shuf, off) {
+  const a1 = xaAeadAeskeygen(acc, 1n, src, rcon);
+  const a2 = xaAsm(a1, pshufdXxi(1n, 1n, shuf), movdqaXx(2n, dst));
   const a3 = xaAeadPslldq(a2, 2n, 4n);
-  const a4 = xaAsm(a3, pxorXx(0n, 2n));
+  const a4 = xaAsm(a3, pxorXx(dst, 2n));
   const a5 = xaAeadPslldq(a4, 2n, 4n);
-  const a6 = xaAsm(a5, pxorXx(0n, 2n));
+  const a6 = xaAsm(a5, pxorXx(dst, 2n));
   const a7 = xaAeadPslldq(a6, 2n, 4n);
-  return xaAsm(a7, pxorXx(0n, 2n), pxorXx(0n, 1n), movdquMx(4n, off, 0n));
+  return xaAsm(a7, pxorXx(dst, 2n), pxorXx(dst, 1n), movdquMx(4n, off, dst));
 }
 
-/** Expand all 11 AES-128 round keys from `xmm0` (key) into `[rsp + 0..175]`. */
+/** Expand AES-128 round keys 1..10 from `xmm0` (key) into `[rsp + 16..175]`. */
 // local
 function xaAeadAes128ExpandLoop(acc, rcons, off) {
   if ((rcons === null)) {
     return acc;
   } else {
-    return xaAeadAes128ExpandLoop(xaAeadAes128RkStep(acc, head(rcons), off), tail(rcons), (off + 16n));
+    return xaAeadAes128ExpandLoop(xaAeadRkStep(acc, 0n, 0n, head(rcons), 255n, off), tail(rcons), (off + 16n));
   }
 }
 
@@ -338,27 +342,57 @@ function xaAeadAes128ExpandOnto(acc) {
   return xaAeadAes128ExpandLoop(xaAsm(acc, movdquXm(0n, 7n, 0n), movdquMx(4n, 0n, 0n)), [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 27n, 54n], 16n);
 }
 
-/** Apply 10 AES-128 rounds to `xmm_blk` using round keys at `[rsp + 0..175]` (clobbers xmm15). */
+/**
+ * Expand AES-256 round-key pairs into `[rsp + off]`: even keys take SubWord(RotWord) + rcon of xmm3's last word,
+ * odd keys take SubWord of xmm0's last word (FIPS 197 section 5.2, Nk = 8).
+ */
 // local
-function xaAeadAes128Enc1Loop(acc, blk, rkOff) {
-  if ((rkOff === 160n)) {
-    return xaAeadAesenclast(xaAsm(acc, movdquXm(15n, 4n, 160n)), blk, 15n);
+function xaAeadAes256ExpandLoop(acc, rcons, off) {
+  const a1 = xaAeadRkStep(acc, 0n, 3n, head(rcons), 255n, off);
+  if ((tail(rcons) === null)) {
+    return a1;
   } else {
-    return xaAeadAes128Enc1Loop(xaAeadAesenc(xaAsm(acc, movdquXm(15n, 4n, rkOff)), blk, 15n), blk, (rkOff + 16n));
+    return xaAeadAes256ExpandLoop(xaAeadRkStep(a1, 3n, 0n, 0n, 170n, (off + 16n)), tail(rcons), (off + 32n));
   }
 }
 
-/** Encrypt 1 block in `xmm_blk` with round keys at `[rsp + 0..175]`. */
+/** Emit AES-256 key expansion from `[rdi]` (32-byte key_ptr) into `[rsp + 0..239]`. */
 // local
-function xaAeadAes128Enc1(acc, blk) {
-  return xaAeadAes128Enc1Loop(xaAsm(acc, movdquXm(15n, 4n, 0n), pxorXx(blk, 15n)), blk, 16n);
+function xaAeadAes256ExpandOnto(acc) {
+  return xaAeadAes256ExpandLoop(xaAsm(acc, movdquXm(0n, 7n, 0n), movdquXm(3n, 7n, 16n), movdquMx(4n, 0n, 0n), movdquMx(4n, 16n, 3n)), [1n, 2n, 4n, 8n, 16n, 32n, 64n], 32n);
 }
 
-/** Apply 10 AES-128 rounds in parallel to 4 blocks in `xmm0..xmm3` using `[rsp + 0..175]` (clobbers xmm15). */
+/** Emit the AES-128 (`nr` = 10) or AES-256 (`nr` = 14) key schedule from `[rdi]` into `[rsp + 0 .. 16 * nr + 15]`. */
 // local
-function xaAeadAes128Enc4Loop(acc, rkOff) {
-  if ((rkOff === 160n)) {
-    const a0 = xaAsm(acc, movdquXm(15n, 4n, 160n));
+function xaAeadExpandOnto(acc, nr) {
+  if ((nr === 14n)) {
+    return xaAeadAes256ExpandOnto(acc);
+  } else {
+    return xaAeadAes128ExpandOnto(acc);
+  }
+}
+
+/** Apply the remaining AES rounds to `xmm_blk` using round keys at `[rsp + rk-off .. last]` (clobbers xmm15). */
+// local
+function xaAeadEnc1Loop(acc, blk, rkOff, last) {
+  if ((rkOff === last)) {
+    return xaAeadAesenclast(xaAsm(acc, movdquXm(15n, 4n, last)), blk, 15n);
+  } else {
+    return xaAeadEnc1Loop(xaAeadAesenc(xaAsm(acc, movdquXm(15n, 4n, rkOff)), blk, 15n), blk, (rkOff + 16n), last);
+  }
+}
+
+/** Encrypt 1 block in `xmm_blk` with `nr` rounds using round keys at `[rsp + 0..]`. */
+// local
+function xaAeadEnc1(acc, blk, nr) {
+  return xaAeadEnc1Loop(xaAsm(acc, movdquXm(15n, 4n, 0n), pxorXx(blk, 15n)), blk, 16n, (nr * 16n));
+}
+
+/** Apply the remaining AES rounds to 4 independent blocks in `xmm0..xmm3` (4 aesenc chains in flight, clobbers xmm15). */
+// local
+function xaAeadEnc4Loop(acc, rkOff, last) {
+  if ((rkOff === last)) {
+    const a0 = xaAsm(acc, movdquXm(15n, 4n, last));
     const a1 = xaAeadAesenclast(a0, 0n, 15n);
     const a2 = xaAeadAesenclast(a1, 1n, 15n);
     const a3 = xaAeadAesenclast(a2, 2n, 15n);
@@ -369,21 +403,21 @@ function xaAeadAes128Enc4Loop(acc, rkOff) {
     const a2 = xaAeadAesenc(a1, 1n, 15n);
     const a3 = xaAeadAesenc(a2, 2n, 15n);
     const a4 = xaAeadAesenc(a3, 3n, 15n);
-    return xaAeadAes128Enc4Loop(a4, (rkOff + 16n));
+    return xaAeadEnc4Loop(a4, (rkOff + 16n), last);
   }
 }
 
-/** Encrypt 4 blocks in `xmm0..xmm3` with round keys at `[rsp + 0..175]`. */
+/** Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds using round keys at `[rsp + 0..]`. */
 // local
-function xaAeadAes128Enc4(acc) {
-  return xaAeadAes128Enc4Loop(xaAsm(
+function xaAeadEnc4(acc, nr) {
+  return xaAeadEnc4Loop(xaAsm(
     acc,
     movdquXm(15n, 4n, 0n),
     pxorXx(0n, 15n),
     pxorXx(1n, 15n),
     pxorXx(2n, 15n),
     pxorXx(3n, 15n)
-  ), 16n);
+  ), 16n, (nr * 16n));
 }
 
 /** Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}. */
@@ -392,8 +426,33 @@ function xaRtAeadEcbOnto(acc) {
   const a0 = xaAsm(acc, label("rt_aead_aes128_ecb_hw"), subRi(4n, 184n), movRr(8n, 7n), movRm(7n, 8n, 0n));
   const a1 = xaAeadAes128ExpandOnto(a0);
   const a2 = xaAsm(a1, movRm(6n, 8n, 8n), movdquXm(3n, 6n, 0n));
-  const a3 = xaAeadAes128Enc1(a2, 3n);
+  const a3 = xaAeadEnc1(a2, 3n, 10n);
   return xaAsm(a3, movRm(2n, 8n, 16n), movdquMx(2n, 0n, 3n), addRi(4n, 184n), xorRr(0n, 0n), ret());
+}
+
+/**
+ * Reduce the 256-bit product [xmm13 : xmm12] modulo the reflected GCM polynomial (xmm7) into xmm10
+ * with two PCLMULQDQ folds (clobbers xmm12, xmm14).
+ */
+// local
+function xaAeadGhashReduce(acc) {
+  const a8 = xaAsm(acc, movdqaXx(14n, 12n));
+  const a9 = xaAeadPclmul(a8, 14n, 7n, 0n);
+  const a10 = xaAsm(a9, pshufdXxi(12n, 12n, 78n), pxorXx(12n, 14n), movdqaXx(14n, 12n));
+  const a11 = xaAeadPclmul(a10, 14n, 7n, 0n);
+  return xaAsm(a11, pshufdXxi(12n, 12n, 78n), pxorXx(12n, 14n), movdqaXx(10n, 13n), pxorXx(10n, 12n));
+}
+
+/**
+ * Fold the accumulated Karatsuba middle (xmm14, before the lo/hi correction) into [xmm13 : xmm12], then reduce
+ * into xmm10 (clobbers xmm12..xmm15). Reduction is linear, so 4 accumulated products need only one fold.
+ */
+// local
+function xaAeadGhashFold(acc) {
+  const a4 = xaAsm(acc, pxorXx(14n, 12n), pxorXx(14n, 13n), movdqaXx(15n, 14n));
+  const a5 = xaAeadPslldq(a4, 15n, 8n);
+  const a6 = xaAeadPsrldq(a5, 14n, 8n);
+  return xaAeadGhashReduce(xaAsm(a6, pxorXx(12n, 15n), pxorXx(13n, 14n)));
 }
 
 /**
@@ -406,20 +465,12 @@ function xaAeadGhashMul(acc) {
   const a1 = xaAeadPclmul(a0, 12n, 8n, 0n);
   const a2 = xaAeadPclmul(a1, 13n, 8n, 17n);
   const a3 = xaAeadPclmul(a2, 14n, 9n, 0n);
-  const a4 = xaAsm(a3, pxorXx(14n, 12n), pxorXx(14n, 13n), movdqaXx(15n, 14n));
-  const a5 = xaAeadPslldq(a4, 15n, 8n);
-  const a6 = xaAeadPsrldq(a5, 14n, 8n);
-  const a7 = xaAsm(a6, pxorXx(12n, 15n), pxorXx(13n, 14n));
-  const a8 = xaAsm(a7, movdqaXx(14n, 12n));
-  const a9 = xaAeadPclmul(a8, 14n, 7n, 0n);
-  const a10 = xaAsm(a9, pshufdXxi(12n, 12n, 78n), pxorXx(12n, 14n), movdqaXx(14n, 12n));
-  const a11 = xaAeadPclmul(a10, 14n, 7n, 0n);
-  return xaAsm(a11, pshufdXxi(12n, 12n, 78n), pxorXx(12n, 14n), movdqaXx(10n, 13n), pxorXx(10n, 12n));
+  return xaAeadGhashFold(a3);
 }
 
 /**
  * Emit `H1 = (H_ref << 1) mod P_r` from `xmm8 = H_ref`, and `xmm9 = pshufd(H1, 0x4E) ^ H1`.
- * Clobbers xmm12, xmm13, xmm14.
+ * Clobbers xmm12, xmm13, xmm14 and the `[rsp + 256]` scratch.
  */
 // local
 function xaAeadGhashInitH(acc) {
@@ -430,9 +481,30 @@ function xaAeadGhashInitH(acc) {
   const a4 = xaAeadPsrlq(a3, 14n, 63n);
   const a5 = xaAeadPslldq(a4, 14n, 8n);
   const a6 = xaAeadPor(a5, 13n, 14n);
-  const a7 = xaAeadLoadXmm128(a6, 14n, 0n, 192n, [1n, 0n, 0n, 3254779904n]);
+  const a7 = xaAeadLoadXmm128(a6, 14n, 0n, 256n, [1n, 0n, 0n, 3254779904n]);
   const a8 = xaAeadPand(a7, 12n, 14n);
   return xaAsm(a8, movdqaXx(8n, 13n), pxorXx(8n, 12n), pshufdXxi(9n, 8n, 78n), pxorXx(9n, 8n));
+}
+
+/** Store xmm10 as H^k' at `[rsp + hoff]` and its Karatsuba middle at `[rsp + hoff + 64]` (clobbers xmm12). */
+// local
+function xaAeadStoreHpow(acc, hoff) {
+  return xaAsm(
+    acc,
+    movdquMx(4n, hoff, 10n),
+    pshufdXxi(12n, 10n, 78n),
+    pxorXx(12n, 10n),
+    movdquMx(4n, (hoff + 64n), 12n)
+  );
+}
+
+/** Precompute H^1'..H^4' (H^(k+1)' = GHASH_mul(H^k', H)) and their Karatsuba middles into `[rsp + 320..447]`. */
+// local
+function xaAeadGcmHpowersOnto(acc) {
+  const a0 = xaAsm(acc, movdquMx(4n, 320n, 8n), movdquMx(4n, 384n, 9n), movdqaXx(10n, 8n));
+  const a1 = xaAeadStoreHpow(xaAeadGhashMul(a0), 336n);
+  const a2 = xaAeadStoreHpow(xaAeadGhashMul(a1), 352n);
+  return xaAeadStoreHpow(xaAeadGhashMul(a2), 368n);
 }
 
 /** Emit GHASH feed of a single 16-byte big-endian block in `xmm_blk` into `xmm10` (clobbers xmm_blk, xmm12..15). */
@@ -441,40 +513,71 @@ function xaAeadGhashBlock(acc, blk) {
   return xaAeadGhashMul(xaAsm(acc, pshufbXx(blk, 6n), pxorXx(10n, blk)));
 }
 
-/** Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+192..207]`, load to `xmm0`, and GHASH. */
+/**
+ * Accumulate the Karatsuba partial products of byte-swapped `xmm_blk` times H^k' (`[rsp + hoff]`, middle at
+ * `[rsp + moff]`) into lo/hi/mid xmm12/xmm13/xmm14; `first` initializes them (clobbers xmm_blk, xmm4, xmm5, xmm15).
+ */
+// local
+function xaAeadGhashAcc(acc, blk, hoff, moff, first) {
+  const a0 = xaAsm(acc, movdquXm(15n, 4n, hoff), movdqaXx(4n, blk), movdqaXx(5n, blk));
+  const a1 = xaAeadPclmul(xaAeadPclmul(a0, 4n, 15n, 0n), 5n, 15n, 17n);
+  const a2 = xaAsm(a1, pshufdXxi(15n, blk, 78n), pxorXx(15n, blk), movdquXm(blk, 4n, moff));
+  const a3 = xaAeadPclmul(a2, 15n, blk, 0n);
+  if (al_truthy(first)) {
+    return xaAsm(a3, movdqaXx(12n, 4n), movdqaXx(13n, 5n), movdqaXx(14n, 15n));
+  } else {
+    return xaAsm(a3, pxorXx(12n, 4n), pxorXx(13n, 5n), pxorXx(14n, 15n));
+  }
+}
+
+/**
+ * Emit aggregated 4-block GHASH of big-endian blocks in `xmm0..xmm3`:
+ * X = (X ^ C0) * H^4 ^ C1 * H^3 ^ C2 * H^2 ^ C3 * H with a single reduction (clobbers xmm0..xmm5, xmm12..xmm15).
+ */
+// local
+function xaAeadGhash4(acc) {
+  const a0 = xaAsm(acc, pshufbXx(0n, 6n), pshufbXx(1n, 6n), pshufbXx(2n, 6n), pshufbXx(3n, 6n), pxorXx(0n, 10n));
+  const a1 = xaAeadGhashAcc(a0, 0n, 368n, 432n, true);
+  const a2 = xaAeadGhashAcc(a1, 1n, 352n, 416n, null);
+  const a3 = xaAeadGhashAcc(a2, 2n, 336n, 400n, null);
+  const a4 = xaAeadGhashAcc(a3, 3n, 320n, 384n, null);
+  return xaAeadGhashFold(a4);
+}
+
+/** Emit a zero-padded partial-block copy (rsi=src, rcx=rem in 1..15) into `[rsp+256..271]`, load to `xmm0`, and GHASH. */
 // local
 function xaAeadGhashPartial(acc, lblPfx) {
   return xaAeadGhashBlock(xaAsm(
     acc,
     pxorXx(0n, 0n),
-    movdquMx(4n, 192n, 0n),
+    movdquMx(4n, 256n, 0n),
     xorRr(2n, 2n),
     label((lblPfx + "_cp")),
     movzxRm8(0n, 6n, 0n),
     movRr(10n, 4n),
-    addRi(10n, 192n),
+    addRi(10n, 256n),
     addRr(10n, 2n),
     movMr8(10n, 0n, 0n),
     addRi(6n, 1n),
     addRi(2n, 1n),
     cmpRr(2n, 1n),
     jcc("b", (lblPfx + "_cp")),
-    movdquXm(0n, 4n, 192n)
+    movdquXm(0n, 4n, 256n)
   ), 0n);
 }
 
 /**
- * Emit the 4-block AES-CTR + GHASH bulk loop for `rt_aead_aes128_gcm_hw`.
+ * Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
  * On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
  */
 // local
-function xaAeadGcmBulk4Onto(acc) {
+function xaAeadGcmBulk4Onto(acc, nr, p) {
   const a0 = xaAsm(
     acc,
-    label(".Lgcm_bulk4"),
+    label((p + "_bulk4")),
     cmpRi(1n, 64n),
-    jcc("b", ".Lgcm_bulk1"),
-    movdquXm(12n, 4n, 232n),
+    jcc("b", (p + "_bulk1")),
+    movdquXm(12n, 4n, 304n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n),
@@ -488,7 +591,7 @@ function xaAeadGcmBulk4Onto(acc) {
     movdqaXx(3n, 11n),
     pshufbXx(3n, 6n)
   );
-  const a1 = xaAeadAes128Enc4(a0);
+  const a1 = xaAeadEnc4(a0, nr);
   const a2 = xaAsm(
     a1,
     movdquXm(4n, 6n, 0n),
@@ -504,157 +607,172 @@ function xaAeadGcmBulk4Onto(acc) {
     movdquMx(2n, 32n, 2n),
     movdquMx(2n, 48n, 3n),
     cmpRi(9n, 0n),
-    jcc("ne", ".Lgcm_bulk4_next")
+    jcc("ne", (p + "_bulk4_next"))
   );
-  const a3 = xaAeadGhashBlock(a2, 0n);
-  const a4 = xaAeadGhashBlock(a3, 1n);
-  const a5 = xaAeadGhashBlock(a4, 2n);
-  const a6 = xaAeadGhashBlock(a5, 3n);
+  const a3 = xaAeadGhash4(a2);
   return xaAsm(
-    a6,
-    label(".Lgcm_bulk4_next"),
+    a3,
+    label((p + "_bulk4_next")),
     addRi(6n, 64n),
     addRi(2n, 64n),
     subRi(1n, 64n),
-    jmp(".Lgcm_bulk4")
+    jmp((p + "_bulk4"))
   );
 }
 
-/** Emit the 1-block + partial-tail AES-CTR + GHASH epilogue for `rt_aead_aes128_gcm_hw`. */
+/** Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p`. */
 // local
-function xaAeadGcmTailOnto(acc) {
+function xaAeadGcmTailOnto(acc, nr, p) {
   const a0 = xaAsm(
     acc,
-    label(".Lgcm_bulk1"),
+    label((p + "_bulk1")),
     cmpRi(1n, 16n),
-    jcc("b", ".Lgcm_rem"),
-    movdquXm(12n, 4n, 232n),
+    jcc("b", (p + "_rem")),
+    movdquXm(12n, 4n, 304n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n)
   );
-  const a1 = xaAeadAes128Enc1(a0, 0n);
+  const a1 = xaAeadEnc1(a0, 0n, nr);
   const a2 = xaAsm(
     a1,
     movdquXm(4n, 6n, 0n),
     pxorXx(0n, 4n),
     movdquMx(2n, 0n, 0n),
     cmpRi(9n, 0n),
-    jcc("ne", ".Lgcm_bulk1_next")
+    jcc("ne", (p + "_bulk1_next"))
   );
   const a3 = xaAeadGhashBlock(a2, 0n);
   const a4 = xaAsm(
     a3,
-    label(".Lgcm_bulk1_next"),
+    label((p + "_bulk1_next")),
     addRi(6n, 16n),
     addRi(2n, 16n),
     subRi(1n, 16n),
-    jmp(".Lgcm_bulk1"),
-    label(".Lgcm_rem"),
+    jmp((p + "_bulk1")),
+    label((p + "_rem")),
     cmpRi(1n, 0n),
-    jcc("e", ".Lgcm_payload_done"),
-    movdquXm(12n, 4n, 232n),
+    jcc("e", (p + "_payload_done")),
+    movdquXm(12n, 4n, 304n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
     pshufbXx(0n, 6n)
   );
-  const a5 = xaAeadAes128Enc1(a4, 0n);
+  const a5 = xaAeadEnc1(a4, 0n, nr);
   const a6 = xaAsm(
     a5,
-    movdquMx(4n, 192n, 0n),
+    movdquMx(4n, 256n, 0n),
     pxorXx(1n, 1n),
-    movdquMx(4n, 216n, 1n),
+    movdquMx(4n, 288n, 1n),
     xorRr(10n, 10n),
-    label(".Lgcm_rem_lp"),
+    label((p + "_rem_lp")),
     movzxRm8(0n, 6n, 0n),
     movRr(11n, 4n),
-    addRi(11n, 192n),
+    addRi(11n, 256n),
     addRr(11n, 10n),
     movzxRm8(8n, 11n, 0n),
     xorRr(8n, 0n),
     movMr8(2n, 0n, 8n),
     cmpRi(9n, 0n),
-    jcc("ne", ".Lgcm_rem_next"),
+    jcc("ne", (p + "_rem_next")),
     movRr(11n, 4n),
-    addRi(11n, 216n),
+    addRi(11n, 288n),
     addRr(11n, 10n),
     movMr8(11n, 0n, 8n),
-    label(".Lgcm_rem_next"),
+    label((p + "_rem_next")),
     addRi(6n, 1n),
     addRi(2n, 1n),
     addRi(10n, 1n),
     cmpRr(10n, 1n),
-    jcc("b", ".Lgcm_rem_lp"),
+    jcc("b", (p + "_rem_lp")),
     cmpRi(9n, 0n),
-    jcc("ne", ".Lgcm_success"),
-    movdquXm(0n, 4n, 216n)
+    jcc("ne", (p + "_success")),
+    movdquXm(0n, 4n, 288n)
   );
   return xaAeadGhashBlock(a6, 0n);
 }
 
-/** Hash the ciphertext before entering the AES-CTR loop on open. Seal jumps straight to CTR. */
+/**
+ * Hash the ciphertext (4-block aggregated, then 1-block and partial) before entering the AES-CTR loop on open.
+ * Seal jumps straight to CTR.
+ */
 // local
-function xaAeadGcmAuthOnto(acc) {
+function xaAeadGcmAuthOnto(acc, p) {
   const a0 = xaAsm(
     acc,
     movRm(9n, 8n, 64n),
     cmpRi(9n, 0n),
-    jcc("e", ".Lgcm_ctr_setup"),
+    jcc("e", (p + "_ctr_setup")),
     movRm(6n, 8n, 32n),
     movRm(1n, 8n, 40n),
-    label(".Lgcm_auth_lp"),
-    cmpRi(1n, 16n),
-    jcc("b", ".Lgcm_auth_rem"),
-    movdquXm(0n, 6n, 0n)
+    label((p + "_auth4")),
+    cmpRi(1n, 64n),
+    jcc("b", (p + "_auth_lp")),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 6n, 16n),
+    movdquXm(2n, 6n, 32n),
+    movdquXm(3n, 6n, 48n)
   );
-  const a1 = xaAeadGhashBlock(a0, 0n);
+  const a1 = xaAeadGhash4(a0);
   const a2 = xaAsm(
     a1,
+    addRi(6n, 64n),
+    subRi(1n, 64n),
+    jmp((p + "_auth4")),
+    label((p + "_auth_lp")),
+    cmpRi(1n, 16n),
+    jcc("b", (p + "_auth_rem")),
+    movdquXm(0n, 6n, 0n)
+  );
+  const a3 = xaAeadGhashBlock(a2, 0n);
+  const a4 = xaAsm(
+    a3,
     addRi(6n, 16n),
     subRi(1n, 16n),
-    jmp(".Lgcm_auth_lp"),
-    label(".Lgcm_auth_rem"),
+    jmp((p + "_auth_lp")),
+    label((p + "_auth_rem")),
     cmpRi(1n, 0n),
-    jcc("e", ".Lgcm_lenblk")
+    jcc("e", (p + "_lenblk"))
   );
-  return xaAsm(xaAeadGhashPartial(a2, ".Lgcm_auth"), jmp(".Lgcm_lenblk"));
+  return xaAsm(xaAeadGhashPartial(a4, (p + "_auth")), jmp((p + "_lenblk")));
 }
 
-/** Emit AES-NI/PCLMULQDQ GCM. Seal writes the tag; open verifies it before CTR. Return 1 on success. */
+/**
+ * Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+ * Leaves r8 = ctx.
+ */
 // local
-function xaRtAeadGcmOnto(acc) {
-  const a0 = xaAsm(acc, label("rt_aead_aes128_gcm_hw"), subRi(4n, 248n), movMr(4n, 208n, 7n), movRm(7n, 7n, 0n));
-  const a1 = xaAeadAes128ExpandOnto(a0);
-  const a1b = xaAeadStoreU32s(a1, 0n, 232n, [1n, 0n, 0n, 0n]);
-  const a1c = xaAeadLoadXmm128(a1b, 6n, 0n, 192n, [202182159n, 134810123n, 67438087n, 66051n]);
-  const a1d = xaAeadLoadXmm128(a1c, 7n, 0n, 192n, [0n, 3254779904n, 0n, 0n]);
-  const a2 = xaAsm(a1d, pxorXx(8n, 8n));
-  const a3 = xaAeadAes128Enc1(a2, 8n);
-  const a4 = xaAeadGhashInitH(xaAsm(a3, pshufbXx(8n, 6n)));
+function xaAeadGcmSetupOnto(acc, nr, p) {
+  const a1 = xaAeadExpandOnto(acc, nr);
+  const a1b = xaAeadStoreU32s(a1, 0n, 304n, [1n, 0n, 0n, 0n]);
+  const a1c = xaAeadLoadXmm128(a1b, 6n, 0n, 256n, [202182159n, 134810123n, 67438087n, 66051n]);
+  const a1d = xaAeadLoadXmm128(a1c, 7n, 0n, 256n, [0n, 3254779904n, 0n, 0n]);
+  const a3 = xaAeadEnc1(xaAsm(a1d, pxorXx(8n, 8n)), 8n, nr);
+  const a4 = xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8n, 6n))));
   const a5 = xaAsm(
     a4,
-    movRm(8n, 4n, 208n),
+    movRm(8n, 4n, 272n),
     movRm(6n, 8n, 8n),
     movRm(0n, 6n, 0n),
-    movMr(4n, 192n, 0n),
+    movMr(4n, 256n, 0n),
     movRm32(0n, 6n, 8n),
-    movMr32(4n, 200n, 0n),
+    movMr32(4n, 264n, 0n),
     movRi(0n, 16777216n),
-    movMr32(4n, 204n, 0n),
-    movdquXm(11n, 4n, 192n),
+    movMr32(4n, 268n, 0n),
+    movdquXm(11n, 4n, 256n),
     movdqaXx(0n, 11n)
   );
-  const a6 = xaAeadAes128Enc1(a5, 0n);
+  const a6 = xaAeadEnc1(a5, 0n, nr);
   const a7 = xaAsm(
     a6,
-    movdquMx(4n, 176n, 0n),
+    movdquMx(4n, 240n, 0n),
     pshufbXx(11n, 6n),
     pxorXx(10n, 10n),
     movRm(6n, 8n, 16n),
     movRm(1n, 8n, 24n),
-    label(".Lgcm_aad_lp"),
+    label((p + "_aad_lp")),
     cmpRi(1n, 16n),
-    jcc("b", ".Lgcm_aad_rem"),
+    jcc("b", (p + "_aad_rem")),
     movdquXm(0n, 6n, 0n)
   );
   const a8 = xaAeadGhashBlock(a7, 0n);
@@ -662,66 +780,86 @@ function xaRtAeadGcmOnto(acc) {
     a8,
     addRi(6n, 16n),
     subRi(1n, 16n),
-    jmp(".Lgcm_aad_lp"),
-    label(".Lgcm_aad_rem"),
+    jmp((p + "_aad_lp")),
+    label((p + "_aad_rem")),
     cmpRi(1n, 0n),
-    jcc("e", ".Lgcm_aad_done")
+    jcc("e", (p + "_aad_done"))
   );
-  const a10 = xaAeadGhashPartial(a9, ".Lgcm_aad");
-  const auth = xaAeadGcmAuthOnto(xaAsm(a10, label(".Lgcm_aad_done"), movRm(8n, 4n, 208n)));
+  return xaAsm(xaAeadGhashPartial(a9, (p + "_aad")), label((p + "_aad_done")), movRm(8n, 4n, 272n));
+}
+
+/**
+ * Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. Seal writes the tag; open
+ * verifies it before CTR. Return 1 on success, 0 on tag mismatch.
+ */
+// local
+function xaRtAeadGcmOnto(acc, nr, name, p) {
+  const a0 = xaAsm(acc, label(name), subRi(4n, 448n), movMr(4n, 272n, 7n), movRm(7n, 7n, 0n));
+  const auth = xaAeadGcmAuthOnto(xaAeadGcmSetupOnto(a0, nr, p), p);
   const a11 = xaAsm(
     auth,
-    label(".Lgcm_ctr_setup"),
-    movRm(8n, 4n, 208n),
+    label((p + "_ctr_setup")),
+    movRm(8n, 4n, 272n),
     movRm(6n, 8n, 32n),
     movRm(1n, 8n, 40n),
     movRm(2n, 8n, 48n),
     movRm(9n, 8n, 64n)
   );
-  const a12 = xaAeadGcmBulk4Onto(a11);
-  const a13 = xaAeadGcmTailOnto(a12);
+  const a13 = xaAeadGcmTailOnto(xaAeadGcmBulk4Onto(a11, nr, p), nr, p);
   const a14 = xaAsm(
     a13,
-    label(".Lgcm_payload_done"),
+    label((p + "_payload_done")),
     cmpRi(9n, 0n),
-    jcc("ne", ".Lgcm_success"),
-    label(".Lgcm_lenblk"),
-    movRm(8n, 4n, 208n),
+    jcc("ne", (p + "_success")),
+    label((p + "_lenblk")),
+    movRm(8n, 4n, 272n),
     movRm(0n, 8n, 40n),
     shlRi(0n, 3n),
-    movMr(4n, 192n, 0n),
+    movMr(4n, 256n, 0n),
     movRm(0n, 8n, 24n),
     shlRi(0n, 3n),
-    movMr(4n, 200n, 0n),
-    movdquXm(0n, 4n, 192n),
+    movMr(4n, 264n, 0n),
+    movdquXm(0n, 4n, 256n),
     pxorXx(10n, 0n)
   );
   const a15 = xaAeadGhashMul(a14);
   return xaAsm(
     a15,
     pshufbXx(10n, 6n),
-    movdquXm(0n, 4n, 176n),
+    movdquXm(0n, 4n, 240n),
     pxorXx(10n, 0n),
     movRm(2n, 8n, 56n),
     cmpRi(9n, 0n),
-    jcc("e", ".Lgcm_store_tag"),
+    jcc("e", (p + "_store_tag")),
     movdquXm(0n, 2n, 0n),
     pxorXx(10n, 0n),
-    movdquMx(4n, 192n, 10n),
-    movRm(0n, 4n, 192n),
-    movRm(2n, 4n, 200n),
+    movdquMx(4n, 256n, 10n),
+    movRm(0n, 4n, 256n),
+    movRm(2n, 4n, 264n),
     orRr(0n, 2n),
-    jcc("e", ".Lgcm_ctr_setup"),
+    jcc("e", (p + "_ctr_setup")),
     xorRr(0n, 0n),
-    addRi(4n, 248n),
+    addRi(4n, 448n),
     ret(),
-    label(".Lgcm_store_tag"),
+    label((p + "_store_tag")),
     movdquMx(2n, 0n, 10n),
-    label(".Lgcm_success"),
+    label((p + "_success")),
     movRi(0n, 1n),
-    addRi(4n, 248n),
+    addRi(4n, 448n),
     ret()
   );
+}
+
+/** Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds). */
+// local
+function xaRtAeadGcm128Onto(acc) {
+  return xaRtAeadGcmOnto(acc, 10n, "rt_aead_aes128_gcm_hw", ".Lgcm");
+}
+
+/** Emit the AES-256-GCM leaf `rt_aead_aes256_gcm_hw` (14 rounds). */
+// local
+function xaRtAeadGcm256Onto(acc) {
+  return xaRtAeadGcmOnto(acc, 14n, "rt_aead_aes256_gcm_hw", ".Lg256");
 }
 
 /** Emit one AVX2 ChaCha20 column/diagonal quarter-round pair on (a0..d0) and (a1..d1) interleaved. */
@@ -933,8 +1071,14 @@ function xaRtAeadNeededP(rtNames) {
       (
         al_bool((!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) === null))) ||
         (
-          al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) === null))) ||
-          al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null)))
+          al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) === null))) ||
+          (
+            al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) === null))) ||
+            (
+              al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) === null))) ||
+              al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null)))
+            )
+          )
         )
       )
     )
@@ -948,8 +1092,9 @@ function xaRtAeadX64Ir() {
       const __th_1 = null;
       const __th_2 = xaRtAeadProbeOnto(__th_1);
       const __th_3 = xaRtAeadEcbOnto(__th_2);
-      const __th_4 = xaRtAeadGcmOnto(__th_3);
-      return xaRtAeadChacha20Onto(__th_4);
+      const __th_4 = xaRtAeadGcm128Onto(__th_3);
+      const __th_5 = xaRtAeadGcm256Onto(__th_4);
+      return xaRtAeadChacha20Onto(__th_5);
     })()
   );
 }

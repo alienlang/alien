@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1578,6 +1578,30 @@ pub fn xan_vc_eval_app(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st: V
     }
 }
 
+/// Map membership is an opaque boolean over already-validated map and key terms. It never reads a value slot.
+// local
+fn xan_vc_map_membership(brs: Val, acc: Vec<Val>) -> XanRespair {
+    if brs.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let br = head(brs);
+        let ids = al_at(br, 0);
+        let ks = al_at(br, 1);
+        let mk = head(ks);
+        let kk = head(tail(ks));
+        if (pairp(mk) &&
+            al_eq(head(mk), sym("map")) &&
+            pairp(tail(mk)) &&
+            (al_eq(kk, sym("str")) || al_eq(kk, sym("sym")) || al_eq(kk, sym("int"))) &&
+            (kk == head(tail(mk)))) {
+            let ar = xan_st_app(al_at(br, 2), "map-has", sym("map-has"), ids, sym("bool"));
+            xan_vc_map_membership(tail(brs), cons(vec![head(ar), sym("bool"), tail(ar)], acc))
+        } else {
+            cons(None, "map-has requires a typed map and a validated scalar key")
+        }
+    }
+}
+
 /// Evaluate bindings, values, lambdas, constructors, vector/stdlib ops and user calls, rejecting unmodeled ops.
 pub fn xan_vc_eval_app_b(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
     if (al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) {
@@ -1668,6 +1692,8 @@ pub fn xan_vc_eval_app_b(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st:
         al_eq(hd, sym("len")) ||
         al_eq(hd, sym("length"))) {
         xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_eval_vec_op(hd, ar, None))
+    } else if ((al_eq(hd, sym("has")) || al_eq(hd, sym("map-has"))) && (alen == 2)) {
+        xan_let_ok((ar(xan_vc_eval_args(args, env, st, genv)))(), xan_vc_map_membership(ar, None))
     } else if (al_eq(hd, sym("map-get-or")) ||
         al_eq(hd, sym("get-or")) ||
         al_eq(hd, sym("vec-get-or")) ||

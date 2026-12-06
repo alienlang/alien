@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 4 structs | 3 effectful]
+// [Alien pure view (ts) | 88 fns, 4 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -63,6 +63,10 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as acr_net from "./acr_net";
 
 import * as acr_tls_crypto from "./acr_tls_crypto";
+
+import * as r from "./result";
+
+import * as pqc from "./exp/x509_pqc";
 
 export namespace acr_tls_asn1 {
   // export: hostname-ip-literal, x509-endpoint-match, x509-hostname-match, pem-parse-certs, pem-load-system-ca, pem-parse-ec-key, x509-self-check, x509publickey, make-x509publickey, x509publickey-kind, x509publickey-key, x509publickey-exponent, x509certificate, x509certificate-tbs, x509certificate-sig-alg, x509certificate-signature, x509certificate-common-name, x509certificate-san-dns-names, x509certificate-san-ip-names, x509certificate-san-present, x509certificate-public-key, tls-extract-cert-ed25519-pub, x509-cert-pubkey, decimal-at, x509-now-seconds, x509-time-valid, x509pathres, make-x509pathres, x509pathres-ok, x509pathres-budget, x509-max-sig-checks, x509-issuer-eligible, x509-eku-permits, x509-without, x509-leaf-usage-ok, x509-parse-list, x509-parse-roots, x509-load-ca-argument, tls-extract-leaf-cert, tls-extract-cert-chain, x509extensions
@@ -742,6 +746,8 @@ export namespace acr_tls_asn1 {
     const key = ((oid === null) ? null : derReadTlv(der, nth(3n, alg), nth(2n, seq)));
     if (((key === null) || (!(nth(0n, key) === 4n)))) {
       return null;
+    } else if ((x509MldsaAlgLevel(der, alg) > 0n)) {
+      return parsePkcs8Mldsa(der);
     } else if ((al_truthy(derTlvOidIs(der, oid, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) &&
       (nth(3n, oid) === nth(2n, alg)))) {
       const inner = derReadTlv(der, nth(1n, key), nth(2n, key));
@@ -770,6 +776,26 @@ export namespace acr_tls_asn1 {
     }
   }
 
+  /**
+   * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+   * nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+   */
+  // local
+  function parsePkcs8Mldsa(der: string): [string, string] | null {
+    const __xar_m = pqc.mldsaPkcs8Decode(der);
+    if (false) {
+      if ((al_len(pqc.mldsaprivkeySeed(k)) === 32n)) {
+        return cons(pqc.mldsaKind(pqc.mldsaprivkeyLevel(k)), pqc.mldsaprivkeySeed(k));
+      } else {
+        return null;
+      }
+    }
+    if (false) {
+      return null;
+    }
+    return null;
+  }
+
   /** Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed. */
   // local
   function pemBlock(pem: string, label: string): string | null {
@@ -791,7 +817,8 @@ export namespace acr_tls_asn1 {
 
   /**
    * Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-   * (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+   * (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+   * (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
    */
   export function pemParseEcKey(pem: string): [string, string] | null {
     const sec1 = pemBlock(pem, "EC PRIVATE KEY");
@@ -1112,15 +1139,38 @@ export namespace acr_tls_asn1 {
     return (al_bool((nth(0n, tlv) === 6n)) && al_equal(al_sub(buf, nth(1n, tlv), nth(2n, tlv)), value));
   }
 
-  /** Map supported X.509 signature OIDs to internal names. */
+  /**
+   * ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+   * parameters, else 0.
+   */
+  // local
+  function x509MldsaAlgLevel(buf: string, alg: readonly bigint[]): bigint {
+    const v = al_sub(buf, nth(1n, alg), nth(2n, alg));
+    if ((!(al_len(v) === 11n))) {
+      return 0n;
+    } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(44n), 2n, 13n))) {
+      return 44n;
+    } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(65n), 2n, 13n))) {
+      return 65n;
+    } else if (al_equal(v, al_sub(pqc.mldsaAlgIdDer(87n), 2n, 13n))) {
+      return 87n;
+    } else {
+      return 0n;
+    }
+  }
+
+  /** Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA). */
   // local
   function x509SignatureKind(buf: string, alg: readonly bigint[]): string | null {
     const oid = derReadTlv(buf, nth(1n, alg), nth(2n, alg));
+    const lvl = x509MldsaAlgLevel(buf, alg);
     if ((oid === null)) {
       return null;
     } else {
       const v = al_sub(buf, nth(1n, oid), nth(2n, oid));
-      if (al_equal(v, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+      if ((lvl > 0n)) {
+        return pqc.mldsaKind(lvl);
+      } else if (al_equal(v, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
         return sym("ed25519");
       } else if (al_equal(v, (bytesByte(42n) + bytesByte(134n) + bytesByte(72n) + bytesByte(206n) + bytesByte(61n) + bytesByte(4n) + bytesByte(3n) + bytesByte(2n)))) {
         return sym("ecdsa-sha256");
@@ -1162,7 +1212,7 @@ export namespace acr_tls_asn1 {
     }
   }
 
-  /** Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo. */
+  /** Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo. */
   // local
   function x509ParseSpki(buf: string, spki: readonly bigint[]): X509PublicKey | null {
     const alg = derReadTlv(buf, nth(1n, spki), nth(2n, spki));
@@ -1178,11 +1228,18 @@ export namespace acr_tls_asn1 {
     } else {
       const oid = derReadTlv(buf, nth(1n, alg), nth(2n, alg));
       const key = al_sub(buf, al_wrap((nth(1n, bits) + 1n)), nth(2n, bits));
+      const lvl = x509MldsaAlgLevel(buf, alg);
       if ((oid === null)) {
         return null;
       } else {
         const ov = al_sub(buf, nth(1n, oid), nth(2n, oid));
-        if (al_equal(ov, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
+        if ((lvl > 0n)) {
+          if ((al_len(key) === pqc.mldsaPkLen(lvl))) {
+            return makeX509publickey(pqc.mldsaKind(lvl), key, 0n);
+          } else {
+            return null;
+          }
+        } else if (al_equal(ov, (bytesByte(43n) + bytesByte(101n) + bytesByte(112n)))) {
           if (((al_len(key) === 32n) && (nth(3n, oid) === nth(2n, alg)))) {
             return makeX509publickey(sym("ed25519"), key, 0n);
           } else {

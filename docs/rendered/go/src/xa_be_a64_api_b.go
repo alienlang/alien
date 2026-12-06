@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1056,7 +1056,7 @@ func xaBeA64CcswColdCalleeP(lbl any) any {
 func xaBeA64CcswReadsFlagsP(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"):
+	case alSym("bcond"), alSym("bcond-far"), alSym("cset"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ccmp-i"), alSym("fcsel-d"):
 		return true
 	default:
 		return nil
@@ -2797,8 +2797,7 @@ func xaBeA64RematSelftest() any {
 	}
 }
 
-// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
-// RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
+// Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and an optional module `sv-m`.
 func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any) any {
 	return xaBeA64CompileFnWithTgtSvNhr(
 		airLFn0,
@@ -2814,8 +2813,25 @@ func xaBeA64CompileFnWithTgtSv(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 }
 
 // `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
-// `xa-be-a64-nhr-resolve`) plus the post-RA peepholes of `src/xa_be_a64_peep.aln`.
+// `xa-be-a64-nhr-resolve`); runtime stubs tagged `a64-aead-hw` take their hand-written AESE/PMULL leaf body.
 func xaBeA64CompileFnWithTgtSvNhr(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any) any {
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw")) {
+		fname := xaAirFnName(airLFn0)
+		return xaAirOk(
+			[]any{
+				xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)),
+				cmod,
+				[]any{0, 0, 0, alSym("fast")},
+			},
+		)
+	} else {
+		return xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr)
+	}
+}
+
+// Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr`.
+// local
+func xaBeA64CompileAirFnSv(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any) any {
 	rm := xaBeA64RaRematNhr(
 		airLFn0,
 		fastRaP,

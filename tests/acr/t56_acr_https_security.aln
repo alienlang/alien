@@ -167,7 +167,7 @@
 ;; Reports producer actors and handlers send the fixture's main actor.
 (data T56Report
   (ProdReport (ok-n i64) (late bool) (late-us i64) (downs i64) (strays i64))
-  (GateReport (gate (pid sym)))
+  (GateReport (gate (pid http/TlsGateCmd)))
   (StressCount (kind sym) (n i64))
   (SpamReport (writes i64) (worst-us i64) (downs i64) (strays i64))
   (PaceReport (ok-n i64) (worst-ms i64) (downs i64) (strays i64)))
@@ -191,15 +191,15 @@
   (if (fx<= k 0) t (progn (send me 'junk) (self-junk me (fx- k 1)))))
 
 ;; Write n chunks to stream st, returning how many writes reported success.
-(def- (write-chunks v) ((st (map sym v)) (n i64) (ok i64)) -> i64 (!io !actors)
+(def- write-chunks ((st http/HttpStreamHandle) (n i64) (ok i64)) -> i64 (!io !actors)
   (if (fx<= n 0)
     ok
     (write-chunks st (fx- n 1) (if (http/acr-http-stream-chunk st "x") (fx+ ok 1) ok))))
 
 ;; Producer for /producer-*: writes 50 chunks to a stream it did not start, waits for the handler to end it (plus
 ;; settle ms), writes once more, and reports successes, the late chunk's result and latency, and its mailbox.
-(def- (run-producer v) ((st (map sym v)) (owner (pid T56Ctl)) (main (pid T56Report)) (settle i64))
-                       -> sym (!io !actors)
+(def- run-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl)) (main (pid T56Report)) (settle i64))
+                   -> sym (!io !actors)
   (let ((ok-n (write-chunks st 50 0)))
     (send owner (ProdWrote ok-n))
     (recv-match ((StreamEnded) t) ((:after 10000) nil))
@@ -213,7 +213,7 @@
       'done)))
 
 ;; Producer for /s-prod: writes 5 chunks, ends the stream itself (cross-actor end), and reports to the handler.
-(def- (end-producer v) ((st (map sym v)) (owner (pid T56Ctl))) -> sym (!io !actors)
+(def- end-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl))) -> sym (!io !actors)
   (let ((ok (write-chunks st 5 0)))
     (http/acr-http-stream-end st)
     (send owner (ProdEnded ok))
@@ -221,16 +221,18 @@
 
 ;; Spam producer for /linger-spam: watches the gate and writes 1-byte chunks back to back until it exits (or
 ;; stop-at), then reports its writes, its slowest single write and what its mailbox still holds.
-(def- (spammer v) ((st (map sym v)) (main (pid T56Report)) (stop-at i64)) -> sym (!io !actors)
-  (let (((gate (pid sym)) (get st ':tls-gate)))
-    (monitor gate)
-    (let ((r (spam-loop st gate stop-at 0 0)))
-      (send main (SpamReport (car r) (cdr r) (count-downs 0) (count-any 0)))
-      'done)))
+(def- spammer ((st http/HttpStreamHandle) (main (pid T56Report)) (stop-at i64)) -> sym (!io !actors)
+  (if (has st ':tls-gate)
+    (let ((gate (get st ':tls-gate)))
+      (monitor gate)
+      (let ((r (spam-loop st gate stop-at 0 0)))
+        (send main (SpamReport (car r) (cdr r) (count-downs 0) (count-any 0)))
+        'done))
+    'no-gate))
 
 ;; Write until the gate's down notice arrives (consuming it) or stop-at, returning (cons writes slowest-us).
-(def- (spam-loop v) ((st (map sym v)) (gate (pid sym)) (stop-at i64) (n i64) (worst i64)) -> (pair i64 i64)
-                    (!io !actors)
+(def- spam-loop ((st http/HttpStreamHandle) (gate (pid http/TlsGateCmd)) (stop-at i64) (n i64) (worst i64))
+                -> (pair i64 i64) (!io !actors)
   (if (or (fx>= (now-ms) stop-at) (recv-match ((list 'down p _) :when (equal p gate) t) ((:after 0) nil)))
     (cons n worst)
     (let* ((t0 (now-us))
@@ -239,7 +241,7 @@
       (spam-loop st gate stop-at (fx+ n 1) (if (fx> us worst) us worst)))))
 
 ;; Spawn k spammers on stream st.
-(def- (spawn-spammers v) ((st (map sym v)) (main (pid T56Report)) (stop-at i64) (k i64)) -> bool (!io !actors)
+(def- spawn-spammers ((st http/HttpStreamHandle) (main (pid T56Report)) (stop-at i64) (k i64)) -> bool (!io !actors)
   (if (fx<= k 0)
     t
     (progn
@@ -255,7 +257,7 @@
   (grow-block "Z" 65536))
 
 ;; Write k copies of chunk, returning (cons successes slowest-ms).
-(def- (pace-loop v) ((st (map sym v)) (chunk str) (k i64) (ok i64) (worst i64)) -> (pair i64 i64) (!io !actors)
+(def- pace-loop ((st http/HttpStreamHandle) (chunk str) (k i64) (ok i64) (worst i64)) -> (pair i64 i64) (!io !actors)
   (if (fx<= k 0)
     (cons ok worst)
     (let* ((t0 (now-ms))
@@ -265,7 +267,7 @@
 
 ;; Producer for /producer-pace: writes 96 chunks of 64 KiB, tells the handler how many succeeded, then reports
 ;; its slowest write and what its mailbox still holds to main.
-(def- (pace-producer v) ((st (map sym v)) (owner (pid T56Ctl)) (main (pid T56Report))) -> sym (!io !actors)
+(def- pace-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl)) (main (pid T56Report))) -> sym (!io !actors)
   (let ((r (pace-loop st (pace-chunk) 96 0 0)))
     (send owner (ProdEnded (car r)))
     (send main (PaceReport (car r) (cdr r) (count-downs 0) (count-any 0)))
@@ -273,9 +275,8 @@
 
 ;; HTTPS handler; the per-path comments name each scenario: mailbox drains then a plain reply or second stream
 ;; (HIGH-2), producer streams (MEDIUM-2), gate reports, and keep-alive streams for the concurrency phase.
-(def- (t56-handler v w) ((main (pid T56Report)) (req0 (map sym v))) -> (map sym w) (!io !actors)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path))
+(def- t56-handler ((main (pid T56Report)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let* ((path (get req ':path))
          (hdrs (map "content-type" "text/plain"))
          ((me (pid sym)) (self)))
     (cond
@@ -338,16 +339,16 @@
       ;; Report the connection's gate after a finished stream, an aborted stream, or a plain reply.
       ((equal path "/gate-report")
        (let ((st (http/acr-http-stream-start req 200 hdrs)))
-         (send main (GateReport (get st ':tls-gate)))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
          (http/acr-http-stream-chunk st "gate")
          (http/acr-http-stream-end st)))
       ((equal path "/gate-abort")
        (let ((st (http/acr-http-stream-start req 200 hdrs)))
-         (send main (GateReport (get st ':tls-gate)))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
          (recv-timeout 10)
          (http/acr-http-text 500 "STALE-NONCE-GATE-ABORT")))
       ((equal path "/gate-plain")
-       (send main (GateReport (get req ':tls-gate)))
+       (if (has req ':tls-gate) (send main (GateReport (get req ':tls-gate))) nil)
        (http/acr-http-text 200 "plain"))
       ;; Keep-alive streams for the concurrency phase (/s-prod: another actor writes and ends the stream).
       ((equal path "/s-stream")
@@ -362,7 +363,7 @@
               (_p (spawn (lambda () (end-producer st owner)) nil))
               (n (recv-match ((ProdEnded k) k) ((:after 10000) -1)))
               ;; The producer already ended the stream: return a streamed marker of our own.
-              (done (if (fx= 0 1) 'streamed (map ':streamed t ':keep-alive t))))
+              ((done http/HttpStreamDone) (map ':streamed t ':keep-alive t ':ok t)))
          (if (fx= n 5) done (http/acr-http-text 500 "s-prod-failed"))))
       ((equal path "/s-drain-end")
        (let ((s1 (http/acr-http-stream-start req 200 hdrs)))
@@ -377,7 +378,7 @@
       ((starts-with path "/linger-spam-")
        (let ((st (http/acr-http-stream-start req 200 hdrs)))
          (spawn-spammers st main (fx+ (now-ms) 2500) (int (sub path 13 (len path))))
-         (send main (GateReport (get st ':tls-gate)))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
          (http/acr-http-stream-chunk st "spam-start")
          (sleep-ms 20)
          (http/acr-http-stream-end st)))
@@ -747,7 +748,7 @@
          (cert-der (car cp))
          (seed (cdr cp))
          (pin (tls/acr-tls-cert-pubkey cert-der))
-         (srv (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (t56-handler main req))
+         (srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (t56-handler main req))
                 cert-der seed
                 (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':write-timeout-ms 4000
                      ':accept-poll-ms 50))))

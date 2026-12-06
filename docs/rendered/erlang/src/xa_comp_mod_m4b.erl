@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 15 effectful]
+% [Alien pure view (erlang) | 174 fns, 0 structs | 15 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_main_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/3, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_main_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/5, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
 
 %% Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 xa_qs_min_cells() ->
@@ -1075,19 +1075,66 @@ xa_air_m4b_inline_candidates(Names, Funs, Counts, Utbl, Acc) ->
             )
     end.
 
-%% Reuse the -O2 inliner's call-site cost estimate. Dead-definition removal separately proves there are no references.
+%% Thin inlinee screen over every definition the private screen did not pick: called at least once, non-recursive, at
+%% most 8 parameters, none unique, and a single-form body of at most 16 AST nodes (accessor-style getters and the thin
+%% wrappers a module exports over its private kernels). Maps a private name to 0 and any other name to -1; the lowered
+%% body must still fit the thin AIR budget (`xa-air-m4b-thin-fits-p`).
+% local
+xa_air_m4b_inline_thin_cands(Names, Funs, Counts, Utbl, Privs, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Name = al_car(Names),
+            Rec = xa_sb_get_val(Name, Funs),
+            Body = al_nth(3, Rec),
+            Cost = case ((not maps:is_key(Name, Acc)) andalso
+                (xa_o2_cc_get(Name, Counts) > 0) andalso
+                is_number(al_nth(1, Rec)) andalso
+                (al_nth(1, Rec) =< 8) andalso
+                (is_list(Body) andalso Body =/= []) andalso
+                al_null(al_cdr(Body)) andalso
+                al_null(al_cdr(xa_uq_utbl_get(Name, Utbl)))) of
+                true -> xa_o2_inline_ast_loop(Body, Name, Funs, 0, 0, 0);
+                false -> nil
+            end,
+            xa_air_m4b_inline_thin_cands(
+                al_cdr(Names),
+                Funs,
+                Counts,
+                Utbl,
+                Privs,
+                case (al_truthy(Cost) andalso (al_nth(1, Cost) =:= 0) andalso (al_car(Cost) =< 16)) of
+                    true ->
+                        al_put(Acc, Name, case al_truthy(xa_sb_has_p(Name, Privs)) of
+                    true -> 0;
+                    false -> -1
+                end);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Reuse the -O2 inliner's call-site cost estimate for private callees (count >= 1) and add the thin screen's entries
+%% (0 for private, -1 for exported names). Dead-definition removal separately proves there are no references.
 xa_air_m4b_inline_plan(Cmod) ->
     Locals = xa_cmod_xcmlocals(Cmod),
     Names = xa_cmod_xcmfunord(Cmod),
     Exports = xa_build_name_set(xa_cmod_xcmexports(Cmod), nil),
     Private = xa_air_m4b_inline_private(Names, Locals, Exports, nil),
-    case (Private =:= nil orelse Private =:= []) of
-        true -> #{};
-        false ->
-            Funs = xa_cmod_xcmfuns(Cmod),
-            Counts = xa_o2_cc_defuns(Names, Funs, xa_o2_cc_scan(xa_cmod_xcmtops(Cmod), "", Funs, #{})),
-            xa_air_m4b_inline_candidates(Private, Funs, Counts, xa_cmod_utbl(Cmod), #{})
-    end.
+    Funs = xa_cmod_xcmfuns(Cmod),
+    Utbl = xa_cmod_utbl(Cmod),
+    Counts = xa_o2_cc_defuns(Names, Funs, xa_o2_cc_scan(xa_cmod_xcmtops(Cmod), "", Funs, #{})),
+    xa_air_m4b_inline_thin_cands(
+        Names,
+        Funs,
+        Counts,
+        Utbl,
+        xa_build_name_set(Private, nil),
+        case (Private =:= nil orelse Private =:= []) of
+            true -> #{};
+            false -> xa_air_m4b_inline_candidates(Private, Funs, Counts, Utbl, #{})
+        end
+    ).
 
 %% Collect only private definitions which are not named in an explicit export list.
 xa_air_m4b_inline_private(Names, Locals, Exports, Acc) ->
@@ -1130,7 +1177,7 @@ xa_air_m4b_inline_safe_insts(Insts, I, N, Vt, Kinds) ->
                                 true ->
                                     case (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(Ins), Vt))) of
                                         true ->
-                                            case al_truthy(xa_air_opt_h_inline_data_ok_p(xa_air_inst_args(Ins), Kinds)) of
+                                            case al_truthy(xa_air_m4b_inline_data_ok_p(xa_air_inst_args(Ins), Kinds)) of
                                                 true ->
                                                     xa_air_m4b_inline_safe_insts(Insts, al_wrap((I + 1)), N, Vt, Kinds);
                                                 false -> nil
@@ -1143,6 +1190,22 @@ xa_air_m4b_inline_safe_insts(Insts, I, N, Vt, Kinds) ->
                     end;
                 false -> nil
             end
+    end.
+
+%% `xa-air-opt-h-inline-data-ok-p` that also admits a boxed `f64` literal (immutable shared data, as the single M4b data
+%% list makes every label module-wide), so an `f64` kernel comparing against `0.0` stays inlinable.
+% local
+xa_air_m4b_inline_data_ok_p(Args, Kinds) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> true;
+        false -> case ((xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') andalso
+            (maps:get(al_str(xa_air_v_op_arg1(al_car(Args))), Kinds, nil) =:= "f64")) of
+            true -> xa_air_m4b_inline_data_ok_p(al_cdr(Args), Kinds);
+            false -> case al_truthy(xa_air_opt_h_inline_data_ok_p([al_car(Args)], Kinds)) of
+                true -> xa_air_m4b_inline_data_ok_p(al_cdr(Args), Kinds);
+                false -> nil
+            end
+        end
     end.
 
 %% Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation.
@@ -1171,7 +1234,7 @@ xa_air_m4b_inline_returning_block(Blk, Sigs, Nrets, Rets, Used, Next) ->
                 Dsts,
                 "call",
                 Args,
-                nil,
+                xa_air_m4b_inline_call_facts(Sig, Nrets, Tret),
                 xa_air_term_src(Term),
                 case (Nrets > 1) of
                     true -> [["mv-exact", true]];
@@ -1191,6 +1254,23 @@ xa_air_m4b_inline_returning_block(Blk, Sigs, Nrets, Rets, Used, Next) ->
 ), al_cdr(Fr));
             false -> nil
         end
+    end.
+
+%% The fact a normalized single-value `val` tail call's result carries: the one its target's single return guard proves
+%% (as `xa-air-l-emit-call1` gives every direct call), so a join of an inlined chain keeps the result's `f64` kind.
+% local
+xa_air_m4b_inline_call_facts(Sig, Nrets, Tret) ->
+    Rg = case ((Nrets =:= 1) andalso (Tret =:= "val")) of
+        true -> al_nth(3, Sig);
+        false -> nil
+    end,
+    F = case ((is_list(Rg) andalso Rg =/= []) andalso al_null(al_cdr(Rg))) of
+        true -> xa_air_l_retguard_fact(al_car(Rg));
+        false -> nil
+    end,
+    case (F =:= nil orelse F =:= []) of
+        true -> nil;
+        false -> [F]
     end.
 
 %% Make collision-free AIR destinations preserving exact return types for a fixed-width tail call.
@@ -1317,6 +1397,103 @@ xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, Acc) ->
             )
     end.
 
+%% Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
+%% or a wrapper forwarding to its module's private kernel).
+% local
+xa_air_m4b_thin_fits_p(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    ((al_len(Blocks) =< 8) andalso
+        (xa_air_opt_h_inline_count_insts_blks(Blocks, 0, al_len(Blocks), 0) =< 8)).
+
+%% Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
+%% thin cap, other ones stay only when the private screen picked them (plan count >= 1). Returns `(cands . thin)`.
+% local
+xa_air_m4b_inline_thin_split(Names, Cands, Plan, Acc, Thin) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> al_cons(Acc, Thin);
+        false ->
+            Nm = al_car(Names),
+            Fn = maps:get(Nm, Cands, nil),
+            Tp = xa_air_m4b_thin_fits_p(Fn),
+            xa_air_m4b_inline_thin_split(
+                al_cdr(Names),
+                Cands,
+                Plan,
+                case (al_truthy(Tp) orelse (maps:get(Nm, Plan, nil) > 0)) of
+                    true -> al_put(Acc, Nm, Fn);
+                    false -> Acc
+                end,
+                case al_truthy(Tp) of
+                    true -> al_put(Thin, Nm, true);
+                    false -> Thin
+                end
+            )
+    end.
+
+%% The entries of map `m` whose names `keep` holds.
+% local
+xa_air_m4b_inline_sub_map(Names, M, Keep, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Names), Keep) of
+            true -> xa_air_m4b_inline_sub_map(
+                al_cdr(Names),
+                M,
+                Keep,
+                al_put(Acc, al_car(Names), maps:get(al_car(Names), M, nil))
+            );
+            false -> xa_air_m4b_inline_sub_map(al_cdr(Names), M, Keep, Acc)
+        end
+    end.
+
+%% Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
+%% while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
+%% in one pass.
+% local
+xa_air_m4b_inline_thin_chain(Names, Cands, Thin, Tcands, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_car(Names),
+            Fn = maps:get(Nm, Cands, nil),
+            Nf = case maps:is_key(Nm, Thin) of
+                true -> al_car(xa_air_m4b_inline_air_fns([Fn], Tcands, Thin, nil));
+                false -> Fn
+            end,
+            Nbs = xa_air_fn_blocks(Nf),
+            xa_air_m4b_inline_thin_chain(
+                al_cdr(Names),
+                Cands,
+                Thin,
+                Tcands,
+                al_put(Acc, Nm, case ((not (Nf =:= Fn)) andalso
+                    (al_len(Nbs) =< 12) andalso
+                    (xa_air_opt_h_inline_count_insts_blks(Nbs, 0, al_len(Nbs), 0) =< 16)) of
+                    true -> Nf;
+                    false -> Fn
+                end)
+            )
+    end.
+
+%% Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed.
+%% Returns `(cands . thin)`.
+% local
+xa_air_m4b_inline_final_cands(Cands0, Plan) ->
+    Ct = xa_air_m4b_inline_thin_split(maps:keys(Cands0), Cands0, Plan, #{}, #{}),
+    Cands = al_car(Ct),
+    Thin = al_cdr(Ct),
+    case (al_len(Thin) =:= 0) of
+        true -> Ct;
+        false ->
+            al_cons(xa_air_m4b_inline_thin_chain(
+    maps:keys(Cands),
+    Cands,
+    Thin,
+    xa_air_m4b_inline_sub_map(maps:keys(Cands), Cands, Thin, #{}),
+    #{}
+), Thin)
+    end.
+
 %% Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
 xa_air_m4b_inline_call_candidate(Ins, Caller, Candidates) ->
     Args = xa_air_inst_args(Ins),
@@ -1342,6 +1519,8 @@ xa_air_m4b_inline_call_candidate(Ins, Caller, Candidates) ->
     end.
 
 %% Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+%% `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold)`: at most 3 private and 16 thin sites per caller,
+%% and no thin site in a cold block (`cold` marks the original block being scanned), where inlining buys nothing.
 xa_air_m4b_inline_block(Ins, I, N, CurName, Params, Attrs, Term, Caller, Candidates, Acc, Ctx) ->
     case (I >= N) of
         true ->
@@ -1351,13 +1530,29 @@ xa_air_m4b_inline_block(Ins, I, N, CurName, Params, Attrs, Term, Caller, Candida
                 al_nth(1, Ctx),
                 al_nth(2, Ctx),
                 al_nth(3, Ctx),
-                al_nth(5, Ctx)
+                al_nth(5, Ctx),
+                al_nth(7, Ctx)
             ];
         false ->
             Site = al_at(Ins, I),
-            Cand = case (al_nth(5, Ctx) < 3) of
-                true -> xa_air_m4b_inline_call_candidate(Site, Caller, Candidates);
+            Cand0 = xa_air_m4b_inline_call_candidate(Site, Caller, Candidates),
+            ThinP = case al_truthy(Cand0) of
+                true ->
+                    maps:is_key(xa_air_fn_name(Cand0), al_nth(6, Ctx));
                 false -> nil
+            end,
+            Cand = case (Cand0 =:= nil orelse Cand0 =:= []) of
+                true -> nil;
+                false -> case al_truthy(ThinP) of
+                    true -> case ((al_nth(7, Ctx) < 16) andalso (not al_truthy(al_nth(8, Ctx)))) of
+                        true -> Cand0;
+                        false -> nil
+                    end;
+                    false -> case (al_nth(5, Ctx) < 3) of
+                        true -> Cand0;
+                        false -> nil
+                    end
+                end
             end,
             case (Cand =:= nil orelse Cand =:= []) of
                 true ->
@@ -1417,7 +1612,16 @@ xa_air_m4b_inline_block(Ins, I, N, CurName, Params, Attrs, Term, Caller, Candida
                         al_put(al_nth(0, Abn), al_car(Post), true),
                         al_cdr(Post),
                         Out,
-                        al_wrap((al_nth(5, Ctx) + 1))
+                        case al_truthy(ThinP) of
+                            true -> al_nth(5, Ctx);
+                            false -> al_wrap((al_nth(5, Ctx) + 1))
+                        end,
+                        al_nth(6, Ctx),
+                        case al_truthy(ThinP) of
+                            true -> al_wrap((al_nth(7, Ctx) + 1));
+                            false -> al_nth(7, Ctx)
+                        end,
+                        al_nth(8, Ctx)
                     ],
                     xa_air_m4b_inline_block(
                         Ins,
@@ -1459,7 +1663,7 @@ xa_air_m4b_inline_post_params(Dsts, Facts, Acc) ->
 xa_air_m4b_inline_blocks(Blocks, I, N, Caller, Candidates, Ctx) ->
     case (I >= N) of
         true ->
-            case (al_nth(5, Ctx) =:= 0) of
+            case ((al_nth(5, Ctx) =:= 0) andalso (al_nth(7, Ctx) =:= 0)) of
                 true -> Caller;
                 false -> xa_air_opt_rebuild_fn(Caller, xa_air_list_to_vec(lists:reverse(al_nth(4, Ctx))))
             end;
@@ -1485,12 +1689,27 @@ xa_air_m4b_inline_blocks(Blocks, I, N, Caller, Candidates, Ctx) ->
                 N,
                 Caller,
                 Candidates,
-                [al_nth(1, R), al_nth(2, R), al_nth(3, R), al_nth(4, R), al_nth(0, R), al_nth(5, R)]
+                [
+                    al_nth(1, R),
+                    al_nth(2, R),
+                    al_nth(3, R),
+                    al_nth(4, R),
+                    al_nth(0, R),
+                    al_nth(5, R),
+                    al_nth(6, Ctx),
+                    al_nth(6, R),
+                    case (al_wrap((I + 1)) < N) of
+                        true ->
+                            xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, al_wrap((I + 1)))), "cold");
+                        false -> nil
+                    end
+                ]
             )
     end.
 
-%% Rewrite callers with a small per-function expansion budget, retaining original exported definitions.
-xa_air_m4b_inline_air_fns(Fns, Candidates, Acc) ->
+%% Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+%% exported definitions.
+xa_air_m4b_inline_air_fns(Fns, Candidates, Thin, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -1503,9 +1722,377 @@ xa_air_m4b_inline_air_fns(Fns, Candidates, Acc) ->
                 Nb,
                 Fn,
                 Candidates,
-                [xa_air_fn_valtbl(Fn), 0, xa_air_opt_h_inline_seed_bnames(Blocks, 0, Nb, #{}), 0, nil, 0]
+                [
+                    xa_air_fn_valtbl(Fn),
+                    0,
+                    xa_air_opt_h_inline_seed_bnames(Blocks, 0, Nb, #{}),
+                    0,
+                    nil,
+                    0,
+                    Thin,
+                    0,
+                    case (Nb > 0) of
+                        true ->
+                            xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, 0)), "cold");
+                        false -> nil
+                    end
+                ]
             ),
-            xa_air_m4b_inline_air_fns(al_cdr(Fns), Candidates, al_cons(Nf, Acc))
+            xa_air_m4b_inline_air_fns(
+                al_cdr(Fns),
+                Candidates,
+                Thin,
+                al_cons(case (Nf =:= Fn) of
+                    true -> Fn;
+                    false -> xa_air_m4b_merge_jumps(Nf)
+                end, Acc)
+            )
+    end.
+
+%% Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
+% local
+xa_air_m4b_mj_count(Ops, Cnt) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Cnt;
+        false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'blk-ref')) of
+            true -> O = maps:get(al_nth(1, al_car(Ops)), Cnt, nil),
+            xa_air_m4b_mj_count(
+                al_cdr(Ops),
+                al_put(Cnt, al_nth(1, al_car(Ops)), case (O =:= nil orelse O =:= []) of
+                    true -> 1;
+                    false -> al_wrap((O + 1))
+                end)
+            );
+            false -> case (al_pairp(al_car(Ops)) andalso (al_car(al_car(Ops)) =:= 'sw-arm')) of
+                true -> xa_air_m4b_mj_count(al_cons(al_nth(2, al_car(Ops)), al_cdr(Ops)), Cnt);
+                false -> xa_air_m4b_mj_count(al_cdr(Ops), Cnt)
+            end
+        end
+    end.
+
+%% True when an instruction of `insts` from `i` on opens or closes a catch or arena region or names a block (`h.case`).
+% local
+xa_air_m4b_mj_region_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Op = al_str(xa_air_inst_op(al_at(Insts, I))),
+            ((Op =:= "h.catch.enter") orelse
+                (Op =:= "h.catch.exit") orelse
+                (Op =:= "h.arena.enter") orelse
+                (Op =:= "h.arena.exit") orelse
+                (Op =:= "h.case"))
+        end) of
+            true -> true;
+            false -> xa_air_m4b_mj_region_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when no instruction of `insts` from `i` on is pinned (`h.refine` or a flag-4 op): the AIR verifier keeps those
+%% in the leading prefix of their own block, justified by its entry edge.
+% local
+xa_air_m4b_mj_unpinned_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(begin
+            Op = xa_air_inst_op(al_at(Insts, I)),
+            Info = xa_air_op_info(Op),
+            ((Info =:= nil orelse Info =:= []) orelse
+                (al_str(Op) =:= "h.refine") orelse
+                (not ((xa_air_v_op_flags(Info) band 4) =:= 0)))
+        end) of
+            true -> nil;
+            false -> xa_air_m4b_mj_unpinned_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Predecessor-edge count of every block name, and whether some instruction opens a region or names a block (such a
+%% function is left alone). Returns `(cnt . region)`.
+% local
+xa_air_m4b_mj_scan(Blocks, B, Nb, Cnt, Region) ->
+    case (B >= Nb) of
+        true -> al_cons(Cnt, Region);
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_m4b_mj_scan(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> Cnt;
+                    false -> xa_air_m4b_mj_count(xa_air_term_args(Term), Cnt)
+                end,
+                case Region of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_air_m4b_mj_region_p(Insts, 0, al_len(Insts))
+                end
+            )
+    end.
+
+%% True when every fact of `pfs` (a block parameter's facts) is `equal` to one of `afs` (its argument's facts).
+% local
+xa_air_m4b_mj_facts_in_p(Pfs, Afs) ->
+    case (Pfs =:= nil orelse Pfs =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_m4b_mj_mem_p(al_car(Pfs), Afs)) of
+            true -> xa_air_m4b_mj_facts_in_p(al_cdr(Pfs), Afs);
+            false -> nil
+        end
+    end.
+
+%% True when `x` is `equal` to an element of `xs`.
+% local
+xa_air_m4b_mj_mem_p(X, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (X =:= al_car(Xs)) of
+            true -> true;
+            false -> xa_air_m4b_mj_mem_p(X, al_cdr(Xs))
+        end
+    end.
+
+%% Facts value `nm` is known to carry: its value-table facts, plus the kind an `h.check` defining it proves (the check
+%% traps otherwise), which AIR-H facts only record later.
+% local
+xa_air_m4b_mj_arg_facts(Nm, Vt, Blocks) ->
+    Ve = xa_air_v_val_entry(Nm, Vt),
+    Fs = al_nth(2, Ve),
+    Ins = case ((is_list(Ve) andalso Ve =/= []) andalso
+        (al_nth(5, Ve) =:= "h.check") andalso
+        is_number(al_nth(3, Ve)) andalso
+        is_number(al_nth(4, Ve))) of
+        true -> al_at(xa_air_blk_insts(al_at(Blocks, al_nth(3, Ve))), al_nth(4, Ve));
+        false -> nil
+    end,
+    A0 = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> al_car(xa_air_inst_args(Ins))
+    end,
+    K = case ((is_list(A0) andalso A0 =/= []) andalso (xa_air_v_op_tag(A0) =:= 'imm-kind')) of
+        true -> al_str(xa_air_v_op_arg1(A0));
+        false -> nil
+    end,
+    case (K =:= nil orelse K =:= []) of
+        true -> Fs;
+        false -> case (K =:= "fix") of
+            true -> al_cons("fix", Fs);
+            false -> al_cons(["kind", K], Fs)
+        end
+    end.
+
+%% Bind the parameters `ps` of a block being absorbed to its edge arguments `args` (resolved through the substitution
+%% built so far) in `subst`; nil when an argument is not a variable or is not known (`xa-air-m4b-mj-arg-facts`) to carry
+%% a fact its parameter carries, so no fact is ever lost.
+% local
+xa_air_m4b_mj_bind(Ps, Args, Vt, Blocks, Subst) ->
+    A = case (is_list(Args) andalso Args =/= []) of
+        true -> xa_air_opt_subst_resolve(al_car(Args), Subst, 0);
+        false -> nil
+    end,
+    case ((Ps =:= nil orelse Ps =:= []) andalso (Args =:= nil orelse Args =:= [])) of
+        true -> Subst;
+        false -> case ((Ps =:= nil orelse Ps =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+            true -> nil;
+            false -> case (not (xa_air_v_op_tag(A) =:= var)) of
+                true -> nil;
+                false -> case (not al_truthy(xa_air_m4b_mj_facts_in_p(
+                    al_nth(2, al_car(Ps)),
+                    xa_air_m4b_mj_arg_facts(xa_air_v_op_arg1(A), Vt, Blocks)
+                ))) of
+                    true -> nil;
+                    false -> xa_air_m4b_mj_bind(al_cdr(Ps), al_cdr(Args), Vt, Blocks, al_put(Subst, al_nth(0, al_car(Ps)), A))
+                end
+            end
+        end
+    end.
+
+%% Index of the block that terminator `term` of block `self` may absorb: the target of an unconditional `jump` that no
+%% other edge enters, holding no pinned instruction, and neither the entry, a handler nor a loop header; else nil.
+% local
+xa_air_m4b_mj_target(Term, Self, Entry, Blocks, Blkidx, Cnt, Absorbed) ->
+    Targs = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "jump")) of
+        true -> xa_air_term_args(Term);
+        false -> nil
+    end,
+    R = case ((is_list(Targs) andalso Targs =/= []) andalso
+        al_null(al_cdr(Targs)) andalso
+        al_pairp(al_car(Targs)) andalso
+        (al_car(al_car(Targs)) =:= 'blk-ref')) of
+        true -> al_car(Targs);
+        false -> nil
+    end,
+    Nm = case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> al_nth(1, R)
+    end,
+    Ci = case (Nm =:= nil orelse Nm =:= []) of
+        true -> nil;
+        false -> maps:get(Nm, Blkidx, nil)
+    end,
+    C = case (Ci =:= nil orelse Ci =:= []) of
+        true -> nil;
+        false -> al_at(Blocks, Ci)
+    end,
+    case ((not (C =:= nil orelse C =:= [])) andalso
+        (not (Nm =:= Self)) andalso
+        (not (Nm =:= Entry)) andalso
+        (maps:get(Nm, Cnt, nil) =:= 1) andalso
+        (not maps:is_key(Ci, Absorbed)) andalso
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(C), "handler"))) andalso
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(C), "loop-header"))) andalso
+        al_truthy(xa_air_m4b_mj_unpinned_p(xa_air_blk_insts(C), 0, al_len(xa_air_blk_insts(C))))) of
+        true -> Ci;
+        false -> nil
+    end.
+
+%% Absorb the chain of single-entry jump targets that follows block `self` (reversed instructions `insts-rev`, current
+%% terminator `term`), at most `fuel` blocks. Returns `(insts-rev term absorbed subst)`.
+% local
+xa_air_m4b_mj_chain(Self, InstsRev, Term, Blocks, Blkidx, Entry, Cnt, Vt, Absorbed, Subst, Fuel) ->
+    Ci = case (Fuel =< 0) of
+        true -> nil;
+        false -> xa_air_m4b_mj_target(Term, Self, Entry, Blocks, Blkidx, Cnt, Absorbed)
+    end,
+    C = case (Ci =:= nil orelse Ci =:= []) of
+        true -> nil;
+        false -> al_at(Blocks, Ci)
+    end,
+    S2 = case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false ->
+            xa_air_m4b_mj_bind(
+                xa_air_blk_params(C),
+                al_nth(2, al_car(xa_air_term_args(Term))),
+                Vt,
+                Blocks,
+                Subst
+            )
+    end,
+    case (S2 =:= nil orelse S2 =:= []) of
+        true -> [InstsRev, Term, Absorbed, Subst];
+        false ->
+            xa_air_m4b_mj_chain(
+                Self,
+                xa_air_opt_vec_to_rev_list(xa_air_blk_insts(C), 0, al_len(xa_air_blk_insts(C)), InstsRev),
+                xa_air_blk_term(C),
+                Blocks,
+                Blkidx,
+                Entry,
+                Cnt,
+                Vt,
+                al_put(Absorbed, Ci, true),
+                S2,
+                al_wrap((Fuel - 1))
+            )
+    end.
+
+%% Visit the blocks of `rpo` in order, each absorbing its chain (absorbed blocks are skipped; a block's only
+%% predecessor precedes it in RPO). Returns `(rewritten-map absorbed subst)`.
+% local
+xa_air_m4b_mj_loop(Rpo, Blocks, Blkidx, Entry, Cnt, Vt, Out, Absorbed, Subst) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> [Out, Absorbed, Subst];
+        false -> case maps:is_key(al_car(Rpo), Absorbed) of
+            true -> xa_air_m4b_mj_loop(al_cdr(Rpo), Blocks, Blkidx, Entry, Cnt, Vt, Out, Absorbed, Subst);
+            false -> B = al_car(Rpo),
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_air_m4b_mj_chain(
+                xa_air_blk_name(Blk),
+                xa_air_opt_vec_to_rev_list(Insts, 0, al_len(Insts), nil),
+                xa_air_blk_term(Blk),
+                Blocks,
+                Blkidx,
+                Entry,
+                Cnt,
+                Vt,
+                Absorbed,
+                Subst,
+                64
+            ),
+            xa_air_m4b_mj_loop(
+                al_cdr(Rpo),
+                Blocks,
+                Blkidx,
+                Entry,
+                Cnt,
+                Vt,
+                case (al_nth(1, R) =:= xa_air_blk_term(Blk)) of
+                    true -> Out;
+                    false ->
+                        al_put(Out, B, xa_air_mk_blk(
+                    B,
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_list_to_vec(lists:reverse(al_nth(0, R))),
+                    al_nth(1, R),
+                    xa_air_blk_attrs(Blk)
+                ))
+                end,
+                al_nth(2, R),
+                al_nth(3, R)
+            )
+        end
+    end.
+
+%% Blocks `b`..`nb`-1 with the rewritten ones of `out`, dropping the absorbed ones.
+% local
+xa_air_m4b_mj_keep(Blocks, B, Nb, Out, Absorbed, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> case maps:is_key(B, Absorbed) of
+            true -> xa_air_m4b_mj_keep(Blocks, al_wrap((B + 1)), Nb, Out, Absorbed, Acc);
+            false -> xa_air_m4b_mj_keep(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Out,
+                Absorbed,
+                al_cons(begin
+                    O = maps:get(B, Out, nil),
+                    case (O =:= nil orelse O =:= []) of
+                        true -> al_at(Blocks, B);
+                        false -> O
+                    end
+                end, Acc)
+            )
+        end
+    end.
+
+%% In a function the M4b inliner rewrote, merge every block that a single unconditional `jump` enters into the block
+%% ending in that jump, binding its parameters to the edge arguments. Inlining splits the caller around each clone; this
+%% removes the split, the clone's entry-to-body hand-off and a single-return continuation, so the f64 join analysis
+%% (`xa-air-h2l-fp-select`) sees no single-entry parameter that would keep an inlined helper's float boxed. A function
+%% with a catch, arena or `h.case` region is left unchanged.
+% local
+xa_air_m4b_merge_jumps(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    Blkidx = xa_air_fn_blkidx(Fn),
+    Sc = xa_air_m4b_mj_scan(Blocks, 0, Nb, #{}, nil),
+    R = case al_truthy(al_cdr(Sc)) of
+        true -> [nil, #{}, nil];
+        false ->
+            xa_air_m4b_mj_loop(
+                al_car(xa_air_opt_blks_rpo(Blocks, Blkidx)),
+                Blocks,
+                Blkidx,
+                xa_air_blk_name(al_at(Blocks, 0)),
+                al_car(Sc),
+                xa_air_fn_valtbl(Fn),
+                #{},
+                #{},
+                #{}
+            )
+    end,
+    case (al_len(al_nth(1, R)) =:= 0) of
+        true -> Fn;
+        false ->
+            Kept = xa_air_m4b_mj_keep(Blocks, 0, Nb, al_nth(0, R), al_nth(1, R), nil),
+            xa_air_opt_rebuild_fn(Fn, xa_air_opt_apply_subst_blks(Kept, 0, al_len(Kept), al_nth(2, R), nil))
     end.
 
 %% Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
@@ -3424,6 +4011,174 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
             )
     end.
 
+%% The candidates of `cands` the private screen picked (plan count >= 1).
+% local
+xa_air_m4b_inline_private_cands(Names, Cands, Plan, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> case (maps:get(al_car(Names), Plan, nil) > 0) of
+            true -> xa_air_m4b_inline_private_cands(
+                al_cdr(Names),
+                Cands,
+                Plan,
+                al_put(Acc, al_car(Names), maps:get(al_car(Names), Cands, nil))
+            );
+            false -> xa_air_m4b_inline_private_cands(al_cdr(Names), Cands, Plan, Acc)
+        end
+    end.
+
+%% The private names (plan entry >= 0) among `names`: only those may be dropped once nothing references them.
+% local
+xa_air_m4b_inline_shakeable(Names, Plan, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> case (maps:get(al_car(Names), Plan, nil) >= 0) of
+            true -> xa_air_m4b_inline_shakeable(al_cdr(Names), Plan, al_put(Acc, al_car(Names), true));
+            false -> xa_air_m4b_inline_shakeable(al_cdr(Names), Plan, Acc)
+        end
+    end.
+
+%% True when a block of `bs` from `i` on is a loop header.
+% local
+xa_air_m4b_blks_loop_p(Bs, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Bs, I)), "loop-header")) of
+            true -> true;
+            false -> xa_air_m4b_blks_loop_p(Bs, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
+%% an inlined site leaves behind are merged or fall through after legalization).
+% local
+xa_air_m4b_fn_insts(Fn) ->
+    Bs = xa_air_fn_blocks(Fn),
+    xa_air_opt_h_inline_count_insts_blks(Bs, 0, al_len(Bs), 0).
+
+%% Summed AIR-H instruction count of `fns`.
+% local
+xa_air_m4b_fns_insts(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false -> xa_air_m4b_fns_insts(al_cdr(Fns), al_wrap((Acc + xa_air_m4b_fn_insts(al_car(Fns)))))
+    end.
+
+%% One thin pass over `fns`: rewrite each function whose loop-carrying status equals `loops` with the thin callees `tc`,
+%% keeping a rewrite only while the summed instruction growth fits `room`. Returns `(fns room changed)`.
+% local
+xa_air_m4b_thin_pass(Fns, Tc, Thin, Loops, Room, Changed, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> [lists:reverse(Acc), Room, Changed];
+        false ->
+            Fn = al_car(Fns),
+            Bs = xa_air_fn_blocks(Fn),
+            Take = ((Room > 0) andalso (Loops =:= xa_air_m4b_blks_loop_p(Bs, 0, al_len(Bs)))),
+            Nf = case al_truthy(Take) of
+                true -> al_car(xa_air_m4b_inline_air_fns([Fn], Tc, Thin, nil));
+                false -> Fn
+            end,
+            D = case (Nf =:= Fn) of
+                true -> 0;
+                false -> al_wrap((xa_air_m4b_fn_insts(Nf) - xa_air_m4b_fn_insts(Fn)))
+            end,
+            Ok = ((not (Nf =:= Fn)) andalso (D =< Room)),
+            xa_air_m4b_thin_pass(
+                al_cdr(Fns),
+                Tc,
+                Thin,
+                Loops,
+                case al_truthy(Ok) of
+                    true -> al_wrap((Room - D));
+                    false -> Room
+                end,
+                case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Ok end,
+                al_cons(case al_truthy(Ok) of
+                    true -> Nf;
+                    false -> Fn
+                end, Acc)
+            )
+    end.
+
+%% Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
+%% summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
+%% mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
+%% rewritten functions, or nil when nothing changed.
+% local
+xa_air_m4b_inline_thin_phase(Fns, Tc, Thin, RtEst) ->
+    case (al_len(Tc) =:= 0) of
+        true -> nil;
+        false ->
+            Room = al_wrap(al_div(al_wrap((6 * al_wrap((xa_air_m4b_fns_insts(Fns, 0) + RtEst)))), 100)),
+            P1 = xa_air_m4b_thin_pass(Fns, Tc, Thin, true, Room, nil, nil),
+            P2 = xa_air_m4b_thin_pass(al_nth(0, P1), Tc, Thin, nil, al_nth(1, P1), al_nth(2, P1), nil),
+            case al_truthy(al_nth(2, P2)) of
+                true -> al_nth(0, P2);
+                false -> nil
+            end
+    end.
+
+%% Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
+%% unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
+% local
+xa_air_m4b_inline_apply(Cmod, Fns, Pc, Shk, Kinds) ->
+    Rw = case (al_len(Pc) =:= 0) of
+        true -> Fns;
+        false -> xa_air_m4b_inline_air_fns(Fns, Pc, #{}, nil)
+    end,
+    Shaken = xa_air_m4b_inline_shake_fns(Rw, Shk, xa_air_m4b_inline_live_fns(Rw, Shk, #{}), #{}, nil),
+    al_cons(xa_cmod_upd(
+    Cmod,
+    ':funord',
+    xa_air_m4b_inline_keep_ord(xa_cmod_xcmfunord(Cmod), al_cdr(Shaken), nil)
+), xa_air_opt_h_inline_m4b_fns(al_car(Shaken), Kinds)).
+
+%% Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
+%% their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
+%% private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+% local
+xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds) ->
+    Cands = al_car(Ct),
+    Thin = al_cdr(Ct),
+    RtEst = case al_truthy(xa_air_m4b_hfuncs_jit_p(Fns)) of
+        true -> 18000;
+        false -> 6000
+    end,
+    FnsT = xa_air_m4b_inline_thin_phase(
+        Fns,
+        xa_air_m4b_inline_sub_map(maps:keys(Cands), Cands, Thin, #{}),
+        Thin,
+        RtEst
+    ),
+    ThinOk = (not (FnsT =:= nil orelse FnsT =:= [])),
+    Fns1 = case al_truthy(ThinOk) of
+        true -> FnsT;
+        false -> Fns
+    end,
+    Pc = xa_air_m4b_inline_private_cands(maps:keys(Cands), Cands, Plan, #{}),
+    Tshk = case al_truthy(ThinOk) of
+        true -> xa_air_m4b_inline_shakeable(maps:keys(Thin), Plan, #{});
+        false -> #{}
+    end,
+    Shk = xa_air_m4b_inline_shakeable(maps:keys(Pc), Plan, Tshk),
+    Base = xa_air_m4b_count_fns_insts(Fns1, 0),
+    R = case (al_len(Pc) =:= 0) of
+        true -> nil;
+        false -> xa_air_m4b_inline_apply(Cmod, Fns1, Pc, Shk, Kinds)
+    end,
+    Delta = case (R =:= nil orelse R =:= []) of
+        true -> 0;
+        false -> al_wrap((xa_air_m4b_count_fns_insts(al_cdr(R), 0) - Base))
+    end,
+    case ((not (R =:= nil orelse R =:= [])) andalso
+        ((Delta =< 0) orelse ((Delta * 100) =< al_wrap((Base + RtEst))))) of
+        true -> R;
+        false -> case al_truthy(ThinOk) of
+            true -> xa_air_m4b_inline_apply(Cmod, FnsT, #{}, Tshk, Kinds);
+            false -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds))
+        end
+    end.
+
 %% Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
 %% (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
 xa_air_m4b_o2_inline_single_pass(Cmod, Plan, Chk) ->
@@ -3439,27 +4194,10 @@ xa_air_m4b_o2_inline_single_pass(Cmod, Plan, Chk) ->
     Fns = al_car(Hd),
     Data = al_cdr(Hd),
     Kinds = xa_air_opt_h_inline_build_data_kinds(Data, #{}),
-    Cands = xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, #{}),
-    Picked = case (al_len(Cands) =:= 0) of
+    Ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(Fns, Plan, Sigs, Kinds, #{}), Plan),
+    Picked = case (al_len(al_car(Ct)) =:= 0) of
         true -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds));
-        false ->
-            OrigInsts = xa_air_m4b_count_fns_insts(Fns, 0),
-            Rw = xa_air_m4b_inline_air_fns(Fns, Cands, nil),
-            Live = xa_air_m4b_inline_live_fns(Rw, Cands, #{}),
-            Shaken = xa_air_m4b_inline_shake_fns(Rw, Cands, Live, #{}, nil),
-            HfuncsInl = xa_air_opt_h_inline_m4b_fns(al_car(Shaken), Kinds),
-            InlInsts = xa_air_m4b_count_fns_insts(HfuncsInl, 0),
-            Delta = al_wrap((InlInsts - OrigInsts)),
-            RtEst = case al_truthy(xa_air_m4b_hfuncs_jit_p(Fns)) of
-                true -> 18000;
-                false -> 6000
-            end,
-            case ((Delta =< 0) orelse ((Delta * 100) =< al_wrap((OrigInsts + RtEst)))) of
-                true ->
-                    Ord = xa_air_m4b_inline_keep_ord(xa_cmod_xcmfunord(Cmod), al_cdr(Shaken), nil),
-                    al_cons(xa_cmod_upd(Cmod, ':funord', Ord), HfuncsInl);
-                false -> al_cons(Cmod, xa_air_opt_h_inline_m4b_fns(Fns, Kinds))
-            end
+        false -> xa_air_m4b_inline_phases(Cmod, Fns, Ct, Plan, Kinds)
     end,
     FinalCmod = al_car(Picked),
     FinalFns = al_cdr(Picked),

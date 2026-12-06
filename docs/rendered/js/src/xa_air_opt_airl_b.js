@@ -138,7 +138,13 @@ function xaAirOptGvnNonbarrierFastP(op) {
                 al_equal(op, "l.fdiv") ||
                 (
                   al_equal(op, "l.fsqrt") ||
-                  (al_equal(op, "l.fma") || (al_equal(op, "l.fmsub") || al_equal(op, "l.fcmp")))
+                  (
+                    al_equal(op, "l.fma") ||
+                    (
+                      al_equal(op, "l.fmsub") ||
+                      (al_equal(op, "l.fcmp") || (al_equal(op, "l.fmin") || al_equal(op, "l.fmax")))
+                    )
+                  )
                 )
               )
             )
@@ -4293,12 +4299,13 @@ function xaAirOptLKindGuardFold(fn) {
  * Public AIR-L Entry Points
  * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
  * folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
- * merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
- * motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
- * last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+ * merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
+ * (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
+ * functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
+ * FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
  */
 function xaAirOptLFn(fn0) {
-  return xaAirOptPwfFn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFnCore(fn0))));
+  return xaAirOptPwfFn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFminmaxFn(xaAirOptLFnCore(fn0)))));
 }
 
 /**

@@ -1042,16 +1042,16 @@ apply_peer_tp(C, M) ->
 % -spec client_start(qconn()) -> qconn().
 client_start(C) ->
     Hs = qconn_hs(C),
-    Ch = acr_quic_crypto:tls_build_ch(
+    Ch = acr_quic_crypto:quic_build_ch(
         qhs_random(Hs),
-        qhs_pub(Hs),
+        qhs_priv(Hs),
         quicconfig_alpn(qconn_cfg(C)),
         encode_tp(C),
         qhs_cipher_pref(Hs)
     ),
     queue_crypto(qconn_with_hs(C, qhs_with_transcript(Hs, Ch)), 0, Ch).
 
-%% Client: ServerHello -> cipher suite, X25519 secret, handshake keys.
+%% Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
 % local
 % -spec cli_on_sh(qconn(), string(), string()) -> qconn().
 cli_on_sh(C, Body, Raw) ->
@@ -1061,9 +1061,9 @@ cli_on_sh(C, Body, Raw) ->
         true -> fail(C, 306, "bad ServerHello");
         false ->
             Cipher = al_car(Sh),
-            Shared = acr_tls:x25519_scalarmult(qhs_priv(Hs), al_cdr(Sh)),
-            case (Shared =:= zeros(32)) of
-                true -> fail(C, 303, "degenerate X25519 share");
+            Shared = acr_quic_crypto:quic_cli_kex(qhs_priv(Hs), al_cdr(Sh)),
+            case (al_len(Shared) =:= 0) of
+                true -> fail(C, 303, "degenerate key share");
                 false ->
                     Tr = (qhs_transcript(Hs) ++ Raw),
                     Sec = hs_secrets(Shared, sha256(Tr)),
@@ -1177,12 +1177,12 @@ srv_on_ch(C, Body, Raw) ->
         true -> fail(C, acr_quic_crypto:tlschparsed_err(Ch), "bad ClientHello");
         false ->
             Tpm = decode_tp(acr_quic_crypto:tlschparsed_tp(Ch), 0, #{}),
-            Shared = acr_tls:x25519_scalarmult(qhs_priv(Hs), acr_quic_crypto:tlschparsed_peer_pub(Ch)),
+            Kx = acr_quic_crypto:quic_srv_kex(qhs_priv(Hs), acr_quic_crypto:tlschparsed_peer_pub(Ch)),
             case (Tpm =:= nil orelse Tpm =:= []) of
                 true -> fail(C, 8, "malformed transport parameters");
-                false -> case (Shared =:= zeros(32)) of
-                    true -> fail(C, 303, "degenerate X25519 share");
-                    false -> srv_flight(apply_peer_tp(C, Tpm), Hs, Shared, Ch, Raw)
+                false -> case (al_len(al_cdr(Kx)) =:= 0) of
+                    true -> fail(C, 303, "degenerate key share");
+                    false -> srv_flight(apply_peer_tp(C, Tpm), Hs, Kx, Ch, Raw)
                 end
             end
     end.
@@ -1190,8 +1190,8 @@ srv_on_ch(C, Body, Raw) ->
 %% Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
 %% CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
 % local
-% -spec srv_flight(qconn(), qhs(), string(), acr_quic_crypto:tlschparsed(), string()) -> qconn().
-srv_flight(C0, Hs, Shared, Ch, Raw) ->
+% -spec srv_flight(qconn(), qhs(), {string(), string()}, acr_quic_crypto:tlschparsed(), string()) -> qconn().
+srv_flight(C0, Hs, Kx, Ch, Raw) ->
     case al_truthy(conn_done(C0)) of
         true -> C0;
         false ->
@@ -1201,10 +1201,10 @@ srv_flight(C0, Hs, Shared, Ch, Raw) ->
                 qhs_random(Hs),
                 acr_quic_crypto:tlschparsed_session_id(Ch),
                 Cipher,
-                qhs_pub(Hs)
+                al_car(Kx)
             ),
             Tr1 = (Raw ++ Sh),
-            Sec = hs_secrets(Shared, sha256(Tr1)),
+            Sec = hs_secrets(al_cdr(Kx), sha256(Tr1)),
             Ee = acr_quic_crypto:tls_build_ee(acr_quic_crypto:tlschparsed_alpn(Ch), encode_tp(C0)),
             Cert = acr_quic_crypto:tls_build_cert(acr_quic_crypto:quic_ed25519_cert(quicconfig_seed(Cfg), quicconfig_pub(Cfg))),
             Tr2 = (Tr1 ++ Ee ++ Cert),
@@ -3831,7 +3831,7 @@ listen_opts(Host, Port, Cfg, CipherPref, NoMig) ->
             make_quiclistener(Pid, P, Fd)
     end.
 
-%% Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference.
+%% Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits.
 % !caps: (!io !actors !fs-ro)
 % -spec quic_listen_cipher(string(), integer(), quicconfig(), integer()) -> quiclistener() | nil.
 quic_listen_cipher(Host, Port, Cfg, CipherPref) ->
@@ -3900,7 +3900,7 @@ quic_listener_close(L) ->
     (quiclistener_pid(L) ! {qstop, self(), Tag}),
     quic_await(Tag, 60000, {qrbool, tg, ok}, ok, nil).
 
-%% Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20).
+%% Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
 % !caps: (!io !actors !fs-ro)
 % -spec quic_connect_cipher(string(), integer(), quicconfig(), integer(), integer()) -> quicconn() | nil.
 quic_connect_cipher(Host, Port, Cfg, Tmo, CipherPref) ->

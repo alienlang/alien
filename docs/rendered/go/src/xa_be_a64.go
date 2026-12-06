@@ -1404,6 +1404,8 @@ func xaBeA64InstWordG2(pcVaddr any, lbls any, op any, a1 any, a2 any, a3 any, a4
 		return xaBeA64Dproc3Word(524288000, a1, a2, a3, a4)
 	case alSym("fcmp-d"):
 		return xaBeA64Dproc2Word(509616128, 0, a1, a2)
+	case alSym("fcsel-d"):
+		return xaBeA64U32((xaBeA64Dproc2Word(509611008, a1, a2, a3) | alWrap(alShl(xaBeA64CcCode(a4), 12))))
 	case alSym("fmov-dd"):
 		return xaBeA64Dproc2Word(509624320, a1, a2, 0)
 	case alSym("fmov-dx"):
@@ -1598,6 +1600,24 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(1579689984, a1, a2, 0)
 	case alSym("v-sha256su1"):
 		return xaBeA64Dproc2Word(1577082880, a1, a2, a3)
+	case alSym("v-aese"):
+		return xaBeA64Dproc2Word(1311262720, a1, a2, 0)
+	case alSym("v-aesmc"):
+		return xaBeA64Dproc2Word(1311270912, a1, a2, 0)
+	case alSym("v-pmull"):
+		return xaBeA64Dproc2Word(249618432, a1, a2, a3)
+	case alSym("v-pmull2"):
+		return xaBeA64Dproc2Word(1323360256, a1, a2, a3)
+	case alSym("v-eor"):
+		return xaBeA64Dproc2Word(1847598080, a1, a2, a3)
+	case alSym("v-ext"):
+		return xaBeA64Dproc2Word((1845493760 | alWrap(alShl(xaBeA64ChkU(a4, 15, "ext imm4"), 11))), a1, a2, a3)
+	case alSym("v-rbit"):
+		return xaBeA64Dproc2Word(1851807744, a1, a2, 0)
+	case alSym("v-zip1-d"):
+		return xaBeA64Dproc2Word(1321220096, a1, a2, a3)
+	case alSym("v-ins-s"):
+		return xaBeA64VCopyWord(1308630016, 32, a1, a2, a3)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}

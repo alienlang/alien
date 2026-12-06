@@ -1,0 +1,517 @@
+;;; Pure triangle-mesh stiffness, Meyer mixed areas, and discrete curvatures.
+;;; The stiffness has the positive-semidefinite sign convention and natural boundary conditions.
+(module exp.ddg_laplace
+  (import result :as res)
+  (import exp.mesh_core :as mesh)
+  (import exp.sparse :as sp)
+  (import exp.sparse_core :as sc)
+  (import exp.geo_geodesic :as trig)
+  (export DdgLimits make-ddglimits ddglimits-max-vertices ddglimits-max-faces ddglimits-max-iterations
+          ddg-default-limits ddg-limits-valid?
+          DdgOperators ddgoperators-stiffness ddgoperators-mass ddgoperators-angle-defects
+          ddgoperators-boundary ddgoperators-edges ddgoperators-mean-edge
+          DdgCurvature ddgcurvature-gaussian ddgcurvature-mean ddgcurvature-mean-normal
+          ddgcurvature-kappa1 ddgcurvature-kappa2 ddgcurvature-operators
+          ddg-cotan-laplacian ddg-cotan-stiffness ddg-uniform-laplacian ddg-curvatures ddg-connected?
+          ddg-solve ddg-solve-dirichlet ddg-mass-shift ddg-fem-energy)
+
+  ;; Resource limits for mesh buffers and iterative solves. Constructors accept wide ints; operations reject them.
+  (struct DdgLimits (max-vertices int) (max-faces int) (max-iterations int))
+
+  ;; Canonical stiffness, diagonal mass, angle defects, and undirected boundary neighbors (-1 at interiors).
+  (struct DdgOperators (stiffness sp/CsrMatrix) (mass f64-vec) (angle-defects f64-vec)
+    (boundary i32-vec) (edges int) (mean-edge f64))
+
+  ;; Integrated Gaussian defect, unsigned mean magnitude, mean normal, and estimated principal curvatures.
+  (struct DdgCurvature (gaussian f64-vec) (mean f64-vec) (mean-normal f64-vec)
+    (kappa1 f64-vec) (kappa2 f64-vec) (operators DdgOperators))
+
+  ;; Lightweight local geometric quantities in a face's original corner order.
+  (struct Face (area f64) (ab2 f64) (bc2 f64) (ca2 f64) (da f64) (db f64) (dc f64))
+
+  ;; Edge mates, boundary neighbors and the number of boundary vertices of a manifold mesh.
+  (struct Topology (mates i32-vec) (boundary i32-vec) (boundary-count i64))
+
+  ;; A symmetrically constrained linear system and its adjusted load.
+  (struct System (matrix sp/CsrMatrix) (rhs f64-vec))
+
+  ;; Limits cover ordinary surface workloads without allowing unchecked arbitrary-size temporary buffers.
+  (def ddg-default-limits () -> DdgLimits (make-ddglimits 524288 1048576 10000))
+
+  ;; Checks every limit before narrowing; max vertex and face budgets must jointly fit assembly triplets.
+  (def ddg-limits-valid? ((lim DdgLimits)) -> bool
+    (let ((v (ddglimits-max-vertices lim)) (f (ddglimits-max-faces lim)) (it (ddglimits-max-iterations lim)))
+      (and (fixnump v) (fixnump f) (fixnump it)
+           (fx> v 0) (fx<= v 11184810) (fx> f 0) (fx<= f 5592405)
+           (fx<= (fx+ v (fx* 6 f)) 33554432) (fx> it 0) (fx<= it 33554432))))
+
+  ;; Checks all geometry indices before forming packed offsets or dereferencing a vertex.
+  (def- indices-valid? ((tris i32-vec) (n i64) (h i64)) -> bool
+    (if (fx>= h (i32-vec-len tris)) t
+      (let ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2))))
+        (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)
+             (not (or (fx= a b) (fx= b c) (fx= c a))) (indices-valid? tris n (fx+ h 3))))))
+
+  ;; Next halfedge in the same triangle.
+  (def- next-h ((h i64)) -> i64 (if (fx= (fxmod h 3) 2) (fx- h 2) (fx+ h 1)))
+
+  ;; Previous halfedge in the same triangle.
+  (def- prev-h ((h i64)) -> i64 (if (fx= (fxmod h 3) 0) (fx+ h 2) (fx- h 1)))
+
+  ;; Smaller endpoint of a halfedge, independent of face winding.
+  (def- edge-lo ((tris i32-vec) (h i64)) -> i64
+    (let ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (next-h h)))) (if (fx< a b) a b)))
+
+  ;; Larger endpoint of a halfedge, used as the secondary edge key.
+  (def- edge-hi ((tris i32-vec) (h i64)) -> i64
+    (let ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (next-h h)))) (if (fx> a b) a b)))
+
+  ;; Buckets halfedges by smaller endpoint, allowing linear-time pairing without an adversarial hash table.
+  (def- edge-buckets ((tris i32-vec) (h i64) (head !i32-vec) (links !i32-vec)) -> (tuple i32-vec i32-vec)
+    (if (fx>= h (i32-vec-len tris)) (vec head links)
+      (let* ((v (edge-lo tris h)) (old (i32-vec-ref head v)))
+        (edge-buckets tris (fx+ h 1) (i32-vec-set head v h) (i32-vec-set links h old)))))
+
+  ;; Pairs unordered edges with a generation stamp in the upper half of seen; a stale slot costs one load.
+  (def- pair-edges ((tris i32-vec) (head i32-vec) (links i32-vec) (v i64) (h i64)
+                    (seen !i32-vec) (mates !i32-vec)) -> (res/Result i32-vec str)
+    (let ((n (i32-vec-len head)))
+      (cond
+        ((fx>= v n) (res/Ok mates))
+        ((fx< h 0)
+         (pair-edges tris head links (fx+ v 1) (if (fx< (fx+ v 1) n) (i32-vec-ref head (fx+ v 1)) -1) seen mates))
+        (t
+         (let* ((hi (edge-hi tris h)) (stamp (fx+ n hi)) (prev (i32-vec-ref seen hi)) (nxt (i32-vec-ref links h)))
+           (cond
+             ((not (fx= (i32-vec-ref seen stamp) v))
+              (pair-edges tris head links v nxt (i32-vec-set (i32-vec-set seen hi h) stamp v) mates))
+             ((fx>= (i32-vec-ref mates prev) 0) (res/Err "ddg: non-manifold edge"))
+             ((fx= (i32-vec-ref tris (prev-h prev)) (i32-vec-ref tris (prev-h h))) (res/Err "ddg: duplicate face"))
+             (t (pair-edges tris head links v nxt seen (i32-vec-set (i32-vec-set mates prev h) h prev)))))))))
+
+  ;; Counts corners at each vertex, preferring an incoming or outgoing boundary edge as the fan start.
+  (def- fan-heads ((tris i32-vec) (mates i32-vec) (h i64) (heads !i32-vec) (counts !i32-vec))
+      -> (tuple i32-vec i32-vec)
+    (if (fx>= h (i32-vec-len tris)) (vec heads counts)
+      (let* ((v (i32-vec-ref tris h)) (p (prev-h h)) (old (i32-vec-ref heads v))
+             (entry (cond ((fx< (i32-vec-ref mates h) 0) h) ((fx< (i32-vec-ref mates p) 0) p) (t -1)))
+             (count (fx+ (i32-vec-ref counts v) 1))
+             ((hs !i32-vec) (cond ((fx>= entry 0) (i32-vec-set heads v (fx- -2 entry)))
+                                  ((fx= old -1) (i32-vec-set heads v h)) (t heads))))
+        (fan-heads tris mates (fx+ h 1) hs (i32-vec-set counts v count)))))
+
+  ;; Other endpoint of an edge incident on v.
+  (def- other-end ((tris i32-vec) (v i64) (h i64)) -> i64
+    (let ((a (i32-vec-ref tris h))) (if (fx= a v) (i32-vec-ref tris (next-h h)) a)))
+
+  ;; Walks one vertex link, returning the last boundary edge, -1 for a complete cycle, or -2 for a split fan.
+  (def- fan-walk ((tris i32-vec) (mates i32-vec) (v i64) (start i64) (entry i64)
+                   (remaining i64) (boundary bool)) -> i64
+    (let* ((exit (if (fx= (i32-vec-ref tris entry) v) (prev-h entry) (next-h entry)))
+           (next (i32-vec-ref mates exit)))
+      (cond
+        ((fx< next 0) (if (and boundary (fx= remaining 1)) exit -2))
+        ((fx= next start) (if (and (not boundary) (fx= remaining 1)) -1 -2))
+        ((fx<= remaining 1) -2)
+        (t (fan-walk tris mates v start next (fx- remaining 1) boundary)))))
+
+  ;; Verifies every vertex has a single disk or half-disk neighborhood and records the boundary graph.
+  (def- check-fans ((tris i32-vec) (mates i32-vec) (heads i32-vec) (counts i32-vec)
+                    (v i64) (nb i64) (boundary !i32-vec)) -> (res/Result Topology str)
+    (if (fx>= v (i32-vec-len heads)) (res/Ok (make-topology mates boundary nb))
+      (let* ((h (i32-vec-ref heads v)) (border (fx< h -1)) (start (if border (fx- -2 h) h))
+             (count (i32-vec-ref counts v)))
+        (if (fx= count 0) (res/Err "ddg: isolated vertex")
+          (let ((exit (fan-walk tris mates v start start count border)))
+            (cond
+              ((fx= exit -2) (res/Err "ddg: non-manifold vertex fan"))
+              (border
+               (check-fans tris mates heads counts (fx+ v 1) (fx+ nb 1)
+                           (i32-vec-set (i32-vec-set boundary (fx* v 2) (other-end tris v start))
+                                        (fx+ (fx* v 2) 1) (other-end tris v exit))))
+              (t (check-fans tris mates heads counts (fx+ v 1) nb boundary))))))))
+
+  ;; Builds edge incidence and validates all vertex links without relying on global orientation.
+  (def- topology ((tris i32-vec) (n i64)) -> (res/Result Topology str)
+    (let* ((corners (i32-vec-len tris))
+           (buckets (edge-buckets tris 0 (i32-vec-make n -1) (i32-vec-make corners -1)))
+           (heads (vec-ref buckets 0)))
+      (match (pair-edges tris heads (vec-ref buckets 1) 0 (i32-vec-ref heads 0)
+                         (i32-vec-make (fx* 2 n) -1) (i32-vec-make corners -1))
+        ((res/Err err) (res/Err err))
+        ((res/Ok mates)
+         (let ((fan (fan-heads tris mates 0 (i32-vec-make n -1) (i32-vec-make n 0))))
+           (check-fans tris mates (vec-ref fan 0) (vec-ref fan 1) 0 0 (i32-vec-make (fx* n 2) -1)))))))
+
+  ;; Computes dot products with the same addition order for every face and target.
+  (def- dot3 ((x f64) (y f64) (z f64) (u f64) (v f64) (w f64)) -> f64
+    (f64+ (f64+ (f64* x u) (f64* y v)) (f64* z w)))
+
+  ;; Face geometry uses the cross product for robust small angles instead of acos of a rounded dot product.
+  (def- face-geometry ((p f64-vec) (a i64) (b i64) (c i64)) -> Face
+    (let* ((ax (f64-vec-ref p a)) (ay (f64-vec-ref p (fx+ a 1))) (az (f64-vec-ref p (fx+ a 2)))
+           (bx (f64-vec-ref p b)) (by (f64-vec-ref p (fx+ b 1))) (bz (f64-vec-ref p (fx+ b 2)))
+           (cx (f64-vec-ref p c)) (cy (f64-vec-ref p (fx+ c 1))) (cz (f64-vec-ref p (fx+ c 2)))
+           (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
+           (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
+           (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
+           (nx (f64- (f64* uy vz) (f64* uz vy)))
+           (ny (f64- (f64* uz vx) (f64* ux vz)))
+           (nz (f64- (f64* ux vy) (f64* uy vx))))
+      (make-face (mesh/norm3 nx ny nz) (dot3 ux uy uz ux uy uz) (dot3 wx wy wz wx wy wz)
+                 (dot3 vx vy vz vx vy vz) (dot3 ux uy uz vx vy vz)
+                 (f64- 0.0 (dot3 ux uy uz wx wy wz)) (dot3 vx vy vz wx wy wz))))
+
+  ;; Meyer area: half/quarter of the triangle if obtuse, otherwise circumcentric contributions.
+  (def- mixed-area ((area2 f64) (dhere f64) (dother1 f64) (dother2 f64)
+                    (len1 f64) (len2 f64) (cot1 f64) (cot2 f64)) -> f64
+    (cond ((f64< dhere 0.0) (f64* area2 0.25))
+          ((or (f64< dother1 0.0) (f64< dother2 0.0)) (f64* area2 0.125))
+          (t (f64+ (f64* (f64* len1 0.125) cot1) (f64* (f64* len2 0.125) cot2)))))
+
+  ;; Accumulates mass, angle, and the signed diagonal contribution at a corner.
+  (def- corner-add ((stats !f64-vec) (i i64) (mass f64) (angle f64) (diag f64)) -> !f64-vec
+    (let* ((a (f64+ mass (f64-vec-ref stats i)))
+           (b (f64+ angle (f64-vec-ref stats (fx+ i 1))))
+           (c (f64+ diag (f64-vec-ref stats (fx+ i 2)))))
+      (f64-vec-set (f64-vec-set (f64-vec-set stats i a) (fx+ i 1) b) (fx+ i 2) c)))
+
+  ;; Writes a triangle's directed edge endpoints in conjugate row/column order.
+  (def- put-pairs ((v !i64-vec) (i i64) (a i64) (b i64) (c i64) (reverse-order bool)) -> !i64-vec
+    (if reverse-order
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v i b)
+        (fx+ i 1) a) (fx+ i 2) c) (fx+ i 3) b) (fx+ i 4) a) (fx+ i 5) c)
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v i a)
+        (fx+ i 1) b) (fx+ i 2) b) (fx+ i 3) c) (fx+ i 4) c) (fx+ i 5) a)))
+
+  ;; Writes identical stiffness weights for each pair of directed entries.
+  (def- put-weights ((v !f64-vec) (i i64) (a f64) (b f64) (c f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v i a)
+      (fx+ i 1) a) (fx+ i 2) b) (fx+ i 3) b) (fx+ i 4) c) (fx+ i 5) c))
+
+  ;; Fills the diagonal slots after all local contributions have been accumulated.
+  (def- put-diag ((stats f64-vec) (i i64) (n i64) (row !i64-vec) (col !i64-vec) (val !f64-vec))
+      -> (res/Result sp/CsrMatrix str)
+    (if (fx>= i n) (sp/csr-from-coo n n row col val)
+      (put-diag stats (fx+ i 1) n (i64-vec-set row i i) (i64-vec-set col i i)
+                (f64-vec-set val i (f64-vec-ref stats (fx+ (fx* 3 i) 2))))))
+
+  ;; Fast atan2 specialization for a positive finite doubled area and a checked finite dot product.
+  (def- corner-angle ((area f64) (dot f64)) -> f64
+    (cond ((f64= dot 0.0) 1.5707963267948966)
+          ((f64> dot 0.0) (trig/geo-atan (f64/ area dot)))
+          (t (f64- 3.141592653589793 (trig/geo-atan (f64/ area (f64- 0.0 dot)))))))
+
+  ;; Extracts positive finite mass and optional Gaussian defect; empty defects mark operator-only assembly.
+  (def- vertex-stats ((stats f64-vec) (b i32-vec) (i i64) (n i64) (want-angle bool)
+                      (mass !f64-vec) (defects !f64-vec)) -> (res/Result (pair f64-vec f64-vec) str)
+    (if (fx>= i n) (res/Ok (cons mass defects))
+      (let* ((o (fx* i 3)) (m (f64-vec-ref stats o)) (d (f64-vec-ref stats (fx+ o 2)))
+             (k (if want-angle
+                  (f64- (if (fx< (i32-vec-ref b (fx* i 2)) 0) 6.283185307179586 3.141592653589793)
+                        (f64-vec-ref stats (fx+ o 1))) 0.0)))
+        (cond
+          ((not (and (f64> d 0.0) (mesh/f64-finite? d))) (res/Err "ddg: non-positive or non-finite stiffness diagonal"))
+          ((not (and (f64> m 0.0) (mesh/f64-finite? m) (mesh/f64-finite? k)))
+           (res/Err "ddg: non-positive or non-finite vertex area"))
+          (t (vertex-stats stats b (fx+ i 1) n want-angle (f64-vec-set mass i m)
+                           (if want-angle (f64-vec-set defects i k) defects)))))))
+
+  ;; Finishes the CSR and converts corner accumulators into their public layouts.
+  (def- finish-operators ((top Topology) (stats f64-vec) (n i64) (want-angle bool)
+                          (row !i64-vec) (col !i64-vec) (val !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
+    (let* ((b (topology-boundary top)) (ne (fx/ (fx+ (i32-vec-len (topology-mates top)) (topology-boundary-count top)) 2))
+           (mean (f64/ edge-length (f64 ne))))
+      (if (or (not (mesh/f64-finite? mean)) (not (f64> mean 0.0))) (res/Err "ddg: invalid mean edge length")
+        (match (vertex-stats stats b 0 n want-angle (f64-vec-make n 0.0) (f64-vec-make (if want-angle n 0) 0.0))
+          ((res/Err err) (res/Err err))
+          ((res/Ok lanes)
+           (match (put-diag stats 0 n row col val)
+             ((res/Err err) (res/Err err))
+             ((res/Ok l)
+              (match (sp/csr-validate l)
+                ((res/Err err) (res/Err err))
+                ((res/Ok _) (res/Ok (make-ddgoperators l (car lanes) (cdr lanes) b ne mean)))))))))))
+
+  ;; Counts a squared edge length only for its first incident halfedge.
+  (def- add-length ((sum f64) (mates i32-vec) (h i64) (len2 f64)) -> f64
+    (let ((other (i32-vec-ref mates h)))
+      (if (or (fx< other 0) (fx> other h)) (f64+ sum (f64sqrt len2)) sum)))
+
+  ;; Fills off-diagonal COO entries and integrates local geometric data in face order.
+  (def- assemble-faces ((pos f64-vec) (tris i32-vec) (top Topology) (uniform bool) (want-angle bool) (n i64) (h i64)
+                        (stats !f64-vec) (rows !i64-vec) (cols !i64-vec) (vals !f64-vec)
+                        (edge-length f64)) -> (res/Result DdgOperators str)
+    (if (fx>= h (i32-vec-len tris)) (finish-operators top stats n want-angle rows cols vals edge-length)
+      (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
+             (ai (fx* a 3)) (bi (fx* b 3)) (ci (fx* c 3))
+             (g (face-geometry pos ai bi ci)) (area (face-area g))
+             (ab (face-ab2 g)) (bc (face-bc2 g)) (ca (face-ca2 g))
+             (da (face-da g)) (db (face-db g)) (dc (face-dc g)))
+        (if (not (and (f64> area 0.0) (mesh/f64-finite? area) (mesh/f64-finite? ab)
+                      (mesh/f64-finite? bc) (mesh/f64-finite? ca) (mesh/f64-finite? da)
+                      (mesh/f64-finite? db) (mesh/f64-finite? dc)))
+          (res/Err "ddg: zero-area or unrepresentable triangle")
+          (let* ((qa (f64/ da area)) (qb (f64/ db area)) (qc (f64/ dc area))
+                 (ma (mixed-area area da db dc ab ca qc qb))
+                 (mb (mixed-area area db dc da bc ab qa qc))
+                 (mc (mixed-area area dc da db ca bc qb qa))
+                 (mates (topology-mates top))
+                 (wa (if uniform (if (fx< (i32-vec-ref mates (fx+ h 1)) 0) 1.0 0.5) (f64* qa 0.5)))
+                 (wb (if uniform (if (fx< (i32-vec-ref mates (fx+ h 2)) 0) 1.0 0.5) (f64* qb 0.5)))
+                 (wc (if uniform (if (fx< (i32-vec-ref mates h) 0) 1.0 0.5) (f64* qc 0.5)))
+                 (o (fx+ n (fx* h 2)))
+                 ((s1 !f64-vec) (corner-add stats ai ma (if want-angle (corner-angle area da) 0.0) (f64+ wb wc)))
+                 ((s2 !f64-vec) (corner-add s1 bi mb (if want-angle (corner-angle area db) 0.0) (f64+ wc wa)))
+                 ((s3 !f64-vec) (corner-add s2 ci mc (if want-angle (corner-angle area dc) 0.0) (f64+ wa wb))))
+            (assemble-faces pos tris top uniform want-angle n (fx+ h 3) s3
+                            (put-pairs rows o a b c nil) (put-pairs cols o a b c t)
+                            (let* ((v1 (f64- 0.0 wc)) (v2 (f64- 0.0 wa)) (v3 (f64- 0.0 wb)))
+                              (put-weights vals o v1 v2 v3))
+                            (add-length (add-length (add-length edge-length mates h ab) mates (fx+ h 1) bc)
+                                        mates (fx+ h 2) ca)))))))
+
+  ;; Shares topology and allocation validation between sparse assembly and matrix-free FEM integration.
+  (def- checked-topology ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result Topology str)
+    (let* ((p (mesh/mesh-positions m)) (tris (mesh/mesh-tris m)) (np (f64-vec-len p)) (nt (i32-vec-len tris))
+           (n (fx/ np 3)) (nf (fx/ nt 3)) (entries (fx+ n (fx* nt 2))))
+      (cond
+        ((not (ddg-limits-valid? lim)) (res/Err "ddg: invalid limits"))
+        ((or (fx= n 0) (fx= nf 0) (not (fx= (fxmod np 3) 0)) (not (fx= (fxmod nt 3) 0)))
+         (res/Err "ddg: empty or malformed mesh buffers"))
+        ((or (> n (ddglimits-max-vertices lim)) (> nf (ddglimits-max-faces lim)) (fx> entries 33554432))
+         (res/Err "ddg: mesh exceeds limits"))
+        ((not (mesh/f64-vec-all-finite? p)) (res/Err "ddg: non-finite position"))
+        ((not (indices-valid? tris n 0)) (res/Err "ddg: invalid triangle indices"))
+        (t (topology tris n)))))
+
+  ;; Allocates the sparse assembly workspace only after validating the input surface.
+  (def- build-operators ((m mesh/Mesh) (lim DdgLimits) (uniform bool) (want-angle bool)) -> (res/Result DdgOperators str)
+    (match (checked-topology m lim)
+      ((res/Err err) (res/Err err))
+      ((res/Ok top)
+       (let* ((p (mesh/mesh-positions m)) (tr (mesh/mesh-tris m)) (np (f64-vec-len p))
+              (n (fx/ np 3)) (entries (fx+ n (fx* (i32-vec-len tr) 2))))
+         (assemble-faces p tr top uniform want-angle n 0 (f64-vec-make np 0.0)
+                         (i64-vec-make entries 0) (i64-vec-make entries 0) (f64-vec-make entries 0.0) 0.0)))))
+
+  ;; Integrates half the squared physical gradient on one face without subtracting quadratic energies.
+  (def- face-energy ((p f64-vec) (a i64) (b i64) (c i64) (db f64) (dc f64)) -> f64
+    (let* ((ax (f64-vec-ref p a)) (ay (f64-vec-ref p (fx+ a 1))) (az (f64-vec-ref p (fx+ a 2)))
+           (ux (f64- (f64-vec-ref p b) ax)) (uy (f64- (f64-vec-ref p (fx+ b 1)) ay))
+           (uz (f64- (f64-vec-ref p (fx+ b 2)) az))
+           (vx (f64- (f64-vec-ref p c) ax)) (vy (f64- (f64-vec-ref p (fx+ c 1)) ay))
+           (vz (f64- (f64-vec-ref p (fx+ c 2)) az))
+           (nx (f64- (f64* uy vz) (f64* uz vy))) (ny (f64- (f64* uz vx) (f64* ux vz)))
+           (nz (f64- (f64* ux vy) (f64* uy vx))) (area2 (mesh/norm3 nx ny nz)))
+      (cond
+        ((not (and (f64> area2 0.0) (mesh/f64-finite? area2))) (f64/ 0.0 0.0))
+        ((and (f64= db 0.0) (f64= dc 0.0)) 0.0)
+        (t
+         ;; With q = (dc * AB - db * AC) / (2 sqrt(2A)), the face energy is |unitNormal x q|^2.
+         (let* ((root (f64sqrt area2)) (s (f64* 0.5 db)) (r (f64* 0.5 dc))
+                (x (f64- (f64* r (f64/ ux root)) (f64* s (f64/ vx root))))
+                (y (f64- (f64* r (f64/ uy root)) (f64* s (f64/ vy root))))
+                (z (f64- (f64* r (f64/ uz root)) (f64* s (f64/ vz root))))
+                (n0 (f64/ nx area2)) (n1 (f64/ ny area2)) (n2 (f64/ nz area2))
+                (gx (f64- (f64* n1 z) (f64* n2 y))) (gy (f64- (f64* n2 x) (f64* n0 z)))
+                (gz (f64- (f64* n0 y) (f64* n1 x))))
+           (dot3 gx gy gz gx gy gz))))))
+
+  ;; Accumulates nonnegative per-face energies in input order with compensated summation.
+  (def- energy-faces ((p f64-vec) (tr i32-vec) (field f64-vec) (h i64) (sum f64) (rem f64))
+      -> (res/Result f64 str)
+    (if (fx>= h (i32-vec-len tr)) (res/Ok sum)
+      (let* ((a (i32-vec-ref tr h)) (b (i32-vec-ref tr (fx+ h 1))) (c (i32-vec-ref tr (fx+ h 2)))
+             (fa (f64-vec-ref field a)) (db (f64- (f64-vec-ref field b) fa)) (dc (f64- (f64-vec-ref field c) fa))
+             (e (face-energy p (fx* 3 a) (fx* 3 b) (fx* 3 c) db dc)) (y (f64- e rem)) (total (f64+ sum y)))
+        (if (mesh/f64-finite? total)
+          (energy-faces p tr field (fx+ h 3) total (f64- (f64- total sum) y))
+          (res/Err "ddg: degenerate triangle or non-finite energy")))))
+
+  ;; Evaluates scalar FEM Dirichlet energy directly; no stiffness allocation or cancellation on constant fields.
+  (def ddg-fem-energy ((m mesh/Mesh) (field f64-vec) (lim DdgLimits)) -> (res/Result f64 str)
+    (if (not (and (fx= (f64-vec-len field) (mesh/mesh-vertex-count m)) (sc/vec-finite-p field)))
+      (res/Err "ddg: invalid scalar field")
+      (match (checked-topology m lim)
+        ((res/Err err) (res/Err err))
+        ((res/Ok _) (energy-faces (mesh/mesh-positions m) (mesh/mesh-tris m) field 0 0.0 0.0)))))
+
+  ;; Assembles the cotangent stiffness and the diagonal Meyer mixed Voronoi mass.
+  (def ddg-cotan-laplacian ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result DdgOperators str)
+    (build-operators m lim nil t))
+
+  ;; Assembles cotangent operators for linear solves, leaving the unused angle-defect vector empty.
+  (def ddg-cotan-stiffness ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result DdgOperators str)
+    (build-operators m lim nil nil))
+
+  ;; Assembles weight one per edge and mixed mass without angle defects for positive-weight parameterization.
+  (def ddg-uniform-laplacian ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result DdgOperators str)
+    (build-operators m lim t nil))
+
+  ;; Accumulates Lx in displacement form, avoiding translation-dependent cancellation.
+  (def- row-normal ((col i32-vec) (val f64-vec) (pos f64-vec) (i i64) (j i64) (end i64)
+                   (x f64) (y f64) (z f64)) -> (values f64 f64 f64)
+    (if (fx>= j end) (values x y z)
+      (let* ((o (fx* (i32-vec-ref col j) 3)) (a (f64-vec-ref val j)))
+        (row-normal col val pos i (fx+ j 1) end
+                    (f64+ x (f64* a (f64- (f64-vec-ref pos o) (f64-vec-ref pos i))))
+                    (f64+ y (f64* a (f64- (f64-vec-ref pos (fx+ o 1)) (f64-vec-ref pos (fx+ i 1)))))
+                    (f64+ z (f64* a (f64- (f64-vec-ref pos (fx+ o 2)) (f64-vec-ref pos (fx+ i 2)))))))))
+
+  ;; Computes mean normal and solves the principal-curvature quadratic, clamping a negative discriminant.
+  (def- curvature-rows ((ops DdgOperators) (l sp/CsrMatrix) (m f64-vec) (k f64-vec) (p f64-vec) (i i64) (n i64)
+                         (mean !f64-vec) (normal !f64-vec) (k1 !f64-vec) (k2 !f64-vec))
+      -> (res/Result DdgCurvature str)
+    (if (fx>= i n) (res/Ok (make-ddgcurvature k mean normal k1 k2 ops))
+      (let* ((ptr (sp/csrmatrix-indptr l)) (o (fx* 3 i)) (mass (f64-vec-ref m i)))
+        (bind (x y z) (row-normal (sp/csrmatrix-indices l) (sp/csrmatrix-data l) p o
+                                  (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)) 0.0 0.0 0.0)
+          (let* ((hx (f64/ (f64* x 0.5) mass)) (hy (f64/ (f64* y 0.5) mass)) (hz (f64/ (f64* z 0.5) mass))
+                 (h (mesh/norm3 hx hy hz)) (kg (f64/ (f64-vec-ref k i) mass))
+                 (d (f64- (f64* h h) kg)) (root (if (f64> d 0.0) (f64sqrt d) 0.0))
+                 (a (f64+ h root)) (b (f64- h root)))
+            (if (and (mesh/f64-finite? hx) (mesh/f64-finite? hy) (mesh/f64-finite? hz)
+                     (mesh/f64-finite? a) (mesh/f64-finite? b) (mesh/f64-finite? kg))
+              (curvature-rows ops l m k p (fx+ i 1) n (f64-vec-set mean i h)
+                              (f64-vec-set (f64-vec-set (f64-vec-set normal o hx) (fx+ o 1) hy) (fx+ o 2) hz)
+                              (f64-vec-set k1 i a) (f64-vec-set k2 i b))
+              (res/Err "ddg: non-finite curvature")))))))
+
+  ;; Computes integrated Gaussian defects and unsigned mean/principal curvature estimates.
+  (def ddg-curvatures ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result DdgCurvature str)
+    (match (ddg-cotan-laplacian m lim)
+      ((res/Err err) (res/Err err))
+      ((res/Ok ops)
+       (let* ((p (mesh/mesh-positions m)) (area (ddgoperators-mass ops)) (n (f64-vec-len area)))
+         (curvature-rows ops (ddgoperators-stiffness ops) area (ddgoperators-angle-defects ops) p 0 n
+                         (f64-vec-make n 0.0) (f64-vec-make (f64-vec-len p) 0.0)
+                         (f64-vec-make n 0.0) (f64-vec-make n 0.0))))))
+
+  ;; BFS with visited and queue lanes in one vector; every vertex is enqueued at most once.
+  (def- connected-loop ((ptr i32-vec) (col i32-vec) (n i64) (front i64) (tail i64)
+                         (k i64) (end i64) (queue !i32-vec)) -> bool
+    (cond
+      ((fx>= tail n) t)
+      ((fx>= front tail) nil)
+      ((fx>= k end)
+       (let* ((next (fx+ front 1)) (row (i32-vec-ref queue (fx+ n next))))
+         (if (fx>= next tail) nil
+           (connected-loop ptr col n next tail (i32-vec-ref ptr row) (i32-vec-ref ptr (fx+ row 1)) queue))))
+      (t
+       (let ((c (i32-vec-ref col k)))
+         (if (fx= (i32-vec-ref queue c) 0)
+           (connected-loop ptr col n front (fx+ tail 1) (fx+ k 1) end
+                           (i32-vec-set (i32-vec-set queue c 1) (fx+ n tail) c))
+           (connected-loop ptr col n front tail (fx+ k 1) end queue))))))
+
+  ;; Checks connectivity from the stiffness graph (its constant nullspace has one dimension per component).
+  (def ddg-connected? ((ops DdgOperators)) -> bool
+    (let* ((l (ddgoperators-stiffness ops)) (n (sp/csrmatrix-nrows l)) (ptr (sp/csrmatrix-indptr l)))
+      (and (fx> n 0) (fx<= n 11184810) (fx= (sp/csrmatrix-ncols l) n)
+           (match (sp/csr-validate l)
+             ((res/Err _) nil)
+             ((res/Ok _) (connected-loop ptr (sp/csrmatrix-indices l) n 0 1 0 (i32-vec-ref ptr 1)
+                                          (i32-vec-set (i32-vec-make (fx* 2 n) 0) 0 1)))))))
+
+  ;; Checks the independently recomputed residual, not the recursive residual used to stop PCG.
+  (def- residual-ok? ((residual f64) (rhs-norm f64)) -> bool
+    (and (mesh/f64-finite? residual) (not (f64< residual 0.0))
+         (if (f64= rhs-norm 0.0) (f64= residual 0.0)
+           (not (f64> (f64/ residual rhs-norm) 1.0e-9)))))
+
+  ;; Runs Jacobi-PCG, certifies the true relative residual and starts exact homogeneous loads at zero.
+  (def ddg-solve ((a sp/CsrMatrix) (b f64-vec) (guess f64-vec) (lim DdgLimits)) -> (res/Result f64-vec str)
+    (let ((it (ddglimits-max-iterations lim)) (n (sp/csrmatrix-nrows a)) (ng (f64-vec-len guess)))
+      (cond
+        ((not (and (ddg-limits-valid? lim) (fixnump it) (<= n (ddglimits-max-vertices lim))))
+         (res/Err "ddg: invalid solve limits"))
+        ((not (and (fx= (f64-vec-len b) n) (or (fx= ng 0) (fx= ng n))
+                   (sc/vec-finite-p guess) (sc/vec-finite-p b)))
+         (res/Err "ddg: invalid solve load or initial guess"))
+        (t
+         (let ((bn (sc/vec-norm2 b)))
+           (if (not (mesh/f64-finite? bn)) (res/Err "ddg: non-finite right-hand side norm")
+             (match (sp/sparse-pcg a b (if (f64= bn 0.0) (f64-vec-make 0 0.0) guess)
+                                    'jacobi (sp/solve-opts 1.0e-13 0.0 it 0))
+               ((res/Err err) (res/Err err))
+               ((res/Ok r)
+                (let ((x (sp/solveresult-x r)))
+                  (cond
+                    ((not (fx= (sp/solveresult-status r) 0))
+                     (res/Err (cat "ddg: " (sp/solve-status-name (sp/solveresult-status r)))))
+                    ((not (residual-ok? (sp/solveresult-residual r) bn))
+                     (res/Err "ddg: true solver residual exceeds tolerance"))
+                    ((not (sc/vec-finite-p x)) (res/Err "ddg: non-finite solution"))
+                    (t (res/Ok x))))))))))))
+
+  ;; Eliminates the fixed columns and substitutes identity rows without changing the sorted sparsity pattern.
+  (def- constrain ((a sp/CsrMatrix) (pins i32-vec) (v f64-vec) (rhs f64-vec) (i i64) (k i64)
+                    (carry f64) (data !f64-vec) (b !f64-vec)) -> System
+    (let* ((n (sp/csrmatrix-nrows a)) (ptr (sp/csrmatrix-indptr a)))
+      (cond
+        ((fx>= i n) (make-system (sp/make-csrmatrix n n ptr (sp/csrmatrix-indices a) data) b))
+        ((fx>= k (i32-vec-ref ptr (fx+ i 1)))
+         (let* ((next (fx+ i 1)) (fixed (not (fx= (i32-vec-ref pins i) 0)))
+                (load (if fixed (f64-vec-ref v i) (f64+ (f64-vec-ref rhs i) carry))))
+           (constrain a pins v rhs next k 0.0 data (f64-vec-set b i load))))
+        (t
+         (let* ((c (i32-vec-ref (sp/csrmatrix-indices a) k)) (w (f64-vec-ref (sp/csrmatrix-data a) k))
+                (row-fixed (not (fx= (i32-vec-ref pins i) 0))) (col-fixed (not (fx= (i32-vec-ref pins c) 0)))
+                (value (cond (row-fixed (if (fx= i c) 1.0 0.0)) (col-fixed 0.0) (t w)))
+                (delta (if (and col-fixed (not row-fixed)) (f64- 0.0 (f64* w (f64-vec-ref v c))) 0.0)))
+           (constrain a pins v rhs i (fx+ k 1) (f64+ carry delta) (f64-vec-set data k value) b))))))
+
+  ;; Overwrites iterative approximations at fixed vertices so prescribed values are returned bit for bit.
+  (def- restore-pins ((pins i32-vec) (v f64-vec) (i i64) (x !f64-vec)) -> !f64-vec
+    (cond ((fx>= i (i32-vec-len pins)) x)
+          ((fx= (i32-vec-ref pins i) 0) (restore-pins pins v (fx+ i 1) x))
+          (t (restore-pins pins v (fx+ i 1) (f64-vec-set x i (f64-vec-ref v i))))))
+
+  ;; Solves with pointwise Dirichlet values; the caller must pin each null component of the operator.
+  (def ddg-solve-dirichlet ((a sp/CsrMatrix) (rhs f64-vec) (pins i32-vec) (v f64-vec) (lim DdgLimits))
+      -> (res/Result f64-vec str)
+    (let ((n (sp/csrmatrix-nrows a)))
+      (cond
+        ((not (ddg-limits-valid? lim)) (res/Err "ddg: invalid solve limits"))
+        ((not (and (fx= n (sp/csrmatrix-ncols a)) (fx= n (f64-vec-len rhs)) (fx= n (i32-vec-len pins))
+                   (fx= n (f64-vec-len v)) (<= n (ddglimits-max-vertices lim))
+                   (mesh/f64-vec-all-finite? rhs) (mesh/f64-vec-all-finite? v)))
+         (res/Err "ddg: invalid Dirichlet data"))
+        (t
+         (match (sp/csr-validate a)
+           ((res/Err err) (res/Err err))
+           ((res/Ok nnz)
+            (let* ((s (constrain a pins v rhs 0 0 0.0 (f64-vec-make nnz 0.0) (f64-vec-make n 0.0)))
+                   (start (restore-pins pins v 0 (f64-vec-make n 0.0))))
+              (match (ddg-solve (system-matrix s) (system-rhs s) start lim)
+                ((res/Err err) (res/Err err))
+                ((res/Ok x) (res/Ok (restore-pins pins v 0 (f64-vec-scale x 1.0))))))))))))
+
+  ;; Fills the numeric lanes of alpha L + beta M, requiring a diagonal slot in each row.
+  (def- shift-values ((ptr i32-vec) (cols i32-vec) (val f64-vec) (mass f64-vec) (alpha f64) (beta f64)
+                       (i i64) (j i64) (diag bool) (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx>= i (f64-vec-len mass)) (res/Ok out))
+      ((fx>= j (i32-vec-ref ptr (fx+ i 1)))
+       (if diag (shift-values ptr cols val mass alpha beta (fx+ i 1) j nil out) (res/Err "ddg: missing stiffness diagonal")))
+      (t
+       (let* ((on-diag (fx= (i32-vec-ref cols j) i)) (w (f64* alpha (f64-vec-ref val j)))
+              (v (if on-diag (f64+ w (f64* beta (f64-vec-ref mass i))) w)))
+         (if (mesh/f64-finite? v)
+           (shift-values ptr cols val mass alpha beta i (fx+ j 1) (or diag on-diag) (f64-vec-set out j v))
+           (res/Err "ddg: non-finite shifted matrix"))))))
+
+  ;; Builds alpha L + beta M without copying column indices or changing sparsity.
+  (def ddg-mass-shift ((l sp/CsrMatrix) (mass f64-vec) (alpha f64) (beta f64)) -> (res/Result sp/CsrMatrix str)
+    (let ((n (sp/csrmatrix-nrows l)) (ptr (sp/csrmatrix-indptr l)) (col (sp/csrmatrix-indices l)))
+      (if (not (and (fx= n (sp/csrmatrix-ncols l)) (fx= n (f64-vec-len mass))
+                    (f64> alpha 0.0) (mesh/f64-finite? alpha) (f64> beta 0.0) (mesh/f64-finite? beta)))
+        (res/Err "ddg: invalid mass shift")
+        (match (sp/csr-validate l)
+          ((res/Err err) (res/Err err))
+          ((res/Ok nnz)
+           (match (shift-values ptr col (sp/csrmatrix-data l) mass alpha beta 0 0 nil (f64-vec-make nnz 0.0))
+             ((res/Err err) (res/Err err))
+             ((res/Ok data) (res/Ok (sp/make-csrmatrix n n ptr col data)))))))))
+)

@@ -9787,6 +9787,13 @@ function xaAirRtW1dF32DotsPub() {
           sym("totb")
         ],
         [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), sym("p")],
+          0n,
+          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
+        ],
+        [
           sym("call-void"),
           "rt_w1d_f32_dots",
           [sym("+"), [sym("val->i64"), sym("q")], 11n],
@@ -9959,6 +9966,13 @@ function xaAirRtW1dF32DotsPub() {
           [sym("i64->ptr"), sym("p")],
           [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("out")], 5n]],
           sym("totb")
+        ],
+        [
+          sym("store"),
+          sym("i64"),
+          [sym("i64->ptr"), sym("p")],
+          0n,
+          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
         ],
         [
           sym("call-void"),

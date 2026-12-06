@@ -5,6 +5,7 @@
 #include "rt_fp8.h"
 /* CR5-W3: fast TBE PTX body (appended to RT_CUDA_PLAN_RECSYS_PTX) and its per-session binding. */
 #include "rt_cuda_tbe_fast.h"
+#include "rt_cuda_hstu_fast.h" /* CR6-W2 */
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 GPU Plan Op Kernels (sm_80 / sm_86 / sm_90 / sm_100, 0 register spills)
@@ -1777,7 +1778,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  @!%p2 ld.global.s32 %r20, [%rd11];\n"
     "  @!%p2 cvt.s64.s32 %rd10, %r20;\n"
     "  sub.s64 %rd11, %rd10, %rd8;\n"
-    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd11, 0; or.pred %p12, %p12, %p13;\n"
+    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd10, %rd8; or.pred %p12, %p12, %p13;\n"
     "  setp.gt.s64 %p13, %rd10, %rd6; or.pred %p12, %p12, %p13;\n"
     "  cvt.s64.s32 %rd9, %r2; setp.gt.s64 %p13, %rd11, %rd9; setp.ne.s32 %p14, %r3, 0; and.pred %p13, %p13, %p14; or.pred %p12, %p12, %p13;\n"
     "  @%p12 bra HF_END;\n"
@@ -2429,7 +2430,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  @!%p2 ld.global.s32 %r20, [%rd11];\n"
     "  @!%p2 cvt.s64.s32 %rd10, %r20;\n"
     "  sub.s64 %rd11, %rd10, %rd8;\n"
-    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd11, 0; or.pred %p12, %p12, %p13;\n"
+    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd10, %rd8; or.pred %p12, %p12, %p13;\n"
     "  setp.gt.s64 %p13, %rd10, %rd6; or.pred %p12, %p12, %p13;\n"
     "  cvt.s64.s32 %rd9, %r2; setp.gt.s64 %p13, %rd11, %rd9; setp.ne.s32 %p14, %r3, 0; and.pred %p13, %p13, %p14; or.pred %p12, %p12, %p13;\n"
     "  @%p12 bra HQ_END;\n"
@@ -3179,7 +3180,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "  @!%p2 ld.global.s32 %r20, [%rd11];\n"
     "  @!%p2 cvt.s64.s32 %rd10, %r20;\n"
     "  sub.s64 %rd11, %rd10, %rd8;\n"
-    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd11, 0; or.pred %p12, %p12, %p13;\n"
+    "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd10, %rd8; or.pred %p12, %p12, %p13;\n"
     "  setp.gt.s64 %p13, %rd10, %rd6; or.pred %p12, %p12, %p13;\n"
     "  cvt.s64.s32 %rd9, %r2; setp.gt.s64 %p13, %rd11, %rd9; setp.ne.s32 %p14, %r3, 0; and.pred %p13, %p13, %p14; or.pred %p12, %p12, %p13;\n"
     "  @%p12 bra HK_END;\n"
@@ -4103,7 +4104,7 @@ static const char RT_CUDA_PLAN_RECSYS_PTX[] =
     "\n"
     /* CR3-W1: TOPK_F32 and the replay batch copy ride in this module so rt_cuda_shutdown owns
      * their lifetime. */
-    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC;
+    RT_CUDA_TOPK_F32_PTX_SRC RT_CUDA_BCOPY_PTX_SRC RT_CUDA_TBE_FAST_PTX_SRC RT_CUDA_HSTU_FAST_PTX_SRC; /* CR6-W2 */
 /* CR3-W1 begin */
 /* alien_topk_f32_radix handle of the most recently loaded plan_recsys module. RtState (rt_common.h)
  * has no slot for it; every module load goes through rt_cuda_ensure_plan_recsys_mod, which
@@ -4171,6 +4172,7 @@ static bool rt_cuda_ensure_plan_recsys_mod(RtState *st, char *errcode, char *err
     g_rt_bcopy.fn = bcopy_fn;
     g_rt_bcopy.ok = -1;
     (void)rt_tbe_fast_bind(st, mod, NULL); /* CR5-W3 */
+    (void)rt_hstu_fast_bind(st, mod, NULL); /* CR6-W2 */
     return true;
 }
 /* CR2-W3 end */
@@ -5311,6 +5313,10 @@ static bool rt_pr_hstu_check(const RtSlot *dO, const RtSlot *Q, const RtSlot *K,
     return true;
 }
 
+/* CR6-W2: shared-memory tiled fast kernels (rt_cuda_hstu_fast.h Part 3). */
+#define RT_HSTU_FAST_HOST 1
+#include "rt_cuda_hstu_fast.h"
+
 /* HSTU_ATTN_FWD on CUDA: O [total_L, H, D] (Q's dtype). Rows of malformed sequences stay zero. */
 static bool rt_cuda_op_hstu_fwd(RtState *st, const RtSlot *Q, const RtSlot *K, const RtSlot *V,
                                 const RtSlot *offs, const RtSlot *bias, int64_t B, int64_t total_L,
@@ -5325,6 +5331,12 @@ static bool rt_cuda_op_hstu_fwd(RtState *st, const RtSlot *Q, const RtSlot *K, c
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     if (g.n_qkv == 0) return true;
     RtSlot *out = &st->slots[slot];
+    RtHstuFastArgs fa = { NULL, Q, K, V, offs, bias, &g, B, total_L, H, D, max_S, scale, norm_mode, causal };
+    int fr = rt_hstu_fast_fwd(st, &fa, out->dev_ptr, errcode, errbuf, errsz); /* CR6-W2 */
+    if (fr != 0) {
+        if (fr < 0) { rt_free_slot_idx(st, slot); *out_h = 0; }
+        return fr > 0;
+    }
     if (!rt_pr_zero_bytes(st, out->dev_ptr, out->nbytes, errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, slot); *out_h = 0;
         return false;
@@ -5359,6 +5371,9 @@ static bool rt_cuda_op_hstu_bwd(RtState *st, const RtSlot *dO, const RtSlot *Q, 
     if (__builtin_mul_overflow(g.n_qkv, (int64_t)3, &three) || __builtin_add_overflow(three, g.bias_numel, &total))
         return rt_cuda_plan_err(errcode, errbuf, errsz, "BAD_ARG", "HSTU_ATTN_BWD output size overflow");
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
+    RtHstuFastArgs fa = { dO, Q, K, V, offs, bias, &g, B, total_L, H, D, max_S, scale, norm_mode, causal };
+    int fr = total > 0 ? rt_hstu_fast_bwd(st, &fa, total, out_h, errcode, errbuf, errsz) : 0; /* CR6-W2 */
+    if (fr != 0) return fr > 0;
     int slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     if (total == 0) return true;
