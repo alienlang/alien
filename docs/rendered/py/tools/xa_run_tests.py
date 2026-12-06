@@ -2754,7 +2754,8 @@ def xrt_wave1_tool_jobs(cfg, repo, need_cd, wd, aug_path, script_path, env_s, ir
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], env_s, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [fmt_files, env_s, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), env_s, wd, None),
+        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), env_s, wd, None)
     ]
 
 # Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
@@ -2830,7 +2831,8 @@ def xrt_darwin_test_body(st: XrtState, cfg) -> XrtState:
     return xrt_run_serial_list(st, [
         xrt_cmd_job("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, None),
         xrt_mk_job(sym("fmt-check"), "alien-fmt --check", "", [xrt_fmt_check_files(repo), envp, wd]),
-        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None)
+        xrt_cmd_job("sync-doc-links --check", "", xrt_aln_script(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, None),
+        xrt_cmd_job("update-bench-docs --check", "", xrt_aln_script(repo, "tools/scripts/update-bench-docs.aln", ["--check"]), envp, wd, None)
     ])
 
 # Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
