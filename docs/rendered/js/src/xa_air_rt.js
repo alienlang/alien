@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1449,7 +1449,7 @@ function xaAirRtSGuard(opc, a, b, errRef, st) {
 }
 
 /**
- * Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+ * Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
  * Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
  */
 function xaAirRtSGuardsLoop(specs, tmp, errRef, nxt, st) {
@@ -1458,8 +1458,8 @@ function xaAirRtSGuardsLoop(specs, tmp, errRef, nxt, st) {
   } else {
     const st1 = ((nxt === null) ? st : xaAirRtOpenBlk(nxt, null, null, st));
     const sp = head(specs);
-    if (al_equal(head(sp), "sub8")) {
-      const r = xaAirRtEmit1("lm_", "i64", "l.sub", [nth(1n, sp), [sym("imm-i"), 8n]], st1);
+    if (al_equal(head(sp), "subk")) {
+      const r = xaAirRtEmit1("lm_", "i64", "l.sub", [nth(1n, sp), [sym("imm-i"), nth(2n, sp)]], st1);
       return xaAirRtSGuardsLoop(tail(specs), head(head(r)), errRef, null, tail(r));
     } else {
       const g = xaAirRtSGuard(head(sp), nth(1n, sp), (al_eq(nth(2n, sp), sym("tmp")) ? tmp : nth(2n, sp)), errRef, st1);
@@ -1486,21 +1486,21 @@ function xaAirRtSGuarded(specs, st) {
 }
 
 /**
- * Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
- * "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
- * rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
- * traps and then idx u> len - 8 rejects both negative and too-large idx.
+ * Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+ * "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
+ * Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
+ * and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
  */
-function xaAirRtSIdxSpecs(mode, len_2, idx, w) {
+function xaAirRtSIdxSpecs(mode, len_2, idx, span) {
   const neg = ["l.lt", idx, [sym("imm-i"), 0n]];
   const hasEnd = (al_equal(mode, "both") || al_equal(mode, "end"));
   if ((!(al_truthy(hasEnd) || al_equal(mode, "neg") || al_equal(mode, "none")))) {
     throw new Error(("xa-air-rt: unknown typed Alien-S check mode " + al_str(mode)));
-  } else if (((w === 8n) && al_truthy(hasEnd))) {
-    return [["l.lt", len_2, [sym("imm-i"), 8n]], ["sub8", len_2], ["l.ugt", idx, sym("tmp")]];
+  } else if (((span > 1n) && al_truthy(hasEnd))) {
+    return [["l.lt", len_2, [sym("imm-i"), span]], ["subk", len_2, span], ["l.ugt", idx, sym("tmp")]];
   } else if (al_equal(mode, "none")) {
     return null;
-  } else if ((w === 8n)) {
+  } else if ((span > 1n)) {
     return [neg];
   } else if (al_equal(mode, "both")) {
     return [neg, ["l.ge", idx, len_2]];
@@ -1533,6 +1533,84 @@ function xaAirRtSBytePut(mode, ptr, len_2, idx, val, st) {
   const st1 = xaAirRtSGuarded(specs, st);
   const bval = xaAirRtEmit1("cv_", "i8", "l.trunc", [[sym("imm-type"), "i8"], val], st1);
   return xaAirRtEmit0("l.store", [[sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval));
+}
+
+/** Maps typed Alien-S access byte width (1, 2, 4, or 8) to its AIR-L integer memory type string. */
+function xaAirRtSWidthTy(w) {
+  if ((w === 1n)) {
+    return "i8";
+  } else if ((w === 2n)) {
+    return "i16";
+  } else if ((w === 4n)) {
+    return "i32";
+  } else if ((w === 8n)) {
+    return "i64";
+  } else {
+    throw new Error(("xa-air-rt: unsupported Alien-S width " + al_str(w)));
+  }
+}
+
+/** Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st). */
+function xaAirRtSAddOff(idx, off, st) {
+  if ((off === 0n)) {
+    return cons(idx, st);
+  } else {
+    const r = xaAirRtEmit1("fo_", "i64", "l.add", [idx, [sym("imm-i"), off]], st);
+    return cons(head(head(r)), tail(r));
+  }
+}
+
+/**
+ * Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
+ * Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
+ * and zero-extends sub-64-bit loads.
+ */
+function xaAirRtSLoadW(w, off, mode, ptr, len_2, idx, st) {
+  const okOff = (
+    (numberp(off) && (off >= 0n) && ((off + w) <= 65544n))
+      ? true
+      : (() => { throw new Error(("xa-air-rt: invalid Alien-S field offset " + al_str(off))); })()
+  );
+  const specs = xaAirRtSIdxSpecs(mode, len_2, idx, (off + w));
+  const st1 = ((specs === null) ? st : xaAirRtSGuarded(specs, st));
+  const aoff = xaAirRtSAddOff(idx, off, st1);
+  const mty = xaAirRtSWidthTy(w);
+  const ld = xaAirRtEmit1("ld_", mty, "l.load", [[sym("imm-type"), mty], ptr, head(aoff)], tail(aoff));
+  if ((w === 8n)) {
+    return ld;
+  } else {
+    return xaAirRtEmit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(ld))], tail(ld));
+  }
+}
+
+/**
+ * Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
+ * Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+ */
+function xaAirRtSPutW(w, off, mode, ptr, len_2, idx, val, st) {
+  const okOff = (
+    (numberp(off) && (off >= 0n) && ((off + w) <= 65544n))
+      ? true
+      : (() => { throw new Error(("xa-air-rt: invalid Alien-S field offset " + al_str(off))); })()
+  );
+  const ispecs = xaAirRtSIdxSpecs(mode, len_2, idx, (off + w));
+  const vmax = ((w === 1n) ? 255n : ((w === 2n) ? 65535n : ((w === 4n) ? 4294967295n : -1n)));
+  const specs = ((vmax >= 0n) ? xaAppendFast(ispecs, [["l.ugt", val, [sym("imm-i"), vmax]]]) : ispecs);
+  const st1 = ((specs === null) ? st : xaAirRtSGuarded(specs, st));
+  const aoff = xaAirRtSAddOff(idx, off, st1);
+  const mty = xaAirRtSWidthTy(w);
+  if ((w === 8n)) {
+    return xaAirRtEmit0("l.store", [[sym("imm-type"), "i64"], ptr, head(aoff), val], tail(aoff));
+  } else {
+    const tval = xaAirRtEmit1("cv_", mty, "l.trunc", [[sym("imm-type"), mty], val], tail(aoff));
+    return xaAirRtEmit0("l.store", [[sym("imm-type"), mty], ptr, head(aoff), head(head(tval))], tail(tval));
+  }
+}
+
+/** Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div). */
+function xaAirRtSCallLeaf(fnm, vals, st) {
+  const ops = xaAirRtCollectOps(vals, null);
+  return xaAirRtEmit1Attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", true], ["eff", 99n]], st);
 }
 
 /** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
@@ -1568,6 +1646,10 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
     return xaAirRtSByteAt(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-load-u64"))) {
     return xaAirRtSLoadU64(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
+  } else if (al_equal(kind, sym("s-load-w"))) {
+    return xaAirRtSLoadW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
+  } else if (al_equal(kind, sym("s-call-leaf"))) {
+    return xaAirRtSCallLeaf(extra, vals, st);
   } else if (al_equal(kind, sym("load"))) {
     return xaAirRtEmit1("ld_", extra, "l.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
   } else if (al_equal(kind, sym("load-acq"))) {
@@ -1675,6 +1757,8 @@ function xaAirRtCollectOps(vals, acc) {
 function xaAirRtFinishStmtCall(kind, extra, vals, st) {
   if (al_equal(kind, sym("s-byte-put"))) {
     return xaAirRtSBytePut(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
+  } else if (al_equal(kind, sym("s-put-w"))) {
+    return xaAirRtSPutW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
   } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
@@ -2397,6 +2481,10 @@ function xaAirRtStepExprMem(hd, form, kstk, st) {
     return xaAirRtEvalArgs(sym("s-byte-at"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "xa-s-load-u64")) {
     return xaAirRtEvalArgs(sym("s-load-u64"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-load-w")) {
+    return xaAirRtEvalArgs(sym("s-load-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-call-leaf")) {
+    return xaAirRtEvalArgs(sym("s-call-leaf"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "load")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -2666,6 +2754,8 @@ function xaAirRtStepStmtCtl(hd, form, kstk, st) {
     return xaAirRtEvalArgs(sym("tailcall-clo"), null, tail(form), true, kstk, st);
   } else if (al_equal(hd, "xa-s-byte-put")) {
     return xaAirRtEvalArgs(sym("s-byte-put"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-put-w")) {
+    return xaAirRtEvalArgs(sym("s-put-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), true, kstk, st);
   } else {
     return xaAirRtStepStmtMem(hd, form, kstk, st);
   }

@@ -1293,6 +1293,18 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
             } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-load-u64") || (hd == "xa-s-byte-put")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
+            } else if ((hd == "xa-s-load-w") || (hd == "xa-s-put-w")) {
+                let mode = xa_air_rt_kw_str(nth(3, form));
+                let w = nth(1, form);
+                let args_rem = tail(tail(tail(tail(form))));
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(args_rem, rem), target, bclo_tbl, if ((mode == "none") && ((hd == "xa-s-load-w") || (w == 8))) {
+                    acc
+                } else {
+                    cons("rt_prim_oob", acc)
+                })
+            } else if (hd == "xa-s-call-leaf") {
+                let nm = xa_air_rt_lbl_str(nth(1, form));
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (if stringp(nm) { cons(nm, acc) } else { acc }))
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
+-export([xa_air_rt_kw_str/1, xa_air_rt_lbl_str/1, xa_air_rt_parse_ty/1, xa_air_rt_rev_map_vars/2, xa_air_rt_in_list_p/2, xa_air_rt_del_sym_loop/3, xa_air_rt_mk_st/3, xa_air_rt_st_open_p/1, xa_air_rt_st_bname/1, xa_air_rt_st_bparams/1, xa_air_rt_st_battrs/1, xa_air_rt_st_insts/1, xa_air_rt_st_fblks/1, xa_air_rt_st_vid/1, xa_air_rt_st_bid/1, xa_air_rt_st_used/1, xa_air_rt_st_sid/1, xa_air_rt_st_env/1, xa_air_rt_st_stys/1, xa_air_rt_st_svals/1, xa_air_rt_st_loops/1, xa_air_rt_st_target/1, xa_air_rt_st_sigs/1, xa_air_rt_st_rets/1, xa_air_rt_st_asids/1, xa_air_rt_st_with_cold/2, xa_air_rt_st_set_blk/7, xa_air_rt_st_set_ids/4, xa_air_rt_st_set_vars/6, xa_air_rt_st_set_svals/2, xa_air_rt_st_set_loops/2, xa_air_rt_fresh_name_loop/3, xa_air_rt_fresh_val/2, xa_air_rt_fresh_blk/2, xa_air_rt_open_blk/4, xa_air_rt_push_inst/2, xa_air_rt_close_blk/2, xa_air_rt_emit1_attrs/6, xa_air_rt_emit1/5, xa_air_rt_emit0_attrs/4, xa_air_rt_emit0/3, xa_air_rt_bind_slot/4, xa_air_rt_extract_bindings_names/2, xa_air_rt_shadow_env/2, xa_air_rt_scan_mut_loop/3, xa_air_rt_push_forms_acc/4, xa_air_rt_push_forms/3, xa_air_rt_push_impl_bodies/3, xa_air_rt_parse_param_list/2, xa_air_rt_parse_ret_list/2, xa_air_rt_parse_entry_names/2, xa_air_rt_parse_attrs/2, xa_air_rt_parse_routine_hdr/1, xa_air_rt_nogc_ext_p/1, xa_air_rt_default_sigs/0, xa_air_rt_scan_mod_sigs/2, xa_air_rt_bin_alu_op/1, xa_air_rt_cmp_op/1, xa_air_rt_fbin_op/1, xa_air_rt_fcmp_op/1, xa_air_rt_target_chain/1, xa_air_rt_target_apple_p/1, xa_air_rt_target_windows_p/1, xa_air_rt_target_pal_sys_p/1, xa_air_rt_sys_pal_name/1, xa_air_rt_apple_sys_pal_name/1, xa_air_rt_find_impl_arm/2, xa_air_rt_pick_impl_chain/2, xa_air_rt_pick_impl/2, xa_air_rt_sids_ops/3, xa_air_rt_diff_sids_loop/4, xa_air_rt_mk_blk_params/6, xa_air_rt_patch_last_jump/4, xa_air_rt_patch_fblks_loop/5, xa_air_rt_close_with_jump/3, xa_air_rt_int_lit_p/1, xa_air_rt_const_true_p/1, xa_air_rt_b1_expr_p/1, xa_air_rt_scan_break_loop/2, xa_air_rt_disp_ok_p/1, xa_air_rt_peel_i64_const/2, xa_air_rt_peel_base/1, xa_air_rt_match_scaled/2, xa_air_rt_native_sib_scale/1, xa_air_rt_fold_mem/3, xa_air_rt_step_cond/7, xa_air_rt_tc_slot_ty/1, xa_air_rt_eval_var/2, xa_air_rt_parse_mv_bindings/2, xa_air_rt_fresh_mv_dsts/5, xa_air_rt_apply_unop/3, xa_air_rt_s_guard/5, xa_air_rt_s_guards_loop/5, xa_air_rt_s_guarded/2, xa_air_rt_s_idx_specs/4, xa_air_rt_s_byte_at/5, xa_air_rt_s_load_u64/5, xa_air_rt_s_byte_put/6, xa_air_rt_s_width_ty/1, xa_air_rt_s_add_off/3, xa_air_rt_s_load_w/7, xa_air_rt_s_put_w/8, xa_air_rt_s_call_leaf/3, xa_air_rt_finish_expr_call/4, xa_air_rt_collect_ops/2, xa_air_rt_finish_stmt_call/4, xa_air_rt_step/3, xa_air_rt_apply_k_unit/2, xa_air_rt_apply_k_val/3, xa_air_rt_bind_list_slots/2, xa_air_rt_eval_args/6, xa_air_rt_step_expr/3, xa_air_rt_step_stmt/3, xa_air_rt_seed_params/2, xa_air_rt_lower_routine_sigs/3, xa_air_rt_lower_routine/2, xa_air_rt_split_mod_items/3, xa_air_rt_lower_routines_seq/4, xa_air_rt_lower_routines/3, xa_air_rt_lower_mod_items/5, xa_air_rt_lower_mod_opts/4, xa_air_rt_lower_mod/3, xa_air_rt_routine_name/1, xa_air_rt_build_ov_map/2, xa_air_rt_merge_base_loop/4, xa_air_rt_merge_ov_loop/4, xa_air_rt_merge_routines/2, xa_air_rt_merge_routine_groups/2, xa_air_rt_flatten_data/2, xa_air_rt_lower_mod_groups/4]).
 
 %% Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 xa_air_rt_kw_str(X) ->
@@ -1518,7 +1518,7 @@ xa_air_rt_s_guard(Opc, A, B, ErrRef, St) ->
     Br = xa_air_mk_term("br", [al_car(al_car(C)), ErrRef, ['blk-ref', al_car(Nx), nil]], nil, nil),
     al_cons(al_car(Nx), xa_air_rt_close_blk(Br, al_cdr(Nx))).
 
-%% Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+%% Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
 %% Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 xa_air_rt_s_guards_loop(Specs, Tmp, ErrRef, Nxt, St) ->
     case (Specs =:= nil orelse Specs =:= []) of
@@ -1529,9 +1529,9 @@ xa_air_rt_s_guards_loop(Specs, Tmp, ErrRef, Nxt, St) ->
                 false -> xa_air_rt_open_blk(Nxt, nil, nil, St)
             end,
             Sp = al_car(Specs),
-            case (al_car(Sp) =:= "sub8") of
+            case (al_car(Sp) =:= "subk") of
                 true ->
-                    R = xa_air_rt_emit1("lm_", "i64", "l.sub", [al_nth(1, Sp), ['imm-i', 8]], St1),
+                    R = xa_air_rt_emit1("lm_", "i64", "l.sub", [al_nth(1, Sp), ['imm-i', al_nth(2, Sp)]], St1),
                     xa_air_rt_s_guards_loop(al_cdr(Specs), al_car(al_car(R)), ErrRef, nil, al_cdr(R));
                 false ->
                     G = xa_air_rt_s_guard(
@@ -1561,20 +1561,20 @@ xa_air_rt_s_guarded(Specs, St) ->
     _Th2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [['imm-sym', "bounds"]], nil, nil), _Th1),
     xa_air_rt_open_blk(al_car(R), nil, nil, _Th2).
 
-%% Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-%% "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
-%% rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
-%% traps and then idx u> len - 8 rejects both negative and too-large idx.
-xa_air_rt_s_idx_specs(Mode, Len, Idx, W) ->
+%% Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+%% "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
+%% Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
+%% and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+xa_air_rt_s_idx_specs(Mode, Len, Idx, Span) ->
     Neg = ["l.lt", Idx, ['imm-i', 0]],
     HasEnd = ((Mode =:= "both") orelse (Mode =:= "end")),
     case (not (al_truthy(HasEnd) orelse (Mode =:= "neg") orelse (Mode =:= "none"))) of
         true -> error(("xa-air-rt: unknown typed Alien-S check mode " ++ al_str(Mode)));
-        false -> case ((W == 8) andalso al_truthy(HasEnd)) of
-            true -> [["l.lt", Len, ['imm-i', 8]], ["sub8", Len], ["l.ugt", Idx, tmp]];
+        false -> case ((Span > 1) andalso al_truthy(HasEnd)) of
+            true -> [["l.lt", Len, ['imm-i', Span]], ["subk", Len, Span], ["l.ugt", Idx, tmp]];
             false -> case (Mode =:= "none") of
                 true -> nil;
-                false -> case (W == 8) of
+                false -> case (Span > 1) of
                     true -> [Neg];
                     false -> case (Mode =:= "both") of
                         true -> [Neg, ["l.ge", Idx, Len]];
@@ -1606,6 +1606,103 @@ xa_air_rt_s_byte_put(Mode, Ptr, Len, Idx, Val, St) ->
     St1 = xa_air_rt_s_guarded(Specs, St),
     Bval = xa_air_rt_emit1("cv_", "i8", "l.trunc", [['imm-type', "i8"], Val], St1),
     xa_air_rt_emit0("l.store", [['imm-type', "i8"], Ptr, Idx, al_car(al_car(Bval))], al_cdr(Bval)).
+
+%% Maps typed Alien-S access byte width (1, 2, 4, or 8) to its AIR-L integer memory type string.
+xa_air_rt_s_width_ty(W) ->
+    case (W == 1) of
+        true -> "i8";
+        false -> case (W == 2) of
+            true -> "i16";
+            false -> case (W == 4) of
+                true -> "i32";
+                false -> case (W == 8) of
+                    true -> "i64";
+                    false -> error(("xa-air-rt: unsupported Alien-S width " ++ al_str(W)))
+                end
+            end
+        end
+    end.
+
+%% Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+xa_air_rt_s_add_off(Idx, Off, St) ->
+    case (Off == 0) of
+        true -> al_cons(Idx, St);
+        false ->
+            R = xa_air_rt_emit1("fo_", "i64", "l.add", [Idx, ['imm-i', Off]], St),
+            al_cons(al_car(al_car(R)), al_cdr(R))
+    end.
+
+%% Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
+%% Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
+%% and zero-extends sub-64-bit loads.
+xa_air_rt_s_load_w(W, Off, Mode, Ptr, Len, Idx, St) ->
+    OkOff = case (is_number(Off) andalso (Off >= 0) andalso ((Off + W) =< 65544)) of
+        true -> true;
+        false -> error(("xa-air-rt: invalid Alien-S field offset " ++ al_str(Off)))
+    end,
+    Specs = xa_air_rt_s_idx_specs(Mode, Len, Idx, (Off + W)),
+    St1 = case (Specs =:= nil orelse Specs =:= []) of
+        true -> St;
+        false -> xa_air_rt_s_guarded(Specs, St)
+    end,
+    Aoff = xa_air_rt_s_add_off(Idx, Off, St1),
+    Mty = xa_air_rt_s_width_ty(W),
+    Ld = xa_air_rt_emit1("ld_", Mty, "l.load", [['imm-type', Mty], Ptr, al_car(Aoff)], al_cdr(Aoff)),
+    case (W == 8) of
+        true -> Ld;
+        false -> xa_air_rt_emit1("cv_", "i64", "l.zext", [['imm-type', "i64"], al_car(al_car(Ld))], al_cdr(Ld))
+    end.
+
+%% Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
+%% Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+xa_air_rt_s_put_w(W, Off, Mode, Ptr, Len, Idx, Val, St) ->
+    OkOff = case (is_number(Off) andalso (Off >= 0) andalso ((Off + W) =< 65544)) of
+        true -> true;
+        false -> error(("xa-air-rt: invalid Alien-S field offset " ++ al_str(Off)))
+    end,
+    Ispecs = xa_air_rt_s_idx_specs(Mode, Len, Idx, (Off + W)),
+    Vmax = case (W == 1) of
+        true -> 255;
+        false -> case (W == 2) of
+            true -> 65535;
+            false -> case (W == 4) of
+                true -> 4294967295;
+                false -> -1
+            end
+        end
+    end,
+    Specs = case (Vmax >= 0) of
+        true -> xa_append_fast(Ispecs, [["l.ugt", Val, ['imm-i', Vmax]]]);
+        false -> Ispecs
+    end,
+    St1 = case (Specs =:= nil orelse Specs =:= []) of
+        true -> St;
+        false -> xa_air_rt_s_guarded(Specs, St)
+    end,
+    Aoff = xa_air_rt_s_add_off(Idx, Off, St1),
+    Mty = xa_air_rt_s_width_ty(W),
+    case (W == 8) of
+        true -> xa_air_rt_emit0("l.store", [['imm-type', "i64"], Ptr, al_car(Aoff), Val], al_cdr(Aoff));
+        false ->
+            Tval = xa_air_rt_emit1("cv_", Mty, "l.trunc", [['imm-type', Mty], Val], al_cdr(Aoff)),
+            xa_air_rt_emit0(
+                "l.store",
+                [['imm-type', Mty], Ptr, al_car(Aoff), al_car(al_car(Tval))],
+                al_cdr(Tval)
+            )
+    end.
+
+%% Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
+xa_air_rt_s_call_leaf(Fnm, Vals, St) ->
+    Ops = xa_air_rt_collect_ops(Vals, nil),
+    xa_air_rt_emit1_attrs(
+        "sl_",
+        "i64",
+        "call.rt",
+        al_cons(['imm-sym', Fnm], Ops),
+        [["nogc", true], ["eff", 99]],
+        St
+    ).
 
 %% Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
@@ -1679,204 +1776,218 @@ xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
                                                         al_car(al_nth(2, Vals)),
                                                         St
                                                     );
-                                                    false -> case (Kind =:= load) of
-                                                        true -> xa_air_rt_emit1(
-                                                            "ld_",
-                                                            Extra,
-                                                            "l.load",
-                                                            [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
+                                                    false -> case (Kind =:= 's-load-w') of
+                                                        true -> xa_air_rt_s_load_w(
+                                                            al_nth(0, Extra),
+                                                            al_nth(1, Extra),
+                                                            al_nth(2, Extra),
+                                                            al_car(al_nth(0, Vals)),
+                                                            al_car(al_nth(1, Vals)),
+                                                            al_car(al_nth(2, Vals)),
                                                             St
                                                         );
-                                                        false -> case (Kind =:= 'load-acq') of
-                                                            true -> xa_air_rt_emit1_attrs(
-                                                                "la_",
-                                                                Extra,
-                                                                "l.load.acq",
-                                                                [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
-                                                                [["ord", "acq"]],
-                                                                St
-                                                            );
-                                                            false -> case (Kind =:= 'load-vol') of
+                                                        false -> case (Kind =:= 's-call-leaf') of
+                                                            true -> xa_air_rt_s_call_leaf(Extra, Vals, St);
+                                                            false -> case (Kind =:= load) of
                                                                 true -> xa_air_rt_emit1(
-                                                                    "lv_",
+                                                                    "ld_",
                                                                     Extra,
-                                                                    "l.load.vol",
+                                                                    "l.load",
                                                                     [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
                                                                     St
                                                                 );
-                                                                false -> case (Kind =:= xadd) of
+                                                                false -> case (Kind =:= 'load-acq') of
                                                                     true -> xa_air_rt_emit1_attrs(
-                                                                        "xa_",
+                                                                        "la_",
                                                                         Extra,
-                                                                        "l.xadd",
-                                                                        [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
-                                                                        [["ord", "sc"]],
+                                                                        "l.load.acq",
+                                                                        [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
+                                                                        [["ord", "acq"]],
                                                                         St
                                                                     );
-                                                                    false -> case (Kind =:= xchg) of
-                                                                        true -> xa_air_rt_emit1_attrs(
-                                                                            "xx_",
+                                                                    false -> case (Kind =:= 'load-vol') of
+                                                                        true -> xa_air_rt_emit1(
+                                                                            "lv_",
                                                                             Extra,
-                                                                            "l.xchg",
-                                                                            [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
-                                                                            [["ord", "sc"]],
+                                                                            "l.load.vol",
+                                                                            [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
                                                                             St
                                                                         );
-                                                                        false -> case (Kind =:= loadx) of
-                                                                            true -> Mty_1 = al_nth(0, Extra),
-                                                                            Sc = al_nth(1, Extra),
-                                                                            Disp = al_nth(2, Extra),
-                                                                            xa_air_rt_emit1(
-                                                                                "lx_",
-                                                                                Mty_1,
-                                                                                "l.loadx",
-                                                                                [
-                                                                                    ['imm-type', Mty_1],
-                                                                                    al_car(al_nth(0, Vals)),
-                                                                                    al_car(al_nth(1, Vals)),
-                                                                                    ['imm-i', Sc],
-                                                                                    ['imm-i', Disp]
-                                                                                ],
+                                                                        false -> case (Kind =:= xadd) of
+                                                                            true -> xa_air_rt_emit1_attrs(
+                                                                                "xa_",
+                                                                                Extra,
+                                                                                "l.xadd",
+                                                                                [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+                                                                                [["ord", "sc"]],
                                                                                 St
                                                                             );
-                                                                            false -> case (Kind =:= 'call-expr') of
-                                                                                true -> Fnm = Extra,
-                                                                                H = xa_sb_get(Fnm, xa_air_rt_st_sigs(St)),
-                                                                                Rets = case (H =:= nil orelse H =:= []) of
-                                                                                    true -> nil;
-                                                                                    false -> al_cdr(H)
-                                                                                end,
-                                                                                Rty_1 = case (is_list(Rets) andalso Rets =/= []) of
-                                                                                    true -> al_car(Rets);
-                                                                                    false -> error(("xa-air-rt: void/unknown call in expr: " ++ Fnm))
-                                                                                end,
-                                                                                Ops = xa_air_rt_collect_ops(Vals, nil),
-                                                                                case al_truthy(xa_air_rt_nogc_ext_p(Fnm)) of
-                                                                                    true ->
-                                                                                        xa_air_rt_emit1_attrs(
-                                                                                            "cr_",
-                                                                                            Rty_1,
-                                                                                            "call.rt",
-                                                                                            al_cons(['imm-sym', Fnm], Ops),
-                                                                                            [["nogc", true], ["eff", 3]],
-                                                                                            St
-                                                                                        );
-                                                                                    false -> xa_air_rt_emit1("cr_", Rty_1, "call", al_cons(['imm-sym', Fnm], Ops), St)
-                                                                                end;
-                                                                                false -> case (Kind =:= 'call-clo-expr') of
-                                                                                    true -> Ops_1 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                    xa_air_rt_emit1("cc_", "val", "call.clo", Ops_1, St);
-                                                                                    false -> case (Kind =:= 'call-rt-expr') of
-                                                                                        true -> Fnm_1 = Extra,
-                                                                                        H_1 = xa_sb_get(Fnm_1, xa_air_rt_st_sigs(St)),
-                                                                                        Rets_1 = case (H_1 =:= nil orelse H_1 =:= []) of
-                                                                                            true -> ["val"];
-                                                                                            false -> al_cdr(H_1)
+                                                                            false -> case (Kind =:= xchg) of
+                                                                                true -> xa_air_rt_emit1_attrs(
+                                                                                    "xx_",
+                                                                                    Extra,
+                                                                                    "l.xchg",
+                                                                                    [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+                                                                                    [["ord", "sc"]],
+                                                                                    St
+                                                                                );
+                                                                                false -> case (Kind =:= loadx) of
+                                                                                    true -> Mty_1 = al_nth(0, Extra),
+                                                                                    Sc = al_nth(1, Extra),
+                                                                                    Disp = al_nth(2, Extra),
+                                                                                    xa_air_rt_emit1(
+                                                                                        "lx_",
+                                                                                        Mty_1,
+                                                                                        "l.loadx",
+                                                                                        [
+                                                                                            ['imm-type', Mty_1],
+                                                                                            al_car(al_nth(0, Vals)),
+                                                                                            al_car(al_nth(1, Vals)),
+                                                                                            ['imm-i', Sc],
+                                                                                            ['imm-i', Disp]
+                                                                                        ],
+                                                                                        St
+                                                                                    );
+                                                                                    false -> case (Kind =:= 'call-expr') of
+                                                                                        true -> Fnm = Extra,
+                                                                                        H = xa_sb_get(Fnm, xa_air_rt_st_sigs(St)),
+                                                                                        Rets = case (H =:= nil orelse H =:= []) of
+                                                                                            true -> nil;
+                                                                                            false -> al_cdr(H)
                                                                                         end,
-                                                                                        Rty_2 = case (is_list(Rets_1) andalso Rets_1 =/= []) of
-                                                                                            true -> al_car(Rets_1);
-                                                                                            false -> "val"
+                                                                                        Rty_1 = case (is_list(Rets) andalso Rets =/= []) of
+                                                                                            true -> al_car(Rets);
+                                                                                            false -> error(("xa-air-rt: void/unknown call in expr: " ++ Fnm))
                                                                                         end,
-                                                                                        Ops_2 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                        xa_air_rt_emit1("rt_", Rty_2, "call.rt", al_cons(['imm-sym', Fnm_1], Ops_2), St);
-                                                                                        false -> case (Kind =:= 'call-ext-expr') of
-                                                                                            true -> Csym = al_nth(0, Extra),
-                                                                                            Nfixed = al_nth(1, Extra),
-                                                                                            Rty_3 = al_nth(2, Extra),
-                                                                                            Ops_3 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                            xa_air_rt_emit1(
-                                                                                                "cx_",
-                                                                                                Rty_3,
-                                                                                                "call.ext",
-                                                                                                [['imm-sym', Csym] | al_cons(['imm-i', Nfixed], Ops_3)],
-                                                                                                St
-                                                                                            );
-                                                                                            false -> case (Kind =:= 'call-ext-raw-expr') of
-                                                                                                true -> Csym_1 = al_nth(0, Extra),
-                                                                                                Nfixed_1 = al_nth(1, Extra),
-                                                                                                Rty_4 = al_nth(2, Extra),
-                                                                                                Ops_4 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                                xa_air_rt_emit1(
+                                                                                        Ops = xa_air_rt_collect_ops(Vals, nil),
+                                                                                        case al_truthy(xa_air_rt_nogc_ext_p(Fnm)) of
+                                                                                            true ->
+                                                                                                xa_air_rt_emit1_attrs(
                                                                                                     "cr_",
-                                                                                                    Rty_4,
-                                                                                                    "call.ext.raw",
-                                                                                                    [['imm-sym', Csym_1] | al_cons(['imm-i', Nfixed_1], Ops_4)],
+                                                                                                    Rty_1,
+                                                                                                    "call.rt",
+                                                                                                    al_cons(['imm-sym', Fnm], Ops),
+                                                                                                    [["nogc", true], ["eff", 3]],
                                                                                                     St
                                                                                                 );
-                                                                                                false -> case (Kind =:= 'sys-expr') of
-                                                                                                    true -> Ops_5 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                                    case al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(St))) of
-                                                                                                        true ->
-                                                                                                            xa_air_rt_emit1(
-                                                                                                                "sy_",
-                                                                                                                "i64",
-                                                                                                                "call",
-                                                                                                                al_cons(['imm-sym', xa_air_rt_sys_pal_name(Extra)], Ops_5),
-                                                                                                                St
-                                                                                                            );
-                                                                                                        false -> xa_air_rt_emit1("sy_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_5), St)
-                                                                                                    end;
-                                                                                                    false -> case (Kind =:= vload) of
-                                                                                                        true -> xa_air_rt_emit1(
-                                                                                                            "vl_",
-                                                                                                            Extra,
-                                                                                                            "v.load",
-                                                                                                            [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
+                                                                                            false -> xa_air_rt_emit1("cr_", Rty_1, "call", al_cons(['imm-sym', Fnm], Ops), St)
+                                                                                        end;
+                                                                                        false -> case (Kind =:= 'call-clo-expr') of
+                                                                                            true -> Ops_1 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                            xa_air_rt_emit1("cc_", "val", "call.clo", Ops_1, St);
+                                                                                            false -> case (Kind =:= 'call-rt-expr') of
+                                                                                                true -> Fnm_1 = Extra,
+                                                                                                H_1 = xa_sb_get(Fnm_1, xa_air_rt_st_sigs(St)),
+                                                                                                Rets_1 = case (H_1 =:= nil orelse H_1 =:= []) of
+                                                                                                    true -> ["val"];
+                                                                                                    false -> al_cdr(H_1)
+                                                                                                end,
+                                                                                                Rty_2 = case (is_list(Rets_1) andalso Rets_1 =/= []) of
+                                                                                                    true -> al_car(Rets_1);
+                                                                                                    false -> "val"
+                                                                                                end,
+                                                                                                Ops_2 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                                xa_air_rt_emit1("rt_", Rty_2, "call.rt", al_cons(['imm-sym', Fnm_1], Ops_2), St);
+                                                                                                false -> case (Kind =:= 'call-ext-expr') of
+                                                                                                    true -> Csym = al_nth(0, Extra),
+                                                                                                    Nfixed = al_nth(1, Extra),
+                                                                                                    Rty_3 = al_nth(2, Extra),
+                                                                                                    Ops_3 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                                    xa_air_rt_emit1(
+                                                                                                        "cx_",
+                                                                                                        Rty_3,
+                                                                                                        "call.ext",
+                                                                                                        [['imm-sym', Csym] | al_cons(['imm-i', Nfixed], Ops_3)],
+                                                                                                        St
+                                                                                                    );
+                                                                                                    false -> case (Kind =:= 'call-ext-raw-expr') of
+                                                                                                        true -> Csym_1 = al_nth(0, Extra),
+                                                                                                        Nfixed_1 = al_nth(1, Extra),
+                                                                                                        Rty_4 = al_nth(2, Extra),
+                                                                                                        Ops_4 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                                        xa_air_rt_emit1(
+                                                                                                            "cr_",
+                                                                                                            Rty_4,
+                                                                                                            "call.ext.raw",
+                                                                                                            [['imm-sym', Csym_1] | al_cons(['imm-i', Nfixed_1], Ops_4)],
                                                                                                             St
                                                                                                         );
-                                                                                                        false -> case (Kind =:= vbin) of
-                                                                                                            true -> xa_air_rt_emit1(
-                                                                                                                "vb_",
-                                                                                                                al_cdr(al_nth(0, Vals)),
-                                                                                                                Extra,
-                                                                                                                [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
-                                                                                                                St
-                                                                                                            );
-                                                                                                            false -> case (Kind =:= vfma) of
+                                                                                                        false -> case (Kind =:= 'sys-expr') of
+                                                                                                            true -> Ops_5 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                                            case al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(St))) of
+                                                                                                                true ->
+                                                                                                                    xa_air_rt_emit1(
+                                                                                                                        "sy_",
+                                                                                                                        "i64",
+                                                                                                                        "call",
+                                                                                                                        al_cons(['imm-sym', xa_air_rt_sys_pal_name(Extra)], Ops_5),
+                                                                                                                        St
+                                                                                                                    );
+                                                                                                                false -> xa_air_rt_emit1("sy_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_5), St)
+                                                                                                            end;
+                                                                                                            false -> case (Kind =:= vload) of
                                                                                                                 true -> xa_air_rt_emit1(
-                                                                                                                    "vf_",
-                                                                                                                    al_cdr(al_nth(2, Vals)),
-                                                                                                                    "v.fma",
-                                                                                                                    [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+                                                                                                                    "vl_",
+                                                                                                                    Extra,
+                                                                                                                    "v.load",
+                                                                                                                    [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
                                                                                                                     St
                                                                                                                 );
-                                                                                                                false -> case (Kind =:= vbcast) of
-                                                                                                                    true -> xa_air_rt_emit1("vc_", Extra, "v.broadcast", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
-                                                                                                                    false -> case (Kind =:= vmask) of
+                                                                                                                false -> case (Kind =:= vbin) of
+                                                                                                                    true -> xa_air_rt_emit1(
+                                                                                                                        "vb_",
+                                                                                                                        al_cdr(al_nth(0, Vals)),
+                                                                                                                        Extra,
+                                                                                                                        [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))],
+                                                                                                                        St
+                                                                                                                    );
+                                                                                                                    false -> case (Kind =:= vfma) of
                                                                                                                         true -> xa_air_rt_emit1(
-                                                                                                                            "vm_",
-                                                                                                                            "i64",
-                                                                                                                            "v.movemask",
-                                                                                                                            [['imm-type', al_cdr(al_nth(0, Vals))], al_car(al_nth(0, Vals))],
+                                                                                                                            "vf_",
+                                                                                                                            al_cdr(al_nth(2, Vals)),
+                                                                                                                            "v.fma",
+                                                                                                                            [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
                                                                                                                             St
                                                                                                                         );
-                                                                                                                        false -> case (Kind =:= vred) of
-                                                                                                                            true -> Vty = al_cdr(al_nth(0, Vals)),
-                                                                                                                            case (not al_truthy(xa_air_v_vec_type_p(Vty))) of
-                                                                                                                                true -> error("xa-air-rt: vred expects a (vec ELEM LANES) operand");
-                                                                                                                                false -> case (al_truthy(xa_air_v_float_type_p(al_nth(1, Vty))) andalso
-                                                                                                                                    ((Extra =:= "and") orelse (Extra =:= "or") orelse (Extra =:= "xor"))) of
-                                                                                                                                    true -> error("xa-air-rt: vred and/or/xor needs integer lanes");
-                                                                                                                                    false -> xa_air_rt_emit1(
-                                                                                                                                        "vr_",
-                                                                                                                                        al_nth(1, Vty),
-                                                                                                                                        "v.reduce",
-                                                                                                                                        [['imm-sym', Extra], ['imm-type', Vty], al_car(al_nth(0, Vals))],
-                                                                                                                                        St
-                                                                                                                                    )
-                                                                                                                                end
-                                                                                                                            end;
-                                                                                                                            false -> case (Kind =:= vwiden) of
-                                                                                                                                true -> xa_air_rt_emit1("vw_", Extra, "v.widen", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
-                                                                                                                                false -> case (Kind =:= vget) of
-                                                                                                                                    true -> xa_air_rt_emit1(
-                                                                                                                                        "vg_",
-                                                                                                                                        al_car(Extra),
-                                                                                                                                        "v.extract",
-                                                                                                                                        [['imm-type', al_car(Extra)], al_car(al_nth(0, Vals)), ['imm-i', al_cdr(Extra)]],
-                                                                                                                                        St
-                                                                                                                                    );
-                                                                                                                                    false -> error("xa-air-rt: unknown expr call kind")
+                                                                                                                        false -> case (Kind =:= vbcast) of
+                                                                                                                            true -> xa_air_rt_emit1("vc_", Extra, "v.broadcast", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
+                                                                                                                            false -> case (Kind =:= vmask) of
+                                                                                                                                true -> xa_air_rt_emit1(
+                                                                                                                                    "vm_",
+                                                                                                                                    "i64",
+                                                                                                                                    "v.movemask",
+                                                                                                                                    [['imm-type', al_cdr(al_nth(0, Vals))], al_car(al_nth(0, Vals))],
+                                                                                                                                    St
+                                                                                                                                );
+                                                                                                                                false -> case (Kind =:= vred) of
+                                                                                                                                    true -> Vty = al_cdr(al_nth(0, Vals)),
+                                                                                                                                    case (not al_truthy(xa_air_v_vec_type_p(Vty))) of
+                                                                                                                                        true -> error("xa-air-rt: vred expects a (vec ELEM LANES) operand");
+                                                                                                                                        false -> case (al_truthy(xa_air_v_float_type_p(al_nth(1, Vty))) andalso
+                                                                                                                                            ((Extra =:= "and") orelse (Extra =:= "or") orelse (Extra =:= "xor"))) of
+                                                                                                                                            true -> error("xa-air-rt: vred and/or/xor needs integer lanes");
+                                                                                                                                            false -> xa_air_rt_emit1(
+                                                                                                                                                "vr_",
+                                                                                                                                                al_nth(1, Vty),
+                                                                                                                                                "v.reduce",
+                                                                                                                                                [['imm-sym', Extra], ['imm-type', Vty], al_car(al_nth(0, Vals))],
+                                                                                                                                                St
+                                                                                                                                            )
+                                                                                                                                        end
+                                                                                                                                    end;
+                                                                                                                                    false -> case (Kind =:= vwiden) of
+                                                                                                                                        true -> xa_air_rt_emit1("vw_", Extra, "v.widen", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
+                                                                                                                                        false -> case (Kind =:= vget) of
+                                                                                                                                            true -> xa_air_rt_emit1(
+                                                                                                                                                "vg_",
+                                                                                                                                                al_car(Extra),
+                                                                                                                                                "v.extract",
+                                                                                                                                                [['imm-type', al_car(Extra)], al_car(al_nth(0, Vals)), ['imm-i', al_cdr(Extra)]],
+                                                                                                                                                St
+                                                                                                                                            );
+                                                                                                                                            false -> error("xa-air-rt: unknown expr call kind")
+                                                                                                                                        end
+                                                                                                                                    end
                                                                                                                                 end
                                                                                                                             end
                                                                                                                         end
@@ -1928,21 +2039,32 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
             al_car(al_nth(3, Vals)),
             St
         );
-        false -> case (Kind =:= store) of
-            true -> xa_air_rt_emit0(
-                "l.store",
-                [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+        false -> case (Kind =:= 's-put-w') of
+            true -> xa_air_rt_s_put_w(
+                al_nth(0, Extra),
+                al_nth(1, Extra),
+                al_nth(2, Extra),
+                al_car(al_nth(0, Vals)),
+                al_car(al_nth(1, Vals)),
+                al_car(al_nth(2, Vals)),
+                al_car(al_nth(3, Vals)),
                 St
             );
-            false -> case (Kind =:= 'store-rel') of
-                true -> xa_air_rt_emit0_attrs(
-                    "l.store.rel",
+            false -> case (Kind =:= store) of
+                true -> xa_air_rt_emit0(
+                    "l.store",
                     [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
-                    [["ord", "rel"]],
                     St
                 );
-                false -> case (Kind =:= 'xadd-void') of
-                    true -> al_cdr(xa_air_rt_emit1_attrs(
+                false -> case (Kind =:= 'store-rel') of
+                    true -> xa_air_rt_emit0_attrs(
+                        "l.store.rel",
+                        [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+                        [["ord", "rel"]],
+                        St
+                    );
+                    false -> case (Kind =:= 'xadd-void') of
+                        true -> al_cdr(xa_air_rt_emit1_attrs(
     "xa_",
     Extra,
     "l.xadd",
@@ -1950,8 +2072,8 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
     [["ord", "sc"]],
     St
 ));
-                    false -> case (Kind =:= 'xchg-void') of
-                        true -> al_cdr(xa_air_rt_emit1_attrs(
+                        false -> case (Kind =:= 'xchg-void') of
+                            true -> al_cdr(xa_air_rt_emit1_attrs(
     "xx_",
     Extra,
     "l.xchg",
@@ -1959,139 +2081,140 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
     [["ord", "sc"]],
     St
 ));
-                        false -> case (Kind =:= storex) of
-                            true -> Mty = al_nth(0, Extra),
-                            Sc = al_nth(1, Extra),
-                            Disp = al_nth(2, Extra),
-                            xa_air_rt_emit0(
-                                "l.storex",
-                                [
-                                    ['imm-type', Mty],
-                                    al_car(al_nth(0, Vals)),
-                                    al_car(al_nth(1, Vals)),
-                                    ['imm-i', Sc],
-                                    ['imm-i', Disp],
-                                    al_car(al_nth(2, Vals))
-                                ],
-                                St
-                            );
-                            false -> case (Kind =:= 'tc-store') of
-                                true -> Sname = Extra,
-                                Sty = xa_air_rt_tc_slot_ty(Sname),
-                                Ops = xa_air_rt_collect_ops(Vals, nil),
-                                xa_air_rt_emit0("l.tc.store", [['imm-type', Sty] | al_cons(['imm-sym', Sname], Ops)], St);
-                                false -> case (Kind =:= 'hp-set') of
-                                    true -> xa_air_rt_emit0("l.hp.set", [al_car(al_nth(0, Vals))], St);
-                                    false -> case (Kind =:= 'hl-set') of
-                                        true -> xa_air_rt_emit0("l.hl.set", [al_car(al_nth(0, Vals))], St);
-                                        false -> case (Kind =:= memcpy) of
-                                            true -> xa_air_rt_emit0("l.memcpy", xa_air_rt_collect_ops(Vals, nil), St);
-                                            false -> case (Kind =:= memset) of
-                                                true -> xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(Vals, nil), St);
-                                                false -> case (Kind =:= 'icache-flush') of
-                                                    true -> xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(Vals, nil), St);
-                                                    false -> case (Kind =:= 'let-mv') of
-                                                        true -> Bs = al_nth(0, Extra),
-                                                        Aop = al_nth(1, Extra),
-                                                        Mty_1 = al_nth(2, Extra),
-                                                        Attrs = al_nth(3, Extra),
-                                                        Ops0 = xa_air_rt_collect_ops(Vals, nil),
-                                                        Ops_1 = case (Mty_1 =:= nil orelse Mty_1 =:= []) of
-                                                            true -> Ops0;
-                                                            false -> al_cons(['imm-type', Mty_1], Ops0)
-                                                        end,
-                                                        Mr = xa_air_rt_fresh_mv_dsts(Bs, "mv_", St, nil, nil),
-                                                        Dsts = al_nth(0, Mr),
-                                                        Vars = al_nth(1, Mr),
-                                                        St1 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts, Aop, Ops_1, nil, nil, Attrs), al_nth(2, Mr)),
-                                                        xa_air_rt_bind_list_slots(Vars, St1);
-                                                        false -> case (Kind =:= 'let-mv-call') of
-                                                            true -> Bs_1 = al_nth(0, Extra),
-                                                            Fnm = al_nth(1, Extra),
-                                                            Ops_2 = al_cons(['imm-sym', Fnm], xa_air_rt_collect_ops(Vals, nil)),
-                                                            Mr_1 = xa_air_rt_fresh_mv_dsts(Bs_1, "mv_", St, nil, nil),
-                                                            Dsts_1 = al_nth(0, Mr_1),
-                                                            Vars_1 = al_nth(1, Mr_1),
-                                                            St1_1 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts_1, "call", Ops_2, nil, nil, nil), al_nth(2, Mr_1)),
-                                                            xa_air_rt_bind_list_slots(Vars_1, St1_1);
-                                                            false -> case (Kind =:= 'let-mv-clo') of
-                                                                true -> Bs_2 = al_nth(0, Extra),
-                                                                Ops_3 = xa_air_rt_collect_ops(Vals, nil),
-                                                                Mr_2 = xa_air_rt_fresh_mv_dsts(Bs_2, "mv_", St, nil, nil),
-                                                                Dsts_2 = al_nth(0, Mr_2),
-                                                                Vars_2 = al_nth(1, Mr_2),
-                                                                St1_2 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts_2, "call.clo", Ops_3, nil, nil, nil), al_nth(2, Mr_2)),
-                                                                xa_air_rt_bind_list_slots(Vars_2, St1_2);
-                                                                false -> case (Kind =:= 'sys-void') of
-                                                                    true -> Ops_4 = xa_air_rt_collect_ops(Vals, nil),
-                                                                    case al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(St))) of
-                                                                        true ->
-                                                                            Pnm = xa_air_rt_sys_pal_name(Extra),
-                                                                            H = xa_sb_get(Pnm, xa_air_rt_st_sigs(St)),
-                                                                            Rets = case (H =:= nil orelse H =:= []) of
-                                                                                true -> nil;
-                                                                                false -> al_cdr(H)
-                                                                            end,
-                                                                            case (is_list(Rets) andalso Rets =/= []) of
-                                                                                true -> al_cdr(xa_air_rt_emit1("sv_", al_car(Rets), "call", al_cons(['imm-sym', Pnm], Ops_4), St));
-                                                                                false -> xa_air_rt_emit0("call", al_cons(['imm-sym', Pnm], Ops_4), St)
-                                                                            end;
-                                                                        false -> al_cdr(xa_air_rt_emit1("sv_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_4), St))
-                                                                    end;
-                                                                    false -> case (Kind =:= 'call-ext-void') of
-                                                                        true -> Csym = al_nth(0, Extra),
-                                                                        Nfixed = al_nth(1, Extra),
-                                                                        Ops_5 = xa_air_rt_collect_ops(Vals, nil),
-                                                                        xa_air_rt_emit0("call.ext", [['imm-sym', Csym] | al_cons(['imm-i', Nfixed], Ops_5)], St);
-                                                                        false -> case (Kind =:= 'call-ext-raw-void') of
-                                                                            true -> Csym_1 = al_nth(0, Extra),
-                                                                            Nfixed_1 = al_nth(1, Extra),
-                                                                            Ops_6 = xa_air_rt_collect_ops(Vals, nil),
-                                                                            xa_air_rt_emit0("call.ext.raw", [['imm-sym', Csym_1] | al_cons(['imm-i', Nfixed_1], Ops_6)], St);
-                                                                            false -> case (Kind =:= 'call-void') of
-                                                                                true -> Fnm_1 = Extra,
-                                                                                H_1 = xa_sb_get(Fnm_1, xa_air_rt_st_sigs(St)),
-                                                                                Rets_1 = case (H_1 =:= nil orelse H_1 =:= []) of
+                            false -> case (Kind =:= storex) of
+                                true -> Mty = al_nth(0, Extra),
+                                Sc = al_nth(1, Extra),
+                                Disp = al_nth(2, Extra),
+                                xa_air_rt_emit0(
+                                    "l.storex",
+                                    [
+                                        ['imm-type', Mty],
+                                        al_car(al_nth(0, Vals)),
+                                        al_car(al_nth(1, Vals)),
+                                        ['imm-i', Sc],
+                                        ['imm-i', Disp],
+                                        al_car(al_nth(2, Vals))
+                                    ],
+                                    St
+                                );
+                                false -> case (Kind =:= 'tc-store') of
+                                    true -> Sname = Extra,
+                                    Sty = xa_air_rt_tc_slot_ty(Sname),
+                                    Ops = xa_air_rt_collect_ops(Vals, nil),
+                                    xa_air_rt_emit0("l.tc.store", [['imm-type', Sty] | al_cons(['imm-sym', Sname], Ops)], St);
+                                    false -> case (Kind =:= 'hp-set') of
+                                        true -> xa_air_rt_emit0("l.hp.set", [al_car(al_nth(0, Vals))], St);
+                                        false -> case (Kind =:= 'hl-set') of
+                                            true -> xa_air_rt_emit0("l.hl.set", [al_car(al_nth(0, Vals))], St);
+                                            false -> case (Kind =:= memcpy) of
+                                                true -> xa_air_rt_emit0("l.memcpy", xa_air_rt_collect_ops(Vals, nil), St);
+                                                false -> case (Kind =:= memset) of
+                                                    true -> xa_air_rt_emit0("l.memset", xa_air_rt_collect_ops(Vals, nil), St);
+                                                    false -> case (Kind =:= 'icache-flush') of
+                                                        true -> xa_air_rt_emit0("l.icache.flush", xa_air_rt_collect_ops(Vals, nil), St);
+                                                        false -> case (Kind =:= 'let-mv') of
+                                                            true -> Bs = al_nth(0, Extra),
+                                                            Aop = al_nth(1, Extra),
+                                                            Mty_1 = al_nth(2, Extra),
+                                                            Attrs = al_nth(3, Extra),
+                                                            Ops0 = xa_air_rt_collect_ops(Vals, nil),
+                                                            Ops_1 = case (Mty_1 =:= nil orelse Mty_1 =:= []) of
+                                                                true -> Ops0;
+                                                                false -> al_cons(['imm-type', Mty_1], Ops0)
+                                                            end,
+                                                            Mr = xa_air_rt_fresh_mv_dsts(Bs, "mv_", St, nil, nil),
+                                                            Dsts = al_nth(0, Mr),
+                                                            Vars = al_nth(1, Mr),
+                                                            St1 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts, Aop, Ops_1, nil, nil, Attrs), al_nth(2, Mr)),
+                                                            xa_air_rt_bind_list_slots(Vars, St1);
+                                                            false -> case (Kind =:= 'let-mv-call') of
+                                                                true -> Bs_1 = al_nth(0, Extra),
+                                                                Fnm = al_nth(1, Extra),
+                                                                Ops_2 = al_cons(['imm-sym', Fnm], xa_air_rt_collect_ops(Vals, nil)),
+                                                                Mr_1 = xa_air_rt_fresh_mv_dsts(Bs_1, "mv_", St, nil, nil),
+                                                                Dsts_1 = al_nth(0, Mr_1),
+                                                                Vars_1 = al_nth(1, Mr_1),
+                                                                St1_1 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts_1, "call", Ops_2, nil, nil, nil), al_nth(2, Mr_1)),
+                                                                xa_air_rt_bind_list_slots(Vars_1, St1_1);
+                                                                false -> case (Kind =:= 'let-mv-clo') of
+                                                                    true -> Bs_2 = al_nth(0, Extra),
+                                                                    Ops_3 = xa_air_rt_collect_ops(Vals, nil),
+                                                                    Mr_2 = xa_air_rt_fresh_mv_dsts(Bs_2, "mv_", St, nil, nil),
+                                                                    Dsts_2 = al_nth(0, Mr_2),
+                                                                    Vars_2 = al_nth(1, Mr_2),
+                                                                    St1_2 = xa_air_rt_push_inst(xa_air_mk_inst(Dsts_2, "call.clo", Ops_3, nil, nil, nil), al_nth(2, Mr_2)),
+                                                                    xa_air_rt_bind_list_slots(Vars_2, St1_2);
+                                                                    false -> case (Kind =:= 'sys-void') of
+                                                                        true -> Ops_4 = xa_air_rt_collect_ops(Vals, nil),
+                                                                        case al_truthy(xa_air_rt_target_pal_sys_p(xa_air_rt_st_target(St))) of
+                                                                            true ->
+                                                                                Pnm = xa_air_rt_sys_pal_name(Extra),
+                                                                                H = xa_sb_get(Pnm, xa_air_rt_st_sigs(St)),
+                                                                                Rets = case (H =:= nil orelse H =:= []) of
                                                                                     true -> nil;
-                                                                                    false -> al_cdr(H_1)
+                                                                                    false -> al_cdr(H)
                                                                                 end,
-                                                                                Ops_7 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                case al_truthy(xa_air_rt_nogc_ext_p(Fnm_1)) of
-                                                                                    true -> xa_air_rt_emit0_attrs(
-                                                                                        "call.rt",
-                                                                                        al_cons(['imm-sym', Fnm_1], Ops_7),
-                                                                                        [["nogc", true], ["eff", 3]],
-                                                                                        St
-                                                                                    );
-                                                                                    false -> case (is_list(Rets_1) andalso Rets_1 =/= []) of
-                                                                                        true -> al_cdr(xa_air_rt_emit1("cv_", al_car(Rets_1), "call", al_cons(['imm-sym', Fnm_1], Ops_7), St));
-                                                                                        false -> xa_air_rt_emit0("call", al_cons(['imm-sym', Fnm_1], Ops_7), St)
-                                                                                    end
+                                                                                case (is_list(Rets) andalso Rets =/= []) of
+                                                                                    true -> al_cdr(xa_air_rt_emit1("sv_", al_car(Rets), "call", al_cons(['imm-sym', Pnm], Ops_4), St));
+                                                                                    false -> xa_air_rt_emit0("call", al_cons(['imm-sym', Pnm], Ops_4), St)
                                                                                 end;
-                                                                                false -> case (Kind =:= 'call-clo-void') of
-                                                                                    true -> Ops_8 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                    al_cdr(xa_air_rt_emit1("cv_", "val", "call.clo", Ops_8, St));
-                                                                                    false -> case (Kind =:= ret) of
-                                                                                        true -> xa_air_rt_close_blk(xa_air_mk_term("ret", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
-                                                                                        false -> case (Kind =:= tailcall) of
-                                                                                            true -> Ops_9 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                            case al_truthy(xa_air_rt_nogc_ext_p(Extra)) of
-                                                                                                true ->
-                                                                                                    xa_air_rt_close_blk(
-                                                                                                        xa_air_mk_term("tailcall.rt", al_cons(['imm-sym', Extra], Ops_9), nil, [["nogc", true], ["eff", 3]]),
-                                                                                                        St
-                                                                                                    );
-                                                                                                false -> xa_air_rt_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Extra], Ops_9), nil, nil), St)
-                                                                                            end;
-                                                                                            false -> case (Kind =:= 'tailcall-clo') of
-                                                                                                true -> xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
-                                                                                                false -> case (Kind =:= vstore) of
-                                                                                                    true -> xa_air_rt_emit0(
-                                                                                                        "v.store",
-                                                                                                        [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
-                                                                                                        St
-                                                                                                    );
-                                                                                                    false -> error("xa-air-rt: unknown stmt call kind")
+                                                                            false -> al_cdr(xa_air_rt_emit1("sv_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_4), St))
+                                                                        end;
+                                                                        false -> case (Kind =:= 'call-ext-void') of
+                                                                            true -> Csym = al_nth(0, Extra),
+                                                                            Nfixed = al_nth(1, Extra),
+                                                                            Ops_5 = xa_air_rt_collect_ops(Vals, nil),
+                                                                            xa_air_rt_emit0("call.ext", [['imm-sym', Csym] | al_cons(['imm-i', Nfixed], Ops_5)], St);
+                                                                            false -> case (Kind =:= 'call-ext-raw-void') of
+                                                                                true -> Csym_1 = al_nth(0, Extra),
+                                                                                Nfixed_1 = al_nth(1, Extra),
+                                                                                Ops_6 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                xa_air_rt_emit0("call.ext.raw", [['imm-sym', Csym_1] | al_cons(['imm-i', Nfixed_1], Ops_6)], St);
+                                                                                false -> case (Kind =:= 'call-void') of
+                                                                                    true -> Fnm_1 = Extra,
+                                                                                    H_1 = xa_sb_get(Fnm_1, xa_air_rt_st_sigs(St)),
+                                                                                    Rets_1 = case (H_1 =:= nil orelse H_1 =:= []) of
+                                                                                        true -> nil;
+                                                                                        false -> al_cdr(H_1)
+                                                                                    end,
+                                                                                    Ops_7 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                    case al_truthy(xa_air_rt_nogc_ext_p(Fnm_1)) of
+                                                                                        true -> xa_air_rt_emit0_attrs(
+                                                                                            "call.rt",
+                                                                                            al_cons(['imm-sym', Fnm_1], Ops_7),
+                                                                                            [["nogc", true], ["eff", 3]],
+                                                                                            St
+                                                                                        );
+                                                                                        false -> case (is_list(Rets_1) andalso Rets_1 =/= []) of
+                                                                                            true -> al_cdr(xa_air_rt_emit1("cv_", al_car(Rets_1), "call", al_cons(['imm-sym', Fnm_1], Ops_7), St));
+                                                                                            false -> xa_air_rt_emit0("call", al_cons(['imm-sym', Fnm_1], Ops_7), St)
+                                                                                        end
+                                                                                    end;
+                                                                                    false -> case (Kind =:= 'call-clo-void') of
+                                                                                        true -> Ops_8 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                        al_cdr(xa_air_rt_emit1("cv_", "val", "call.clo", Ops_8, St));
+                                                                                        false -> case (Kind =:= ret) of
+                                                                                            true -> xa_air_rt_close_blk(xa_air_mk_term("ret", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
+                                                                                            false -> case (Kind =:= tailcall) of
+                                                                                                true -> Ops_9 = xa_air_rt_collect_ops(Vals, nil),
+                                                                                                case al_truthy(xa_air_rt_nogc_ext_p(Extra)) of
+                                                                                                    true ->
+                                                                                                        xa_air_rt_close_blk(
+                                                                                                            xa_air_mk_term("tailcall.rt", al_cons(['imm-sym', Extra], Ops_9), nil, [["nogc", true], ["eff", 3]]),
+                                                                                                            St
+                                                                                                        );
+                                                                                                    false -> xa_air_rt_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Extra], Ops_9), nil, nil), St)
+                                                                                                end;
+                                                                                                false -> case (Kind =:= 'tailcall-clo') of
+                                                                                                    true -> xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
+                                                                                                    false -> case (Kind =:= vstore) of
+                                                                                                        true -> xa_air_rt_emit0(
+                                                                                                            "v.store",
+                                                                                                            [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))],
+                                                                                                            St
+                                                                                                        );
+                                                                                                        false -> error("xa-air-rt: unknown stmt call kind")
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end
@@ -2929,104 +3052,124 @@ xa_air_rt_step_expr_mem(Hd, Form, Kstk, St) ->
                     Kstk,
                     St
                 );
-                false -> case (Hd =:= "load") of
-                    true -> Mty = xa_air_rt_parse_ty(al_nth(1, Form)),
-                    Fm = xa_air_rt_fold_mem(Mty, al_nth(2, Form), al_nth(3, Form)),
-                    case (al_car(Fm) =:= loadx) of
-                        true ->
-                            xa_air_rt_eval_args(
-                                loadx,
-                                [Mty, al_nth(3, Fm), al_nth(4, Fm)],
-                                [al_nth(1, Fm), al_nth(2, Fm)],
-                                nil,
-                                Kstk,
-                                St
-                            );
-                        false -> xa_air_rt_eval_args(load, Mty, [al_nth(1, Fm), al_nth(2, Fm)], nil, Kstk, St)
-                    end;
-                    false -> case (Hd =:= "load-acq") of
-                        true -> Mty_1 = xa_air_rt_parse_ty(al_nth(1, Form)),
-                        xa_air_rt_eval_args('load-acq', Mty_1, [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
-                        false -> case (Hd =:= "load-vol") of
-                            true -> Mty_2 = xa_air_rt_parse_ty(al_nth(1, Form)),
-                            xa_air_rt_eval_args('load-vol', Mty_2, [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
-                            false -> case (Hd =:= "xadd") of
-                                true -> Mty_3 = xa_air_rt_parse_ty(al_nth(1, Form)),
-                                xa_air_rt_eval_args(xadd, Mty_3, [al_nth(2, Form), al_nth(3, Form), al_nth(4, Form)], nil, Kstk, St);
-                                false -> case (Hd =:= "xchg") of
-                                    true -> Mty_4 = xa_air_rt_parse_ty(al_nth(1, Form)),
-                                    xa_air_rt_eval_args(xchg, Mty_4, [al_nth(2, Form), al_nth(3, Form), al_nth(4, Form)], nil, Kstk, St);
-                                    false -> case (Hd =:= "loadx") of
-                                        true -> Mty_5 = xa_air_rt_parse_ty(al_nth(1, Form)),
-                                        Sc = al_nth(4, Form),
-                                        Disp = al_nth(5, Form),
-                                        xa_air_rt_eval_args(loadx, [Mty_5, Sc, Disp], [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
-                                        false -> case (Hd =:= "call") of
-                                            true -> xa_air_rt_eval_args(
-                                                'call-expr',
-                                                xa_air_rt_lbl_str(al_nth(1, Form)),
-                                                al_cdr(al_cdr(Form)),
-                                                nil,
-                                                Kstk,
-                                                St
-                                            );
-                                            false -> case (Hd =:= "call-clo") of
-                                                true -> xa_air_rt_eval_args('call-clo-expr', nil, al_cdr(Form), nil, Kstk, St);
-                                                false -> case (Hd =:= "call-rt") of
+                false -> case (Hd =:= "xa-s-load-w") of
+                    true -> xa_air_rt_eval_args(
+                        's-load-w',
+                        [al_nth(1, Form), al_nth(2, Form), xa_air_rt_kw_str(al_nth(3, Form))],
+                        al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
+                        nil,
+                        Kstk,
+                        St
+                    );
+                    false -> case (Hd =:= "xa-s-call-leaf") of
+                        true -> xa_air_rt_eval_args(
+                            's-call-leaf',
+                            xa_air_rt_lbl_str(al_nth(1, Form)),
+                            al_cdr(al_cdr(Form)),
+                            nil,
+                            Kstk,
+                            St
+                        );
+                        false -> case (Hd =:= "load") of
+                            true -> Mty = xa_air_rt_parse_ty(al_nth(1, Form)),
+                            Fm = xa_air_rt_fold_mem(Mty, al_nth(2, Form), al_nth(3, Form)),
+                            case (al_car(Fm) =:= loadx) of
+                                true ->
+                                    xa_air_rt_eval_args(
+                                        loadx,
+                                        [Mty, al_nth(3, Fm), al_nth(4, Fm)],
+                                        [al_nth(1, Fm), al_nth(2, Fm)],
+                                        nil,
+                                        Kstk,
+                                        St
+                                    );
+                                false -> xa_air_rt_eval_args(load, Mty, [al_nth(1, Fm), al_nth(2, Fm)], nil, Kstk, St)
+                            end;
+                            false -> case (Hd =:= "load-acq") of
+                                true -> Mty_1 = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                xa_air_rt_eval_args('load-acq', Mty_1, [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
+                                false -> case (Hd =:= "load-vol") of
+                                    true -> Mty_2 = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                    xa_air_rt_eval_args('load-vol', Mty_2, [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
+                                    false -> case (Hd =:= "xadd") of
+                                        true -> Mty_3 = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                        xa_air_rt_eval_args(xadd, Mty_3, [al_nth(2, Form), al_nth(3, Form), al_nth(4, Form)], nil, Kstk, St);
+                                        false -> case (Hd =:= "xchg") of
+                                            true -> Mty_4 = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                            xa_air_rt_eval_args(xchg, Mty_4, [al_nth(2, Form), al_nth(3, Form), al_nth(4, Form)], nil, Kstk, St);
+                                            false -> case (Hd =:= "loadx") of
+                                                true -> Mty_5 = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                                Sc = al_nth(4, Form),
+                                                Disp = al_nth(5, Form),
+                                                xa_air_rt_eval_args(loadx, [Mty_5, Sc, Disp], [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
+                                                false -> case (Hd =:= "call") of
                                                     true -> xa_air_rt_eval_args(
-                                                        'call-rt-expr',
+                                                        'call-expr',
                                                         xa_air_rt_lbl_str(al_nth(1, Form)),
                                                         al_cdr(al_cdr(Form)),
                                                         nil,
                                                         Kstk,
                                                         St
                                                     );
-                                                    false -> case (Hd =:= "call-ext") of
-                                                        true -> xa_air_rt_eval_args(
-                                                            'call-ext-expr',
-                                                            [xa_air_rt_lbl_str(al_nth(1, Form)), al_nth(2, Form), "i64"],
-                                                            al_cdr(al_cdr(al_cdr(Form))),
-                                                            nil,
-                                                            Kstk,
-                                                            St
-                                                        );
-                                                        false -> case (Hd =:= "call-ext-raw") of
+                                                    false -> case (Hd =:= "call-clo") of
+                                                        true -> xa_air_rt_eval_args('call-clo-expr', nil, al_cdr(Form), nil, Kstk, St);
+                                                        false -> case (Hd =:= "call-rt") of
                                                             true -> xa_air_rt_eval_args(
-                                                                'call-ext-raw-expr',
-                                                                [xa_air_rt_lbl_str(al_nth(1, Form)), al_nth(2, Form), "i64"],
-                                                                al_cdr(al_cdr(al_cdr(Form))),
+                                                                'call-rt-expr',
+                                                                xa_air_rt_lbl_str(al_nth(1, Form)),
+                                                                al_cdr(al_cdr(Form)),
                                                                 nil,
                                                                 Kstk,
                                                                 St
                                                             );
-                                                            false -> case (Hd =:= "call-ext-ty") of
+                                                            false -> case (Hd =:= "call-ext") of
                                                                 true -> xa_air_rt_eval_args(
                                                                     'call-ext-expr',
-                                                                    [xa_air_rt_lbl_str(al_nth(2, Form)), al_nth(3, Form), xa_air_rt_parse_ty(al_nth(1, Form))],
-                                                                    al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
+                                                                    [xa_air_rt_lbl_str(al_nth(1, Form)), al_nth(2, Form), "i64"],
+                                                                    al_cdr(al_cdr(al_cdr(Form))),
                                                                     nil,
                                                                     Kstk,
                                                                     St
                                                                 );
-                                                                false -> case (Hd =:= "call-ext-raw-ty") of
+                                                                false -> case (Hd =:= "call-ext-raw") of
                                                                     true -> xa_air_rt_eval_args(
                                                                         'call-ext-raw-expr',
-                                                                        [xa_air_rt_lbl_str(al_nth(2, Form)), al_nth(3, Form), xa_air_rt_parse_ty(al_nth(1, Form))],
-                                                                        al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
+                                                                        [xa_air_rt_lbl_str(al_nth(1, Form)), al_nth(2, Form), "i64"],
+                                                                        al_cdr(al_cdr(al_cdr(Form))),
                                                                         nil,
                                                                         Kstk,
                                                                         St
                                                                     );
-                                                                    false -> case (Hd =:= "sys") of
+                                                                    false -> case (Hd =:= "call-ext-ty") of
                                                                         true -> xa_air_rt_eval_args(
-                                                                            'sys-expr',
-                                                                            xa_air_rt_lbl_str(al_nth(1, Form)),
-                                                                            al_cdr(al_cdr(Form)),
+                                                                            'call-ext-expr',
+                                                                            [xa_air_rt_lbl_str(al_nth(2, Form)), al_nth(3, Form), xa_air_rt_parse_ty(al_nth(1, Form))],
+                                                                            al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
                                                                             nil,
                                                                             Kstk,
                                                                             St
                                                                         );
-                                                                        false -> xa_air_rt_step_expr_simd(Hd, Form, Kstk, St)
+                                                                        false -> case (Hd =:= "call-ext-raw-ty") of
+                                                                            true -> xa_air_rt_eval_args(
+                                                                                'call-ext-raw-expr',
+                                                                                [xa_air_rt_lbl_str(al_nth(2, Form)), al_nth(3, Form), xa_air_rt_parse_ty(al_nth(1, Form))],
+                                                                                al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
+                                                                                nil,
+                                                                                Kstk,
+                                                                                St
+                                                                            );
+                                                                            false -> case (Hd =:= "sys") of
+                                                                                true -> xa_air_rt_eval_args(
+                                                                                    'sys-expr',
+                                                                                    xa_air_rt_lbl_str(al_nth(1, Form)),
+                                                                                    al_cdr(al_cdr(Form)),
+                                                                                    nil,
+                                                                                    Kstk,
+                                                                                    St
+                                                                                );
+                                                                                false -> xa_air_rt_step_expr_simd(Hd, Form, Kstk, St)
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -3421,7 +3564,17 @@ xa_air_rt_step_stmt_ctl(Hd, Form, Kstk, St) ->
                                                     Kstk,
                                                     St
                                                 );
-                                                false -> xa_air_rt_step_stmt_mem(Hd, Form, Kstk, St)
+                                                false -> case (Hd =:= "xa-s-put-w") of
+                                                    true -> xa_air_rt_eval_args(
+                                                        's-put-w',
+                                                        [al_nth(1, Form), al_nth(2, Form), xa_air_rt_kw_str(al_nth(3, Form))],
+                                                        al_cdr(al_cdr(al_cdr(al_cdr(Form)))),
+                                                        true,
+                                                        Kstk,
+                                                        St
+                                                    );
+                                                    false -> xa_air_rt_step_stmt_mem(Hd, Form, Kstk, St)
+                                                end
                                             end
                                         end
                                     end

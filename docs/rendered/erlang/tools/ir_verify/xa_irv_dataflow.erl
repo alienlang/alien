@@ -610,11 +610,23 @@ xav_fpm_merge_keys(Ks, A, B, Acc) ->
                         true -> Acc;
                         false -> al_put(Acc, K, M)
                     end;
-                    false -> case al_truthy(Same) of
-                        true -> al_put(Acc, K, maps:get(K, A, nil));
-                        false -> case (K >= 32) of
-                            true -> Acc;
-                            false -> al_put(Acc, K, raw)
+                    false -> case ((K >= 40) andalso (K =< 55)) of
+                        true -> case (maps:is_key(K, A) andalso maps:is_key(K, B)) of
+                            true ->
+                                Va = maps:get(K, A, nil),
+                                Vb = maps:get(K, B, nil),
+                                al_put(Acc, K, case (Va > Vb) of
+                    true -> Va;
+                    false -> Vb
+                end);
+                            false -> Acc
+                        end;
+                        false -> case al_truthy(Same) of
+                            true -> al_put(Acc, K, maps:get(K, A, nil));
+                            false -> case (K >= 32) of
+                                true -> Acc;
+                                false -> al_put(Acc, K, raw)
+                            end
                         end
                     end
                 end

@@ -1,0 +1,93 @@
+#!/usr/bin/env alien-run
+;;; tests/run_alien_s_os_selftest.aln -- Build and run Phase S1 Typed Alien-S & Layer-0 OS primitives self-test
+;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_alien_s_os_selftest.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Invoke an exported function on the compiled self-test driver and require stdout `"ok"`.
+(def run-driver-ok (st-bin fn-name args-str) (!io !exec)
+  (let* ((argv (if (equal args-str "")
+                 (list st-bin "--call" fn-name)
+                 (list st-bin "--call" fn-name "--args" args-str)))
+         (res (sh/exec-cmd argv ""))
+         (out (s/rstrip-nl (at res 1))))
+    (if (and (fx= (at res 0) 0) (equal out "\"ok\""))
+      t
+      (progn
+        (print (cat "FAIL: " fn-name " " args-str " -> " (s/rstrip-nl (cat (at res 1) (at res 2)))))
+        nil))))
+
+;; Execute an emitted native ELF (optionally under qemu) and check exact exit code.
+(def run-elf-expect (elf runner desc want) (!io !exec)
+  (let* ((argv (if (null runner) (list elf) (list runner elf)))
+         (res (sh/exec-cmd argv ""))
+         (rc (at res 0)))
+    (if (fx= rc want)
+      t
+      (progn
+        (print (cat "FAIL: " desc ": exit " (str rc) ", wanted " (str want)))
+        nil))))
+
+;; Run all native Layer-0 OS primitives and boundary-trap probes for one target architecture.
+(def run-arch-suite (st-bin work arch runner) (!io !exec)
+  (let* ((elf (cat work "/os_" arch ".elf"))
+         (qelf (cat "\"" elf "\"")))
+    (and (run-driver-ok st-bin "xa-os-s-emit-kernel-e2e" (cat "(\"" arch "\" " qelf ")"))
+         (run-elf-expect elf runner (cat arch " os_kernel_e2e") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-neg-base-probe" (cat "(\"" arch "\" 0 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " struct field base=0") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-neg-base-probe" (cat "(\"" arch "\" -4 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " struct field base=-4 trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-neg-base-probe" (cat "(\"" arch "\" 52 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " struct field base=52 OOB trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-put16-probe" (cat "(\"" arch "\" 65535 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u16! val=65535") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-put16-probe" (cat "(\"" arch "\" 65536 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u16! val=65536 trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-put16-probe" (cat "(\"" arch "\" -1 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u16! val=-1 trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-put32-probe" (cat "(\"" arch "\" 4294967295 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u32! val=2^32-1 + call-leaf mut reload") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-put32-probe" (cat "(\"" arch "\" 4294967296 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u32! val=2^32 trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-put32-probe" (cat "(\"" arch "\" -1 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " put-u32! val=-1 trap") 99))))
+
+;; Build combined compiler+test driver, run static S1 checks, and run native x86-64 + AArch64 suites.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (comp (env-nonempty "COMPILER" "build/alien-compiler"))
+         (work (if (pairp args) (car args) (sh/mktemp-dir "alien-s-os-selftest")))
+         (own-work (null args))
+         (src-path (cat work "/driver.aln"))
+         (st-bin (cat work "/driver.elf"))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (or (null work) (not (sh/mkdir-p work)))
+      (progn (print-err (cat "FAIL: cannot create " (str work))) 1)
+      (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
+                                           "\n"
+                                           (read-file "tests/alien_s_os_selftest.aln"))))
+             (_ (write-file src-path combined))
+             (build-r (sh/exec-cmd (list comp "--call" "xa-compile-air-m4b-elf-packed"
+                                         "--aln-file-arg" src-path "--out-elf" st-bin) "")))
+        (if (not (fx= (at build-r 0) 0))
+          (progn
+            (print-err (cat "FAIL: compile driver: " (at build-r 1) (at build-r 2)))
+            (if own-work (sh/rm-rf work))
+            1)
+          (let* ((ok-static (run-driver-ok st-bin "xa-os-s-check-static" ""))
+                 (ok-x64 (if ok-static (run-arch-suite st-bin work "x86-64" nil) nil))
+                 (ok-a64 (cond
+                           ((not ok-x64) nil)
+                           ((null qemu) (progn (print "[SKIP] Alien-S S1 aarch64 execution: qemu-aarch64 not found") t))
+                           (t (run-arch-suite st-bin work "aarch64" qemu)))))
+            (if own-work (sh/rm-rf work))
+            (if (and ok-static ok-x64 ok-a64)
+              (progn (print "[PASS] alien-s S1 & Layer-0 OS primitives selftest ok (x86-64 + aarch64)") 0)
+              1)))))))

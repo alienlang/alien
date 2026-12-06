@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 108 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -119,7 +119,7 @@ export function xaAirRtSParams(ps: unknown, env: unknown, abiRev: unknown, ptrRe
       const len_2 = stringToSymbol(("xa-s-len-" + nm));
       const ptr = stringToSymbol(("xa-s-ptr-" + nm));
       const mut = al_equal(ty, [sym("slice"), sym("u8"), sym("mut")]);
-      return xaAirRtSParams(tail(ps), xaSbPut(nm, [ptr, len_2, mut], env), cons([len_2, sym("i64")], cons([base, sym("i64")], abiRev)), cons([ptr, sym("ptr"), [sym("i64->ptr"), base]], ptrRev));
+      return xaAirRtSParams(tail(ps), xaSbPut(nm, [ptr, len_2, mut, base], env), cons([len_2, sym("i64")], cons([base, sym("i64")], abiRev)), cons([ptr, sym("ptr"), [sym("i64->ptr"), base]], ptrRev));
     } else {
       throw new Error("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
     }
@@ -505,7 +505,7 @@ export function xaAirRtSSyms(stk: unknown, acc: unknown): unknown {
 
 /**
  * Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
- * at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+ * slice/field loads yield loaded data, so neither their slice nor their index symbols count.
  */
 export function xaAirRtSFlowSyms(stk: unknown, acc: unknown): unknown {
   if ((stk === null)) {
@@ -517,7 +517,17 @@ export function xaAirRtSFlowSyms(stk: unknown, acc: unknown): unknown {
         : cons(head(stk), acc)
     ));
   } else if ((pairp(head(stk)) &&
-    al_truthy(xaAirRtInListP(head(head(stk)), [sym("at"), sym("at-unchecked"), sym("load-u64")])))) {
+    al_truthy(xaAirRtInListP(
+      head(head(stk)),
+      [
+        sym("at"),
+        sym("at-unchecked"),
+        sym("load-u16"),
+        sym("load-u32"),
+        sym("load-u64"),
+        sym("field-get")
+      ]
+    )))) {
     return xaAirRtSFlowSyms(tail(stk), acc);
   } else if (pairp(head(stk))) {
     return xaAirRtSFlowSyms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
@@ -599,9 +609,9 @@ export function xaAirRtSRelBinds(bs: unknown, rel: unknown, changed: unknown): u
 }
 
 /**
- * One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
- * flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
- * one. Returns (changed . rel).
+ * One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
+ * relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
+ * relevant one. Returns (changed . rel).
  */
 export function xaAirRtSRelPass(stk: unknown, rel: unknown, changed: unknown): unknown {
   if ((stk === null)) {
@@ -613,7 +623,20 @@ export function xaAirRtSRelPass(stk: unknown, rel: unknown, changed: unknown): u
     } else {
       const op = head(f);
       const n = xaListLen(f);
-      const r = (((al_eq(op, sym("at")) || al_eq(op, sym("load-u64")) || al_eq(op, sym("put!"))) && (n >= 3n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(2n, f)], null), rel, changed) : ((al_eq(op, sym("set!")) && (n === 3n) && symbolp(nth(1n, f))) ? xaAirRtSRelFlow(nth(1n, f), nth(2n, f), rel, changed) : (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2n)) ? xaAirRtSRelBinds(nth(1n, f), rel, changed) : (((n === 3n) &&
+      const r = ((al_truthy(xaAirRtInListP(
+          op,
+          [
+            sym("at"),
+            sym("load-u16"),
+            sym("load-u32"),
+            sym("load-u64"),
+            sym("put!"),
+            sym("put-u16!"),
+            sym("put-u32!"),
+            sym("put-u64!")
+          ]
+        )) &&
+        (n >= 3n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(2n, f)], null), rel, changed) : (((al_eq(op, sym("field-get")) || al_eq(op, sym("field-put!"))) && (n >= 5n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(4n, f)], null), rel, changed) : ((al_eq(op, sym("set!")) && (n === 3n) && symbolp(nth(1n, f))) ? xaAirRtSRelFlow(nth(1n, f), nth(2n, f), rel, changed) : (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2n)) ? xaAirRtSRelBinds(nth(1n, f), rel, changed) : (((n === 3n) &&
         al_truthy(xaAirRtInListP(
           op,
           [
@@ -635,7 +658,7 @@ export function xaAirRtSRelPass(stk: unknown, rel: unknown, changed: unknown): u
         } else {
           return cons(changed, rel);
         }
-      })() : cons(changed, rel)))));
+      })() : cons(changed, rel))))));
       return xaAirRtSRelPass(xaAppendFast((pairp(op) ? f : tail(f)), tail(stk)), tail(r), head(r));
     }
   }
@@ -703,10 +726,58 @@ export function xaAirRtSSmallLit(x: unknown): unknown {
   }
 }
 
-/** Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal. */
+/** Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil. */
+export function xaAirRtSConstForm(x: unknown, env: unknown): unknown {
+  const stbl = xaSbGetVal("xa-s-structs", env);
+  if (((stbl === null) || (!pairp(x)))) {
+    return null;
+  } else if ((al_truthy(xaAirRtSFormP(x, 2n)) && al_eq(head(x), sym("sizeof")) && symbolp(nth(1n, x)))) {
+    const se = xaSbGet(symbolToString(nth(1n, x)), stbl);
+    if ((se === null)) {
+      return null;
+    } else {
+      return nth(0n, tail(se));
+    }
+  } else if ((al_truthy(xaAirRtSFormP(x, 3n)) &&
+    al_eq(head(x), sym("offsetof")) &&
+    symbolp(nth(1n, x)) &&
+    symbolp(nth(2n, x)))) {
+    const se = xaSbGet(symbolToString(nth(1n, x)), stbl);
+    if ((se === null)) {
+      return null;
+    } else {
+      const fe = xaSbGet(symbolToString(nth(2n, x)), nth(2n, tail(se)));
+      if ((fe === null)) {
+        return null;
+      } else {
+        return nth(0n, tail(fe));
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil. */
+export function xaAirRtSSmallLitEnv(x: unknown, env: unknown): unknown {
+  const k = xaAirRtSSmallLit(x);
+  if ((!(k === null))) {
+    return k;
+  } else {
+    const ck = xaAirRtSConstForm(x, env);
+    if (((!(ck === null)) && al_truthy(xaAirRtSSmallP(ck)))) {
+      return ck;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const. */
 export function xaAirRtSLinAtom(x: unknown, env: unknown): unknown {
-  if ((!(xaAirRtSSmallLit(x) === null))) {
-    return cons(xaAirRtSZero(), x);
+  const k = xaAirRtSSmallLitEnv(x, env);
+  if ((!(k === null))) {
+    return cons(xaAirRtSZero(), k);
   } else if (symbolp(x)) {
     const e = ((x === null) ? null : xaSbGet(symbolToString(x), env));
     if (((!(e === null)) && al_eq(tail(e), sym("i64")))) {
@@ -730,14 +801,14 @@ export function xaAirRtSLinAtom(x: unknown, env: unknown): unknown {
  * Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
  * Returns (innermost-term . constants innermost-first).
  */
-export function xaAirRtSLinPeel(x: unknown, ks: unknown): unknown {
+export function xaAirRtSLinPeel(x: unknown, env: unknown, ks: unknown): unknown {
   if ((al_truthy(xaAirRtSFormP(x, 3n)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-"))))) {
-    const kr = xaAirRtSSmallLit(nth(2n, x));
-    const kl = (al_eq(head(x), sym("+")) ? xaAirRtSSmallLit(nth(1n, x)) : null);
+    const kr = xaAirRtSSmallLitEnv(nth(2n, x), env);
+    const kl = (al_eq(head(x), sym("+")) ? xaAirRtSSmallLitEnv(nth(1n, x), env) : null);
     if ((!(kr === null))) {
-      return xaAirRtSLinPeel(nth(1n, x), cons((al_eq(head(x), sym("+")) ? kr : (0n - kr)), ks));
+      return xaAirRtSLinPeel(nth(1n, x), env, cons((al_eq(head(x), sym("+")) ? kr : (0n - kr)), ks));
     } else if ((!(kl === null))) {
-      return xaAirRtSLinPeel(nth(2n, x), cons(kl, ks));
+      return xaAirRtSLinPeel(nth(2n, x), env, cons(kl, ks));
     } else {
       return cons(x, ks);
     }
@@ -762,7 +833,7 @@ export function xaAirRtSLinSum(fs: unknown, p: unknown, k: unknown, ks: unknown)
 
 /** Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term. */
 export function xaAirRtSLin(x: unknown, env: unknown, fs: unknown): unknown {
-  const pk = xaAirRtSLinPeel(x, null);
+  const pk = xaAirRtSLinPeel(x, env, null);
   const base = xaAirRtSLinAtom(head(pk), env);
   if ((base === null)) {
     return null;
@@ -1056,8 +1127,29 @@ export function xaAirRtSExprType(x: unknown, env: unknown, fs: unknown): unknown
             : [sym("xa-s-load-u64"), mode, head(sl), nth(1n, sl), idx]
         )
       );
-    } else if ((al_eq(op, sym("ctz")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
-      return cons(sym("i64"), [sym("ctz"), xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs)]);
+    } else if (((al_eq(op, sym("load-u16")) || al_eq(op, sym("load-u32"))) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+      const w = (al_eq(op, sym("load-u16")) ? 2n : 4n);
+      const sl = xaAirRtSSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
+      return cons(sym("i64"), [sym("xa-s-load-w"), w, 0n, mode, head(sl), nth(1n, sl), idx]);
+    } else if ((al_eq(op, sym("sizeof")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      return cons(sym("i64"), nth(0n, xaAirRtSLookupStruct(nth(1n, x), env)));
+    } else if ((al_eq(op, sym("offsetof")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+      return cons(sym("i64"), nth(0n, xaAirRtSLookupField(nth(1n, x), nth(2n, x), env)));
+    } else if ((al_eq(op, sym("field-get")) && al_truthy(xaAirRtSFormP(x, 5n)))) {
+      const fld = xaAirRtSLookupField(nth(1n, x), nth(2n, x), env);
+      const off = nth(0n, fld);
+      const w = nth(1n, fld);
+      const sl = xaAirRtSSlice(nth(3n, x), env);
+      const idx = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(4n, x), sl, (off + w), env, fs);
+      return cons(sym("i64"), [sym("xa-s-load-w"), w, off, mode, head(sl), nth(1n, sl), idx]);
+    } else if ((al_eq(op, sym("call-leaf")) && (xaListLen(x) >= 2n))) {
+      return cons(sym("i64"), xaAirRtSExpandCallLeaf(nth(1n, x), tail(tail(x)), env, fs));
+    } else if ((al_truthy(xaAirRtSUnopP(op)) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      const e = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
+      return cons(sym("i64"), (al_eq(op, sym("bit-not")) ? [sym("xor"), e, -1n] : [op, e]));
     } else if ((al_eq(op, sym("if")) && al_truthy(xaAirRtSFormP(x, 4n)))) {
       const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env, fs);
       const a = xaAirRtSExpr(nth(2n, x), sym("i64"), env, xaAirRtSCondFacts(nth(1n, x), true, env, fs));
@@ -1068,7 +1160,19 @@ export function xaAirRtSExprType(x: unknown, env: unknown, fs: unknown): unknown
     } else if ((al_eq(op, sym("not")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
       return cons(sym("bool"), [sym("not"), xaAirRtSExpr(nth(1n, x), sym("bool"), env, fs)]);
     } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && al_truthy(xaAirRtSBinopP(op)))) {
-      const math = xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]);
+      const math = xaAirRtInListP(
+        op,
+        [
+          sym("+"),
+          sym("-"),
+          sym("*"),
+          sym("umulh"),
+          sym("mulh"),
+          sym("bit-and"),
+          sym("bit-or"),
+          sym("bit-xor")
+        ]
+      );
       const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
       const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
       return cons((al_truthy(math) ? sym("i64") : sym("bool")), [xaAirRtSBinopTarget(op), a, b]);
@@ -1084,6 +1188,14 @@ export function xaAirRtSExprType(x: unknown, env: unknown, fs: unknown): unknown
   }
 }
 
+/** Returns true if op is a whitelisted total 64-bit unary ALU operator. */
+export function xaAirRtSUnopP(op: unknown): unknown {
+  return xaAirRtInListP(
+    op,
+    [sym("ctz"), sym("clz"), sym("popcnt"), sym("bswap64"), sym("neg"), sym("bit-not")]
+  );
+}
+
 /** Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator. */
 export function xaAirRtSBinopP(op: unknown): unknown {
   return xaAirRtInListP(
@@ -1092,6 +1204,8 @@ export function xaAirRtSBinopP(op: unknown): unknown {
       sym("+"),
       sym("-"),
       sym("*"),
+      sym("umulh"),
+      sym("mulh"),
       sym("bit-and"),
       sym("bit-or"),
       sym("bit-xor"),
@@ -1274,6 +1388,23 @@ export function xaAirRtSStmt(x: unknown, env: unknown, fs: unknown, brk: unknown
       const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
       const mode = xaAirRtSCheckMode(nth(2n, x), sl, 1n, env, fs);
       return [[sym("xa-s-byte-put"), mode, head(sl), nth(1n, sl), idx, val], fs, null, brk];
+    } else if (((al_eq(op, sym("put-u16!")) || al_eq(op, sym("put-u32!")) || al_eq(op, sym("put-u64!"))) &&
+      (n === 4n))) {
+      const w = (al_eq(op, sym("put-u16!")) ? 2n : (al_eq(op, sym("put-u32!")) ? 4n : 8n));
+      const sl = xaAirRtSMutSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, w, env, fs);
+      return [[sym("xa-s-put-w"), w, 0n, mode, head(sl), nth(1n, sl), idx, val], fs, null, brk];
+    } else if ((al_eq(op, sym("field-put!")) && (n === 6n))) {
+      const fld = xaAirRtSLookupField(nth(1n, x), nth(2n, x), env);
+      const off = nth(0n, fld);
+      const w = nth(1n, fld);
+      const sl = xaAirRtSMutSlice(nth(3n, x), env);
+      const idx = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
+      const val = xaAirRtSExpr(nth(5n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(4n, x), sl, (off + w), env, fs);
+      return [[sym("xa-s-put-w"), w, off, mode, head(sl), nth(1n, sl), idx, val], fs, null, brk];
     } else if ((al_eq(op, sym("break")) && (n === 1n))) {
       if (al_eq(brk, sym("none"))) {
         throw new Error("Alien-S: break outside while");
@@ -1309,8 +1440,286 @@ export function xaAirRtSStmt(x: unknown, env: unknown, fs: unknown, brk: unknown
   }
 }
 
-/** Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form. */
-export function xaAirRtSExpand(form: unknown): unknown {
+/** Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error. */
+export function xaAirRtSLookupStruct(sname: unknown, env: unknown): unknown {
+  const nm = xaAirRtSName(sname);
+  const stbl = xaSbGetVal("xa-s-structs", env);
+  const e = ((stbl === null) ? null : xaSbGet(nm, stbl));
+  if ((e === null)) {
+    throw new Error(("Alien-S: unknown struct-layout " + nm));
+  } else {
+    return tail(e);
+  }
+}
+
+/** Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error. */
+export function xaAirRtSLookupField(sname: unknown, fname: unknown, env: unknown): unknown {
+  const sd = xaAirRtSLookupStruct(sname, env);
+  const fnm = xaAirRtSName(fname);
+  const fe = xaSbGet(fnm, nth(2n, sd));
+  if ((fe === null)) {
+    throw new Error(("Alien-S: unknown field " + fnm + " in struct-layout " + xaAirRtSName(sname)));
+  } else {
+    return tail(fe);
+  }
+}
+
+/** Returns the byte width of a supported struct-layout field type (`u8`/`u16`/`u32`/`u64`/`i64`) or errors. */
+export function xaAirRtSFieldWidth(ty: unknown): unknown {
+  if (al_eq(ty, sym("u8"))) {
+    return 1n;
+  } else if (al_eq(ty, sym("u16"))) {
+    return 2n;
+  } else if (al_eq(ty, sym("u32"))) {
+    return 4n;
+  } else if ((al_eq(ty, sym("u64")) || al_eq(ty, sym("i64")))) {
+    return 8n;
+  } else {
+    throw new Error("Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64");
+  }
+}
+
+/** Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`. */
+export function xaAirRtSAlignUp(off: unknown, align: unknown): unknown {
+  const rem = al_mod(off, align);
+  if ((rem === 0n)) {
+    return off;
+  } else {
+    return (off + (align - rem));
+  }
+}
+
+/** Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment. */
+export function xaAirRtSParseFields(fs: unknown, packedP: unknown, off: unknown, maxa: unknown, fmap: unknown): unknown {
+  if ((fs === null)) {
+    const tot = (al_truthy(packedP) ? off : xaAirRtSAlignUp(off, maxa));
+    if ((tot > 65536n)) {
+      throw new Error("Alien-S: struct-layout exceeds 65536-byte limit");
+    } else {
+      return [tot, maxa, fmap];
+    }
+  } else {
+    const f = head(fs);
+    const ok = (
+      al_truthy(xaAirRtSFormP(f, 2n))
+        ? true
+        : (() => { throw new Error("Alien-S: expected (field type) in struct-layout"); })()
+    );
+    const fnm = xaAirRtSName(head(f));
+    const dup = (
+      (xaSbGet(fnm, fmap) === null)
+        ? true
+        : (() => { throw new Error(("Alien-S: duplicate struct field " + fnm)); })()
+    );
+    const w = xaAirRtSFieldWidth(nth(1n, f));
+    const fa = (al_truthy(packedP) ? 1n : w);
+    const aoff = xaAirRtSAlignUp(off, fa);
+    const nmaxa = ((fa > maxa) ? fa : maxa);
+    return xaAirRtSParseFields(tail(fs), packedP, (aoff + w), nmaxa, xaSbPut(fnm, [aoff, w], fmap));
+  }
+}
+
+/** Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`. */
+export function xaAirRtSParseStruct(form: unknown, stbl: unknown): unknown {
+  const rest = tail(form);
+  const packedP = (pairp(rest) && (symbolp(head(rest)) && al_equal(symbolToString(head(rest)), ":packed")));
+  const after = (al_truthy(packedP) ? tail(rest) : rest);
+  if ((!(pairp(after) && pairp(tail(after))))) {
+    throw new Error("Alien-S: expected (struct-layout [:packed] Name (field ty) ...)");
+  } else {
+    const snm = xaAirRtSName(head(after));
+    const dup = (
+      (xaSbGet(snm, stbl) === null)
+        ? true
+        : (() => { throw new Error(("Alien-S: duplicate struct-layout " + snm)); })()
+    );
+    const desc = xaAirRtSParseFields(tail(after), packedP, 0n, 1n, new Map());
+    return xaSbPut(snm, desc, stbl);
+  }
+}
+
+/** Returns true if `s` starts with prefix `pfx`. */
+export function xaAirRtSPfxP(s: unknown, pfx: unknown): unknown {
+  const n = al_len(pfx);
+  return (al_bool((al_len(s) >= n)) && al_equal(al_sub(s, 0n, n), pfx));
+}
+
+/** Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces. */
+export function xaAirRtSModFnName(x: unknown): unknown {
+  const nm = xaAirRtSName(x);
+  if ((al_truthy(xaAirRtSPfxP(nm, "rt_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "xa_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "m4b_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "acr_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "xfn_")) ||
+    al_truthy(xaAirRtSPfxP(nm, "alien_")) ||
+    al_equal(nm, "main"))) {
+    throw new Error(("Alien-S: reserved leaf name " + nm));
+  } else {
+    return nm;
+  }
+}
+
+/** Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature. */
+export function xaAirRtSParamKinds(ps: unknown, kindsRev: unknown, nwords: unknown): unknown {
+  if ((ps === null)) {
+    if ((nwords > 6n)) {
+      throw new Error("Alien-S: leaf exceeds 6 flattened ABI parameter words");
+    } else {
+      return reverse(kindsRev);
+    }
+  } else {
+    const p = head(ps);
+    const ok = (
+      al_truthy(xaAirRtSFormP(p, 2n))
+        ? true
+        : (() => { throw new Error("Alien-S: expected (name type) parameter"); })()
+    );
+    const ty = nth(1n, p);
+    if (al_eq(ty, sym("i64"))) {
+      return xaAirRtSParamKinds(tail(ps), cons(sym("i64"), kindsRev), al_wrap((nwords + 1n)));
+    } else if (al_equal(ty, [sym("slice"), sym("u8")])) {
+      return xaAirRtSParamKinds(tail(ps), cons(sym("slice-ro"), kindsRev), al_wrap((nwords + 2n)));
+    } else if (al_equal(ty, [sym("slice"), sym("u8"), sym("mut")])) {
+      return xaAirRtSParamKinds(tail(ps), cons(sym("slice-mut"), kindsRev), al_wrap((nwords + 2n)));
+    } else {
+      throw new Error("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
+    }
+  }
+}
+
+/** Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint. */
+export function xaAirRtSCallArgs(args: unknown, kinds: unknown, env: unknown, fs: unknown, seenSl: unknown, acc: unknown): unknown {
+  if (((args === null) && (kinds === null))) {
+    return reverse(acc);
+  } else if (((args === null) || (kinds === null))) {
+    throw new Error("Alien-S: call-leaf argument count mismatch");
+  } else {
+    const a = head(args);
+    const k = head(kinds);
+    if (al_eq(k, sym("i64"))) {
+      return xaAirRtSCallArgs(tail(args), tail(kinds), env, fs, seenSl, cons(xaAirRtSExpr(a, sym("i64"), env, fs), acc));
+    } else if ((al_eq(k, sym("slice-ro")) || al_eq(k, sym("slice-mut")))) {
+      const sl = (al_eq(k, sym("slice-mut")) ? xaAirRtSMutSlice(a, env) : xaAirRtSSlice(a, env));
+      const snm = xaAirRtSName(a);
+      const prev = xaSbGet(snm, seenSl);
+      const isMut = al_eq(k, sym("slice-mut"));
+      const aliasOk = (
+        ((!(prev === null)) && (al_truthy(isMut) || al_truthy(tail(prev))))
+          ? (() => { throw new Error(("Alien-S: call-leaf passes same slice twice with mutable access: " + snm)); })()
+          : true
+      );
+      const seen1 = xaSbPut(snm, (al_truthy(isMut) ? isMut : ((!(prev === null)) ? tail(prev) : null)), seenSl);
+      return xaAirRtSCallArgs(tail(args), tail(kinds), env, fs, seen1, cons(nth(1n, sl), cons(nth(3n, sl), acc)));
+    } else {
+      throw new Error("Alien-S: internal invalid call-leaf parameter kind");
+    }
+  }
+}
+
+/** Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`. */
+export function xaAirRtSExpandCallLeaf(callee: unknown, args: unknown, env: unknown, fs: unknown): unknown {
+  const cnm = xaAirRtSName(callee);
+  const ftbl = xaSbGetVal("xa-s-fns", env);
+  const e = ((ftbl === null) ? null : xaSbGet(cnm, ftbl));
+  if ((e === null)) {
+    throw new Error(("Alien-S: unknown call-leaf callee " + cnm));
+  } else {
+    return cons(sym("xa-s-call-leaf"), cons(cnm, xaAirRtSCallArgs(args, tail(e), env, fs, new Map(), null)));
+  }
+}
+
+/** Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`. */
+export function xaAirRtSCollectCalls(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirRtSCollectCalls(tail(stk), acc);
+  } else if ((al_truthy(xaAirProperListP(head(stk))) &&
+    (xaListLen(head(stk)) >= 2n) &&
+    al_eq(head(head(stk)), sym("call-leaf")) &&
+    symbolp(nth(1n, head(stk))))) {
+    const cnm = symbolToString(nth(1n, head(stk)));
+    const acc1 = (al_truthy(xaAirRtInListP(cnm, acc)) ? acc : cons(cnm, acc));
+    return xaAirRtSCollectCalls(xaAppendFast(tail(tail(head(stk))), tail(stk)), acc1);
+  } else {
+    return xaAirRtSCollectCalls(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+  }
+}
+
+/** Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS. */
+export function xaAirRtSDagDfs(stk: unknown, edges: unknown, state: unknown): unknown {
+  if ((stk === null)) {
+    return state;
+  } else {
+    const top = head(stk);
+    const kind = head(top);
+    const nm = tail(top);
+    if (al_eq(kind, sym("done"))) {
+      return xaAirRtSDagDfs(tail(stk), edges, xaSbPut(nm, sym("black"), state));
+    } else if (al_eq(xaSbGetVal(nm, state), sym("gray"))) {
+      throw new Error(("Alien-S: recursive call-leaf cycle involving " + nm));
+    } else if (al_eq(xaSbGetVal(nm, state), sym("black"))) {
+      return xaAirRtSDagDfs(tail(stk), edges, state);
+    } else {
+      const callees = xaSbGetVal(nm, edges);
+      return xaAirRtSDagDfs(xaAirRtSPushVisits(callees, cons(cons(sym("done"), nm), tail(stk))), edges, xaSbPut(nm, sym("gray"), state));
+    }
+  }
+}
+
+/** Pushes `(visit . callee)` entries onto the DFS worklist. */
+export function xaAirRtSPushVisits(cs: unknown, stk: unknown): unknown {
+  if ((cs === null)) {
+    return stk;
+  } else {
+    return xaAirRtSPushVisits(tail(cs), cons(cons(sym("visit"), head(cs)), stk));
+  }
+}
+
+/** Checks every leaf in `names` for acyclicity in `edges`. */
+export function xaAirRtSCheckDag(names: unknown, edges: unknown, state: unknown): unknown {
+  if ((names === null)) {
+    return true;
+  } else {
+    return xaAirRtSCheckDag(tail(names), edges, xaAirRtSDagDfs([cons(sym("visit"), head(names))], edges, state));
+  }
+}
+
+/** Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`. */
+export function xaAirRtSScanMod(forms: unknown, stbl: unknown, ftbl: unknown, edges: unknown, defs: unknown, names: unknown): unknown {
+  if ((forms === null)) {
+    return [stbl, ftbl, edges, reverse(defs), reverse(names)];
+  } else {
+    const f = head(forms);
+    if ((!(pairp(f) && al_truthy(xaAirProperListP(f))))) {
+      throw new Error("Alien-S: expected (struct-layout ...) or (def ...) in module");
+    } else if (al_eq(head(f), sym("struct-layout"))) {
+      return xaAirRtSScanMod(tail(forms), xaAirRtSParseStruct(f, stbl), ftbl, edges, defs, names);
+    } else if ((al_eq(head(f), sym("def")) &&
+      (xaListLen(f) >= 6n) &&
+      al_truthy(xaAirProperListP(nth(2n, f))) &&
+      al_eq(nth(3n, f), sym("->")) &&
+      al_eq(nth(4n, f), sym("i64")))) {
+      const nm = xaAirRtSModFnName(nth(1n, f));
+      const dup = (
+        (xaSbGet(nm, ftbl) === null)
+          ? true
+          : (() => { throw new Error(("Alien-S: duplicate leaf def " + nm)); })()
+      );
+      const kinds = xaAirRtSParamKinds(nth(2n, f), null, 0n);
+      const src = tail(tail(tail(tail(tail(f)))));
+      const cs = xaAirRtSCollectCalls(src, null);
+      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, kinds, ftbl), xaSbPut(nm, cs, edges), cons(f, defs), cons(nm, names));
+    } else {
+      throw new Error("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
+    }
+  }
+}
+
+/** Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form. */
+export function xaAirRtSExpandIn(form: unknown, stbl: unknown, ftbl: unknown): unknown {
   if ((!(pairp(form) &&
     al_truthy(xaAirProperListP(form)) &&
     (xaListLen(form) >= 6n) &&
@@ -1323,7 +1732,9 @@ export function xaAirRtSExpand(form: unknown): unknown {
     const name = xaAirRtSName(nth(1n, form));
     const p = xaAirRtSParams(nth(2n, form), new Map(), null, null);
     const src = tail(tail(tail(tail(tail(form)))));
-    const env = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
+    const env0 = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
+    const env1 = ((stbl === null) ? env0 : xaSbPut("xa-s-structs", stbl, env0));
+    const env = ((ftbl === null) ? env1 : xaSbPut("xa-s-fns", ftbl, env1));
     const body = nth(0n, xaAirRtSStmts(src, env, null, sym("none"), null, null));
     const ptrs = nth(2n, p);
     const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
@@ -1332,5 +1743,31 @@ export function xaAirRtSExpand(form: unknown): unknown {
       stmts
     );
   }
+}
+
+/** Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form. */
+export function xaAirRtSExpand(form: unknown): unknown {
+  return xaAirRtSExpandIn(form, null, null);
+}
+
+/** Expands all def forms in a scanned module into routine ASTs in declaration order. */
+export function xaAirRtSExpandDefs(defs: unknown, stbl: unknown, ftbl: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtSExpandDefs(tail(defs), stbl, ftbl, cons(xaAirRtSExpandIn(head(defs), stbl, ftbl), acc));
+  }
+}
+
+/** Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines. */
+export function xaAirRtSExpandMod(forms: unknown): unknown {
+  const sc = xaAirRtSScanMod(forms, new Map(), new Map(), new Map(), null, null);
+  const stbl = nth(0n, sc);
+  const ftbl = nth(1n, sc);
+  const edges = nth(2n, sc);
+  const defs = nth(3n, sc);
+  const names = nth(4n, sc);
+  const dagOk = xaAirRtSCheckDag(names, edges, new Map());
+  return xaAirRtSExpandDefs(defs, stbl, ftbl, null);
 }
 
