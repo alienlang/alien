@@ -775,10 +775,52 @@
 (def- map-dbs ((fx str) (sqls (list str)) (acc (list str))) -> (list str)
   (if (null sqls) (reverse acc) (map-dbs fx (cdr sqls) (cons (schema-db fx (car sqls)) acc))))
 
+;; R58 Bug 4: GENERATED is only a generated-column constraint when followed by ALWAYS AS, else part of the type name.
+(def- test-r58-generated-type ((fx str)) -> bool
+  (let* ((sql "CREATE TABLE t(a GENERATED REAL, b MY GENERATED REAL, c GENERATED ALWAYS REAL, d INT GENERATED ALWAYS AS (a+1) VIRTUAL, e GENERATED REAL GENERATED ALWAYS AS (a+2) STORED)")
+         (ok-ddl
+           (match (ddl/parse-create-table sql)
+             ((res/Err _) nil)
+             ((res/Ok td)
+              (let ((cs (ddl/tabledef-cols td)))
+                (and (fx= (length cs) 5)
+                     (equal (ddl/coldef-decl (nth 0 cs)) "GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 0 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 0 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 1 cs)) "MY GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 1 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 1 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 2 cs)) "GENERATED ALWAYS REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 2 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 2 cs)) 0)
+                     (equal (ddl/coldef-decl (nth 3 cs)) "INT")
+                     (fx= (ddl/coldef-gen (nth 3 cs)) 1)
+                     (equal (ddl/coldef-decl (nth 4 cs)) "GENERATED REAL")
+                     (fx= (ddl/affinity-of (ddl/coldef-decl (nth 4 cs))) 5)
+                     (fx= (ddl/coldef-gen (nth 4 cs)) 2))))))
+         (db-bytes (schema-db fx "CREATE TABLE w(a GENERATED REAL DEFAULT 8, b GENERATED ALWAYS REAL DEFAULT 9)"))
+         (ok-sc
+           (match (sq/sqlite-open db-bytes)
+             ((res/Err _) nil)
+             ((res/Ok db)
+              (match (sq/sqlite-table-info db "w")
+                ((res/Err _) nil)
+                ((res/Ok tb)
+                 (let ((c0 (at (sc/sqlitetable-columns tb) 0))
+                       (c1 (at (sc/sqlitetable-columns tb) 1)))
+                   (and (equal (sc/sqlitecolumn-affinity c0) "REAL")
+                        (equal (sc/sqlitecolumn-affinity c1) "REAL")
+                        (fx= (at (sv/shape-real (sc/sqlitetable-shape tb)) 0) 1)
+                        (fx= (at (sv/shape-real (sc/sqlitetable-shape tb)) 1) 1)
+                        (int? (sc/sqlitecolumn-default c0) 8)
+                        (int? (sc/sqlitecolumn-default c1) 9)))))))))
+    (and (check "R58 Bug4 GENERATED type words keep REAL affinity" ok-ddl)
+         (check "R58 Bug4 GENERATED REAL schema shape real-affinity flags" ok-sc))))
+
 ;; Runs every group; prints nothing (the result marker is the return value).
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
-           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx))
+           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx))
     "ALL_TESTS_PASSED sqlite"
     "FAIL sqlite"))
