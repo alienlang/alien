@@ -576,6 +576,18 @@
                        (t (s/dw-f64-ninf)))))
       (cons emin emax)))
 
+  ;; True iff v is an integer literal, the only kind an IntZone can compare exactly.
+  (def- zone-int-lit-p ((v s/DwVal)) -> bool
+    (match v ((s/DwValI64 _) t) ((s/DwValI32 _) t) (_ nil)))
+
+  ;; True iff v is a float literal, the only kind a FltZone compares.
+  (def- zone-flt-lit-p ((v s/DwVal)) -> bool
+    (match v ((s/DwValF64 _) t) ((s/DwValF32 _) t) (_ nil)))
+
+  ;; True iff v is a string or bytes literal, the only kinds a StrZone compares.
+  (def- zone-str-lit-p ((v s/DwVal)) -> bool
+    (match v ((s/DwValStr _) t) ((s/DwValBytes _) t) (_ nil)))
+
   ;; Sound zone-map predicate check: returns nil ONLY when stripe is PROVEN to have 0 matches.
   (def dw-zone-may-match ((zm DwZoneMap) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
     (match zm
@@ -584,22 +596,24 @@
          (ZmIsNull (fx> nc 0))
          (ZmIsNotNull (fx> nn 0))
          (_
-          (if (fx= nn 0)
-            nil
-            (let ((k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) ((s/DwValDec64 x _) x) (_ 0)))
-                  (k2 (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) ((s/DwValDec64 x _) x) (_ 0))))
-              (if (or (s/dw-val-null-p v1)
-                      (and (match op (ZmBetween t) (_ nil)) (s/dw-val-null-p v2)))
-                nil
-                (match op
-                  (ZmEq (and (<= mn k1) (<= k1 mx)))
-                  (ZmNe (not (and (= mn k1) (= mx k1))))
-                  (ZmLt (< mn k1))
-                  (ZmLe (<= mn k1))
-                  (ZmGt (> mx k1))
-                  (ZmGe (>= mx k1))
-                  (ZmBetween (and (<= k1 k2) (<= mn k2) (>= mx k1)))
-                  (_ t))))))))
+          (cond
+            ((fx= nn 0) nil)
+            ((or (s/dw-val-null-p v1) (and (match op (ZmBetween t) (_ nil)) (s/dw-val-null-p v2))) nil)
+            ;; Only integer literals live in the zone's domain (a Dec64 zone holds unscaled values and a float or
+            ;; string literal has no exact integer image), so any other literal keeps the stripe.
+            ((not (and (zone-int-lit-p v1) (or (not (match op (ZmBetween t) (_ nil))) (zone-int-lit-p v2)))) t)
+            (t
+             (let ((k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0)))
+                   (k2 (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0))))
+               (match op
+                 (ZmEq (and (<= mn k1) (<= k1 mx)))
+                 (ZmNe (not (and (= mn k1) (= mx k1))))
+                 (ZmLt (< mn k1))
+                 (ZmLe (<= mn k1))
+                 (ZmGt (> mx k1))
+                 (ZmGe (>= mx k1))
+                 (ZmBetween (and (<= k1 k2) (<= mn k2) (>= mx k1)))
+                 (_ t))))))))
       ((FltZone mn mx fc nc nanc flags)
        (match op
          (ZmIsNull (fx> nc 0))
@@ -608,8 +622,13 @@
          (_
           (let ((nonnull (or (fx> fc 0) (fx> nanc 0)
                              (not (fx= (fxand flags (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0)))))
-            (if (or (not nonnull) (s/dw-val-null-p v1))
-              nil
+            (cond
+              ((or (not nonnull) (s/dw-val-null-p v1)) nil)
+              ;; A non-float literal has no image in the float zone here, so it never prunes.
+              ((not (and (zone-flt-lit-p v1)
+                         (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-flt-lit-p v2))))
+               t)
+              (t
               (let* ((k1 (s/dw-f64-canon (match v1 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
                      (k2 (s/dw-f64-canon (match v2 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
                      (eb (flt-zone-eff-bounds mn mx fc nanc flags))
@@ -627,14 +646,19 @@
                         (fx<= (s/dw-f64-cmp-total k1 k2) 0)
                         (fx<= (s/dw-f64-cmp-total emin k2) 0)
                         (fx>= (s/dw-f64-cmp-total emax k1) 0)))
-                  (_ t))))))))
+                  (_ t)))))))))
       ((StrZone _ _ mn mx hm nn nc _)
        (match op
          (ZmIsNull (fx> nc 0))
          (ZmIsNotNull (fx> nn 0))
          (_
-          (if (or (fx= nn 0) (s/dw-val-null-p v1))
-            nil
+          (cond
+            ((or (fx= nn 0) (s/dw-val-null-p v1)) nil)
+            ;; A non-string literal has no image in the string zone, so it never prunes.
+            ((not (and (zone-str-lit-p v1)
+                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-str-lit-p v2))))
+             t)
+            (t
             (let ((k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
                   (k2 (match v2 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ ""))))
               (match op
@@ -648,7 +672,7 @@
                                 (fx<= (s/dw-str-cmp k1 k2) 0)
                                 (fx<= (s/dw-str-cmp mn k2) 0)
                                 (or (not hm) (fx>= (s/dw-str-cmp mx k1) 0))))
-                (_ t)))))))))
+                (_ t))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Persisted 256-Bit Split-Block Bloom Filter (Section 3.1 Wire Contract)
