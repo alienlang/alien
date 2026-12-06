@@ -1626,6 +1626,18 @@ static inline int64_t rt_wp_ceil(int64_t n, int64_t d) { return n <= 0 ? 0 : (n 
 
 static inline int64_t rt_wpb_panels(int64_t n) { return rt_wp_ceil(n, RT_WPB_NR); }
 
+/* Decode-sized packed products (M <= 4) are bandwidth bound, and a worker streaming only a
+ * small slice of the weight costs more in pool wake-up and barrier time than it saves. Caps the
+ * worker count at one per RT_WP_DECODE_BYTES of weight (at least one), so tiny K/V projections
+ * stop fanning out across every pool thread; prefill-sized products keep every worker. */
+#define RT_WP_DECODE_BYTES 262144.0
+static inline int rt_wp_decode_cap(int nt, int64_t m, double weight_bytes) {
+    if (m > 4 || nt <= 1) return nt;
+    double cap = weight_bytes / RT_WP_DECODE_BYTES;
+    if (cap < 1.0) return 1;
+    return cap < (double)nt ? (int)cap : nt;
+}
+
 /* Bytes of a bf16 pack: panels x ceil(K / 2) pairs x 32 columns x 4 bytes. */
 static bool rt_wpack_bf16_bytes(int64_t n, int64_t k, int64_t *out) {
     int64_t t = 0;
@@ -1808,7 +1820,7 @@ static bool rt_wp_bf16_gemm(RtState *st, const float *a, const uint8_t *wp, floa
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
     double work = (double)m * (double)n * (double)k;
     int64_t np = rt_wpb_panels(n);
-    int gt = work < 262144.0 ? 1 : (np < nt ? (int)np : nt);
+    int gt = work < 262144.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, 2.0 * (double)n * (double)k);
     int ct = (double)m * (double)k < 65536.0 ? 1 : (m < nt ? (int)m : nt);
     if (ct > 1) rt_pool_run(&st->pool, ct, rt_wpb_cvt_task, &g);
     else rt_wpb_cvt_rows(&g, 0, m);

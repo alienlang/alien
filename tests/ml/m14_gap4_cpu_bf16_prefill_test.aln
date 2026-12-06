@@ -1,7 +1,7 @@
 ;;; tests/ml/m14_gap4_cpu_bf16_prefill_test.aln -- Verifies resident inference weight packs (CPU_WPACK)
 ;;; and the packed CPU kernels behind full-model BF16 inference and multi-row VNNI prefill:
-;;;   - f32 packs: GEMM on a packed weight is bit-identical to the unpacked engine for M >= 2 (M = 1
-;;;     within 1e-5 of the GEMV path) on ragged N/K, and packing never changes the source weight
+;;;   - f32 packs: GEMM on a packed weight is bit-identical to the unpacked engine for every M (a single
+;;;     row keeps the unpacked GEMV) on ragged N/K, and packing never changes the source weight
 ;;;   - q8_vnni packs: QGEMM is bit-identical to the unpacked q8_vnni kernel for every M
 ;;;   - q8_0 packs: M = 1 keeps the unpacked kernel bit for bit; M >= 2 within f32 rounding
 ;;;   - q4_g32 packs: M < 4 keeps the canonical f32-activation reduction bit for bit; M >= 4 runs
@@ -9,8 +9,8 @@
 ;;;   - bf16 packs: GEMM within bf16 rounding of the f32 product (or ERR_UNSUPPORTED, reported as SKIP)
 ;;;   - pack lifecycle (freeing a pack restores the default kernel), wire validation errors, and
 ;;;     the nonfinite-activation contract of packed q8_vnni
-;;;   - mini Llama-3 InferEngine forwards: q8_vnni logits bit-identical with packs, f32-packed logits
-;;;     within 1e-5 of unpacked, BF16-packed logits within bf16 tolerance of FP32
+;;;   - mini Llama-3 InferEngine forwards: q8_vnni and f32-packed logits bit-identical to unpacked,
+;;;     BF16-packed logits within bf16 tolerance of FP32
 ;;;   - pool-parallel EW add/sub/mul/silu and rank-2 COPY_STRIDED match serial results; CPU_POOL_PIN
 ;;;   - the scale benchmark runs every packed mode (FP32, Q8_VNNI, Q4_G32, BF16, B=1/B=4 batching)
 ;;;   - active_handles == 0 after every gate
@@ -126,7 +126,7 @@
     (free-all! sess (list ha hw))
     (cons f32 bf)))
 
-;; f32 packs: bit-identical from 2 rows (1e-5 of the GEMV path at 1 row), source untouched, and
+;; f32 packs: bit-identical at every M (a single row keeps the unpacked GEMV), source untouched, and
 ;; freeing the pack restores the default kernel.
 (def- check-f32-pack! ((sess rt/RtSession) (rf any) (gemm str) (ref f32-vec) (wv f32-vec) (hw i64)
                        (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
@@ -134,7 +134,7 @@
     (progn (assert-err "f32 pack unsupported" rf "ERR_UNSUPPORTED") nil)
     (let* ((d (vec-diff (run-dl! sess gemm) ref 1.0e-3 0 0.0 0.0))
            (_x (assert-true (cat "f32 pack M=" (str m) " N=" (str n) " K=" (str k) " diff=" (str (car d)))
-                            (if (fx>= m 2) (f64= (car d) 0.0) (f64< (car d) 1.0e-5))))
+                            (f64= (car d) 0.0)))
            (_src (assert-true "packing leaves the source weight unchanged"
                               (f64= (car (vec-diff (dl! sess hw) wv 1.0 0 0.0 0.0)) 0.0)))
            (_f (free-all! sess (cdr rf)))
@@ -163,7 +163,7 @@
          (_b5 (check-float-shape! sess 130 64 300 5))
          (_h (assert-handles! "after gate 1" sess 0)))
     (print (cat "  [PASS] Gate 1: "
-                (if (car b1) "f32 packs bit-identical (M >= 2)" "[SKIP] f32 packs: AVX-512F unavailable") ", "
+                (if (car b1) "f32 packs bit-identical (M = 1..130)" "[SKIP] f32 packs: AVX-512F unavailable") ", "
                 (if (cdr b1) "bf16 packs within bf16 rounding" "[SKIP] bf16 packs: AVX-512_BF16 unavailable")))
     b1))
 
@@ -373,7 +373,7 @@
          (_f (if f32-ok
                (let* ((f32 (forward-pair! sess cfg params 'none "f32" prompt))
                       (df (vec-diff (cdr f32) (car f32) 1.0 0 0.0 0.0)))
-                 (assert-true (cat "f32-packed engine logits within 1e-5, diff=" (str (car df))) (f64< (car df) 1.0e-5)))
+                 (assert-true (cat "f32-packed engine logits bit-identical, diff=" (str (car df))) (f64= (car df) 0.0)))
                t))
          (_q (if vnni
                (let* ((q8 (forward-pair! sess cfg params 'q8_vnni "q8_vnni" prompt))
@@ -389,7 +389,7 @@
          (_fr (free-all! sess (cdr r)))
          (_h (assert-handles! "after gate 3" sess 0)))
     (print (cat "  [PASS] Gate 3: InferEngine prefill with packs ("
-                (if f32-ok "f32 within 1e-5" "[SKIP] f32 packs") (if vnni ", q8_vnni bit-identical" "")
+                (if f32-ok "f32 bit-identical" "[SKIP] f32 packs") (if vnni ", q8_vnni bit-identical" "")
                 (if bf16 ", bf16 within bf16 tolerance" "") ")"))
     t))
 
