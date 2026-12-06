@@ -944,15 +944,27 @@
       (let ((n (open-count (at rings i))))
         (hole-rings c rings (fx+ i 1) (fx+ off n) (if (fx>= n 3) (cons (oriented c off (fx+ off n) nil) acc) acc)))))
 
-  ;; Insertion of a hole into a list sorted by leftmost x.
-  (def- insert-hole ((c f64-vec) (h i32-vec) (xs (list i32-vec))) -> (list i32-vec)
-    (if (or (null xs) (not (f64> (f64-vec-ref c (fx* 2 (at h (leftmost c h 1 0)))) (f64-vec-ref c (fx* 2 (at (car xs) (leftmost c (car xs) 1 0)))))))
-      (cons h xs)
-      (cons (car xs) (insert-hole c h (cdr xs)))))
+  ;; Fills (leftmost x, -i, i) sort triples for holes hv[i..).
+  (def- hole-trips ((out !f64-vec) (c f64-vec) (hv (vec i32-vec)) (i i64)) -> !f64-vec
+    (if (fx>= i (len hv))
+      out
+      (let* ((h (at hv i)) (q (fx* 3 i)) (x (f64-vec-ref c (fx* 2 (at h (leftmost c h 1 0))))))
+        (hole-trips (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) (f64 (fx- 0 i))) (fx+ q 2) (f64 i))
+                    c hv (fx+ i 1)))))
 
-  ;; Stable sort of holes by leftmost x.
-  (def- sort-holes ((c f64-vec) (xs (list i32-vec)) (acc (list i32-vec))) -> (list i32-vec)
-    (if (null xs) acc (sort-holes c (cdr xs) (insert-hole c (car xs) acc))))
+  ;; Holes in sorted-triple order, collected from triple i down to 0.
+  (def- trips-holes ((trip f64-vec) (hv (vec i32-vec)) (i i64) (acc (list i32-vec))) -> (list i32-vec)
+    (if (fx< i 0)
+      acc
+      (trips-holes trip hv (fx- i 1) (cons (at hv (f64->int (f64-vec-ref trip (fx+ (fx* 3 i) 2)))) acc))))
+
+  ;; Holes sorted by leftmost x in O(H log H) with no recursion depth; equal keys put later holes first, the order the
+  ;; former insertion sort produced (its O(H^2) scans and H-deep recursion overflowed the stack near 100,000 holes).
+  (def- sort-holes ((c f64-vec) (xs (list i32-vec))) -> (list i32-vec)
+    (let* ((hv (apply vec xs)) (n (len hv)))
+      (if (fx< n 2)
+        xs
+        (trips-holes (gg/sort-triples (hole-trips (gg/f64-vec-zeros (fx* 3 n)) c hv 0) n) hv (fx- n 1) nil))))
 
   ;; Builds the linked ring from vertex ids; lane 6 gets its last node.
   (def- link-ring ((st !i32-vec) (ring i32-vec) (i i64) (last i64)) -> !i32-vec
@@ -990,7 +1002,7 @@
                ((not (all-finite? c 0)) (res/Err "geo: triangulation coordinates must be finite"))
                ((fx< (open-count (at rings 0)) 3) (res/Ok (i32-vec-make 0 0)))
                (t (let* ((shell (oriented c 0 (open-count (at rings 0)) t))
-                         (holes (sort-holes c (hole-rings c rings 1 (open-count (at rings 0)) nil) nil)))
+                         (holes (sort-holes c (hole-rings c rings 1 (open-count (at rings 0)) nil))))
                     (res/Ok (clip-ring c (merge-holes c shell holes)))))))))))
 
   ;; Triangulates one ring given as a flat coordinate vector.
