@@ -1,0 +1,86 @@
+;; regress: modes=o1,o2,gc64k,a64
+;;; Sol-2 R109: uring-ring-pwrite-sync and uring-ring-pread-u8 must reject a descriptor outside [0, 2^31) as EBADF like
+;;; the one-shot builtins (r46_uring_mmap_fd_range): the SQE and pwrite64/pread64 keep only 32 bits of fd, so
+;;; fd + k * 2^32 used to overwrite or read the open file behind fd through a persistent ring. A ring whose own fd was
+;;; closed behind the runtime must fail fast with EBADF and leave every slot reusable. The strace-driven stale-SQE
+;;; cases live in tests/db/r109_uring_ring_fault_test.aln.
+
+;; Out-of-range descriptor values; the first four have the same low 32 bits as fd, so the kernel would see fd.
+(def- bad-fds ((fd i64)) -> (list i64)
+  (list (+ fd 4294967296) (- fd 4294967296) (+ fd 576460752303423488) (+ fd -1152921504606846976)
+        2147483648 4294967295 -1 -100))
+
+;; List of n copies of x.
+(def- rep-str ((n i64) (x str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-str (fx- n 1) x (cons x acc))))
+
+;; List of n copies of the integer x.
+(def- rep-int ((n i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-int (fx- n 1) x (cons x acc))))
+
+;; List of the integers i, i + 1, ..., n - 1.
+(def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
+
+;; Failure list acc with label prepended unless ok holds.
+(def- note ((ok bool) (label str) (acc (list str))) -> (list str)
+  (if ok acc (cons label acc)))
+
+;; Labels of the checks that failed for one bad descriptor on ring rh (1 SQE, then 40 SQEs chunked over 8 entries).
+(def- bad-fd-fails ((rh i64) (bad i64) (acc (list str))) -> (list str) (!fs !fs-ro !try)
+  (let* ((w1 (uring-ring-pwrite-sync rh bad (vec "XXXX") (vec 0) 0))
+         (w40 (uring-ring-pwrite-sync rh bad (apply vec (rep-str 40 "Y" nil)) (apply vec (iota 0 40 nil)) 1))
+         (r1 (at (xa-try (lambda () (uring-ring-pread-u8 rh bad (vec 4) (vec 0)))) 0))
+         (ls40 (apply vec (rep-int 40 1 nil)))
+         (os40 (apply vec (iota 0 40 nil)))
+         (r40 (at (xa-try (lambda () (uring-ring-pread-u8 rh bad ls40 os40))) 0))
+         (tag (cat " fd=" (str bad))))
+    (note (eq r40 'err) (cat "ring-pread40" tag)
+      (note (eq r1 'err) (cat "ring-pread1" tag)
+        (note (fx= w40 -9) (cat "ring-pwrite40" tag " rc=" (str w40))
+          (note (fx= w1 -9) (cat "ring-pwrite1" tag " rc=" (str w1)) acc))))))
+
+;; Labels of failed checks across every bad descriptor, newest last.
+(def- all-fails ((rh i64) (bads (list i64)) (acc (list str))) -> (list str) (!fs !fs-ro !try)
+  (if (null bads) (reverse acc) (all-fails rh (cdr bads) (bad-fd-fails rh (car bads) acc))))
+
+;; With a real io_uring: closing the ring's own fd (io_uring_setup took the lowest free descriptor, probe's) makes a
+;; batch fail with -9 instead of hanging, uring-close still succeeds, and a fresh ring writes. True when io_uring is
+;; unavailable (the slot then uses the pwrite64/pread64 fallback).
+(def- closed-ring-ok ((fd i64)) -> bool (!fs !fs-ro !try)
+  (if (not (fx= (uring-probe) 1))
+    t
+    (let* ((probe (fd-open "/dev/null" 0 0))
+           (_p (fd-close probe))
+           (rh (uring-open 8))
+           (_k (fd-close probe))
+           (w (uring-ring-pwrite-sync rh fd (vec "LOST") (vec 32) 0))
+           (cl (uring-close rh))
+           (rh2 (uring-open 8))
+           (w2 (if (fx> rh2 0) (uring-ring-pwrite-sync rh2 fd (vec "kept") (vec 32) 0) -1))
+           (cl2 (if (fx> rh2 0) (uring-close rh2) -1)))
+      (and (fx> rh 0) (fx= w -9) (fx= cl 0) (fx= w2 4) (fx= cl2 0)))))
+
+;; Write a 16-byte file, probe every bad descriptor through one ring, then check the file and the real fd.
+(def main () -> str (!io !fs !fs-ro !try)
+  (let* ((path (cat "/tmp/sol2_r109_uring_ring_fd_range_" (str (sys-time-ns)) ".bin"))
+         (fd (fd-open path 22 384))
+         (_ (fd-pwrite fd "SECRET-0123456789" 0))
+         (rh (uring-open 8))
+         (fails (if (fx> rh 0) (all-fails rh (bad-fds fd) nil) (list "uring-open")))
+         (w (uring-ring-pwrite-sync rh fd (vec "tail") (vec 20) 1))
+         (r (uring-ring-pread-u8 rh fd (vec 4 4) (vec 0 20)))
+         (cl (uring-close rh))
+         (closed (closed-ring-ok fd))
+         (after (fd-pread fd 17 0))
+         (tail (fd-pread fd 4 32))
+         (_ (fd-close fd))
+         (_ (sys-unlink path)))
+    (cond
+      ((not (null fails)) (cat "FAIL: " (string-join fails ", ")))
+      ((not (equal after "SECRET-0123456789")) (cat "FAIL: file changed to " after))
+      ((not (and (fx= w 4) (fx= (u8-vec-ref (vec-ref r 0) 0) 83) (fx= (u8-vec-ref (vec-ref r 1) 0) 116) (fx= cl 0)))
+       "FAIL: real descriptor no longer works through the ring")
+      ((not closed) "FAIL: closed ring fd")
+      ((not (or (equal tail "") (equal tail "kept"))) (cat "FAIL: closed ring wrote " tail))
+      (t "SOL2_R109_URING_RING_FD_RANGE_OK"))))
