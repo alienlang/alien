@@ -280,15 +280,12 @@
     (let ((r (if above (f64/ val rv) (f64/ rv val))))
       (or (not (f64-finite-p r)) (f64> r max-ratio))))
 
-  ;; Picks the explaining reference for an excluded row: drawn Alien if Alien alone exceeds track/4, else opposite window end.
+  ;; Picks the reference for an excluded row: the nearest drawn Alien arm when one is drawn (README charts compare
+  ;; against Alien), else the opposite window end, whose ratio always explains the exclusion.
   (def- vis-pick-ref (val above track-w drawn-refs)
-    (let* ((max-ratio (f64/ track-w (vis-min-px)))
-           (al-big (lfilter-map
-                     (lambda (r)
-                       (if (and (at r 2) (vis-ratio-exceeds-p val (at r 0) above max-ratio)) r nil))
-                     drawn-refs)))
-      (if (not (null al-big))
-        (vis-extreme-ref al-big above nil)
+    (let ((aliens (lfilter-map (lambda (r) (if (at r 2) r nil)) drawn-refs)))
+      (if (not (null aliens))
+        (vis-extreme-ref aliens (not above) nil)
         (vis-extreme-ref drawn-refs above nil))))
 
   ;; Builds a width-checked verbal note for an out-of-window positive value (or overflowing BigInt when val is nil).
@@ -318,23 +315,17 @@
                    (rlbl (vis-note-label (at ref 1)))
                    (ratio (if above (f64/ val rv) (f64/ rv val)))
                    (mult (if (and (f64-finite-p ratio) (f64-ge ratio 1.0051)) (ml-fmt-x2 ratio) nil))
-                   (verb (if above above-verb below-verb)))
+                   (verb (if above above-verb below-verb))
+                   (head (cat mult " " verb " " rlbl " " (u-mdot) " "))
+                   (gap-p (vis-ratio-exceeds-p val rv above (f64/ bw-max (vis-min-px))))
+                   (why (cond
+                          (gap-p (list "gap too large for a linear chart" "gap too large for linear" "gap too large"))
+                          (above (list "too large to show on this linear chart" "too large for this chart" "too large"))
+                          (t (list "too small to show on this linear chart" "too small for this chart" "too small")))))
               (cond
-                ((and above (not (null mult)) (not (equal mult "n/a")))
+                ((and (not (null mult)) (not (equal mult "n/a")))
                  (vis-pick-fitting
-                   (list (cat mult " " verb " " rlbl " " (u-mdot) " gap too large for a linear chart")
-                         (cat mult " " verb " " rlbl " " (u-mdot) " gap too large for linear")
-                         (cat mult " " verb " " rlbl " " (u-mdot) " gap too large")
-                         "gap too large for a linear chart"
-                         "gap too large")
-                   note-fs bw-max))
-                ((and (not above) (not (null mult)) (not (equal mult "n/a")))
-                 (vis-pick-fitting
-                   (list (cat mult " " verb " " rlbl " " (u-mdot) " too small for a linear chart")
-                         (cat mult " " verb " " rlbl " " (u-mdot) " too small for linear")
-                         (cat mult " " verb " " rlbl " " (u-mdot) " too small")
-                         "too small for a linear chart"
-                         "too small")
+                   (append (lmap (lambda (w) (cat head w)) why) (list (car why) (list-last why)))
                    note-fs bw-max))
                 (above
                  (vis-pick-fitting
