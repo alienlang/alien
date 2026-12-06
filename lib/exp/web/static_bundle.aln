@@ -169,14 +169,14 @@
       nil
       (etag-match-loop inm 0 (len inm) (strip-weak-etag asset-etag))))
 
-  ;; Attach mandatory nosniff, ETag, Cache-Control, Profile A CSP, framing, and optional SW scope headers.
-  (def- apply-bundle-headers ((resp wt/WebResp) (b StaticBundle) (path str) (etag str) (nonce str)) -> wt/WebResp
+  ;; Attach mandatory nosniff, ETag, Cache-Control, Profile A CSP (no per-request nonce because static HTML is served verbatim), framing, and optional SW scope headers.
+  (def- apply-bundle-headers ((resp wt/WebResp) (b StaticBundle) (path str) (etag str)) -> wt/WebResp
     (let* ((r1 (wt/resp-with-header resp "etag" etag))
            (r2 (wt/resp-with-header r1 "cache-control" (static-bundle-cache-control-for-path path)))
            (r3 (wt/resp-with-header r2 "x-content-type-options" "nosniff"))
            (r4 (wt/resp-with-header r3 "x-frame-options" "DENY"))
            (r5 (wt/resp-with-header r4 "referrer-policy" "strict-origin-when-cross-origin"))
-           (r6 (wt/resp-with-header r5 "content-security-policy" (mw/csp-policy-str-opt nonce (staticbundle-csp-cfg b))))
+           (r6 (wt/resp-with-header r5 "content-security-policy" (mw/csp-policy-str-opt "" (staticbundle-csp-cfg b))))
            (scope (staticbundle-sw-scope b)))
       (if (and (sw-script-path-p path) (fx> (len scope) 0))
         (wt/resp-with-header r6 "service-worker-allowed" scope)
@@ -206,17 +206,16 @@
            (if (null va)
              (wt/resp-with-header (wt/resp-text 404 "Asset Not Found") "x-content-type-options" "nosniff")
              (let ((etag (wt/verifiedasset-etag va))
-                   (ct (wt/verifiedasset-content-type va))
-                   (nonce (wt/reqenv-nonce env)))
+                   (ct (wt/verifiedasset-content-type va)))
                (if (if-none-match-p (wt/req-header-get req "if-none-match") etag)
-                 (apply-bundle-headers (wt/resp-empty 304) b path etag nonce)
+                 (apply-bundle-headers (wt/resp-empty 304) b path etag)
                  (let* ((body0 (get (staticbundle-contents b) path))
                         (r0 (cond
                               ((null body0) (wt/resp-with-header (wt/resp-asset-id 200 path) "content-type" ct))
                               ((and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
                                (wt/resp-with-header (wt/resp-raw-html-unsafe 200 body0) "content-type" ct))
                               (t (wt/resp-bytes 200 ct body0)))))
-                   (apply-bundle-headers r0 b path etag nonce))))))))))
+                   (apply-bundle-headers r0 b path etag))))))))))
 
   ;; Adapt a StaticBundle into a pure exp.web.mw WebHandler for direct use with exp.web.server.
   (def static-bundle-handler ((b StaticBundle)) -> (mw/WebHandler !pure)
