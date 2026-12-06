@@ -327,16 +327,38 @@
   ;; 4. Stripe Zone-Map Pruning & Fast Vectorized SelVec Filters
   ;; ---------------------------------------------------------------------------
 
-  ;; Maps a zone-check literal into the zone's raw domain for column type ty, or nil when no sound image exists:
-  ;; a Dec64 zone holds unscaled integers, so only a Dec64 literal of the column's own scale maps onto it.
-  (def- zone-literal ((ty s/DwType) (v s/DwVal)) -> (? s/DwVal)
+  ;; v when it is an integer literal (the only kind an integer-typed column's IntZone orders like dw-val-cmp), else nil.
+  (def- zone-int-lit ((v s/DwVal)) -> (? s/DwVal)
+    (match v ((s/DwValI64 _) v) ((s/DwValI32 _) v) (_ nil)))
+
+  ;; v when it is a float literal (the only kind a float column's FltZone orders like dw-val-cmp), else nil.
+  (def- zone-flt-lit ((v s/DwVal)) -> (? s/DwVal)
+    (match v ((s/DwValF64 _) v) ((s/DwValF32 _) v) (_ nil)))
+
+  ;; Maps a non-NULL zone-check literal into the zone's raw domain for column type ty, or nil when no sound image
+  ;; exists. Zones order only values of the column's own kind: dw-val-cmp puts every BOOL below every integer and
+  ;; every STR below every BYTES whatever their contents, the BOOL IntZone holds 0/1 and one StrZone layout serves
+  ;; strings and bytes, and a Dec64 zone holds unscaled integers (only a Dec64 literal of the column's scale maps).
+  (def- zone-literal-kind ((ty s/DwType) (v s/DwVal)) -> (? s/DwVal)
     (match ty
-      ((s/DwDec64 sc)
-       (match v
-         (s/DwValNull v)
-         ((s/DwValDec64 x s2) (if (fx= s2 sc) (s/DwValI64 x) nil))
-         (_ nil)))
-      (_ v)))
+      ((s/DwDec64 sc) (match v ((s/DwValDec64 x s2) (if (fx= s2 sc) (s/DwValI64 x) nil)) (_ nil)))
+      (s/DwI64 (zone-int-lit v))
+      (s/DwI32 (zone-int-lit v))
+      (s/DwDate32 (zone-int-lit v))
+      (s/DwTsUs (zone-int-lit v))
+      (s/DwF64 (zone-flt-lit v))
+      (s/DwF32 (zone-flt-lit v))
+      (s/DwStrDict (match v ((s/DwValStr _) v) (_ nil)))
+      (s/DwStrView (match v ((s/DwValStr _) v) (_ nil)))
+      (s/DwBytes (match v ((s/DwValBytes _) v) (_ nil)))
+      (_ nil)))
+
+  ;; Maps a zone-check literal for column type ty, or nil to keep the stripe. NULL (IS [NOT] NULL checks and NULL
+  ;; comparisons) maps for every scalar type; FixedF32/ListI64 chunks carry no real zone map, so they never prune.
+  (def- zone-literal ((ty s/DwType) (v s/DwVal)) -> (? s/DwVal)
+    (match v
+      (s/DwValNull (match ty ((s/DwFixedF32 _) nil) (s/DwListI64 nil) (_ v)))
+      (_ (zone-literal-kind ty v))))
 
   ;; Test all extracted zone-map checks against stripe st; returns t iff stripe can be skipped.
   (def- checks-prune-loop ((sc s/DwSchema) (zms (pvec c/DwZoneMap)) (chks (list (tuple i64 c/DwZoneOp s/DwVal s/DwVal)))) -> bool
@@ -537,18 +559,24 @@
              (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
                                      (i32-vec-make (c/dwselvec-len sel) 0) 0)))))
         ((p/PredLike col-idx pat esc)
-         (let ((pfx (dw-like-literal-prefix pat esc)))
-           (if (not (null pfx))
+         ;; The prefix fast path keeps LIKE semantics only on string chunks: PREFIX also accepts BYTES (and reports a
+         ;; different error elsewhere), while LIKE on a non-string value is a type error in the 3VL evaluator.
+         (let ((pfx (dw-like-literal-prefix pat esc))
+               (cols (c/dwchunk-cols ch)))
+           (if (and (not (null pfx)) (fx>= col-idx 0) (fx< col-idx (pvec-len cols))
+                    (match (pvec-ref cols col-idx) ((c/ChunkStrDict _ _ _) t) ((c/ChunkStrView _ _ _ _) t) (_ nil)))
              (dw-filter-chunk-sel sc ch (p/PredPrefix col-idx pfx) sel)
              (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
                                   (i32-vec-make (c/dwselvec-len sel) 0) 0))))
         ((p/PredBetween (p/ExprCol col-idx) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi)))
-         (match (if (raw-int-col-p sc col-idx) (pvec-ref (c/dwchunk-cols ch) col-idx) (c/ChunkI64 (i64-vec-make 0 0) nil))
-           ((c/ChunkI64 d val)
-            (let ((n (c/dwselvec-len sel)))
-              (res/Ok (filter-i64-between-loop d val lo hi (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
-           (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
-                                   (i32-vec-make (c/dwselvec-len sel) 0) 0))))
+         ;; Only a raw integer column takes the lane loop; Dec64 (unscaled lanes) and every other column type use the
+         ;; general 3VL loop, which compares by value.
+         (let ((n (c/dwselvec-len sel)))
+           (if (raw-int-col-p sc col-idx)
+             (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+               ((c/ChunkI64 d val) (res/Ok (filter-i64-between-loop d val lo hi (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+               (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+             (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
         ((p/PredCmp op (p/ExprCol col-idx) (p/ExprLit lit))
          (let ((col (pvec-ref (c/dwchunk-cols ch) col-idx))
                (n (c/dwselvec-len sel)))

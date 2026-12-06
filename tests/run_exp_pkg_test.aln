@@ -101,11 +101,12 @@
 ;;;         qemu-aarch64, the native scale and bomb gates, the randomized mutation harness (no mutant may raise,
 ;;;         2 s per-input bound) and the pyarrow differential oracle ([SKIP] without python3 + pyarrow; Python from
 ;;;         ALIEN_PYTHON_BIN or PATH).
+;;;   dw       AlienDW M1a+M1b suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
+;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
+;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
+;;;            both --strict-types --caps none, every mode plus AArch64 -O2 under qemu-aarch64.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
-;;;   dw       AlienDW M1a suite (tests/dw/run_dw_tests.aln) and the round-54 SQL frontend, mixed numeric comparison,
-;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln, --strict-types --caps none),
-;;;            every mode plus AArch64 -O2 under qemu-aarch64.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
 ;;; (missing optional tools) are passed through and never counted as passes.
 
@@ -1733,16 +1734,20 @@
       (list "--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (list 'o2 'o2gc))
     (run-parquet-oracle repo-dir alien)))
 
-;; Runs the selected experimental test section and returns the (pass . fail) tally.
-;; Section dw: the AlienDW M1a suite (its file and lock tests need the default capabilities) and the round-54 strict
-;; pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
+;; Section dw: the AlienDW M1a+M1b suite (its file and lock tests need the default capabilities) and the round-54 and
+;; round-56 strict pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a TEST SUITE: 8 / 8 PASS" (all-modes))
+    (run-modes repo-dir alien "dw M1a+M1b suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a+M1b TEST SUITE: 9 / 9 PASS"
+      (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "dw_r54" "tests/dw/dw_r54_regress_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_r54" "tests/dw/dw_r54_regress_test.aln")
+    (run-modes repo-dir alien "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
 
+;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
          (t0 (cons 0 0))
