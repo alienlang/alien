@@ -757,6 +757,27 @@
     (print "  [OK] exporter rejects non-unit alpha, rounding_mode and padding_idx")
     t))
 
+;; Symbolic tracing keeps the optional softmax dimension implicit; PyTorch chooses it by rank.
+(def- test-export-softmax! ((py str)) -> bool (!io !exec !fs-ro)
+  (let* ((code (cat "import sys, torch\n"
+                    "from unittest.mock import patch\n"
+                    "from torch.nn import functional as F\n"
+                    "sys.path.insert(0, 'tools/scripts')\n"
+                    "import export_fx_graph as e\n"
+                    "class Implicit(torch.nn.Module):\n"
+                    "    def forward(self, x): return F.softmax(x)\n"
+                    "class ExplicitNone(torch.nn.Module):\n"
+                    "    def forward(self, x): return F.softmax(x, dim=None)\n"
+                    "with patch('torch.export.export', side_effect=RuntimeError('forced trace')):\n"
+                    "    for model in (Implicit(), ExplicitNone()):\n"
+                    "        for shape, axis in (((2, 3, 4), 0), ((2, 3, 4, 5), 1)):\n"
+                    "            graph, _, _, _ = e.export_graph(model, (torch.arange(torch.tensor(shape).prod()).float().reshape(shape),))\n"
+                    "            assert graph['nodes'][0]['attrs']['axis'] == axis, graph\n"))
+         (r (sh/exec-timeout 120 nil (list py "-B" "-c" code) "")))
+    (assert-eq (cat "exporter preserves implicit softmax axis: " (at r 2)) 0 (at r 0))
+    (print "  [OK] exporter preserves implicit softmax axis under FX fallback")
+    t))
+
 ;; Probes re-export, late staging failure, and refusal to replace symlinked bundle members.
 (def- test-export-publication! ((py str) (tmpdir str)) -> bool (!io !exec !fs-ro)
   (let* ((code (cat "import json, sys, torch\n"
@@ -790,6 +811,23 @@
     (print "  [OK] exporter stages all members and rejects existing symlinks")
     t))
 
+;; A real daemon that reports failed process teardown must not leave a verified recipe.
+(def- test-cli-daemon-exit! ((runner str) (daemon str) (dir str) (dst str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ln (sh/sys-which "ln")))
+    (if (null ln)
+      (progn (print "[SKIP] FX CLI daemon exit status: ln not found") t)
+      (let* ((wrap (sh/path-join dir "failed-daemon"))
+             (link (sh/path-join dir "real-daemon")))
+        (assert-eq "link real daemon" 0 (at (sh/exec-cmd (list ln "-s" "--" (sh/abs-path daemon) link) "") 0))
+        (write-file wrap "#!/bin/sh\n\"${0%/*}/real-daemon\" \"$@\" || exit $?\nexit 23\n")
+        (assert-true "chmod test daemon wrapper" (sh/chmod 448 wrap))
+        (let ((r (sh/exec-timeout 120 nil
+                   (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln" "--daemon" wrap "--verify" dir) "")))
+          (assert-eq "nonzero daemon exit rejects recipe" 1 (at r 0))
+          (assert-true (cat "daemon exit status diagnosed: " (at r 2))
+                       (strx/contains (at r 2) "daemon exited with status 23"))
+          (assert-true "nonzero daemon exit removes stale default recipe" (null (sys-lstat dst))))))))
+
 ;; Exercises the CLI's verify-before-publish and stale default recipe cleanup paths.
 (def- test-cli-verification! ((runner str) (daemon str) (tmpdir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((dir (sh/path-join tmpdir "fx-cli"))
@@ -805,6 +843,9 @@
     (let ((r (sh/exec-timeout 120 nil (append argv (list dir)) "")))
       (assert-eq (cat "verified CLI publishes recipe: " (at r 2)) 0 (at r 0))
       (assert-true "successful run writes default recipe" (sh/file-p dst)))
+    (test-cli-daemon-exit! runner daemon dir dst)
+    (let ((r (sh/exec-timeout 120 nil (append argv (list dir)) "")))
+      (assert-eq "restore verified recipe before parity rejection" 0 (at r 0)))
     (write-file gold (fixture-f32 "y" (list 1001.0 -950.95 1201.2 -1101.1)))
     (let* ((custom (sh/path-join tmpdir "custom-plan.json"))
            (_ (write-file custom "preserve custom output\n"))
@@ -890,7 +931,8 @@
 ;; Honors explicit overrides; otherwise resolves the daemon through the source-hash cache.
 (def- daemon-bin () -> str (!io !fs !fs-ro !exec)
   (let* ((fx-bin (sh/getenv-or "ALIEN_FX_TEST_DAEMON" ""))
-         (override (if (equal fx-bin "") (sh/getenv-or "ALIEN_M13_RT_BIN" "") fx-bin)))
+         (override (if (equal fx-bin "")
+                     (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_M13_RT_BIN" "")) fx-bin)))
     (cond
       ((equal override "")
        (let ((r (rt/rt-build-daemon "." nil)))
@@ -906,6 +948,7 @@
 ;; Exports and verifies fixtures and trace fallbacks with the selected daemon.
 (def- test-fixtures! ((tmpdir str) (py str) (daemon str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (test-export-rejections! py)
+  (test-export-softmax! py)
   (test-export-publication! py tmpdir)
   (if (sh/exec-p "build/alien-run")
     (test-cli-verification! "build/alien-run" daemon tmpdir)
