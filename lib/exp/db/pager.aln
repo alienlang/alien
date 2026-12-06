@@ -316,13 +316,13 @@
 
   ;; True when x (any exact integer decoded from disk, a BigInt included) is in the 61-bit fixnum range, checked with
   ;; generic comparisons so a crafted word can never reach an i64-typed parameter or an fx operation.
-  (def- fixp (x) -> bool
+  (def- fixp ((x int)) -> bool
     (and (>= x -1152921504606846976) (<= x 1152921504606846975)))
 
   ;; True when key count n and layout word w4 (raw decoded words) describe a well-formed slot range inside the
   ;; 252-entry page, so a CRC-valid but crafted page can never steer a copy outside its own frame.
-  (def- layout-ok-p (n w4) -> bool
-    (and (>= n 0) (<= n (MAXE)) (>= w4 0) (< w4 1099511627776)
+  (def- layout-ok-p ((n int) (w4 int)) -> bool
+    (and (>= n 0) (<= n (MAXE)) (>= w4 0) (< w4 1099511627776) (fixnump n) (fixnump w4)
          (let ((start (fxand (fxshr w4 32) 65535)))
            (and (fx<= (fx+ start n) (MAXE)) (fx= w4 (layout-word n start))))))
 
@@ -1838,7 +1838,7 @@
 
   ;; First rejection code for bulk entries i.. (prev is the previous key), or 0 when every key is a fixnum strictly
   ;; above its predecessor and every value is a fixnum (compared generically, so a BigInt word is a clean rejection).
-  (def- bulk-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64) prev) -> i64
+  (def- bulk-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64) (prev int)) -> i64
     (if (fx>= i n)
       0
       (let ((k (i64-vec-ref keys i))
