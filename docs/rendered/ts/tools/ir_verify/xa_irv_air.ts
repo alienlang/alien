@@ -1995,6 +1995,7 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "uring-probe",
     "vec",
     "vec-len",
+    "vec-make",
     "vec-ref",
     "vec-set",
     "vecp",

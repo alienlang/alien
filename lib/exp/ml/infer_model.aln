@@ -504,6 +504,7 @@
       ((eq quant-mode 'q4_g32) (if (fx= (fxmod kk 32) 0) 'q4_g32 'q8_0))
       ((eq quant-mode 'q4_g64) (if (fx= (fxmod kk 64) 0) 'q4_g64 'q8_0))
       ((eq quant-mode 'q4_g128) (if (fx= (fxmod kk 128) 0) 'q4_g128 'q8_0))
+      ((quant/quant-ggml-scheme-p quant-mode) (if (fx= (fxmod kk 32) 0) quant-mode 'q8_0))
       (t 'none)))
 
   ;; Rejects head geometry the forward cannot run (q is [m, d_model] split into n_heads x head_dim
@@ -933,6 +934,7 @@
         ((s/ends-with k "up_proj.weight") (cons d-ff d))
         ((s/ends-with k "down_proj.weight") (cons d d-ff))
         ((equal k "lm_head.weight") (cons v d))
+        ((s/ends-with k "embed_tokens.weight") (cons v d))
         (t (cons d d)))))
 
   ;; Returns t iff s equals one of xs.
@@ -1125,10 +1127,11 @@
                     (q ProjPlan) (k ProjPlan) (v ProjPlan) (o ProjPlan)
                     (gate ProjPlan) (up ProjPlan) (down ProjPlan))
 
-  ;; A forward plan: per-layer operands, embedding/final-norm/lm_head operands, the f32 bit literals of
-  ;; 1/d, eps, and the attention scale, (when cos-h > 0) resident RoPE tables for [0, n-pos) plus
-  ;; resident constants, and (when dec-plan-id > 0) a compiled single-token CPU DecodePlan.
-  (struct FwdPlan (layers (list LayerPlan)) (embed str) (wpe str) (norm-w str) (norm-b str) (lm str)
+  ;; A forward plan: per-layer operands, the embedding gather head ("GATHER h:<id>", or "QGATHER <scheme>
+  ;; h:<w> h:<s>" for a GGUF-quantized table), final-norm operands, the lm_head projection, the f32 bit
+  ;; literals of 1/d, eps, and the attention scale, (when cos-h > 0) resident RoPE tables for [0, n-pos)
+  ;; plus resident constants, and (when dec-plan-id > 0) a compiled single-token CPU DecodePlan.
+  (struct FwdPlan (layers (list LayerPlan)) (embed str) (wpe str) (norm-w str) (norm-b str) (lm ProjPlan)
                   (invd-hex str) (eps-hex str) (scale-hex str) (cos-h i64) (sin-h i64) (n-pos i64)
                   (consts (list i64)) (dec-plan-id i64) (dec-width i64) (dec-bs i64))
 
@@ -1143,6 +1146,19 @@
   ;; Returns the operand of an optional handle: "h:<id>", or "" when the key is unbound.
   (def- opt-href ((mw ModelWeights) (k str)) -> str
     (let ((h (mw-h mw k))) (if (fx= h 0) "" (href h))))
+
+  ;; Renders the lm_head projection over weight key k ([vocab, d]): QGEMM over its packed weights when
+  ;; quantized, else GEMM over the fp32 weight (h:0 when missing).
+  (def- lm-plan ((mw ModelWeights) (k str)) -> ProjPlan
+    (let* ((cfg (modelweights-cfg mw))
+           (v (infermodelconfig-vocab-size cfg))
+           (d (infermodelconfig-d-model cfg))
+           (qw (mw-qw mw k)))
+      (if (null qw)
+        (make-projplan "GEMM " (cat " " (href (mw-h mw k)) " ") (cat " " (str v) " " (str d) " 0 1") d v "" k)
+        (make-projplan (cat "QGEMM " (symbol-to-string (quant/quant-run-mode (modelweights-quant-mode mw) qw)) " ")
+                       (cat " h:" (str (quant/quantweight-w-handle qw)) " h:" (str (quant/quantweight-s-handle qw)) " ")
+                       (cat " " (str v) " " (str d)) d v "" k))))
 
   ;; Renders projection w-key (bias bias-key): QGEMM over its packed weights when quantized, else GEMM
   ;; over the fp32 weight (h:0 when missing, so the forward fails before any op runs).
@@ -1179,19 +1195,27 @@
     (if (fx>= li n) (reverse acc)
       (layer-plans mw gpt2 (fx+ li 1) n (cons (layer-plan mw gpt2 li) acc))))
 
+  ;; Renders the embedding gather head: QGATHER over a GGUF-quantized table, else GATHER over fp32.
+  (def- embed-head ((mw ModelWeights) (k str)) -> str
+    (let ((qw (mw-qw mw k)))
+      (if (null qw) (cat "GATHER " (href (mw-h mw k)))
+        (cat "QGATHER " (symbol-to-string (quant/quantweight-scheme qw)) " h:" (str (quant/quantweight-w-handle qw))
+             " h:" (str (quant/quantweight-s-handle qw))))))
+
   ;; Builds the host-only forward plan of mw (no resident RoPE tables): pure, so a forward without a
-  ;; cached plan still renders every operand exactly once.
+  ;; cached plan still renders every operand exactly once. The lm_head (the embedding when tied) runs
+  ;; as QGEMM when its weights are quantized, else as GEMM.
   (def infer-fwd-plan ((mw ModelWeights)) -> FwdPlan
     (let* ((cfg (modelweights-cfg mw))
            (gpt2 (eq (infermodelconfig-arch cfg) 'gpt2))
-           (emb-h (mw-h mw (if gpt2 "transformer.wte.weight" "model.embed_tokens.weight")))
-           (lm-h (if (or gpt2 (infermodelconfig-tie-embeddings cfg)) emb-h (mw-h mw "lm_head.weight"))))
+           (emb-k (if gpt2 "transformer.wte.weight" "model.embed_tokens.weight"))
+           (lm-k (if (or gpt2 (infermodelconfig-tie-embeddings cfg)) emb-k "lm_head.weight")))
       (make-fwdplan (layer-plans mw gpt2 0 (infermodelconfig-n-layers cfg) nil)
-                    (href emb-h)
+                    (embed-head mw emb-k)
                     (if gpt2 (href (mw-h mw "transformer.wpe.weight")) "")
                     (href (mw-h mw (if gpt2 "transformer.ln_f.weight" "model.norm.weight")))
                     (if gpt2 (href (mw-h mw "transformer.ln_f.bias")) "")
-                    (href lm-h)
+                    (lm-plan mw lm-k)
                     (f32-hex (f64/ 1.0 (f64 (infermodelconfig-d-model cfg))))
                     (f32-hex (infermodelconfig-norm-eps cfg))
                     (f32-hex (f64/ 1.0 (f64sqrt (f64 (infermodelconfig-head-dim cfg)))))
@@ -1292,12 +1316,35 @@
              ((o4 !f32-vec) (put o3 (fx+ n lo) (f64* -1.0 sn))))
         (rope-pack-lanes pos o4 base (fx+ di 1) (cdr inv) half n))))
 
-  ;; Builds the per-forward packed RoPE table for pos-ids (the uncached path).
-  (def- rope-packed-for ((cfg InferModelConfig) (pos-ids (list i64)) (total i64)) -> f32-vec
-    (let* ((hd (infermodelconfig-head-dim cfg))
-           (half (fx/ hd 2)))
-      (build-rope-packed (i32-vec-from-list pos-ids) total
-                         (rope-inv-freqs (infermodelconfig-rope-theta cfg) hd 0 half nil) half)))
+  ;; Builds the packed RoPE table for pos-ids over the per-lane inverse frequencies inv.
+  (def- rope-packed-for ((inv (list f64)) (hd i64) (pos-ids (list i64)) (total i64)) -> f32-vec
+    (build-rope-packed (i32-vec-from-list pos-ids) total inv (fx/ hd 2)))
+
+  ;; Divides each base inverse frequency by its factor (llama.cpp freq_factors semantics).
+  (def- div-freqs ((inv (list f64)) (fv f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (null inv) (reverse acc)
+      (div-freqs (cdr inv) fv (fx+ i 1) (cons (f64/ (car inv) (f32-vec-ref fv i)) acc))))
+
+  ;; Returns t iff every factor in fv is finite and positive.
+  (def- freq-factors-ok-p ((fv f32-vec) (i i64)) -> bool
+    (or (fx>= i (f32-vec-len fv))
+        (and (num/f64-finite-p (f32-vec-ref fv i)) (f64> (f32-vec-ref fv i) 0.0)
+             (freq-factors-ok-p fv (fx+ i 1)))))
+
+  ;; Returns (ok . inverse frequencies) of mw's RoPE: theta^(-2i/hd), each divided by the matching
+  ;; factor of an optional head_dim/2 f32 "rope_freqs.weight" tensor (GGUF Llama 3 scaling).
+  (def- rope-inv! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((cfg (modelweights-cfg mw))
+           (hd (infermodelconfig-head-dim cfg))
+           (base (rope-inv-freqs (infermodelconfig-rope-theta cfg) hd 0 (fx/ hd 2) nil))
+           (fh (mw-h mw "rope_freqs.weight")))
+      (if (fx= fh 0) (ok base)
+        (let ((r (rt/rt-download-f32 sess fh)))
+          (cond
+            ((not (ok-p r)) r)
+            ((or (not (fx= (f32-vec-len (cdr r)) (fx/ hd 2))) (not (freq-factors-ok-p (cdr r) 0)))
+             (err "rope_freqs.weight must hold head_dim/2 finite positive factors"))
+            (t (ok (div-freqs base (cdr r) 0 nil))))))))
 
   ;; Returns (ok . FwdPlan) for mw whose Llama RoPE rows for positions [0, n-pos) are resident f64
   ;; tables (cos rows [c, c], sin rows [-s, s]), so decode steps run no host trig and no RoPE upload.
@@ -1307,7 +1354,8 @@
     (!io !fs !net !try)
     (let* ((plan (infer-fwd-plan mw))
            (cfg (modelweights-cfg mw))
-           (rt (rope-tables! sess cfg n-pos)))
+           (ri (if (eq (infermodelconfig-arch cfg) 'gpt2) (ok nil) (rope-inv! sess mw)))
+           (rt (if (ok-p ri) (rope-tables! sess cfg n-pos (cdr ri)) ri)))
       (if (not (ok-p rt)) rt
         (let ((tabs (cdr rt)))
           (if (null tabs) (ok plan)
@@ -1345,15 +1393,15 @@
           (upload-keep-all! sess (cdr vs) (cons (cdr ru) acc))
           (let ((_f (free-handle-set! sess (if (ok-p ru) (cons (cdr ru) acc) acc)))) rk)))))
 
-  ;; Uploads the RoPE tables for [0, n-pos) and returns (ok . (list cos-h sin-h)), or (ok . nil) when
-  ;; the config has no RoPE (GPT-2) or n-pos < 1.
-  (def- rope-tables! ((sess rt/RtSession) (cfg InferModelConfig) (n-pos i64)) -> (pair sym any)
+  ;; Uploads the RoPE tables (inverse frequencies inv) for [0, n-pos) and returns (ok . (list cos-h
+  ;; sin-h)), or (ok . nil) when the config has no RoPE (GPT-2) or n-pos < 1.
+  (def- rope-tables! ((sess rt/RtSession) (cfg InferModelConfig) (n-pos i64) (inv (list f64))) -> (pair sym any)
     (!io !fs !net !try)
     (if (or (eq (infermodelconfig-arch cfg) 'gpt2) (fx< n-pos 1) (not (valid-head-config-p cfg)))
       (ok nil)
       (let* ((hd (infermodelconfig-head-dim cfg))
              (n (fx* n-pos hd))
-             (packed (rope-packed-for cfg (iota-i64 0 n-pos nil) n-pos))
+             (packed (rope-packed-for inv hd (iota-i64 0 n-pos nil) n-pos))
              (rup (rt/rt-upload-f32 sess packed)))
         (if (not (ok-p rup)) rup
           (let* ((src (href (cdr rup)))
@@ -1552,7 +1600,10 @@
            (rmeta (rt/rt-upload-i32 sess (i32-vec-from-list packed))))
       (if (not (ok-p rmeta)) rmeta
         (let ((rrope (if (or gpt2 resident) (ok 0)
-                       (rt/rt-upload-f32 sess (rope-packed-for cfg pos-ids total)))))
+                       (let ((ri (rope-inv! sess mw)))
+                         (if (not (ok-p ri)) ri
+                           (rt/rt-upload-f32 sess (rope-packed-for (cdr ri) (infermodelconfig-head-dim cfg)
+                                                                   pos-ids total)))))))
           (if (not (ok-p rrope)) rrope
             (fwd-prologue! sess cfg plan gpt2 resident total batch k-pools v-pools num-copies
                            (length block-table-i32) (length slot-map-i32) (length copy-ops-i32)
@@ -1577,7 +1628,7 @@
            (o-sm (fx+ o-bt n-bt))
            (o-co (fx+ o-sm n-sm))
            (b0 (ob-slice (ob-new) meta 0 total))
-           (b1 (ob-op b0 (cat "GATHER " (fwdplan-embed plan) " " (ob-ref b0) " "
+           (b1 (ob-op b0 (cat (fwdplan-embed plan) " " (ob-ref b0) " "
                               (str (infermodelconfig-vocab-size cfg)) " " (str d))))
            (b2 (if gpt2
                  (let* ((x-r (ob-ref b1))
@@ -1780,7 +1831,8 @@
                      (ob-layernorm b1 last-r (fwdplan-norm-w plan) (fwdplan-norm-b plan) out-rows d
                                    (fwdctx-invd ctx) (fwdctx-eps ctx))
                      (ob-rmsnorm b1 last-r (fwdplan-norm-w plan) out-rows d (fwdctx-invd ctx) (fwdctx-eps ctx))))
-               (b3 (ob-matmul b2 "GEMM " (ob-ref b2) (cat " " (fwdplan-lm plan) " ") (cat " " (str vocab) " " (str d) " 0 1")
+               (lm (fwdplan-lm plan))
+               (b3 (ob-matmul b2 (projplan-head lm) (ob-ref b2) (projplan-mid lm) (projplan-tail lm)
                               out-rows d vocab (fwdctx-rows ctx) (equal (rt/rtsession-backend sess) "cpu"))))
           (if (fwdctx-greedy ctx)
             (fwd-greedy-tail! sess b3 donate out-rows vocab (fwdplan-consts plan))

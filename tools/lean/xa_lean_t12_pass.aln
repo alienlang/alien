@@ -134,9 +134,6 @@
        (cond
          ((has active base)
           (xal-t12-err (cat "Type error: cyclic refinement type alias involving " (str base))))
-         ((eq base binder)
-          (xal-t12-err (cat "Type error: refinement type alias " (str base)
-                            " refines itself; its base may not be its own name")))
          ((and (has amap base) (eq (car (get amap base)) 'refine))
           (let ((inner (xal-t12-resolve-refine (cdr (get amap base)) amap tmap
                                                (put active base t) (fx- depth 1))))
@@ -191,6 +188,18 @@
            (vec nil (cdr r))
            (vec 'ok (car (cdr r))
                 (xal-t12-conj (xal-t12-subst-list (cdr (cdr r)) (cadr (cdr al)) subject nil))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-lookup-alias (cadr ty) amap tmap)))
+            (eq (car (xal-t12-lookup-alias (cadr ty) amap tmap)) 'refine))
+       (let* ((inner (cadr ty))
+              (ial (xal-t12-lookup-alias inner amap tmap))
+              (r (xal-t12-resolve-refine (cdr ial) amap tmap (put (map) inner t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (list '? (car (cdr r)))
+                (list 'if (list 'null subject) t
+                      (xal-t12-conj (xal-t12-subst-list (cdr (cdr r)) (cadr (cdr ial)) subject nil)))))))
       ((not (null (xal-t12-symset-kind ty))) (xal-t12-sym-subject ty subject))
       ;; `alien-verify` rejects an INLINE refinement in parameter or return position; a refinement
       ;; reaches a value position only through a named `(type ...)` alias, so both tools agree.
@@ -256,6 +265,17 @@
          (if (null (car r))
            (vec nil (cdr r))
            (vec 'ok (car (cdr r)) (cadr (cdr al)) (cdr (cdr r))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-lookup-alias (cadr ty) amap tmap)))
+            (eq (car (xal-t12-lookup-alias (cadr ty) amap tmap)) 'refine))
+       (let* ((inner (cadr ty))
+              (ial (xal-t12-lookup-alias inner amap tmap))
+              (r (xal-t12-resolve-refine (cdr ial) amap tmap (put (map) inner t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (list '? (car (cdr r))) (cadr (cdr ial))
+                (list (list 'if (list 'null (cadr (cdr ial))) t (xal-t12-conj (cdr (cdr r)))))))))
       ((not (null (xal-t12-symset-kind ty)))
        (vec 'ok ty b (list (xal-t12-symset-fact
                              (xal-t12-symset-members (xal-t12-symset-kind ty)) b nil))))
@@ -746,10 +766,13 @@
     ((has seen (car members)) (xal-t12-first-uncovered (cdr members) seen))
     (t (car members))))
 
-;; Checks one `case` whose scrutinee is a symbol-kinded parameter: a closed union must be covered
-;; by its arms or by a catch-all, and a plain `sym` scrutinee always needs a catch-all.
-(def- xal-t12-check-one-case ((e any) (members any) (closed bool)) -> (? str)
-  (let ((r (xal-t12-case-arms (cddr e) members closed (map) nil)))
+;; Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
+;; or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
+;; stays open under a catch-all while enforcing exact coverage without one.
+(def- xal-t12-check-one-case ((e any) (members any) (closed bool) (inf bool)) -> (? str)
+  (let* ((hasdef (xal-t12-case-has-default-p (cddr e)))
+         (strict-keys (and closed (not (and hasdef inf))))
+         (r (xal-t12-case-arms (cddr e) members strict-keys (map) nil)))
     (cond
       ((null (car r)) (cdr r))
       ((cdr (cdr r)) nil)
@@ -763,18 +786,132 @@
            (cat "Lean verify error: case over a closed singleton symbol union does not cover member "
                 miss " and has no t/else arm")))))))
 
-;; Validates every `case` in a body whose scrutinee is a parameter of symbol or closed-union kind.
-(def- xal-t12-check-cases ((nodes (list any)) (symof (map any any))) -> (? str)
-  (if (null nodes)
+;; True when any clause of a `case` form is a `t`/`else` catch-all.
+(def- xal-t12-case-has-default-p ((cls any)) -> bool
+  (cond
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (or (eq (car (car cls)) t) (eq (car (car cls)) 'else))) t)
+    (t (xal-t12-case-has-default-p (cdr cls)))))
+
+;; Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity.
+(def- xal-t12-narrow-symof ((cond-e any) (pol bool) (symof (map any any))) -> (map any any)
+  (if (not (and (pairp cond-e) (xal-proper-list-p cond-e) (symbolp (car cond-e))))
+    symof
+    (let ((hd (car cond-e))
+          (args (cdr cond-e))
+          (n (xal-proper-list-len (cdr cond-e))))
+      (cond
+        ((and (eq hd 'not) (fx= n 1))
+         (xal-t12-narrow-symof (car args) (not pol) symof))
+        ((and (eq hd 'and) pol) (xal-t12-narrow-symof-list args t symof))
+        ((and (eq hd 'or) (not pol)) (xal-t12-narrow-symof-list args nil symof))
+        ((and (or (eq hd 'eq) (eq hd 'equal)) (fx= n 2))
+         (let* ((a (nth 0 args))
+                (b (nth 1 args))
+                (an (xal-t12-symlit-name a))
+                (bn (xal-t12-symlit-name b))
+                (v (cond ((and (symbolp a) (not (null bn))) a)
+                         ((and (symbolp b) (not (null an))) b)
+                         (t nil)))
+                (nm (if (null an) bn an)))
+           (if (or (null v) (null nm) (not (has symof v)))
+             symof
+             (let ((ent (get symof v)))
+               (if (null (at ent 0))
+                 (if pol (put symof v (vec t (list nm) t)) symof)
+                 (let ((ms (at ent 1)))
+                   (if pol
+                     (if (xal-t12-member-p nm ms) (put symof v (vec t (list nm) t)) symof)
+                     (let ((rest (xal-t12-drop-member nm ms nil)))
+                       (if (null rest) symof (put symof v (vec t rest t)))))))))))
+        (t symof)))))
+
+;; Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts.
+(def- xal-t12-narrow-symof-list ((cs any) (pol bool) (symof (map any any))) -> (map any any)
+  (if (not (pairp cs))
+    symof
+    (xal-t12-narrow-symof-list (cdr cs) pol (xal-t12-narrow-symof (car cs) pol symof))))
+
+;; Walks an expression list validating every `case` with flow-sensitive `symof` narrowing.
+(def- xal-t12-check-cases-list ((es any) (symof (map any any))) -> (? str)
+  (if (not (pairp es))
     nil
-    (let ((e (car nodes)))
-      (if (not (and (xal-t12-case-form-p e) (symbolp (cadr e)) (has symof (cadr e))))
-        (xal-t12-check-cases (cdr nodes) symof)
-        (let* ((ent (get symof (cadr e)))
-               (msg (xal-t12-check-one-case e (cdr ent) (car ent))))
-          (if (null msg)
-            (xal-t12-check-cases (cdr nodes) symof)
-            msg))))))
+    (let ((m (xal-t12-check-cases-expr (car es) symof)))
+      (if (null m) (xal-t12-check-cases-list (cdr es) symof) m))))
+
+;; Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses.
+(def- xal-t12-check-cases-cond ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((cl (car cls)))
+      (if (not (pairp cl))
+        (xal-t12-check-cases-cond (cdr cls) symof)
+        (let* ((test (car cl))
+               (m1 (xal-t12-check-cases-expr test symof)))
+          (if (not (null m1))
+            m1
+            (let ((m2 (xal-t12-check-cases-list (cdr cl) (xal-t12-narrow-symof test t symof))))
+              (if (not (null m2))
+                m2
+                (xal-t12-check-cases-cond (cdr cls) (xal-t12-narrow-symof test nil symof))))))))))
+
+;; Walks `case` clause bodies without descending into datum key lists.
+(def- xal-t12-check-cases-cls ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (pairp (cdr cl)))
+        (let ((m (xal-t12-check-cases-list (cdr cl) symof)))
+          (if (null m) (xal-t12-check-cases-cls (cdr cls) symof) m))
+        (xal-t12-check-cases-cls (cdr cls) symof)))))
+
+;; Walks `match` clause guards and bodies, skipping patterns.
+(def- xal-t12-check-cases-match ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((sr (xal-split-match-clause (car cls))))
+      (if (null (at sr 0))
+        (xal-t12-check-cases-match (cdr cls) symof)
+        (let ((m1 (if (at sr 2) (xal-t12-check-cases-expr (at sr 3) symof) nil)))
+          (if (not (null m1))
+            m1
+            (let ((m2 (xal-t12-check-cases-list (at sr 4) symof)))
+              (if (null m2) (xal-t12-check-cases-match (cdr cls) symof) m2))))))))
+
+;; Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`.
+(def- xal-t12-check-cases-expr ((e any) (symof (map any any))) -> (? str)
+  (if (not (and (pairp e) (xal-proper-list-p e)))
+    nil
+    (let ((hd (car e))
+          (args (cdr e)))
+      (cond
+        ((not (symbolp hd)) (xal-t12-check-cases-list e symof))
+        ((eq hd 'quote) nil)
+        ((and (eq hd 'if) (fx>= (xal-proper-list-len args) 2))
+         (let* ((c (nth 0 args))
+                (m1 (xal-t12-check-cases-expr c symof)))
+           (if (not (null m1))
+             m1
+             (let ((m2 (xal-t12-check-cases-expr (nth 1 args) (xal-t12-narrow-symof c t symof))))
+               (cond
+                 ((not (null m2)) m2)
+                 ((fx>= (xal-proper-list-len args) 3)
+                  (xal-t12-check-cases-expr (nth 2 args) (xal-t12-narrow-symof c nil symof)))
+                 (t nil))))))
+        ((eq hd 'cond) (xal-t12-check-cases-cond args symof))
+        ((xal-t12-case-form-p e)
+         (let ((m1 (xal-t12-check-cases-expr (cadr e) symof)))
+           (if (not (null m1))
+             m1
+             (let ((m2 (if (and (symbolp (cadr e)) (has symof (cadr e)))
+                         (let ((ent (get symof (cadr e))))
+                           (xal-t12-check-one-case e (at ent 1) (at ent 0) (at ent 2)))
+                         nil)))
+               (if (not (null m2)) m2 (xal-t12-check-cases-cls (cddr e) symof))))))
+        ((xal-t12-match-form-p e)
+         (let ((m1 (xal-t12-check-cases-expr (cadr e) symof)))
+           (if (null m1) (xal-t12-check-cases-match (cddr e) symof) m1)))
+        (t (xal-t12-check-cases-list args symof))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Feature #5: static call-site length agreement
@@ -862,17 +999,17 @@
     (xal-t12-type-env (cdr names) (cdr types)
       (if (null (car types)) acc (put acc (car names) (car types))))))
 
-;; Resolves one parameter's symbol-kind entry: `(t . members)` for a closed singleton symbol
-;; union, `(nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+;; Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
+;; union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
 (def- xal-t12-sym-entry ((ty any) (amap (map any any)) (tmap any)) -> any
   (let* ((al (xal-t12-lookup-alias ty amap tmap))
          (eff (if (and (not (null al)) (eq (car al) 'symset)) (cdr al) ty))
          (k (xal-t12-symset-kind eff)))
     (cond
-      ((not (null k)) (cons t (xal-t12-symset-members k)))
+      ((not (null k)) (vec t (xal-t12-symset-members k) nil))
       ((and (symbolp ty) (not (null ty))
             (let ((s (xal-unbang-type-str ty))) (or (equal s "sym") (equal s "symbol"))))
-       (cons nil nil))
+       (vec nil nil nil))
       (t nil))))
 
 ;; Builds the symbol-scrutinee environment the `case` audit consults.
@@ -899,12 +1036,12 @@
     (reverse acc)
     (xal-t12-contract-forms kw (cdr xs) (cons (list kw (car xs)) acc))))
 
-;; Runs the three body audits of one function: `case` well-formedness over symbol scrutinees,
+;; Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
 ;; the raw positional write guard, and static call-site length agreement.
-(def- xal-t12-body-audits ((nodes (list any)) (symof (map any any)) (tyof (map any any))
+(def- xal-t12-body-audits ((bforms any) (nodes (list any)) (symof (map any any)) (tyof (map any any))
                            (decls (map any bool)) (lvsigs (map any any)) (tparams any)
                            (denv (map any any))) -> (? str)
-  (let ((m1 (xal-t12-check-cases nodes symof)))
+  (let ((m1 (xal-t12-check-cases-list bforms symof)))
     (if (not (null m1))
       m1
       (let ((m2 (xal-t12-check-vec-set nodes denv decls)))
@@ -964,7 +1101,7 @@
               (tyof (xal-t12-scope-env (xal-t12-type-env names types (map)) counts als 4))
               (denv (xal-t12-scope-env (xal-t12-decl-env names types (map)) counts als 4))
               (symof (xal-t12-scope-env (xal-t12-sym-env names types amap tmap (map)) counts als 4))
-              (audit (xal-t12-body-audits nodes symof tyof decls lvsigs tparams denv))
+              (audit (xal-t12-body-audits bforms nodes symof tyof decls lvsigs tparams denv))
               (ctor (if (null audit)
                       (xal-t12-collect-ctor-ens nodes crefs pset nil)
                       (cons t nil))))
@@ -1244,16 +1381,15 @@
 ;;; Binder hygiene and the shared cross-tool caps
 ;;; ---------------------------------------------------------------------------
 
-;; Names a refinement binder may not shadow: every declared type, struct and ADT name plus every
-;; data variant name.  Builtin operations are tested separately, from the operator tables.
+;; Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
+;; `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
 (def- xal-t12-collect-blocked ((forms any) (acc (map any bool))) -> (map any bool)
   (if (not (pairp forms))
     acc
     (let* ((f (car forms))
            (hn (xal-t12-head-name f)))
       (if (not (and (fx>= (xal-proper-list-len f) 2)
-                    (or (equal hn "type") (equal hn "struct") (equal hn "defstruct")
-                        (equal hn "data"))))
+                    (or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))))
         (xal-t12-collect-blocked (cdr forms) acc)
         (let* ((hdr (xal-parse-type-header (cadr f)))
                (a1 (if (null hdr) acc (put acc (at hdr 0) t))))
