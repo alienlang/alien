@@ -124,7 +124,30 @@
     (list "bsf-keeps-dst" "(78 7 6) (10 7 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "xor32-flags" "(163 7 6) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
     (list "secret-tcb-store" "(71 40 7) (21)" "secret store into the thread control block")
-    (list "entry-flags-jae" "(5 \"ae\" 1) (0 1) (21)" nil)))
+    (list "entry-flags-jae" "(5 \"ae\" 1) (0 1) (21)" nil)
+    (list "pause-then-branch" "(75) (10 7 0) (5 \"e\" 1) (0 1) (21)" "jcc e on secret RFLAGS")
+    (list "lea-neg-store-reload" "(18 5) (1 5 4) (12 4 16) (4 0 0) (3 5 -8 0) (14 0 5 -8) (3 0 0 7) (2 1 5 -8) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)"
+          "jcc e on secret RFLAGS")
+    (list "lea-neg-public-reload" "(18 5) (1 5 4) (12 4 16) (4 0 0) (3 5 -8 0) (14 0 5 -8) (3 0 0 3) (2 1 5 -8) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)" nil)
+    (list "joined-offset-store-reload"
+          "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -8 0) (3 5 -16 0) (14 0 5 -8) (10 6 0) (5 \"e\" 2) (14 0 5 -16) (0 2) (3 0 0 7) (2 1 5 -8) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)"
+          "jcc e on secret RFLAGS")
+    (list "aligned-ptr-store-reload"
+          "(18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) (14 0 5 -9) (31 0 -16) (3 0 0 7) (2 1 5 -16) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)"
+          "jcc e on secret RFLAGS")))
+
+;; Raw multi-function MIR dumps checked with spec xfn_t:0: (name dump-text expected-substring-or-nil-for-PASS).
+(def- raw-mir-cases () -> list
+  (list
+    (list "callee-unk-store-caller-frame" (callee-store-dump "7") "jcc e on secret RFLAGS")
+    (list "callee-unk-store-public" (callee-store-dump "3") nil)))
+
+;; xfn_t passes &[rbp-8] to xfn_u, which realigns it (losing the exact offset) and stores register r through it;
+;; xfn_t then reloads [rbp-8] and branches on it.
+(def- callee-store-dump ((r str)) -> str
+  (cat "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 nil ((0 \"xfn_t\") (18 5) (1 5 4) (12 4 32) (4 0 0) (3 5 -16 0) (3 5 -8 0) "
+       "(14 6 5 -8) (9 \"xfn_u\") (2 1 5 -8) (10 1 0) (5 \"e\" 1) (0 1) (1 4 5) (19 5) (21)) nil) "
+       "(\"xfn_u\" 0 0 nil ((0 \"xfn_u\") (31 6 -8) (3 6 0 " r ") (21)) nil)))\n"))
 
 ;; Synthetic AIR-L cases: (name module-text expected-substring-or-nil-for-PASS); the function is f, secret arg 0.
 (def- air-cases () -> list
@@ -297,7 +320,9 @@
       (let* ((a (check-real ivf comp dir repo))
              (b (check-neg ivf comp dir))
              (m (check-synth ivf dir (mir-cases) "xfn_t:0" t nil 0))
-             (l (check-synth ivf dir (air-cases) "f:0" nil nil 0))
+             (l0 (check-synth ivf dir (air-cases) "f:0" nil nil 0))
+             (r (check-synth ivf dir (raw-mir-cases) "xfn_t:0" nil nil 0))
+             (l (cons (append (car l0) (car r)) (fx+ (cdr l0) (cdr r))))
              (u (check-cli ivf))
              (v (check-levels ivf dir)))
         (cons (append (car a) (append (car b) (append (car m) (append (car l) (append (car u) (car v))))))

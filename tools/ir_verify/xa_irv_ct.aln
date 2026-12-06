@@ -240,9 +240,25 @@
            (values c1 (xcb-stack-store st off w v)))))
       ((not (null so)) (values (xct-viol c1 (cat (xcb-where c idx) ": indexed stack store (unmodeled, fail closed)")) st))
       (t
-       (values (xct-rg-write-loop c1 (xct-base-ids base) (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)
-                                  (xct-store-taint c1 v) (and (fx= w 8) (xct-fx v)))
-               st)))))
+       (let* ((ids (xct-base-ids base))
+              (unk (xav-list-any-p (lambda ((id str)) -> bool (equal id "unk")) ids))
+              (c2 (xct-rg-write-loop c1 ids (xct-orel-w (xct-objrel base disp (fx>= ix 0) (xcb-idx-nn-p st ix)) w)
+                                     (xct-store-taint c1 v) (and (fx= w 8) (xct-fx v)))))
+         (if unk (xcb-unk-store c2 st v) (values c2 st)))))))
+
+;; A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
+;; any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
+;; "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+(def xcb-unk-store ((c xai-cfg-map) st v)
+  (let* ((s (xct-store-taint c v))
+         (d (xct-mk s 0 0 nil nil (if (or (not (null (xct-rs v))) (not (null (xct-so v)))) (xct-unk-rs) nil) nil))
+         (st2 (xcb-taint-slots st d))
+         (c2 (if (and s (not (get c "unkst"))) (put (put c "unkst" t) "sver" (fx+ (get-or c "sver" 0) 1)) c)))
+    (values c2 st2)))
+
+;; Join d into every tracked stack slot of st.
+(def xcb-taint-slots (st d)
+  (xav-list-fold (lambda (acc (a i64)) (xcb-set-slot acc a (xct-join (xcb-slot acc a) d))) st (map-keys (at st 2))))
 
 ;; Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
 ;; wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
@@ -267,6 +283,11 @@
 ;; Fresh dynamic value number for the value defined at instruction idx.
 (def xcb-fresh ((idx i64)) -> str (cat "v" (str idx)))
 
+;; Exact stack offset of a stack pointer a plus immediate k (any sign or magnitude), which the 16-bit known-bits
+;; domain alone cannot track; r is returned unchanged when a is not a stack pointer.
+(def xcb-so-imm (r a (k i64))
+  (if (null (xct-so a)) r (xct-with-rs r (xct-rs a) (fx+ (xct-so a) k))))
+
 ;; Register-register / register-immediate ALU op result and flags source: (values av src).
 (def xcb-alu ((op i64) a b)
   (cond
@@ -287,8 +308,9 @@
          (b (if ri (xct-const (nth 2 ins)) (xcb-reg st (nth 2 ins)))))
     (if (and same (or (fx= op 27) (fx= op 24)))
       (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
-      (bind (r src) (xcb-alu op a b)
-        (let ((st2 (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx))
+      (bind (r0 src) (xcb-alu op a b)
+        (let* ((r (cond ((fx= op 11) (xcb-so-imm r0 a (nth 2 ins))) ((fx= op 12) (xcb-so-imm r0 a (fx- 0 (nth 2 ins)))) (t r0)))
+               (st2 (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx))
                                   (or (xct-s a) (xct-s b)) src)))
           (values c st2 0 nil))))))
 
@@ -370,7 +392,8 @@
                                 (and (not (fx= (nth 1 ins) (nth 2 ins))) (or (xct-s (xcb-reg st (nth 1 ins))) (xct-s (xcb-reg st (nth 2 ins))))) nil)
                0 nil))
       ((fx= op 14)
-       (values c (xcb-set-vn st (nth 1 ins) (xct-addsub (xcb-reg st (nth 2 ins)) (xct-const (nth 3 ins)) nil) (xcb-fresh idx)) 0 nil))
+       (let ((a (xcb-reg st (nth 2 ins))))
+         (values c (xcb-set-vn st (nth 1 ins) (xcb-so-imm (xct-addsub a (xct-const (nth 3 ins)) nil) a (nth 3 ins)) (xcb-fresh idx)) 0 nil)))
       ((fx= op 148)
        (let* ((ixv0 (xct-shl-k (xcb-reg st (nth 3 ins)) (nth 4 ins)))
               (ixv (if (xcb-idx-nn-p st (nth 3 ins)) (xct-with-nn ixv0) ixv0))
@@ -610,7 +633,12 @@
         (values c2 nil)
         (let* ((back (xcb-rebase (at ex 0) entry-off (if tail-p nil (xcb-sp st))))
                (regs (if tail-p back (put back 4 (xcb-reg st 4)))))
-          (values c2 (vec regs (vec t nil nil) (at st 2) (map))))))))
+          (values c2 (xcb-after-call c2 (vec regs (vec t nil nil) (at st 2) (map)))))))))
+
+;; Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
+;; slot may have been overwritten with secret data.
+(def xcb-after-call ((c xai-cfg-map) st)
+  (if (get c "unkst") (xcb-taint-slots st (xct-sec)) st))
 
 ;; Record a function exit state (ret or tail transfer).
 (def xcb-add-exit ((c xai-cfg-map) st) -> xai-cfg-map
@@ -755,8 +783,7 @@
       ((or (fx= op 5) (fx= op 6)) (xcb-step-jcc c st ins idx))
       ((fx= op 9) (xcb-step-call c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 7 8 21 59 60)) (xcb-step-jmp c st ins idx))
-      ((fx= op 75) (values c st 3 nil))
-      ((fx= op 105) (values c st 0 nil))
+      ((or (fx= op 75) (fx= op 105)) (values c st 0 nil))
       ((xcb-simd-op-p op) (xcb-step-simd c st ins idx))
       (t (values (xct-viol c (cat (xcb-where c idx) ": unmodeled MIR opcode " (str op) " (fail closed)")) st 3 nil)))))
 

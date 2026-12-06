@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -365,13 +365,49 @@ def xcb_store(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, v, idx: int)
     elif (not (so is None)):
         return (xct_viol(c1, (xcb_where(c, idx) + ": indexed stack store (unmodeled, fail closed)")), st)
     else:
-        return (xct_rg_write_loop(
+        ids = xct_base_ids(base)
+        unk = xav_list_any_p((lambda id: al_equal(id, "unk")), ids)
+        c2 = xct_rg_write_loop(
             c1,
-            xct_base_ids(base),
+            ids,
             xct_orel_w(xct_objrel(base, disp, al_bool((ix >= 0)), xcb_idx_nn_p(st, ix)), w),
             xct_store_taint(c1, v),
             (xct_fx(v) if al_num_eq(w, 8) else None)
-        ), st)
+        )
+        if al_truthy(unk):
+            return xcb_unk_store(c2, st, v)
+        else:
+            return (c2, st)
+
+# A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
+# any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
+# "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+def xcb_unk_store(c: XaiCfgMap, st, v):
+    s = xct_store_taint(c, v)
+    d = xct_mk(
+        s,
+        0,
+        0,
+        None,
+        None,
+        (xct_unk_rs() if ((not (xct_rs(v) is None)) or (not (xct_so(v) is None))) else None),
+        None
+    )
+    st2 = xcb_taint_slots(st, d)
+    c2 = (
+        map_put(map_put(c, "unkst", True), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
+        if (al_truthy(s) and (not al_truthy(c.get("unkst"))))
+        else c
+    )
+    return (c2, st2)
+
+# Join d into every tracked stack slot of st.
+def xcb_taint_slots(st, d):
+    return xav_list_fold(
+        (lambda acc, a: xcb_set_slot(acc, a, xct_join(xcb_slot(acc, a), d))),
+        st,
+        map_keys(al_at(st, 2))
+    )
 
 # Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
 # wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
@@ -400,6 +436,14 @@ def xcb_idx_disp(ins: list[Any]) -> int:
 # Fresh dynamic value number for the value defined at instruction idx.
 def xcb_fresh(idx: int) -> str:
     return ("v" + str(idx))
+
+# Exact stack offset of a stack pointer a plus immediate k (any sign or magnitude), which the 16-bit known-bits
+# domain alone cannot track; r is returned unchanged when a is not a stack pointer.
+def xcb_so_imm(r, a, k: int):
+    if (xct_so(a) is None):
+        return r
+    else:
+        return xct_with_rs(r, xct_rs(a), al_wrap((xct_so(a) + k)))
 
 # Register-register / register-immediate ALU op result and flags source: (values av src).
 def xcb_alu(op: int, a, b):
@@ -438,7 +482,8 @@ def xcb_step_alu(c: XaiCfgMap, st, ins, idx: int):
     if (al_truthy(same) and (al_num_eq(op, 27) or al_num_eq(op, 24))):
         return (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, ["eq"]), 0, None)
     else:
-        r, src = xcb_alu(op, a, b)
+        r0, src = xcb_alu(op, a, b)
+        r = (xcb_so_imm(r0, a, nth(2, ins)) if al_num_eq(op, 11) else (xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) if al_num_eq(op, 12) else r0))
         st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), al_or(xct_s(a), lambda: xct_s(b)), src)
         return (c, st2, 0, None)
 
@@ -554,7 +599,8 @@ def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
             else None
         ), None), 0, None)
     elif al_num_eq(op, 14):
-        return (c, xcb_set_vn(st, nth(1, ins), xct_addsub(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)), None), xcb_fresh(idx)), 0, None)
+        a = xcb_reg(st, nth(2, ins))
+        return (c, xcb_set_vn(st, nth(1, ins), xcb_so_imm(xct_addsub(a, xct_const(nth(3, ins)), None), a, nth(3, ins)), xcb_fresh(idx)), 0, None)
     elif al_num_eq(op, 148):
         ixv0 = xct_shl_k(xcb_reg(st, nth(3, ins)), nth(4, ins))
         ixv = (xct_with_nn(ixv0) if al_truthy(xcb_idx_nn_p(st, nth(3, ins))) else ixv0)
@@ -928,7 +974,15 @@ def xcb_user_call(c: XaiCfgMap, st, lbl: str, entry_off: int, tail_p: bool, idx:
     else:
         back = xcb_rebase(al_at(ex, 0), entry_off, (None if al_truthy(tail_p) else xcb_sp(st)))
         regs = (back if al_truthy(tail_p) else map_put(back, 4, xcb_reg(st, 4)))
-        return (c2, [regs, [True, None, None], al_at(st, 2), {}])
+        return (c2, xcb_after_call(c2, [regs, [True, None, None], al_at(st, 2), {}]))
+
+# Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
+# slot may have been overwritten with secret data.
+def xcb_after_call(c: XaiCfgMap, st):
+    if al_truthy(c.get("unkst")):
+        return xcb_taint_slots(st, xct_sec())
+    else:
+        return st
 
 # Record a function exit state (ret or tail transfer).
 def xcb_add_exit(c: XaiCfgMap, st) -> XaiCfgMap:
@@ -1199,9 +1253,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_call(c, st, ins, idx)
     elif al_truthy(xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [7, 8, 21, 59, 60])):
         return xcb_step_jmp(c, st, ins, idx)
-    elif al_num_eq(op, 75):
-        return (c, st, 3, None)
-    elif al_num_eq(op, 105):
+    elif (al_num_eq(op, 75) or al_num_eq(op, 105)):
         return (c, st, 0, None)
     elif al_truthy(xcb_simd_op_p(op)):
         return xcb_step_simd(c, st, ins, idx)

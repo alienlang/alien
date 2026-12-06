@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -553,14 +553,56 @@ func xcbStore(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, v any
 	} else if (!(so == nil)) {
 		return alValues(xctViol(c1, alCat(xcbWhere(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
 	} else {
-		return alValues(xctRgWriteLoop(
+		ids := xctBaseIds(base)
+		unk := xavListAnyP(
+			func(id string) bool {
+				return alEqual(id, "unk")
+			},
+			ids,
+		)
+		c2 := xctRgWriteLoop(
 			c1,
-			xctBaseIds(base),
+			ids,
 			xctOrelW(xctObjrel(base, disp, (ix >= 0), xcbIdxNnP(st, ix)), w),
 			xctStoreTaint(c1, v),
 			alAnd((w == 8), func() any { return xctFx(v) }),
-		), st)
+		)
+		if alTruthy(unk) {
+			return xcbUnkStore(c2, st, v)
+		} else {
+			return alValues(c2, st)
+		}
 	}
+}
+
+// A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
+// any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
+// "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+func xcbUnkStore(c XaiCfgMap, st any, v any) (any, any) {
+	s := xctStoreTaint(c, v)
+	d := xctMk(
+		s,
+		0,
+		0,
+		nil,
+		nil,
+		func() any { if ((!(xctRs(v) == nil)) || (!(xctSo(v) == nil))) { return xctUnkRs() }; return nil }(),
+		nil,
+	)
+	st2 := xcbTaintSlots(st, d)
+	c2 := func() any { if (alTruthy(s) && (!(alTruthy(alGet(c, "unkst"))))) { return alPut(alPut(c, "unkst", true), "sver", alWrap((alMapGetOr(c, "sver", 0) + 1))) }; return c }()
+	return c2, st2
+}
+
+// Join d into every tracked stack slot of st.
+func xcbTaintSlots(st any, d any) any {
+	return xavListFold(
+		func(acc any, a int64) any {
+			return xcbSetSlot(acc, a, xctJoin(xcbSlot(acc, a), d))
+		},
+		st,
+		mapKeys(alAt(st, 2)),
+	)
 }
 
 // Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
@@ -598,6 +640,16 @@ func xcbFresh(idx int64) string {
 	return alCat("v", alStr(idx))
 }
 
+// Exact stack offset of a stack pointer a plus immediate k (any sign or magnitude), which the 16-bit known-bits
+// domain alone cannot track; r is returned unchanged when a is not a stack pointer.
+func xcbSoImm(r any, a any, k int64) any {
+	if (xctSo(a) == nil) {
+		return r
+	} else {
+		return xctWithRs(r, xctRs(a), alWrap((xctSo(a) + k)))
+	}
+}
+
 // Register-register / register-immediate ALU op result and flags source: (values av src).
 func xcbAlu(op int64, a any, b any) any {
 	if ((op == 23) || (op == 11)) {
@@ -631,7 +683,16 @@ func xcbStepAlu(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	if (alTruthy(same) && ((op == 27) || (op == 24))) {
 		return c, xcbSetFlags(xcbSetVn(st, d, xctConst(0), xcbFresh(idx)), nil, []any{"eq"}), 0, nil
 	} else {
-		r, src := xcbAlu(op, a, b)
+		r0, src := xcbAlu(op, a, b)
+		r := func() any {
+			if (op == 11) {
+				return xcbSoImm(r0, a, nth(2, ins))
+			} else if (op == 12) {
+				return xcbSoImm(r0, a, alWrap((0 - nth(2, ins))))
+			} else {
+				return r0
+			}
+		}()
 		st2 := xcbSetFlags(
 			xcbSetVn(st, d, r, xcbFresh(idx)),
 			alOr(xctS(a), func() any { return xctS(b) }),
@@ -781,10 +842,11 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 			nil,
 		), 0, nil)
 	} else if (op == 14) {
+		a := xcbReg(st, nth(2, ins))
 		return alValues(c, xcbSetVn(
 			st,
 			nth(1, ins),
-			xctAddsub(xcbReg(st, nth(2, ins)), xctConst(nth(3, ins)), nil),
+			xcbSoImm(xctAddsub(a, xctConst(nth(3, ins)), nil), a, nth(3, ins)),
 			xcbFresh(idx),
 		), 0, nil)
 	} else if (op == 148) {
@@ -1286,7 +1348,17 @@ func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, id
 			func() any { if alTruthy(tailP) { return nil }; return xcbSp(st) }(),
 		)
 		regs := func() any { if alTruthy(tailP) { return back }; return alPut(back, 4, xcbReg(st, 4)) }()
-		return c2, []any{regs, []any{true, nil, nil}, alAt(st, 2), map[any]any{}}
+		return c2, xcbAfterCall(c2, []any{regs, []any{true, nil, nil}, alAt(st, 2), map[any]any{}})
+	}
+}
+
+// Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
+// slot may have been overwritten with secret data.
+func xcbAfterCall(c XaiCfgMap, st any) any {
+	if alTruthy(alGet(c, "unkst")) {
+		return xcbTaintSlots(st, xctSec())
+	} else {
+		return st
 	}
 }
 
@@ -1621,9 +1693,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		[]any{7, 8, 21, 59, 60},
 	)) {
 		return xcbStepJmp(c, st, ins, idx)
-	} else if (op == 75) {
-		return alValues(c, st, 3, nil)
-	} else if (op == 105) {
+	} else if ((op == 75) || (op == 105)) {
 		return alValues(c, st, 0, nil)
 	} else if alTruthy(xcbSimdOpP(op)) {
 		return xcbStepSimd(c, st, ins, idx)
