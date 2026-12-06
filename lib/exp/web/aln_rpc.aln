@@ -279,10 +279,8 @@
         (t
          (let* (((sb0 !strbuf) (strbuf-new (fx+ 16 plen)))
                 ((sb1 !strbuf) (strbuf-push-str! sb0 "ALNR"))
-                ((sb2 !strbuf) (strbuf-push-byte! sb1 1))
-                ((sb3 !strbuf) (strbuf-push-byte! sb2 k))
-                ((sb4 !strbuf) (abv-enc-u16! sb3 fl))
-                ((sb5 !strbuf) (abv-enc-u32! sb4 sid))
+                ((sb2 !strbuf) (abv-enc-u32! sb1 (fxor 1 (fxor (fxshl k 8) (fxshl fl 16)))))
+                ((sb5 !strbuf) (abv-enc-u32! sb2 sid))
                 ((sb6 !strbuf) (abv-enc-u32! sb5 plen))
                 ((sb7 !strbuf) (strbuf-push-str! sb6 pl)))
            (res/Ok (strbuf-to-str sb7)))))))
@@ -291,7 +289,7 @@
   (def alnr-decode-frame ((buf str) (off i64) (max-frame i64)) -> (res/Result (pair AlnrFrame i64) str)
     (let ((n (len buf)))
       (cond
-        ((fx< (fx- n off) 16) (res/Err "alnr: truncated frame header"))
+        ((or (fx< off 0) (fx> off n) (fx< (fx- n off) 16)) (res/Err "alnr: truncated frame header"))
         ((not (string-eq-at buf off "ALNR")) (res/Err "alnr: bad frame magic"))
         ((not (fx= (byte buf (fx+ off 4)) 1)) (res/Err "alnr: unsupported version"))
         (t
