@@ -37,6 +37,12 @@ function execute(work, input) {
         return new URL(ref, base).href + '\n';
       }).join('')), 0];
     }
+    case 'nfc':
+    case 'nfc-from-nfd':
+    case 'nfd':
+      return [Buffer.from(input.toString('utf8').normalize(work === 'nfd' ? 'NFD' : 'NFC')), 0];
+    case 'upper':
+      return [Buffer.from(input.toString('utf8').toUpperCase()), 0];
     default:
       throw Error(`unknown benchmark: ${work}`);
   }
