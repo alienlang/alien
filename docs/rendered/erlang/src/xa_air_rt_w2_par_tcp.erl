@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2p_xfer_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_pool_grow_routines/0]).
 
@@ -141,7 +141,7 @@ xa_air_rt_w2p_xfer_part_01() ->
             [[bytes, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             ['if', ['==', bytes, 65536], [ret, 0]],
             ['if', ['==', bytes, 262144], [ret, 1]],
             ['if', ['==', bytes, 1048576], [ret, 2]],
@@ -190,11 +190,20 @@ xa_air_rt_w2p_xfer_part_01() ->
         ],
         [
             routine,
+            "rt_w2p_xf_blk_cap4m",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [impl, [static, [ret, 24]], [portable, [ret, 8]]]
+        ],
+        [
+            routine,
             "rt_w2p_xf_blk_release",
             [[m, i64], [bytes, i64]],
             '->',
             nil,
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 'let',
                 [[cls, i64, [call, "rt_w2p_xf_blk_cls", bytes]]],
@@ -204,7 +213,16 @@ xa_air_rt_w2p_xfer_part_01() ->
                     [
                         'let*',
                         [
-                            [cap, i64, ['if', ['==', cls, 0], 32, ['if', ['==', cls, 3], 8, ['if', ['==', cls, 4], 4, 16]]]],
+                            [
+                                cap,
+                                i64,
+                                [
+                                    'if',
+                                    ['==', cls, 0],
+                                    32,
+                                    ['if', ['==', cls, 3], [call, "rt_w2p_xf_blk_cap4m"], ['if', ['==', cls, 4], 4, 16]]
+                                ]
+                            ],
                             [lk, i64, ['sym-addr', "rt_xf_blk_lock"]],
                             [lkp, ptr, ['i64->ptr', lk]],
                             [off, i64, [shl, cls, 3]],
@@ -232,7 +250,11 @@ xa_air_rt_w2p_xfer_part_01() ->
                     ]
                 ]
             ],
-            ['sys-void', munmap, m, bytes]
+            [
+                impl,
+                [apple, ['call-void', "rt_pal_munmap_raw", m, bytes]],
+                [portable, ['sys-void', munmap, m, bytes]]
+            ]
         ]
     ].
 
@@ -256,7 +278,7 @@ xa_air_rt_w2p_xfer_part_02() ->
                 ],
                 [
                     'if',
-                    ['or', ['u<', total, used], ['u>', total, 536870912]],
+                    ['or', ['u<', total, used], ['u>', ['+', total, [load, i64, ['i64->ptr', st], 112]], 536870912]],
                     [progn, [store, i64, ['i64->ptr', st], 48, 3], [ret, 0]]
                 ],
                 ['if', ['u<=', ['+', total, 48], cap], [ret, 1]],
@@ -462,7 +484,7 @@ xa_air_rt_w2p_xfer_part_02() ->
         ]
     ].
 
-%% Part 3 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_xf_release_refs .. rt_w2p_xf_val (3 routines).
+%% Shared references, leaf snapshots and the packing slow path.
 % local
 xa_air_rt_w2p_xfer_part_03() ->
     [
@@ -488,17 +510,118 @@ xa_air_rt_w2p_xfer_part_03() ->
                         ],
                         [
                             'if',
-                            ['==', k, 1],
-                            [
-                                'if',
-                                ['==', [xadd, i64, ['i64->ptr', p], 8, -1], 1],
-                                ['sys-void', munmap, p, [load, i64, ['i64->ptr', p], 0]]
-                            ],
+                            ['or', ['==', k, 1], ['==', k, 3]],
+                            ['call-void', "rt_w2p_sbin_drop", p],
                             ['if', ['==', k, 2], ['call-void', "rt_w2p_fut_release_blk", p]]
                         ]
                     ],
                     ['set!', i, ['+', i, 1]]
                 ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_map_bytes",
+            [[need, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[bytes, i64, 65536]],
+                [while, ['and', ['u<', bytes, need], ['u<', bytes, 16777216]], ['set!', bytes, [shl, bytes, 2]]],
+                ['if', ['u>=', bytes, need], [ret, bytes]],
+                [
+                    'let',
+                    [[mask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
+                    [ret, ['and', ['+', need, mask], ['xor', mask, -1]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_leaf_snapshot",
+            [[st, i64], [obj, i64], [hdr, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[totb, i64, [shr, hdr, 8]], [sub, i64, ['and', hdr, 248]], [sb, i64, ['tc-load', sandbox]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['u<', totb, 1048576],
+                        ['u>', totb, 536870912],
+                        ['==', sb, 1],
+                        ['==', sb, 2],
+                        [
+                            'not',
+                            [
+                                'or',
+                                ['==', sub, 16],
+                                ['==', sub, 56],
+                                ['==', sub, 88],
+                                ['==', sub, 136],
+                                ['==', sub, 184],
+                                ['==', sub, 248]
+                            ]
+                        ]
+                    ],
+                    [ret, 0]
+                ],
+                [
+                    'let*',
+                    [[sp, ptr, ['i64->ptr', st]], [total, i64, ['+', [load, i64, sp, 112], totb]]],
+                    ['if', ['u>', ['+', total, [load, i64, sp, 16]], 536870912], [ret, 0]],
+                    [
+                        'let*',
+                        [
+                            [bytes, i64, [call, "rt_w2p_xf_map_bytes", ['+', totb, 24]]],
+                            [cached, i64, [call, "rt_w2p_xf_blk_get", bytes]],
+                            [m, i64, ['if', ['!=', cached, 0], cached, [sys, mmap, 0, bytes, 3, 34, -1, 0]]]
+                        ],
+                        ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                        [
+                            'let',
+                            [[mp, ptr, ['i64->ptr', m]]],
+                            [store, i64, mp, 0, bytes],
+                            [store, i64, mp, 8, 1],
+                            [store, i64, mp, 16, ['or', hdr, 4]],
+                            [memcpy, ['i64->ptr', ['+', m, 24]], ['i64->ptr', ['+', obj, 8]], ['-', totb, 8]],
+                            [store, i64, mp, ['+', totb, 16], 0],
+                            [store, i64, ['i64->ptr', st], 112, total],
+                            [ret, m]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_leaf_valid",
+            [[obj, i64], [hdr, i64]],
+            '->',
+            [b1],
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', ['and', obj, 4095], 16],
+                    ['u<', ['-', obj, ['tc-load', 'nursery-start']], ['-', ['hp-get'], ['tc-load', 'nursery-start']]],
+                    [
+                        'u<',
+                        ['-', obj, ['tc-load', 'old-start']],
+                        ['-', ['tc-load', 'old-bump'], ['tc-load', 'old-start']]
+                    ]
+                ],
+                [ret, ['==', 0, 1]]
+            ],
+            [
+                ret,
+                ['==', [load, i64, ['i64->ptr', obj], -16], [call, "rt_w2p_xf_map_bytes", ['+', [shr, hdr, 8], 24]]]
             ]
         ],
         [
@@ -518,7 +641,13 @@ xa_air_rt_w2p_xfer_part_03() ->
                         [obj, i64, ['-', w, tg]],
                         [hdr, i64, [load, i64, ['i64->ptr', obj], 0]],
                         [sub, i64, ['and', hdr, 248]],
-                        [is_sbin, b1, ['and', ['==', tg, 2], ['==', sub, 144]]]
+                        [is_leaf, b1, ['!=', ['and', hdr, 4], 0]],
+                        [is_sbin, b1, ['or', is_leaf, ['and', ['==', tg, 2], ['==', sub, 144]]]]
+                    ],
+                    [
+                        'if',
+                        ['and', is_leaf, ['not', [call, "rt_w2p_xf_leaf_valid", obj, hdr]]],
+                        [progn, [store, i64, ['i64->ptr', st], 48, 4], [ret, 0]]
                     ],
                     ['if', ['==', sub, 40], [progn, [store, i64, ['i64->ptr', st], 48, 1], [ret, 0]]],
                     [
@@ -550,23 +679,49 @@ xa_air_rt_w2p_xfer_part_03() ->
                             ['if', ['==', k, obj], [ret, [loadx, i64, vals, j, 8, 0]]],
                             [
                                 'if',
-                                ['and', is_sbin, ['u<=', [shl, ['+', [load, i64, stp, 40], 1], 1], cap]],
-                                [
-                                    progn,
-                                    ['if', ['==', [call, "rt_w2p_xf_addref", st, ['or', ['-', obj, 16], 1]], 0], [ret, 0]],
-                                    [xadd, i64, ['i64->ptr', ['-', obj, 16]], 8, 1],
-                                    [storex, i64, keys, j, 8, 0, obj],
-                                    [storex, i64, vals, j, 8, 0, w],
-                                    [store, i64, ['i64->ptr', st], 40, ['+', [load, i64, ['i64->ptr', st], 40], 1]],
-                                    [ret, w]
-                                ]
-                            ],
-                            [
-                                'if',
                                 ['u<=', [shl, ['+', [load, i64, stp, 40], 1], 1], cap],
                                 [
-                                    'let',
-                                    [[totb, i64, [shr, hdr, 8]]],
+                                    'let*',
+                                    [
+                                        [totb, i64, [shr, hdr, 8]],
+                                        [
+                                            snap,
+                                            i64,
+                                            [
+                                                'if',
+                                                ['and', ['not', is_sbin], ['u>=', totb, 1048576]],
+                                                [call, "rt_w2p_xf_leaf_snapshot", st, obj, hdr],
+                                                0
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        'if',
+                                        ['or', is_sbin, ['!=', snap, 0]],
+                                        [
+                                            'let*',
+                                            [
+                                                [m, i64, ['if', is_sbin, ['-', obj, 16], snap]],
+                                                [xw, i64, ['or', ['+', m, 16], tg]],
+                                                [rk, i64, ['if', ['and', is_sbin, ['not', is_leaf]], 1, 3]]
+                                            ],
+                                            [
+                                                'if',
+                                                is_leaf,
+                                                [store, i64, ['i64->ptr', st], 112, ['+', [load, i64, ['i64->ptr', st], 112], totb]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['==', [call, "rt_w2p_xf_addref", st, ['or', m, rk]], 0],
+                                                [progn, ['if', ['!=', snap, 0], ['call-void', "rt_w2p_sbin_drop", snap]], [ret, 0]]
+                                            ],
+                                            ['if', is_sbin, [xadd, i64, ['i64->ptr', m], 8, 1]],
+                                            [storex, i64, keys, j, 8, 0, obj],
+                                            [storex, i64, vals, j, 8, 0, xw],
+                                            [store, i64, ['i64->ptr', st], 40, ['+', [load, i64, ['i64->ptr', st], 40], 1]],
+                                            [ret, xw]
+                                        ]
+                                    ],
                                     ['if', ['u<', totb, 16], [progn, [store, i64, ['i64->ptr', st], 48, 4], [ret, 0]]],
                                     ['if', ['==', [call, "rt_w2p_xf_reserve", st, totb], 0], [ret, 0]],
                                     [
@@ -609,7 +764,13 @@ xa_air_rt_w2p_xfer_part_03() ->
                     [ret, 0]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Return the small-object packing fast path separately to keep the routine bundles bounded.
+% local
+xa_air_rt_w2p_xfer_fast_value() ->
+    [
         [
             routine,
             "rt_w2p_xf_val",
@@ -714,7 +875,7 @@ xa_air_rt_w2p_xfer_part_04() ->
             "rt_w2p_xf_pack_loop",
             [[st, i64], [scan_in, i64]],
             '->',
-            [i64],
+            [i64, i64],
             [attrs, noguard],
             [
                 'let*',
@@ -808,7 +969,7 @@ xa_air_rt_w2p_xfer_part_04() ->
                                             [
                                                 'if',
                                                 ['or', ['==', csub, 40], ['==', csub, 144], ['==', csub, 176], ['!=', ['and', chdr, 1799], 0]],
-                                                [progn, [store, i64, stp, 16, used], [store, i64, stp, 40, cnt], [ret, scan]]
+                                                [progn, [store, i64, stp, 16, used], [store, i64, stp, 40, cnt], [ret, scan, f]]
                                             ],
                                             [
                                                 'let',
@@ -836,7 +997,7 @@ xa_air_rt_w2p_xfer_part_04() ->
                                                                 ['u>', ctotb, 64],
                                                                 ['u>', ['+', ['+', used, ctotb], 48], [load, i64, stp, 8]]
                                                             ],
-                                                            [progn, [store, i64, stp, 16, used], [store, i64, stp, 40, cnt], [ret, scan]]
+                                                            [progn, [store, i64, stp, 16, used], [store, i64, stp, 40, cnt], [ret, scan, f]]
                                                         ],
                                                         [
                                                             'let*',
@@ -885,7 +1046,7 @@ xa_air_rt_w2p_xfer_part_04() ->
                 ],
                 [store, i64, stp, 16, used],
                 [store, i64, stp, 40, cnt],
-                [ret, scan]
+                [ret, scan, 0]
             ]
         ]
     ].
@@ -990,6 +1151,35 @@ xa_air_rt_w2p_xfer_part_05() ->
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_pack_medium",
+            [[obj, i64], [tg, i64], [totb, i64]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [bytes, i64, [call, "rt_w2p_xf_map_bytes", ['+', 48, totb]]],
+                    [cached, i64, [call, "rt_w2p_xf_blk_get", bytes]],
+                    [msg, i64, ['if', ['!=', cached, 0], cached, [sys, mmap, 0, bytes, 3, 34, -1, 0]]]
+                ],
+                ['if', ['or', ['<=', msg, 0], ['u>', msg, -4096]], [ret, 0, 2]],
+                [
+                    'let',
+                    [[mp, ptr, ['i64->ptr', msg]]],
+                    [store, i64, mp, 0, 0],
+                    [store, i64, mp, 8, bytes],
+                    [store, i64, mp, 16, ['+', 24, totb]],
+                    [store, i64, mp, 24, ['or', tg, -9223372036854775808]],
+                    [store, i64, mp, 32, totb],
+                    [store, i64, mp, 40, 0],
+                    [memcpy, ['i64->ptr', ['+', msg, 48]], ['i64->ptr', obj], totb],
+                    [ret, msg, 0]
+                ]
+            ]
         ]
     ].
 
@@ -1089,6 +1279,25 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
                     'if',
                     [
                         'and',
+                        ['==', ['and', vhdr, 1799], 0],
+                        ['u>', vtotb, 4048],
+                        ['u<', vtotb, 1048576],
+                        [
+                            'or',
+                            ['==', vsub, 16],
+                            ['==', vsub, 56],
+                            ['==', vsub, 88],
+                            ['==', vsub, 136],
+                            ['==', vsub, 184],
+                            ['==', vsub, 248]
+                        ]
+                    ],
+                    [tailcall, "rt_w2p_xf_pack_medium", vobj, vtg, vtotb]
+                ],
+                [
+                    'if',
+                    [
+                        'and',
                         ['==', vtg, 5],
                         ['==', vsub, 104],
                         ['==', ['and', vhdr, 1799], 0],
@@ -1163,7 +1372,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_2() ->
         [
             'let*',
             [
-                [st, i64, ['ptr->i64', [alloca, 112]]],
+                [st, i64, ['ptr->i64', [alloca, 120]]],
                 [sbuf, i64, ['ptr->i64', [alloca, 4096]]],
                 [sht0, i64, ['ptr->i64', [alloca, 512]]],
                 [sht1, i64, ['ptr->i64', [alloca, 8192]]],
@@ -1186,6 +1395,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_2() ->
             [store, i64, stp, 88, 0],
             [store, i64, stp, 96, 0],
             [store, i64, stp, 104, sht1],
+            [store, i64, stp, 112, 0],
             ['call-void', "rt_w2p_zero_qwords", sht0, 256],
             ['set!', root, [call, "rt_w2p_xf_val", st, ['val->i64', v]]],
             [
@@ -1195,63 +1405,68 @@ xa_air_rt_w2p_xfer_pack_opt_piece_2() ->
                     ['==', [load, i64, ['i64->ptr', st], 48], 0],
                     ['u<', scan, [load, i64, ['i64->ptr', st], 16]]
                 ],
-                ['set!', scan, [call, "rt_w2p_xf_pack_loop", st, scan]],
                 [
-                    'if',
+                    'let-mv',
+                    [[next_scan, i64], [field, i64]],
+                    [call, "rt_w2p_xf_pack_loop", st, scan],
+                    ['set!', scan, next_scan],
                     [
-                        'and',
-                        ['==', [load, i64, ['i64->ptr', st], 48], 0],
-                        ['u<', scan, [load, i64, ['i64->ptr', st], 16]]
-                    ],
-                    [
-                        'let*',
+                        'if',
+                        ['!=', field, 0],
                         [
-                            [obj_p, i64, ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan]],
-                            [totb, i64, [shr, [load, i64, ['i64->ptr', obj_p], 0], 8]]
-                        ],
-                        [
-                            'let-mv',
-                            [[fs, i64], [fe, i64]],
-                            [call, "rt_w2p_xf_fields", obj_p],
+                            'let*',
                             [
-                                'let',
-                                [[f, i64, fs]],
+                                [obj_p, i64, ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan]],
+                                [totb, i64, [shr, [load, i64, ['i64->ptr', obj_p], 0], 8]]
+                            ],
+                            [
+                                'let-mv',
+                                [[fs, i64], [fe, i64]],
+                                [call, "rt_w2p_xf_fields", obj_p],
                                 [
-                                    while,
-                                    ['and', ['==', [load, i64, ['i64->ptr', st], 48], 0], ['u<', f, fe]],
+                                    'let',
+                                    [[f, i64, field]],
                                     [
-                                        'let*',
+                                        while,
+                                        ['and', ['==', [load, i64, ['i64->ptr', st], 48], 0], ['u<', f, fe]],
                                         [
-                                            [fa, i64, ['+', ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan], f]],
-                                            [fw, i64, [load, i64, ['i64->ptr', fa], 0]]
-                                        ],
-                                        [
-                                            'if',
-                                            ['and', ['>', fw, 0], ['!=', ['and', fw, 7], 0], ['!=', ['and', fw, 3], 3]],
+                                            'let*',
                                             [
-                                                'let',
-                                                [[nw, i64, [call, "rt_w2p_xf_val", st, fw]]],
+                                                [fa, i64, ['+', ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan], f]],
+                                                [fw, i64, [load, i64, ['i64->ptr', fa], 0]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['and', ['>', fw, 0], ['!=', ['and', fw, 7], 0], ['!=', ['and', fw, 3], 3]],
                                                 [
-                                                    store,
-                                                    i64,
-                                                    ['i64->ptr', ['+', ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan], f]],
-                                                    0,
-                                                    nw
+                                                    'let',
+                                                    [[nw, i64, [call, "rt_w2p_xf_val", st, fw]]],
+                                                    [
+                                                        store,
+                                                        i64,
+                                                        ['i64->ptr', ['+', ['+', ['+', [load, i64, ['i64->ptr', st], 0], 48], scan], f]],
+                                                        0,
+                                                        nw
+                                                    ]
                                                 ]
                                             ]
-                                        ]
-                                    ],
-                                    ['set!', f, ['+', f, 8]]
+                                        ],
+                                        ['set!', f, ['+', f, 8]]
+                                    ]
                                 ]
-                            ]
-                        ],
-                        ['set!', scan, ['+', scan, totb]]
+                            ],
+                            ['set!', scan, ['+', scan, totb]]
+                        ]
                     ]
                 ]
             ],
             [
                 'if',
-                ['and', ['==', [load, i64, ['i64->ptr', st], 48], 0], ['!=', [load, i64, ['i64->ptr', st], 56], 0]],
+                [
+                    'and',
+                    ['==', [load, i64, ['i64->ptr', st], 48], 0],
+                    ['or', ['!=', [load, i64, ['i64->ptr', st], 56], 0], ['!=', [load, i64, ['i64->ptr', st], 112], 0]]
+                ],
                 [call, "rt_w2p_xf_reserve", st, [shl, [load, i64, ['i64->ptr', st], 88], 3]]
             ],
             [
@@ -1378,7 +1593,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_2() ->
 xa_air_rt_w2p_xfer_pack_opt_form() ->
     xa_air_rt_w2p_concat([xa_air_rt_w2p_xfer_pack_opt_piece_1(), xa_air_rt_w2p_xfer_pack_opt_piece_2()]).
 
-%% Part 6 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_xfer_pack .. rt_w2p_xfer_unpack (5 routines).
+%% Transfer wrapper, errors and the regular in-heap relocation scan.
 % local
 xa_air_rt_w2p_xfer_part_06() ->
     [
@@ -1553,6 +1768,138 @@ xa_air_rt_w2p_xfer_part_06() ->
                 ],
                 [ret, has_fut]
             ]
+        ]
+    ].
+
+%% Unpack moving objects and retain shared leaves (or copy them into a capped heap).
+% local
+xa_air_rt_w2p_xfer_unpack_routines() ->
+    [
+        [
+            routine,
+            "rt_w2p_xf_leaf_sum",
+            [[refs, i64], [nref, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[sum, i64, 0], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, nref],
+                    [
+                        'let',
+                        [[r, i64, [loadx, i64, ['i64->ptr', refs], i, 8, 0]]],
+                        [
+                            'if',
+                            ['==', ['and', r, 7], 3],
+                            ['set!', sum, ['+', sum, [shr, [load, i64, ['i64->ptr', ['and', r, -8]], 16], 8]]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, sum]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_leaf_rebase",
+            [[w, i64], [refs, i64], [nref, i64], [start, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[tg, i64, ['and', w, 7]]],
+                ['if', ['or', ['<=', w, 0], ['not', ['or', ['==', tg, 2], ['==', tg, 5]]]], [ret, w]],
+                [
+                    'let',
+                    [[obj, i64, ['-', w, tg]]],
+                    ['if', ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 4], 0], [ret, w]],
+                    [
+                        'let',
+                        [[i, i64, 0], [p, i64, start]],
+                        [
+                            while,
+                            ['<', i, nref],
+                            [
+                                'let',
+                                [[r, i64, [loadx, i64, ['i64->ptr', refs], i, 8, 0]]],
+                                [
+                                    'if',
+                                    ['==', ['and', r, 7], 3],
+                                    [
+                                        'let',
+                                        [[m, i64, ['-', r, 3]]],
+                                        ['if', ['==', ['+', m, 16], obj], [ret, ['or', p, tg]]],
+                                        ['set!', p, ['+', p, [shr, [load, i64, ['i64->ptr', m], 16], 8]]]
+                                    ]
+                                ]
+                            ],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ]
+                ],
+                [ret, w]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xf_leaf_copy",
+            [[dst, i64], [n, i64], [refs, i64], [nref, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [['end', i64, ['+', dst, n]], [p, i64, 'end'], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, nref],
+                    [
+                        'let',
+                        [[r, i64, [loadx, i64, ['i64->ptr', refs], i, 8, 0]]],
+                        [
+                            'if',
+                            ['==', ['and', r, 7], 3],
+                            [
+                                'let*',
+                                [
+                                    [obj, i64, ['+', ['-', r, 3], 16]],
+                                    [hdr, i64, [load, i64, ['i64->ptr', obj], 0]],
+                                    [sz, i64, [shr, hdr, 8]]
+                                ],
+                                [memcpy, ['i64->ptr', p], ['i64->ptr', obj], sz],
+                                [store, i64, ['i64->ptr', p], 0, ['and', hdr, -5]],
+                                ['set!', p, ['+', p, sz]]
+                            ]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                ['set!', p, dst],
+                [
+                    while,
+                    ['u<', p, 'end'],
+                    [
+                        'let-mv',
+                        [[fs, i64], [fe, i64]],
+                        [call, "rt_w2p_xf_fields", p],
+                        [
+                            while,
+                            ['u<', fs, fe],
+                            [
+                                'let*',
+                                [[slot, i64, ['+', p, fs]], [w, i64, [load, i64, ['i64->ptr', slot], 0]]],
+                                [store, i64, ['i64->ptr', slot], 0, [call, "rt_w2p_xf_leaf_rebase", w, refs, nref, 'end']]
+                            ],
+                            ['set!', fs, ['+', fs, 8]]
+                        ]
+                    ],
+                    ['set!', p, ['+', p, [shr, [load, i64, ['i64->ptr', p], 0], 8]]]
+                ]
+            ]
         ],
         [
             routine,
@@ -1563,71 +1910,129 @@ xa_air_rt_w2p_xfer_part_06() ->
             ['if', ['==', msg, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
             [
                 'let*',
+                [[mp, ptr, ['i64->ptr', msg]], [nref, i64, [load, i64, mp, 40]]],
+                ['if', ['!=', nref, 0], [tailcall, "rt_w2p_xfer_unpack_refs", msg]],
+                [
+                    'let',
+                    [[root, i64, [load, i64, mp, 24]], [n, i64, [load, i64, mp, 32]]],
+                    ['if', ['==', n, 0], [ret, ['i64->val', root]]],
+                    [
+                        'let',
+                        [[dst, i64, [call, "rt_alloc", n]]],
+                        [memcpy, ['i64->ptr', dst], ['i64->ptr', ['+', msg, 48]], n],
+                        [call, "rt_w2p_xf_reloc_range", dst, n],
+                        [
+                            'if',
+                            ['and', ['<', root, 0], ['!=', ['and', root, 7], 0]],
+                            [ret, ['i64->val', ['+', root, ['xor', dst, -9223372036854775808]]]]
+                        ],
+                        [ret, ['i64->val', root]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2p_xfer_unpack_refs",
+            [[msg, i64]],
+            '->',
+            [val],
+            [
+                'let*',
                 [
                     [mp, ptr, ['i64->ptr', msg]],
                     [root, i64, [load, i64, mp, 24]],
                     [n, i64, [load, i64, mp, 32]],
                     [nref, i64, [load, i64, mp, 40]],
-                    [dst, i64, ['if', ['==', n, 0], 0, [call, "rt_alloc", n]]],
+                    [refs, i64, ['+', ['+', msg, 48], n]],
+                    [sb, i64, ['tc-load', sandbox]],
+                    [capped, b1, ['or', ['==', sb, 1], ['==', sb, 2]]],
+                    [extra, i64, ['if', ['and', capped, ['>', nref, 0]], [call, "rt_w2p_xf_leaf_sum", refs, nref], 0]],
                     [i, i64, 0]
                 ],
                 [
-                    while,
-                    ['<', i, nref],
+                    'if',
+                    ['and', ['>', nref, 0], ['not', capped]],
                     [
                         'let',
-                        [[e, i64, [loadx, i64, ['i64->ptr', ['+', ['+', msg, 48], n]], i, 8, 0]]],
+                        [[stats, ptr, ['i64->ptr', ['+', ['tc-load', base], 69704]]]],
                         [
                             'if',
-                            ['==', ['and', e, 7], 1],
-                            ['if', ['==', [call, "rt_w2p_sbin_register", ['-', e, 1]], 0], ['call-void', "rt_gc_oom"]]
-                        ]
-                    ],
-                    ['set!', i, ['+', i, 1]]
-                ],
-                ['if', ['==', n, 0], [ret, ['i64->val', root]]],
-                [memcpy, ['i64->ptr', dst], ['i64->ptr', ['+', msg, 48]], n],
-                [
-                    'if',
-                    ['!=', [call, "rt_w2p_xf_reloc_range", dst, n], 0],
-                    [
-                        'let',
-                        [[p, i64, dst], ['end', i64, ['+', dst, n]]],
-                        [
-                            while,
-                            ['u<', p, 'end'],
-                            [
-                                'let',
-                                [[hdr, i64, [load, i64, ['i64->ptr', p], 0]]],
-                                [
-                                    'if',
-                                    ['==', ['and', hdr, 248], 176],
-                                    [
-                                        'let',
-                                        [[pend, i64, [load, i64, ['i64->ptr', p], 16]]],
-                                        [
-                                            'if',
-                                            ['and', ['!=', pend, 0], ['!=', pend, 1], ['!=', pend, 2]],
-                                            [
-                                                'if',
-                                                ['==', [call, "rt_w1s_fut_weak_reg", p, pend, 0], 0],
-                                                ['call-void', "rt_gc_oom"],
-                                                [xadd, i64, ['i64->ptr', ['+', pend, 56]], 0, 1]
-                                            ]
-                                        ]
-                                    ]
-                                ],
-                                ['set!', p, ['+', p, [shr, hdr, 8]]]
-                            ]
+                            ['or', ['u>=', [load, i64, stats, 0], 134217728], ['u>=', [load, i64, stats, 8], 256]],
+                            [progn, ['tc-store', 'is-major', 1], ['call-void', "rt_gc_entry"]]
                         ]
                     ]
                 ],
                 [
-                    'if',
-                    ['and', ['<', root, 0], ['!=', ['and', root, 7], 0]],
-                    [ret, ['i64->val', ['+', root, ['xor', dst, -9223372036854775808]]]]
-                ],
-                [ret, ['i64->val', root]]
+                    'let*',
+                    [[total, i64, ['+', n, extra]], [dst, i64, ['if', ['==', total, 0], 0, [call, "rt_alloc", total]]]],
+                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', dst], ['i64->ptr', ['+', msg, 48]], n]],
+                    [
+                        'if',
+                        ['>', extra, 0],
+                        [
+                            progn,
+                            ['call-void', "rt_w2p_xf_leaf_copy", dst, n, refs, nref],
+                            ['set!', root, [call, "rt_w2p_xf_leaf_rebase", root, refs, nref, ['+', dst, n]]]
+                        ]
+                    ],
+                    [
+                        while,
+                        ['<', i, nref],
+                        [
+                            'let*',
+                            [[e, i64, [loadx, i64, ['i64->ptr', refs], i, 8, 0]], [k, i64, ['and', e, 7]]],
+                            [
+                                'if',
+                                ['or', ['==', k, 1], ['and', ['==', k, 3], ['not', capped]]],
+                                ['if', ['==', [call, "rt_w2p_sbin_register", ['-', e, k]], 0], ['call-void', "rt_gc_oom"]]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    ['if', ['==', n, 0], [ret, ['i64->val', root]]],
+                    [
+                        'if',
+                        ['!=', [call, "rt_w2p_xf_reloc_range", dst, n], 0],
+                        [
+                            'let',
+                            [[p, i64, dst], ['end', i64, ['+', dst, n]]],
+                            [
+                                while,
+                                ['u<', p, 'end'],
+                                [
+                                    'let',
+                                    [[hdr, i64, [load, i64, ['i64->ptr', p], 0]]],
+                                    [
+                                        'if',
+                                        ['==', ['and', hdr, 248], 176],
+                                        [
+                                            'let',
+                                            [[pend, i64, [load, i64, ['i64->ptr', p], 16]]],
+                                            [
+                                                'if',
+                                                ['and', ['!=', pend, 0], ['!=', pend, 1], ['!=', pend, 2]],
+                                                [
+                                                    'if',
+                                                    ['==', [call, "rt_w1s_fut_weak_reg", p, pend, 0], 0],
+                                                    ['call-void', "rt_gc_oom"],
+                                                    [xadd, i64, ['i64->ptr', ['+', pend, 56]], 0, 1]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    ['set!', p, ['+', p, [shr, hdr, 8]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['and', ['<', root, 0], ['!=', ['and', root, 7], 0]],
+                        [ret, ['i64->val', ['+', root, ['xor', dst, -9223372036854775808]]]]
+                    ],
+                    [ret, ['i64->val', root]]
+                ]
             ]
         ]
     ].
@@ -1639,10 +2044,12 @@ xa_air_rt_w2p_xfer_routines() ->
             xa_air_rt_w2p_xfer_part_01(),
             xa_air_rt_w2p_xfer_part_02(),
             xa_air_rt_w2p_xfer_part_03(),
+            xa_air_rt_w2p_xfer_fast_value(),
             xa_air_rt_w2p_xfer_part_04(),
             xa_air_rt_w2p_xfer_part_05(),
             [xa_air_rt_w2p_xfer_pack_opt_form()],
-            xa_air_rt_w2p_xfer_part_06()
+            xa_air_rt_w2p_xfer_part_06(),
+            xa_air_rt_w2p_xfer_unpack_routines()
         ]
     ).
 

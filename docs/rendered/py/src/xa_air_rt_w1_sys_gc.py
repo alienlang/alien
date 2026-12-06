@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 17 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 19 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3017,6 +3017,152 @@ def xa_air_rt_w1s_gc_arena_routines_part_08():
                     ]
                 ]
             ]
+        ]
+    ]
+
+# Per-TC hold table: [capacity, length], dense [mapping | mark] words, then 2*capacity buckets.
+# Buckets are dense indices plus one, never addresses or owning references. Capacity is a power of two.
+# local
+def xa_air_rt_w1s_sbin_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_w1s_sbin_bytes",
+            [[sym("cap"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [[sym("pgmask"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16383, 4095]]],
+                [
+                    sym("ret"),
+                    [
+                        sym("and"),
+                        [sym("+"), [sym("+"), 16, [sym("*"), sym("cap"), 24]], sym("pgmask")],
+                        [sym("xor"), sym("pgmask"), -1]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_sbin_slot",
+            [[sym("tab"), sym("i64")], [sym("m"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let*"),
+                [
+                    [sym("cap"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0]],
+                    [sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("tab"), 16]]],
+                    [sym("buckets"), sym("i64"), [sym("+"), [sym("+"), sym("tab"), 16], [sym("shl"), sym("cap"), 3]]],
+                    [sym("mask"), sym("i64"), [sym("-"), [sym("shl"), sym("cap"), 1], 1]],
+                    [
+                        sym("i"),
+                        sym("i64"),
+                        [
+                            sym("and"),
+                            [sym("shr"), [sym("*"), [sym("shr"), sym("m"), 12], -7046029254386353131], 32],
+                            sym("mask")
+                        ]
+                    ]
+                ],
+                [
+                    sym("while"),
+                    [sym("=="), 1, 1],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("slot"), sym("i64"), [sym("+"), sym("buckets"), [sym("shl"), sym("i"), 3]]],
+                            [sym("entry"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("=="), sym("entry"), 0],
+                                [
+                                    sym("=="),
+                                    [sym("and"), [sym("loadx"), sym("i64"), sym("ep"), [sym("-"), sym("entry"), 1], 8, 0], -2],
+                                    sym("m")
+                                ]
+                            ],
+                            [sym("ret"), sym("slot")]
+                        ]
+                    ],
+                    [sym("set!"), sym("i"), [sym("and"), [sym("+"), sym("i"), 1], sym("mask")]]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_sbin_reindex",
+            [[sym("tab"), sym("i64")], [sym("len"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let*"),
+                [
+                    [sym("cap"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0]],
+                    [sym("ep"), sym("i64"), [sym("+"), sym("tab"), 16]],
+                    [sym("i"), sym("i64"), 0]
+                ],
+                [
+                    sym("memset"),
+                    [sym("i64->ptr"), [sym("+"), sym("ep"), [sym("shl"), sym("cap"), 3]]],
+                    [sym("trunc"), sym("i8"), 0],
+                    [sym("shl"), sym("cap"), 4]
+                ],
+                [
+                    sym("while"),
+                    [sym("<"), sym("i"), sym("len")],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("m"),
+                                sym("i64"),
+                                [sym("and"), [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("i"), 8, 0], -2]
+                            ],
+                            [sym("slot"), sym("i64"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, [sym("+"), sym("i"), 1]]
+                    ],
+                    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_sbin_mark_in",
+            [[sym("tab"), sym("i64")], [sym("m"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let*"),
+                [
+                    [sym("slot"), sym("i64"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]],
+                    [sym("entry"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0]]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("entry"), 0],
+                    [
+                        sym("storex"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("+"), sym("tab"), 16]],
+                        [sym("-"), sym("entry"), 1],
+                        8,
+                        0,
+                        [sym("or"), sym("m"), 1]
+                    ]
+                ]
+            ]
         ],
         [
             sym("routine"),
@@ -3034,32 +3180,10 @@ def xa_air_rt_w1s_gc_arena_routines_part_08():
                         [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 69648]], 0]
                     ]
                 ],
-                [sym("if"), [sym("=="), sym("tab"), 0], [sym("ret")]],
                 [
-                    sym("let"),
-                    [
-                        [sym("len"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8]],
-                        [sym("ep"), sym("i64"), [sym("+"), sym("tab"), 16]],
-                        [sym("i"), sym("i64"), 0]
-                    ],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("len")],
-                        [
-                            sym("let"),
-                            [[sym("off"), sym("i64"), [sym("shl"), sym("i"), 4]]],
-                            [
-                                sym("if"),
-                                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("off")], sym("m")],
-                                [
-                                    sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], [sym("+"), sym("off"), 8], 1],
-                                    [sym("ret")]
-                                ]
-                            ]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
+                    sym("if"),
+                    [sym("!="), sym("tab"), 0],
+                    [sym("call-void"), "rt_w1s_sbin_mark_in", sym("tab"), sym("m")]
                 ]
             ]
         ],
@@ -3092,50 +3216,52 @@ def xa_air_rt_w1s_gc_arena_routines_part_08():
                         sym("while"),
                         [sym("<"), sym("i"), sym("len")],
                         [
-                            sym("let*"),
+                            sym("let"),
                             [
-                                [sym("off"), sym("i64"), [sym("shl"), sym("i"), 4]],
-                                [sym("m"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("off")]],
                                 [
-                                    sym("mk"),
+                                    sym("marked"),
                                     sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], [sym("+"), sym("off"), 8]]
+                                    [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("i"), 8, 0]
                                 ]
                             ],
                             [
                                 sym("if"),
-                                [sym("!="), sym("mk"), 0],
+                                [sym("!="), [sym("and"), sym("marked"), 1], 0],
                                 [
-                                    sym("let"),
-                                    [[sym("woff"), sym("i64"), [sym("shl"), sym("w"), 4]]],
+                                    sym("progn"),
                                     [
-                                        sym("if"),
-                                        [sym("!="), sym("w"), sym("i")],
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], sym("woff"), sym("m")]
+                                        sym("storex"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), sym("ep")],
+                                        sym("w"),
+                                        8,
+                                        0,
+                                        [sym("and"), sym("marked"), -2]
                                     ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ep")], [sym("+"), sym("woff"), 8], 0],
                                     [sym("set!"), sym("w"), [sym("+"), sym("w"), 1]]
                                 ],
-                                [
-                                    sym("if"),
-                                    [sym("=="), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("m")], 8, -1], 1],
-                                    [
-                                        sym("sys-void"),
-                                        sym("munmap"),
-                                        sym("m"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0]
-                                    ]
-                                ]
+                                [sym("call-void"), "rt_w2p_sbin_drop", sym("marked")]
                             ]
                         ],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                     ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8, sym("w")]
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8, sym("w")],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("w"), sym("len")],
+                        [sym("call-void"), "rt_w1s_sbin_reindex", sym("tab"), sym("w")]
+                    ]
                 ]
             ],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0, 0],
             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712]], 0, 0]
-        ],
+        ]
+    ]
+
+# Drop future blocks during collection without requiring a current TC.
+# local
+def xa_air_rt_w1s_gc_future_release():
+    return [
         [
             sym("routine"),
             "rt_w1s_fut_release_blk",
@@ -3563,6 +3689,103 @@ def xa_air_rt_w1s_gc_arena_routines_part_09():
         ],
         [
             sym("routine"),
+            "rt_w1s_fut_drain_final",
+            [[sym("tab"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [
+                sym("let"),
+                [
+                    [sym("tp"), sym("ptr"), [sym("i64->ptr"), sym("tab")]],
+                    [sym("bsz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
+                    [sym("blk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 16]]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("blk"), 0],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        sym("tp"),
+                        16,
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("blk")], 0]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("m"),
+                                sym("i64"),
+                                [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("blk")], 40], -8]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("m"), 0],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("m")]],
+                                    [sym("bytes"), sym("i64"), [sym("load"), sym("i64"), sym("mp"), 8]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("and"), [sym("load"), sym("i64"), sym("mp"), 16], 288230376151711744], 0],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("rp"),
+                                                sym("i64"),
+                                                [sym("+"), sym("m"), [sym("+"), 48, [sym("load"), sym("i64"), sym("mp"), 32]]]
+                                            ],
+                                            [sym("nr"), sym("i64"), [sym("load"), sym("i64"), sym("mp"), 40]],
+                                            [sym("i"), sym("i64"), 0]
+                                        ],
+                                        [
+                                            sym("while"),
+                                            [sym("<"), sym("i"), sym("nr")],
+                                            [
+                                                sym("let*"),
+                                                [
+                                                    [sym("r"), sym("i64"), [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("rp")], sym("i"), 8, 0]],
+                                                    [sym("k"), sym("i64"), [sym("and"), sym("r"), 7]]
+                                                ],
+                                                [
+                                                    sym("if"),
+                                                    [sym("or"), [sym("=="), sym("k"), 1], [sym("=="), sym("k"), 3]],
+                                                    [sym("call-void"), "rt_w2p_sbin_drop", [sym("-"), sym("r"), sym("k")]],
+                                                    [
+                                                        sym("if"),
+                                                        [sym("=="), sym("k"), 2],
+                                                        [sym("call-void"), "rt_w1s_fut_release_blk", [sym("-"), sym("r"), 2], sym("tab")]
+                                                    ]
+                                                ]
+                                            ],
+                                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("impl"),
+                                    [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
+                                    [sym("portable"), [sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("impl"),
+                        [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("blk"), sym("bsz")]],
+                        [sym("portable"), [sym("sys-void"), sym("munmap"), sym("blk"), sym("bsz")]]
+                    ],
+                    [sym("set!"), sym("blk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 16]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_w1s_fut_weak_release_all",
             [[sym("tc"), sym("i64")], [sym("unmap_tab"), sym("i64")]],
             sym("->"),
@@ -3611,6 +3834,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_09():
                                     [sym("and"), [sym("+"), [sym("+"), 32, [sym("*"), sym("cap"), 24]], 4095], -4096]
                                 ]
                             ],
+                            [sym("call-void"), "rt_w1s_fut_drain_final", sym("tab")],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69720]], 0, 0],
                             [
                                 sym("impl"),
@@ -3725,7 +3949,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_10():
                                 sym("if"),
                                 [
                                     sym("and"),
-                                    [sym("=="), sym("tg"), 2],
+                                    [sym("or"), [sym("=="), sym("tg"), 2], [sym("=="), sym("tg"), 5]],
                                     [sym("or"), [sym("!="), sym("is_maj"), 0], [sym("=="), sym("os"), 0]]
                                 ],
                                 [
@@ -3736,9 +3960,17 @@ def xa_air_rt_w1s_gc_arena_routines_part_10():
                                         0
                                     ],
                                     [
-                                        sym("if"),
-                                        [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0], 248], 144],
-                                        [sym("call-void"), "rt_w1s_sbin_mark", [sym("-"), sym("obj"), 16]]
+                                        sym("let"),
+                                        [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0]]],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("or"),
+                                                [sym("!="), [sym("and"), sym("hdr"), 4], 0],
+                                                [sym("=="), [sym("and"), sym("hdr"), 248], 144]
+                                            ],
+                                            [sym("call-void"), "rt_w1s_sbin_mark", [sym("-"), sym("obj"), 16]]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -4128,36 +4360,22 @@ def xa_air_rt_w1s_gc_arena_routines_part_11():
                                     ],
                                     [
                                         sym("if"),
-                                        [sym("and"), [sym("=="), sym("tg"), 2], [sym("!="), sym("sbin_tab"), 0]],
                                         [
-                                            sym("if"),
-                                            [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0], 248], 144],
+                                            sym("and"),
+                                            [sym("!="), sym("sbin_tab"), 0],
+                                            [sym("or"), [sym("=="), sym("tg"), 2], [sym("=="), sym("tg"), 5]]
+                                        ],
+                                        [
+                                            sym("let"),
+                                            [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0]]],
                                             [
-                                                sym("let"),
+                                                sym("if"),
                                                 [
-                                                    [sym("m"), sym("i64"), [sym("-"), sym("obj"), 16]],
-                                                    [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sbin_tab")], 8]],
-                                                    [sym("sep"), sym("i64"), [sym("+"), sym("sbin_tab"), 16]],
-                                                    [sym("si"), sym("i64"), 0]
+                                                    sym("or"),
+                                                    [sym("!="), [sym("and"), sym("hdr"), 4], 0],
+                                                    [sym("=="), [sym("and"), sym("hdr"), 248], 144]
                                                 ],
-                                                [
-                                                    sym("while"),
-                                                    [sym("<"), sym("si"), sym("slen")],
-                                                    [
-                                                        sym("let"),
-                                                        [[sym("soff"), sym("i64"), [sym("shl"), sym("si"), 4]]],
-                                                        [
-                                                            sym("if"),
-                                                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sep")], sym("soff")], sym("m")],
-                                                            [
-                                                                sym("progn"),
-                                                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sep")], [sym("+"), sym("soff"), 8], 1],
-                                                                [sym("break")]
-                                                            ]
-                                                        ]
-                                                    ],
-                                                    [sym("set!"), sym("si"), [sym("+"), sym("si"), 1]]
-                                                ]
+                                                [sym("call-void"), "rt_w1s_sbin_mark_in", sym("sbin_tab"), [sym("-"), sym("obj"), 16]]
                                             ]
                                         ]
                                     ]
@@ -4188,6 +4406,8 @@ def xa_air_rt_w1s_gc_arena_routines():
         xa_air_rt_w1s_gc_arena_routines_part_06(),
         xa_air_rt_w1s_gc_arena_routines_part_07(),
         xa_air_rt_w1s_gc_arena_routines_part_08(),
+        xa_air_rt_w1s_sbin_routines(),
+        xa_air_rt_w1s_gc_future_release(),
         xa_air_rt_w1s_gc_arena_routines_part_09(),
         xa_air_rt_w1s_gc_arena_routines_part_10(),
         xa_air_rt_w1s_gc_arena_routines_part_11(),

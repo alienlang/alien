@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Exercise shared binary table growth, marking, compaction, and reinsertion without allocating GiBs.
+
+;; Alias a distinct 8 KiB wire binary by keeping the received value, not the original string.
+(def- gather (me (prefix str) (i i64) (end i64) (out (list str))) -> (list str) !actors
+  (if (= i end) out
+    (let ((s (cat prefix (bytes-u64 i))))
+      (send me s)
+      (gather me prefix (+ i 1) end (cons (recv) out)))))
+
+;; Build a prefix just short of the size of a cacheable shared binary.
+(def- grow ((s str) (n i64)) -> str
+  (if (= n 0) s (grow (cat s s) (- n 1))))
+
+;; Keep alternating roots so a major GC has to both mark and delete in the same table.
+(def- keep-even ((xs (list str)) (out (list str))) -> (list str)
+  (if (null xs) out (keep-even (cddr xs) (cons (car xs) out))))
+
+;; Check all payloads after their neighbors' mappings can have been reclaimed or reused.
+(def- valid ((xs (list str)) (id i64)) -> bool
+  (if (null xs) t
+    (and (= (len (car xs)) 8192)
+         (= (bytes-u64-at (car xs) 8184) id)
+         (valid (cdr xs) (+ id 2)))))
+
+;; Leave a large allocation live to force collection below the normal nursery size as well as at GC64K.
+(def- pressure ((x i64)) -> i64
+  (u8-vec-ref (u8-vec-make 67108864 x) 67108863))
+
+;; Keep survivors across a rebuild, refill the table, then re-transfer the survivors to workers.
+(def main () -> bool !actors
+  (let* ((me (self))
+         (prefix (sub (grow "z" 13) 0 8184))
+         (keep (keep-even (gather me prefix 0 700 nil) nil))
+         (after-drop (pressure 7))
+         (next (gather me prefix 700 1000 nil))
+         (again (pmap-vec (lambda (x) x) (vec (car keep) (car keep) (car next) (car next))))
+         (after-refill (pressure 9)))
+    (and (= after-drop 7) (= after-refill 9) (valid keep 1)
+         (= (bytes-u64-at (at again 0) 8184) 1)
+         (= (bytes-u64-at (at again 3) 8184) 999))))

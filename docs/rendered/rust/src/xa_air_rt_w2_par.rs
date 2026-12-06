@@ -2589,23 +2589,27 @@ fn xa_air_rt_w2p_actor_part_02() -> Val {
                             ],
                             vec![
                                 sym("if"),
+                                vec![sym("or"), vec![sym("=="), sym("tg"), 2], vec![sym("=="), sym("tg"), 5]],
                                 vec![
-                                    sym("and"),
-                                    vec![sym("=="), sym("tg"), 2],
+                                    sym("let"),
+                                    vec![vec![sym("hdr"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 0]]],
                                     vec![
-                                        sym("=="),
-                                        vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 0], 248],
-                                        144
+                                        sym("if"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym("!="), vec![sym("and"), sym("hdr"), 4], 0],
+                                            vec![sym("=="), vec![sym("and"), sym("hdr"), 248], 144]
+                                        ],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("=="),
+                                                vec![sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), vec![sym("-"), sym("obj"), 16]],
+                                                0
+                                            ],
+                                            vec![sym("ret"), -1]
+                                        ]
                                     ]
-                                ],
-                                vec![
-                                    sym("if"),
-                                    vec![
-                                        sym("=="),
-                                        vec![sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), vec![sym("-"), sym("obj"), 16]],
-                                        0
-                                    ],
-                                    vec![sym("ret"), -1]
                                 ]
                             ],
                             vec![
