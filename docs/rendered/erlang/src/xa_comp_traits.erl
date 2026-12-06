@@ -9450,6 +9450,7 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-span-eq") orelse
                     (Nm =:= "ffi-scan-copy-json-str") orelse
                     (Nm =:= "ffi-parse-i64-to") orelse
+                    (Nm =:= "ffi-parse-f64-to") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse

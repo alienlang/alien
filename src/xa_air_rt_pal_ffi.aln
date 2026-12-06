@@ -1471,13 +1471,12 @@
         (impl
           (x86-64
             (if (<= (+ j 16) end)
-              (let ((bias (vec i8 16) (vbcast (vec i8 16) 96))
+              (let ((v32 (vec i8 16) (vbcast (vec i8 16) 32))
                     (q (vec i8 16) (vbcast (vec i8 16) 34))
                     (b (vec i8 16) (vbcast (vec i8 16) 92)))
                 (while (<= (+ j 16) end)
                   (let* ((w (vec i8 16) (vload (vec i8 16) sp j))
-                         (marked (vec i8 16) (vor w (vor (veq w q) (veq w b))))
-                         (hit i64 (or (vmask marked) (xor (vmask (vadd w bias)) 65535))))
+                         (hit i64 (vmask (vor (vgt v32 w) (vor (veq w q) (veq w b))))))
                     (if (!= hit 0)
                       (progn (set! j (+ j (ctz hit))) (break)))
                     (set! j (+ j 16)))))))
@@ -1552,11 +1551,10 @@
               (x86-64
                 (if (<= (+ start 16) end)
                   (let* ((w (vec i8 16) (vload (vec i8 16) sp start))
-                         (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                         (v32 (vec i8 16) (vbcast (vec i8 16) 32))
                          (q (vec i8 16) (vbcast (vec i8 16) 34))
                          (b (vec i8 16) (vbcast (vec i8 16) 92))
-                         (marked (vec i8 16) (vor w (vor (veq w q) (veq w b))))
-                         (hit i64 (or (vmask marked) (xor (vmask (vadd w bias)) 65535))))
+                         (hit i64 (vmask (vor (vgt v32 w) (vor (veq w q) (veq w b))))))
                     (if (== hit 0)
                       (tailcall "rt_ffi_scan_copy_json_str_long" d room s start end (+ start 16)))
                     (let* ((n i64 (ctz hit)) (j i64 (+ start n)))
@@ -1663,6 +1661,156 @@
                  (call "rt_ffi_ptr_add_raw" out 8))
               (xa-air-rt-pal-ffi-parse-i64-body))))))))
 
+;; Shared JSON float parser kernel reached via `tailcall` from both the fast and cold entrypoints.
+;; Validates `[-]DIGITS[.DIGITS][(e|E)[+|-]DIGITS]`, accumulates up to 18 significant digits into
+;; an unboxed i64 mantissa, scales by 10^|e10| computed inline via IEEE-754 square-and-multiply with
+;; saturating short-circuit to +/-Inf or +/-0.0, and stores raw 8 bytes at `out`. Returns `(fix-word -16)`
+;; (user-visible `-2`) on any syntax error without writing to `out`, else `(fix-word (shl pos 3))`.
+;; Kept in an out-of-line helper so the fast/slow entrypoints compile 100% frameless.
+(def- xa-air-rt-pal-ffi-parse-f64-core-body ()
+  '(
+    (if (== pos end) (ret (fix-word -16)))
+    (let* ((sp ptr (i64->ptr s)) (b i64 (zext i64 (load i8 sp pos)))
+           (neg i64 0) (m i64 0) (ndig i64 0) (e10 i64 0))
+      (if (== b 45)
+        (progn
+          (set! neg 1)
+          (set! pos (+ pos 1))
+          (if (== pos end) (ret (fix-word -16)))
+          (set! b (zext i64 (load i8 sp pos)))))
+      ;; Require at least one integer digit (rejects "", "-", ".5", "abc", "+1" after optional '-').
+      (if (u> (- b 48) 9) (ret (fix-word -16)))
+      (while (< pos end)
+        (let ((d i64 (- (zext i64 (load i8 sp pos)) 48)))
+          (if (u> d 9) (break))
+          (if (< ndig 18)
+            (if (or (!= m 0) (!= d 0))
+              (progn (set! m (+ (* m 10) d)) (set! ndig (+ ndig 1))))
+            (set! e10 (+ e10 1)))
+          (set! pos (+ pos 1))))
+      ;; Optional fractional part: '.' DIGITS (at least one digit after '.').
+      (if (< pos end)
+        (if (== (zext i64 (load i8 sp pos)) 46)
+          (progn
+            (set! pos (+ pos 1))
+            (let ((frac_start i64 pos))
+              (while (< pos end)
+                (let ((d i64 (- (zext i64 (load i8 sp pos)) 48)))
+                  (if (u> d 9) (break))
+                  (if (< ndig 18)
+                    (progn
+                      (if (or (!= m 0) (!= d 0))
+                        (progn (set! m (+ (* m 10) d)) (set! ndig (+ ndig 1))))
+                      (set! e10 (- e10 1))))
+                  (set! pos (+ pos 1))))
+              (if (== pos frac_start) (ret (fix-word -16)))))))
+      ;; Optional exponent part: (e|E) [+|-] DIGITS (at least one digit, else syntax error).
+      (if (< pos end)
+        (let ((ec i64 (zext i64 (load i8 sp pos))))
+          (if (or (== ec 101) (== ec 69))
+            (let ((es i64 0) (ev i64 0) (esaw i64 0))
+              (set! pos (+ pos 1))
+              (if (== pos end) (ret (fix-word -16)))
+              (let ((eb i64 (zext i64 (load i8 sp pos))))
+                (if (== eb 45)
+                  (progn (set! es 1) (set! pos (+ pos 1)))
+                  (if (== eb 43) (set! pos (+ pos 1)))))
+              (if (== pos end) (ret (fix-word -16)))
+              (while (< pos end)
+                (let ((d i64 (- (zext i64 (load i8 sp pos)) 48)))
+                  (if (u> d 9) (break))
+                  (set! esaw 1)
+                  (if (<= ev 1000000000) (set! ev (+ (* ev 10) d)))
+                  (set! pos (+ pos 1))))
+              (if (== esaw 0) (ret (fix-word -16)))
+              (if (!= es 0) (set! ev (- 0 ev)))
+              (set! e10 (+ e10 ev))))))
+      ;; Zero mantissa: sign-propagating exact +/-0.0 (preserves -0.0 bit pattern for `-0`, `-0.0`, `-0e5`).
+      (if (== m 0)
+        (progn
+          (store f64 (i64->ptr out) 0 (bits->f64 (if (!= neg 0) -9223372036854775808 0)))
+          (ret (fix-word (shl pos 3)))))
+      ;; Convert unboxed mantissa to f64 and scale by 10^|e10| computed inline via IEEE-754 square-and-multiply.
+      ;; Saturates to +/-Inf for e10 > 309 and to +/-0.0 for e10 < -325 before SAM to avoid unbounded loops.
+      (let ((val f64 (i64->f64 m)))
+        (if (> e10 309)
+          (progn
+            (store f64 (i64->ptr out) 0
+              (bits->f64 (if (!= neg 0) -4503599627370496 9218868437227405312)))
+            (ret (fix-word (shl pos 3)))))
+        (if (< e10 -342)
+          (progn
+            (store f64 (i64->ptr out) 0 (bits->f64 (if (!= neg 0) -9223372036854775808 0)))
+            (ret (fix-word (shl pos 3)))))
+        (if (!= e10 0)
+          (let ((ae i64 (if (< e10 0) (- 0 e10) e10))
+                (pow f64 (bits->f64 4607182418800017408)))
+            (if (< e10 0)
+              (progn
+                (if (>= ae 256) (progn (set! val (fdiv val (bits->f64 8436737289693151036))) (set! ae (- ae 256))))
+                (if (!= (and ae 1) 0)   (set! pow (fmul pow (bits->f64 4621819117588971520))))
+                (if (!= (and ae 2) 0)   (set! pow (fmul pow (bits->f64 4636737291354636288))))
+                (if (!= (and ae 4) 0)   (set! pow (fmul pow (bits->f64 4666723172467343360))))
+                (if (!= (and ae 8) 0)   (set! pow (fmul pow (bits->f64 4726483295884279808))))
+                (if (!= (and ae 16) 0)  (set! pow (fmul pow (bits->f64 4846369599423283200))))
+                (if (!= (and ae 32) 0)  (set! pow (fmul pow (bits->f64 5085611494797045271))))
+                (if (!= (and ae 64) 0)  (set! pow (fmul pow (bits->f64 5564284217833028085))))
+                (if (!= (and ae 128) 0) (set! pow (fmul pow (bits->f64 6521906365687930162))))
+                (set! val (fdiv val pow)))
+              (let ((big256 i64 (if (> ae 256) 1 0)))
+                (if (!= big256 0) (set! ae (- ae 256)))
+                (if (!= (and ae 1) 0)   (set! pow (fmul pow (bits->f64 4621819117588971520))))
+                (if (!= (and ae 2) 0)   (set! pow (fmul pow (bits->f64 4636737291354636288))))
+                (if (!= (and ae 4) 0)   (set! pow (fmul pow (bits->f64 4666723172467343360))))
+                (if (!= (and ae 8) 0)   (set! pow (fmul pow (bits->f64 4726483295884279808))))
+                (if (!= (and ae 16) 0)  (set! pow (fmul pow (bits->f64 4846369599423283200))))
+                (if (!= (and ae 32) 0)  (set! pow (fmul pow (bits->f64 5085611494797045271))))
+                (if (!= (and ae 64) 0)  (set! pow (fmul pow (bits->f64 5564284217833028085))))
+                (if (!= (and ae 128) 0) (set! pow (fmul pow (bits->f64 6521906365687930162))))
+                (if (!= (and ae 256) 0) (set! pow (fmul pow (bits->f64 8436737289693151036))))
+                (set! val (fmul val pow))
+                (if (!= big256 0) (set! val (fmul val (bits->f64 8436737289693151036))))))))
+        (if (!= neg 0)
+          (set! val (bits->f64 (xor (f64->bits val) -9223372036854775808))))
+        (store f64 (i64->ptr out) 0 val)
+        (ret (fix-word (shl pos 3)))))))
+
+;; Emit the gated f64 decimal parser: a frameless fast-path fixnum validation, a cold slow path,
+;; and the shared out-of-line parse kernel. Uses inline IEEE-754 square-and-multiply for 10^|e10|
+;; so the routine carries no external `.rodata` dependency and verifies inside Wave 1 PAL alone.
+(def- xa-air-rt-pal-ffi-parse-f64-routines ()
+  (list
+    '(routine "rt_ffi_parse_f64_to" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
+       (attrs noguard)
+       (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+       (let* ((ws i64 (val->i64 sv)) (wp i64 (val->i64 pv)) (we i64 (val->i64 ev))
+              (wo i64 (val->i64 ov)) (wf i64 (val->i64 ofv)))
+         (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
+                 (<= ws 0) (<= wo 0) (u> wp we) (u> we 2147483648)
+                 (<= wf (- 0 wo)))
+           (tailcall "rt_ffi_parse_f64_to_slow" sv pv ev ov ofv))
+         (tailcall "rt_ffi_parse_f64_core"
+           (shr ws 3) (shr wp 3) (shr we 3) (+ (shr wo 3) (sar wf 3)))))
+    '(routine "rt_ffi_parse_f64_to_slow" ((sv val) (pv val) (ev val) (ov val) (ofv val)) -> (val)
+       (attrs noguard)
+       (let* ((s i64 (call "rt_ffi_val_to_u64" sv))
+              (pos i64 (call "rt_ffi_val_to_i64" pv))
+              (end i64 (call "rt_ffi_val_to_i64" ev))
+              (base i64 (call "rt_ffi_val_to_u64" ov))
+              (off i64 (call "rt_ffi_val_to_i64" ofv)))
+         (if (or (== s 0) (== base 0))
+           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+         (if (or (u> pos end) (u> end 268435456))
+           (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+         (call "rt_ffi_ptr_add_raw" s end)
+         (let ((out i64 (call "rt_ffi_ptr_add_raw" base off)))
+           (call "rt_ffi_ptr_add_raw" out 8)
+           (tailcall "rt_ffi_parse_f64_core" s pos end out))))
+    (xa-append-fast
+      '(routine "rt_ffi_parse_f64_core" ((s i64) (pos i64) (end i64) (out i64)) -> (val)
+         (attrs noguard))
+      (xa-air-rt-pal-ffi-parse-f64-core-body))))
+
 ;; Cold slow paths for the zero-copy FFI scan, span-eq, copy-at, and memcpy entrypoints.
 ;; Kept out-of-line so the hot entrypoints contain zero calls and compile 100% frameless.
 (def- xa-air-rt-pal-ffi-scan-slow-routines ()
@@ -1758,11 +1906,10 @@
               (x86-64
                 (if (<= (+ lo 16) hi)
                   (let* ((w (vec i8 16) (vload (vec i8 16) (i64->ptr p) lo))
-                         (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                         (v32 (vec i8 16) (vbcast (vec i8 16) 32))
                          (qv (vec i8 16) (vbcast (vec i8 16) 34))
                          (sv2 (vec i8 16) (vbcast (vec i8 16) 92))
-                         (mk (vec i8 16) (vor w (vor (veq w qv) (veq w sv2))))
-                         (hit i64 (or (vmask mk) (xor (vmask (vadd w bias)) 65535))))
+                         (hit i64 (vmask (vor (vgt v32 w) (vor (veq w qv) (veq w sv2))))))
                     (if (!= hit 0) (ret (fix-word (shl (+ lo (ctz hit)) 3))))
                     (set! lo (+ lo 16))
                     (if (== lo hi) (ret ev))))
@@ -1817,6 +1964,7 @@
                 (tailcall "rt_ffi_memcpy_raw" d s n))))))
      )
     (->> (xa-air-rt-pal-ffi-parse-i64-routines)
+      (xa-append-fast (xa-air-rt-pal-ffi-parse-f64-routines))
       (xa-append-fast (xa-air-rt-pal-ffi-json-long))
       (xa-append-fast (xa-air-rt-pal-ffi-json-entry))
       (xa-append-fast (xa-air-rt-pal-ffi-scan-slow-routines)))))

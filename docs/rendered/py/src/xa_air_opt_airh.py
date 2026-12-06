@@ -336,7 +336,8 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_ffi_skip_json_ws") or
         al_equal(rtn, "rt_ffi_copy_at") or
         al_equal(rtn, "rt_ffi_scan_copy_json_str") or
-        al_equal(rtn, "rt_ffi_parse_i64_to")):
+        al_equal(rtn, "rt_ffi_parse_i64_to") or
+        al_equal(rtn, "rt_ffi_parse_f64_to")):
         return "fix"
     elif (al_equal(rtn, "rt_ffi_write_i64") or
         al_equal(rtn, "rt_ffi_write_u8") or
@@ -2044,7 +2045,10 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                                             al_equal(rt_name, "rt_ffi_write_i64") or
                                             (
                                                 al_equal(rt_name, "rt_ffi_write_f64") or
-                                                (al_equal(rt_name, "rt_ffi_scan_copy_json_str") or al_equal(rt_name, "rt_ffi_parse_i64_to"))
+                                                (
+                                                    al_equal(rt_name, "rt_ffi_scan_copy_json_str") or
+                                                    (al_equal(rt_name, "rt_ffi_parse_i64_to") or al_equal(rt_name, "rt_ffi_parse_f64_to"))
+                                                )
                                             )
                                         )
                                     )

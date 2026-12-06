@@ -3243,9 +3243,9 @@ func xaAirRtW1dBytesPart06() any {
 								alSym("let"),
 								[]any{
 									[]any{
-										alSym("bias"),
+										alSym("v32"),
 										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{alSym("vbcast"), []any{alSym("vec"), alSym("i8"), 16}, 96},
+										[]any{alSym("vbcast"), []any{alSym("vec"), alSym("i8"), 16}, 32},
 									},
 									[]any{
 										alSym("quote_v"),
@@ -3270,28 +3270,18 @@ func xaAirRtW1dBytesPart06() any {
 												[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("pos")},
 											},
 											[]any{
-												alSym("marked"),
-												[]any{alSym("vec"), alSym("i8"), 16},
-												[]any{
-													alSym("vor"),
-													alSym("w"),
-													[]any{
-														alSym("vor"),
-														[]any{alSym("veq"), alSym("w"), alSym("quote_v")},
-														[]any{alSym("veq"), alSym("w"), alSym("slash_v")},
-													},
-												},
-											},
-											[]any{
 												alSym("hit"),
 												alSym("i64"),
 												[]any{
-													alSym("or"),
-													[]any{alSym("vmask"), alSym("marked")},
+													alSym("vmask"),
 													[]any{
-														alSym("xor"),
-														[]any{alSym("vmask"), []any{alSym("vadd"), alSym("w"), alSym("bias")}},
-														65535,
+														alSym("vor"),
+														[]any{alSym("vgt"), alSym("v32"), alSym("w")},
+														[]any{
+															alSym("vor"),
+															[]any{alSym("veq"), alSym("w"), alSym("quote_v")},
+															[]any{alSym("veq"), alSym("w"), alSym("slash_v")},
+														},
 													},
 												},
 											},
@@ -3845,9 +3835,9 @@ func xaAirRtW1dBytesPart07() any {
 											[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("lo")},
 										},
 										[]any{
-											alSym("bias"),
+											alSym("v32"),
 											[]any{alSym("vec"), alSym("i8"), 16},
-											[]any{alSym("vbcast"), []any{alSym("vec"), alSym("i8"), 16}, 96},
+											[]any{alSym("vbcast"), []any{alSym("vec"), alSym("i8"), 16}, 32},
 										},
 										[]any{
 											alSym("qv"),
@@ -3860,28 +3850,18 @@ func xaAirRtW1dBytesPart07() any {
 											[]any{alSym("vbcast"), []any{alSym("vec"), alSym("i8"), 16}, 92},
 										},
 										[]any{
-											alSym("mk"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											[]any{
-												alSym("vor"),
-												alSym("w"),
-												[]any{
-													alSym("vor"),
-													[]any{alSym("veq"), alSym("w"), alSym("qv")},
-													[]any{alSym("veq"), alSym("w"), alSym("sv")},
-												},
-											},
-										},
-										[]any{
 											alSym("hit"),
 											alSym("i64"),
 											[]any{
-												alSym("or"),
-												[]any{alSym("vmask"), alSym("mk")},
+												alSym("vmask"),
 												[]any{
-													alSym("xor"),
-													[]any{alSym("vmask"), []any{alSym("vadd"), alSym("w"), alSym("bias")}},
-													65535,
+													alSym("vor"),
+													[]any{alSym("vgt"), alSym("v32"), alSym("w")},
+													[]any{
+														alSym("vor"),
+														[]any{alSym("veq"), alSym("w"), alSym("qv")},
+														[]any{alSym("veq"), alSym("w"), alSym("sv")},
+													},
 												},
 											},
 										},

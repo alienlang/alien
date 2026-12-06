@@ -2787,7 +2787,10 @@ function xaAirVTypingVecAOpP(opstr) {
             al_equal(opstr, "v.fma") ||
             (
               al_equal(opstr, "v.cmpeq") ||
-              (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+              (
+                al_equal(opstr, "v.cmpgt") ||
+                (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+              )
             )
           )
         )
@@ -2859,6 +2862,7 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.fma") ||
     al_equal(opstr, "v.cmpeq") ||
+    al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))

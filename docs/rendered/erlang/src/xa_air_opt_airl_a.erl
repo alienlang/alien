@@ -4601,7 +4601,8 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
         (Rtn =:= "rt_ffi_read_i64") orelse
         (Rtn =:= "rt_ffi_write_i64") orelse
         (Rtn =:= "rt_ffi_read_f64") orelse
-        (Rtn =:= "rt_ffi_write_f64")).
+        (Rtn =:= "rt_ffi_write_f64") orelse
+        (Rtn =:= "rt_ffi_parse_f64_to")).
 
 %% True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
