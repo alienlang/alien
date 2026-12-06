@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -115,6 +115,10 @@
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/exp_sqlite_oracle_test.aln: a Python sqlite3
 ;;;            corpus generated once, then checked in every mode and on AArch64; [SKIP] without python3 sqlite3) and the
 ;;;            mutation-fuzz, cycle/bomb and C SQLite head-to-head gates (tests/exp_sqlite_scale_test.aln, -O1/-O2).
+;;;   git      exp.git (--caps none --strict-types) and exp.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
+;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
+;;;         bomb/cycle/deep-chain and scale timing gates (tests/exp_git_scale_test.aln), and live system git
+;;;         differential oracle (tests/exp_git_oracle_test.aln, [SKIP] only if git is missing).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1908,6 +1912,43 @@
     (run-sqlite-modes repo-dir alien tmp-dir "exp_sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/exp_sqlite_scale_test.aln"
       nil "main" "SQLITE_SCALE_OK" (list 'o1 'o2))))
 
+;; Runs the live system git differential oracle in every mode; [SKIP] (git missing) passes through uncounted.
+(def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (argv (append (cons alien (mode-flags m))
+                         (list "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_git_oracle_test.aln" "--run" "main")))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (out (cat (at res 1) (at res 2)))
+           (desc (cat "exp_git_oracle --strict-types " (mode-label m))))
+      (cond
+        ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_SKIP"))
+         (progn (print-skips (skip-lines out)) (run-git-oracle-modes repo-dir alien (cdr modes) tally)))
+        ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_OK"))
+         (progn (print (cat "[PASS] " desc))
+                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+        (t
+         (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out))
+                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Section git: strict zero-capability compile of exp.git and !fs-ro !try compile of exp.git_fs, pure unit/synthetic
+;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
+(def run-git ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.git compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/git.aln"
+        "--bin" (sh/path-join tmp-dir "git_core")) nil nil)
+    (run-marker-check repo-dir "exp.git_fs compiles with --caps fs-ro,try --strict-types -O2"
+      (list alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/git_fs.aln"
+        "--bin" (sh/path-join tmp-dir "git_fs")) nil nil)
+    (run-modes repo-dir alien "exp_git --strict-types --caps none" "tests/exp_git_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_git" "tests/exp_git_test.aln")
+    (run-modes repo-dir alien "exp_git_scale bombs/cycles/deep-chains and scale gates" "tests/exp_git_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "GIT_SCALE_OK" (list 'o1 'o2))
+    (run-git-oracle-modes repo-dir alien (all-modes))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1960,8 +2001,9 @@
          (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
          (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48))
-         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
-    (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50)))
+         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49))
+         (t51 (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50)))
+    (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51) t51)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -1969,7 +2011,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite"))
+        "png" "jpeg" "image" "sqlite" "git"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -1993,7 +2035,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
