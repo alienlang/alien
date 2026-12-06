@@ -13,6 +13,8 @@
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.sql_render :as sr)
+  (import exp.db.sql_exec :as se)
+  (import exp.sql_parse :as p)
 
   ;; Result returned by backward-compatible SQL execution over an AlienDB snapshot or engine.
   (struct SqlCompatResult
@@ -80,13 +82,9 @@
       ((eq (dbt/coldef-type (car cs)) 'bytes) t)
       (t (has-bytes-col-p (cdr cs)))))
 
-  ;; Project one AlienDB table schema and all of its rows into an exp.sql SqlDb instance.
-  (def- project-table ((sdb sql/SqlDb) (snap st/DbSnap) (tid i64)) -> (res/Result sql/SqlDb dbt/DbErr)
-    (match (st/db-table-by-id snap tid)
-      ((res/Err e) (res/Err e))
-      ((res/Ok td)
-       (let ((sc (st/tabledata-schema td)))
-         (if (has-bytes-col-p (dbt/tableschema-cols sc))
+  ;; Project a native schema before importing all rows or just the RETURNING rows.
+  (def- project-schema ((sdb sql/SqlDb) (sc dbt/TableSchema)) -> (res/Result sql/SqlDb dbt/DbErr)
+    (if (has-bytes-col-p (dbt/tableschema-cols sc))
            (res/Err (dbt/DbErrUnsupported "M0 sql_compat does not support raw bytes columns"))
            (let ((sc-compat (dbt/make-tableschema (dbt/tableschema-id sc) (dbt/tableschema-name sc)
                                                   (dbt/tableschema-version sc) (dbt/tableschema-pk-col sc)
@@ -97,20 +95,36 @@
                ((res/Ok ddl)
                 (match (sql/sql-exec sdb ddl)
                   ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                  ((res/Ok run)
-                   (let ((rows (rows-to-sqlvecs (st/db-snap-all-rows snap tid) nil)))
-                     (match (sql/sql-bulk-insert (sql/sqlrun-db run) (dbt/tableschema-name sc) rows)
-                       ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                       ((res/Ok sdb2) (res/Ok sdb2))))))))))))))
+                  ((res/Ok run) (res/Ok (sql/sqlrun-db run)))))))))
+
+  ;; Check the row bound before allocating a whole snapshot projection or importing rows.
+  (def- project-table ((sdb sql/SqlDb) (snap st/DbSnap) (tid i64)) -> (res/Result sql/SqlDb dbt/DbErr)
+    (let* ((td (get (st/dbsnap-tables snap) tid)) (sc (st/tabledata-schema td)) (name (dbt/tableschema-name sc)))
+      (cond
+        ((se/sql-hidden-table-p name) (res/Ok sdb))
+        ((fx> (st/db-snap-count snap tid) 10000) (res/Err (dbt/DbErrRange "SQL scan exceeds 10000 rows")))
+        (t
+         (match (project-schema sdb sc)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sdb2)
+            (match (sql/sql-bulk-insert sdb2 name (rows-to-sqlvecs (st/db-snap-all-rows snap tid) nil))
+              ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+              ((res/Ok sdb3) (res/Ok sdb3)))))))))
 
   ;; Project all tables in DbSnap into a bounded pure exp.sql database.
-  (def- project-snap-loop ((sdb sql/SqlDb) (snap st/DbSnap) (tids (list i64)))
+  (def- project-snap-loop ((sdb sql/SqlDb) (snap st/DbSnap) (tids (list i64)) (budget i64))
       -> (res/Result sql/SqlDb dbt/DbErr)
-    (if (null tids)
-      (res/Ok sdb)
-      (match (project-table sdb snap (car tids))
-        ((res/Err e) (res/Err e))
-        ((res/Ok sdb2) (project-snap-loop sdb2 snap (cdr tids))))))
+    (if (null tids) (res/Ok sdb)
+      (let* ((tid (car tids)) (sc (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))
+             (width (len (dbt/tableschema-cols sc))) (rows (st/db-snap-count snap tid)))
+        (cond
+          ((se/sql-hidden-table-p (dbt/tableschema-name sc)) (project-snap-loop sdb snap (cdr tids) budget))
+          ((or (fx> width 2000) (fx> rows 10000) (fx> (fx* width (fx+ rows 1)) budget))
+           (res/Err (dbt/DbErrRange "SQL projection exceeds row or cell limit")))
+          (t
+           (match (project-table sdb snap tid)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sdb2) (project-snap-loop sdb2 snap (cdr tids) (fx- budget (fx* width (fx+ rows 1)))))))))))
 
   ;; Convert one SQL result row (vec SqlValue) to (list DbVal).
   (def- convert-row-loop ((svs (vec sql/SqlValue)) (i i64) (n i64) (acc (list dbt/DbVal)))
@@ -201,8 +215,9 @@
   ;; Evaluate a recognized integer SUM query against its named table.
   (def- fast-sum-table ((snap st/DbSnap) (t1 str) (t1-low str) (t3 str) (t5 str) (opc i64) (bound i64))
       -> (? (res/Result SqlCompatResult dbt/DbErr))
-    (match (st/db-table-by-name snap (string-downcase t3))
-      ((res/Err _e) nil)
+    (if (se/sql-hidden-table-p t3) nil
+      (match (st/db-table-by-name snap (string-downcase t3))
+        ((res/Err _e) nil)
       ((res/Ok td)
        (let* ((sc (st/tabledata-schema td))
               (cols (dbt/tableschema-cols sc))
@@ -217,7 +232,7 @@
                                  sum-pos where-pos opc bound 0 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok total)
-              (res/Ok (make-sqlcompatresult (list t1) (list (list total)) 0)))))))))
+              (res/Ok (make-sqlcompatresult (list t1) (list (list total)) 0))))))))))
 
   ;; Recognize SELECT SUM(col) FROM table WHERE col OP ? and evaluate it directly when types are safe.
   (def- try-fast-sum ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
@@ -257,30 +272,49 @@
                   nil))
               nil))))))
 
+  ;; Materialize the secondary indexes over projected snapshot rows before planning any SQL.
+  (def- project-indexes ((sdb sql/SqlDb) (ddls (list str))) -> (res/Result sql/SqlDb dbt/DbErr)
+    (if (null ddls) (res/Ok sdb)
+      (match (sql/sql-exec sdb (car ddls))
+        ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+        ((res/Ok run) (project-indexes (sql/sqlrun-db run) (cdr ddls))))))
+
+  ;; Use one row bound for joins, scans, sort inputs and groups in the shared relational executor.
+  (def- project-db ((snap st/DbSnap)) -> (res/Result sql/SqlDb dbt/DbErr)
+    (let ((tables (st/dbsnap-tables snap)))
+      (if (fx> (len tables) 1024) (res/Err (dbt/DbErrRange "SQL projection exceeds 1024 tables"))
+        (match (project-snap-loop (sql/sql-open-limits 10000 32) snap (map-keys tables) 1000000)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sdb)
+           (match (se/sql-index-ddls snap)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ddls) (project-indexes sdb ddls))))))))
+
+  ;; Convert the final statement's result while retaining its mutation count.
+  (def- run-result ((run sql/SqlRun)) -> (res/Result SqlCompatResult dbt/DbErr)
+    (let ((results (reverse (sql/sqlrun-results run))))
+      (if (null results) (res/Ok (make-sqlcompatresult nil nil 0))
+        (let ((last-r (car results)))
+          (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok drows) (res/Ok (make-sqlcompatresult (sql/sqlresult-columns last-r)
+                                     drows (sql/sqlresult-changes last-r)))))))))
+
   ;; Execute a read-only SQL query, using a direct aggregate path before the complete exp.sql fallback.
   (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
       -> (res/Result SqlCompatResult dbt/DbErr)
     (let ((fast (try-fast-sum snap query-sql params)))
       (if (not (null fast))
         fast
-        (let ((sdb0 (sql/sql-open-limits 10000 32))
-              (tids (map-keys (st/dbsnap-tables snap))))
-          (match (project-snap-loop sdb0 snap tids)
-            ((res/Err e) (res/Err e))
-            ((res/Ok sdb1)
-             (match (sql/sql-exec-params sdb1 query-sql (apply vec (params-to-sql params nil)))
-               ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-               ((res/Ok run)
-                (let ((results (sql/sqlrun-results run)))
-                  (if (null results)
-                    (res/Ok (make-sqlcompatresult nil nil 0))
-                    (let ((last-r (car (reverse results))))
-                      (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok drows)
-                         (res/Ok (make-sqlcompatresult (sql/sqlresult-columns last-r)
-                                                       drows
-                                                       (sql/sqlresult-changes last-r))))))))))))))))
+        (match (project-db snap)
+          ((res/Err e) (res/Err e))
+          ((res/Ok sdb)
+           (match (se/sql-normalize query-sql nil)
+             ((res/Err e) (res/Err (dbt/DbErrSql e)))
+             ((res/Ok normalized)
+              (match (sql/sql-exec-params sdb normalized (apply vec (params-to-sql params nil)))
+                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                ((res/Ok run) (run-result run))))))))))
 
   ;; Find the 0-based position of pk-col inside a schema's column list, returning -1 if missing.
   (def- find-pk-pos ((cols (list dbt/ColDef)) (pk-col str) (i i64)) -> i64
@@ -355,40 +389,162 @@
                           ((res/Ok pr)
                            (sync-table-dels (car pr) tid (map-keys (st/tabledata-rows td)) (cdr pr)))))))))))))))))
 
-  ;; Reconcile all tables from post-DML SqlDb back into pure DbTxn ops.
-  (def- sync-all-tables ((tx st/DbTxn) (sdb sql/SqlDb) (tids (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (null tids)
-      (res/Ok tx)
-      (match (sync-one-table tx sdb (car tids))
-        ((res/Err e) (res/Err e))
-        ((res/Ok tx2) (sync-all-tables tx2 sdb (cdr tids))))))
+  ;; Collect only the puts added by this INSERT VALUES statement, in staging scan order.
+  (def- returning-rows ((ops (list st/TxnOp)) (n i64) (acc (list (vec sql/SqlValue))))
+      -> (list (vec sql/SqlValue))
+    (if (or (null ops) (fx<= n 0)) acc
+      (match (car ops)
+        ((st/TxnPut _ _ row)
+         (let ((vs (dbt/dbrow-vals row)))
+           (returning-rows (cdr ops) (fx- n 1) (cons (row-to-sqlvec-loop vs 0 (len vs) nil) acc))))
+        (_ (returning-rows (cdr ops) (fx- n 1) acc)))))
 
-  ;; Stage one SQL statement in an existing transaction, preserving prior uncommitted mutations.
-  (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
-      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
-    (let* ((snap (st/dbtxn-staging-snap tx))
-           (tids (map-keys (st/dbsnap-tables snap)))
-           (sdb0 (sql/sql-open-limits 10000 32)))
-      (match (project-snap-loop sdb0 snap tids)
+  ;; Evaluate RETURNING over just the inserted rows using the usual column binder.
+  (def- insert-result ((tx st/DbTxn) (table st/TableData) (projection str) (changes i64) (pre-ops-len i64))
+      -> (res/Result SqlCompatResult dbt/DbErr)
+    (let* ((sc (st/tabledata-schema table)) (name (dbt/tableschema-name sc))
+           (new-ops (fx- (len (st/dbtxn-ops tx)) pre-ops-len)))
+      (match (project-schema (sql/sql-open-limits 10000 32) sc)
         ((res/Err e) (res/Err e))
-        ((res/Ok sdb1)
-         (match (sql/sql-exec-params sdb1 stmt-sql (apply vec (params-to-sql params nil)))
+        ((res/Ok sdb)
+         (match (sql/sql-bulk-insert sdb name (returning-rows (st/dbtxn-ops tx) new-ops nil))
+           ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+           ((res/Ok sdb2)
+            (match (sr/sql-quote-ident name)
+              ((res/Err e) (res/Err e))
+              ((res/Ok qname)
+               (match (sql/sql-exec sdb2 (cat "SELECT " projection " FROM " qname))
+                 ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                 ((res/Ok run)
+                  (match (run-result run)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok qr) (res/Ok (make-sqlcompatresult (sqlcompatresult-cols qr)
+                                         (sqlcompatresult-rows qr) changes))))))))))))))
+
+  ;; Reconcile only the targeted table; every SQL write shares its SI guard with CREATE INDEX.
+  (def- stage-rows ((tx st/DbTxn) (name str) (cmd se/SqlCommand) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (if (se/sql-hidden-table-p name) (res/Err (dbt/DbErrNotFound "table name not found"))
+        (match (lookup-sql-table snap name)
+          ((res/Err e) (res/Err e))
+          ((res/Ok td)
+           (match (project-db snap)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sdb)
+              (match (sql/sql-exec-params sdb (se/sqlcommand-body cmd) (apply vec (params-to-sql params nil)))
+                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                ((res/Ok run)
+                 (match (sync-one-table (se/sql-guard-write tx name) (sql/sqlrun-db run)
+                                        (dbt/tableschema-id (st/tabledata-schema td)))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx2)
+                    (match (run-result run)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok qr)
+                       (let ((projection (se/sqlcommand-returning cmd)))
+                         (if (equal projection "") (res/Ok (cons tx2 qr))
+                           (match (insert-result tx2 td projection (sqlcompatresult-changes qr)
+                                                 (len (st/dbtxn-ops tx)))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok r) (res/Ok (cons tx2 r)))))))))))))))))))
+
+  ;; Preserve the SQLite bridge's case-insensitive lookup for imported native schemas.
+  (def- lookup-sql-table ((snap st/DbSnap) (name str)) -> (res/Result st/TableData dbt/DbErr)
+    (let ((names (st/dbsnap-name-to-id snap)))
+      (if (has names name) (st/db-table-by-name snap name)
+        (st/db-table-by-name snap (casefold-name (map-keys names) name)))))
+
+  ;; Find the actual catalog spelling without changing the stored schema.
+  (def- casefold-name ((names (list str)) (target str)) -> str
+    (cond ((null names) target)
+          ((equal (string-downcase (car names)) target) (car names))
+          (t (casefold-name (cdr names) target))))
+
+  ;; Validate an index against existing data before staging its durable definition.
+  (def- stage-index ((tx st/DbTxn) (name str) (table str) (cols (list str)) (uniq bool) (ifne bool))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (cond
+        ((not (fx= (len cols) 1)) (res/Err (dbt/DbErrUnsupported "CREATE INDEX requires one column")))
+        ((and ifne (se/sql-index-known-p snap name)) (res/Ok tx))
+        (t
+         (match (se/sql-index-ddl name table (car cols) uniq)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ddl)
+            (match (project-db snap)
+              ((res/Err e) (res/Err e))
+              ((res/Ok sdb)
+               (match (sql/sql-exec sdb ddl)
+                 ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                 ((res/Ok _) (se/sql-record-index tx name table (car cols) uniq)))))))))))
+
+  ;; Return the empty result for a successful schema change.
+  (def- ddl-result ((out (res/Result st/DbTxn dbt/DbErr))) -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (match out
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx) (res/Ok (cons tx (make-sqlcompatresult nil nil 0))))))
+
+  ;; Reconcile legacy scripts, which can write more than one table in their private projection.
+  (def- sync-legacy-tables ((tx st/DbTxn) (sdb sql/SqlDb) (tids (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null tids) (res/Ok tx)
+      (let* ((tid (car tids)) (snap (st/dbtxn-staging-snap tx))
+             (name (dbt/tableschema-name (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))))
+        (if (se/sql-hidden-table-p name) (sync-legacy-tables tx sdb (cdr tids))
+          (match (sync-one-table (se/sql-guard-write tx name) sdb tid)
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx2) (sync-legacy-tables tx2 sdb (cdr tids))))))))
+
+  ;; Preserve pre-existing script behavior while rechecking durable unique indexes after any script-local DDL.
+  (def- legacy-stage ((tx st/DbTxn) (src str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (match (project-db snap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok sdb)
+         (match (sql/sql-exec-params sdb src (apply vec (params-to-sql params nil)))
            ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
            ((res/Ok run)
-            (let* ((sdb2 (sql/sqlrun-db run))
-                   (results (sql/sqlrun-results run))
-                   (last-r (if (null results) nil (car (reverse results)))))
-              (match (sync-all-tables tx sdb2 tids)
-                ((res/Err e) (res/Err e))
-                ((res/Ok tx2)
-                 (if (null last-r)
-                   (res/Ok (cons tx2 (make-sqlcompatresult nil nil 0)))
-                   (match (convert-rows-loop (sql/sqlresult-rows last-r) nil)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok drows)
-                      (res/Ok (cons tx2 (make-sqlcompatresult (sql/sqlresult-columns last-r)
-                                                              drows
-                                                              (sql/sqlresult-changes last-r))))))))))))))))
+            (match (sync-legacy-tables tx (sql/sqlrun-db run) (map-keys (st/dbsnap-tables snap)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok tx2)
+               (match (project-indexes-after-script tx2)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (match (run-result run)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok r) (res/Ok (cons tx2 r))))))))))))))
+
+  ;; A legacy script can drop an ephemeral index, but must not bypass its durable constraint.
+  (def- project-indexes-after-script ((tx st/DbTxn)) -> (res/Result bool dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (match (se/sql-index-ddls snap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ddls)
+         (if (null ddls) (res/Ok t)
+           (match (project-db snap)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (res/Ok t))))))))
+
+  ;; Stage SQL against the transaction snapshot, preserving the original script bridge as a fallback.
+  (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (match (se/sql-command stmt-sql)
+      ((res/Err (dbt/DbErrSql _)) (legacy-stage tx stmt-sql params))
+      ((res/Err e) (res/Err e))
+      ((res/Ok cmd)
+       (let ((stmt (se/sqlcommand-stmt cmd)))
+         (match stmt
+           ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
+           ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
+           ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
+           ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx stmt)))
+           ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
+           ((p/SSelect _)
+            (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
+              ((res/Err e) (res/Err e))
+              ((res/Ok qr) (res/Ok (cons tx qr)))))
+           (_ (legacy-stage tx stmt-sql params)))))))
 
   ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
   (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))
