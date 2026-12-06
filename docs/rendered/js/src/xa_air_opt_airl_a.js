@@ -219,10 +219,10 @@ function xaAirOptLOpConstI64(opnd, ci64M) {
   }
 }
 
-/** Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops when inputs and results fit in 61-bit fixnums. */
+/** Constant-folds AIR-L binary i64 arithmetic/bitwise/shift ops (61-bit fast path + full 64-bit bitwise/shift). */
 function xaAirOptLEvalBin(opstr, a, b) {
   if ((!(al_truthy(xaAirLFixnumFits(a)) && al_truthy(xaAirLFixnumFits(b))))) {
-    return null;
+    return xaAirOptLEvalBin64(opstr, a, b);
   } else if (al_equal(opstr, "l.add")) {
     const r = (a + b);
     if (al_truthy(xaAirLFixnumFits(r))) {
@@ -251,12 +251,12 @@ function xaAirOptLEvalBin(opstr, a, b) {
   } else if (al_equal(opstr, "l.xor")) {
     return cons(true, (a ^ b));
   } else if (al_equal(opstr, "l.sar")) {
-    return cons(true, (a >> (b & 63n)));
+    return cons(true, (a >> ((b & 63n) & 63n)));
   } else if (al_equal(opstr, "l.shr")) {
     if ((a >= 0n)) {
-      return cons(true, (a >> (b & 63n)));
+      return cons(true, (a >> ((b & 63n) & 63n)));
     } else {
-      return null;
+      return xaAirOptLEvalBin64(opstr, a, b);
     }
   } else if (al_equal(opstr, "l.shl")) {
     const s = (b & 63n);
@@ -265,13 +265,13 @@ function xaAirOptLEvalBin(opstr, a, b) {
     } else if ((a === 0n)) {
       return cons(true, 0n);
     } else if ((s > 60n)) {
-      return null;
+      return xaAirOptLEvalBin64(opstr, a, b);
     } else {
       const r = (a * xaAirOptPow2Val(s, 1n));
       if (al_truthy(xaAirLFixnumFits(r))) {
         return cons(true, r);
       } else {
-        return null;
+        return xaAirOptLEvalBin64(opstr, a, b);
       }
     }
   } else {
@@ -1195,6 +1195,10 @@ function xaAirOptLSrInsts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1
         al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
         pairp(args))) {
         return xaAirOptLSrSext(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1);
+      } else if ((al_equal(al_str(xaAirVDstType(head(dsts))), "i64") &&
+        pairp(args) &&
+        (al_equal(opstr, "l.ctz") || al_equal(opstr, "l.not")))) {
+        return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, mapPut(defM, d0, [(al_equal(opstr, "l.ctz") ? sym("ctz") : sym("not")), nth(0n, args)]), subst, ext1, tmpId, accKeep, nchgKeep);
       } else {
         return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep);
       }
@@ -1457,7 +1461,7 @@ function xaAirOptLSrBinopFacts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, 
     (!(cb === null)) &&
     numberp(tail(cb)) &&
     (!f64p(tail(cb))) &&
-    al_equal(al_str(xaAirVOpType(a0, valtbl)), "i64")) ? mapPut(defM, d0, [sym("add-imm"), a0, (0n - tail(cb))]) : defM))));
+    al_equal(al_str(xaAirVOpType(a0, valtbl)), "i64")) ? mapPut(defM, d0, [sym("add-imm"), a0, (0n - tail(cb))]) : xaAirOptLSrRecordBitDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)))));
   const isF61 = (al_equal(opstr, "l.sar") ? (
     (!(cb === null))
       ? (al_truthy(xaAirLFixnumFits(tail(cb))) ? al_bool(((tail(cb) & 63n) >= 3n)) : null)
@@ -1551,6 +1555,44 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
     const ntag0 = (al_truthy(isT0) ? mapPut(tag0M, d0, true) : tag0M);
     const ndef = mapPut(defM, d0, [sym("shl"), xOp, k]);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ntag0, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
+  } else if ((!(xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
+    const br = xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M);
+    const bk = head(br);
+    const bx = nth(1n, br);
+    const bv = nth(2n, br);
+    if (al_eq(bk, sym("const"))) {
+      const nins = xaAirMkInst(dsts, "l.add", [[sym("imm-i"), bv], [sym("imm-i"), 0n]], facts, isrc, attrs);
+      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ((al_mod(bv, 8n) === 0n) ? mapPut(tag0M, d0, true) : tag0M), mapPut(ci64M, d0, bv), cb1M, notB1M, defM, mapPut(subst, d0, [sym("imm-i"), bv]), [(al_truthy(xaAirLFixnumFits(bv)) ? mapPut(fit61M, d0, true) : fit61M), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
+    } else if (al_eq(bk, sym("copy"))) {
+      const cr = xaAirOptLCopyToOp(d0, bx, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst);
+      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, nth(1n, cr), nth(2n, cr), cb1M, notB1M, nth(3n, cr), nth(0n, cr), [nth(4n, cr), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, ins, acc, chg, true), true);
+    } else {
+      const nins = xaAirMkInst(dsts, opstr, [bx, [sym("imm-i"), bv]], facts, isrc, attrs);
+      const ndef = xaAirOptLSrRecordBitDef(defM, d0, opstr, bx, [sym("imm-i"), bv], null, cons(true, bv), valtbl);
+      const nt0 = (
+        ((al_equal(opstr, "l.shl") && (bv >= 3n)) ||
+          (al_equal(opstr, "l.and") && (al_mod(bv, 8n) === 0n)))
+          ? mapPut(tag0M, d0, true)
+          : tag0M
+      );
+      return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, nt0, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
+    }
+  } else if ((!(xaAirOptLMatchCtzBit(opstr, a0, a1, defM, valtbl) === null))) {
+    const cm = xaAirOptLMatchCtzBit(opstr, a0, a1, defM, valtbl);
+    const wOp = tail(cm);
+    const tr = xaAirOptFreshVar("_sr_bt_", tmpId, valtbl);
+    const tv = head(tr);
+    const i1 = xaAirMkInst(
+      [[tv, "i64"]],
+      (al_eq(head(cm), sym("set-low0")) ? "l.add" : "l.sub"),
+      [wOp, [sym("imm-i"), 1n]],
+      null,
+      isrc,
+      null
+    );
+    const i2 = xaAirMkInst(dsts, opstr, [wOp, [sym("var"), tv]], facts, isrc, attrs);
+    const acc0 = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
+    return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tail(tr), cons(i2, cons(i1, acc0)), true);
   } else {
     return xaAirOptLSrBinopFacts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, accKeep, nchgKeep, d0, opstr, fit61M, allocM, fstore1, a0, a1, ca, cb);
   }

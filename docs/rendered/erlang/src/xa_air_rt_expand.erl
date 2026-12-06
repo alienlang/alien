@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 171 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_while_fix/5, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_lens_test_loop/2, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6]).
 
@@ -1045,29 +1045,59 @@ xa_air_rt_s_upper_loop(Work, Vals, Env, Fs) ->
             Op = al_car(al_car(Work)),
             Rest = al_cdr(Work),
             case (Op =:= expr) of
-                true ->
-                    E = al_nth(1, al_car(Work)),
-                    Bin = case al_truthy(xa_air_rt_s_form_p(E, 3)) of
-                        true -> al_car(E);
-                        false -> nil
-                    end,
-                    case al_truthy(xa_air_rt_in_list_p(Bin, ['bit-and', '+', '*'])) of
-                        true ->
-                            xa_air_rt_s_upper_loop(
-                                [[expr, al_nth(1, E)] | [[expr, al_nth(2, E)] | al_cons([Bin], Rest)]],
-                                Vals,
-                                Env,
-                                Fs
-                            );
+                true -> E = al_nth(1, al_car(Work)),
+                Bin = case al_truthy(xa_air_rt_s_form_p(E, 3)) of
+                    true -> al_car(E);
+                    false -> nil
+                end,
+                case al_truthy(xa_air_rt_in_list_p(Bin, ['bit-and', '+', '*'])) of
+                    true -> xa_air_rt_s_upper_loop(
+                        [[expr, al_nth(1, E)] | [[expr, al_nth(2, E)] | al_cons([Bin], Rest)]],
+                        Vals,
+                        Env,
+                        Fs
+                    );
+                    false -> case ((Bin =:= shl) andalso
+                        al_truthy(begin
+                            K0 = al_nth(2, E),
+                            K = case is_number(K0) of
+                                true -> K0;
+                                false -> xa_air_rt_s_const_form(K0, Env)
+                            end,
+                            (is_number(K) andalso (not is_float(K)) andalso (K >= 0) andalso (K =< 62))
+                        end)) of
+                        true -> K0_1 = al_nth(2, E),
+                        K_1 = case is_number(K0_1) of
+                            true -> K0_1;
+                            false -> xa_air_rt_s_const_form(K0_1, Env)
+                        end,
+                        xa_air_rt_s_upper_loop([[expr, al_nth(1, E)] | al_cons(['shl-k', K_1], Rest)], Vals, Env, Fs);
                         false -> xa_air_rt_s_upper_loop(Rest, al_cons(xa_air_rt_s_upper_atom(E, Env, Fs), Vals), Env, Fs)
-                    end;
-                false ->
+                    end
+                end;
+                false -> case (Op =:= 'shl-k') of
+                    true -> A = al_car(Vals),
+                    K_2 = al_nth(1, al_car(Work)),
+                    Hi = case (A =:= nil orelse A =:= []) of
+                        true -> nil;
+                        false -> (A * xa_air_opt_pow2_val(K_2, 1))
+                    end,
                     xa_air_rt_s_upper_loop(
+                        Rest,
+                        al_cons(case ((not (Hi =:= nil orelse Hi =:= [])) andalso (Hi =< 9223372036854775807)) of
+                            true -> Hi;
+                            false -> nil
+                        end, al_cdr(Vals)),
+                        Env,
+                        Fs
+                    );
+                    false -> xa_air_rt_s_upper_loop(
                         Rest,
                         al_cons(xa_air_rt_s_upper_merge(Op, al_car(Vals), al_nth(1, Vals)), al_cdr(al_cdr(Vals))),
                         Env,
                         Fs
                     )
+                end
             end
     end.
 
@@ -1489,7 +1519,13 @@ xa_air_rt_s_read_span(E, Env) ->
                         true -> [al_nth(1, E), al_nth(2, E), 4, 4];
                         false -> case (Op =:= 'load-u64') of
                             true -> [al_nth(1, E), al_nth(2, E), 8, 8];
-                            false -> nil
+                            false -> case (Op =:= 'mmio-load-u32') of
+                                true -> [al_nth(1, E), al_nth(2, E), 4, 4];
+                                false -> case (Op =:= 'mmio-load-u64') of
+                                    true -> [al_nth(1, E), al_nth(2, E), 8, 8];
+                                    false -> nil
+                                end
+                            end
                         end
                     end
                 end
@@ -1664,7 +1700,7 @@ xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk) ->
             ]
     end.
 
-%% Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+%% Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 xa_air_rt_s_mmio_form(X, Env, Fs, WriteP) ->
     Op = al_car(X),
     W = case ((Op =:= 'mmio-load-u32') orelse (Op =:= 'mmio-put-u32!')) of
@@ -1675,8 +1711,9 @@ xa_air_rt_s_mmio_form(X, Env, Fs, WriteP) ->
         true -> xa_air_rt_s_mut_slice(al_nth(1, X), Env);
         false -> xa_air_rt_s_slice(al_nth(1, X), Env)
     end,
+    Mode = xa_air_rt_s_check_mode(al_nth(2, X), Sl, W, Env, Fs),
     Idx = xa_air_rt_s_expr(al_nth(2, X), i64, Env, Fs),
-    Args = [W, al_car(Sl), al_nth(1, Sl), al_nth(3, Sl), Idx],
+    Args = [al_cons(W, Mode), al_car(Sl), al_nth(1, Sl), al_nth(3, Sl), Idx],
     case al_truthy(WriteP) of
         true -> al_cons('xa-s-mmio-put', (Args ++ [xa_air_rt_s_expr(al_nth(3, X), i64, Env, Fs)]));
         false -> al_cons('xa-s-mmio-load', Args)
@@ -1734,7 +1771,17 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                                 Brk
                             ];
                             false -> case (((Op =:= 'mmio-put-u32!') orelse (Op =:= 'mmio-put-u64!')) andalso (N =:= 4)) of
-                                true -> [xa_air_rt_s_mmio_form(X, Env, Fs, true), Fs, nil, Brk];
+                                true -> W_1 = case (Op =:= 'mmio-put-u32!') of
+                                    true -> 4;
+                                    false -> 8
+                                end,
+                                Sl_2 = xa_air_rt_s_mut_slice(al_nth(1, X), Env),
+                                [
+                                    xa_air_rt_s_mmio_form(X, Env, Fs, true),
+                                    xa_air_rt_s_after_access(Sl_2, al_nth(2, X), W_1, Env, Fs, Fs),
+                                    nil,
+                                    Brk
+                                ];
                                 false -> case ((N =:= 1) andalso al_truthy(xa_air_rt_in_list_p(Op, ['fence-acq', 'fence-rel', 'fence-seq']))) of
                                     true -> [
                                         [
@@ -1754,14 +1801,14 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                                     false -> case ((Op =:= 'field-put!') andalso (N =:= 6)) of
                                         true -> Fld = xa_air_rt_s_lookup_field(al_nth(1, X), al_nth(2, X), Env),
                                         Off = al_nth(0, Fld),
-                                        W_1 = al_nth(1, Fld),
-                                        Sl_2 = xa_air_rt_s_mut_slice(al_nth(3, X), Env),
+                                        W_2 = al_nth(1, Fld),
+                                        Sl_3 = xa_air_rt_s_mut_slice(al_nth(3, X), Env),
                                         Idx_2 = xa_air_rt_s_expr(al_nth(4, X), i64, Env, Fs),
                                         Val_2 = xa_air_rt_s_expr(al_nth(5, X), i64, Env, Fs),
-                                        Mode_2 = xa_air_rt_s_check_mode(al_nth(4, X), Sl_2, (Off + W_1), Env, Fs),
+                                        Mode_2 = xa_air_rt_s_check_mode(al_nth(4, X), Sl_3, (Off + W_2), Env, Fs),
                                         [
-                                            ['xa-s-put-w', W_1, Off, Mode_2, al_car(Sl_2), al_nth(1, Sl_2), Idx_2, Val_2],
-                                            xa_air_rt_s_after_access(Sl_2, al_nth(4, X), (Off + W_1), Env, Fs, Fs),
+                                            ['xa-s-put-w', W_2, Off, Mode_2, al_car(Sl_3), al_nth(1, Sl_3), Idx_2, Val_2],
+                                            xa_air_rt_s_after_access(Sl_3, al_nth(4, X), (Off + W_2), Env, Fs, Fs),
                                             nil,
                                             Brk
                                         ];
@@ -2091,7 +2138,12 @@ xa_air_rt_s_guard_count(Stk, K) ->
                 false -> case (al_truthy(xa_air_rt_in_list_p(Hd, ['xa-s-load-w', 'xa-s-put-w'])) andalso
                     (xa_list_len(F) >= 4)) of
                     true -> al_nth(3, F);
-                    false -> none
+                    false -> case (al_truthy(xa_air_rt_in_list_p(Hd, ['xa-s-mmio-load', 'xa-s-mmio-put'])) andalso
+                        al_pairp(al_cdr(F)) andalso
+                        al_pairp(al_nth(1, F))) of
+                        true -> al_cdr(al_nth(1, F));
+                        false -> none
+                    end
                 end
             end,
             xa_air_rt_s_guard_count(
@@ -2205,6 +2257,20 @@ xa_air_rt_s_inv_args(Xs, Assigned, Pfx, St, Acc) ->
             xa_air_rt_s_inv_args(al_cdr(Xs), Assigned, Pfx, al_cdr(R), al_cons(al_car(R), Acc))
     end.
 
+%% Inverts an expanded `(while c body...)` to bottom-tested form when `fs` proves eager condition `src-c` holds on
+%% entry and `body` contains no `continue`, eliminating the initial jump and redundant entry test.
+% local
+xa_air_rt_s_invert_proven(Stmt, SrcC, Env, Fs) ->
+    case ((is_list(Stmt) andalso Stmt =/= []) andalso
+        (al_car(Stmt) =:= while) andalso
+        (not (al_nth(1, Stmt) =:= ['==', 1, 1])) andalso
+        al_truthy(xa_air_rt_s_feasible_p(Fs)) andalso
+        al_truthy(xa_air_rt_s_proven_p(SrcC, Env, Fs)) andalso
+        (not al_truthy(xa_air_rt_s_has_continue_p(al_cdr(al_cdr(Stmt)))))) of
+        true -> [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(Stmt)) ++ [['if', ['not', al_nth(1, Stmt)], [break]]]))];
+        false -> Stmt
+    end.
+
 %% Hoists the loop-invariant total ALU terms of an expanded `(while c body...)` test into a `let` around the loop, so
 %% they are computed once (operands never change in the loop and the operations cannot trap). The locals are named
 %% xa-s-inv-<loop depth>-<k>, so a nested loop's hoisted names never shadow an enclosing loop's.
@@ -2215,51 +2281,414 @@ xa_air_rt_s_hoist_while(Stmt, Assigned, Depth) ->
         false -> ['let', lists:reverse(al_cdr(al_cdr(R))), [while | al_cons(al_car(R), al_cdr(al_cdr(Stmt)))]]
     end.
 
-%% Expands a while loop, hoisting its invariant test terms. When a slice length is not known to be nonnegative and
-%% assuming it removes residual guards, an outermost loop is versioned: `(if (< len 0) slow fast)`. A negative
-%% length makes every access trap, so the slow copy keeps every guard while the fast copy runs only when the
-%% assumption holds. Loops nested in a
-%% loop are never versioned again (env key xa-s-nover), which bounds the code growth to one copy per outer loop.
-xa_air_rt_s_while(X, Env, Fs, Brk) ->
-    Assigned = xa_air_rt_s_assigned(al_cdr(al_cdr(X)), nil),
-    D0 = xa_sb_get_val("xa-s-depth", Env),
-    Depth = case (D0 =:= nil orelse D0 =:= []) of
-        true -> 0;
-        false -> D0
-    end,
-    Env2 = xa_sb_put("xa-s-depth", al_wrap((Depth + 1)), xa_sb_put("xa-s-nover", true, Env)),
-    R1 = xa_air_rt_s_while_fix(
-        X,
-        Env2,
-        xa_air_rt_s_elim_all(Fs, Assigned),
-        xa_air_rt_s_loop_cands(Assigned, Fs, Assigned, nil),
-        Brk
-    ),
-    G1 = xa_air_rt_s_guard_count([al_car(R1)], 0),
-    Lens = case ((G1 =:= 0) orelse (not al_null(xa_sb_get("xa-s-nover", Env)))) of
+%% Hoists invariant loop test terms and inverts the loop to bottom-tested form when entry facts prove `src-c`.
+% local
+xa_air_rt_s_hoist_and_invert(Stmt, SrcC, Env, Fs, Assigned, Depth) ->
+    R = xa_air_rt_s_inv_term(al_nth(1, Stmt), Assigned, ("xa-s-inv-" ++ al_str(Depth) ++ "-"), [0]),
+    W1 = xa_air_rt_s_invert_proven([while | al_cons(al_car(R), al_cdr(al_cdr(Stmt)))], SrcC, Env, Fs),
+    case al_null(al_cdr(al_cdr(R))) of
+        true -> W1;
+        false -> ['let', lists:reverse(al_cdr(al_cdr(R))), W1]
+    end.
+
+%% Splits non-empty list `xs` into `(prefix . last)` (tail-recursive for Stage-0).
+% local
+xa_air_rt_s_split_last(Xs, Acc) ->
+    case al_null(al_cdr(Xs)) of
+        true -> al_cons(lists:reverse(Acc), al_car(Xs));
+        false -> xa_air_rt_s_split_last(al_cdr(Xs), al_cons(al_car(Xs), Acc))
+    end.
+
+%% True when any binding in `bs` declares symbol `v` or names `v` as its type.
+% local
+xa_air_rt_s_binds_sym_p(Bs, V) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> nil;
-        false -> xa_air_rt_s_loop_lens(xa_air_rt_s_syms([X], nil), Env, Fs, nil)
-    end,
-    case (Lens =:= nil orelse Lens =:= []) of
-        true -> [xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth), al_nth(1, R1), al_nth(2, R1), al_nth(3, R1)];
+        false -> case (al_pairp(al_car(Bs)) andalso
+            ((al_car(al_car(Bs)) =:= V) orelse
+                (al_pairp(al_cdr(al_car(Bs))) andalso (al_nth(1, al_car(Bs)) =:= V)))) of
+            true -> true;
+            false -> xa_air_rt_s_binds_sym_p(al_cdr(Bs), V)
+        end
+    end.
+
+%% Checks that worklist `wl` has <= `lim` nodes and no disallowed ops (mutating/shadowing `v`, loops, exits, calls,
+%% MMIO, quoted data, or `v` appearing in a non-expression struct/field/slice name slot).
+% local
+% -spec xa_air_rt_s_unroll_body_ok_p(any(), any(), integer()) -> any().
+xa_air_rt_s_unroll_body_ok_p(Wl, V, Lim) ->
+    case (Lim < 0) of
+        true -> nil;
+        false -> case (Wl =:= nil orelse Wl =:= []) of
+            true -> true;
+            false -> F = al_car(Wl),
+            case (F =:= nil orelse F =:= []) of
+                true -> xa_air_rt_s_unroll_body_ok_p(al_cdr(Wl), V, Lim);
+                false -> case (not (is_list(F) andalso F =/= [])) of
+                    true -> xa_air_rt_s_unroll_body_ok_p(al_cdr(Wl), V, al_wrap((Lim - 1)));
+                    false -> Hd = al_car(F),
+                    case (Hd =:= V) of
+                        true -> nil;
+                        false -> case al_truthy(xa_air_rt_in_list_p(
+                            Hd,
+                            [
+                                while,
+                                break,
+                                continue,
+                                return,
+                                'call-leaf',
+                                quote,
+                                quasiquote,
+                                'mmio-load-u32',
+                                'mmio-load-u64',
+                                'mmio-put-u32!',
+                                'mmio-put-u64!',
+                                'fence-acq',
+                                'fence-rel',
+                                'fence-seq'
+                            ]
+                        )) of
+                            true -> nil;
+                            false -> case ((Hd =:= 'set!') andalso al_pairp(al_cdr(F)) andalso (al_nth(1, F) =:= V)) of
+                                true -> nil;
+                                false -> case (((Hd =:= 'let') orelse (Hd =:= 'let*')) andalso
+                                    al_pairp(al_cdr(F)) andalso
+                                    al_truthy(xa_air_rt_s_binds_sym_p(al_nth(1, F), V))) of
+                                    true -> nil;
+                                    false -> case (((Hd =:= 'field-get') orelse (Hd =:= 'field-put!')) andalso
+                                        (xa_list_len(F) >= 4) andalso
+                                        ((al_nth(1, F) =:= V) orelse (al_nth(2, F) =:= V) orelse (al_nth(3, F) =:= V))) of
+                                        true -> nil;
+                                        false -> case (al_truthy(xa_air_rt_in_list_p(
+                                                Hd,
+                                                [
+                                                    sizeof,
+                                                    offsetof,
+                                                    len,
+                                                    at,
+                                                    'at-unchecked',
+                                                    'load-u16',
+                                                    'load-u32',
+                                                    'load-u64',
+                                                    'put-u8!',
+                                                    'put-u16!',
+                                                    'put-u32!',
+                                                    'put-u64!'
+                                                ]
+                                            )) andalso
+                                            al_pairp(al_cdr(F)) andalso
+                                            (al_nth(1, F) =:= V)) of
+                                            true -> nil;
+                                            false -> case (is_list(Hd) andalso Hd =/= []) of
+                                                true -> xa_air_rt_s_unroll_body_ok_p(
+                                                    al_cons(Hd, xa_append_fast(al_cdr(F), al_cdr(Wl))),
+                                                    V,
+                                                    al_wrap((Lim - 1))
+                                                );
+                                                false -> xa_air_rt_s_unroll_body_ok_p(xa_append_fast(al_cdr(F), al_cdr(Wl)), V, al_wrap((Lim - 1)))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Number of leading non-expression list items (operator + non-expr name/binder slots) preserved verbatim by `subst`.
+% local
+xa_air_rt_s_subst_keep_n(Hd) ->
+    case ((Hd =:= 'field-get') orelse (Hd =:= 'field-put!')) of
+        true -> 4;
+        false -> case (Hd =:= 'set!') of
+            true -> 2;
+            false -> case al_truthy(xa_air_rt_in_list_p(
+                Hd,
+                [
+                    len,
+                    at,
+                    'at-unchecked',
+                    'load-u16',
+                    'load-u32',
+                    'load-u64',
+                    'put-u8!',
+                    'put-u16!',
+                    'put-u32!',
+                    'put-u64!'
+                ]
+            )) of
+                true -> 2;
+                false -> 1
+            end
+        end
+    end.
+
+%% Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
+% local
+% -spec xa_air_rt_s_push_form(any(), integer(), any()) -> any().
+xa_air_rt_s_push_form(Xs, Keep, Rest) ->
+    xa_air_rt_s_push_tagged_rev(lists:reverse(xa_air_rt_s_tag_form(Xs, Keep, nil)), Rest).
+
+%% Tags the first `keep` elements of `xs` as `'lit` (non-expression positions) and the rest as `'down` (expressions).
+% local
+% -spec xa_air_rt_s_tag_form(any(), integer(), any()) -> any().
+xa_air_rt_s_tag_form(Xs, Keep, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
         false ->
-            Fs2 = xa_air_rt_s_nonneg_lens(Lens, Fs),
-            R2 = xa_air_rt_s_while_fix(
+            xa_air_rt_s_tag_form(
+                al_cdr(Xs),
+                al_wrap((Keep - 1)),
+                al_cons(al_cons(case (Keep > 0) of
+                    true -> lit;
+                    false -> down
+                end, al_car(Xs)), Acc)
+            )
+    end.
+
+%% Pushes pre-tagged reversed worklist items onto `rest` (above their `'up` frame).
+% local
+xa_air_rt_s_push_tagged_rev(Rxs, Rest) ->
+    case (Rxs =:= nil orelse Rxs =:= []) of
+        true -> Rest;
+        false -> xa_air_rt_s_push_tagged_rev(al_cdr(Rxs), al_cons(al_car(Rxs), Rest))
+    end.
+
+%% Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+% local
+xa_air_rt_s_push_binds(Binds, Rest) ->
+    xa_air_rt_s_push_binds_rev(lists:reverse(Binds), al_cons(al_cons(up, xa_list_len(Binds)), Rest)).
+
+%% Reversed helper for `xa-air-rt-s-push-binds`.
+% local
+xa_air_rt_s_push_binds_rev(Rbs, Rest) ->
+    case (Rbs =:= nil orelse Rbs =:= []) of
+        true -> Rest;
+        false ->
+            B = al_car(Rbs),
+            xa_air_rt_s_push_binds_rev(
+                al_cdr(Rbs),
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true -> xa_air_rt_s_push_form(B, 1, al_cons(al_cons(up, xa_list_len(B)), Rest));
+                    false -> al_cons(al_cons(lit, B), Rest)
+                end
+            )
+    end.
+
+%% Expression-position-only substitution of `v -> k` inside a statement list (skips quotes, binders, and name slots).
+% local
+xa_air_rt_s_subst_sym_stk(Stmts, V, K) ->
+    W0 = xa_air_rt_s_push_tagged_rev(
+        lists:reverse(xa_air_rt_s_tag_form(Stmts, 0, nil)),
+        [al_cons(up, xa_list_len(Stmts))]
+    ),
+    xa_air_rt_s_subst_stk_loop(W0, nil, V, K).
+
+%% Stack machine for `xa-air-rt-s-subst-sym-stk`: `work` entries are `('down . node)`, `('lit . node)`, or `('up . n)`.
+% local
+xa_air_rt_s_subst_stk_loop(Work, Vals, V, K) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> al_car(Vals);
+        false ->
+            Item = al_car(Work),
+            Rest = al_cdr(Work),
+            case (al_car(Item) =:= up) of
+                true -> R = xa_air_rt_s_pop_n(Vals, al_cdr(Item), nil),
+                xa_air_rt_s_subst_stk_loop(Rest, al_cons(al_car(R), al_cdr(R)), V, K);
+                false -> case (al_car(Item) =:= lit) of
+                    true -> xa_air_rt_s_subst_stk_loop(Rest, al_cons(al_cdr(Item), Vals), V, K);
+                    false -> Nd = al_cdr(Item),
+                    case (Nd =:= V) of
+                        true -> xa_air_rt_s_subst_stk_loop(Rest, al_cons(K, Vals), V, K);
+                        false -> case (not (is_list(Nd) andalso Nd =/= [])) of
+                            true -> xa_air_rt_s_subst_stk_loop(Rest, al_cons(Nd, Vals), V, K);
+                            false -> case al_truthy(xa_air_rt_in_list_p(al_car(Nd), [quote, quasiquote, sizeof, offsetof])) of
+                                true -> xa_air_rt_s_subst_stk_loop(Rest, al_cons(Nd, Vals), V, K);
+                                false -> case (((al_car(Nd) =:= 'let') orelse (al_car(Nd) =:= 'let*')) andalso
+                                    al_pairp(al_cdr(Nd)) andalso
+                                    al_pairp(al_nth(1, Nd))) of
+                                    true -> WBody = xa_air_rt_s_push_form(al_cdr(al_cdr(Nd)), 0, al_cons(al_cons(up, xa_list_len(Nd)), Rest)),
+                                    WBnd = xa_air_rt_s_push_binds(al_nth(1, Nd), WBody),
+                                    xa_air_rt_s_subst_stk_loop(al_cons(al_cons(lit, al_car(Nd)), WBnd), Vals, V, K);
+                                    false -> W1 = xa_air_rt_s_push_form(
+                                        Nd,
+                                        xa_air_rt_s_subst_keep_n(al_car(Nd)),
+                                        al_cons(al_cons(up, xa_list_len(Nd)), Rest)
+                                    ),
+                                    xa_air_rt_s_subst_stk_loop(W1, Vals, V, K)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Pops `n` values from `vals` into a list in order, returning `(list . remaining-vals)`.
+% local
+% -spec xa_air_rt_s_pop_n(any(), integer(), any()) -> any().
+xa_air_rt_s_pop_n(Vals, N, Acc) ->
+    case (N =< 0) of
+        true -> al_cons(Acc, Vals);
+        false -> xa_air_rt_s_pop_n(al_cdr(Vals), al_wrap((N - 1)), al_cons(al_car(Vals), Acc))
+    end.
+
+%% Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
+% local
+% -spec xa_air_rt_s_unroll_build(any(), any(), integer(), integer(), integer(), any()) -> any().
+xa_air_rt_s_unroll_build(Prefix, V, Cur, Step, Rem, Acc) ->
+    case (Rem =< 0) of
+        true -> xa_append_fast(lists:reverse(Acc), [['set!', V, Cur]]);
+        false ->
+            xa_air_rt_s_unroll_build(
+                Prefix,
+                V,
+                (Cur + Step),
+                Step,
+                al_wrap((Rem - 1)),
+                xa_rev_prepend(xa_air_rt_s_subst_sym_stk(Prefix, V, Cur), Acc)
+            )
+    end.
+
+%% Fully unrolls a tiny constant-trip-count (2..8 iters) `(while (<|<= v HI) prefix... (set! v (+ v STEP)))`
+%% when `fs` proves `v == LO` on entry and `prefix` is small, `v`/`HI` are unmutated, and `prefix` is exit/call/MMIO-free.
+% local
+xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk) ->
+    C = al_nth(1, X),
+    Body = al_cdr(al_cdr(X)),
+    case (not (al_truthy(xa_air_rt_s_form_p(C, 3)) andalso
+        ((al_car(C) =:= '<') orelse (al_car(C) =:= '<=')) andalso
+        is_atom(al_nth(1, C)) andalso
+        (xa_air_rt_s_binding(al_nth(1, C), Env) =:= i64) andalso
+        (is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_cdr(Body)) andalso
+        al_truthy(xa_air_rt_s_feasible_p(Fs)))) of
+        true -> nil;
+        false ->
+            V = al_nth(1, C),
+            Vn = al_str(V),
+            Z = xa_air_rt_s_zero(),
+            Hi = case (is_number(al_nth(2, C)) andalso (not is_float(al_nth(2, C)))) of
+                true -> al_nth(2, C);
+                false -> xa_air_rt_s_const_form(al_nth(2, C), Env)
+            end,
+            HiV = xa_air_rt_s_bound(Fs, Vn, Z),
+            LoNeg = xa_air_rt_s_bound(Fs, Z, Vn),
+            Lo = case ((not (HiV =:= nil orelse HiV =:= [])) andalso
+                (not (LoNeg =:= nil orelse LoNeg =:= [])) andalso
+                (HiV == (0 - LoNeg))) of
+                true -> HiV;
+                false -> nil
+            end,
+            Sp = xa_air_rt_s_split_last(Body, nil),
+            Prefix = al_car(Sp),
+            Last = al_cdr(Sp),
+            Step = case (al_truthy(xa_air_rt_s_form_p(Last, 3)) andalso
+                (al_car(Last) =:= 'set!') andalso
+                (al_nth(1, Last) =:= V) andalso
+                al_truthy(xa_air_rt_s_form_p(al_nth(2, Last), 3)) andalso
+                (al_car(al_nth(2, Last)) =:= '+') andalso
+                (al_nth(1, al_nth(2, Last)) =:= V) andalso
+                is_number(al_nth(2, al_nth(2, Last))) andalso
+                (not is_float(al_nth(2, al_nth(2, Last))))) of
+                true -> al_nth(2, al_nth(2, Last));
+                false -> nil
+            end,
+            case (not ((not (Lo =:= nil orelse Lo =:= [])) andalso
+                (not (Hi =:= nil orelse Hi =:= [])) andalso
+                (not (Step =:= nil orelse Step =:= [])) andalso
+                (Step >= 1) andalso
+                (Step =< 4096))) of
+                true -> nil;
+                false ->
+                    IncP = (al_car(C) =:= '<='),
+                    Lim = case al_truthy(IncP) of
+                        true -> Hi;
+                        false -> (Hi - 1)
+                    end,
+                    Ntrips = case (Lo > Lim) of
+                        true -> 0;
+                        false -> (al_div((Lim - Lo), Step) + 1)
+                    end,
+                    Endv = (Lo + (Ntrips * Step)),
+                    PAsgn = xa_air_rt_s_assigned(Prefix, nil),
+                    case ((Ntrips >= 2) andalso
+                        (Ntrips =< 8) andalso
+                        (Endv =< 2147483647) andalso
+                        (Endv >= -2147483648) andalso
+                        (not al_truthy(xa_air_rt_in_list_p(Vn, PAsgn))) andalso
+                        (not al_truthy(xa_air_rt_s_mentions_p([al_nth(2, C)], xa_air_rt_s_assigned(Body, nil)))) andalso
+                        al_truthy(xa_air_rt_s_unroll_body_ok_p(Prefix, V, 80))) of
+                        true ->
+                            Unrolled = xa_air_rt_s_unroll_build(Prefix, V, Lo, Step, Ntrips, nil),
+                            R = xa_air_rt_s_stmts(Unrolled, Env, Fs, Brk, nil, nil),
+                            [al_cons(progn, al_nth(0, R)), al_nth(1, R), al_nth(2, R), al_nth(3, R)];
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths.
+xa_air_rt_s_while(X, Env, Fs, Brk) ->
+    Ur = xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk),
+    case (not (Ur =:= nil orelse Ur =:= [])) of
+        true -> Ur;
+        false ->
+            Assigned = xa_air_rt_s_assigned(al_cdr(al_cdr(X)), nil),
+            D0 = xa_sb_get_val("xa-s-depth", Env),
+            Depth = case (D0 =:= nil orelse D0 =:= []) of
+                true -> 0;
+                false -> D0
+            end,
+            Env2 = xa_sb_put("xa-s-depth", al_wrap((Depth + 1)), xa_sb_put("xa-s-nover", true, Env)),
+            R1 = xa_air_rt_s_while_fix(
                 X,
                 Env2,
-                xa_air_rt_s_elim_all(Fs2, Assigned),
-                xa_air_rt_s_loop_cands(Assigned, Fs2, Assigned, nil),
+                xa_air_rt_s_elim_all(Fs, Assigned),
+                xa_air_rt_s_loop_cands(Assigned, Fs, Assigned, nil),
                 Brk
             ),
-            case (xa_air_rt_s_guard_count([al_car(R2)], 0) < G1) of
+            G1 = xa_air_rt_s_guard_count([al_car(R1)], 0),
+            Lens = case ((G1 =:= 0) orelse (not al_null(xa_sb_get("xa-s-nover", Env)))) of
+                true -> nil;
+                false -> xa_air_rt_s_loop_lens(xa_air_rt_s_syms([X], nil), Env, Fs, nil)
+            end,
+            case (Lens =:= nil orelse Lens =:= []) of
                 true ->
                     [
-                        xa_air_rt_s_emit_versioned(Lens, al_car(R1), al_car(R2), Fs, Depth, Assigned),
-                        xa_air_rt_s_join(al_nth(1, R2), al_nth(1, R1)),
-                        nil,
-                        Brk
+                        xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
+                        al_nth(1, R1),
+                        al_nth(2, R1),
+                        al_nth(3, R1)
                     ];
-                false -> [xa_air_rt_s_hoist_while(al_car(R1), Assigned, Depth), al_nth(1, R1), al_nth(2, R1), al_nth(3, R1)]
+                false ->
+                    Fs2 = xa_air_rt_s_nonneg_lens(Lens, Fs),
+                    R2 = xa_air_rt_s_while_fix(
+                        X,
+                        Env2,
+                        xa_air_rt_s_elim_all(Fs2, Assigned),
+                        xa_air_rt_s_loop_cands(Assigned, Fs2, Assigned, nil),
+                        Brk
+                    ),
+                    case (xa_air_rt_s_guard_count([al_car(R2)], 0) < G1) of
+                        true ->
+                            [
+                                xa_air_rt_s_emit_versioned(Lens, al_car(R1), al_car(R2), Fs, Depth, Assigned),
+                                xa_air_rt_s_join(al_nth(1, R2), al_nth(1, R1)),
+                                nil,
+                                Brk
+                            ];
+                        false ->
+                            [
+                                xa_air_rt_s_hoist_and_invert(al_car(R1), al_nth(1, X), Env, Fs, Assigned, Depth),
+                                al_nth(1, R1),
+                                al_nth(2, R1),
+                                al_nth(3, R1)
+                            ]
+                    end
             end
     end.
 
@@ -2968,6 +3397,15 @@ xa_air_rt_s_emit_versioned(Lens, Slow, Fast, Fs, Depth, Assigned) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     M = A rem B,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3578,6 +3578,26 @@ pub fn xa_chunks_to_hex_loop(xs: Vec<Val>, acc: XaIrStrList) -> String {
     } else {
         xa_chunks_to_hex_loop(tail(xs), cons(xa_chunk_to_hex(head(xs)), acc))
     }
+}
+
+/// Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
+/// within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+pub fn xa_chunks_to_hex_safe_loop(xs: Vec<Val>, tot: i64, acc: XaIrStrList) -> Val {
+    if xs.is_none() {
+        if (tot <= 67108864) {
+            xa_join_rev(acc)
+        } else {
+            reverse(acc)
+        }
+    } else {
+        let h = xa_chunk_to_hex(head(xs));
+        xa_chunks_to_hex_safe_loop(tail(xs), (tot + h.len()), cons(h, acc))
+    }
+}
+
+/// Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF).
+pub fn xa_chunks_to_hex_safe(xs: Vec<Val>) -> Val {
+    xa_chunks_to_hex_safe_loop(xs, 0, None)
 }
 
 /// Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.

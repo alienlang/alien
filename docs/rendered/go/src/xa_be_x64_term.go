@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 114 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3168,6 +3168,64 @@ func xaBeX64TryMulMulh(ins0 any, ins1 any, ctx any, st any) any {
 	}
 }
 
+// Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store (type T) base off (var t))` (non-volatile only) when `t` has
+// 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by `emit-store` address materialization).
+// local
+func xaBeX64TryTruncStore(ins any, ins1 any, ctx any, st any) any {
+	op0 := alStr(xaAirInstOp(ins))
+	op1 := alStr(xaAirInstOp(ins1))
+	if (!(alEqual(op0, "l.trunc") && alEqual(op1, "l.store"))) {
+		return nil
+	} else {
+		d0s := xaAirInstDsts(ins)
+		a0 := xaAirInstArgs(ins)
+		a1 := xaAirInstArgs(ins1)
+		if (!(pairp(d0s) &&
+			(alTail(d0s) == nil) &&
+			pairp(a0) &&
+			pairp(alTail(a0)) &&
+			alEq(xaAirVOpTag(alHead(a0)), alSym("imm-type")) &&
+			pairp(a1) &&
+			pairp(alTail(a1)) &&
+			pairp(alTail(alTail(a1))) &&
+			pairp(alTail(alTail(alTail(a1)))) &&
+			alEq(xaAirVOpTag(alHead(a1)), alSym("imm-type")))) {
+			return nil
+		} else {
+			tn := xaAirVDstName(alHead(d0s))
+			tty := alStr(xaAirVOpArg1(alHead(a0)))
+			src := nth(1, a0)
+			sty := alStr(xaAirVOpArg1(alHead(a1)))
+			base := nth(1, a1)
+			off := nth(2, a1)
+			val := nth(3, a1)
+			uc := xaBeX64UseCnt(alAt(ctx, 8), tn)
+			sg := func() any { if alEq(xaAirVOpTag(src), alSym("var")) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(src), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4))) }; return -1 }()
+			if (alEqual(tty, sty) &&
+				(alEqual(tty, "i8") || alEqual(tty, "i16") || alEqual(tty, "i32")) &&
+				(sg >= 0) &&
+				(!(sg == 11)) &&
+				(uc == 1) &&
+				alEq(xaAirVOpTag(val), alSym("var")) &&
+				alEqual(xaAirVOpArg1(val), tn) &&
+				(!(alEq(xaAirVOpTag(base), alSym("var")) && alEqual(xaAirVOpArg1(base), tn))) &&
+				(!(alEq(xaAirVOpTag(off), alSym("var")) && alEqual(xaAirVOpArg1(off), tn)))) {
+				return xaBeX64EmitStore(
+					[]any{alHead(a1), base, off, src},
+					nil,
+					alAt(ctx, 2),
+					alAt(ctx, 3),
+					alAt(ctx, 4),
+					alAt(ctx, 1),
+					st,
+				)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 // Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
 func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx any, st0 any) any {
@@ -3188,6 +3246,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		vfused := func() any { if (alTruthy(hasNext) && (c0 == 118)) { return xaBeX64TryVloadWiden(ins, ins1, ctx, st) }; return nil }()
 		rot := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 115)) { return xaBeX64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
 		lek := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 108)) { return xaBeX64FusibleLoadExtKind(ins, ins1, alAt(ctx, 8)) }; return nil }()
+		tsSt := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 116)) { return xaBeX64TryTruncStore(ins, ins1, ctx, st) }; return nil }()
 		if alEq(rmw, alSym("skip")) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 1)), n, bstart, airFn, ctx, st)
 		} else if (!(rmw == nil)) {
@@ -3204,6 +3263,8 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 3)), n, bstart, airFn, ctx, rot)
 		} else if (!(vfused == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, vfused)
+		} else if (!(tsSt == nil)) {
+			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, tsSt)
 		} else if (!(lek == nil)) {
 			zd0 := alHead(xaAirInstDsts(ins1))
 			zextP := alEq(lek, alSym("zext"))
@@ -3663,33 +3724,227 @@ func xaBeX64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 	}
 }
 
-// Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality.
+// True when `blk` is a pure negative-error-code stub (`ret -k` or `jump target(-k)` with `k < 0`, either direct
+// or via a single constant-form `l.add -k 0`), which should be deferred after hot blocks so happy paths fall through.
+// local
+func xaBeX64NegErrStubP(blk any) any {
+	attrs := xaAirBlkAttrs(blk)
+	tm := xaAirBlkTerm(blk)
+	insts := xaAirBlkInsts(blk)
+	ni := xaAirVNinsts(insts)
+	if ((tm == nil) ||
+		pairp(xaAirBlkParams(blk)) ||
+		(ni > 1) ||
+		(pairp(attrs) &&
+			(alTruthy(xaAirVHasAttrP(attrs, "handler")) || alTruthy(xaAirVHasAttrP(attrs, "loop-header"))))) {
+		return nil
+	} else {
+		cvar := func() any {
+			if (ni == 0) {
+				return nil
+			} else {
+				ins := xaAirVInstAt(insts, 0)
+				ds := xaAirInstDsts(ins)
+				ia := xaAirInstArgs(ins)
+				if (alEqual(alStr(xaAirInstOp(ins)), "l.add") &&
+					pairp(ds) &&
+					(alTail(ds) == nil) &&
+					pairp(ia) &&
+					pairp(alTail(ia)) &&
+					(alTail(alTail(ia)) == nil) &&
+					alEq(xaAirVOpTag(alHead(ia)), alSym("imm-i")) &&
+					alEqual(nth(1, ia), []any{alSym("imm-i"), 0}) &&
+					numberp(xaAirVOpArg1(alHead(ia))) &&
+					(!f64p(xaAirVOpArg1(alHead(ia)))) &&
+					(xaAirVOpArg1(alHead(ia)) < 0)) {
+					return xaAirVDstName(alHead(ds))
+				} else {
+					return alSym("bad")
+				}
+			}
+		}()
+		top := alStr(xaAirTermOp(tm))
+		args := xaAirTermArgs(tm)
+		if alEq(cvar, alSym("bad")) {
+			return nil
+		} else {
+			opnd := func() any {
+				if (alEqual(top, "ret") && pairp(args) && (alTail(args) == nil)) {
+					return alHead(args)
+				} else if (alEqual(top, "jump") &&
+					pairp(args) &&
+					(alTail(args) == nil) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("blk-ref")) &&
+					pairp(xaAirVOpArg2(alHead(args))) &&
+					(alTail(xaAirVOpArg2(alHead(args))) == nil)) {
+					return alHead(xaAirVOpArg2(alHead(args)))
+				} else {
+					return nil
+				}
+			}()
+			if (opnd == nil) {
+				return nil
+			} else if (ni == 0) {
+				return alAnd(
+					alEq(xaAirVOpTag(opnd), alSym("imm-i")),
+					func() any {
+						return func() any {
+							k := xaAirVOpArg1(opnd)
+							return (numberp(k) && (!f64p(k)) && (k < 0))
+						}()
+					},
+				)
+			} else {
+				return (alEq(xaAirVOpTag(opnd), alSym("var")) && alEqual(xaAirVOpArg1(opnd), cvar))
+			}
+		}
+	}
+}
+
+// True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
+// local
+func xaBeX64BaseColdP(bid any, blk any, bjoinM any) any {
+	return alAnd(
+		(!(bid == 0)),
+		func() any {
+			return alOr(
+				alAnd(
+					pairp(xaAirBlkAttrs(blk)),
+					func() any {
+						return xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")
+					},
+				),
+				func() any {
+					return alOr(
+						((!(bjoinM == nil)) && alHas(bjoinM, xaAirBlkName(blk))),
+						func() any {
+							return xaBeX64NegErrStubP(blk)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Builds a `blk-name -> t` set of cold blocks: base cold blocks plus small non-loop blocks whose every outgoing
+// edge targets an already-cold block (2-step fixpoint catches collapsed `len < 0` trap/error-only slow paths).
+// local
+func xaBeX64ColdOrdSet(blks any, n int64, bjoinM any) any {
+	m0 := xaBeX64ColdOrdSeed(blks, 0, n, bjoinM, map[any]any{})
+	m1 := xaBeX64ColdOrdGrow(blks, 0, n, m0, m0)
+	return xaBeX64ColdOrdGrow(blks, 0, n, m1, m1)
+}
+
+// Seeds base cold block names into map `m`.
+// local
+func xaBeX64ColdOrdSeed(blks any, i int64, n int64, bjoinM any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		return xaBeX64ColdOrdSeed(
+			blks,
+			alWrap((i + 1)),
+			n,
+			bjoinM,
+			func() any { if alTruthy(xaBeX64BaseColdP(i, blk, bjoinM)) { return alPut(m, xaAirBlkName(blk), true) }; return m }(),
+		)
+	}
+}
+
+// True when every `blk-ref` target of terminator `tm` (`jump` or `br`) is already in cold map `cm`.
+// local
+func xaBeX64TermAllColdP(tm any, cm any) any {
+	if (tm == nil) {
+		return nil
+	} else {
+		top := alStr(xaAirTermOp(tm))
+		args := xaAirTermArgs(tm)
+		if (alEqual(top, "jump") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("blk-ref"))) {
+			return alHas(cm, xaAirVOpArg1(alHead(args)))
+		} else if (alEqual(top, "br") &&
+			pairp(args) &&
+			pairp(alTail(args)) &&
+			pairp(alTail(alTail(args))) &&
+			alEq(xaAirVOpTag(nth(1, args)), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(nth(2, args)), alSym("blk-ref"))) {
+			return (alHas(cm, xaAirVOpArg1(nth(1, args))) && alHas(cm, xaAirVOpArg1(nth(2, args))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Propagates coldness backward by one step to small non-loop blocks (`<= 4` insts) whose successors are all cold.
+// local
+func xaBeX64ColdOrdGrow(blks any, i int64, n int64, cm any, out any) any {
+	if (i >= n) {
+		return out
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		bn := xaAirBlkName(blk)
+		attrs := xaAirBlkAttrs(blk)
+		add := alAnd(
+			(i > 0),
+			func() any {
+				return alAnd(
+					(!(alHas(out, bn))),
+					func() any {
+						return alAnd(
+							(xaAirBlkParams(blk) == nil),
+							func() any {
+								return alAnd(
+									(xaAirVNinsts(xaAirBlkInsts(blk)) <= 4),
+									func() any {
+										return alAnd(
+											(!(pairp(attrs) &&
+												(alTruthy(xaAirVHasAttrP(attrs, "handler")) || alTruthy(xaAirVHasAttrP(attrs, "loop-header"))))),
+											func() any {
+												return xaBeX64TermAllColdP(xaAirBlkTerm(blk), cm)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaBeX64ColdOrdGrow(
+			blks,
+			alWrap((i + 1)),
+			n,
+			cm,
+			func() any { if alTruthy(add) { return alPut(out, bn, true) }; return out }(),
+		)
+	}
+}
+
+// Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
 func xaBeX64PartitionColdOrderEx(ord any, blks any, bjoinM any, hotAcc any, coldAcc any) any {
+	return xaBeX64PartitionColdLoop(
+		ord,
+		blks,
+		xaBeX64ColdOrdSet(blks, xaAirVNblks(blks), bjoinM),
+		hotAcc,
+		coldAcc,
+	)
+}
+
+// Linear split of `ord` against precomputed cold block-name set `cm`.
+// local
+func xaBeX64PartitionColdLoop(ord any, blks any, cm any, hotAcc any, coldAcc any) any {
 	if (ord == nil) {
 		return xaAppendFast(reverse(hotAcc), reverse(coldAcc))
 	} else {
 		bid := alHead(ord)
 		blk := xaAirVBlkAt(blks, bid)
-		coldP := alAnd(
-			(!(bid == 0)),
-			func() any {
-				return alOr(
-					alAnd(
-						pairp(xaAirBlkAttrs(blk)),
-						func() any {
-							return xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")
-						},
-					),
-					func() any {
-						return ((!(bjoinM == nil)) && alHas(bjoinM, xaAirBlkName(blk)))
-					},
-				)
-			},
-		)
-		if alTruthy(coldP) {
-			return xaBeX64PartitionColdOrderEx(alTail(ord), blks, bjoinM, hotAcc, alCons(bid, coldAcc))
+		if alHas(cm, xaAirBlkName(blk)) {
+			return xaBeX64PartitionColdLoop(alTail(ord), blks, cm, hotAcc, alCons(bid, coldAcc))
 		} else {
-			return xaBeX64PartitionColdOrderEx(alTail(ord), blks, bjoinM, alCons(bid, hotAcc), coldAcc)
+			return xaBeX64PartitionColdLoop(alTail(ord), blks, cm, alCons(bid, hotAcc), coldAcc)
 		}
 	}
 }
