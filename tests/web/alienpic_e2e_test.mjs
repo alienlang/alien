@@ -427,9 +427,44 @@ async function main() {
   assert.ok(switches >= 3, "device shell triggers viewport resize callback on platform switch");
   console.log("[PASS] Wasm iOS 26 / Android 15 device wrapper toggle & semantic chrome/icon hooks verified");
 
-  assert.equal(faults.length, 0, "Zero host faults across all 15 flows");
+  // Flow 16: Responsive phone, container-width & iOS keyboard visualViewport resize + modal containment
+  env.mount.clientWidth = 375; env.mount.clientHeight = 812;
+  env.win.innerWidth = 980; env.win.innerHeight = 1400; // desktop window or Safari "Request Desktop Website"
+  host.viewport();
+  await flushAll();
+  assert.equal(host.rec.committed.nodes.get(host.rec.committed.root).f[2], 375 * 16, "root width tracks #app mount.clientWidth (375px), not window 980px");
+  assert.equal(host.rec.committed.nodes.get(host.rec.committed.root).f[3], 812 * 16, "root height tracks #app mount.clientHeight (812px)");
+  // Open Photo Page & simulate iOS Safari keyboard shrinking visualViewport.height while mount stays 812px
+  const reOpenPhoto = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 400001);
+  host.enqueue({ kind: 2, target: reOpenPhoto[0], handler: 400001, arg3: host.epoch() });
+  await flushAll();
+  const layerBefore = host.rec.layers[0];
+  assert.equal(layerBefore.style.position, "absolute", "modal layer stays contained inside #app mount");
+  env.mount.getBoundingClientRect = () => ({ left: 0, top: 0, width: env.mount.clientWidth, height: env.mount.clientHeight });
+  env.win.visualViewport = { width: 375, height: 470, offsetTop: 0 };
+  host.viewport();
+  await flushAll();
+  assert.strictEqual(host.rec.layers[0], layerBefore, "keyboard resize updates modal layer IN PLACE without detaching/blurring focused input");
+  assert.equal(host.rec.committed.nodes.get(host.rec.committed.root).f[3], 470 * 16, "iOS keyboard shrinks layout height to visualViewport.height");
+  assert.equal(host.rec.layers[0].style.bottom, "342px", "open modal lifts bottom edge above iOS keyboard (812 - 470 = 342px)");
+  // Mount height shrinks (812 -> 760) while visualViewport.height stays 470 -> bottom inset updates in place (342 -> 290)
+  env.mount.clientHeight = 760;
+  host.viewport();
+  await flushAll();
+  assert.strictEqual(host.rec.layers[0], layerBefore, "mount shrink updates modal layer in place");
+  assert.equal(host.rec.layers[0].style.bottom, "290px", "inset recalculates when mount shrinks with unchanged visualViewport height");
+  // Browser pinch-zoom (scale > 1) must NOT be treated as keyboard occlusion
+  env.win.visualViewport = { width: 187, height: 380, offsetTop: 40, scale: 2 };
+  host.viewport();
+  await flushAll();
+  assert.equal(host.rec.layers[0].style.bottom, "0", "pinch-zoom scale>1 produces zero keyboard bottom inset");
+  assert.equal(host.rec.committed.nodes.get(host.rec.committed.root).f[3], 760 * 16, "pinch-zoom preserves full mount height");
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+
+  assert.equal(faults.length, 0, "Zero host faults across all 16 flows");
   host.destroy();
-  console.log("[PASS] ALL 15 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 16 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
