@@ -467,7 +467,7 @@
 ;; Erase a callee's unbound variables before exposing its parameter type to a nested call.
 (def- xar-t15-want-subst (ty vars bs)
   (cond ((symbolp ty)
-     (let ((k (xar-t15-bind-key ty))) (if (has vars k) (get bs k) ty)))
+     (let ((k (xar-t15-bind-key ty))) (if (has vars k) (if (mapp bs) (get bs k) nil) ty)))
     ((xar-t15-record-p ty)
      (cons (car ty) (xar-t15-map-record-items (cdr ty) (lambda (x) (xar-t15-want-subst x vars bs)))))
     ((pairp ty) (cons (car ty) (xar-map-list (cdr ty) (lambda (x) (xar-t15-want-subst x vars bs)))))
@@ -478,9 +478,10 @@
     (let* ((formal (if (pairp fs) (car fs) nil)) (raw-want (if formal (xar-t15-want-subst formal vars bs)
                          (xar-t15-ctor-want (xar-t15-head whole) (cdr whole) want i))))
       (bind (e ty) (xar-t15-expr (car xs) raw-want st)
-        (xar-t15-walk-args (cdr xs) (if (pairp fs) (cdr fs) nil) vars
-          (if formal (xar-t15-match formal ty vars bs st) bs) st whole want (fx+ i 1)
-          (cons e ea) (cons ty ta))))))
+        (let* ((bs1 (if formal (xar-t15-match formal ty vars bs st) bs))
+               (bs2 (if (mapp bs1) bs1 bs)))
+          (xar-t15-walk-args (cdr xs) (if (pairp fs) (cdr fs) nil) vars bs2 st whole want (fx+ i 1)
+            (cons e ea) (cons ty ta)))))))
 ;; Expose return-only errors at the renderer boundary instead of guessing from implementation count.
 (def- xar-t15-witness-error (method st)
   (error (cat "render: return-only call to " (str method) " needs an explicit witness in " (get st "lang"))))
