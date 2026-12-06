@@ -2068,7 +2068,7 @@ def xa_air_opt_h_inline_params_ok_p(params, valtbl):
         else:
             return xa_air_opt_h_inline_params_ok_p(tail(params), valtbl)
 
-# Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
+# Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`).
 def xa_air_opt_h_inline_data_ok_p(args, data_kinds):
     if (args is None):
         return True
@@ -2079,7 +2079,8 @@ def xa_air_opt_h_inline_data_ok_p(args, data_kinds):
             if (al_equal(dk, "string") or
                 al_equal(dk, "symbol") or
                 al_equal(dk, "bigint") or
-                al_equal(dk, "vec")):
+                al_equal(dk, "vec") or
+                (al_equal(dk, "f64") and al_truthy(data_kinds.get(sym("rt-ok"))))):
                 return xa_air_opt_h_inline_data_ok_p(tail(args), data_kinds)
             else:
                 return None
@@ -2232,7 +2233,7 @@ def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, ar
         else None
     )
 
-# True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+# True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
 # `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts, dsts):
     return (
@@ -2274,7 +2275,7 @@ def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts
                     if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
                     else None
                 )
-                if al_truthy(xa_air_opt_h_inline_leaf_rt_p(str(xa_air_v_op_arg1(head(args)))))
+                if al_truthy(xa_air_opt_sroa_inl_rt_p(str(xa_air_v_op_arg1(head(args))), data_kinds))
                 else None
             )
             if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
@@ -2399,10 +2400,10 @@ def xa_air_opt_h_inline_insts_ok_p(insts, i, n, valtbl, data_kinds, allow_refine
     else:
         return xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, allow_refine_p, callee_name)
 
-# Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
-# is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
-# (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
-# `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+# Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+# `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+# `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+# rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
 def xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, allow_ctrl_p, callee_name):
     if (term is None):
         return None
@@ -2412,7 +2413,10 @@ def xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, allow_ctrl_p, callee_
         tattrs = xa_air_term_attrs(term)
         return (
             (al_bool(al_num_eq(xa_list_len(targs), nrets)) if al_equal(opstr, "ret") else (True if (al_truthy(allow_ctrl_p) and
-                (al_equal(opstr, "jump") or al_equal(opstr, "br") or al_equal(opstr, "switch"))) else ((
+                (al_equal(opstr, "jump") or
+                    al_equal(opstr, "br") or
+                    al_equal(opstr, "switch") or
+                    (al_equal(opstr, "trap") and al_truthy(data_kinds.get(sym("trap-ok")))))) else ((
                 (
                     (
                         (
@@ -2609,7 +2613,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
             return (
                 (
                     xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
-                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0, 0, max_insts, xa_air_fn_name(fn)))
+                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, xa_air_opt_sroa_inl_kinds(fn, data_kinds), 0, 0, max_insts, xa_air_fn_name(fn)))
                     else None
                 )
                 if al_num_eq(xa_list_len(xa_air_blk_params(blk0)), xa_list_len(xa_air_fn_params(fn)))
@@ -3995,9 +3999,9 @@ def xa_air_opt_h_fn_with_literals(fn, literals):
     else:
         return fn
 
-# Optimizes an isolated function without information about the enclosing module's data declarations.
+# Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations.
 def xa_air_opt_h_fn(fn):
-    return xa_air_opt_h_fn_with_literals(fn, None)
+    return xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(fn), None)
 
 # Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 # gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
@@ -4043,7 +4047,7 @@ def xa_air_opt_h_fns_loop(fns, literals, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(head(fns), literals), acc))
+        return xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
 
 # Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
 # round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf

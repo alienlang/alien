@@ -2936,7 +2936,7 @@ xa_air_opt_h_inline_params_ok_p(Params, Valtbl) ->
             end
     end.
 
-%% Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
+%% Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`).
 xa_air_opt_h_inline_data_ok_p(Args, DataKinds) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> true;
@@ -2945,7 +2945,11 @@ xa_air_opt_h_inline_data_ok_p(Args, DataKinds) ->
             case (xa_air_v_op_tag(A) =:= 'imm-data') of
                 true ->
                     Dk = maps:get(al_str(xa_air_v_op_arg1(A)), DataKinds, nil),
-                    case ((Dk =:= "string") orelse (Dk =:= "symbol") orelse (Dk =:= "bigint") orelse (Dk =:= "vec")) of
+                    case ((Dk =:= "string") orelse
+                        (Dk =:= "symbol") orelse
+                        (Dk =:= "bigint") orelse
+                        (Dk =:= "vec") orelse
+                        ((Dk =:= "f64") andalso al_truthy(maps:get('rt-ok', DataKinds, nil)))) of
                         true -> xa_air_opt_h_inline_data_ok_p(al_cdr(Args), DataKinds);
                         false -> nil
                     end;
@@ -3052,14 +3056,14 @@ xa_air_opt_h_inline_dir_call_ok_p(Opstr, CalleeName, Valtbl, DataKinds, Args, At
         false -> nil
     end.
 
-%% True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+%% True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
 %% `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 xa_air_opt_h_inline_call_rt_ok_p(Ins, Valtbl, DataKinds, Args, Attrs, Facts, Dsts) ->
     case (is_list(Args) andalso Args =/= []) of
         true ->
             case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
                 true ->
-                    case al_truthy(xa_air_opt_h_inline_leaf_rt_p(al_str(xa_air_v_op_arg1(al_car(Args))))) of
+                    case al_truthy(xa_air_opt_sroa_inl_rt_p(al_str(xa_air_v_op_arg1(al_car(Args))), DataKinds)) of
                         true ->
                             case (not al_truthy(xa_air_v_has_attr_p(Attrs, "ret-guard"))) of
                                 true ->
@@ -3214,10 +3218,10 @@ xa_air_opt_h_inline_insts_ok_p(Insts, I, N, Valtbl, DataKinds, AllowRefineP, Cal
         end
     end.
 
-%% Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
-%% is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
-%% (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
-%% `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+%% Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+%% `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+%% `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+%% rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
 xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, AllowCtrlP, CalleeName) ->
     case (Term =:= nil orelse Term =:= []) of
         true -> nil;
@@ -3230,7 +3234,10 @@ xa_air_opt_h_inline_term_ok_p(Term, Nrets, DataKinds, AllowCtrlP, CalleeName) ->
                     case (Opstr =:= "ret") of
                         true -> (xa_list_len(Targs) =:= Nrets);
                         false -> case (al_truthy(AllowCtrlP) andalso
-                            ((Opstr =:= "jump") orelse (Opstr =:= "br") orelse (Opstr =:= "switch"))) of
+                            ((Opstr =:= "jump") orelse
+                                (Opstr =:= "br") orelse
+                                (Opstr =:= "switch") orelse
+                                ((Opstr =:= "trap") andalso al_truthy(maps:get('trap-ok', DataKinds, nil))))) of
                             true -> true;
                             false -> case (al_truthy(AllowCtrlP) andalso ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u"))) of
                                 true -> case (is_list(Targs) andalso Targs =/= []) of
@@ -3479,7 +3486,7 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                                 Nrets,
                                 Valtbl,
                                 Blkidx,
-                                DataKinds,
+                                xa_air_opt_sroa_inl_kinds(Fn, DataKinds),
                                 0,
                                 0,
                                 MaxInsts,
@@ -5623,9 +5630,9 @@ xa_air_opt_h_fn_with_literals(Fn, Literals) ->
         end
     end.
 
-%% Optimizes an isolated function without information about the enclosing module's data declarations.
+%% Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations.
 xa_air_opt_h_fn(Fn) ->
-    xa_air_opt_h_fn_with_literals(Fn, nil).
+    xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(Fn), nil).
 
 %% Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 %% gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
@@ -5694,7 +5701,7 @@ xa_air_opt_h_fns_loop(Fns, Literals, Acc) ->
             xa_air_opt_h_fns_loop(
                 al_cdr(Fns),
                 Literals,
-                al_cons(xa_air_opt_h_fn_with_literals(al_car(Fns), Literals), Acc)
+                al_cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(al_car(Fns)), Literals), Acc)
             )
     end.
 
