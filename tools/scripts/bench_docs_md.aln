@@ -4,7 +4,7 @@
   (export build-highlights-speed build-highlights-tokens build-headline-table
           build-steady-summary build-steady-table build-verif-table build-token-table
           build-code-table build-concurrency-table build-concurrency-summary build-ml-table
-          build-ml-summary)
+          build-ml-summary build-ml-headline)
   (import exp.str :as s)
   (import exp.sjson :as j)
   (import bench_docs_common)
@@ -1763,5 +1763,73 @@
           ((null inf-parts) (cat prefix "Alien-ML " (ml-join-clauses train-clauses) "."))
           (t (cat prefix "Alien-ML " (ml-join-clauses train-clauses)
                   "; in quantized inference, it " (ml-join-clauses inf-parts) "."))))))
+
+  ;; Uppercases ASCII a-z bytes in a short backend tag (e.g. "cpu" -> "CPU").
+  (def- ml-ascii-upper-loop (txt i n acc)
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte txt i))
+             (u (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
+        (ml-ascii-upper-loop txt (fx+ i 1) n (cons (bytes-byte u) acc)))))
+
+  ;; Strips any +suffix (such as "+cpu") from a sanitized PyTorch version string.
+  (def- ml-short-pt-ver (ver)
+    (let ((plus (bytes-find-byte ver 0 43)))
+      (if (fx< plus 0) ver (s/trim (sub ver 0 plus)))))
+
+  ;; Builds the bold "vs PyTorch ..." lead-in from sanitized version and backend metadata in ml.
+  (def- ml-headline-lead (ml)
+    (let* ((pt-map (j/jget-map (j/jget-map ml "training" (map)) "pytorch" (map)))
+           (raw-ver (let ((v (get-ml-meta-str ml "pytorch_version" "")))
+                      (if (fx> (len v) 0) v (conc-safe-str (jget-raw pt-map "torch_version") ""))))
+           (ver (ml-short-pt-ver raw-ver))
+           (raw-be (let ((b (get-ml-meta-str ml "backend" "")))
+                     (if (fx> (len b) 0) b (conc-safe-str (jget-raw pt-map "backend") ""))))
+           (be (if (fx> (len raw-be) 0) (ml-ascii-upper-loop raw-be 0 (len raw-be) nil) ""))
+           (ver-part (if (fx> (len ver) 0) (cat " " ver) ""))
+           (be-part (if (fx> (len be) 0) (cat " (" be ")") "")))
+      (cat "**vs PyTorch" ver-part be-part ":**")))
+
+  ;; Formats one lower-is-better Alien-vs-PyTorch headline clause using conc-beats-p, or nil when absent or extreme.
+  (def- ml-headline-item (al pt label)
+    (if (and (pos-f64-p al) (pos-f64-p pt))
+      (let ((r-al (f64/ pt al))
+            (r-pt (f64/ al pt)))
+        (cond
+          ((conc-beats-p pt al)
+           (cat (ml-fmt-x2 r-al) " faster " label))
+          ((conc-beats-p al pt)
+           (cat "PyTorch " (ml-fmt-x2 r-pt) " faster on " label))
+          ((and (f64-finite-p r-al) (f64-finite-p r-pt) (f64< r-al 1.0051) (f64< r-pt 1.0051))
+           (cat "parity on " label))
+          (t nil)))
+      nil))
+
+  ;; Builds the compact single-line ML_HEADLINE callout vs PyTorch for the README Alien-ML section.
+  (def build-ml-headline (ml)
+    (let-ml-train ml
+      ((al-g pt-g "gemm_f32_256" "median_ms")
+       (al-gb pt-gb "gemm_f32_256" "batch_median_ms")
+       (al-fe pt-fe "fused_rmsnorm_gelu_block" "eager_median_ms")
+       (al-ff pt-ff "fused_rmsnorm_gelu_block" "fused_median_ms")
+       (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-st pt-st "minigpt_step_small" "median_ms")
+       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms"))
+      (let* ((lead (ml-headline-lead ml))
+             (it-gb (ml-headline-item al-gb pt-gb "batch-8 GEMM"))
+             (it-fe (ml-headline-item al-fe pt-fe "eager RMSNorm+GELU block"))
+             (items
+               (keep-some
+                 (list
+                   (ml-headline-item al-g pt-g (if (null it-gb) "GEMM" "single GEMM"))
+                   it-gb
+                   it-fe
+                   (ml-headline-item al-ff pt-ff (if (null it-fe) "fused RMSNorm+GELU block" "fused block"))
+                   (ml-headline-item al-kv pt-kv "GPT-2 KV decode")
+                   (ml-headline-item al-st pt-st "MiniGPT train step")
+                   (ml-headline-item al-c1 pt-c1 "cold graph-plan compile")))))
+        (if (null items)
+          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#alien-ml-vs-pytorch--quantized-inference)).")
+          (cat lead " " (string-join items ", ") " ([details](#alien-ml-vs-pytorch--quantized-inference)).")))))
 
 )
