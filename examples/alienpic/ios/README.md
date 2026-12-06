@@ -5,7 +5,7 @@ Build, sign, and install **AlienPic** onto a physical iPhone (or Apple Silicon i
 ## Prerequisites (macOS)
 
 - Xcode 16+ with iOS 17+ SDK (`xcode-select -p`)
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) — or open the generated `.xcodeproj` directly in Xcode
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`), or open the generated `.xcodeproj` directly in Xcode
 - Your personal Apple Developer account signed in under **Xcode → Settings → Accounts**
 - iPhone paired over USB or Wi-Fi with **Settings → Privacy & Security → Developer Mode** enabled
 

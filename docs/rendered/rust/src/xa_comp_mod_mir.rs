@@ -1417,6 +1417,8 @@ pub fn xa_air_m4b_rt_data_opts(bclo_refs: Val, jit_syms: Val) -> Val {
         quad_data(7),
         label("rt_cli_call_args"),
         quad_data(7),
+        label("rt_ffi_state_root"),
+        quad_data(7),
         label("rt_static_roots_end"),
         label("rt_str_empty"),
         quad_data(6160),

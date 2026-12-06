@@ -194,6 +194,13 @@ func xaAirRtPalData() any {
 		[]any{alSym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"},
 		[]any{
 			alSym("data"),
+			"rt_d_ffi_state_thread",
+			"string",
+			"FFI: ffi-state-get/set requires main thread\n",
+		},
+		[]any{alSym("data"), "rt_d_ffi_bmi2_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
+		[]any{
+			alSym("data"),
 			"rt_d_pow10_16",
 			"raw",
 			xaAirRtPalU64sBytes(

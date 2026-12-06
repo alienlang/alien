@@ -2612,7 +2612,20 @@ fn xa_acr_rt_sched_worker_idle() -> Val {
                                         vec![sym("and"), vec![sym("=="), sym("short"), 0], vec![sym("=="), sym("watch"), 0]],
                                         vec![sym("call-void"), "rt_acr_cap_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")]
                                     ],
-                                    vec![sym("call-void"), "rt_acr_slab_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")]
+                                    vec![sym("call-void"), "rt_acr_slab_reclaim_idle", sym("w"), sym("wseq_s"), sym("min_dl")],
+                                    vec![
+                                        sym("let"),
+                                        vec![vec![sym("td"), sym("i64"), vec![sym("call"), "rt_acr_msg_trim_due"]]],
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("and"),
+                                                vec![sym(">"), sym("td"), 0],
+                                                vec![sym("or"), vec![sym("=="), sym("min_dl"), 0], vec![sym("<"), sym("td"), sym("min_dl")]]
+                                            ],
+                                            vec![sym("set!"), sym("min_dl"), sym("td")]
+                                        ]
+                                    ]
                                 ]
                             ],
                             vec![sym("set!"), sym("ran"), 0],
@@ -5637,6 +5650,25 @@ fn xa_acr_rt_sched_vdso_clock() -> Val {
                         vec![sym("tailcall"), "rt_w1s_now_ns"]
                     ]
                 ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_sys_time_ns",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![
+                sym("let"),
+                vec![vec![sym("now"), sym("i64"), vec![sym("call"), "rt_acr_now_ns"]]],
+                vec![sym("if"), vec![sym("<"), sym("now"), 0], vec![sym("ret"), vec![sym("fix-word"), 0]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("sar"), vec![sym("shl"), sym("now"), 3], 3], sym("now")],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("now"), 3]]]
+                ],
+                vec![sym("ret"), vec![sym("call-rt"), "rt_u64_to_val", sym("now")]]
             ]
         ]
     ]

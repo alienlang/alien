@@ -1,7 +1,9 @@
 # Alien Codebase Size Policy & Phased Monolith Refactoring Plan
 
-**Status**: Active Campaign (2026-12-05, Rev 5 -- converged across Opus, Sol, and Neon)
+**Status**: Completed (2026-12-06; originally Rev 5, converged across Opus, Sol, and Neon)
 **Goal**: Eliminate giant `.aln` files and giant functions across `src/`, `tools/`, and `lib/` via an enforceable Phase 0 ratchet and staged mechanical splits, while keeping parallel agent swarms, `make compiler-fast`, `make verify`, multi-target builds, and 7-language benchmarks green at every commit.
+
+> **Completion Note (2026-12-06):** All monolith-splitting waves are complete. [`tools/size_ratchet.sexp`](../tools/size_ratchet.sexp) is now empty (`0` files and `0` functions over cap, `(max-waivers 0)`) across all policy-scoped `.aln` files (`963` at campaign close; `981` currently as new modules land under cap). Permanent enforcement lives in Phase 0 (`xat-phase0-size-lint` and `xat-phase0-modlist-sync`, documented in [`AGENTS.md`](../AGENTS.md)). Note on landed tool shard directories vs. the initial Wave R2 draft table below: the self-test suite landed under `tools/self_test/` (drafted as `tools/selftest/`) and the XAO linker landed under `tools/xao_linker/` (drafted as `tools/link/`). The baseline tables and wave history below are preserved as historical record.
 
 ## 1. Motivation & Baseline (`origin/main`, 2026-12-05)
 

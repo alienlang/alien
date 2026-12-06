@@ -701,6 +701,10 @@
                   (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (+ tc 127520)) 0))
                   (store i64 (i64->ptr (+ tc 127520)) 0 0)
                   (store i64 (i64->ptr (+ tc 127520)) 8 0)
+                  ;; Message-node magazine (+127600): single-page nodes linked at +0, the capture-block page size.
+                  (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (+ tc 127600)) 0))
+                  (store i64 (i64->ptr (+ tc 127600)) 0 0)
+                  (store i64 (i64->ptr (+ tc 127600)) 8 0)
                   (call-void "rt_acr_lib_drain_old_mags" tc)
                   (call-void "rt_lib_tc_free" tc)
                   (if (!= etc 0) (call-void "rt_pal_munmap_raw" etc 131072))))
@@ -732,7 +736,7 @@
 
     ;; Release the reactor once its threads are joined: fallback and worker-integrated shards, the per-fd state
     ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln) and the TCP handle table
-    ;; (closing every socket still published there), then clear their globals.
+    ;; (closing every socket still published there) and every cached io_uring staging slab, then clear their globals.
     (routine "rt_acr_lib_free_reactor" () -> ()
       (attrs noguard no-tc)
       (let ((sbase i64 (load i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0))
@@ -764,6 +768,9 @@
                 (if (> fd1 0) (sys-void close (- fd1 1))))
               (set! i (+ i 1)))
             (call-void "rt_pal_munmap_raw" tbl 262144)))
+        (call-void "rt_acr_upb_stg_drain")
+        (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0 0)
@@ -1229,7 +1236,7 @@
                   (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
-                  (tramp-ir (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)))
+                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse (xa-air-m4b-tramp-shani-ir t2)) nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))

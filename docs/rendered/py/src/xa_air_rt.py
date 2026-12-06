@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -28,6 +28,8 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
@@ -185,6 +187,23 @@ def xa_air_rt_st_rets(st):
 # Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 def xa_air_rt_st_asids(st):
     return st[3][8]
+
+# Returns the open block's typed Alien-S address cache (alist of `"ptr idx"` keys to `l.ptr.add` results), or nil.
+# Each entry was computed in this block or in a block that dominates it (see xa-air-rt-s-guarded).
+def xa_air_rt_st_pcache(st):
+    b = st[6]
+    if ((b is None) or (al_len(b) < 4)):
+        return None
+    else:
+        return b[3]
+
+# Replaces the open block's address cache; a closed block keeps no cache.
+def xa_air_rt_st_set_pcache(st, c):
+    b = st[6]
+    if (b is None):
+        return st
+    else:
+        return [st[0], st[1], st[2], st[3], st[4], st[5], [b[0], b[1], b[2], c]]
 
 # Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 def xa_air_rt_st_with_cold(st, ncold):
@@ -466,7 +485,16 @@ def xa_air_rt_nogc_ext_p(fnm):
                 al_equal(fnm, "rt_aead_hw_probe") or
                 (
                     al_equal(fnm, "rt_aead_aes128_ecb_hw") or
-                    (al_equal(fnm, "rt_aead_aes128_gcm_hw") or al_equal(fnm, "rt_aead_chacha20_avx2"))
+                    (
+                        al_equal(fnm, "rt_aead_aes128_gcm_hw") or
+                        (
+                            al_equal(fnm, "rt_aead_chacha20_avx2") or
+                            (
+                                al_equal(fnm, "rt_ffi_bmi2_probe") or
+                                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") or al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -489,12 +517,15 @@ def xa_air_rt_default_sigs():
     m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], m_12)
     m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], m_13)
     m_15 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], m_14)
-    m_16 = xa_sb_put("rt_b_xa_try", ["val"], m_15)
-    m_17 = xa_sb_put("rt_unwind_return", None, m_16)
-    m_18 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_17)
-    m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18)
-    m_20 = xa_sb_put("xa_init_program", None, m_19)
-    return m_20
+    m_16 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_15)
+    m_17 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_16)
+    m_18 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_17)
+    m_19 = xa_sb_put("rt_b_xa_try", ["val"], m_18)
+    m_20 = xa_sb_put("rt_unwind_return", None, m_19)
+    m_21 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_20)
+    m_22 = xa_sb_put("rt_restore_heap_regs", None, m_21)
+    m_23 = xa_sb_put("xa_init_program", None, m_22)
+    return m_23
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -1203,7 +1234,8 @@ def xa_air_rt_s_guard(opc, a, b, err_ref, st):
     br = xa_air_mk_term("br", [head(head(c)), err_ref, [sym("blk-ref"), head(nx), None]], None, None)
     return cons(head(nx), xa_air_rt_close_blk(br, tail(nx)))
 
-# Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k.
+# Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("subk" x k)` sets tmp = x - k and
+# `("addk" x k)` sets tmp = x + k.
 # Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 def xa_air_rt_s_guards_loop(specs, tmp, err_ref, nxt, st):
     if (specs is None):
@@ -1211,8 +1243,8 @@ def xa_air_rt_s_guards_loop(specs, tmp, err_ref, nxt, st):
     else:
         st1 = (st if (nxt is None) else xa_air_rt_open_blk(nxt, None, None, st))
         sp = head(specs)
-        if al_equal(head(sp), "subk"):
-            r = xa_air_rt_emit1("lm_", "i64", "l.sub", [nth(1, sp), [sym("imm-i"), nth(2, sp)]], st1)
+        if (al_equal(head(sp), "subk") or al_equal(head(sp), "addk")):
+            r = xa_air_rt_emit1("lm_", "i64", ("l.sub" if al_equal(head(sp), "subk") else "l.add"), [nth(1, sp), [sym("imm-i"), nth(2, sp)]], st1)
             return xa_air_rt_s_guards_loop(tail(specs), head(head(r)), err_ref, None, tail(r))
         else:
             g = xa_air_rt_s_guard(head(sp), nth(1, sp), (tmp if al_eq(nth(2, sp), sym("tmp")) else nth(2, sp)), err_ref, st1)
@@ -1223,18 +1255,29 @@ def xa_air_rt_s_guards_loop(specs, tmp, err_ref, nxt, st):
 def xa_air_rt_s_guarded(specs, st):
     chk = (raise_err("xa-air-rt: checked access without guards") if (specs is None) else True)
     err = xa_air_rt_fresh_blk("soob_", st)
+    pc = xa_air_rt_st_pcache(st)
     r = xa_air_rt_s_guards_loop(specs, None, [sym("blk-ref"), head(err), None], None, tail(err))
     __th_1 = xa_air_rt_open_blk(head(err), None, ["cold"], tail(r))
     __th_2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), __th_1)
-    return xa_air_rt_open_blk(head(r), None, None, __th_2)
+    __th_3 = xa_air_rt_open_blk(head(r), None, None, __th_2)
+    return xa_air_rt_st_set_pcache_to(pc, __th_3)
+
+# Argument-order adapter of xa-air-rt-st-set-pcache for `->>` pipelines.
+def xa_air_rt_st_set_pcache_to(c, st):
+    return xa_air_rt_st_set_pcache(st, c)
 
 # Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
 # len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
+# "bounded" (index proven in a small nonnegative range) needs only `len < idx + span`, which cannot wrap.
 def xa_air_rt_s_idx_specs(mode, len_2, idx, span):
     neg = ["l.lt", idx, [sym("imm-i"), 0]]
     has_end = (al_equal(mode, "both") or al_equal(mode, "end"))
     if ((span > 1) and al_equal(mode, "range")):
         return [["subk", len_2, span], ["l.ugt", idx, sym("tmp")]]
+    elif ((span > 1) and al_equal(mode, "bounded") and al_eq(xa_air_v_op_tag(idx), sym("imm-i"))):
+        return [["l.lt", len_2, [sym("imm-i"), (xa_air_v_op_arg1(idx) + span)]]]
+    elif ((span > 1) and al_equal(mode, "bounded")):
+        return [["addk", idx, span], ["l.lt", len_2, sym("tmp")]]
     elif (not (al_truthy(has_end) or al_equal(mode, "neg") or al_equal(mode, "none"))):
         raise RuntimeError(("xa-air-rt: unknown typed Alien-S check mode " + str(mode)))
     elif ((span > 1) and al_truthy(has_end)):
@@ -1282,15 +1325,30 @@ def xa_air_rt_s_width_ty(w):
     else:
         raise RuntimeError(("xa-air-rt: unsupported Alien-S width " + str(w)))
 
-# Adds the field offset after checking the base. A literal base index stays a single displacement.
-def xa_air_rt_s_add_off(idx, off, st):
+# Forms the `(base . offset)` address of a checked access once the base index is validated. A literal base index
+# stays a single displacement; a variable one with a field offset becomes `ptr + idx` plus an immediate offset, so
+# the backend folds the field offset into the memory operand instead of materializing `idx + off` and `ptr + that`.
+def xa_air_rt_s_addr(ptr, idx, off, st):
     if al_num_eq(off, 0):
-        return cons(idx, st)
+        return cons(cons(ptr, idx), st)
     elif al_eq(xa_air_v_op_tag(idx), sym("imm-i")):
-        return cons([sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))], st)
+        return cons(cons(ptr, [sym("imm-i"), xa_air_opt_i64_wrap((xa_air_v_op_arg1(idx) + off))]), st)
     else:
-        r = xa_air_rt_emit1("fo_", "i64", "l.add", [idx, [sym("imm-i"), off]], st)
-        return cons(head(head(r)), tail(r))
+        key = (str(ptr) + (" " + str(idx)))
+        pc = xa_air_rt_st_pcache(st)
+        hit = (
+            assoc(key, pc)
+            if (al_eq(xa_air_v_op_tag(ptr), sym("var")) and al_eq(xa_air_v_op_tag(idx), sym("var")))
+            else None
+        )
+        if (not (hit is None)):
+            return cons(cons(tail(hit), [sym("imm-i"), off]), st)
+        else:
+            r = xa_air_rt_emit1("pa_", "ptr", "l.ptr.add", [ptr, idx], st)
+            return cons(
+                cons(head(head(r)), [sym("imm-i"), off]),
+                xa_air_rt_st_set_pcache(tail(r), cons(cons(key, head(head(r))), pc))
+            )
 
 # Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
 # Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
@@ -1303,16 +1361,24 @@ def xa_air_rt_s_load_w(w, off, mode, ptr, len_2, idx, st):
     )
     specs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w))
     st1 = (st if (specs is None) else xa_air_rt_s_guarded(specs, st))
-    aoff = xa_air_rt_s_add_off(idx, off, st1)
+    ad = xa_air_rt_s_addr(ptr, idx, off, st1)
     mty = xa_air_rt_s_width_ty(w)
-    ld = xa_air_rt_emit1("ld_", mty, "l.load", [[sym("imm-type"), mty], ptr, head(aoff)], tail(aoff))
+    ld = xa_air_rt_emit1("ld_", mty, "l.load", [[sym("imm-type"), mty], head(head(ad)), tail(head(ad))], tail(ad))
     if al_num_eq(w, 8):
         return ld
     else:
         return xa_air_rt_emit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(ld))], tail(ld))
 
+# True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
+def xa_air_rt_s_imm_fits_p(val, vmax):
+    return (
+        al_eq(xa_air_v_op_tag(val), sym("imm-i")) and
+        (al_bool((xa_air_v_op_arg1(val) >= 0)) and al_bool((xa_air_v_op_arg1(val) <= vmax)))
+    )
+
 # Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
-# Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before storing.
+# Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
+# storing; an in-range literal needs no value guard.
 def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
     ok_off = (
         True
@@ -1321,15 +1387,20 @@ def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
     )
     ispecs = xa_air_rt_s_idx_specs(mode, len_2, idx, (off + w))
     vmax = (255 if al_num_eq(w, 1) else (65535 if al_num_eq(w, 2) else (4294967295 if al_num_eq(w, 4) else -1)))
-    specs = (xa_append_fast(ispecs, [["l.ugt", val, [sym("imm-i"), vmax]]]) if (vmax >= 0) else ispecs)
+    lit_p = (xa_air_rt_s_imm_fits_p(val, vmax) if (vmax >= 0) else None)
+    specs = (
+        xa_append_fast(ispecs, [["l.ugt", val, [sym("imm-i"), vmax]]])
+        if ((vmax >= 0) and (not al_truthy(lit_p)))
+        else ispecs
+    )
     st1 = (st if (specs is None) else xa_air_rt_s_guarded(specs, st))
-    aoff = xa_air_rt_s_add_off(idx, off, st1)
+    ad = xa_air_rt_s_addr(ptr, idx, off, st1)
     mty = xa_air_rt_s_width_ty(w)
     if al_num_eq(w, 8):
-        return xa_air_rt_emit0("l.store", [[sym("imm-type"), "i64"], ptr, head(aoff), val], tail(aoff))
+        return xa_air_rt_emit0("l.store", [[sym("imm-type"), mty], head(head(ad)), tail(head(ad)), val], tail(ad))
     else:
-        tval = xa_air_rt_emit1("cv_", mty, "l.trunc", [[sym("imm-type"), mty], val], tail(aoff))
-        return xa_air_rt_emit0("l.store", [[sym("imm-type"), mty], ptr, head(aoff), head(head(tval))], tail(tval))
+        tval = xa_air_rt_emit1("cv_", mty, "l.trunc", [[sym("imm-type"), mty], val], tail(ad))
+        return xa_air_rt_emit0("l.store", [[sym("imm-type"), mty], head(head(ad)), tail(head(ad)), head(head(tval))], tail(tval))
 
 # Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
 def xa_air_rt_s_call_leaf(fnm, vals, st):

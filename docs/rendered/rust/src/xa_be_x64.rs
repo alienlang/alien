@@ -408,7 +408,16 @@ fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
                                                                                             (nm == "rt_ffi_write_leb128") ||
                                                                                             (
                                                                                                 (nm == "rt_ffi_write_zigzag") ||
-                                                                                                ((nm == "rt_ffi_write_zigzag_from") || (nm == "rt_ffi_write_zigzag_array"))
+                                                                                                (
+                                                                                                    (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                    (
+                                                                                                        (nm == "rt_ffi_write_zigzag_array") ||
+                                                                                                        (
+                                                                                                            (nm == "rt_ffi_bmi2_probe") ||
+                                                                                                            ((nm == "rt_ffi_leb128_dec_bmi2") || (nm == "rt_ffi_leb128_enc_bmi2"))
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )
@@ -1158,13 +1167,17 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
             }
         }
         102 => {
-            if ((rt_name == "rt_f64_unbox") ||
+            if (rt_name == "rt_ffi_state_get") {
+                0
+            } else if ((rt_name == "rt_f64_unbox") ||
                 (rt_name == "rt_f64_box") ||
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
                 (rt_name == "rt_fbip_reverse") ||
                 (rt_name == "rt_ffi_alloc_buf") ||
-                (rt_name == "rt_ffi_secret_alloc")) {
+                (rt_name == "rt_ffi_state_set") ||
+                (rt_name == "rt_ffi_secret_alloc") ||
+                (rt_name == "rt_ffi_bmi2_probe")) {
                 1
             } else if ((rt_name == "rt_ffi_free_buf") || (rt_name == "rt_ffi_zeroize")) {
                 2
@@ -1172,6 +1185,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_fbip_map_put") ||
                 (rt_name == "rt_fbip_ffi_read_f64_vec_into")) {
                 3
+            } else if ((rt_name == "rt_ffi_leb128_dec_bmi2") || (rt_name == "rt_ffi_leb128_enc_bmi2")) {
+                5
             } else {
                 -1
             }

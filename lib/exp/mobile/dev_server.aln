@@ -23,7 +23,7 @@
           reload-compute-client-mac reload-compute-host-mac
           reload-build-request reload-verify-host-reply
           reload-check-prebody-len reload-compile-and-pack
-          reload-parse-request)
+          reload-parse-request reload-pack-web-frame reload-web-rev-json)
 
   ;; ---------------------------------------------------------------------------
   ;; Protocol constants mirroring am_reload.c byte-for-byte
@@ -271,4 +271,18 @@
                                 (nonce-c str) (reload-seq i64)) -> ReloadResult
     (match (bc/bc-compile-src src)
       ((bc/BcErr code msg) (ReloadErr code (cat "compile failed: " msg)))
-      ((bc/BcOk ambc) (reload-build-request key nonce-h nonce-c reload-seq ambc)))))
+      ((bc/BcOk ambc) (reload-build-request key nonce-h nonce-c reload-seq ambc))))
+
+  ;; Pack an alien-dev-v1 Web/Wasm binary hot-reload frame: [rev:u32 LE][ambc bytes]
+  ;; matching ext/mobile/web/am_web_dev_client.mjs.
+  (def reload-pack-web-frame ((rev i64) (ambc str)) -> str
+    (cat (bytes-u32 (fxand rev 4294967295)) ambc))
+
+  ;; Format alien-dev-v1 JSON metadata manifest for the Web/Wasm dev target.
+  (def reload-web-rev-json ((rev i64) (ambc-len i64) (compile-us i64)) -> str
+    (cat "{\"protocol\":\"alien-dev-v1\",\"rev\":"
+         (cat (str rev)
+              (cat ",\"bytes\":"
+                   (cat (str ambc-len)
+                        (cat ",\"compile_us\":"
+                             (cat (str compile-us) "}"))))))))

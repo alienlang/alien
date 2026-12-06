@@ -1244,6 +1244,9 @@ xa_acr_lib_stop_routines() ->
                                     ['call-void', "rt_acr_lib_drain_cap_list", [load, i64, ['i64->ptr', ['+', tc, 127520]], 0]],
                                     [store, i64, ['i64->ptr', ['+', tc, 127520]], 0, 0],
                                     [store, i64, ['i64->ptr', ['+', tc, 127520]], 8, 0],
+                                    ['call-void', "rt_acr_lib_drain_cap_list", [load, i64, ['i64->ptr', ['+', tc, 127600]], 0]],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127600]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127600]], 8, 0],
                                     ['call-void', "rt_acr_lib_drain_old_mags", tc],
                                     ['call-void', "rt_lib_tc_free", tc],
                                     ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
@@ -1365,6 +1368,9 @@ xa_acr_lib_free_routines() ->
                         ['call-void', "rt_pal_munmap_raw", tbl, 262144]
                     ]
                 ],
+                ['call-void', "rt_acr_upb_stg_drain"],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_cap"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_wshards"]], 0, 0],
@@ -2096,9 +2102,12 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                         case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
                     ),
                     T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, true, true),
-                    TrampIr = xa_append_fast(
-                        xa_acr_c_gc_run_gate_x64(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), nil, nil),
-                        al_cdr(Pswap)
+                    TrampIr = xa_rt_ffi_bmi2_maybe_append(
+                        xa_append_fast(
+                            xa_acr_c_gc_run_gate_x64(lists:reverse(xa_air_m4b_tramp_shani_ir(T2)), nil, nil),
+                            al_cdr(Pswap)
+                        ),
+                        RtMod
                     ),
                     ExpIr = xa_be_x64_emit_export_c_tramps_td(Exps, Pfx, Td1, FnLblMap, LibP, UserLfuncs, UIrs),
                     CbIr = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(Cbs, nil), Td1, FnLblMap),

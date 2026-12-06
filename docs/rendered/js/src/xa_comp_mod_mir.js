@@ -1432,6 +1432,8 @@ function xaAirM4bRtDataOpts(bcloRefs, jitSyms) {
     quadData(7n),
     label("rt_cli_call_args"),
     quadData(7n),
+    label("rt_ffi_state_root"),
+    quadData(7n),
     label("rt_static_roots_end"),
     label("rt_str_empty"),
     quadData(6160n),

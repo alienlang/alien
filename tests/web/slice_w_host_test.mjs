@@ -711,6 +711,69 @@ test("gestures: TAP-only fires immediately with a permit; TAP+DOUBLE_TAP defers 
   txt.dispatch("click", { clientX: 60, clientY: 10 }); r.timers.advance(400); await tick();
   eq(recsOf(r, from).flat().filter((x) => x.kind === 2).length, 1, "far second click re-arms (no DOUBLE_TAP)");
 });
+test("gestures: touch pointerup fires TAP immediately (0 ms) and suppresses trailing ghost click; drag/cancel ignored", async () => {
+  const r = await booted({ tree: tapTree(1) });
+  const btn = r.host.rec.els.get(3).el;
+  eq(btn.style.cursor, "pointer");
+  let from = r.core.batches.length;
+  btn.dispatch("pointerdown", { pointerType: "touch", pointerId: 5, isPrimary: true, clientX: 50, clientY: 60 });
+  btn.dispatch("pointerup", { pointerType: "touch", pointerId: 5, isPrimary: true, isTrusted: true, eventPhase: 2, clientX: 52, clientY: 61 });
+  deq(recsOf(r, from).flat().map((x) => x.kind), [2], "immediate TAP on touch pointerup");
+  btn.dispatch("click", { isTrusted: true, eventPhase: 2, clientX: 52, clientY: 61 });
+  eq(recsOf(r, from).flat().length, 1, "trailing synthetic click suppressed (no double-fire)");
+  // Drag > 10px + trailing synthetic click must NOT fire TAP
+  from = r.core.batches.length;
+  btn.dispatch("pointerdown", { pointerType: "touch", pointerId: 6, isPrimary: true, clientX: 50, clientY: 60 });
+  btn.dispatch("pointermove", { pointerType: "touch", pointerId: 6, clientX: 50, clientY: 85 });
+  btn.dispatch("pointerup", { pointerType: "touch", pointerId: 6, clientX: 50, clientY: 85 });
+  btn.dispatch("click", { isTrusted: true, detail: 1, clientX: 50, clientY: 85 });
+  eq(recsOf(r, from).flat().length, 0, "scroll drag + trailing click does not fire TAP");
+  // Keyboard activation (detail: 0) near (0,0) is NEVER swallowed by touch ghost-click suppression
+  from = r.core.batches.length;
+  btn.dispatch("pointerdown", { pointerType: "touch", pointerId: 8, isPrimary: true, clientX: 4, clientY: 4 });
+  btn.dispatch("pointerup", { pointerType: "touch", pointerId: 8, isPrimary: true, isTrusted: true, eventPhase: 2, clientX: 4, clientY: 4 });
+  btn.dispatch("click", { isTrusted: true, detail: 0, eventPhase: 2, clientX: 0, clientY: 0 });
+  deq(recsOf(r, from).flat().map((x) => x.kind), [2, 2], "keyboard detail=0 click is never swallowed");
+  // Ghost-click suppression survives tree reset() and mount capture listener blocks ghost click on new button
+  r.host.gestures.reset();
+  const cap = r.mount.dispatch("click", { isTrusted: true, detail: 1, clientX: 4, clientY: 4 });
+  eq(cap.defaultPrevented, true, "mount capture listener suppresses post-reset ghost click");
+  // pointercancel must NOT fire touch tap
+  from = r.core.batches.length;
+  btn.dispatch("pointerdown", { pointerType: "touch", pointerId: 7, isPrimary: true, clientX: 50, clientY: 60 });
+  btn.dispatch("pointercancel", { pointerType: "touch", pointerId: 7, clientX: 50, clientY: 60 });
+  btn.dispatch("pointerup", { pointerType: "touch", pointerId: 7, clientX: 50, clientY: 60 });
+  eq(recsOf(r, from).flat().length, 0, "pointercancel clears pending touch tap");
+  // Unbinding TAP clears cursor
+  r.host.rec.gestures.sync(btn, 3, {});
+  eq(btn.style.cursor, "", "unbinding TAP clears pointer cursor");
+  // Pre-reset LONG timer is cancelled on reset() (proved BEFORE any second pointerdown)
+  const r2 = await booted({ tree: baseTree(1, [OP.bind(2, 3, 90), OP.bind(3, 2, 77)]) });
+  const lpEl = r2.host.rec.els.get(2).el, b2 = r2.host.rec.els.get(3).el;
+  from = r2.core.batches.length;
+  lpEl.dispatch("pointerdown", { pointerType: "touch", pointerId: 9, isPrimary: true, clientX: 20, clientY: 20 });
+  r2.host.gestures.reset();
+  r2.timers.advance(600);
+  eq(recsOf(r2, from).flat().length, 0, "reset() cancels pre-reset LONG timer before any later event");
+  // Bubbling pointerdown on a TAP parent does NOT cancel child's LONG timer (same event object)
+  const evB = { type: "pointerdown", pointerType: "touch", pointerId: 11, isPrimary: true, clientX: 20, clientY: 20 };
+  for (const l of lpEl.listeners.pointerdown) l.f(evB);
+  for (const l of b2.listeners.pointerdown) l.f(evB);
+  r2.timers.advance(500);
+  deq(recsOf(r2, from).flat().map((x) => x.kind), [3], "bubbling pointerdown on TAP parent preserves child LONG timer");
+  // Touch on a <span> child of a native <button> inside a TAP ancestor clears stale guard & is NOT hijacked on pointerup or click
+  b2.dispatch("pointerdown", { pointerType: "touch", pointerId: 12, isPrimary: true, clientX: 40, clientY: 40 });
+  b2.dispatch("pointerup", { pointerType: "touch", pointerId: 12, isPrimary: true, isTrusted: true, eventPhase: 2, clientX: 40, clientY: 40 });
+  const natBtn = { tagName: "BUTTON", parentNode: b2 }, natSpan = { tagName: "SPAN", parentNode: natBtn };
+  r2.mount.dispatch("pointerdown", { pointerType: "touch", target: natSpan, clientX: 40, clientY: 40 });
+  from = r2.core.batches.length;
+  b2.dispatch("pointerdown", { pointerType: "touch", pointerId: 13, isPrimary: true, target: natSpan, clientX: 40, clientY: 40 });
+  b2.dispatch("pointerup", { pointerType: "touch", pointerId: 13, isPrimary: true, target: natSpan, clientX: 40, clientY: 40 });
+  const natClick = r2.mount.dispatch("click", { isTrusted: true, detail: 1, target: natSpan, clientX: 40, clientY: 40 });
+  b2.dispatch("click", { isTrusted: true, detail: 1, target: natSpan, clientX: 40, clientY: 40 });
+  eq(natClick.defaultPrevented, undefined, "new touch on native button child clears stale guard & keeps click live");
+  eq(recsOf(r2, from).flat().length, 0, "TAP ancestor does not emit TAP on native button child pointerup or click");
+});
 test("gestures: PINCH-only touchmove preventDefault only with >= 2 touches; ctrl+wheel only", async () => {
   const r = await booted({ tree: baseTree(1, [OP.bind(2, 15, 50)]) });
   const el = r.host.rec.els.get(2).el;

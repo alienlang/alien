@@ -754,7 +754,7 @@ func xaDwoAddChecked(b any, hs any, dbg any, a64 any) any {
 		xaDwLamOwners(xaDwoSymNames(syms, nil), map[any]any{}),
 		alAt(sc, 0),
 		alAt(sc, 1),
-		xaDwScanRtSources(rsrcs, 1, map[any]any{}),
+		xaDwScanRtSources(rsrcs, 1, map[any]any{}, a64),
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), alLen(text), ctx, nil), alAt(sc, 2))

@@ -1025,22 +1025,24 @@ pub fn xa_dw_min_pos(a: Val, b: Val) -> Val {
 }
 
 /// Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-/// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-/// (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-/// (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
-pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, acc: Val) -> Val {
+/// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+/// (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+/// definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, a64: Val, acc: Val) -> Val {
     let r = string_find(s, "routine \"", i);
-    let l = string_find(s, "(label \"", i);
+    let l = (if al_truthy(&(a64)) { -1 } else { string_find(s, "(label \"", i) });
+    let a = (if al_truthy(&(a64)) { string_find(s, "\n    (list 'lbl \"", i) } else { -1 });
+    let c = (if al_truthy(&(a64)) { string_find(s, "(cons '(lbl \"", i) } else { -1 });
     let d = string_find(s, "(def rt_", i);
     let u = string_find(s, "(defun ", i);
     let k = string_find(s, "(defun-local ", i);
-    let j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), d), xa_dw_min_pos(u, k));
+    let j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), xa_dw_min_pos(a, c)), xa_dw_min_pos(d, xa_dw_min_pos(u, k)));
     if (j < 0) {
         reverse(acc)
     } else if ((j == d) || (j == u) || (j == k)) {
         let b = al_wrap((j + (if (j == d) { 5 } else { (if (j == u) { 7 } else { 13 }) })));
         let e = (if (b < n) { xa_std_scan_atom(s, al_wrap((b + 1)), n) } else { b });
-        xa_dw_rt_entries(s, e, n, if ((b >= n) || al_truthy(&(xa_std_is_delim(al_at(s, b))))) {
+        xa_dw_rt_entries(s, e, n, a64, if ((b >= n) || al_truthy(&(xa_std_is_delim(al_at(s, b))))) {
             acc
         } else {
             cons(cons((&s[b..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), j), acc)
@@ -1048,26 +1050,27 @@ pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, acc: Val) -> Val {
     } else {
         let q = al_wrap((string_find(s, "\"", j) + 1));
         let e = string_find(s, "\"", q);
+        let off = (if (j == a) { al_wrap((j + 1)) } else { j });
         if (e < 0) {
             reverse(acc)
         } else {
-            xa_dw_rt_entries(s, al_wrap((e + 1)), n, cons(cons((&s[q..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), j), acc))
+            xa_dw_rt_entries(s, al_wrap((e + 1)), n, a64, cons(cons((&s[q..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), off), acc))
         }
     }
 }
 
-/// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
-/// replaces an earlier one, as `xa-dw-lines-map` adds them).
-pub fn xa_dw_scan_rt_source(s: Val, file: Val, m: Val) -> Val {
-    let ents = xa_dw_rt_entries(s, 0, s.len(), None);
+/// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+/// (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+pub fn xa_dw_scan_rt_source(s: Val, file: Val, m: Val, a64: Val) -> Val {
+    let ents = xa_dw_rt_entries(s, 0, s.len(), a64, None);
     let offs = xa_dw_ents_offs(ents, None);
     let lm = xa_dw_off_line_map(offs, xa_dw_offs_lines(s, offs, 0, 1, None), HashMap::new());
     xa_dw_lines_map(xa_dw_ents_names(ents, None), xa_dw_ents_lines(ents, lm, None), file, m)
 }
 
-/// Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map.
+/// Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
 // !caps: (!fs-ro !try)
-pub fn xa_dw_scan_rt_sources(paths: Val, file: Val, m: Val) -> Val {
+pub fn xa_dw_scan_rt_sources(paths: Val, file: Val, m: Val, a64: Val) -> Val {
     if paths.is_none() {
         m
     } else {
@@ -1077,7 +1080,7 @@ pub fn xa_dw_scan_rt_sources(paths: Val, file: Val, m: Val) -> Val {
             })
         );
         let txt = (if (al_eq(al_at(r, 0), sym("ok")) && stringp(al_at(r, 1))) { al_at(r, 1) } else { None });
-        xa_dw_scan_rt_sources(tail(paths), al_wrap((file + 1)), (if txt.is_none() { m } else { xa_dw_scan_rt_source(txt, file, m) }))
+        xa_dw_scan_rt_sources(tail(paths), al_wrap((file + 1)), (if txt.is_none() { m } else { xa_dw_scan_rt_source(txt, file, m, a64) }), a64)
     }
 }
 
@@ -1897,7 +1900,7 @@ pub fn xa_dwarf_elf_from_capture(cap: Val, dbg: Val, a64: Val) -> Val {
         xa_dw_lam_owners(map_keys(tbl), HashMap::new()),
         al_at(sc, 0),
         al_at(sc, 1),
-        xa_dw_scan_rt_sources(rsrcs, 1, HashMap::new()),
+        xa_dw_scan_rt_sources(rsrcs, 1, HashMap::new(), a64),
         al_wrap((rsrcs.len() + 1))
     ];
     let fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), hi, ctx, None), al_at(sc, 2));

@@ -247,16 +247,19 @@ async function main() {
   assert.ok(findBtn(env.mount, "Refresh"), "Timer completed refresh cleanly");
   console.log("[PASS] Refresh + AM_EFF_TIMER round-trip");
 
-  // Flow 5: Double-tap heart burst + timer auto-fade on row photo (pid = 1)
-  const photoEntry = findNodeId(host, (_id, r) => (r.node?.b?.[17] || 0) === 200001);
-  assert.ok(photoEntry, "Feed photo ZStack binds TAP (400001), DOUBLE_TAP (200001), PINCH (300001)");
-  assert.equal(photoEntry[1].node.b[2], 400001, "Clicking feed photo opens Photo Page");
+  // Flow 5: Feed photo binds TAP + PINCH (no DOUBLE_TAP -> 0ms open latency), Like pill triggers heart burst + timer fade
+  const photoEntry = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 400001);
+  assert.ok(photoEntry, "Feed photo ZStack binds TAP (400001) + PINCH (300001)");
+  assert.equal(photoEntry[1].node.b[15], 300001, "Feed photo binds transient PINCH (300001)");
+  assert.equal(photoEntry[1].node.b[17], undefined, "Feed photo omits DOUBLE_TAP so single-tap opens in 0 ms");
   assert.equal(photoEntry[1].node.b[16], undefined, "Feed card does NOT bind AM_EV_PAN (preserves pan-y scroll)");
-  host.enqueue({ kind: 17, target: photoEntry[0], handler: 200001, arg0: 1600, arg2: 960, arg3: host.epoch() });
+  const likeEntry = findNodeId(host, (_id, r) => (r.node?.b?.[2] || 0) === 100001);
+  assert.ok(likeEntry, "Feed card Like pill found");
+  host.enqueue({ kind: 2, target: likeEntry[0], handler: 100001, arg3: host.epoch() });
   await flushAll();
-  assert.ok(allTexts().some((t) => t.includes("LIKED! +1")), "Double-tap triggered bouncy heart burst");
+  assert.ok(allTexts().some((t) => t.includes("LIKED! +1")), "Like pill triggered bouncy heart burst");
   await fireTimers();
-  console.log("[PASS] Feed card AM_EV_DOUBLE_TAP heart burst + timer fade (pan-y preserved)");
+  console.log("[PASS] Feed card Like heart burst + timer fade (0ms photo tap, pan-y preserved)");
 
   // Flow 6: Transient feed-card AM_EV_PINCH begin -> change (2.0x) -> end (snap-back 1.0x)
   const [pId] = photoEntry;
@@ -269,15 +272,21 @@ async function main() {
   await flushAll();
   console.log("[PASS] Feed card transient AM_EV_PINCH + spring snap-back");
 
-  // Flow 7: Click Feed Photo directly (AM_EV_TAP -> hid 400001) -> Full Photo Page!
-  host.enqueue({ kind: 2, target: pId, handler: 400001, arg3: host.epoch() });
+  // Flow 7: Touch pointerdown + pointerup opens Feed Photo in 0 ms (no 300 ms wait, trailing click swallowed)
+  const photoEl = photoEntry[1].el;
+  photoEl.dispatchEvent({ type: "pointerdown", pointerType: "touch", pointerId: 7, isPrimary: true, isTrusted: true, eventPhase: 2, clientX: 180, clientY: 320 });
+  photoEl.dispatchEvent({ type: "pointerup", pointerType: "touch", pointerId: 7, isPrimary: true, isTrusted: true, eventPhase: 2, clientX: 182, clientY: 321 });
   await flushAll();
-  assert.equal(host.rec.committed.stack.length, 1, "Photo Page mounted on presentation stack");
+  assert.equal(host.rec.committed.stack.length, 1, "Photo Page mounted immediately on touch pointerup (0 ms)");
+  // Trailing synthetic Safari click at same coordinates must be suppressed cleanly
+  photoEl.dispatchEvent({ type: "click", isTrusted: true, eventPhase: 2, clientX: 182, clientY: 321 });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 1, "Trailing synthetic click suppressed without duplicate navigation");
   assert.ok(allTexts().some((t) => t.includes("Comments (4)")), "Photo Page shows Comments section");
   const wcEl = walkEls(env.mount).find((e) => e.className === "ap-wc");
   assert.ok(wcEl, "AM_VIEW_NATIVE alienpic.world_card mounted inside Photo Page");
   assert.ok(wcEl.textContent.includes("Mars") && wcEl.textContent.includes("0.38g"), "world_card shows Mars telemetry");
-  console.log("[PASS] Click Feed Photo -> Full Photo Page (AM_PRES_NAV + Comments + Reactions + world_card)");
+  console.log("[PASS] Touch Feed Photo (0ms pointerup) -> Full Photo Page (AM_PRES_NAV + Comments + Reactions + world_card)");
 
   // Flow 8: Interactive Reactions on Photo Page (Alien + Fire reactions increment live!)
   const alienRxBefore = findBtn(env.mount, "👽 ");

@@ -72,7 +72,7 @@ inductive ProtoNode (n : Nat) where
 abbrev ProtoGraph (n : Nat) := Fin n → ProtoNode n
 
 /-- Swap node directions without changing graph topology or tags. -/
-def dualNode : ProtoNode n → ProtoNode n
+def dualNode {n : Nat} : ProtoNode n → ProtoNode n
   | .sEnd => .sEnd
   | .send k nxt => .recv k nxt
   | .recv k nxt => .send k nxt
@@ -80,18 +80,18 @@ def dualNode : ProtoNode n → ProtoNode n
   | .select l r => .offer l r
 
 /-- Construct the dual finite-state protocol graph. -/
-def dualGraph (g : ProtoGraph n) : ProtoGraph n := fun i => dualNode (g i)
+def dualGraph {n : Nat} (g : ProtoGraph n) : ProtoGraph n := fun i => dualNode (g i)
 
-theorem dualNode_involutive (nd : ProtoNode n) : dualNode (dualNode nd) = nd := by
+theorem dualNode_involutive {n : Nat} (nd : ProtoNode n) : dualNode (dualNode nd) = nd := by
   cases nd <;> rfl
 
-theorem dualGraph_involutive (g : ProtoGraph n) : dualGraph (dualGraph g) = g := by
+theorem dualGraph_involutive {n : Nat} (g : ProtoGraph n) : dualGraph (dualGraph g) = g := by
   funext i
   exact dualNode_involutive (g i)
 
 /-- Coinductive-style compatibility witness `R` between two finite-state graphs
     (allowing cycles and arbitrary state renumbering). -/
-def DualCompatible (gA : ProtoGraph n) (gB : ProtoGraph m) (R : Fin n → Fin m → Prop) : Prop :=
+def DualCompatible {n : Nat} {m : Nat} (gA : ProtoGraph n) (gB : ProtoGraph m) (R : Fin n → Fin m → Prop) : Prop :=
   ∀ i j, R i j →
     (gA i = .sEnd ∧ gB j = .sEnd) ∨
     (∃ k i' j', gA i = .send k i' ∧ gB j = .recv k j' ∧ R i' j') ∨
@@ -99,7 +99,7 @@ def DualCompatible (gA : ProtoGraph n) (gB : ProtoGraph m) (R : Fin n → Fin m 
     (∃ lA rA lB rB, gA i = .offer lA rA ∧ gB j = .select lB rB ∧ R lA lB ∧ R rA rB) ∨
     (∃ lA rA lB rB, gA i = .select lA rA ∧ gB j = .offer lB rB ∧ R lA lB ∧ R rA rB)
 
-theorem DualCompatible.symm {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem DualCompatible.symm {n : Nat} {m : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     (h : DualCompatible gA gB R) : DualCompatible gB gA (fun j i => R i j) := by
   intro j i hij
   rcases h i j hij with ⟨ha, hb⟩ | ⟨k, i', j', ha, hb, hr⟩ | ⟨k, i', j', ha, hb, hr⟩ |
@@ -111,7 +111,7 @@ theorem DualCompatible.symm {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n �
   · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨lB, rB, lA, rA, hb, ha, hl, hr⟩)))
 
 /-- Any protocol graph is compatible with its own dual via the identity relation. -/
-theorem dualGraph_compatible (g : ProtoGraph n) :
+theorem dualGraph_compatible {n : Nat} (g : ProtoGraph n) :
     DualCompatible g (dualGraph g) (fun i j => i = j) := by
   intro i j hij
   subst hij
@@ -123,18 +123,18 @@ theorem dualGraph_compatible (g : ProtoGraph n) :
   | select l r => exact Or.inr (Or.inr (Or.inr (Or.inr ⟨l, r, l, r, rfl, by simp [dualGraph, hg, dualNode], rfl, rfl⟩)))
 
 /-- Output transition on a finite-state protocol graph. -/
-inductive GraphOutput (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
-  | data (h : g i = .send k nxt) : GraphOutput g i (.data k) nxt
-  | left (h : g i = .select l r) : GraphOutput g i (.branch false) l
-  | right (h : g i = .select l r) : GraphOutput g i (.branch true) r
+inductive GraphOutput {n : Nat} (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
+  | data {i : Fin n} {k : Nat} {nxt : Fin n} (h : g i = .send k nxt) : GraphOutput g i (.data k) nxt
+  | left {i : Fin n} {l : Fin n} {r : Fin n} (h : g i = .select l r) : GraphOutput g i (.branch false) l
+  | right {i : Fin n} {l : Fin n} {r : Fin n} (h : g i = .select l r) : GraphOutput g i (.branch true) r
 
 /-- Input transition on a finite-state protocol graph. -/
-inductive GraphInput (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
-  | data (h : g i = .recv k nxt) : GraphInput g i (.data k) nxt
-  | left (h : g i = .offer l r) : GraphInput g i (.branch false) l
-  | right (h : g i = .offer l r) : GraphInput g i (.branch true) r
+inductive GraphInput {n : Nat} (g : ProtoGraph n) : Fin n → Frame → Fin n → Prop where
+  | data {i : Fin n} {k : Nat} {nxt : Fin n} (h : g i = .recv k nxt) : GraphInput g i (.data k) nxt
+  | left {i : Fin n} {l : Fin n} {r : Fin n} (h : g i = .offer l r) : GraphInput g i (.branch false) l
+  | right {i : Fin n} {l : Fin n} {r : Fin n} (h : g i = .offer l r) : GraphInput g i (.branch true) r
 
-theorem graphOutput_compat {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graphOutput_compat {n : Nat} {m : Nat} {i : Fin n} {j : Fin m} {f : Frame} {i' : Fin n} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     (hR : DualCompatible gA gB R) (hij : R i j) (ho : GraphOutput gA i f i') :
     ∃ j', GraphInput gB j f j' ∧ R i' j' := by
   rcases hR i j hij with ⟨ha, _⟩ | ⟨k, ia, jb, ha, hb, hr⟩ | ⟨k, ia, jb, ha, _, _⟩ |
@@ -166,13 +166,13 @@ theorem graphOutput_compat {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n �
       rw [ha] at h; injection h with hl' hr'; subst hr'
       exact ⟨rB, .right hb, hr⟩
 
-theorem graphInput_det {g : ProtoGraph n} (h : GraphInput g i f j) (h' : GraphInput g i f k) : j = k := by
+theorem graphInput_det {n : Nat} {i : Fin n} {f : Frame} {j : Fin n} {k : Fin n} {g : ProtoGraph n} (h : GraphInput g i f j) (h' : GraphInput g i f k) : j = k := by
   cases h with
   | data ha => cases h' with | data hb => rw [ha] at hb; injection hb
   | left ha => cases h' with | left hb => rw [ha] at hb; injection hb
   | right ha => cases h' with | right hb => rw [ha] at hb; injection hb
 
-theorem graphOutput_input_disjoint {g : ProtoGraph n} (ho : GraphOutput g i f j) (hi : GraphInput g i g' k) : False := by
+theorem graphOutput_input_disjoint {n : Nat} {i : Fin n} {f : Frame} {j : Fin n} {g' : Frame} {k : Fin n} {g : ProtoGraph n} (ho : GraphOutput g i f j) (hi : GraphInput g i g' k) : False := by
   cases ho with
   | data ha => cases hi with
     | data hb => rw [ha] at hb; cases hb
@@ -188,26 +188,26 @@ theorem graphOutput_input_disjoint {g : ProtoGraph n} (ho : GraphOutput g i f j)
     | right hb => rw [ha] at hb; cases hb
 
 /-- Multi-step FIFO consumption of queued frames on a finite-state graph. -/
-inductive GraphConsume (g : ProtoGraph n) : Fin n → List Frame → Fin n → Prop where
-  | nil : GraphConsume g i [] i
-  | cons : GraphInput g i f j → GraphConsume g j fs k → GraphConsume g i (f :: fs) k
+inductive GraphConsume {n : Nat} (g : ProtoGraph n) : Fin n → List Frame → Fin n → Prop where
+  | nil {i : Fin n} : GraphConsume g i [] i
+  | cons {i : Fin n} {f : Frame} {j : Fin n} {fs : List Frame} {k : Fin n} : GraphInput g i f j → GraphConsume g j fs k → GraphConsume g i (f :: fs) k
 
-theorem graphConsume_append {g : ProtoGraph n} (h : GraphConsume g i fs j) (hi : GraphInput g j f k) :
+theorem graphConsume_append {n : Nat} {i : Fin n} {fs : List Frame} {j : Fin n} {f : Frame} {k : Fin n} {g : ProtoGraph n} (h : GraphConsume g i fs j) (hi : GraphInput g j f k) :
     GraphConsume g i (fs ++ [f]) k := by
   induction h with
   | nil => exact .cons hi .nil
   | cons h _ ih => exact .cons h (ih hi)
 
-theorem graphConsume_nil {g : ProtoGraph n} (h : GraphConsume g i [] j) : i = j := by
+theorem graphConsume_nil {n : Nat} {i : Fin n} {j : Fin n} {g : ProtoGraph n} (h : GraphConsume g i [] j) : i = j := by
   cases h
   rfl
 
-theorem graphConsume_cons {g : ProtoGraph n} (h : GraphConsume g i (f :: fs) k) :
+theorem graphConsume_cons {n : Nat} {i : Fin n} {f : Frame} {fs : List Frame} {k : Fin n} {g : ProtoGraph n} (h : GraphConsume g i (f :: fs) k) :
     ∃ j, GraphInput g i f j ∧ GraphConsume g j fs k := by
   cases h with
   | cons hi hs => exact ⟨_, hi, hs⟩
 
-theorem graphConsume_end_empty {g : ProtoGraph n} (hend : g i = .sEnd) (h : GraphConsume g i fs j) : fs = [] := by
+theorem graphConsume_end_empty {n : Nat} {i : Fin n} {fs : List Frame} {j : Fin n} {g : ProtoGraph n} (hend : g i = .sEnd) (h : GraphConsume g i fs j) : fs = [] := by
   cases h with
   | nil => rfl
   | cons hi _ =>
@@ -231,24 +231,24 @@ def Lane.empty : Lane := { queue := [], credits := 0, pending := 0 }
 def Lane.Balanced (l : Lane) (cap : Nat) : Prop := l.queue.length + l.credits + l.pending = cap
 def Lane.Bounded (l : Lane) (cap : Nat) : Prop := l.queue.length + l.credits ≤ cap
 
-theorem Lane.balanced_bounded {l : Lane} (h : l.Balanced cap) : l.Bounded cap := by
+theorem Lane.balanced_bounded {cap : Nat} {l : Lane} (h : l.Balanced cap) : l.Bounded cap := by
   unfold Lane.Balanced at h
   unfold Lane.Bounded
   omega
 
-theorem Lane.push_balanced {l : Lane} (h : l.Balanced cap) (hc : 0 < l.credits) : (l.push f).Balanced cap := by
+theorem Lane.push_balanced {cap : Nat} {f : Frame} {l : Lane} (h : l.Balanced cap) (hc : 0 < l.credits) : (l.push f).Balanced cap := by
   simp [Lane.Balanced, Lane.push] at *
   omega
 
-theorem Lane.pop_balanced {l : Lane} (h : l.Balanced cap) (hq : l.queue = f :: fs) : (l.pop fs).Balanced cap := by
+theorem Lane.pop_balanced {cap : Nat} {f : Frame} {fs : List Frame} {l : Lane} (h : l.Balanced cap) (hq : l.queue = f :: fs) : (l.pop fs).Balanced cap := by
   simp [Lane.Balanced, Lane.pop, hq] at *
   omega
 
-theorem Lane.grant_balanced {l : Lane} (h : l.Balanced cap) (hp : 0 < l.pending) : l.grant.Balanced cap := by
+theorem Lane.grant_balanced {cap : Nat} {l : Lane} (h : l.Balanced cap) (hp : 0 < l.pending) : l.grant.Balanced cap := by
   simp [Lane.Balanced, Lane.grant] at *
   omega
 
-theorem Lane.empty_bounded : Lane.empty.Bounded cap := by
+theorem Lane.empty_bounded {cap : Nat} : Lane.empty.Bounded cap := by
   simp [Lane.Bounded, Lane.empty]
 
 /-- Lifecycle phase of a monitored binary session, including explicit crash/DOWN
@@ -267,7 +267,7 @@ structure GraphConfig (n m : Nat) where
   rl : Lane
   phase : SessionPhase
 
-def GraphConfig.flip (c : GraphConfig n m) : GraphConfig m n :=
+def GraphConfig.flip {n : Nat} {m : Nat} (c : GraphConfig n m) : GraphConfig m n :=
   ⟨c.right, c.left, c.rl, c.lr,
     match c.phase with
     | .active => .active
@@ -275,20 +275,20 @@ def GraphConfig.flip (c : GraphConfig n m) : GraphConfig m n :=
     | .rightDown r => .leftDown r
     | .bothClosed => .bothClosed⟩
 
-theorem GraphConfig.flip_flip (c : GraphConfig n m) : c.flip.flip = c := by
+theorem GraphConfig.flip_flip {n : Nat} {m : Nat} (c : GraphConfig n m) : c.flip.flip = c := by
   cases c with
   | mk l r lr rl ph => cases ph <;> rfl
 
 /-- Active residual duality: consuming any in-flight FIFO frames reaches a
     pair of states in the compatibility witness `R`. -/
-def GraphConfig.ActiveCompatible (gA : ProtoGraph n) (gB : ProtoGraph m)
+def GraphConfig.ActiveCompatible {n : Nat} {m : Nat} (gA : ProtoGraph n) (gB : ProtoGraph m)
     (R : Fin n → Fin m → Prop) (c : GraphConfig n m) (cap : Nat) : Prop :=
   c.phase = .active ∧ c.lr.Balanced cap ∧ c.rl.Balanced cap ∧
   ((c.rl.queue = [] ∧ ∃ j', GraphConsume gB c.right c.lr.queue j' ∧ R c.left j') ∨
    (c.lr.queue = [] ∧ ∃ i', GraphConsume gA c.left c.rl.queue i' ∧ R i' c.right))
 
 /-- Global safety invariant covering active, crashing, and closed phases. -/
-def GraphConfig.Safe (gA : ProtoGraph n) (gB : ProtoGraph m)
+def GraphConfig.Safe {n : Nat} {m : Nat} (gA : ProtoGraph n) (gB : ProtoGraph m)
     (R : Fin n → Fin m → Prop) (c : GraphConfig n m) (cap : Nat) : Prop :=
   match c.phase with
   | .active => c.ActiveCompatible gA gB R cap
@@ -296,10 +296,10 @@ def GraphConfig.Safe (gA : ProtoGraph n) (gB : ProtoGraph m)
   | .rightDown _ => c.lr.Bounded cap ∧ c.rl.Bounded cap
   | .bothClosed => c.lr.queue = [] ∧ c.rl.queue = [] ∧ c.lr.Bounded cap ∧ c.rl.Bounded cap
 
-def GraphConfig.Terminated (gA : ProtoGraph n) (gB : ProtoGraph m) (c : GraphConfig n m) : Prop :=
+def GraphConfig.Terminated {n : Nat} {m : Nat} (gA : ProtoGraph n) (gB : ProtoGraph m) (c : GraphConfig n m) : Prop :=
   c.phase = .bothClosed ∨ (c.phase = .active ∧ gA c.left = .sEnd ∧ gB c.right = .sEnd)
 
-theorem GraphConfig.activeCompatible_flip {gA : ProtoGraph n} {gB : ProtoGraph m}
+theorem GraphConfig.activeCompatible_flip {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m}
     {R : Fin n → Fin m → Prop} {c : GraphConfig n m}
     (h : c.ActiveCompatible gA gB R cap) :
     c.flip.ActiveCompatible gB gA (fun j i => R i j) cap := by
@@ -309,40 +309,40 @@ theorem GraphConfig.activeCompatible_flip {gA : ProtoGraph n} {gB : ProtoGraph m
   | inl h => exact Or.inr h
   | inr h => exact Or.inl h
 
-def initialGraph (i0 : Fin n) (j0 : Fin m) (cap : Nat) : GraphConfig n m :=
+def initialGraph {n : Nat} {m : Nat} (i0 : Fin n) (j0 : Fin m) (cap : Nat) : GraphConfig n m :=
   ⟨i0, j0, ⟨[], cap, 0⟩, ⟨[], cap, 0⟩, .active⟩
 
-theorem initialGraph_safe (h0 : R i0 j0) :
+theorem initialGraph_safe {n : Nat} {n_1 : Nat} {R : Fin n → Fin n_1 → Prop} {i0 : Fin n} {j0 : Fin n_1} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph n_1} (h0 : R i0 j0) :
     (initialGraph i0 j0 cap).Safe gA gB R cap := by
   refine ⟨rfl, by simp [initialGraph, Lane.Balanced], by simp [initialGraph, Lane.Balanced], ?_⟩
   exact Or.inl ⟨rfl, j0, .nil, h0⟩
 
 /-- Normal active steps from the left endpoint. -/
-inductive GraphLeftStep (gA : ProtoGraph n) : GraphConfig n m → GraphConfig n m → Prop where
-  | send (hph : c.phase = .active) (h : GraphOutput gA c.left f t) (hc : 0 < c.lr.credits) :
+inductive GraphLeftStep {n : Nat} (gA : ProtoGraph n) : {m : Nat} → GraphConfig n m → GraphConfig n m → Prop where
+  | send {f : Frame} {t : Fin n} {x : Nat} {c : GraphConfig n x} (hph : c.phase = .active) (h : GraphOutput gA c.left f t) (hc : 0 < c.lr.credits) :
       GraphLeftStep gA c { c with left := t, lr := c.lr.push f }
-  | recv (hph : c.phase = .active) (h : GraphInput gA c.left f t) (hq : c.rl.queue = f :: fs) :
+  | recv {f : Frame} {t : Fin n} {fs : List Frame} {x : Nat} {c : GraphConfig n x} (hph : c.phase = .active) (h : GraphInput gA c.left f t) (hq : c.rl.queue = f :: fs) :
       GraphLeftStep gA c { c with left := t, rl := c.rl.pop fs }
-  | grant (hph : c.phase = .active) (hp : 0 < c.rl.pending) :
+  | grant {x : Nat} {c : GraphConfig n x} (hph : c.phase = .active) (hp : 0 < c.rl.pending) :
       GraphLeftStep gA c { c with rl := c.rl.grant }
 
 /-- Full session transition system including send, recv, grant, normal close,
     peer crash/DOWN, and cleanup to `bothClosed`. -/
-inductive GraphStep (gA : ProtoGraph n) (gB : ProtoGraph m) : GraphConfig n m → GraphConfig n m → Prop where
-  | left (h : GraphLeftStep gA c d) : GraphStep gA gB c d
-  | right (h : GraphLeftStep gB c.flip d) : GraphStep gA gB c d.flip
-  | closeNormal (hph : c.phase = .active) (ha : gA c.left = .sEnd) (hb : gB c.right = .sEnd) :
+inductive GraphStep {n : Nat} {m : Nat} (gA : ProtoGraph n) (gB : ProtoGraph m) : GraphConfig n m → GraphConfig n m → Prop where
+  | left {c : GraphConfig n m} {d : GraphConfig n m} (h : GraphLeftStep gA c d) : GraphStep gA gB c d
+  | right {d : GraphConfig m n} {c : GraphConfig n m} (h : GraphLeftStep gB c.flip d) : GraphStep gA gB c d.flip
+  | closeNormal {c : GraphConfig n m} (hph : c.phase = .active) (ha : gA c.left = .sEnd) (hb : gB c.right = .sEnd) :
       GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
-  | crashLeft (hph : c.phase = .active) (reason : DownReason) :
+  | crashLeft {c : GraphConfig n m} (hph : c.phase = .active) (reason : DownReason) :
       GraphStep gA gB c { c with phase := .leftDown reason }
-  | crashRight (hph : c.phase = .active) (reason : DownReason) :
+  | crashRight {c : GraphConfig n m} (hph : c.phase = .active) (reason : DownReason) :
       GraphStep gA gB c { c with phase := .rightDown reason }
-  | cleanupRight (hph : c.phase = .leftDown reason) :
+  | cleanupRight {c : GraphConfig n m} {reason : DownReason} (hph : c.phase = .leftDown reason) :
       GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
-  | cleanupLeft (hph : c.phase = .rightDown reason) :
+  | cleanupLeft {c : GraphConfig n m} {reason : DownReason} (hph : c.phase = .rightDown reason) :
       GraphStep gA gB c { c with lr := Lane.empty, rl := Lane.empty, phase := .bothClosed }
 
-theorem graphLeft_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graphLeft_preservation {n : Nat} {m : Nat} {c : GraphConfig n m} {d : GraphConfig n m} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     (hR : DualCompatible gA gB R) (h : c.ActiveCompatible gA gB R cap) (step : GraphLeftStep gA c d) :
     d.ActiveCompatible gA gB R cap := by
   obtain ⟨hph, hlr, hrl, hdu⟩ := h
@@ -383,7 +383,7 @@ theorem graphLeft_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin 
   | grant _ hp => exact ⟨hph, hlr, Lane.grant_balanced hrl hp, hdu⟩
 
 /-- Every transition (normal, close, crash, or cleanup) preserves `GraphConfig.Safe`. -/
-theorem graph_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_preservation {n : Nat} {m : Nat} {c : GraphConfig n m} {d : GraphConfig n m} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap) (step : GraphStep gA gB c d) :
     d.Safe gA gB R cap := by
   cases step with
@@ -415,7 +415,7 @@ theorem graph_preservation {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n �
     exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
 
 /-- Every safe configuration (active, crashing, or closed) respects the credit bound. -/
-theorem graph_credit_bound {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_credit_bound {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (h : c.Safe gA gB R cap) : c.lr.Bounded cap ∧ c.rl.Bounded cap := by
   cases hph : c.phase with
   | active =>
@@ -428,7 +428,7 @@ theorem graph_credit_bound {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n �
       simpa [GraphConfig.Safe, hph] using h
     exact hc.2.2
 
-theorem graph_progress_send {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
+theorem graph_progress_send {n : Nat} {m : Nat} {cap : Nat} {f : Frame} {t : Fin n} {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
     (hph : c.phase = .active) (h : c.lr.Balanced cap) (hq : c.lr.queue = []) (pos : 0 < cap)
     (out : GraphOutput gA c.left f t) : ∃ d, GraphStep gA gB c d ∧ d.phase = .active := by
   by_cases hc : 0 < c.lr.credits
@@ -439,7 +439,7 @@ theorem graph_progress_send {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphCo
     have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
     exact ⟨_, .right (.grant hphf hp), by simp [GraphConfig.flip, hph]⟩
 
-theorem graphStep_flip {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfig n m}
+theorem graphStep_flip {n : Nat} {m : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfig n m}
     (h : GraphStep gA gB c d) : GraphStep gB gA c.flip d.flip := by
   cases h with
   | left h =>
@@ -460,7 +460,7 @@ theorem graphStep_flip {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfi
     have hf : c.flip.phase = .leftDown r := by simp [GraphConfig.flip, hph]
     exact .cleanupRight hf
 
-theorem graph_progress_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_progress_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (hR : DualCompatible gA gB R)
     (hph : c.phase = .active) (hlr : c.lr.queue = []) (hrl : c.rl.queue = [])
     (hr : R c.left c.right) (bl : c.lr.Balanced cap) (br : c.rl.Balanced cap)
@@ -481,7 +481,7 @@ theorem graph_progress_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n 
 /-- Non-vacuous active protocol progress: every non-terminated active safe
     configuration with `0 < cap` can take an active protocol step (send, recv,
     or credit grant) staying in `.active`, ruling out vacuous crash steps. -/
-theorem graph_progress_active {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_progress_active {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (hR : DualCompatible gA gB R) (h : c.ActiveCompatible gA gB R cap)
     (pos : 0 < cap) (live : ¬ c.Terminated gA gB) :
     ∃ d, GraphStep gA gB c d ∧ d.phase = .active := by
@@ -517,7 +517,7 @@ theorem graph_progress_active {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n
     takes an active protocol step when `.active` (never a vacuous crash step),
     or transitions directly to clean `.bothClosed` with empty lanes when a peer
     has crashed. -/
-theorem graph_progress_or_cleanup {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_progress_or_cleanup {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap)
     (pos : 0 < cap) (live : ¬ c.Terminated gA gB) :
     ∃ d, GraphStep gA gB c d ∧
@@ -535,7 +535,7 @@ theorem graph_progress_or_cleanup {gA : ProtoGraph n} {gB : ProtoGraph m} {R : F
     exact ⟨d, step, Or.inl ⟨rfl, hdph⟩⟩
 
 /-- Active completion at `(.sEnd, .sEnd)` leaves both lanes empty. -/
-theorem graph_terminated_empty {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
+theorem graph_terminated_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (h : c.ActiveCompatible gA gB R cap)
     (ha : gA c.left = .sEnd) (hb : gB c.right = .sEnd) :
     c.lr.queue = [] ∧ c.rl.queue = [] := by
@@ -564,20 +564,20 @@ def BatchedLane.Balanced (l : BatchedLane) (cap : Nat) : Prop :=
   l.queue.length + l.credits + l.pending + l.inFlightAcks * cap = cap ∧
   l.pending < cap
 
-theorem batchedLane_initial_balanced (pos : 0 < cap) : (BatchedLane.initial cap).Balanced cap := by
+theorem batchedLane_initial_balanced {cap : Nat} (pos : 0 < cap) : (BatchedLane.initial cap).Balanced cap := by
   simp [BatchedLane.Balanced, BatchedLane.initial, pos]
 
 inductive BatchedLaneStep (cap : Nat) : BatchedLane → BatchedLane → Prop where
-  | send (f : Frame) (hc : 0 < l.credits) :
+  | send {l : BatchedLane} (f : Frame) (hc : 0 < l.credits) :
       BatchedLaneStep cap l { l with queue := l.queue ++ [f], credits := l.credits - 1 }
-  | recvLocal (hq : l.queue = f :: fs) (hp : l.pending + 1 < cap) :
+  | recvLocal {f : Frame} {fs : List Frame} {l : BatchedLane} (hq : l.queue = f :: fs) (hp : l.pending + 1 < cap) :
       BatchedLaneStep cap l { l with queue := fs, pending := l.pending + 1 }
-  | recvFlush (hq : l.queue = f :: fs) (hp : l.pending + 1 = cap) :
+  | recvFlush {f : Frame} {fs : List Frame} {l : BatchedLane} (hq : l.queue = f :: fs) (hp : l.pending + 1 = cap) :
       BatchedLaneStep cap l { l with queue := fs, pending := 0, inFlightAcks := l.inFlightAcks + 1 }
-  | deliverAck (ha : 0 < l.inFlightAcks) :
+  | deliverAck {l : BatchedLane} (ha : 0 < l.inFlightAcks) :
       BatchedLaneStep cap l { l with credits := l.credits + cap, inFlightAcks := l.inFlightAcks - 1 }
 
-theorem batchedLane_preservation (pos : 0 < cap) (hb : l.Balanced cap)
+theorem batchedLane_preservation {cap : Nat} {l : BatchedLane} {l' : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap)
     (step : BatchedLaneStep cap l l') : l'.Balanced cap := by
   obtain ⟨hsum, hlt⟩ := hb
   cases step with
@@ -600,7 +600,7 @@ theorem batchedLane_preservation (pos : 0 < cap) (hb : l.Balanced cap)
 
 /-- At most one `SessionAck` message is ever in flight on a capacity-batched lane,
     and it is mutually exclusive with any local positive credit remainder. -/
-theorem batchedLane_ack_mbox_bound {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap) :
+theorem batchedLane_ack_mbox_bound {cap : Nat} {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap) :
     l.inFlightAcks ≤ 1 ∧ (if 0 < l.credits then 1 else 0) + l.inFlightAcks ≤ 1 := by
   obtain ⟨hsum, _⟩ := hb
   have hle1 : l.inFlightAcks ≤ 1 := by
@@ -623,7 +623,7 @@ theorem batchedLane_ack_mbox_bound {l : BatchedLane} (pos : 0 < cap) (hb : l.Bal
 
 /-- Receive-side mailbox slots occupied by incoming data plus local pending counter
     never exceed `cap`. -/
-theorem batchedLane_rx_mbox_bound {l : BatchedLane} (hb : l.Balanced cap) :
+theorem batchedLane_rx_mbox_bound {cap : Nat} {l : BatchedLane} (hb : l.Balanced cap) :
     l.queue.length + (if 0 < l.pending then 1 else 0) ≤ cap := by
   obtain ⟨hsum, _⟩ := hb
   by_cases hp : 0 < l.pending
@@ -634,7 +634,7 @@ theorem batchedLane_rx_mbox_bound {l : BatchedLane} (hb : l.Balanced cap) :
     (incoming data + optional local `SessionPending` + local/in-flight `SessionAck`
     + 1 `DOWN` notice): `≤ cap + 2` for every reachable state, so default `cap = 2`
     fits `ALIEN_ACR_MAX_MBOX = 4` without ever dropping `SessionAck` or `DOWN`. -/
-theorem batchedLane_endpoint_mbox_bound {tx rx : BatchedLane} (pos : 0 < cap)
+theorem batchedLane_endpoint_mbox_bound {cap : Nat} {tx rx : BatchedLane} (pos : 0 < cap)
     (htx : tx.Balanced cap) (hrx : rx.Balanced cap) :
     rx.queue.length + (if 0 < rx.pending then 1 else 0) +
     (if 0 < tx.credits then 1 else 0) + tx.inFlightAcks + 1 ≤ cap + 2 := by
@@ -644,7 +644,7 @@ theorem batchedLane_endpoint_mbox_bound {tx rx : BatchedLane} (pos : 0 < cap)
 
 /-- Capacity batching cannot credit-deadlock: if the sender has 0 credits and the
     receiver queue is empty, the full-batch `SessionAck` is guaranteed in flight. -/
-theorem batchedLane_no_credit_deadlock {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap)
+theorem batchedLane_no_credit_deadlock {cap : Nat} {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap)
     (hc : l.credits = 0) (hq : l.queue = []) : l.inFlightAcks = 1 := by
   have hle1 := (batchedLane_ack_mbox_bound pos hb).1
   obtain ⟨hsum, hlt⟩ := hb
@@ -771,7 +771,7 @@ def ChanState.Valid (s : ChanState) (cap : Nat) : Prop :=
   | .terminated =>
     s.items = 0 ∧ s.inFlightCreditMsgs = 0
 
-theorem chan_initial_valid (pos : 0 < cap) : (ChanState.initial cap).Valid cap := by
+theorem chan_initial_valid {cap : Nat} (pos : 0 < cap) : (ChanState.initial cap).Valid cap := by
   have hpos := (batch_credit_msgs_bound cap pos).1
   simp [ChanState.Valid, ChanState.initial, hpos]
 
@@ -785,84 +785,84 @@ theorem chan_initial_valid (pos : 0 < cap) : (ChanState.initial cap).Valid cap :
       delivers `BoundedAbort` (`abortSent := true`), and
     - `consumerAbort` strictly requires `abortSent = true` and `items = 0`. -/
 inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
-  | send (hph : s.phase = .open) (hc : 0 < s.credits) :
+  | send {s : ChanState} (hph : s.phase = .open) (hc : 0 < s.credits) :
       ChanStep cap s { s with items := s.items + 1, credits := s.credits - 1 }
-  | recvLocal (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 < creditBatch cap) :
+  | recvLocal {s : ChanState} (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 < creditBatch cap) :
       ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
-  | recvFlush (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 = creditBatch cap) :
+  | recvFlush {s : ChanState} (hph : s.phase = .open) (hi : 0 < s.items) (hb : s.consumerPending + 1 = creditBatch cap) :
       ChanStep cap s { s with
         items := s.items - 1
         consumerPending := 0
         inFlightCredits := s.inFlightCredits + creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
-  | deliverCredits (hph : s.phase = .open) (hm : 0 < s.inFlightCreditMsgs)
+  | deliverCredits {s : ChanState} (hph : s.phase = .open) (hm : 0 < s.inFlightCreditMsgs)
       (hc : creditBatch cap ≤ s.inFlightCredits) :
       ChanStep cap s { s with
         credits := s.credits + creditBatch cap
         inFlightCredits := s.inFlightCredits - creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs - 1 }
-  | sendEof (hph : s.phase = .open) (hc : 0 < s.credits) :
+  | sendEof {s : ChanState} (hph : s.phase = .open) (hc : 0 < s.credits) :
       ChanStep cap s { s with credits := s.credits - 1, phase := .closing true false }
-  | recvLocalClosing (hph : s.phase = .closing true false) (hi : 0 < s.items)
+  | recvLocalClosing {s : ChanState} (hph : s.phase = .closing true false) (hi : 0 < s.items)
       (hb : s.consumerPending + 1 < creditBatch cap) :
       ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
-  | recvFlushClosing (hph : s.phase = .closing true false) (hi : 0 < s.items)
+  | recvFlushClosing {s : ChanState} (hph : s.phase = .closing true false) (hi : 0 < s.items)
       (hb : s.consumerPending + 1 = creditBatch cap) :
       ChanStep cap s { s with
         items := s.items - 1
         consumerPending := 0
         inFlightCredits := s.inFlightCredits + creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
-  | discardCreditsClosing (hph : s.phase = .closing eof d) (hm : 0 < s.inFlightCreditMsgs)
+  | discardCreditsClosing {s : ChanState} {eof : Bool} {d : Bool} (hph : s.phase = .closing eof d) (hm : 0 < s.inFlightCreditMsgs)
       (hc : creditBatch cap ≤ s.inFlightCredits) :
       ChanStep cap s { s with
         inFlightCredits := s.inFlightCredits - creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs - 1 }
-  | recvEof (hph : s.phase = .closing true false) (hi : s.items = 0) :
+  | recvEof {s : ChanState} (hph : s.phase = .closing true false) (hi : s.items = 0) :
       ChanStep cap s { s with consumerPending := 0, phase := .closing true true }
-  | joinNormal (hph : s.phase = .closing true true) (hi : s.items = 0) :
+  | joinNormal {s : ChanState} (hph : s.phase = .closing true true) (hi : s.items = 0) :
       ChanStep cap s { s with inFlightCreditMsgs := 0, phase := .closedClean }
-  | consumerCrashOpen (hph : s.phase = .open) (reason : DownReason) :
+  | consumerCrashOpen {s : ChanState} (hph : s.phase = .open) (reason : DownReason) :
       ChanStep cap s { s with phase := .dead reason }
-  | consumerCrashClosing (hph : s.phase = .closing eof d) (reason : DownReason) :
+  | consumerCrashClosing {s : ChanState} {eof : Bool} {d : Bool} (hph : s.phase = .closing eof d) (reason : DownReason) :
       ChanStep cap s { s with phase := .dead reason }
-  | producerCrashOpen (hph : s.phase = .open) (reason : DownReason) :
+  | producerCrashOpen {s : ChanState} (hph : s.phase = .open) (reason : DownReason) :
       ChanStep cap s { s with phase := .ownerDead reason (decide (0 < s.credits)) }
-  | recvLocalOwnerDead (hph : s.phase = .ownerDead reason abortSent) (hi : 0 < s.items)
+  | recvLocalOwnerDead {s : ChanState} {reason : DownReason} {abortSent : Bool} (hph : s.phase = .ownerDead reason abortSent) (hi : 0 < s.items)
       (hb : s.consumerPending + 1 < creditBatch cap) :
       ChanStep cap s { s with items := s.items - 1, consumerPending := s.consumerPending + 1 }
-  | recvFlushOwnerDead (hph : s.phase = .ownerDead reason abortSent) (hi : 0 < s.items)
+  | recvFlushOwnerDead {s : ChanState} {reason : DownReason} {abortSent : Bool} (hph : s.phase = .ownerDead reason abortSent) (hi : 0 < s.items)
       (hb : s.consumerPending + 1 = creditBatch cap) :
       ChanStep cap s { s with
         items := s.items - 1
         consumerPending := 0
         inFlightCredits := s.inFlightCredits + creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs + 1 }
-  | deliverCreditOwnerDead (hph : s.phase = .ownerDead reason abortSent)
+  | deliverCreditOwnerDead {s : ChanState} {reason : DownReason} {abortSent : Bool} (hph : s.phase = .ownerDead reason abortSent)
       (hm : 0 < s.inFlightCreditMsgs) (hc : creditBatch cap ≤ s.inFlightCredits) :
       ChanStep cap s { s with
         credits := s.credits + creditBatch cap
         inFlightCredits := s.inFlightCredits - creditBatch cap
         inFlightCreditMsgs := s.inFlightCreditMsgs - 1
         phase := .ownerDead reason true }
-  | consumerAbort (hph : s.phase = .ownerDead reason true) (hi : s.items = 0) :
+  | consumerAbort {s : ChanState} {reason : DownReason} (hph : s.phase = .ownerDead reason true) (hi : s.items = 0) :
       ChanStep cap s { s with consumerPending := 0, inFlightCreditMsgs := 0, phase := .closedError reason }
-  | sendAfterCrash (hph : s.phase = .dead reason) :
+  | sendAfterCrash {s : ChanState} {reason : DownReason} (hph : s.phase = .dead reason) :
       ChanStep cap s s
-  | closeAfterCrash (hph : s.phase = .dead reason) :
+  | closeAfterCrash {s : ChanState} {reason : DownReason} (hph : s.phase = .dead reason) :
       ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .closedError reason }
-  | sendAfterClose (hcl : s.phase.isClosed) :
+  | sendAfterClose {s : ChanState} (hcl : s.phase.isClosed) :
       ChanStep cap s s
-  | closeAfterClose (hcl : s.phase.isClosed) :
+  | closeAfterClose {s : ChanState} (hcl : s.phase.isClosed) :
       ChanStep cap s s
-  | ownerExitClosed (hcl : s.phase.isClosed) :
+  | ownerExitClosed {s : ChanState} (hcl : s.phase.isClosed) :
       ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .terminated }
-  | ownerExitDead (hph : s.phase = .dead reason) :
+  | ownerExitDead {s : ChanState} {reason : DownReason} (hph : s.phase = .dead reason) :
       ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .terminated }
-  | ownerExitClosing (hph : s.phase = .closing true d) :
+  | ownerExitClosing {s : ChanState} {d : Bool} (hph : s.phase = .closing true d) :
       ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .terminated }
 
-theorem chan_preservation (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep cap s t) :
+theorem chan_preservation {cap : Nat} {s : ChanState} {t : ChanState} (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep cap s t) :
     t.Valid cap := by
   have hbnd := batch_credit_msgs_bound cap pos
   cases step with
@@ -1098,7 +1098,7 @@ theorem chan_preservation (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep ca
 
 /-- Post-crash `send` and `close` are always immediately enabled (non-blocking),
     and `close` reaches `closedError reason` with zero remaining credit messages. -/
-theorem chan_crash_close_nonblocking (hph : s.phase = .dead reason) :
+theorem chan_crash_close_nonblocking {cap : Nat} {s : ChanState} {reason : DownReason} (hph : s.phase = .dead reason) :
     (∃ t, ChanStep cap s t ∧ t.phase = .dead reason) ∧
     (∃ t, ChanStep cap s t ∧ t.phase = .closedError reason ∧ t.inFlightCreditMsgs = 0) :=
   ⟨⟨s, .sendAfterCrash hph, hph⟩, ⟨_, .closeAfterCrash hph, rfl, rfl⟩⟩
@@ -1109,19 +1109,19 @@ theorem chan_crash_close_nonblocking (hph : s.phase = .dead reason) :
     `SessionClosed closed` after both a clean close and an error close (the first
     close already reported the consumer's crash or early-exit reason). -/
 inductive ChanPostCloseOp (cap : Nat) : ChanState → ChanOp → ChanState → ChanOpResult → Prop where
-  | sendAfterCloseClean (hph : s.phase = .closedClean) :
+  | sendAfterCloseClean {s : ChanState} (hph : s.phase = .closedClean) :
       ChanPostCloseOp cap s .send s (.closed .closed)
-  | closeAfterCloseClean (hph : s.phase = .closedClean) :
+  | closeAfterCloseClean {s : ChanState} (hph : s.phase = .closedClean) :
       ChanPostCloseOp cap s .close s (.closed .closed)
-  | sendAfterCloseError (hph : s.phase = .closedError reason) :
+  | sendAfterCloseError {s : ChanState} {reason : DownReason} (hph : s.phase = .closedError reason) :
       ChanPostCloseOp cap s .send s (.closed .closed)
-  | closeAfterCloseError (hph : s.phase = .closedError reason) :
+  | closeAfterCloseError {s : ChanState} {reason : DownReason} (hph : s.phase = .closedError reason) :
       ChanPostCloseOp cap s .close s (.closed .closed)
 
 /-- Every post-close producer operation induces a valid `ChanStep`, leaves the
     channel state unchanged, needs no live coordinator, and returns `SessionClosed`
     with the phase's closure reason (`closed`). -/
-theorem chan_post_close_step (hop : ChanPostCloseOp cap s op t res) :
+theorem chan_post_close_step {cap : Nat} {s : ChanState} {op : ChanOp} {t : ChanState} {res : ChanOpResult} (hop : ChanPostCloseOp cap s op t res) :
     ChanStep cap s t ∧ t = s ∧ s.phase.ctrlAlive = false ∧
       ∃ r, s.phase.closedReason = some r ∧ res = .closed r := by
   cases hop with
@@ -1146,7 +1146,7 @@ theorem chan_post_close_step (hop : ChanPostCloseOp cap s op t res) :
     (`ctrlAlive = false`, whatever the producer's lifetime), and both `send` and
     `close` are immediately enabled without blocking, return `SessionClosed .closed`,
     and preserve `closedClean`, `items = 0`, `inFlightCreditMsgs = 0`, and validity. -/
-theorem chan_closed_clean_nonblocking (hv : s.Valid cap) (hph : s.phase = .closedClean) :
+theorem chan_closed_clean_nonblocking {cap : Nat} {s : ChanState} (hv : s.Valid cap) (hph : s.phase = .closedClean) :
     s.phase.ctrlAlive = false ∧
     (∃ t res, ChanPostCloseOp cap s .send t res ∧ ChanStep cap s t ∧
       res = .closed .closed ∧ t.phase = .closedClean ∧
@@ -1165,7 +1165,7 @@ theorem chan_closed_clean_nonblocking (hv : s.Valid cap) (hph : s.phase = .close
     both `send` and `close` are immediately enabled without blocking, return
     `SessionClosed .closed`, and preserve `closedError reason`,
     `inFlightCreditMsgs = 0`, and validity. -/
-theorem chan_closed_error_nonblocking (hv : s.Valid cap) (hph : s.phase = .closedError reason) :
+theorem chan_closed_error_nonblocking {cap : Nat} {s : ChanState} {reason : DownReason} (hv : s.Valid cap) (hph : s.phase = .closedError reason) :
     s.phase.ctrlAlive = false ∧
     (∃ t res, ChanPostCloseOp cap s .send t res ∧ ChanStep cap s t ∧
       res = .closed .closed ∧ t.phase = .closedError reason ∧
@@ -1183,7 +1183,7 @@ theorem chan_closed_error_nonblocking (hv : s.Valid cap) (hph : s.phase = .close
     or `closedError reason`), the coordinator has exited and every `send` or `close`
     operation is immediately enabled without blocking, returns `SessionClosed` with
     the phase's closure reason, and preserves `ChanState.Valid`. -/
-theorem chan_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.isClosed) (op : ChanOp) :
+theorem chan_after_close_nonblocking {cap : Nat} {s : ChanState} (hv : s.Valid cap) (hcl : s.phase.isClosed) (op : ChanOp) :
     ∃ t r, ChanPostCloseOp cap s op t (.closed r) ∧ ChanStep cap s t ∧
       s.phase.closedReason = some r ∧ s.phase.ctrlAlive = false ∧ t.phase = s.phase ∧ t.Valid cap := by
   match hph : s.phase with
@@ -1200,8 +1200,8 @@ theorem chan_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.isClosed)
 
 /-- Multi-step execution of a sequence of post-close `send`/`close` operations. -/
 inductive ChanPostCloseTrace (cap : Nat) : ChanState → List ChanOp → ChanState → List ChanOpResult → Prop where
-  | nil : ChanPostCloseTrace cap s [] s []
-  | cons (h : ChanPostCloseOp cap s op s' res) (hs : ChanPostCloseTrace cap s' ops t ress) :
+  | nil {s : ChanState} : ChanPostCloseTrace cap s [] s []
+  | cons {s : ChanState} {op : ChanOp} {s' : ChanState} {res : ChanOpResult} {ops : List ChanOp} {t : ChanState} {ress : List ChanOpResult} (h : ChanPostCloseOp cap s op s' res) (hs : ChanPostCloseTrace cap s' ops t ress) :
       ChanPostCloseTrace cap s (op :: ops) t (res :: ress)
 
 /-- Arbitrary repeated `send`/`close` sequences after a finished close (double-close,
@@ -1209,7 +1209,7 @@ inductive ChanPostCloseTrace (cap : Nat) : ChanState → List ChanOp → ChanSta
     complete without blocking, return `SessionClosed` with the phase's closure reason
     for every operation, preserve `ChanState.Valid`, and run with no live coordinator
     before, during, and after the sequence (`ctrlAlive = false`). -/
-theorem chan_repeated_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.isClosed)
+theorem chan_repeated_after_close_nonblocking {cap : Nat} {s : ChanState} (hv : s.Valid cap) (hcl : s.phase.isClosed)
     (ops : List ChanOp) :
     ∃ r t ress,
       s.phase.closedReason = some r ∧
@@ -1258,7 +1258,7 @@ theorem chan_repeated_after_close_nonblocking (hv : s.Valid cap) (hcl : s.phase.
     already gone), after consumer crash (`dead`), or after `BoundedEnd` has already been
     handed off (`closing true d`), the channel reaches `terminated` with zero leaked actors
     (the `dead` and `closing` coordinators exit on the owner's `DOWN` notice). -/
-theorem chan_owner_exit_terminates_closed {s : ChanState}
+theorem chan_owner_exit_terminates_closed {cap : Nat} {s : ChanState}
     (hph : s.phase.isClosed ∨ (∃ r, s.phase = .dead r) ∨ (∃ d, s.phase = .closing true d)) :
     ∃ t, ChanStep cap s t ∧ t.phase = .terminated ∧ t.phase.ctrlAlive = false ∧
       t.items = 0 ∧ t.inFlightCreditMsgs = 0 ∧ t.Valid cap := by
@@ -1297,7 +1297,7 @@ theorem chan_finished_channels_hold_no_coordinator (chans : List ChanState)
 /-- Every step that finishes a channel is `joinNormal` after `BoundedEnd`, `closeAfterCrash`
     after a consumer crash, or `consumerAbort` after a producer crash, and it leaves no live
     coordinator in the resulting state. -/
-theorem chan_finishing_step_releases_coordinator (step : ChanStep cap s t)
+theorem chan_finishing_step_releases_coordinator {cap : Nat} {s : ChanState} {t : ChanState} (step : ChanStep cap s t)
     (hopen : ¬ s.phase.isClosed) (hfin : t.phase.isClosed) :
     t.phase.ctrlAlive = false ∧
     (s.phase = .closing true true ∨ (∃ r, s.phase = .dead r) ∨ (∃ r, s.phase = .ownerDead r true)) := by
@@ -1328,25 +1328,25 @@ structure ChanStart where
     coordinator; ready is reported only for a watched consumer; and the producer may crash
     at any point, which the coordinator answers with `producerCrashOpen`. -/
 inductive ChanStartStep : ChanStart → ChanStart → Prop where
-  | spawnConsumer (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
+  | spawnConsumer {s : ChanStart} (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
       ChanStartStep s { s with consumerAlive := true, watched := true }
-  | spawnFails (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
+  | spawnFails {s : ChanStart} (hc : s.ctrlAlive = true) (hn : s.consumerAlive = false) :
       ChanStartStep s { s with ctrlAlive := false }
-  | reportReady (hc : s.ctrlAlive = true) (hw : s.watched = true) :
+  | reportReady {s : ChanStart} (hc : s.ctrlAlive = true) (hw : s.watched = true) :
       ChanStartStep s { s with ready := true }
-  | ownerCrash (ho : s.ownerAlive = true) :
+  | ownerCrash {s : ChanStart} (ho : s.ownerAlive = true) :
       ChanStartStep s { s with ownerAlive := false }
 
 /-- States reachable from a freshly spawned coordinator with a live producer. -/
 inductive ChanStartReachable : ChanStart → Prop where
   | init : ChanStartReachable ⟨true, false, false, false, true⟩
-  | step (hr : ChanStartReachable s) (hs : ChanStartStep s t) : ChanStartReachable t
+  | step {s : ChanStart} {t : ChanStart} (hr : ChanStartReachable s) (hs : ChanStartStep s t) : ChanStartReachable t
 
 /-- No orphan at start-up, whatever the producer does: a running consumer always has a live
     coordinator that monitors it (so a producer crash at any point is answered with
     `BoundedAbort`), a coordinator that exited (failed consumer spawn) leaves no consumer
     behind, and a ready report implies both actors are alive. -/
-theorem chan_start_no_orphan (hr : ChanStartReachable s) :
+theorem chan_start_no_orphan {s : ChanStart} (hr : ChanStartReachable s) :
     (s.consumerAlive = true → s.ctrlAlive = true ∧ s.watched = true) ∧
     (s.watched = true → s.consumerAlive = true) ∧
     (s.ctrlAlive = false → s.consumerAlive = false) ∧
@@ -1372,7 +1372,7 @@ theorem chan_start_no_orphan (hr : ChanStartReachable s) :
 /-- `bounded-chan-new` returns a handle only after the ready report, so every returned
     channel starts with a live coordinator monitoring a live consumer, and a start whose
     coordinator exited first (reported as an error) leaves no actor at all. -/
-theorem chan_start_ready_handle (hr : ChanStartReachable s) :
+theorem chan_start_ready_handle {s : ChanStart} (hr : ChanStartReachable s) :
     (s.ready = true → s.ctrlAlive = true ∧ s.consumerAlive = true ∧ s.watched = true) ∧
     (s.ctrlAlive = false → s.consumerAlive = false ∧ s.ready = false) := by
   obtain ⟨h1, _, h3, h4⟩ := chan_start_no_orphan hr
@@ -1390,7 +1390,7 @@ theorem chan_start_ready_handle (hr : ChanStartReachable s) :
     in an `.open`, `.closing`, or `.ownerDead` phase, the consumer mailbox
     (`items + optional BoundedPending`) has at least one free slot below `cap`,
     guaranteeing immediate `BoundedAbort` fits without overflowing `ALIEN_ACR_MAX_MBOX = cap`. -/
-theorem chan_abort_slot_when_credit_pos {s : ChanState} (hv : s.Valid cap) (hc : 0 < s.credits)
+theorem chan_abort_slot_when_credit_pos {cap : Nat} {s : ChanState} (hv : s.Valid cap) (hc : 0 < s.credits)
     (hph : s.phase = .open ∨ (∃ eof d, s.phase = .closing eof d) ∨ (∃ r a, s.phase = .ownerDead r a)) :
     s.items + (if 0 < s.consumerPending then 1 else 0) + 1 ≤ cap := by
   have hsum : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap := by
@@ -1425,7 +1425,7 @@ theorem chan_abort_slot_when_credit_pos {s : ChanState} (hv : s.Valid cap) (hc :
 /-- When the coordinator receives a `ChanCredit` batch in `.ownerDead` (with `abortSent = false`),
     `inFlightCredits ≥ creditBatch cap ≥ 1`, so sending `BoundedAbort` fits strictly within
     `cap` consumer mailbox slots for every `0 < cap` (including `cap = 1`). -/
-theorem chan_abort_slot_when_credit_delivered {s : ChanState} (pos : 0 < cap) (hv : s.Valid cap)
+theorem chan_abort_slot_when_credit_delivered {cap : Nat} {reason : DownReason} {s : ChanState} (pos : 0 < cap) (hv : s.Valid cap)
     (hph : s.phase = .ownerDead reason false) (hm : 0 < s.inFlightCreditMsgs) :
     s.items + (if 0 < s.consumerPending then 1 else 0) + 1 ≤ cap := by
   have hb := (batch_credit_msgs_bound cap pos).1
@@ -1445,7 +1445,7 @@ theorem chan_abort_slot_when_credit_delivered {s : ChanState} (pos : 0 < cap) (h
     (strictly decreasing `s.items`), or `items = 0 ∧ abortSent = false` and a `ChanCredit`
     message is guaranteed in flight so the coordinator delivers `BoundedAbort` (`abortSent := true`),
     or `items = 0 ∧ abortSent = true` and the consumer takes `consumerAbort` to `.closedError reason`. -/
-theorem chan_producer_crash_progress {s : ChanState} (pos : 0 < cap) (hv : s.Valid cap)
+theorem chan_producer_crash_progress {cap : Nat} {reason : DownReason} {abortSent : Bool} {s : ChanState} (pos : 0 < cap) (hv : s.Valid cap)
     (hph : s.phase = .ownerDead reason abortSent) :
     (0 < s.items ∧ ∃ t, ChanStep cap s t ∧ t.items < s.items) ∨
     (s.items = 0 ∧ abortSent = false ∧ ∃ t, ChanStep cap s t ∧ t.phase = .ownerDead reason true) ∨
@@ -1495,7 +1495,7 @@ theorem chan_producer_crash_progress {s : ChanState} (pos : 0 < cap) (hv : s.Val
 
 /-- Closing-phase progress: once the coordinator has atomically delivered `BoundedEnd`,
     the consumer drains any remaining items and reaches `recvEof` even if the producer exits. -/
-theorem chan_closing_progress {s : ChanState} (hv : s.Valid cap)
+theorem chan_closing_progress {cap : Nat} {s : ChanState} (hv : s.Valid cap)
     (hph : s.phase = .closing true false) :
     (0 < s.items ∧ ∃ t, ChanStep cap s t ∧ t.items < s.items) ∨
     (s.items = 0 ∧ ∃ t, ChanStep cap s t ∧ t.phase = .closing true true) := by
@@ -1530,37 +1530,37 @@ inductive CallState (α : Type) where
   | replied (value : α)
   | closed (down : DownReason)
 
-def CallState.Terminal : CallState α → Prop
+def CallState.Terminal {α : Type} : CallState α → Prop
   | .replied _ | .closed _ => True
   | _ => False
 
 /-- Publishing a reply requires the gate after monitor installation; the
     new state contains the unique pending reply, so no second publication
     can occur. The server may exit with or without publishing. -/
-inductive Publish : CallState α → CallState α → Prop where
-  | answer : Publish .waiting (.answerPending value)
+inductive Publish {α : Type} : CallState α → CallState α → Prop where
+  | answer {value : α} : Publish .waiting (.answerPending value)
 
-inductive ServerExit : CallState α → Nat → CallState α → Prop where
-  | early : ServerExit .unmonitored reason .alreadyDead
-  | unanswered : ServerExit .waiting reason (.downPending (.exited reason))
-  | answered : ServerExit (.answerPending value) reason (.answerThenDown value (.exited reason))
-  | joining : ServerExit (.joining value) reason (.joinDown value (.exited reason))
+inductive ServerExit {α : Type} : CallState α → Nat → CallState α → Prop where
+  | early {reason : Nat} : ServerExit .unmonitored reason .alreadyDead
+  | unanswered {reason : Nat} : ServerExit .waiting reason (.downPending (.exited reason))
+  | answered {value : α} {reason : Nat} : ServerExit (.answerPending value) reason (.answerThenDown value (.exited reason))
+  | joining {value : α} {reason : Nat} : ServerExit (.joining value) reason (.joinDown value (.exited reason))
 
-inductive CallerStep : CallState α → CallState α → Prop where
+inductive CallerStep {α : Type} : CallState α → CallState α → Prop where
   | monitorLive : CallerStep .unmonitored .waiting
   | monitorDead : CallerStep .alreadyDead (.downPending .noproc)
-  | readLiveAnswer : CallerStep (.answerPending value) (.joining value)
-  | readDeadAnswer : CallerStep (.answerThenDown value down) (.joinDown value down)
-  | flush : CallerStep (.joinDown value down) (.replied value)
-  | close : CallerStep (.downPending down) (.closed down)
+  | readLiveAnswer {value : α} : CallerStep (.answerPending value) (.joining value)
+  | readDeadAnswer {value : α} {down : DownReason} : CallerStep (.answerThenDown value down) (.joinDown value down)
+  | flush {value : α} {down : DownReason} : CallerStep (.joinDown value down) (.replied value)
+  | close {down : DownReason} : CallerStep (.downPending down) (.closed down)
 
-theorem CallerStep.deterministic (h : CallerStep s d) (h' : CallerStep s d') : d = d' := by
+theorem CallerStep.deterministic {α : Type} {s : CallState α} {d : CallState α} {d' : CallState α} (h : CallerStep s d) (h' : CallerStep s d') : d = d' := by
   cases h <;> cases h' <;> rfl
 
 /-- Until completion, a scheduled caller takes its enabled FIFO step.
     Fair scheduling and reliable monitor delivery are hypotheses about
     ACR, not consequences of this abstract transition system. -/
-theorem orphan_freedom (exited : ServerExit (α := α) before reason after)
+theorem orphan_freedom {α : Type} {before : CallState α} {reason : Nat} {after : CallState α} (exited : ServerExit (α := α) before reason after)
     (next : CallState α → CallState α)
     (scheduled : ∀ s, (∃ d, CallerStep s d) → CallerStep s (next s)) :
     (next after).Terminal ∨ (next (next after)).Terminal := by
@@ -1590,7 +1590,7 @@ theorem orphan_freedom (exited : ServerExit (α := α) before reason after)
 
 /-- A monitored crash/drop without a reply preserves the exact exit reason
     and closes on the first caller step. -/
-theorem unanswered_exit_closes (exit : ServerExit (α := α) .waiting reason queued)
+theorem unanswered_exit_closes {α : Type} {reason : Nat} {queued : CallState α} {finished : CallState α} (exit : ServerExit (α := α) .waiting reason queued)
     (receive : CallerStep queued finished) : finished = .closed (.exited reason) := by
   cases exit
   cases receive

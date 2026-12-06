@@ -88,12 +88,30 @@
         (t (bind (cp sz) (read-scalar s i n b)
              (if (and (fx> sz 0) (xml-char? cp)) (scan-name-tail s (fx+ i sz) n) i))))))
 
-  ;; Bounded byte search in s[i .. end), returning index of first target byte or -1 if absent.
-  (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
+  ;; Scalar tail search in a bounded slice, also used to locate a match in one packed word.
+  (def- find-byte-tail ((s str) (i i64) (end i64) (target i64)) -> i64
     (cond
       ((fx>= i end) -1)
       ((fx= (byte s i) target) i)
-      (t (find-byte-in s (fx+ i 1) end target))))
+      (t (find-byte-tail s (fx+ i 1) end target))))
+
+  ;; Search seven lanes at a time without crossing the attribute or value boundary.
+  (def- find-byte-words ((s str) (i i64) (end i64) (target i64) (lanes i64)) -> i64
+    (let ((next (fx+ i 7)))
+      (if (fx> next end) (find-byte-tail s i end target)
+        (let ((x (fxxor (bytes-u56-at s i) lanes)))
+          (if (fx= 0 (fxand (fxand (fx- x 282578800148737) (fxxor x -1)) 36170086419038336))
+            (find-byte-words s next end target lanes)
+            (find-byte-tail s i next target))))))
+
+  ;; Bounded byte search in s[i .. end), returning the first target byte or -1.
+  (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
+    (if (fx< (fx- end i) 7) (find-byte-tail s i end target)
+      (find-byte-words s i end target (fx* target 282578800148737))))
+
+  ;; Child markup commonly starts at the current cursor on compact worksheet XML.
+  (def- next-tag ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 60)) i (bytes-find-byte s i 60)))
 
   ;; Find the local-name start inside qualified name s[start .. end) (after any ':'), bounded to [start..end).
   (def- local-start ((s str) (start i64) (end i64)) -> i64
@@ -291,12 +309,13 @@
 
   ;; Match exact closing tag '</name>' starting at i (where s[i..i+2] == '</'), returning offset after '>'.
   (def- match-close-tag ((s str) (i i64) (n i64) (tstart i64) (tend i64)) -> (r/Result i64 str)
-    (let* ((cs (fx+ i 2)) (ce (scan-name s cs n)) (end (skip-ws s ce n)))
-      (if (and (fx= (fx- ce cs) (fx- tend tstart))
-               (slice-bytes-eq? s cs tstart (fx- ce cs))
-               (fx= (peek s end n) 62))
-        (r/Ok (fx+ end 1))
-        (r/Err "xlsx: mismatched or malformed XML closing tag"))))
+    (let* ((cs (fx+ i 2)) (k (fx- tend tstart)) (term (fx+ cs k)))
+      (if (and (fx> k 0) (fx< term n) (fx= (byte s term) 62) (slice-bytes-eq? s cs tstart k))
+        (r/Ok (fx+ term 1))
+        (let* ((ce (scan-name s cs n)) (end (skip-ws s ce n)))
+          (if (and (fx= (fx- ce cs) k) (slice-bytes-eq? s cs tstart k) (fx= (peek s end n) 62))
+            (r/Ok (fx+ end 1))
+            (r/Err "xlsx: mismatched or malformed XML closing tag"))))))
 
   ;; Compare two equal-length spans s[a..a+k) and s[b..b+k) byte by byte without allocating.
   (def- slice-bytes-eq? ((s str) (a i64) (b i64) (k i64)) -> bool
@@ -309,7 +328,7 @@
   (def- skip-elem-body ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64)) -> (r/Result i64 str)
     (if (fx> depth 64)
       (r/Err "xlsx: XML nesting exceeds max depth")
-      (let ((lt (bytes-find-byte s i 60)))
+      (let ((lt (next-tag s i n)))
         (cond
           ((fx< lt 0) (r/Err "xlsx: unclosed XML element"))
           ((fx= (peek s (fx+ lt 1) n) 47) (match-close-tag s lt n ts te))
@@ -338,7 +357,7 @@
 
   ;; Read plain/CDATA text inside a leaf element (<t>, <v>, <f>) until its matching close tag.
   (def- read-leaf-text-loop ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64) (parts (list str)) (tot i64)) -> (r/Result (pair str i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (if (fx< lt 0) (r/Err "xlsx: unclosed XML leaf element")
         (let ((chunk-res (if (fx= lt i) (r/Ok "") (decode-xml-slice s i lt nil (fx- cap tot)))))
           (match chunk-res
@@ -379,7 +398,7 @@
   ;; Scan children of an <r> rich-text run, collecting any <t> text and skipping <rPr>.
   (def- read-r-run ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64) (cap i64) (parts (list str)) (tot i64))
     -> (r/Result (tuple (list str) i64 i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <r> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -412,7 +431,7 @@
   ;; Read an <si> or <is> container, concatenating direct <t> and rich-text <r><t> while skipping <rPh>.
   (def- read-si-body ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64) (cap i64) (parts (list str)) (tot i64))
     -> (r/Result (pair str i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed string item element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -450,7 +469,7 @@
 
   ;; Stream all <si> entries inside <sst>, enforcing max-shared-strings and cumulative text limit.
   (def- read-sst-loop ((s str) (i i64) (n i64) (ts i64) (te i64) (max-ss i64) (cap i64) (cnt i64) (acc (list str))) -> (r/Result (pair (vec str) i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <sst> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -616,7 +635,7 @@
 
   ;; Fast-path scan of <v>...</v> returning raw slice [vs .. ve) when no entity/CDATA/comment is present.
   (def- read-v-fast ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)) -> (r/Result (tuple str i64 i64 i64 bool) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (if (and (fx>= lt i) (fx= (peek s (fx+ lt 1) n) 47))
         (if (fx< (find-byte-in s i lt 38) 0)
           (match (match-close-tag s lt n ts te)
@@ -810,7 +829,7 @@
   (def- read-cell-body ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)
                         (has-v bool) (v-raw bool) (v-str str) (vs i64) (ve i64)
                         (has-is bool) (is-txt str) (form (? str)) (f-sh bool) (f-si i64)) -> (r/Result CellBody str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <c> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -891,7 +910,7 @@
   ;; Parse one <row> element's <c> children and fold non-empty/formula cells into acc.
   (def- read-row-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (cur-row i64) (prev-col i64)
                         (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc)) -> (r/Result (pair SheetAcc i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <row> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -966,7 +985,7 @@
   ;; Stream all <row> elements inside <sheetData> until </sheetData>.
   (def- read-sheet-data ((s str) (i i64) (n i64) (ts i64) (te i64)
                          (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc)) -> (r/Result (pair SheetAcc i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <sheetData> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -1045,7 +1064,7 @@
   ;; Stream <mergeCell ref="..."/> children inside <mergeCells>, prepending in O(1) and enforcing a sheet-wide 65,536 cap.
   (def- read-merge-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (lim t/XlsxLimits) (cnt i64) (acc (list t/XlsxRange)))
     -> (r/Result (tuple (list t/XlsxRange) i64 i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <mergeCells> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)
@@ -1099,7 +1118,7 @@
                              (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits)
                              (acc SheetAcc) (merges-rev (list t/XlsxRange)) (merge-cnt i64))
     -> (r/Result (tuple SheetAcc (list t/XlsxRange) i64) str)
-    (let ((lt (bytes-find-byte s i 60)))
+    (let ((lt (next-tag s i n)))
       (cond
         ((fx< lt 0) (r/Err "xlsx: unclosed <worksheet> element"))
         ((fx= (peek s (fx+ lt 1) n) 47)

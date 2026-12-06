@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 199 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2820,23 +2820,31 @@ function xaBeWasmDataPass2(ins, pos, amap, mc, acc) {
   }
 }
 
-/** Split a forward byte list into (offset bytes) segments, skipping zero runs of 64+ bytes. */
-function xaBeWasmSegments(bs, pos, cur, curStart, zrun, acc) {
+/** Split zero-initialized memory into active segments without exceeding V8's 100,000-segment limit. */
+function xaBeWasmSegments(bs, pos) {
+  return xaBeWasmSegmentsLoop(bs, pos, null, 0n, 0n, 100000n, null);
+}
+
+/**
+ * Skip zero runs of 16+ bytes while reserving one segment for the remaining payload.
+ * Sixteen pays for the new offset/length header and avoids splitting common qword padding.
+ */
+function xaBeWasmSegmentsLoop(bs, pos, cur, curStart, zrun, remaining, acc) {
   if ((bs === null)) {
     return reverse(((cur === null) ? acc : cons([curStart, reverse(xaBeWasmDropN(cur, zrun))], acc)));
   } else if ((head(bs) === 0n)) {
     if ((cur === null)) {
-      return xaBeWasmSegments(tail(bs), al_wrap((pos + 1n)), null, curStart, 0n, acc);
-    } else if ((al_wrap((zrun + 1n)) >= 64n)) {
-      return xaBeWasmSegments(tail(bs), al_wrap((pos + 1n)), null, 0n, 0n, cons([curStart, reverse(xaBeWasmDropN(cur, zrun))], acc));
+      return xaBeWasmSegmentsLoop(tail(bs), al_wrap((pos + 1n)), null, curStart, 0n, remaining, acc);
+    } else if (((remaining > 1n) && (al_wrap((zrun + 1n)) >= 16n))) {
+      return xaBeWasmSegmentsLoop(tail(bs), al_wrap((pos + 1n)), null, 0n, 0n, al_wrap((remaining - 1n)), cons([curStart, reverse(xaBeWasmDropN(cur, zrun))], acc));
     } else {
-      return xaBeWasmSegments(tail(bs), al_wrap((pos + 1n)), cons(0n, cur), curStart, al_wrap((zrun + 1n)), acc);
+      return xaBeWasmSegmentsLoop(tail(bs), al_wrap((pos + 1n)), cons(0n, cur), curStart, al_wrap((zrun + 1n)), remaining, acc);
     }
   } else {
     if ((cur === null)) {
-      return xaBeWasmSegments(tail(bs), al_wrap((pos + 1n)), [head(bs)], pos, 0n, acc);
+      return xaBeWasmSegmentsLoop(tail(bs), al_wrap((pos + 1n)), [head(bs)], pos, 0n, remaining, acc);
     } else {
-      return xaBeWasmSegments(tail(bs), al_wrap((pos + 1n)), cons(head(bs), cur), curStart, 0n, acc);
+      return xaBeWasmSegmentsLoop(tail(bs), al_wrap((pos + 1n)), cons(head(bs), cur), curStart, 0n, remaining, acc);
     }
   }
 }
@@ -3129,6 +3137,11 @@ function xaBeWasmGenExports(exps, mc, acc) {
   }
 }
 
+/** Keep the public export table for runtime lookup; Wasm has no native backtrace to symbolize. */
+function xaBeWasmUserData(cmod) {
+  return xaNormInsts(xaBuildUserDataOpts(cmod, null, null));
+}
+
 /**
  * Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
  * library lifecycle state) that relocatable builds keep out of the static zero-libc table.
@@ -3262,7 +3275,7 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
   const thunkBase = al_wrap((tail(r5) + helpersN));
   const lbl2 = xaBeWasmRtLblMap(rtLblMap, mapKeys(rtLblMap), xaBeWasmLblMap(fnLblMap, mapKeys(fnLblMap), mapPut(new Map(), "xa_init_program", "xa_init_program")));
   const rtdata0 = xaNormInsts(xaBeWasmRtData(bcloRefs1));
-  const dlbls = xaBeWasmDataLbls(xaNormInsts(xaBuildUserData(cmod1)), xaBeWasmDataLbls(rtdata0, xaBeWasmDataLbls(xaBeWasmOwnData(), new Map())));
+  const dlbls = xaBeWasmDataLbls(xaBeWasmUserData(cmod1), xaBeWasmDataLbls(rtdata0, xaBeWasmDataLbls(xaBeWasmOwnData(), new Map())));
   const dlbls2 = (() => {
     const __th_1 = dlbls;
     const __th_2 = xaBeWasmMput("rt_wasm_scratch_cells", true, __th_1);
@@ -3292,7 +3305,7 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
       : (() => { throw new Error(("xa-be-wasm: " + (al_str(xaListLen(helpers)) + " host helper exports, but helpers-n reserves " + al_str(helpersN)))); })()
   );
   const cm3 = mc3.get("cmod");
-  const udata = xaNormInsts(xaBuildUserData(cm3));
+  const udata = xaBeWasmUserData(cm3);
   const rtdata = xaNormInsts(xaBeWasmRtData(bcloRefs1));
   const dataAll = xaAppendFast(rtdata, xaAppendFast(udata, xaBeWasmOwnData()));
   const base = xaBeWasmDataBase();
@@ -3310,7 +3323,7 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
   })();
   const p2 = xaBeWasmDataPass2(dataAll, base, amap, mc3, null);
   const mc4 = tail(p2);
-  const segs = xaBeWasmSegments(reverse(head(p2)), base, null, 0n, 0n, null);
+  const segs = xaBeWasmSegments(reverse(head(p2)), base);
   const thunks = xaBeWasmThunkRecs(mc4.get("thunk-ord"), mc4, null);
   const allRecs = xaAppendFast(
     reverse(head(cu)),
@@ -3389,6 +3402,199 @@ function xaBeWasmIotaFrom(base, n, acc) {
   } else {
     return xaBeWasmIotaFrom(al_wrap((base + 1n)), al_wrap((n - 1n)), cons(base, acc));
   }
+}
+
+/** AIR fixture for linear fallthrough, two arms to one block with different arguments, and compact loop dispatch. */
+function xaBeWasmCfgFixture() {
+  return [
+    sym("air-module"),
+    sym("wasmcfg"),
+    [
+      sym("func"),
+      sym("forward"),
+      [[sym("flag"), sym("b1")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("flag"), sym("b1")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+        [sym("br"), sym("flag"), [sym("join"), sym("x"), sym("y")], [sym("join"), sym("y"), sym("x")]]
+      ],
+      [
+        sym("block"),
+        sym("join"),
+        [[sym("a"), sym("i64")], [sym("b"), sym("i64")]],
+        [sym("jump"), [sym("exit"), sym("a"), sym("b")]]
+      ],
+      [
+        sym("block"),
+        sym("exit"),
+        [[sym("c"), sym("i64")], [sym("d"), sym("i64")]],
+        [sym("="), [sym("r"), sym("i64")], [sym("l.sub"), sym("c"), sym("d")]],
+        [sym("ret"), sym("r")]
+      ]
+    ],
+    [
+      sym("func"),
+      sym("dispatch"),
+      [[sym("n"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("div")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("n"), sym("i64")]],
+        [sym("="), [sym("negative"), sym("b1")], [sym("l.lt"), sym("n"), [sym("i"), 0n]]],
+        [sym("br"), sym("negative"), [sym("special"), sym("n")], [sym("prefix"), sym("n")]]
+      ],
+      [
+        sym("block"),
+        sym("prefix"),
+        [[sym("normal"), sym("i64")]],
+        [sym("jump"), [sym("head"), sym("normal"), [sym("i"), 7n], [sym("i"), 3n]]]
+      ],
+      [
+        sym("block"),
+        sym("special"),
+        [[sym("neg"), sym("i64")]],
+        [sym("jump"), [sym("head"), sym("neg"), [sym("i"), 9n], [sym("i"), 3n]]]
+      ],
+      [
+        sym("block"),
+        sym("head"),
+        [[sym("left"), sym("i64")], [sym("x"), sym("i64")], [sym("y"), sym("i64")]],
+        [sym("="), [sym("ready"), sym("b1")], [sym("l.le"), sym("left"), [sym("i"), 0n]]],
+        [
+          sym("br"),
+          sym("ready"),
+          [sym("exit"), sym("x"), sym("y")],
+          [sym("dec"), sym("left"), sym("x"), sym("y")]
+        ]
+      ],
+      [
+        sym("block"),
+        sym("dec"),
+        [[sym("remain"), sym("i64")], [sym("a"), sym("i64")], [sym("b"), sym("i64")]],
+        [
+          sym("switch"),
+          sym("remain"),
+          [[sym("i"), 1n], [sym("one"), sym("a"), sym("b")]],
+          [sym("default"), [sym("again"), sym("remain"), sym("a"), sym("b")]]
+        ]
+      ],
+      [
+        sym("block"),
+        sym("one"),
+        [[sym("u"), sym("i64")], [sym("v"), sym("i64")]],
+        [sym("jump"), [sym("exit"), sym("u"), sym("v")]]
+      ],
+      [
+        sym("block"),
+        sym("again"),
+        [[sym("k"), sym("i64")], [sym("p"), sym("i64")], [sym("q"), sym("i64")]],
+        [sym("="), [sym("less"), sym("i64")], [sym("l.sub"), sym("k"), [sym("i"), 1n]]],
+        [sym("jump"), [sym("head"), sym("less"), sym("q"), sym("p")]]
+      ],
+      [
+        sym("block"),
+        sym("exit"),
+        [[sym("c"), sym("i64")], [sym("d"), sym("i64")]],
+        [sym("="), [sym("r"), sym("i64")], [sym("l.sub"), sym("c"), sym("d")]],
+        [sym("ret"), sym("r")]
+      ]
+    ],
+    [
+      sym("func"),
+      sym("entry_loop"),
+      [[sym("n"), sym("i64")], [sym("s"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), [sym("effects"), sym("div")], [sym("caps")]],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("n"), sym("i64")], [sym("s"), sym("i64")]],
+        [sym("="), [sym("ready"), sym("b1")], [sym("l.le"), sym("n"), [sym("i"), 0n]]],
+        [sym("br"), sym("ready"), [sym("exit"), sym("s")], [sym("step"), sym("n"), sym("s")]]
+      ],
+      [
+        sym("block"),
+        sym("step"),
+        [[sym("k"), sym("i64")], [sym("a"), sym("i64")]],
+        [sym("="), [sym("less"), sym("i64")], [sym("l.sub"), sym("k"), [sym("i"), 1n]]],
+        [sym("="), [sym("sum"), sym("i64")], [sym("l.add"), sym("a"), sym("k")]],
+        [sym("jump"), [sym("entry"), sym("less"), sym("sum")]]
+      ],
+      [sym("block"), sym("exit"), [[sym("r"), sym("i64")]], [sym("ret"), sym("r")]]
+    ]
+  ];
+}
+
+/** Lower a verified nonallocating fixture and check how many structured labels and dispatch cases it needs. */
+function xaBeWasmOptFixtureFn(fn, typeI, expectLabels, expectDispatch) {
+  const mc = mapPut(new Map(), "nogc", new Map());
+  const fx_2 = xaBeWasmMkFx(fn, null, null, null, mc);
+  const r = xaBeWasmEmitBody(fn, fx_2, mc);
+  const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
+  const pp = xaObjWasmPpBody(reverse(head(r)), xaListLen(pv), reverse(fx_2.get("ltypes")), [126n], 0n);
+  if ((al_eq(fx_2.get("nlabels"), expectLabels) &&
+    al_equal(fx_2.get("dispatch-depths"), expectDispatch))) {
+    return [typeI, nth(2n, pp), xaObjWasmPpFix(nth(0n, pp), new Map(), nth(3n, pp), null)];
+  } else {
+    throw new Error(("wasm cfg fixture: incorrect label plan for " + xaAirFnName(fn)));
+  }
+}
+
+/** Check zero runs below and at the split threshold, plus direct execution of structured edges in the engine. */
+function xaBeWasmOptFixtureBytes() {
+  const parsed = xaAirParseMod(xaBeWasmCfgFixture());
+  const m = (al_truthy(xaAirErrP(parsed)) ? (() => { throw new Error(tail(parsed)); })() : tail(parsed));
+  const check = xaAirVerifyModOpts(m, true);
+  const fs = (
+    al_truthy(head(check))
+      ? xaAirModFuncs(m)
+      : (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, check), "")); })()
+  );
+  const short = cons(5n, xaBeWasmRepeat(0n, 15n, [9n]));
+  const data = [0n, 0n];
+  const long = xaAppendFast(short, xaBeWasmRepeat(0n, 16n, [7n]));
+  const bs = xaAppendFast(data, xaAppendFast(long, [0n, 0n, 0n]));
+  const segments = xaBeWasmSegments(bs, 4096n);
+  const limited = xaBeWasmSegmentsLoop(bs, 4096n, null, 0n, 0n, 1n, null);
+  if ((!(al_equal(segments, [[4098n, short], [4131n, [7n]]]) && al_equal(limited, [[4098n, long]])))) {
+    throw new Error("wasm zero-run fixture: unexpected segment offsets, bytes or count");
+  } else {
+    return xaObjWasmEmit(
+      [
+        cons(sym("types"), [[[127n, 126n, 126n], [126n]], [[126n], [126n]], [[126n, 126n], [126n]]]),
+        cons(
+          sym("funcs"),
+          [
+            xaBeWasmOptFixtureFn(nth(0n, fs), 0n, 0n, null),
+            xaBeWasmOptFixtureFn(nth(1n, fs), 1n, 5n, [0n, 2n]),
+            xaBeWasmOptFixtureFn(nth(2n, fs), 2n, 1n, null)
+          ]
+        ),
+        cons(sym("memory"), [1n, 1n]),
+        cons(sym("datas"), segments),
+        cons(sym("globals"), xaBeWasmGlobals(61440n, 0n, 0n)),
+        cons(
+          sym("exports"),
+          [["forward", 0n, 0n], ["dispatch", 0n, 1n], ["entry_loop", 0n, 2n], ["memory", 2n, 0n]]
+        )
+      ]
+    );
+  }
+}
+
+/** Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine. */
+/** @caps (!io !fs) */
+function xaBeWasmOptSelftestCli() {
+  const av = xaObjCliAfterDd(sysArgv());
+  xaObjWriteFile(head(av), xaBeWasmOptFixtureBytes());
+  return 0n;
 }
 
 /** Global declarations (indices match xa-be-wasm-g-*). */

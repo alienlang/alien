@@ -18,35 +18,54 @@
   ;; Parsed command and the validated INSERT/RETURNING source spans.
   (struct SqlCommand (stmt p/Stmt) (body str) (returning str))
 
+  ;; Replace bare ILIKE keyword tokens with LIKE (outside quotes/comments) when present.
+  (def- rewrite-ilike ((src str)) -> str
+    (if (and (fx< (string-find src "ilike" 0) 0) (fx< (string-find src "ILIKE" 0) 0)
+             (fx< (string-find src "Ilike" 0) 0))
+      src
+      (rewrite-ilike-loop src (lex/lex src) 0 0 nil)))
+
+  ;; Token loop of rewrite-ilike.
+  (def- rewrite-ilike-loop ((src str) (ts (vec lex/Tok)) (i i64) (pos i64) (acc (list str))) -> str
+    (let* ((tok (at ts i))
+           (kind (lex/tok-kind tok)))
+      (cond
+        ((fx= kind 8)
+         (bytes-concat (reverse (cons (sub src pos (len src)) acc))))
+        ((and (fx= kind 1) (equal (lex/tok-text tok) "ilike"))
+         (rewrite-ilike-loop src ts (fx+ i 1) (lex/tok-end tok)
+                             (cons "LIKE" (cons (sub src pos (lex/tok-pos tok)) acc))))
+        (t (rewrite-ilike-loop src ts (fx+ i 1) pos acc)))))
+
   ;; Bridge parser diagnostics into the storage error domain.
-  (def- parsed-command ((src str)) -> (res/Result SqlCommand str)
+  (def- parsed-command ((src0 str)) -> (res/Result SqlCommand str)
     (catch-return
-      (let ((ps (p/make-ps (lex/lex src) src 32)))
+      (let* ((src (rewrite-ilike src0))
+             (ps (p/make-ps (lex/lex src) src 32)))
         (bind (stmt n) (p/p-stmt ps 0)
           (cond
             ((p/is ps n "returning")
-             (match stmt
-               ((p/SInsert _ _ rows _ _)
-                (if (null rows) (res/Err "RETURNING requires INSERT VALUES")
-                  (let* ((body-end (lex/tok-pos (p/tk ps n)))
-                         (start (lex/tok-end (p/tk ps n)))
-                         (end (returning-end ps (fx+ n 1) t)))
-                    (if (fx< end 0) (res/Err "expected RETURNING column list or *")
-                      (res/Ok (make-sqlcommand stmt (sub src 0 body-end) (sub src start end)))))))
-               (_ (res/Err "RETURNING requires INSERT VALUES"))))
+             (let ((ok-stmt (match stmt
+                              ((p/SInsert _ _ rows _ _) (not (null rows)))
+                              ((p/SUpdate _ _ _ _ _ _) t)
+                              ((p/SDelete _ _ _ _) t)
+                              (_ nil))))
+               (if (not ok-stmt) (res/Err "RETURNING requires INSERT VALUES, UPDATE, or DELETE")
+                 (let* ((body-end (lex/tok-pos (p/tk ps n)))
+                        (start (lex/tok-end (p/tk ps n)))
+                        (end (returning-end ps (fx+ n 1) t)))
+                   (if (fx< end 0) (res/Err "expected RETURNING column list or *")
+                     (res/Ok (make-sqlcommand stmt (sub src 0 body-end) (sub src start end))))))))
             ((command-end-p ps n) (res/Ok (make-sqlcommand stmt src "")))
             (t (res/Err "expected exactly one SQL statement")))))))
 
-  ;; Accept only a column list (or a single star), with one optional terminator.
+  ;; Accept a RETURNING projection list up to the statement terminator, rejecting empty projections or trailing statements.
   (def- returning-end ((ps p/Ps) (i i64) (first bool)) -> i64
-    (let* ((tok (p/tk ps i)) (next (fx+ i 1)) (kind (lex/tok-kind tok)))
+    (let* ((tok (p/tk ps i)) (kind (lex/tok-kind tok)))
       (cond
-        ((and first (p/is ps i "*") (command-end-p ps next)) (lex/tok-end tok))
-        ((or (fx= kind 2) (and (fx= kind 1) (not (lex/reserved-p (lex/tok-text tok)))))
-         (cond ((p/is ps next ",") (returning-end ps (fx+ next 1) nil))
-               ((command-end-p ps next) (lex/tok-end tok))
-               (t -1)))
-        (t -1))))
+        ((or (fx= kind 8) (p/is ps i ";"))
+         (if (or first (not (command-end-p ps i))) -1 (lex/tok-end (p/tk ps (fx- i 1)))))
+        (t (returning-end ps (fx+ i 1) nil)))))
 
   ;; Recognize the end of one statement without accepting another command.
   (def- command-end-p ((ps p/Ps) (i i64)) -> bool
@@ -59,25 +78,28 @@
         ((res/Err e) (res/Err (dbt/DbErrSql e)))
         ((res/Ok cmd) (res/Ok cmd)))))
 
-  ;; Describe INSERT RETURNING by binding its projection without staging or executing a write.
+  ;; Describe INSERT/UPDATE/DELETE RETURNING by binding its projection without staging or executing a write.
   (def sql-returning-query ((src str)) -> (res/Result str dbt/DbErr)
     (match (sql-command src)
       ((res/Err e) (res/Err e))
       ((res/Ok cmd)
-       (match (sqlcommand-stmt cmd)
-         ((p/SInsert table _ _ _ _)
-          (if (equal (sqlcommand-returning cmd) "") (res/Ok "")
-            (match (sr/sql-quote-ident table)
-              ((res/Err e) (res/Err e))
-              ((res/Ok qname) (res/Ok (cat "SELECT " (sqlcommand-returning cmd) " FROM " qname " LIMIT 0"))))))
-         (_ (res/Ok ""))))))
+       (let ((table (match (sqlcommand-stmt cmd)
+                      ((p/SInsert t0 _ _ _ _) t0)
+                      ((p/SUpdate t0 _ _ _ _ _) t0)
+                      ((p/SDelete t0 _ _ _) t0)
+                      (_ ""))))
+         (if (or (equal table "") (equal (sqlcommand-returning cmd) "")) (res/Ok "")
+           (match (sr/sql-quote-ident table)
+             ((res/Err e) (res/Err e))
+             ((res/Ok qname) (res/Ok (cat "SELECT " (sqlcommand-returning cmd) " FROM " qname " LIMIT 0")))))))))
 
   ;; Reserve one internal table for index definitions, persisted via ordinary WAL operations.
   (def- catalog-name () -> str "__aliendb_sql_indexes")
 
-  ;; Hide SQL implementation metadata from projected tables and PostgreSQL catalogs.
+  ;; Hide SQL implementation metadata and ALTER TABLE shadow tables from projected tables and PostgreSQL catalogs.
   (def sql-hidden-table-p ((name str)) -> bool
-    (let ((low (string-downcase name))) (or (equal low (catalog-name)) (equal low "__aliendb_w7_catalog"))))
+    (let ((low (string-downcase name)))
+      (or (equal low (catalog-name)) (equal low "__aliendb_w7_catalog") (string-eq-at low 0 "__aliendb_alt_"))))
 
   ;; True when any row in rows is a SQL index targeting lowercased table name target-lc.
   (def- table-has-index-loop ((rows (list dbt/DbRow)) (target-lc str)) -> bool
@@ -335,7 +357,9 @@
                  (and (not boundary) (or desc (and top (equal word "desc"))))
                  (and (not boundary) (or explicit (and top (equal word "nulls"))))
                  (and (not (equal word ";")) (or limited (and top (equal word "limit")))) postgres
-                 (cons (cond (all "LIMIT -1") (offset "LIMIT -1 OFFSET") (t (sub src start end)))
+                 (cons (cond (all "LIMIT -1") (offset "LIMIT -1 OFFSET")
+                             ((and (fx= kind 1) (equal word "ilike")) "LIKE")
+                             (t (sub src start end)))
                        (cons prefix acc)))))))
 
   ;; Bind SELECT columns without materializing a result or evaluating a parameterized limit.
@@ -513,13 +537,20 @@
         ((and (fx= c 47) (fx= c2 42)) (w7-skip-lead s (w7-comment-end s (fx+ k 2) n) n))
         (t k))))
 
-  ;; True when identifier s[i, j) (preceded by non-space byte prev) needs W7 routing.
+  ;; True when the next identifier after offset j in s equals lowercase word w (allocation-free).
+  (def- w7-next-word-p ((s str) (j i64) (n i64) (w str)) -> bool
+    (let* ((k (w7-skip-ws s j n)) (e (if (and (fx< k n) (w7-ident-start-p (byte s k))) (w7-ident-end s (fx+ k 1) n) k)))
+      (and (fx> e k) (w7-ci-eq s k e w))))
+
+  ;; True when identifier s[i, j) (preceded by non-space byte prev) needs W7/W8 routing.
   (def- w7-trigger-word-p ((s str) (i i64) (j i64) (n i64) (prev i64)) -> bool
     (let ((nx (w7-skip-ws s j n)))
       (or (and (w7-ci-eq s i j "over") (fx< nx n) (fx= (byte s nx) 40))
           (and (w7-ci-eq s i j "select") (fx= prev 40))
           (w7-ci-eq s i j "exists") (w7-ci-prefix s i j "fts_") (w7-ci-prefix s i j "jsonb_")
-          (w7-ci-prefix s i j "json_") (w7-ci-eq s i j "isolation") (w7-ci-eq s i j "serializable"))))
+          (w7-ci-prefix s i j "json_") (w7-ci-eq s i j "isolation") (w7-ci-eq s i j "serializable")
+          (w7-ci-eq s i j "pg_notify") (w7-ci-eq s i j "ilike")
+          (and (w7-ci-eq s i j "distinct") (w7-next-word-p s j n "on")))))
 
   ;; Quote-aware byte scan for W7 operators (@ # ? :: -> <=>) and trigger identifiers.
   (def- w7-scan-route ((s str) (i i64) (n i64) (prev i64)) -> bool
@@ -537,13 +568,16 @@
            (let ((j (w7-ident-end s (fx+ i 1) n))) (or (w7-trigger-word-p s i j n prev) (w7-scan-route s j n 97))))
           (t (w7-scan-route s (fx+ i 1) n c))))))
 
-  ;; Cheap allocation-free classifier: true when sql may need the W7 engines (windows, subqueries, pgvector, FTS,
-  ;; JSONB, EXPLAIN, DDL, SET/SHOW/START or isolation syntax); false keeps every Cycle 2 fast path untouched.
+  ;; Cheap allocation-free classifier: true when sql may need the W7/W8 engines (windows, subqueries, pgvector, FTS,
+  ;; JSONB, EXPLAIN, DDL, LISTEN/UNLISTEN/NOTIFY, ALTER, DROP, SET/SHOW/START or isolation syntax); false keeps every
+  ;; Cycle 2 fast path untouched.
   (def sql-w7-route-p ((src str)) -> bool
     (let* ((n (len src)) (i (w7-skip-lead src 0 n)) (j (w7-ident-end src i n)))
       (or (and (fx> j i)
                (or (w7-ci-eq src i j "create") (w7-ci-eq src i j "explain") (w7-ci-eq src i j "start")
-                   (w7-ci-eq src i j "set") (w7-ci-eq src i j "show")))
+                   (w7-ci-eq src i j "set") (w7-ci-eq src i j "show") (w7-ci-eq src i j "listen")
+                   (w7-ci-eq src i j "unlisten") (w7-ci-eq src i j "notify") (w7-ci-eq src i j "alter")
+                   (w7-ci-eq src i j "drop")))
           (w7-scan-route src i n 0))))
 
   ;; Replace every occurrence of from (non-empty) in s with to.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1269,11 +1269,20 @@ func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
 		return alSym("neg")
 	} else if ((w > 1) && alTruthy(xaAirRtSProve(fs, xaAirRtSZero(), n, (0 - w)))) {
 		return alSym("range")
+	} else if (alTruthy(lo) && (w > 1) && alTruthy(xaAirRtSSmallTopP(fs, l, w))) {
+		return alSym("bounded")
 	} else if alTruthy(lo) {
 		return alSym("end")
 	} else {
 		return alSym("both")
 	}
+}
+
+// True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
+// guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+func xaAirRtSSmallTopP(fs any, l any, w any) any {
+	u := xaAirRtSBound(fs, alHead(l), xaAirRtSZero())
+	return ((!(u == nil)) && ((u + (alTail(l) + w)) <= 4611686018427387904))
 }
 
 // Keeps the facts of cands that still follow from fs.

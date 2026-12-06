@@ -1474,13 +1474,14 @@ func srvWorkerIdleExit(ss H2SrvState, w AlPid[H2WorkerMsg]) H2SrvState {
 // After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 // stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 // swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+// rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
+// stray message costs another clock read.
 // !caps: (!io !actors)
-func srvWorkerVerdict(coord AlPid[H2SrvCoordMsg], deadlineNs int64) bool {
-	rem := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
-	if (rem <= 0) {
+func srvWorkerVerdict(coord AlPid[H2SrvCoordMsg], deadlineNs int64, remMs int64) bool {
+	if (remMs <= 0) {
 		return nil
 	} else {
-		__xar_msg := alRecvTimeout(rem) // recv-match
+		__xar_msg := alRecvTimeout(remMs) // recv-match
 		if __xar_msg == nil {
 			return nil
 		} else {
@@ -1501,7 +1502,7 @@ func srvWorkerVerdict(coord AlPid[H2SrvCoordMsg], deadlineNs int64) bool {
 					return nil
 				}
 			}
-			return srvWorkerVerdict(coord, deadlineNs)
+			return srvWorkerVerdict(coord, deadlineNs, alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000)))
 		}
 	}
 }

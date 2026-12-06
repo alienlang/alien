@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 144 fns, 0 structs | 14 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -248,13 +248,48 @@ function xaAcrPValRetsP(rets: unknown): unknown {
 }
 
 /**
- * Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
- * a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
- * rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+ * Runtime capabilities required by hook triple hk under a module `--caps` allowlist: TCP/TCP6/UDP hooks
+ * perform socket I/O and require `net` in addition to the stub's declared `!io` / `!fs-ro` capabilities.
+ */
+// local
+function xaAcrPHookModCaps(hk: unknown): unknown {
+  const rt = nth(0n, hk);
+  const sc = nth(1n, hk);
+  if (al_equal(rt, "rt_acr_tcp_sendfile")) {
+    return ["io", "net", "fs-ro"];
+  } else if ((al_truthy(xaAcrPStartsWithP(rt, "rt_acr_tcp")) ||
+    al_truthy(xaAcrPStartsWithP(rt, "rt_acr_udp")))) {
+    return ["io", "net"];
+  } else if (pairp(sc)) {
+    return sc;
+  } else {
+    return [sc];
+  }
+}
+
+/** First capability in cs not permitted by `--caps` allowlist allowed, or nil when every capability holds. */
+// local
+function xaAcrPFirstMissingCap(cs: unknown, allowed: unknown): unknown {
+  if ((cs === null)) {
+    return null;
+  } else if ((xaCapAllowedP(head(cs), allowed) === null)) {
+    return head(cs);
+  } else {
+    return xaAcrPFirstMissingCap(tail(cs), allowed);
+  }
+}
+
+/**
+ * Fail closed unless a direct call/tailcall of hook hk passes the module `--caps` allowlist, passes exactly
+ * hk's arity of `val` operands and (for a call) binds at most one `val` (for a tailcall dsts-ok-p says the
+ * caller returns one `val`), so the rt_acr_* routine never bypasses `--caps`, reads an unset argument register,
+ * or returns into the wrong register class.
  */
 // local
 function xaAcrPCheckHookSite(hk: unknown, tgt: unknown, ops: unknown, dstsOkP: unknown, valtbl: unknown, fnName: unknown, opstr: unknown): unknown {
-  if ((!(xaListLen(ops) === nth(2n, hk)))) {
+  if (pairp(tail(tail(tail(hk))))) {
+    throw new Error(("Capability error in " + fnName + ": " + tgt + " requires capability " + nth(3n, hk)));
+  } else if ((!(xaListLen(ops) === nth(2n, hk)))) {
     throw new Error(("acr-pass: hook stub " + tgt + " called with " + al_str(xaListLen(ops)) + " argument(s) in " + fnName + " (" + opstr + "), expected " + al_str(nth(2n, hk))));
   } else if ((!(al_truthy(xaAcrPAllValOpsP(ops, valtbl))))) {
     throw new Error(("acr-pass: hook stub " + tgt + " called with a non-val argument in " + fnName + " (" + opstr + ")"));
@@ -388,7 +423,7 @@ function xaAcrPForbiddenSymP(nm: unknown): unknown {
   );
 }
 
-/** Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil. */
+/** Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil. */
 // local
 function xaAcrPRewriteActorRt(nm: unknown): unknown {
   if (al_equal(nm, "rt_b_self")) {
@@ -401,6 +436,8 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_recv";
   } else if (al_equal(nm, "rt_b_recv_timeout")) {
     return "rt_acr_recv_timeout";
+  } else if (al_equal(nm, "rt_b_recv_deadline")) {
+    return "rt_acr_recv_deadline";
   } else if (al_equal(nm, "rt_b_recv_mbox_raw")) {
     return "rt_acr_recv_mbox_raw";
   } else if (al_equal(nm, "rt_b_monitor")) {
@@ -475,6 +512,8 @@ function xaAcrPRewriteActorRt(nm: unknown): unknown {
     return "rt_acr_node_connect";
   } else if (al_equal(nm, "rt_b_shm_ring_call")) {
     return "rt_acr_io_shm_ring_call";
+  } else if (al_equal(nm, "rt_b_sys_time_ns")) {
+    return "rt_acr_sys_time_ns";
   } else {
     return null;
   }
@@ -939,11 +978,11 @@ function xaAcrPCheckHookStub(fn: unknown, hk: unknown): unknown {
 
 /**
  * Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
- * supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+ * supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once
  * xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
  */
 // local
-function xaAcrPFnNameSet(fns: unknown, acc: unknown): unknown {
+function xaAcrPFnNameSet(fns: unknown, modCaps: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
@@ -951,10 +990,12 @@ function xaAcrPFnNameSet(fns: unknown, acc: unknown): unknown {
     const nm = xaAirFnName(fn);
     const hk = xaAcrPHookInfo(nm);
     if ((hk === null)) {
-      return xaAcrPFnNameSet(tail(fns), xaSbPut(nm, true, acc));
+      return xaAcrPFnNameSet(tail(fns), modCaps, xaSbPut(nm, true, acc));
     } else {
       const _ok = xaAcrPCheckHookStub(fn, hk);
-      return xaAcrPFnNameSet(tail(fns), xaSbPut(nm, hk, acc));
+      const miss = ((modCaps === null) ? null : xaAcrPFirstMissingCap(xaAcrPHookModCaps(hk), tail(modCaps)));
+      const entry = ((miss === null) ? hk : [nth(0n, hk), nth(1n, hk), nth(2n, hk), miss]);
+      return xaAcrPFnNameSet(tail(fns), modCaps, xaSbPut(nm, entry, acc));
     }
   }
 }
@@ -1568,7 +1609,8 @@ export function xaAcrAuditAndRewriteMod(lmod: unknown, cmod0b: unknown, bcloRefs
   const _d2 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmquos(cmod0b)], "cmod-quotes"));
   const bcloNew = xaAcrPFilterBcloRefs(bcloRefs0, null);
   const fns0 = xaAirModFuncs(lmod);
-  const userFns = xaAcrPFnNameSet(fns0, new Map());
+  const modCaps = ((cmod0b === null) ? null : xaCmodCaps(cmod0b));
+  const userFns = xaAcrPFnNameSet(fns0, modCaps, new Map());
   const pollInst = xaAcrPMkPollInst();
   const pr = xaAcrPProcFnsPar(fns0, userFns, preemptP, pollInst);
   const fns1 = xaAirLFixEffectsOpts(nth(0n, pr), null);

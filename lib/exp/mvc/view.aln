@@ -1,0 +1,167 @@
+;;; Compile-time HTML DSL. Straight-line builder operations share a single flat let*.
+(module exp.mvc.view
+  (export defview deflayout mvc-html mvc__fold-html mvc__with-live-root)
+  (import exp.web.html :as html)
+
+  (def (mvc__fold-html a !e) ((items (list a)) (acc html/SafeHtmlBuilder)
+      (step (fn (a html/SafeHtmlBuilder) html/SafeHtmlBuilder !e))) -> html/SafeHtmlBuilder !e
+    (if (null items) acc (mvc__fold-html (cdr items) (funcall step (car items) acc) step)))
+
+  ;; A refused live root does not push a frame. Do not render its children or close its parent.
+  (def (mvc__with-live-root !e) ((b html/SafeHtmlBuilder)
+      (body (fn (html/SafeHtmlBuilder) html/SafeHtmlBuilder !e))) -> html/SafeHtmlBuilder !e
+    (let ((opened (html/html-sb-live-root-open b)))
+      (if (eq b opened) b (html/html-sb-close (funcall body opened)))))
+
+  (def- keyword-p (x)
+    (and (symbolp x) (string-eq-at (str x) 0 ":")))
+
+  (def- plain-keyword (x)
+    (let ((s (str x))) (sym (sub s 1 (len s)))))
+
+  (def- html-op (name)
+    (sym (cat "exp.web.html/html-sb-" name)))
+
+  (def- attr-step (tag key val)
+    (let* ((s (str key))
+           (suffix (if (or (string-eq-at s 0 "data-") (string-eq-at s 0 "aria-")) (sub s 5 (len s)) nil)))
+      (cond
+        ((and (eq tag 'meta) (not (or (eq key 'charset) (eq key 'name) (eq key 'content))))
+         (error (cat "mvc-html: disallowed meta attribute " s)))
+        ((and (eq tag 'link) (not (or (eq key 'rel) (eq key 'href))))
+         (error (cat "mvc-html: disallowed link attribute " s)))
+        ((not (null suffix))
+         (if (html/html-safe-suffix-p suffix)
+           (list (html-op (if (string-eq-at s 0 "data-") "data" "aria")) suffix val)
+           (error (cat "mvc-html: invalid attribute suffix " s))))
+        ((html/html-url-attr-p key) (list (html-op "attr-url") (list 'quote key) val))
+        ((html/html-bool-attr-p key) (list (html-op "bool") (list 'quote key) val))
+        ((eq key 'id) (list (html-op "attr-id") val))
+        ((and (eq tag 'label) (eq key 'for))
+         (list (html-op "attr") '(quote for) `(exp.web.html/html-sanitize-user-id ,val)))
+        ((html/html-attr-allowed-p key) (list (html-op "attr") (list 'quote key) val))
+        (t (error (cat "mvc-html: disallowed attribute " s))))))
+
+  (def- includes-p (key xs)
+    (and (pairp xs) (or (eq key (car xs)) (includes-p key (cdr xs)))))
+
+  (def- split-attrs (tag xs seen acc)
+    (if (or (null xs) (not (keyword-p (car xs)))) (cons (reverse acc) xs)
+      (let ((key (plain-keyword (car xs))))
+        (cond
+          ((or (null (cdr xs)) (keyword-p (nth 1 xs))) (error "mvc-html: unpaired attribute"))
+          ((includes-p key seen) (error "mvc-html: duplicate attribute"))
+          (t (split-attrs tag (cdr (cdr xs)) (cons key seen) (cons (attr-step tag key (nth 1 xs)) acc)))))))
+
+  (def- interactive-tag-p (tag)
+    (or (eq tag 'a) (eq tag 'button)))
+
+  (def- open-element (tag xs ancestors content)
+    (cond
+      ((not (html/html-tag-allowed-p tag)) (error (cat "mvc-html: disallowed tag " (str tag))))
+      ((or (includes-p 'title ancestors) (includes-p 'textarea ancestors)) (error "mvc-html: element in RCDATA"))
+      ((and (eq tag 'form) (includes-p 'form ancestors)) (error "mvc-html: nested form"))
+      ((and (interactive-tag-p tag) (or (includes-p 'a ancestors) (includes-p 'button ancestors)))
+       (error "mvc-html: nested interactive element"))
+      (t
+       (let* ((split (split-attrs tag xs nil nil)) (kids (cdr split))
+              (open (cons (list (html-op "open") (list 'quote tag)) (car split))))
+         (if (html/html-void-tag-p tag)
+           (if (null kids) (append open (list (list (html-op "end-open")))) (error "mvc-html: children on void tag"))
+           (append open (append (forms->steps kids (cons tag ancestors) content) (list (list (html-op "close"))))))))))
+
+  (def- arity (xs lo hi)
+    (let ((n (len xs)))
+      (if (or (< n lo) (> n hi)) (error "mvc-html: wrong number of operands") t)))
+
+  (def- non-text-p (ancestors)
+    (if (or (includes-p 'title ancestors) (includes-p 'textarea ancestors)) (error "mvc-html: non-text form in RCDATA") t))
+
+  (def- form->steps (x ancestors content)
+    (cond
+      ((keyword-p x) (error "mvc-html: unexpected bare keyword"))
+      ((not (and (pairp x) (keyword-p (car x)))) (list (list (html-op "text") x)))
+      (t
+       (let ((xs (cdr x)))
+         (case (car x)
+           (:frag (forms->steps xs ancestors content))
+           (:text (progn (arity xs 1 1) (list (list (html-op "text") (car xs)))))
+           (:int (progn (arity xs 1 1) (list (list (html-op "int") (car xs)))))
+           (:if
+            (progn (arity xs 2 3)
+              (list (list ':branch (car xs) (form->steps (nth 1 xs) ancestors content)
+                      (if (= (len xs) 3) (form->steps (nth 2 xs) ancestors content) nil)))))
+           (:when
+            (if (null xs) (error "mvc-html: missing condition")
+              (list (list ':branch (car xs) (forms->steps (cdr xs) ancestors content) nil))))
+           ((:let :let*)
+            (if (null xs) (error "mvc-html: missing bindings")
+              (list (list ':bind (plain-keyword (car x)) (car xs) (forms->steps (cdr xs) ancestors content)))))
+           (:for
+            (if (and (>= (len xs) 2) (pairp (car xs)) (= (len (car xs)) 2) (symbolp (car (car xs))))
+              (list (list ':loop (car xs) (nth 1 xs) (forms->steps (cdr (cdr xs)) ancestors content)))
+              (error "mvc-html: expected (:for (item Type) list body...)")))
+           (:doctype (progn (arity xs 0 0) (non-text-p ancestors) (list (list (html-op "doctype")))))
+           (:embed (progn (arity xs 1 1) (non-text-p ancestors) (list (list (html-op "embed") (car xs)))))
+           (:yield
+            (progn (arity xs 0 0) (non-text-p ancestors)
+              (if content (list (list (html-op "embed") content)) (error "mvc-html: yield outside a layout"))))
+           (:live-root
+            (progn (non-text-p ancestors)
+              (list (list ':live (forms->steps xs (cons 'div ancestors) content)))))
+           (:json-script
+            (progn (arity xs 2 2) (non-text-p ancestors)
+              (list (list (html-op "json-script") (car xs) (nth 1 xs)))))
+           (:bootstrap
+            (progn (arity xs 3 3) (non-text-p ancestors)
+              (list (list (html-op "bootstrap") (nth 1 xs) (list 'quote (car xs)) (nth 2 xs)))))
+           (else (open-element (plain-keyword (car x)) xs ancestors content)))))))
+
+  (def- forms->steps (xs ancestors content)
+    (if (null xs) nil (append (form->steps (car xs) ancestors content) (forms->steps (cdr xs) ancestors content))))
+
+  (def- b-name (seed path i)
+    (sym (cat (str seed) "-" path "-" (str i))))
+
+  (def- step-code (step prev seed path)
+    (case (car step)
+      (:branch `(if ,(nth 1 step) ,(emit-chain (nth 2 step) prev seed (cat path "t"))
+                   ,(emit-chain (nth 3 step) prev seed (cat path "f"))))
+      (:bind (list (nth 1 step) (nth 2 step) (emit-chain (nth 3 step) prev seed (cat path "b"))))
+      (:live
+       (let ((acc (b-name seed (cat path "r") 0)))
+         `(exp.mvc.view/mvc__with-live-root ,prev
+            (lambda ((,acc exp.web.html/SafeHtmlBuilder)) -> exp.web.html/SafeHtmlBuilder
+              ,(emit-chain (nth 1 step) acc seed (cat path "v"))))))
+      (:loop
+       (let ((acc (b-name seed (cat path "a") 0)))
+         `(exp.mvc.view/mvc__fold-html ,(nth 2 step) ,prev
+            (lambda (,(nth 1 step) (,acc exp.web.html/SafeHtmlBuilder)) -> exp.web.html/SafeHtmlBuilder
+              ,(emit-chain (nth 3 step) acc seed (cat path "l"))))))
+      (else (cons (car step) (cons prev (cdr step))))))
+
+  (def- chain-binds (steps prev seed path i rev)
+    (if (null steps) (cons (reverse rev) prev)
+      (let* ((name (b-name seed path i))
+             (code (step-code (car steps) prev seed (cat path "-" (str i)))))
+        (chain-binds (cdr steps) name seed path (+ i 1) (cons (list name code) rev)))))
+
+  (def- emit-chain (steps init seed path)
+    (if (null steps) init
+      (let ((out (chain-binds steps init seed path 1 nil)))
+        `(let* ,(car out) ,(cdr out)))))
+
+  (def- document (body seed content)
+    `(exp.web.html/html-sb-finish
+       ,(emit-chain (forms->steps body nil content) '(exp.web.html/html-builder-new) seed "")))
+
+  (defmacro mvc-html (&rest body)
+    (document body `builder# nil))
+
+  (defmacro defview (name params &rest body)
+    `(def ,name ,params -> exp.web.html/SafeHtml ,(document body `builder# nil)))
+
+  (defmacro deflayout (name params &rest body)
+    (let ((content `content#))
+      `(def ,name (,@params (,content exp.web.html/SafeHtml)) -> exp.web.html/SafeHtml
+         ,(document body `builder# content)))))

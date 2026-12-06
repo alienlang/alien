@@ -195,6 +195,35 @@
     (if (= (at r 0) 0) (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout))
       (result "external reference peer compilation" r nil))))
 
+;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
+(def- multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file app))
+         (watch (cat dir "/multi.aln"))
+         (wdir (cat dir "/web_fanout"))
+         (aout (cat dir "/android_hot.ambc"))
+         (_ (write-file watch src))
+         (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--web-dir" wdir "--android-out" aout "--once")))
+         (ready (proc-read-line p)))
+    (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+      (progn (proc-wait p) (check nil "multi-target dev startup"))
+      (progn
+        (write-file watch (s/replace-all src "Increment" "Multi-target live"))
+        (let* ((ack (proc-read-line p))
+               (rc (proc-wait p))
+               (w-ambc (if (sh/file-p (cat wdir "/hot.ambc")) (read-file (cat wdir "/hot.ambc")) ""))
+               (w-frm (if (sh/file-p (cat wdir "/hot.frame")) (read-file (cat wdir "/hot.frame")) ""))
+               (w-rev (if (sh/file-p (cat wdir "/rev.json")) (read-file (cat wdir "/rev.json")) ""))
+               (a-ambc (if (sh/file-p aout) (read-file aout) ""))
+               (rev-hdr (and (>= (len w-frm) 4)
+                             (= (byte w-frm 0) 1) (= (byte w-frm 1) 0)
+                             (= (byte w-frm 2) 0) (= (byte w-frm 3) 0)
+                             (equal (sub w-frm 4 (len w-frm)) w-ambc))))
+          (check (and (= rc 0) (stringp ack) (s/contains ack "targets=native+web+android")
+                      (> (len w-ambc) 80) (equal w-ambc a-ambc) rev-hdr
+                      (s/contains w-rev "\"protocol\":\"alien-dev-v1\"")
+                      (s/contains w-rev "\"rev\":1"))
+                 "multi-target dev fanout delivers byte-identical AMBC to native + Web + Android on 1 save"))))))
+
 ;; Verify the quick subcommand executes the actual smoke and differential replay.
 (def- smoke ((cli str) (out str)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list cli "test" "--quick" "--out" out) "")))
@@ -222,5 +251,6 @@
                   (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
                        (+ (reload-app cli app out timeout) (failed-host cli app timeout)
                           (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
+                          (multitarget-fanout cli app out timeout)
                           (smoke cli (cat out "/smoke"))))))
              (if (= (+ b c k d) 0) 0 1))))))))

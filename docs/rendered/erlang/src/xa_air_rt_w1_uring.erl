@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 37 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1u_data/0, xa_air_rt_w1u_lock_routine/0, xa_air_rt_w1u_unlock_routine/0, xa_air_rt_w1u_slot_addr_routine/0, xa_air_rt_w1u_fd_mmap_ro_routine/0, xa_air_rt_w1u_handle_decode_routine/0, xa_air_rt_w1u_fd_munmap_routine/0, xa_air_rt_w1u_fd_mmap_len_routine/0, xa_air_rt_w1u_check_range_routine/0, xa_air_rt_w1u_acquire_reader_routine/0, xa_air_rt_w1u_release_reader_routine/0, xa_air_rt_w1u_fd_mmap_read_u8_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f64_vec_routine/0, xa_air_rt_w1u_mmap_read_vec4_routine/0, xa_air_rt_w1u_fd_mmap_read_i32_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f32_vec_routine/0, xa_air_rt_w1u_uring_probe_routine/0, xa_air_rt_w1u_pwrite_fallback_routine/0, xa_air_rt_w1u_pread_fallback_routine/0, xa_air_rt_w1u_uring_submit_routine/0, xa_air_rt_w1u_check_vec_routine/0, xa_air_rt_w1u_pwrite_impl_routine/0, xa_air_rt_w1u_uring_batch_pwrite_routine/0, xa_air_rt_w1u_pread_impl_routine/0, xa_air_rt_w1u_uring_batch_pread_u8_routine/0, xa_air_rt_w1u_uring_lock_routine/0, xa_air_rt_w1u_uring_unlock_routine/0, xa_air_rt_w1u_uring_slot_addr_routine/0, xa_air_rt_w1u_uring_open_routine/0, xa_air_rt_w1u_uring_close_routine/0, xa_air_rt_w1u_ring_exec_mapped_routine/0, xa_air_rt_w1u_ring_acquire_exec_routine/0, xa_air_rt_w1u_uring_ring_pwrite_sync_routine/0, xa_air_rt_w1u_uring_ring_pread_u8_routine/0, xa_air_rt_w1u_routines/0]).
+-export([xa_air_rt_w1u_data/0, xa_air_rt_w1u_lock_routine/0, xa_air_rt_w1u_unlock_routine/0, xa_air_rt_w1u_slot_addr_routine/0, xa_air_rt_w1u_fd_mmap_ro_routine/0, xa_air_rt_w1u_handle_decode_routine/0, xa_air_rt_w1u_fd_munmap_routine/0, xa_air_rt_w1u_fd_mmap_len_routine/0, xa_air_rt_w1u_check_range_routine/0, xa_air_rt_w1u_acquire_reader_routine/0, xa_air_rt_w1u_release_reader_routine/0, xa_air_rt_w1u_fd_mmap_read_u8_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_routine/0, xa_air_rt_w1u_fd_mmap_read_i64_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f64_vec_routine/0, xa_air_rt_w1u_mmap_read_vec4_routine/0, xa_air_rt_w1u_fd_mmap_read_i32_vec_routine/0, xa_air_rt_w1u_fd_mmap_read_f32_vec_routine/0, xa_air_rt_w1u_uring_probe_routine/0, xa_air_rt_w1u_pwrite_fallback_routine/0, xa_air_rt_w1u_pread_fallback_routine/0, xa_air_rt_w1u_ring_setup_routine/0, xa_air_rt_w1u_ring_unmap_routine/0, xa_air_rt_w1u_uring_submit_routine/0, xa_air_rt_w1u_check_vec_routine/0, xa_air_rt_w1u_pwrite_impl_routine/0, xa_air_rt_w1u_uring_batch_pwrite_routine/0, xa_air_rt_w1u_pread_impl_routine/0, xa_air_rt_w1u_uring_batch_pread_u8_routine/0, xa_air_rt_w1u_uring_lock_routine/0, xa_air_rt_w1u_uring_unlock_routine/0, xa_air_rt_w1u_uring_slot_addr_routine/0, xa_air_rt_w1u_uring_open_routine/0, xa_air_rt_w1u_uring_close_routine/0, xa_air_rt_w1u_ring_reap_routine/0, xa_air_rt_w1u_ring_chunk_routine/0, xa_air_rt_w1u_ring_exec_mapped_routine/0, xa_air_rt_w1u_ring_acquire_exec_routine/0, xa_air_rt_w1u_uring_ring_pwrite_sync_routine/0, xa_air_rt_w1u_uring_ring_pread_u8_routine/0, xa_air_rt_w1u_routines/0]).
 
 %% Returns static data forms for uring/mmap error strings.
 %% The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
@@ -896,8 +896,136 @@ xa_air_rt_w1u_pread_fallback_routine() ->
         ]
     ].
 
-%% Internal: real Linux io_uring SQE/CQE batch submission (IORING_OP_WRITE=23 / IORING_OP_READ=22 + FSYNC),
-%% with transparent fallback to pwrite64/pread64 if io_uring_setup fails or any CQE is short.
+%% Internal: io_uring_setup(entries) plus its SQ ring, CQ ring and SQE array mappings. Returns the ring fd and fills the
+%% 12-word info block at info, or a negative errno with nothing left open or mapped. info: [0]sqes [8]sq_entries
+%% [16]sq_ring [24]sq tail|mask<<32 [32]sq array|cq head<<32 [40]cq_ring [48]cq tail|mask<<32 [56]cqes|sq head<<32
+%% (ring offsets) [64]sq_ring size [72]cq_ring size [80]sqes size [88]single-mmap flag.
+xa_air_rt_w1u_ring_setup_routine() ->
+    [
+        routine,
+        "rt_w1u_ring_setup",
+        [[entries, i64], [info, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [[params, ptr, [alloca, 120]]],
+            [memset, params, [trunc, i8, 0], 120],
+            [
+                'let',
+                [[ring_fd, i64, [sys, io_uring_setup, entries, ['ptr->i64', params]]]],
+                ['if', ['<', ring_fd, 0], [ret, ring_fd]],
+                [
+                    'let*',
+                    [
+                        [sq_ent, i64, [zext, i64, [load, i32, params, 0]]],
+                        [cq_ent, i64, [zext, i64, [load, i32, params, 4]]],
+                        [smm, i64, ['and', [zext, i64, [load, i32, params, 20]], 1]],
+                        [sq_arr, i64, [zext, i64, [load, i32, params, 64]]],
+                        [cq_cqes, i64, [zext, i64, [load, i32, params, 100]]],
+                        [ssz0, i64, ['+', sq_arr, [shl, sq_ent, 2]]],
+                        [csz, i64, ['+', cq_cqes, [shl, cq_ent, 4]]],
+                        [ssz, i64, ['if', ['and', ['!=', smm, 0], ['>', csz, ssz0]], csz, ssz0]],
+                        [esz, i64, [shl, sq_ent, 6]],
+                        [
+                            sp,
+                            i64,
+                            [
+                                'if',
+                                ['or', ['==', sq_ent, 0], ['u<', cq_ent, sq_ent]],
+                                -22,
+                                [sys, mmap, 0, ssz, 3, 32769, ring_fd, 0]
+                            ]
+                        ],
+                        [
+                            cp,
+                            i64,
+                            [
+                                'if',
+                                ['<', sp, 0],
+                                sp,
+                                ['if', ['!=', smm, 0], sp, [sys, mmap, 0, csz, 3, 32769, ring_fd, 134217728]]
+                            ]
+                        ],
+                        [ep, i64, ['if', ['<', cp, 0], cp, [sys, mmap, 0, esz, 3, 32769, ring_fd, 268435456]]]
+                    ],
+                    [
+                        'if',
+                        ['<', ep, 0],
+                        [
+                            progn,
+                            ['if', ['and', ['>=', cp, 0], ['==', smm, 0]], ['sys-void', munmap, cp, csz]],
+                            ['if', ['>=', sp, 0], ['sys-void', munmap, sp, ssz]],
+                            ['sys-void', close, ring_fd],
+                            [ret, ep]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[o, ptr, ['i64->ptr', info]]],
+                        [store, i64, o, 0, ep],
+                        [store, i64, o, 8, sq_ent],
+                        [store, i64, o, 16, sp],
+                        [
+                            store,
+                            i64,
+                            o,
+                            24,
+                            ['or', [zext, i64, [load, i32, params, 44]], [shl, [zext, i64, [load, i32, params, 48]], 32]]
+                        ],
+                        [store, i64, o, 32, ['or', sq_arr, [shl, [zext, i64, [load, i32, params, 80]], 32]]],
+                        [store, i64, o, 40, cp],
+                        [
+                            store,
+                            i64,
+                            o,
+                            48,
+                            ['or', [zext, i64, [load, i32, params, 84]], [shl, [zext, i64, [load, i32, params, 88]], 32]]
+                        ],
+                        [store, i64, o, 56, ['or', cq_cqes, [shl, [zext, i64, [load, i32, params, 40]], 32]]],
+                        [store, i64, o, 64, ssz],
+                        [store, i64, o, 72, csz],
+                        [store, i64, o, 80, esz],
+                        [store, i64, o, 88, smm],
+                        [ret, ring_fd]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Internal: unmap a ring that rt_w1u_ring_setup mapped (info as it filled it) and close its fd.
+xa_air_rt_w1u_ring_unmap_routine() ->
+    [
+        routine,
+        "rt_w1u_ring_unmap",
+        [[ring_fd, i64], [info, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            'let*',
+            [
+                [o, ptr, ['i64->ptr', info]],
+                [ep, i64, [load, i64, o, 0]],
+                [sp, i64, [load, i64, o, 16]],
+                [cp, i64, [load, i64, o, 40]]
+            ],
+            ['if', ['>', ep, 0], ['sys-void', munmap, ep, [load, i64, o, 80]]],
+            [
+                'if',
+                ['and', ['==', [load, i64, o, 88], 0], ['>', cp, 0]],
+                ['sys-void', munmap, cp, [load, i64, o, 72]]
+            ],
+            ['if', ['>', sp, 0], ['sys-void', munmap, sp, [load, i64, o, 64]]],
+            ['if', ['>=', ring_fd, 0], ['sys-void', close, ring_fd]]
+        ]
+    ].
+
+%% Internal: one-shot io_uring batch (IORING_OP_WRITE=23 / IORING_OP_READ=22, then fdatasync when asked) on a ring set
+%% up for this call alone, falling back to pwrite64/pread64 when io_uring is unavailable. rt_w1u_ring_exec_mapped
+%% reaps every SQE the kernel consumed before the ring is unmapped, so no I/O on the caller's buffers outlives the call.
 xa_air_rt_w1u_uring_submit_routine() ->
     [
         routine,
@@ -916,225 +1044,30 @@ xa_air_rt_w1u_uring_submit_routine() ->
         [attrs, noguard],
         ['if', ['u>', fd, 2147483647], [ret, -9]],
         [
-            'let',
-            [[params, ptr, [alloca, 120]]],
-            [memset, params, [trunc, i8, 0], 120],
+            'let*',
             [
-                'let*',
+                [info, ptr, [alloca, 96]],
+                [ring_fd, i64, [call, "rt_w1u_ring_setup", ['if', ['<', n, 8], 8, n], ['ptr->i64', info]]],
                 [
-                    [req_q, i64, ['if', ['<', n, 8], 8, n]],
-                    [ring_fd, i64, [sys, io_uring_setup, req_q, ['ptr->i64', params]]]
-                ],
-                [
-                    'if',
-                    ['<', ring_fd, 0],
+                    rc,
+                    i64,
                     [
-                        ret,
-                        [
-                            'if',
-                            ['!=', is_write, 0],
-                            [call, "rt_w1u_pwrite_fallback", fd, n, bufs_arr, offs_arr, lens_arr, do_sync],
-                            [call, "rt_w1u_pread_fallback", fd, n, bufs_arr, lens_arr, offs_arr]
-                        ]
-                    ]
-                ],
-                [
-                    'let*',
-                    [
-                        [sq_ent, i64, [zext, i64, [load, i32, params, 0]]],
-                        [cq_ent, i64, [zext, i64, [load, i32, params, 4]]],
-                        [feats, i64, [zext, i64, [load, i32, params, 20]]],
-                        [sq_off_tail, i64, [zext, i64, [load, i32, params, 44]]],
-                        [sq_off_mask, i64, [zext, i64, [load, i32, params, 48]]],
-                        [sq_off_arr, i64, [zext, i64, [load, i32, params, 64]]],
-                        [cq_off_head, i64, [zext, i64, [load, i32, params, 80]]],
-                        [cq_off_tail, i64, [zext, i64, [load, i32, params, 84]]],
-                        [cq_off_mask, i64, [zext, i64, [load, i32, params, 88]]],
-                        [cq_off_cqes, i64, [zext, i64, [load, i32, params, 100]]],
-                        [sring_sz, i64, ['+', sq_off_arr, [shl, sq_ent, 2]]],
-                        [cring_sz, i64, ['+', cq_off_cqes, [shl, cq_ent, 4]]],
-                        [single_mm, i64, ['and', feats, 1]],
-                        [
-                            map_s_sz,
-                            i64,
-                            ['if', ['and', ['!=', single_mm, 0], ['>', cring_sz, sring_sz]], cring_sz, sring_sz]
-                        ],
-                        [sq_ptr, i64, [sys, mmap, 0, map_s_sz, 3, 32769, ring_fd, 0]],
-                        [
-                            cq_ptr,
-                            i64,
-                            [
-                                'if',
-                                ['<', sq_ptr, 0],
-                                -1,
-                                ['if', ['!=', single_mm, 0], sq_ptr, [sys, mmap, 0, cring_sz, 3, 32769, ring_fd, 134217728]]
-                            ]
-                        ],
-                        [sqes_sz, i64, [shl, sq_ent, 6]],
-                        [sqes_ptr, i64, ['if', ['<', cq_ptr, 0], -1, [sys, mmap, 0, sqes_sz, 3, 32769, ring_fd, 268435456]]]
-                    ],
-                    [
-                        'if',
-                        ['or', ['<', sq_ptr, 0], ['<', cq_ptr, 0], ['<', sqes_ptr, 0]],
-                        [
-                            progn,
-                            ['if', ['>=', sqes_ptr, 0], ['sys-void', munmap, sqes_ptr, sqes_sz]],
-                            ['if', ['and', ['>=', cq_ptr, 0], ['==', single_mm, 0]], ['sys-void', munmap, cq_ptr, cring_sz]],
-                            ['if', ['>=', sq_ptr, 0], ['sys-void', munmap, sq_ptr, map_s_sz]],
-                            ['sys-void', close, ring_fd],
-                            [
-                                ret,
-                                [
-                                    'if',
-                                    ['!=', is_write, 0],
-                                    [call, "rt_w1u_pwrite_fallback", fd, n, bufs_arr, offs_arr, lens_arr, do_sync],
-                                    [call, "rt_w1u_pread_fallback", fd, n, bufs_arr, lens_arr, offs_arr]
-                                ]
-                            ]
-                        ]
-                    ],
-                    [
-                        'let*',
-                        [
-                            [sq_mask, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', sq_ptr, sq_off_mask]], 0]]],
-                            [sq_tail, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', sq_ptr, sq_off_tail]], 0]]],
-                            [op_code, i64, ['if', ['!=', is_write, 0], 23, 22]],
-                            [i, i64, 0]
-                        ],
-                        [
-                            while,
-                            ['<', i, n],
-                            [
-                                'let*',
-                                [
-                                    [idx, i64, ['and', ['+', sq_tail, i], sq_mask]],
-                                    [sqe, ptr, ['i64->ptr', ['+', sqes_ptr, [shl, idx, 6]]]],
-                                    [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', i, 8]]], 0]],
-                                    [slen, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', i, 8]]], 0]],
-                                    [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', i, 8]]], 0]]
-                                ],
-                                [memset, sqe, [trunc, i8, 0], 64],
-                                [store, i8, sqe, 0, [trunc, i8, op_code]],
-                                [store, i32, sqe, 4, [trunc, i32, fd]],
-                                [store, i64, sqe, 8, foff],
-                                [store, i64, sqe, 16, buf],
-                                [store, i32, sqe, 24, [trunc, i32, slen]],
-                                [store, i64, sqe, 32, i],
-                                [store, i32, ['i64->ptr', ['+', sq_ptr, ['+', sq_off_arr, [shl, idx, 2]]]], 0, [trunc, i32, idx]]
-                            ],
-                            ['set!', i, ['+', i, 1]]
-                        ],
-                        ['store-rel', i32, ['i64->ptr', ['+', sq_ptr, sq_off_tail]], 0, [trunc, i32, ['+', sq_tail, n]]],
-                        [
-                            'let*',
-                            [[erc, i64, -4], [got, i64, 0], [total, i64, 0], [err_rc, i64, 0]],
-                            [
-                                while,
-                                ['<', got, n],
-                                ['set!', erc, [sys, io_uring_enter, ring_fd, ['if', ['==', got, 0], n, 0], ['-', n, got], 1, 0, 0]],
-                                ['if', ['==', erc, -4], [continue]],
-                                ['if', ['<', erc, 0], [progn, ['set!', err_rc, erc], [break]]],
-                                [
-                                    'let*',
-                                    [
-                                        [cq_mask, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', cq_ptr, cq_off_mask]], 0]]],
-                                        [cq_head, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', cq_ptr, cq_off_head]], 0]]],
-                                        [cq_tail, i64, [zext, i64, ['load-acq', i32, ['i64->ptr', ['+', cq_ptr, cq_off_tail]], 0]]]
-                                    ],
-                                    [
-                                        while,
-                                        ['!=', cq_head, cq_tail],
-                                        [
-                                            'let*',
-                                            [
-                                                [cidx, i64, ['and', cq_head, cq_mask]],
-                                                [cqe, ptr, ['i64->ptr', ['+', cq_ptr, ['+', cq_off_cqes, [shl, cidx, 4]]]]],
-                                                [ud, i64, [load, i64, cqe, 0]],
-                                                [res, i64, [sext, i64, [load, i32, cqe, 8]]]
-                                            ],
-                                            [
-                                                'if',
-                                                ['<', res, 0],
-                                                ['if', ['==', err_rc, 0], ['set!', err_rc, res]],
-                                                [
-                                                    'if',
-                                                    ['!=', is_write, 0],
-                                                    [
-                                                        'let*',
-                                                        [
-                                                            [want, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', ud, 8]]], 0]],
-                                                            [done, i64, res],
-                                                            [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', ud, 8]]], 0]],
-                                                            [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', ud, 8]]], 0]]
-                                                        ],
-                                                        [
-                                                            while,
-                                                            ['<', done, want],
-                                                            [
-                                                                'let',
-                                                                [[wrc, i64, [sys, pwrite64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
-                                                                ['if', ['==', wrc, -4], [continue]],
-                                                                ['if', ['<=', wrc, 0], [progn, ['set!', err_rc, ['if', ['<', wrc, 0], wrc, -5]], [break]]],
-                                                                ['set!', done, ['+', done, wrc]]
-                                                            ]
-                                                        ],
-                                                        ['set!', total, ['+', total, done]]
-                                                    ],
-                                                    [
-                                                        'let*',
-                                                        [
-                                                            [want, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', ud, 8]]], 0]],
-                                                            [done, i64, res],
-                                                            [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', ud, 8]]], 0]],
-                                                            [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', ud, 8]]], 0]]
-                                                        ],
-                                                        [
-                                                            'if',
-                                                            ['and', ['>', res, 0], ['<', res, want]],
-                                                            [
-                                                                while,
-                                                                ['<', done, want],
-                                                                [
-                                                                    'let',
-                                                                    [[rrc, i64, [sys, pread64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
-                                                                    ['if', ['==', rrc, -4], [continue]],
-                                                                    ['if', ['<', rrc, 0], [progn, ['set!', err_rc, rrc], [break]]],
-                                                                    ['if', ['==', rrc, 0], [break]],
-                                                                    ['set!', done, ['+', done, rrc]]
-                                                                ]
-                                                            ]
-                                                        ],
-                                                        [store, i64, ['i64->ptr', ['+', lens_arr, ['*', ud, 8]]], 0, done]
-                                                    ]
-                                                ]
-                                            ],
-                                            ['set!', cq_head, ['+', cq_head, 1]],
-                                            ['set!', got, ['+', got, 1]]
-                                        ]
-                                    ],
-                                    ['store-rel', i32, ['i64->ptr', ['+', cq_ptr, cq_off_head]], 0, [trunc, i32, cq_head]]
-                                ]
-                            ],
-                            ['sys-void', munmap, sqes_ptr, sqes_sz],
-                            ['if', ['==', single_mm, 0], ['sys-void', munmap, cq_ptr, cring_sz]],
-                            ['sys-void', munmap, sq_ptr, map_s_sz],
-                            ['sys-void', close, ring_fd],
-                            ['if', ['<', err_rc, 0], [ret, err_rc]],
-                            [
-                                'if',
-                                ['and', ['!=', is_write, 0], ['!=', do_sync, 0]],
-                                [
-                                    'let',
-                                    [[frc, i64, -4]],
-                                    [while, ['==', frc, -4], ['set!', frc, [sys, fdatasync, fd]]],
-                                    ['if', ['<', frc, 0], [ret, frc]]
-                                ]
-                            ],
-                            [ret, ['if', ['!=', is_write, 0], total, 0]]
-                        ]
+                        call,
+                        "rt_w1u_ring_exec_mapped",
+                        ring_fd,
+                        fd,
+                        n,
+                        bufs_arr,
+                        offs_arr,
+                        lens_arr,
+                        do_sync,
+                        is_write,
+                        ['ptr->i64', info]
                     ]
                 ]
-            ]
+            ],
+            ['if', ['>=', ring_fd, 0], ['call-void', "rt_w1u_ring_unmap", ring_fd, ['ptr->i64', info]]],
+            [ret, rc]
         ]
     ].
 
@@ -1594,8 +1527,8 @@ xa_air_rt_w1u_uring_slot_addr_routine() ->
     ].
 
 %% uring-open: set up and mmap a persistent io_uring ring once (with transparent fallback on ENOSYS/EPERM).
-%% Slot layout (128B): [0]state [8]gen [16]busy [24]ring_fd [32]sq_ptr [40]sq_sz [48]cq_ptr [56]cq_sz
-%% [64]sqes_ptr [72]sqes_sz [80]sq_entries [88]packed_sq1 [96]packed_sq2 [104]packed_cq1 [112]cq_cqes [120]single_mm.
+%% Slot layout (128B): [0]state [8]gen [16]busy [24]ring_fd (-1: pwrite64/pread64 fallback) [32..120] the
+%% rt_w1u_ring_setup info block (all zero for a fallback slot).
 xa_air_rt_w1u_uring_open_routine() ->
     [
         routine,
@@ -1644,112 +1577,22 @@ xa_air_rt_w1u_uring_open_routine() ->
                     ['call-void', "rt_w1u_uring_unlock"],
                     [
                         'let',
-                        [[params, ptr, [alloca, 120]]],
-                        [memset, params, [trunc, i8, 0], 120],
+                        [[info, ptr, [alloca, 96]]],
+                        [memset, info, [trunc, i8, 0], 96],
                         [
-                            'let*',
-                            [
-                                [ring_fd, i64, [sys, io_uring_setup, entries, ['ptr->i64', params]]],
-                                [ok_fd, i64, -1],
-                                [sq_ptr, i64, 0],
-                                [sq_sz, i64, 0],
-                                [cq_ptr, i64, 0],
-                                [cq_sz, i64, 0],
-                                [sqes_ptr, i64, 0],
-                                [sqes_sz, i64, 0],
-                                [sq_ent, i64, 0],
-                                [psq1, i64, 0],
-                                [psq2, i64, 0],
-                                [pcq1, i64, 0],
-                                [cq_cqes, i64, 0],
-                                [single_mm, i64, 0]
-                            ],
-                            [
-                                'if',
-                                ['>=', ring_fd, 0],
-                                [
-                                    'let*',
-                                    [
-                                        [sqe_n, i64, [zext, i64, [load, i32, params, 0]]],
-                                        [cqe_n, i64, [zext, i64, [load, i32, params, 4]]],
-                                        [feats, i64, [zext, i64, [load, i32, params, 20]]],
-                                        [smm, i64, ['and', feats, 1]],
-                                        [sq_tl, i64, [zext, i64, [load, i32, params, 44]]],
-                                        [sq_mk, i64, [zext, i64, [load, i32, params, 48]]],
-                                        [sq_ar, i64, [zext, i64, [load, i32, params, 64]]],
-                                        [cq_hd, i64, [zext, i64, [load, i32, params, 80]]],
-                                        [cq_tl, i64, [zext, i64, [load, i32, params, 84]]],
-                                        [cq_mk, i64, [zext, i64, [load, i32, params, 88]]],
-                                        [cq_cq, i64, [zext, i64, [load, i32, params, 100]]],
-                                        [ssz0, i64, ['+', sq_ar, [shl, sqe_n, 2]]],
-                                        [csz0, i64, ['+', cq_cq, [shl, cqe_n, 4]]],
-                                        [ssz, i64, ['if', ['and', ['!=', smm, 0], ['>', csz0, ssz0]], csz0, ssz0]],
-                                        [esz, i64, [shl, sqe_n, 6]],
-                                        [sp, i64, [sys, mmap, 0, ssz, 3, 32769, ring_fd, 0]]
-                                    ],
-                                    [
-                                        'if',
-                                        ['and', ['>=', sp, 0], ['>', sqe_n, 0]],
-                                        [
-                                            'let',
-                                            [[cp, i64, ['if', ['!=', smm, 0], sp, [sys, mmap, 0, csz0, 3, 32769, ring_fd, 134217728]]]],
-                                            [
-                                                'if',
-                                                ['>=', cp, 0],
-                                                [
-                                                    'let',
-                                                    [[ep, i64, [sys, mmap, 0, esz, 3, 32769, ring_fd, 268435456]]],
-                                                    [
-                                                        'if',
-                                                        ['>=', ep, 0],
-                                                        [
-                                                            progn,
-                                                            ['set!', ok_fd, ring_fd],
-                                                            ['set!', sq_ptr, sp],
-                                                            ['set!', sq_sz, ssz],
-                                                            ['set!', cq_ptr, cp],
-                                                            ['set!', cq_sz, csz0],
-                                                            ['set!', sqes_ptr, ep],
-                                                            ['set!', sqes_sz, esz],
-                                                            ['set!', sq_ent, sqe_n],
-                                                            ['set!', psq1, ['or', sq_tl, [shl, sq_mk, 32]]],
-                                                            ['set!', psq2, ['or', sq_ar, [shl, cq_hd, 32]]],
-                                                            ['set!', pcq1, ['or', cq_tl, [shl, cq_mk, 32]]],
-                                                            ['set!', cq_cqes, cq_cq],
-                                                            ['set!', single_mm, smm]
-                                                        ],
-                                                        [
-                                                            progn,
-                                                            ['if', ['==', smm, 0], ['sys-void', munmap, cp, csz0]],
-                                                            ['sys-void', munmap, sp, ssz],
-                                                            ['sys-void', close, ring_fd]
-                                                        ]
-                                                    ]
-                                                ],
-                                                [progn, ['sys-void', munmap, sp, ssz], ['sys-void', close, ring_fd]]
-                                            ]
-                                        ],
-                                        ['sys-void', close, ring_fd]
-                                    ]
-                                ]
-                            ],
+                            'let',
+                            [[ring_fd, i64, [call, "rt_w1u_ring_setup", entries, ['ptr->i64', info]]]],
                             ['call-void', "rt_w1u_uring_lock"],
                             [
                                 'let',
-                                [[sa2, i64, [call, "rt_w1u_uring_slot_addr", slot_idx]]],
-                                [store, i64, ['i64->ptr', sa2], 24, ok_fd],
-                                [store, i64, ['i64->ptr', sa2], 32, sq_ptr],
-                                [store, i64, ['i64->ptr', sa2], 40, sq_sz],
-                                [store, i64, ['i64->ptr', sa2], 48, cq_ptr],
-                                [store, i64, ['i64->ptr', sa2], 56, cq_sz],
-                                [store, i64, ['i64->ptr', sa2], 64, sqes_ptr],
-                                [store, i64, ['i64->ptr', sa2], 72, sqes_sz],
-                                [store, i64, ['i64->ptr', sa2], 80, sq_ent],
-                                [store, i64, ['i64->ptr', sa2], 88, psq1],
-                                [store, i64, ['i64->ptr', sa2], 96, psq2],
-                                [store, i64, ['i64->ptr', sa2], 104, pcq1],
-                                [store, i64, ['i64->ptr', sa2], 112, cq_cqes],
-                                [store, i64, ['i64->ptr', sa2], 120, single_mm],
+                                [[sa2, i64, [call, "rt_w1u_uring_slot_addr", slot_idx]], [k, i64, 0]],
+                                [store, i64, ['i64->ptr', sa2], 24, ['if', ['<', ring_fd, 0], -1, ring_fd]],
+                                [
+                                    while,
+                                    ['<', k, 96],
+                                    [store, i64, ['i64->ptr', ['+', sa2, 32]], k, [load, i64, info, k]],
+                                    ['set!', k, ['+', k, 8]]
+                                ],
                                 [store, i64, ['i64->ptr', sa2], 0, 2],
                                 ['call-void', "rt_w1u_uring_unlock"],
                                 [ret, ['fix-word', [shl, ['or', [shl, new_gen, 8], slot_idx], 3]]]
@@ -1808,36 +1651,19 @@ xa_air_rt_w1u_uring_close_routine() ->
                     ],
                     [
                         'let*',
+                        [[ring_fd, i64, [load, i64, ['i64->ptr', sa], 24]], [info, ptr, [alloca, 96]], [k, i64, 0]],
                         [
-                            [ring_fd, i64, [load, i64, ['i64->ptr', sa], 24]],
-                            [sq_ptr, i64, [load, i64, ['i64->ptr', sa], 32]],
-                            [sq_sz, i64, [load, i64, ['i64->ptr', sa], 40]],
-                            [cq_ptr, i64, [load, i64, ['i64->ptr', sa], 48]],
-                            [cq_sz, i64, [load, i64, ['i64->ptr', sa], 56]],
-                            [sqes_ptr, i64, [load, i64, ['i64->ptr', sa], 64]],
-                            [sqes_sz, i64, [load, i64, ['i64->ptr', sa], 72]],
-                            [single_mm, i64, [load, i64, ['i64->ptr', sa], 120]]
+                            while,
+                            ['<', k, 96],
+                            [store, i64, info, k, [load, i64, ['i64->ptr', ['+', sa, 32]], k]],
+                            [store, i64, ['i64->ptr', ['+', sa, 32]], k, 0],
+                            ['set!', k, ['+', k, 8]]
                         ],
                         [store, i64, ['i64->ptr', sa], 0, 0],
                         [store, i64, ['i64->ptr', sa], 16, 0],
                         [store, i64, ['i64->ptr', sa], 24, 0],
-                        [store, i64, ['i64->ptr', sa], 32, 0],
-                        [store, i64, ['i64->ptr', sa], 40, 0],
-                        [store, i64, ['i64->ptr', sa], 48, 0],
-                        [store, i64, ['i64->ptr', sa], 56, 0],
-                        [store, i64, ['i64->ptr', sa], 64, 0],
-                        [store, i64, ['i64->ptr', sa], 72, 0],
-                        [store, i64, ['i64->ptr', sa], 80, 0],
-                        [store, i64, ['i64->ptr', sa], 88, 0],
-                        [store, i64, ['i64->ptr', sa], 96, 0],
-                        [store, i64, ['i64->ptr', sa], 104, 0],
-                        [store, i64, ['i64->ptr', sa], 112, 0],
-                        [store, i64, ['i64->ptr', sa], 120, 0],
                         ['call-void', "rt_w1u_uring_unlock"],
-                        ['if', ['>', sqes_ptr, 0], ['sys-void', munmap, sqes_ptr, sqes_sz]],
-                        ['if', ['and', ['==', single_mm, 0], ['>', cq_ptr, 0]], ['sys-void', munmap, cq_ptr, cq_sz]],
-                        ['if', ['>', sq_ptr, 0], ['sys-void', munmap, sq_ptr, sq_sz]],
-                        ['if', ['>=', ring_fd, 0], ['sys-void', close, ring_fd]],
+                        ['call-void', "rt_w1u_ring_unmap", ring_fd, ['ptr->i64', info]],
                         [ret, ['fix-word', 0]]
                     ]
                 ]
@@ -1845,9 +1671,289 @@ xa_air_rt_w1u_uring_close_routine() ->
         ]
     ].
 
-%% Internal: execute I/O on the persistent mapped ring via io_uring_enter only (zero setup/mmap/munmap).
-%% ring_fd<0 falls back to pwrite64/pread64. Handles count > sq_entries via chunking.
-%% Takes ring_fd + 7 ring metadata fields directly (all i64, reads from slot before call).
+%% Internal: drain every posted CQE into the chunk described by cx (layout at rt_w1u_ring_chunk). A CQE whose user_data
+%% is not an unreaped ring position of this chunk is consumed but never credited and fails the batch with -EIO. A
+%% credited write finishes a short completion with pwrite64; a read finishes a short read before EOF with pread64 and
+%% stores its final length. Ring counters are u32, so the head wraps modulo 2^32.
+xa_air_rt_w1u_ring_reap_routine() ->
+    [
+        routine,
+        "rt_w1u_ring_reap",
+        [[rp, i64], [cxp, i64]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            'let*',
+            [
+                [r, ptr, ['i64->ptr', rp]],
+                [cx, ptr, ['i64->ptr', cxp]],
+                [cq_ptr, i64, [load, i64, r, 40]],
+                [pcq1, i64, [load, i64, r, 48]],
+                [head_p, ptr, ['i64->ptr', ['+', cq_ptr, [shr, [load, i64, r, 32], 32]]]],
+                [cqes, i64, ['+', cq_ptr, ['and', [load, i64, r, 56], 4294967295]]],
+                [cq_msk, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', cq_ptr, [shr, pcq1, 32]]], 0]]],
+                [
+                    cq_tl,
+                    i64,
+                    [zext, i64, ['load-acq', i32, ['i64->ptr', ['+', cq_ptr, ['and', pcq1, 4294967295]]], 0]]
+                ],
+                [cq_hd, i64, [zext, i64, [load, i32, head_p, 0]]],
+                [fd, i64, [load, i64, cx, 0]],
+                [is_write, i64, [load, i64, cx, 8]],
+                [pos0, i64, [load, i64, cx, 40]],
+                [cnt, i64, [load, i64, cx, 48]]
+            ],
+            [
+                while,
+                ['!=', cq_hd, cq_tl],
+                [
+                    'let*',
+                    [
+                        [cqe, ptr, ['i64->ptr', ['+', cqes, [shl, ['and', cq_hd, cq_msk], 4]]]],
+                        [ud, i64, [load, i64, cqe, 0]],
+                        [res, i64, [sext, i64, [load, i32, cqe, 8]]],
+                        [rel, i64, ['and', ['-', ud, pos0], 4294967295]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['u>', ud, 4294967295], ['u>=', rel, cnt]],
+                        ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, -5]],
+                        [
+                            'let*',
+                            [
+                                [bit_p, ptr, ['i64->ptr', ['+', ['+', cxp, 80], [shl, [shr, rel, 6], 3]]]],
+                                [bit, i64, [shl, 1, ['and', rel, 63]]]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', [load, i64, bit_p, 0], bit], 0],
+                                ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, -5]],
+                                [
+                                    'let*',
+                                    [
+                                        [slot, i64, [shl, rel, 3]],
+                                        [want, i64, [load, i64, ['i64->ptr', ['+', [load, i64, cx, 32], slot]], 0]],
+                                        [buf, i64, [load, i64, ['i64->ptr', ['+', [load, i64, cx, 16], slot]], 0]],
+                                        [foff, i64, [load, i64, ['i64->ptr', ['+', [load, i64, cx, 24], slot]], 0]],
+                                        [done, i64, res]
+                                    ],
+                                    [store, i64, bit_p, 0, ['or', [load, i64, bit_p, 0], bit]],
+                                    [store, i64, cx, 56, ['+', [load, i64, cx, 56], 1]],
+                                    [
+                                        'if',
+                                        ['<', res, 0],
+                                        ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, res]],
+                                        [
+                                            'if',
+                                            ['!=', is_write, 0],
+                                            [
+                                                progn,
+                                                [
+                                                    while,
+                                                    ['<', done, want],
+                                                    [
+                                                        'let',
+                                                        [[wrc, i64, [sys, pwrite64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
+                                                        ['if', ['==', wrc, -4], [continue]],
+                                                        [
+                                                            'if',
+                                                            ['<=', wrc, 0],
+                                                            [
+                                                                progn,
+                                                                ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, ['if', ['<', wrc, 0], wrc, -5]]],
+                                                                [break]
+                                                            ]
+                                                        ],
+                                                        ['set!', done, ['+', done, wrc]]
+                                                    ]
+                                                ],
+                                                [store, i64, cx, 64, ['+', [load, i64, cx, 64], done]]
+                                            ],
+                                            [
+                                                progn,
+                                                [
+                                                    'if',
+                                                    ['>', res, 0],
+                                                    [
+                                                        while,
+                                                        ['<', done, want],
+                                                        [
+                                                            'let',
+                                                            [[rrc, i64, [sys, pread64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
+                                                            ['if', ['==', rrc, -4], [continue]],
+                                                            [
+                                                                'if',
+                                                                ['<', rrc, 0],
+                                                                [progn, ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, rrc]], [break]]
+                                                            ],
+                                                            ['if', ['==', rrc, 0], [break]],
+                                                            ['set!', done, ['+', done, rrc]]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [store, i64, ['i64->ptr', ['+', [load, i64, cx, 32], slot]], 0, done]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                ['set!', cq_hd, ['and', ['+', cq_hd, 1], 4294967295]]
+            ],
+            ['store-rel', i32, head_p, 0, [trunc, i32, cq_hd]]
+        ]
+    ].
+
+%% Internal: publish one chunk at the kernel's SQ head and settle it, so it never leaves a published SQE or I/O in
+%% flight. user_data is the SQE's ring position, so only this chunk's CQEs are credited. Consumption is read from the
+%% kernel SQ head, not trusted from the io_uring_enter count: a short submission is resubmitted, EINTR/EAGAIN/ENOMEM/
+%% EBUSY or no progress is retried up to 16 times, and any other submit error (or an exhausted budget) stops submission
+%% and withdraws the unconsumed SQEs (tail = head). A failed wait backs off 1 ms and waits again, since the buffers stay
+%% the kernel's until every consumed SQE is reaped. Returns bytes written (writes), 0 (reads) or the first error.
+%% cx: [0]fd [8]is_write [16]bufs [24]offs [32]lens (this chunk's slices) [40]first ring position [48]count [56]reaped
+%% [64]bytes written [72]first error [80..208) reaped bitmap (count <= 1024).
+xa_air_rt_w1u_ring_chunk_routine() ->
+    [
+        routine,
+        "rt_w1u_ring_chunk",
+        [[ring_fd, i64], [rp, i64], [cxp, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let*',
+            [
+                [r, ptr, ['i64->ptr', rp]],
+                [cx, ptr, ['i64->ptr', cxp]],
+                [sqes_ptr, i64, [load, i64, r, 0]],
+                [sq_ptr, i64, [load, i64, r, 16]],
+                [tail_p, ptr, ['i64->ptr', ['+', sq_ptr, ['and', [load, i64, r, 24], 4294967295]]]],
+                [head_p, ptr, ['i64->ptr', ['+', sq_ptr, [shr, [load, i64, r, 56], 32]]]],
+                [
+                    sq_mask,
+                    i64,
+                    [zext, i64, [load, i32, ['i64->ptr', ['+', sq_ptr, [shr, [load, i64, r, 24], 32]]], 0]]
+                ],
+                [sq_arr, i64, ['+', sq_ptr, ['and', [load, i64, r, 32], 4294967295]]],
+                [fd, i64, [load, i64, cx, 0]],
+                [op_code, i64, ['if', ['!=', [load, i64, cx, 8], 0], 23, 22]],
+                [bufs, i64, [load, i64, cx, 16]],
+                [offs, i64, [load, i64, cx, 24]],
+                [lens, i64, [load, i64, cx, 32]],
+                [cnt, i64, [load, i64, cx, 48]],
+                [pos0, i64, [zext, i64, ['load-acq', i32, head_p, 0]]],
+                [ci, i64, 0],
+                [tries, i64, 0],
+                [stop, i64, 0],
+                [ts, ptr, [alloca, 16]]
+            ],
+            [store, i64, cx, 40, pos0],
+            [store, i64, cx, 56, 0],
+            [store, i64, cx, 64, 0],
+            [store, i64, cx, 72, 0],
+            [memset, ['i64->ptr', ['+', cxp, 80]], [trunc, i8, 0], 128],
+            [store, i64, ts, 0, 0],
+            [store, i64, ts, 8, 1000000],
+            [
+                while,
+                ['<', ci, cnt],
+                [
+                    'let*',
+                    [
+                        [pos, i64, ['and', ['+', pos0, ci], 4294967295]],
+                        [idx, i64, ['and', pos, sq_mask]],
+                        [sqe, ptr, ['i64->ptr', ['+', sqes_ptr, [shl, idx, 6]]]]
+                    ],
+                    [memset, sqe, [trunc, i8, 0], 64],
+                    [store, i8, sqe, 0, [trunc, i8, op_code]],
+                    [store, i32, sqe, 4, [trunc, i32, fd]],
+                    [store, i64, sqe, 8, [load, i64, ['i64->ptr', ['+', offs, [shl, ci, 3]]], 0]],
+                    [store, i64, sqe, 16, [load, i64, ['i64->ptr', ['+', bufs, [shl, ci, 3]]], 0]],
+                    [store, i32, sqe, 24, [trunc, i32, [load, i64, ['i64->ptr', ['+', lens, [shl, ci, 3]]], 0]]],
+                    [store, i64, sqe, 32, pos],
+                    [store, i32, ['i64->ptr', ['+', sq_arr, [shl, idx, 2]]], 0, [trunc, i32, idx]]
+                ],
+                ['set!', ci, ['+', ci, 1]]
+            ],
+            ['store-rel', i32, tail_p, 0, [trunc, i32, ['+', pos0, cnt]]],
+            [
+                while,
+                ['==', 1, 1],
+                [
+                    'let*',
+                    [
+                        [done0, i64, ['and', ['-', [zext, i64, ['load-acq', i32, head_p, 0]], pos0], 4294967295]],
+                        [reaped0, i64, [load, i64, cx, 56]],
+                        [inflight, i64, ['-', done0, reaped0]],
+                        [to_sub, i64, ['if', ['==', stop, 0], ['-', cnt, done0], 0]]
+                    ],
+                    ['if', ['and', ['<=', inflight, 0], ['==', to_sub, 0]], [break]],
+                    [
+                        'let',
+                        [
+                            [
+                                erc,
+                                i64,
+                                [
+                                    sys,
+                                    io_uring_enter,
+                                    ring_fd,
+                                    to_sub,
+                                    ['if', ['>', to_sub, 0], ['-', cnt, reaped0], inflight],
+                                    1,
+                                    0,
+                                    0
+                                ]
+                            ]
+                        ],
+                        ['call-void', "rt_w1u_ring_reap", rp, cxp],
+                        [
+                            'if',
+                            ['>', to_sub, 0],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['!=', ['and', ['-', [zext, i64, ['load-acq', i32, head_p, 0]], pos0], 4294967295], done0],
+                                    ['!=', [load, i64, cx, 56], reaped0]
+                                ],
+                                ['set!', tries, 0],
+                                [
+                                    'if',
+                                    [
+                                        'and',
+                                        ['<', tries, 16],
+                                        ['or', ['>=', erc, 0], ['==', erc, -4], ['==', erc, -11], ['==', erc, -12], ['==', erc, -16]]
+                                    ],
+                                    [progn, ['set!', tries, ['+', tries, 1]], ['sys-void', sched_yield]],
+                                    [
+                                        progn,
+                                        ['set!', stop, 1],
+                                        ['if', ['==', [load, i64, cx, 72], 0], [store, i64, cx, 72, ['if', ['<', erc, 0], erc, -11]]]
+                                    ]
+                                ]
+                            ],
+                            ['if', ['and', ['<', erc, 0], ['!=', erc, -4]], ['sys-void', nanosleep, ['ptr->i64', ts], 0]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [[khead, i64, [zext, i64, ['load-acq', i32, head_p, 0]]], [err, i64, [load, i64, cx, 72]]],
+                ['store-rel', i32, tail_p, 0, [trunc, i32, khead]],
+                [ret, ['if', ['<', err, 0], err, [load, i64, cx, 64]]]
+            ]
+        ]
+    ].
+
+%% Internal: run a batch on a mapped ring (rp: rt_w1u_ring_setup info block) in chunks of at most min(sq_entries, 1024)
+%% SQEs, each settled by rt_w1u_ring_chunk, so a failed io_uring_enter leaves neither a stale SQE for the next batch
+%% nor I/O in flight on the caller's buffers. ring_fd<0 falls back to pwrite64/pread64. Returns bytes written (writes),
+%% 0 (reads) or a negative errno.
 xa_air_rt_w1u_ring_exec_mapped_routine() ->
     [
         routine,
@@ -1866,6 +1972,7 @@ xa_air_rt_w1u_ring_exec_mapped_routine() ->
         '->',
         [i64],
         [attrs, noguard],
+        ['if', ['u>', fd, 2147483647], [ret, -9]],
         [
             'if',
             ['<', ring_fd, 0],
@@ -1882,175 +1989,32 @@ xa_air_rt_w1u_ring_exec_mapped_routine() ->
         [
             'let*',
             [
-                [sqes_ptr, i64, [load, i64, ['i64->ptr', rp], 0]],
                 [sq_entries, i64, [load, i64, ['i64->ptr', rp], 8]],
-                [sq_ptr, i64, [load, i64, ['i64->ptr', rp], 16]],
-                [packed_sq1, i64, [load, i64, ['i64->ptr', rp], 24]],
-                [packed_sq2, i64, [load, i64, ['i64->ptr', rp], 32]],
-                [cq_ptr, i64, [load, i64, ['i64->ptr', rp], 40]],
-                [packed_cq1, i64, [load, i64, ['i64->ptr', rp], 48]],
-                [cq_off_cqes, i64, [load, i64, ['i64->ptr', rp], 56]],
-                [sq_off_tail, i64, ['and', packed_sq1, 4294967295]],
-                [sq_off_mask, i64, [shr, packed_sq1, 32]],
-                [sq_off_arr, i64, ['and', packed_sq2, 4294967295]],
-                [cq_off_head, i64, [shr, packed_sq2, 32]],
-                [cq_off_tail, i64, ['and', packed_cq1, 4294967295]],
-                [cq_off_mask, i64, [shr, packed_cq1, 32]],
-                [op_code, i64, ['if', ['!=', is_write, 0], 23, 22]],
+                [max_chunk, i64, ['if', ['u>', sq_entries, 1024], 1024, sq_entries]],
+                [cx, ptr, [alloca, 208]],
                 [total, i64, 0],
                 [err_rc, i64, 0],
                 [base_i, i64, 0]
             ],
+            ['if', ['<=', max_chunk, 0], [ret, -22]],
+            [store, i64, cx, 0, fd],
+            [store, i64, cx, 8, is_write],
             [
                 while,
                 ['and', ['<', base_i, n], ['==', err_rc, 0]],
                 [
                     'let*',
-                    [
-                        [chunk, i64, ['-', n, base_i]],
-                        [chunk2, i64, ['if', ['u>', chunk, sq_entries], sq_entries, chunk]],
-                        [sq_mask, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', sq_ptr, sq_off_mask]], 0]]],
-                        [sq_tail, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', sq_ptr, sq_off_tail]], 0]]],
-                        [ci, i64, 0]
-                    ],
-                    [
-                        while,
-                        ['<', ci, chunk2],
-                        [
-                            'let*',
-                            [
-                                [gi, i64, ['+', base_i, ci]],
-                                [idx, i64, ['and', ['+', sq_tail, ci], sq_mask]],
-                                [sqe, ptr, ['i64->ptr', ['+', sqes_ptr, [shl, idx, 6]]]],
-                                [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', gi, 8]]], 0]],
-                                [slen, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', gi, 8]]], 0]],
-                                [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', gi, 8]]], 0]]
-                            ],
-                            [memset, sqe, [trunc, i8, 0], 64],
-                            [store, i8, sqe, 0, [trunc, i8, op_code]],
-                            [store, i32, sqe, 4, [trunc, i32, fd]],
-                            [store, i64, sqe, 8, foff],
-                            [store, i64, sqe, 16, buf],
-                            [store, i32, sqe, 24, [trunc, i32, slen]],
-                            [store, i64, sqe, 32, ci],
-                            [store, i32, ['i64->ptr', ['+', sq_ptr, ['+', sq_off_arr, [shl, idx, 2]]]], 0, [trunc, i32, idx]]
-                        ],
-                        ['set!', ci, ['+', ci, 1]]
-                    ],
-                    [
-                        'store-rel',
-                        i32,
-                        ['i64->ptr', ['+', sq_ptr, sq_off_tail]],
-                        0,
-                        [trunc, i32, ['+', sq_tail, chunk2]]
-                    ],
+                    [[chunk, i64, ['-', n, base_i]], [cnt, i64, ['if', ['u>', chunk, max_chunk], max_chunk, chunk]]],
+                    [store, i64, cx, 16, ['+', bufs_arr, [shl, base_i, 3]]],
+                    [store, i64, cx, 24, ['+', offs_arr, [shl, base_i, 3]]],
+                    [store, i64, cx, 32, ['+', lens_arr, [shl, base_i, 3]]],
+                    [store, i64, cx, 48, cnt],
                     [
                         'let',
-                        [[got, i64, 0]],
-                        [
-                            while,
-                            ['<', got, chunk2],
-                            [
-                                'let',
-                                [
-                                    [
-                                        erc,
-                                        i64,
-                                        [sys, io_uring_enter, ring_fd, ['if', ['==', got, 0], chunk2, 0], ['-', chunk2, got], 1, 0, 0]
-                                    ]
-                                ],
-                                ['if', ['==', erc, -4], [continue]],
-                                ['if', ['<', erc, 0], [progn, ['set!', err_rc, erc], ['set!', got, chunk2], [continue]]],
-                                [
-                                    'let*',
-                                    [
-                                        [cq_hd, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', cq_ptr, cq_off_head]], 0]]],
-                                        [cq_tl, i64, [zext, i64, ['load-acq', i32, ['i64->ptr', ['+', cq_ptr, cq_off_tail]], 0]]],
-                                        [cq_msk, i64, [zext, i64, [load, i32, ['i64->ptr', ['+', cq_ptr, cq_off_mask]], 0]]]
-                                    ],
-                                    [
-                                        while,
-                                        ['!=', cq_hd, cq_tl],
-                                        [
-                                            'let*',
-                                            [
-                                                [cidx, i64, ['and', cq_hd, cq_msk]],
-                                                [cqe, ptr, ['i64->ptr', ['+', cq_ptr, ['+', cq_off_cqes, [shl, cidx, 4]]]]],
-                                                [ud, i64, [load, i64, cqe, 0]],
-                                                [res, i64, [sext, i64, [load, i32, cqe, 8]]],
-                                                [gi2, i64, ['+', base_i, ud]]
-                                            ],
-                                            [
-                                                'if',
-                                                ['u>=', ud, chunk2],
-                                                ['if', ['==', err_rc, 0], ['set!', err_rc, -5]],
-                                                [
-                                                    'if',
-                                                    ['<', res, 0],
-                                                    ['if', ['==', err_rc, 0], ['set!', err_rc, res]],
-                                                    [
-                                                        'if',
-                                                        ['!=', is_write, 0],
-                                                        [
-                                                            'let*',
-                                                            [
-                                                                [want, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', gi2, 8]]], 0]],
-                                                                [done, i64, res],
-                                                                [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', gi2, 8]]], 0]],
-                                                                [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', gi2, 8]]], 0]]
-                                                            ],
-                                                            [
-                                                                while,
-                                                                ['<', done, want],
-                                                                [
-                                                                    'let',
-                                                                    [[wrc, i64, [sys, pwrite64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
-                                                                    ['if', ['==', wrc, -4], [continue]],
-                                                                    ['if', ['<=', wrc, 0], [progn, ['set!', err_rc, ['if', ['<', wrc, 0], wrc, -5]], [break]]],
-                                                                    ['set!', done, ['+', done, wrc]]
-                                                                ]
-                                                            ],
-                                                            ['set!', total, ['+', total, done]]
-                                                        ],
-                                                        [
-                                                            'let*',
-                                                            [
-                                                                [want, i64, [load, i64, ['i64->ptr', ['+', lens_arr, ['*', gi2, 8]]], 0]],
-                                                                [done, i64, res],
-                                                                [buf, i64, [load, i64, ['i64->ptr', ['+', bufs_arr, ['*', gi2, 8]]], 0]],
-                                                                [foff, i64, [load, i64, ['i64->ptr', ['+', offs_arr, ['*', gi2, 8]]], 0]]
-                                                            ],
-                                                            [
-                                                                'if',
-                                                                ['and', ['>', res, 0], ['<', res, want]],
-                                                                [
-                                                                    while,
-                                                                    ['<', done, want],
-                                                                    [
-                                                                        'let',
-                                                                        [[rrc, i64, [sys, pread64, fd, ['+', buf, done], ['-', want, done], ['+', foff, done]]]],
-                                                                        ['if', ['==', rrc, -4], [continue]],
-                                                                        ['if', ['<', rrc, 0], [progn, ['set!', err_rc, rrc], [break]]],
-                                                                        ['if', ['==', rrc, 0], [break]],
-                                                                        ['set!', done, ['+', done, rrc]]
-                                                                    ]
-                                                                ]
-                                                            ],
-                                                            [store, i64, ['i64->ptr', ['+', lens_arr, ['*', gi2, 8]]], 0, done]
-                                                        ]
-                                                    ]
-                                                ]
-                                            ],
-                                            ['set!', cq_hd, ['+', cq_hd, 1]],
-                                            ['set!', got, ['+', got, 1]]
-                                        ],
-                                        ['store-rel', i32, ['i64->ptr', ['+', cq_ptr, cq_off_head]], 0, [trunc, i32, cq_hd]]
-                                    ]
-                                ]
-                            ]
-                        ]
+                        [[rc, i64, [call, "rt_w1u_ring_chunk", ring_fd, rp, ['ptr->i64', cx]]]],
+                        ['if', ['<', rc, 0], ['set!', err_rc, rc], ['set!', total, ['+', total, rc]]]
                     ],
-                    ['set!', base_i, ['+', base_i, chunk2]]
+                    ['set!', base_i, ['+', base_i, cnt]]
                 ]
             ],
             ['if', ['<', err_rc, 0], [ret, err_rc]],
@@ -2112,16 +2076,8 @@ xa_air_rt_w1u_ring_acquire_exec_routine() ->
                 ['if', ['==', n, 0], [progn, ['call-void', "rt_w1u_uring_unlock"], [ret, 0]]],
                 [store, i64, ['i64->ptr', sa], 16, 1],
                 [
-                    'let*',
-                    [[ring_fd, i64, [load, i64, ['i64->ptr', sa], 24]], [rp, ptr, [alloca, 64]]],
-                    [store, i64, rp, 0, [load, i64, ['i64->ptr', sa], 64]],
-                    [store, i64, rp, 8, [load, i64, ['i64->ptr', sa], 80]],
-                    [store, i64, rp, 16, [load, i64, ['i64->ptr', sa], 32]],
-                    [store, i64, rp, 24, [load, i64, ['i64->ptr', sa], 88]],
-                    [store, i64, rp, 32, [load, i64, ['i64->ptr', sa], 96]],
-                    [store, i64, rp, 40, [load, i64, ['i64->ptr', sa], 48]],
-                    [store, i64, rp, 48, [load, i64, ['i64->ptr', sa], 104]],
-                    [store, i64, rp, 56, [load, i64, ['i64->ptr', sa], 112]],
+                    'let',
+                    [[ring_fd, i64, [load, i64, ['i64->ptr', sa], 24]]],
                     ['call-void', "rt_w1u_uring_unlock"],
                     [
                         'let',
@@ -2140,7 +2096,7 @@ xa_air_rt_w1u_ring_acquire_exec_routine() ->
                                     lens_arr,
                                     do_sync,
                                     is_write,
-                                    ['ptr->i64', rp]
+                                    ['+', sa, 32]
                                 ]
                             ]
                         ],
@@ -2226,6 +2182,8 @@ xa_air_rt_w1u_routines() ->
         xa_air_rt_w1u_uring_probe_routine(),
         xa_air_rt_w1u_pwrite_fallback_routine(),
         xa_air_rt_w1u_pread_fallback_routine(),
+        xa_air_rt_w1u_ring_setup_routine(),
+        xa_air_rt_w1u_ring_unmap_routine(),
         xa_air_rt_w1u_uring_submit_routine(),
         xa_air_rt_w1u_check_vec_routine(),
         xa_air_rt_w1u_pwrite_impl_routine(),
@@ -2237,6 +2195,8 @@ xa_air_rt_w1u_routines() ->
         xa_air_rt_w1u_uring_slot_addr_routine(),
         xa_air_rt_w1u_uring_open_routine(),
         xa_air_rt_w1u_uring_close_routine(),
+        xa_air_rt_w1u_ring_reap_routine(),
+        xa_air_rt_w1u_ring_chunk_routine(),
         xa_air_rt_w1u_ring_exec_mapped_routine(),
         xa_air_rt_w1u_ring_acquire_exec_routine(),
         xa_air_rt_w1u_uring_ring_pwrite_sync_routine(),

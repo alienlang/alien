@@ -493,7 +493,16 @@ function xaBeX64FfiNogcP(nm) {
                                               al_equal(nm, "rt_ffi_write_leb128") ||
                                               (
                                                 al_equal(nm, "rt_ffi_write_zigzag") ||
-                                                (al_equal(nm, "rt_ffi_write_zigzag_from") || al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                (
+                                                  al_equal(nm, "rt_ffi_write_zigzag_from") ||
+                                                  (
+                                                    al_equal(nm, "rt_ffi_write_zigzag_array") ||
+                                                    (
+                                                      al_equal(nm, "rt_ffi_bmi2_probe") ||
+                                                      (al_equal(nm, "rt_ffi_leb128_dec_bmi2") || al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
+                                                    )
+                                                  )
+                                                )
                                               )
                                             )
                                           )
@@ -1317,13 +1326,17 @@ function xaBeX64RtFixedArity2(rtName) {
     }
     case 102n:
     {
-      if ((al_equal(rtName, "rt_f64_unbox") ||
+      if (al_equal(rtName, "rt_ffi_state_get")) {
+        return 0n;
+      } else if ((al_equal(rtName, "rt_f64_unbox") ||
         al_equal(rtName, "rt_f64_box") ||
         al_equal(rtName, "rt_f64_box_slow") ||
         al_equal(rtName, "rt_f64_to_str_raw") ||
         al_equal(rtName, "rt_fbip_reverse") ||
         al_equal(rtName, "rt_ffi_alloc_buf") ||
-        al_equal(rtName, "rt_ffi_secret_alloc"))) {
+        al_equal(rtName, "rt_ffi_state_set") ||
+        al_equal(rtName, "rt_ffi_secret_alloc") ||
+        al_equal(rtName, "rt_ffi_bmi2_probe"))) {
         return 1n;
       } else if ((al_equal(rtName, "rt_ffi_free_buf") || al_equal(rtName, "rt_ffi_zeroize"))) {
         return 2n;
@@ -1331,6 +1344,8 @@ function xaBeX64RtFixedArity2(rtName) {
         al_equal(rtName, "rt_fbip_map_put") ||
         al_equal(rtName, "rt_fbip_ffi_read_f64_vec_into"))) {
         return 3n;
+      } else if ((al_equal(rtName, "rt_ffi_leb128_dec_bmi2") || al_equal(rtName, "rt_ffi_leb128_enc_bmi2"))) {
+        return 5n;
       } else {
         return -1n;
       }

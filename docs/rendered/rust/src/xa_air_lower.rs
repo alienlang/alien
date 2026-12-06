@@ -2982,6 +2982,10 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![1, 1, "rt_ffi_alloc_buf", "ffi"]
     } else if (hn == "ffi-free-buf") {
         vec![2, 2, "rt_ffi_free_buf", "ffi"]
+    } else if (hn == "ffi-state-get") {
+        vec![0, 0, "rt_ffi_state_get", "ffi"]
+    } else if (hn == "ffi-state-set") {
+        vec![1, 1, "rt_ffi_state_set", "ffi"]
     } else if (hn == "ffi-secret-alloc") {
         vec![1, 1, "rt_ffi_secret_alloc", "ffi"]
     } else if (hn == "ffi-zeroize!") {

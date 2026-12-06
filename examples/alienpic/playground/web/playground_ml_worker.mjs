@@ -1,12 +1,26 @@
 // examples/alienpic/playground/web/playground_ml_worker.mjs
 // Dedicated ES-module Web Worker hosting alienpic_ml.wasm (Alien-ML RecSys DCNv2 + 2-head Virality MLP).
+// Supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD)
+// and echoes workerGen + modelGen for generation-fenced continuations.
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
 
 let exp = null;
 let activePackB64 = "";
+let workerGen = 0;
 let modelGen = 0;
+const stagedTransfers = new Map();
+
+function bytesToB64(bytes) {
+  if (!bytes || bytes.length === 0) return "";
+  let bin = "";
+  const chunk = 8192;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 function callWasm(fnName, inBytes, initCap = 524288) {
   if (!exp) throw new Error("ML Wasm not initialized");
@@ -50,6 +64,8 @@ async function handleMsg(msg) {
   const t0 = performance.now();
   const { id, type } = msg;
   if (type === "INIT") {
+    workerGen = Number(msg.workerGen || 0);
+    stagedTransfers.clear();
     let inst;
     if (msg.wasmModule instanceof WebAssembly.Module) {
       inst = await WebAssembly.instantiate(msg.wasmModule, {});
@@ -65,25 +81,61 @@ async function handleMsg(msg) {
       activePackB64 = msg.packB64;
       modelGen++;
     }
-    return { id, type, ok: true, modelGen, ms: performance.now() - t0 };
+    return { id, type, ok: true, workerGen, modelGen, ms: performance.now() - t0 };
   }
 
-  if (type === "SET_PACK") {
-    const raw = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0);
+  if (type === "STAGE_TRANSFER") {
+    const xid = String(msg.xid || "");
+    if (!xid) return { id, type, ok: false, workerGen, modelGen, error: "Missing transfer xid", ms: 0 };
+    const buf = msg.transferBuf instanceof ArrayBuffer
+      ? new Uint8Array(msg.transferBuf)
+      : (msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(0));
+    if (buf.length === 0) {
+      return { id, type, ok: false, workerGen, modelGen, xid, error: "Empty or detached transfer buffer", ms: 0 };
+    }
+    stagedTransfers.set(xid, { bytes: buf, op: String(msg.op || "") });
+    return { id, type, ok: true, workerGen, modelGen, xid, byteLength: buf.length, ms: performance.now() - t0 };
+  }
+
+  if (type === "IPC_DISCARD") {
+    const xid = String(msg.xid || "");
+    stagedTransfers.delete(xid);
+    return { id, type, ok: true, workerGen, modelGen, xid, ms: performance.now() - t0 };
+  }
+
+  if (type === "IPC_RELEASE") {
+    const xid = String(msg.xid || "");
+    const staged = stagedTransfers.get(xid);
+    if (!staged) return { id, type, ok: false, workerGen, modelGen, xid, error: `Unknown staged transfer ${xid}`, ms: 0 };
+    stagedTransfers.delete(xid);
+    if (staged.op === "BOOTSTRAP_PRETRAINED" || staged.op === "SET_PACK") {
+      const v = callWasm("ml_validate_pack", staged.bytes, 65536);
+      if (!v.ok) return { id, type, ok: false, workerGen, modelGen, xid, error: v.error || "Invalid ALNM1 pack", ms: performance.now() - t0 };
+      activePackB64 = bytesToB64(staged.bytes);
+      modelGen++;
+      return { id, type, ok: true, workerGen, modelGen, xid, data: v, ms: performance.now() - t0 };
+    }
+    return { id, type, ok: false, workerGen, modelGen, xid, error: `Unsupported ML staged op ${staged.op}`, ms: 0 };
+  }
+
+  if (type === "SET_PACK" || type === "BOOTSTRAP_PRETRAINED") {
+    const raw = msg.transferBuf instanceof ArrayBuffer
+      ? new Uint8Array(msg.transferBuf)
+      : (msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0));
     const v = callWasm("ml_validate_pack", raw, 65536);
-    if (!v.ok) return { id, type, ok: false, error: v.error || "Invalid ALNM1 pack", ms: performance.now() - t0 };
-    activePackB64 = msg.packB64;
+    if (!v.ok) return { id, type, ok: false, workerGen, modelGen, error: v.error || "Invalid ALNM1 pack", ms: performance.now() - t0 };
+    activePackB64 = msg.packB64 || bytesToB64(raw);
     modelGen++;
-    return { id, type, ok: true, modelGen, data: v, ms: performance.now() - t0 };
+    return { id, type, ok: true, workerGen, modelGen, data: v, ms: performance.now() - t0 };
   }
 
   if (type === "GET_PACK") {
-    return { id, type, ok: true, modelGen, pack_b64: activePackB64, ms: performance.now() - t0 };
+    return { id, type, ok: true, workerGen, modelGen, pack_b64: activePackB64, ms: performance.now() - t0 };
   }
 
   if (type === "CHECK_CONFIG") {
     const res = callWasm("ml_check_config", TE.encode(String(msg.modelSrc || "")), 65536);
-    return { id, type, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
+    return { id, type, ok: !!res.ok, workerGen, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
   if (type === "INIT_PACK") {
@@ -97,12 +149,12 @@ async function handleMsg(msg) {
       activePackB64 = res.pack_b64;
       modelGen++;
     }
-    return { id, type, ok: !!res.ok, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
+    return { id, type, ok: !!res.ok, workerGen, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
   if (type === "TRAIN_STEP") {
-    if (typeof msg.expectModelGen === "number" && (msg.expectModelGen | 0) !== modelGen) {
-      return { id, type, ok: false, modelGen, error: "Training aborted: model checkpoint was replaced mid-run.", ms: performance.now() - t0 };
+    if (typeof msg.expectModelGen === "number" && Number(msg.expectModelGen) !== modelGen) {
+      return { id, type, ok: false, workerGen, modelGen, error: "Training aborted: model checkpoint was replaced mid-run.", ms: performance.now() - t0 };
     }
     const req = {
       pack_b64: msg.packB64 || activePackB64,
@@ -115,13 +167,13 @@ async function handleMsg(msg) {
       activePackB64 = res.pack_b64;
       modelGen++;
     }
-    return { id, type, ok: !!res.ok, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
+    return { id, type, ok: !!res.ok, workerGen, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
   if (type === "EVAL_SPLIT") {
     const req = { pack_b64: msg.packB64 || activePackB64, rows: msg.rows || [] };
     const res = callWasm("ml_eval_split", TE.encode(JSON.stringify(req)), 131072);
-    return { id, type, ok: !!res.ok, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
+    return { id, type, ok: !!res.ok, workerGen, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
   if (type === "SCORE_ONLINE") {
@@ -133,10 +185,10 @@ async function handleMsg(msg) {
       posts: msg.posts || [],
     };
     const res = callWasm("ml_score_online", TE.encode(JSON.stringify(req)), 262144);
-    return { id, type, ok: !!res.ok, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
+    return { id, type, ok: !!res.ok, workerGen, modelGen, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
 
-  return { id, type, ok: false, error: `Unknown ML message: ${type}`, ms: 0 };
+  return { id, type, ok: false, workerGen, modelGen, error: `Unknown ML message: ${type}`, ms: 0 };
 }
 
 self.onmessage = async (ev) => {
@@ -144,6 +196,6 @@ self.onmessage = async (ev) => {
   try {
     self.postMessage(await handleMsg(msg));
   } catch (e) {
-    self.postMessage({ id: msg.id, type: msg.type, ok: false, modelGen, error: String(e?.message || e), ms: 0 });
+    self.postMessage({ id: msg.id, type: msg.type, ok: false, workerGen, modelGen, error: String(e?.message || e), ms: 0 });
   }
 };

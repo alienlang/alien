@@ -664,7 +664,14 @@
          (hi (and (not (null l)) (xa-air-rt-s-prove fs (car l) n (- 0 (+ (cdr l) w))))))
     (cond ((and lo hi) 'none) (hi 'neg)
           ((and (> w 1) (xa-air-rt-s-prove fs (xa-air-rt-s-zero) n (- 0 w))) 'range)
+          ((and lo (> w 1) (xa-air-rt-s-small-top-p fs l w)) 'bounded)
           (lo 'end) (t 'both))))
+
+;; True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
+;; guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+(def xa-air-rt-s-small-top-p (fs l w)
+  (let ((u (xa-air-rt-s-bound fs (car l) (xa-air-rt-s-zero))))
+    (and (not (null u)) (<= (+ u (+ (cdr l) w)) 4611686018427387904))))
 
 ;; Keeps the facts of cands that still follow from fs.
 (def xa-air-rt-s-provable (fs cands acc)

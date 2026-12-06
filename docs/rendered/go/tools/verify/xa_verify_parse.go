@@ -1224,6 +1224,8 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-f64-dot-norm-ptr") ||
 			alEqual(s, "ffi-alloc-buf") ||
 			alEqual(s, "ffi-free-buf") ||
+			alEqual(s, "ffi-state-get") ||
+			alEqual(s, "ffi-state-set") ||
 			alEqual(s, "ffi-secret-alloc") ||
 			alEqual(s, "ffi-zeroize!") ||
 			alEqual(s, "sys-fd-read-ptr") ||

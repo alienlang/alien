@@ -1,0 +1,191 @@
+;;; Pure session cookie and CSRF primitives. The shell owns entropy and the monotonic nonce allocator.
+(module exp.mvc.session
+  (export SessionKeys sessionkeys-cookie-aead-key sessionkeys-csrf-hmac-key session-derive-keys
+    SessionCfg make-sessioncfg sessioncfg-cookie sessioncfg-csrf-key sessioncfg-origin sessioncfg-absolute-age
+    mvc-nonce-encode session-cookie-name session-cookie-open session-cookie-seal session-read
+    session-cache-private session-start session-rotate-id session-rotate-data session-refresh-csrf
+    session-csrf-token session-csrf-check session-origin-ok-p)
+  (import result :as res)
+  (import exp.crypto :as crypto)
+  (import exp.mvc.core :as core)
+  (import exp.mvc.types :as mvc)
+  (import exp.json :as json)
+  (import exp.web.mw :as mw)
+  (import exp.web.types :as wt)
+
+  (struct SessionKeys (cookie-aead-key str) (csrf-hmac-key str))
+  (struct SessionCfg (cookie mw/CookieCfg) (csrf-key str) (origin str) (absolute-age i64))
+
+  (def session-derive-keys ((master str) (db-uuid str) (key-id str)) -> (res/Result SessionKeys str)
+    (cond
+      ((fx< (len master) 32) (res/Err "session: master secret shorter than 32 bytes"))
+      ((or (equal db-uuid "") (equal key-id "") (fx>= (bytes-find-byte db-uuid 0 124) 0)
+           (fx>= (bytes-find-byte key-id 0 124) 0)) (res/Err "session: invalid key derivation context"))
+      (t
+       (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master (cat "alienmvc-v1-cookie-aead|" db-uuid "|" key-id) 32)
+         ((res/Err e) (res/Err e))
+         ((res/Ok cookie)
+          (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master "alienmvc-v1-csrf-hmac" 32)
+            ((res/Err e) (res/Err e))
+            ((res/Ok csrf) (res/Ok (make-sessionkeys cookie csrf)))))))))
+
+  (def- push-be ((out !strbuf) (x i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0) out
+      (push-be (strbuf-push-byte! out (fxand (fxshr x shift) 255)) x (fx- shift 8))))
+
+  ;; boot:32 || worker:16 || seq:48. Rollback and key reuse are the shell's responsibility.
+  (def mvc-nonce-encode ((boot-epoch i64) (worker-slot i64) (seal-seq i64)) -> (res/Result str str)
+    (if (or (fx< boot-epoch 0) (fx>= boot-epoch 2147483648) (fx< worker-slot 0) (fx>= worker-slot 65536)
+            (fx< seal-seq 0) (fx>= seal-seq 1099511627776))
+      (res/Err "session: nonce allocator exhausted or invalid")
+      (res/Ok (strbuf-to-str (push-be (push-be (push-be (strbuf-new 12) boot-epoch 24) worker-slot 8) seal-seq 40)))))
+
+  (def session-cookie-name ((cfg mw/CookieCfg)) -> str
+    (if (mw/cookiecfg-tls cfg) (cat "__Host-" (mw/cookiecfg-name cfg)) (mw/cookiecfg-name cfg)))
+
+  (def- sid-valid-p ((sid str)) -> bool
+    (and (fx= (len sid) 22)
+         (match (crypto/base64url-nopad-decode sid)
+           ((res/Ok raw) (fx= (len raw) 16))
+           ((res/Err _) nil))))
+
+  (def- encode-payload ((s mvc/SessionData)) -> str
+    (cat "{\"sid\":" (json/quote-str (mvc/sessiondata-sid s)) ",\"uid\":" (str (mvc/sessiondata-uid s))
+      ",\"ep\":" (str (mvc/sessiondata-epoch s)) ",\"abs\":" (str (mvc/sessiondata-abs-exp s))
+      (match (mvc/sessiondata-flash s)
+        ((mvc/FlashNone) "")
+        ((mvc/FlashNotice msg) (cat ",\"fn\":" (json/quote-str msg)))
+        ((mvc/FlashAlert msg) (cat ",\"fa\":" (json/quote-str msg)))) "}"))
+
+  (def- (decode-flash a) ((obj (map str a))) -> (res/Result mvc/Flash str)
+    (let ((fn (get obj "fn")) (fa (get obj "fa")))
+      (cond
+        ((and (not (has obj "fn")) (not (has obj "fa"))) (res/Ok (mvc/FlashNone)))
+        ((and (stringp fn) (not (has obj "fa"))) (res/Ok (mvc/FlashNotice fn)))
+        ((and (stringp fa) (not (has obj "fn"))) (res/Ok (mvc/FlashAlert fa)))
+        (t (res/Err "session: invalid flash")))))
+
+  (def- (payload-int a) ((obj (map str a)) (key str)) -> i64
+    (let ((v (get obj key))) (if (fixnump v) v -1)))
+
+  (def- data-valid-p ((s mvc/SessionData) (now i64)) -> bool
+    (and (fx> now 0) (fx> (mvc/sessiondata-abs-exp s) now) (sid-valid-p (mvc/sessiondata-sid s))
+         (fx>= (mvc/sessiondata-uid s) 0) (fx>= (mvc/sessiondata-epoch s) 0)
+         (or (fx> (mvc/sessiondata-uid s) 0) (fx= (mvc/sessiondata-epoch s) 0))))
+
+  (def- decode-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
+    (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge")
+      (let* ((parsed (json/parse-unique payload)) (obj (cdr parsed)))
+        (if (not (and (car parsed) (mapp obj))) (res/Err "session: invalid payload")
+          (match (decode-flash obj)
+            ((res/Err e) (res/Err e))
+            ((res/Ok flash)
+             (let ((s (mvc/make-sessiondata (json/get-str obj "sid" "") (payload-int obj "uid")
+                        (payload-int obj "ep") (payload-int obj "abs") flash nil)))
+               (if (data-valid-p s now) (res/Ok s) (res/Err "session: expired or invalid payload")))))))))
+
+  (def session-cookie-open ((cfg mw/CookieCfg) (value str) (now i64)) -> (res/Result mvc/SessionData str)
+    (match (mw/cookie-open cfg value now)
+      ((res/Err e) (res/Err e))
+      ((res/Ok payload) (decode-payload payload now))))
+
+  (def session-cookie-seal ((cfg mw/CookieCfg) (nonce str) (s mvc/SessionData) (now i64)) -> (res/Result str str)
+    (cond
+      ((not (data-valid-p s now)) (res/Err "session: expired or invalid payload"))
+      ((fx> (len (mvc/flash-message (mvc/sessiondata-flash s))) 2000) (res/Err "ErrSessionTooLarge"))
+      (t
+       (let* ((payload (encode-payload s))
+              (abs-left (fx- (mvc/sessiondata-abs-exp s) now))
+              (age (if (fx< abs-left (mw/cookiecfg-max-age cfg)) abs-left (mw/cookiecfg-max-age cfg)))
+              (bounded (mw/make-cookiecfg (mw/cookiecfg-name cfg) (mw/cookiecfg-key-id cfg) (mw/cookiecfg-keys cfg)
+                         (mw/cookiecfg-host cfg) (mw/cookiecfg-tls cfg) age (mw/cookiecfg-same-site cfg))))
+         (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge") (mw/cookie-seal bounded nonce payload now))))))
+
+  ;; Absence is different from a present but invalid cookie; neither authenticates a mutation.
+  (def session-read ((cfg mw/CookieCfg) (req wt/WebReq) (now i64)) -> (res/Result (? mvc/SessionData) str)
+    (let ((value (mw/req-cookie-get req (session-cookie-name cfg))))
+      (if (null value) (res/Ok nil)
+        (match (session-cookie-open cfg value now)
+          ((res/Err e) (res/Err e)) ((res/Ok s) (res/Ok s))))))
+
+  (def session-cache-private ((resp wt/WebResp)) -> wt/WebResp
+    (wt/resp-with-header resp "Cache-Control" "private, no-store"))
+
+  (def session-start ((cfg SessionCfg) (entropy mvc/MvcEntropy) (now i64)) -> (res/Result mvc/SessionData str)
+    (let ((sid (mvc/mvcentropy-sid-rand entropy)) (age (sessioncfg-absolute-age cfg)))
+      (if (and (fx> now 0) (fx> age 0) (fx<= age (fx- 576460752303423489 now)) (sid-valid-p sid))
+        (res/Ok (mvc/session-anonymous sid (fx+ now age)))
+        (res/Err "session: invalid clock, lifetime or sid entropy"))))
+
+  ;; Use the injected SID exactly once per session. Reusing the current SID is an error.
+  (def session-rotate-data ((old mvc/SessionData) (entropy mvc/MvcEntropy) (now i64)) -> (res/Result mvc/SessionData str)
+    (let* ((sid (mvc/mvcentropy-sid-rand entropy))
+           (s (mvc/make-sessiondata sid (mvc/sessiondata-uid old) (mvc/sessiondata-epoch old)
+                (mvc/sessiondata-abs-exp old) (mvc/sessiondata-flash old) t)))
+      (if (and (not (equal sid (mvc/sessiondata-sid old))) (data-valid-p s now))
+        (res/Ok s) (res/Err "session: invalid rotation"))))
+
+  ;; A changed identity has not been verified in this request. Never keep the old user or role.
+  (def- rotated-context ((ctx mvc/MvcCtx) (next mvc/SessionData)) -> mvc/MvcCtx
+    (let* ((old (mvc/mvcctx-session ctx)) (rotated (mvc/mvcctx-with-session ctx next)))
+      (if (and (fx= (mvc/sessiondata-uid old) (mvc/sessiondata-uid next))
+               (fx= (mvc/sessiondata-epoch old) (mvc/sessiondata-epoch next)))
+        rotated
+        (let* ((env (mvc/mvcctx-env ctx))
+               (anonymous (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env)
+                            (wt/reqenv-nonce env) nil "" (wt/reqenv-tenant env))))
+          (mvc/mvcctx-with-env (mvc/mvcctx-with-user rotated nil) anonymous)))))
+
+  ;; Return a new context so any forms rendered after explicit rotation use the new SID's CSRF token.
+  (def session-rotate-id ((cfg SessionCfg) (ctx mvc/MvcCtx) (uid i64) (epoch i64)) -> (res/Result mvc/MvcCtx str)
+    (let* ((old (mvc/mvcctx-session ctx))
+           (s (mvc/make-sessiondata (mvc/sessiondata-sid old) uid epoch (mvc/sessiondata-abs-exp old) (mvc/FlashNone) t)))
+      (match (session-rotate-data s (mvc/mvcctx-entropy ctx) (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok next) (session-refresh-csrf cfg (rotated-context ctx next))))))
+
+  (def session-origin-ok-p ((req wt/WebReq) (origin str)) -> bool
+    (let ((o (wt/req-header-get req "origin")) (site (wt/req-header-get req "sec-fetch-site")))
+      (and (or (not (null o)) (not (null site)))
+           (or (null site) (equal site "same-origin"))
+           (or (null o) (and (not (equal origin "")) (equal o origin))))))
+
+  (def- csrf-key-and-sid-p ((key str) (sid str)) -> bool
+    (and (fx= (len key) 32) (fx> (len sid) 0)))
+
+  (def session-csrf-token ((key str) (sid str) (entropy mvc/MvcEntropy)) -> (res/Result str str)
+    (if (csrf-key-and-sid-p key sid) (mw/csrf-make-token key sid (mvc/mvcentropy-csrf-mask32 entropy))
+      (res/Err "csrf: invalid key or session")))
+
+  ;; Bind the context token to its current session, leaving it empty if there is no SID.
+  (def session-refresh-csrf ((cfg SessionCfg) (ctx mvc/MvcCtx)) -> (res/Result mvc/MvcCtx str)
+    (let* ((sid (mvc/sessiondata-sid (mvc/mvcctx-session ctx)))
+           (token (if (equal sid "") (res/Ok "")
+                    (session-csrf-token (sessioncfg-csrf-key cfg) sid (mvc/mvcctx-entropy ctx)))))
+      (match token
+        ((res/Err e) (res/Err e))
+        ((res/Ok csrf) (res/Ok (mvc/mvcctx-with-csrf-token ctx csrf))))))
+
+  ;; Reject whitespace and coalesced values before verifying a singleton token header.
+  (def- header-token-clean-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (fx> b 32) (fx< b 127) (not (fx= b 44)) (header-token-clean-p s (fx+ i 1))))))
+
+  (def session-csrf-check ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams))
+      -> (res/Result bool wt/WebErr)
+    (if (not (session-origin-ok-p req (sessioncfg-origin cfg)))
+      (res/Err (wt/WebErrForbidden "CSRF origin check failed"))
+      (let ((header (wt/req-header-get req "x-csrf-token")))
+        (match (core/rawparams-get-scalar form "_csrf")
+          ((res/Err _) (res/Err (wt/WebErrBadRequest "duplicate CSRF field")))
+          ((res/Ok hidden)
+           (cond
+             ((and (not (null header)) (not (header-token-clean-p header 0)))
+              (res/Err (wt/WebErrBadRequest "malformed X-CSRF-Token")))
+             ((and (not (null header)) (not (null hidden)) (not (equal header hidden)))
+              (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
+             (t
+              (let ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s)))
+                (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid) (mw/csrf-verify-token key sid token))
+                  (res/Ok t) (res/Err (wt/WebErrForbidden "CSRF token verification failed"))))))))))))

@@ -732,6 +732,8 @@
     ((equal name "ffi-write-f64")   (list 3 "rt_ffi_write_f64" "rt_clo_ffi_write_f64"))
     ((equal name "ffi-alloc-buf")   (list 1 "rt_ffi_alloc_buf" "rt_clo_ffi_alloc_buf"))
     ((equal name "ffi-free-buf")    (list 2 "rt_ffi_free_buf" "rt_clo_ffi_free_buf"))
+    ((equal name "ffi-state-get")   (list 0 "rt_ffi_state_get" "rt_clo_ffi_state_get"))
+    ((equal name "ffi-state-set")   (list 1 "rt_ffi_state_set" "rt_clo_ffi_state_set"))
     ((equal name "ffi-secret-alloc") (list 1 "rt_ffi_secret_alloc" "rt_clo_ffi_secret_alloc"))
     ((equal name "ffi-zeroize!")    (list 2 "rt_ffi_zeroize" "rt_clo_ffi_zeroize"))
     ((equal name "ffi-read-u8")     (list 2 "rt_ffi_read_u8" "rt_clo_ffi_read_u8"))

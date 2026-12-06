@@ -1290,6 +1290,7 @@
                      (16 (equal lbl "rt_cli_call_args"))
                      (else nil)))
                (100 (and (fx= n 16) (or (equal lbl "rt_dead_thr_head") (equal lbl "rt_dead_thr_lock"))))
+               (102 (and (fx= n 17) (equal lbl "rt_ffi_state_root")))
                (104 (case n
                       (10 (equal lbl "rt_hs_next"))
                       (11 (equal lbl "rt_hs_slots"))

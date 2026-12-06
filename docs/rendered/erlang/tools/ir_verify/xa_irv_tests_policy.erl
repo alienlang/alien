@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 8 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 9 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -735,8 +735,102 @@ xav_pol_neg_call_cases() ->
                 [[0, "xfn_v1n24"], [18, 5], [1, 5, 4], [20, 0], [1, 4, 5], [19, 5], [21], [47, "xfn_other_unit"]]
             ),
             "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit"
+        ],
+        [
+            "v1-neg-ubnd-post-call",
+            nil,
+            xav_pol_jtbl_dump(
+                "xfn_v1n25",
+                0,
+                [
+                    [0, "xfn_v1n25"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 0, 0],
+                    [4, 7, 7],
+                    [9, "rt_b_car"],
+                    [15, 11, "xjtbl_v1n25"],
+                    [44, 11, 11, 0],
+                    [60, 11],
+                    [0, "xjta_v1n25"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, "xjtd_v1n25"],
+                    [4, 0, 15],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ],
+                [["xjtbl_v1n25", "xjta_v1n25", "xjtd_v1n25"]]
+            ),
+            "not proven in [0, 2)"
+        ],
+        [
+            "v1-neg-escape-xchg-rbp",
+            nil,
+            xav_pol_dump(
+                "xfn_v1n26",
+                0,
+                [[0, "xfn_v1n26"], [18, 5], [1, 5, 4], [20, 0], [73, 7, 0, 5], [1, 4, 5], [19, 5], [21]]
+            ),
+            "frame-derived address escapes through a memory store"
         ]
     ].
+
+%% Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
+%% and standalone `xav-amir-step-inst` call ubnd clearing.
+% local
+% -spec xav_run_rslots_ubnd_unit_tests(list()) -> any().
+xav_run_rslots_ubnd_unit_tests(RtA) ->
+    A18 = xav_rs_put(0, -160, alloc),
+    A19 = xav_rs_put(0, -168, alloc),
+    F19 = xav_rs_put(0, -168, fx),
+    A37 = xav_rs_put(0, -312, alloc),
+    A38 = xav_rs_put(0, -320, alloc),
+    A39 = xav_rs_put(0, -328, alloc),
+    F39 = xav_rs_put(0, -328, fx),
+    C0 = xav_rs_put(0, -16, custom),
+    C39 = xav_rs_put(0, -328, custom),
+    StPre = xav_amir_mk_st(-16, 0, 3, 4096, 0, 1515543125, 0, nil, 0, 0, #{}, al_put(#{}, 0, 2), 1),
+    {values, Okc, StPost, _Errc} = xav_amir_step_inst(
+        [9, "rt_b_car"],
+        nil,
+        1515543125,
+        0,
+        0,
+        StPre,
+        "u_call",
+        0,
+        0,
+        nil,
+        #{},
+        RtA,
+        #{}
+    ),
+    case (not ((xav_rs_get(xav_rslots_merge(A18, 0), -160) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A19, 0), -168) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A19, F19), -168) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A19, A19), -168) =:= alloc) andalso
+        (xav_rs_get(xav_rslots_merge(A37, 0), -312) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A38, 0), -320) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A39, 0), -328) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A39, F39), -328) =:= true) andalso
+        (xav_rs_get(xav_rslots_merge(A39, A39), -328) =:= alloc))) of
+        true -> {values, nil, "rslots unit failed: slot 18/19/39 'alloc merge mismatch"};
+        false -> case (not ((xav_rs_get(C0, -16) =:= custom) andalso
+            al_truthy(xav_amir_rslots_has_gc_p(C0, true, true, 1)) andalso
+            al_null(xav_rs_get(xav_rslots_merge(F39, C39), -328)) andalso
+            al_null(xav_rs_get(xav_rslots_drop_fx(F19), -168)))) of
+            true -> {values, nil, "rslots unit failed: unknown tag overflow or drop-fx mismatch"};
+            false -> case (not (al_truthy(Okc) andalso (al_at(StPost, 12) =:= 0) andalso (al_len(al_at(StPost, 11)) =:= 0))) of
+                true -> {values, nil, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call"};
+                false -> {values, true, nil}
+            end
+        end
+    end.
 
 %% Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables.
 % local
@@ -789,19 +883,24 @@ xav_run_pol_neg_loop(Cases, RtA, RtB, Cnt) ->
             end
     end.
 
-%% Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives).
+%% Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units).
 % -spec xav_run_v1_policy_tests(list()) -> any().
 xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = (xav_pol_neg_jtbl_cases() ++ xav_pol_neg_call_cases()),
-    {values, Okp, Np, Errp} = xav_run_pol_pos_loop(xav_pol_pos_cases(), RtA, RtB, 0),
-    case (Okp =:= nil orelse Okp =:= []) of
-        true -> {values, nil, 0, 0, Errp};
+    {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
+    case (Oku =:= nil orelse Oku =:= []) of
+        true -> {values, nil, 0, 0, Erru};
         false ->
-            {values, Okn, Nn, Errn} = xav_run_pol_neg_loop(Negs, RtA, RtB, 0),
-            case (Okn =:= nil orelse Okn =:= []) of
-                true -> {values, nil, Np, Nn, Errn};
-                false -> {values, true, Np, Nn, nil}
+            {values, Okp, Np, Errp} = xav_run_pol_pos_loop(xav_pol_pos_cases(), RtA, RtB, 0),
+            case (Okp =:= nil orelse Okp =:= []) of
+                true -> {values, nil, 0, 0, Errp};
+                false ->
+                    {values, Okn, Nn, Errn} = xav_run_pol_neg_loop(Negs, RtA, RtB, 0),
+                    case (Okn =:= nil orelse Okn =:= []) of
+                        true -> {values, nil, Np, Nn, Errn};
+                        false -> {values, true, Np, Nn, nil}
+                    end
             end
     end.
 
@@ -813,6 +912,29 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
@@ -826,4 +948,8 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

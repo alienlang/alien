@@ -1816,6 +1816,8 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "ffi-secret-alloc",
     "ffi-skip-json-ws",
     "ffi-span-eq",
+    "ffi-state-get",
+    "ffi-state-set",
     "ffi-write-i32",
     "ffi-write-leb128",
     "ffi-write-zigzag",

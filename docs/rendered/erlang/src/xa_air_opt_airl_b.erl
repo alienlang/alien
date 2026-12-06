@@ -5387,21 +5387,57 @@ xa_air_opt_l_fn_core(Fn0) ->
         true -> [al_car(Tr)];
         false -> xa_air_opt_l_sb_pos_core(al_car(Tr), Blkidx0, Rr0, HasHnd, HasHcase)
     end,
-    Tr0 = case al_truthy(al_cdr(Sp)) of
-        true -> xa_air_opt_l_jump_thread_core_opt(al_car(Sp), HasHcase);
-        false -> [al_car(Sp)]
+    SpBlks = al_car(Sp),
+    SpNb = al_len(SpBlks),
+    SpGrown = (not (SpNb =:= Nb)),
+    Blkidx1 = case al_truthy(SpGrown) of
+        true -> xa_air_opt_l_build_blkidx(SpBlks, 0, SpNb, #{});
+        false -> Blkidx0
     end,
-    Rr1 = case al_truthy(al_cdr(Sp)) of
+    Valtbl1 = case al_truthy(SpGrown) of
+        true ->
+            Vr1 = xa_air_opt_rebuild_vt_loop(SpBlks, 0, SpNb, #{}, nil, 0),
+            case (Vr1 =:= nil orelse Vr1 =:= []) of
+                true -> Valtbl0;
+                false -> al_nth(0, Vr1)
+            end;
+        false -> Valtbl0
+    end,
+    Sp2 = case al_truthy(al_cdr(Sp)) of
+        true -> xa_air_opt_l_sb_pos_core(SpBlks, Blkidx1, nil, HasHnd, HasHcase);
+        false -> [SpBlks]
+    end,
+    SpBlks2 = al_car(Sp2),
+    Sp2Nb = al_len(SpBlks2),
+    Sp2Grown = (not (Sp2Nb =:= SpNb)),
+    Blkidx2 = case al_truthy(Sp2Grown) of
+        true -> xa_air_opt_l_build_blkidx(SpBlks2, 0, Sp2Nb, #{});
+        false -> Blkidx1
+    end,
+    Valtbl2 = case al_truthy(Sp2Grown) of
+        true ->
+            Vr2 = xa_air_opt_rebuild_vt_loop(SpBlks2, 0, Sp2Nb, #{}, nil, 0),
+            case (Vr2 =:= nil orelse Vr2 =:= []) of
+                true -> Valtbl1;
+                false -> al_nth(0, Vr2)
+            end;
+        false -> Valtbl1
+    end,
+    Tr0 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2))) of
+        true -> xa_air_opt_l_jump_thread_core_opt(SpBlks2, HasHcase);
+        false -> [SpBlks2]
+    end,
+    Rr1 = case (al_truthy(al_cdr(Sp)) orelse al_truthy(al_cdr(Sp2))) of
         true -> nil;
         false -> Rr0
     end,
-    Sc = case (Nb =< 1) of
+    Sc = case (Sp2Nb =< 1) of
         true ->
             [
                 al_car(Tr0),
-                Blkidx0,
+                Blkidx2,
                 nil,
-                case (Nb =:= 1) of
+                case (Sp2Nb =:= 1) of
                     true -> al_cons([0], al_put(#{}, 0, 0));
                     false -> nil
                 end
@@ -5410,8 +5446,8 @@ xa_air_opt_l_fn_core(Fn0) ->
             xa_air_opt_l_simp_cfg_core(
                 al_car(Tr0),
                 Blocks0,
-                Blkidx0,
-                Valtbl0,
+                Blkidx2,
+                Valtbl2,
                 Rr1,
                 case HasHnd of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasHcase end,
                 HasHcase
@@ -5421,7 +5457,7 @@ xa_air_opt_l_fn_core(Fn0) ->
     ScBlkidx = al_nth(1, Sc),
     ScChg = al_nth(2, Sc),
     ScRr = al_nth(3, Sc),
-    Gv = xa_air_opt_gvn_jt(ScBlks, ScBlkidx, ScRr, nil, Valtbl0, HasHnd, HasHcase),
+    Gv = xa_air_opt_gvn_jt(ScBlks, ScBlkidx, ScRr, nil, Valtbl2, HasHnd, HasHcase),
     Tr1 = case al_truthy(al_nth(2, Gv)) of
         true -> xa_air_opt_l_jump_thread_core_opt(al_car(Gv), HasHcase);
         false -> [al_car(Gv)]

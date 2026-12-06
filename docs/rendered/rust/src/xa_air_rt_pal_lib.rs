@@ -981,6 +981,13 @@ fn xa_air_rt_pal_lib_init_and_rollback() -> Val {
                         ]
                     ],
                     vec![
+                        sym("store"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_ffi_state_root"]],
+                        0,
+                        7
+                    ],
+                    vec![
                         sym("store-rel"),
                         sym("i64"),
                         vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_const_frozen"]],

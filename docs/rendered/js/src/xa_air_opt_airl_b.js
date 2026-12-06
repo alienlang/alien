@@ -4252,18 +4252,59 @@ function xaAirOptLFnCore(fn0) {
       ? cons(head(tr), null)
       : xaAirOptLSbPosCore(head(tr), blkidx0, rr0, hasHnd, hasHcase)
   );
-  const tr0 = (al_truthy(tail(sp)) ? xaAirOptLJumpThreadCoreOpt(head(sp), hasHcase) : cons(head(sp), null));
-  const rr1 = (al_truthy(tail(sp)) ? null : rr0);
+  const spBlks = head(sp);
+  const spNb = al_len(spBlks);
+  const spGrown = al_bool((!(spNb === nb)));
+  const blkidx1 = (al_truthy(spGrown) ? xaAirOptLBuildBlkidx(spBlks, 0n, spNb, new Map()) : blkidx0);
+  const valtbl1 = (
+    al_truthy(spGrown)
+      ? (() => {
+        const vr1 = xaAirOptRebuildVtLoop(spBlks, 0n, spNb, new Map(), null, 0n);
+        if ((vr1 === null)) {
+          return valtbl0;
+        } else {
+          return nth(0n, vr1);
+        }
+      })()
+      : valtbl0
+  );
+  const sp2 = (
+    al_truthy(tail(sp))
+      ? xaAirOptLSbPosCore(spBlks, blkidx1, null, hasHnd, hasHcase)
+      : cons(spBlks, null)
+  );
+  const spBlks2 = head(sp2);
+  const sp2Nb = al_len(spBlks2);
+  const sp2Grown = al_bool((!(sp2Nb === spNb)));
+  const blkidx2 = (al_truthy(sp2Grown) ? xaAirOptLBuildBlkidx(spBlks2, 0n, sp2Nb, new Map()) : blkidx1);
+  const valtbl2 = (
+    al_truthy(sp2Grown)
+      ? (() => {
+        const vr2 = xaAirOptRebuildVtLoop(spBlks2, 0n, sp2Nb, new Map(), null, 0n);
+        if ((vr2 === null)) {
+          return valtbl1;
+        } else {
+          return nth(0n, vr2);
+        }
+      })()
+      : valtbl1
+  );
+  const tr0 = (
+    (al_truthy(tail(sp)) || al_truthy(tail(sp2)))
+      ? xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase)
+      : cons(spBlks2, null)
+  );
+  const rr1 = ((al_truthy(tail(sp)) || al_truthy(tail(sp2))) ? null : rr0);
   const sc = (
-    (nb <= 1n)
-      ? [head(tr0), blkidx0, null, ((nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
-      : xaAirOptLSimpCfgCore(head(tr0), blocks0, blkidx0, valtbl0, rr1, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
+    (sp2Nb <= 1n)
+      ? [head(tr0), blkidx2, null, ((sp2Nb === 1n) ? cons([0n], mapPut(new Map(), 0n, 0n)) : null)]
+      : xaAirOptLSimpCfgCore(head(tr0), blocks0, blkidx2, valtbl2, rr1, (al_truthy(hasHnd) ? hasHnd : hasHcase), hasHcase)
   );
   const scBlks = nth(0n, sc);
   const scBlkidx = nth(1n, sc);
   const scChg = nth(2n, sc);
   const scRr = nth(3n, sc);
-  const gv = xaAirOptGvnJt(scBlks, scBlkidx, scRr, null, valtbl0, hasHnd, hasHcase);
+  const gv = xaAirOptGvnJt(scBlks, scBlkidx, scRr, null, valtbl2, hasHnd, hasHcase);
   const tr1 = (al_truthy(nth(2n, gv)) ? xaAirOptLJumpThreadCoreOpt(head(gv), hasHcase) : cons(head(gv), null));
   const fd = xaAirOptLFuseDiamondsCore(head(tr1), scBlkidx, hasHnd, hasHcase);
   const pr = xaAirOptPruneUnreachableWithRpo(

@@ -1194,8 +1194,8 @@
          (aliases (car r)))
     (if (fx= (map-len aliases) 0) (reverse xs) (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
-;; Assemble user data, optionally pooling native AOT runtime constants before relocation layout.
-(def xa-build-user-data-opts (mod pool-p)
+;; Assemble user data, optionally pooling native constants and appending the native backtrace extension.
+(def xa-build-user-data-opts (mod pool-p btbl-p)
   (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
          (rsyms (reverse (xa-cmod-xcmsymord mod)))
          (d0 (xa-asm nil (label "xa_user_globals_start")))
@@ -1216,23 +1216,24 @@
                 d8))
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
-         (expnames (xa-export-names-for mod)))
-    (->> d10
-      (xa-emit-data-exports-body expnames mod)
-      xa-emit-exports-btbl-term-onto
-      (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
-      (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)
-      xa-emit-exports-term-onto
-      (xa-emit-data-prof-table mod)
-      reverse)))
+         (d11 (xa-emit-data-exports-body (xa-export-names-for mod) mod d10))
+         (d12 (if btbl-p (xa-emit-data-btbl mod d11) d11)))
+    (->> d12 xa-emit-exports-term-onto (xa-emit-data-prof-table mod) reverse)))
+
+;; Append the metadata used to symbolize native return addresses, after the public export entries.
+(def xa-emit-data-btbl (mod acc)
+  (->> acc
+    xa-emit-exports-btbl-term-onto
+    (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
+    (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)))
 
 ;; Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 (def xa-build-user-data (mod)
-  (xa-build-user-data-opts mod nil))
+  (xa-build-user-data-opts mod nil t))
 
 ;; Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 (def xa-build-user-data-pooled (mod)
-  (xa-build-user-data-opts mod t))
+  (xa-build-user-data-opts mod t t))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod)

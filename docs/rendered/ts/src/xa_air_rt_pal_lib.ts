@@ -873,6 +873,7 @@ function xaAirRtPalLibInitAndRollback(): unknown {
               ]
             ]
           ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ffi_state_root"]], 0n, 7n],
           [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0n, 0n],
           [sym("call-void"), "rt_lib_free_orphans_raw"],
           [sym("call-void"), "rt_lib_free_perm_slabs"],

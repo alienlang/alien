@@ -1234,16 +1234,18 @@ func xaDwMinPos(a any, b any) any {
 }
 
 // Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-// (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
-// (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
-func xaDwRtEntries(s any, i any, n any, acc any) any {
+// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+// (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
+// definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+func xaDwRtEntries(s any, i any, n any, a64 any, acc any) any {
 	r := stringFind(s, "routine \"", i)
-	l := stringFind(s, "(label \"", i)
+	l := func() any { if alTruthy(a64) { return -1 }; return stringFind(s, "(label \"", i) }()
+	a := func() any { if alTruthy(a64) { return stringFind(s, "\n    (list 'lbl \"", i) }; return -1 }()
+	c := func() any { if alTruthy(a64) { return stringFind(s, "(cons '(lbl \"", i) }; return -1 }()
 	d := stringFind(s, "(def rt_", i)
 	u := stringFind(s, "(defun ", i)
 	k := stringFind(s, "(defun-local ", i)
-	j := xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), d), xaDwMinPos(u, k))
+	j := xaDwMinPos(xaDwMinPos(xaDwMinPos(r, l), xaDwMinPos(a, c)), xaDwMinPos(d, xaDwMinPos(u, k)))
 	if (j < 0) {
 		return reverse(acc)
 	} else if ((j == d) || (j == u) || (j == k)) {
@@ -1261,31 +1263,33 @@ func xaDwRtEntries(s any, i any, n any, acc any) any {
 			s,
 			e,
 			n,
+			a64,
 			func() any { if ((b >= n) || alTruthy(xaStdIsDelim(alAt(s, b)))) { return acc }; return alCons(alCons(alSub(s, b, e), j), acc) }(),
 		)
 	} else {
 		q := alWrap((stringFind(s, "\"", j) + 1))
 		e := stringFind(s, "\"", q)
+		off := func() any { if (j == a) { return alWrap((j + 1)) }; return j }()
 		if (e < 0) {
 			return reverse(acc)
 		} else {
-			return xaDwRtEntries(s, alWrap((e + 1)), n, alCons(alCons(alSub(s, q, e), j), acc))
+			return xaDwRtEntries(s, alWrap((e + 1)), n, a64, alCons(alCons(alSub(s, q, e), off), acc))
 		}
 	}
 }
 
-// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
-// replaces an earlier one, as `xa-dw-lines-map` adds them).
-func xaDwScanRtSource(s any, file any, m any) any {
-	ents := xaDwRtEntries(s, 0, alLen(s), nil)
+// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
+// (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+func xaDwScanRtSource(s any, file any, m any, a64 any) any {
+	ents := xaDwRtEntries(s, 0, alLen(s), a64, nil)
 	offs := xaDwEntsOffs(ents, nil)
 	lm := xaDwOffLineMap(offs, xaDwOffsLines(s, offs, 0, 1, nil), map[any]any{})
 	return xaDwLinesMap(xaDwEntsNames(ents, nil), xaDwEntsLines(ents, lm, nil), file, m)
 }
 
-// Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map.
+// Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
 // !caps: (!fs-ro !try)
-func xaDwScanRtSources(paths any, file any, m any) any {
+func xaDwScanRtSources(paths any, file any, m any, a64 any) any {
 	if (paths == nil) {
 		return m
 	} else {
@@ -1298,7 +1302,8 @@ func xaDwScanRtSources(paths any, file any, m any) any {
 		return xaDwScanRtSources(
 			alTail(paths),
 			alWrap((file + 1)),
-			func() any { if (txt == nil) { return m }; return xaDwScanRtSource(txt, file, m) }(),
+			func() any { if (txt == nil) { return m }; return xaDwScanRtSource(txt, file, m, a64) }(),
+			a64,
 		)
 	}
 }
@@ -2253,7 +2258,7 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 		xaDwLamOwners(mapKeys(tbl), map[any]any{}),
 		alAt(sc, 0),
 		alAt(sc, 1),
-		xaDwScanRtSources(rsrcs, 1, map[any]any{}),
+		xaDwScanRtSources(rsrcs, 1, map[any]any{}, a64),
 		alWrap((alLen(rsrcs) + 1)),
 	}
 	fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, nil), alAt(sc, 2))
