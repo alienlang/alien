@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 36 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1541,5 +1541,175 @@ function xaBeX64TrampClearErrOnto(lSkip, acc) {
   const __th_7 = cons([4n, 10n, -1n], __th_6);
   const __th_8 = cons([72n, 11n, 0n, 10n], __th_7);
   return cons([0n, lSkip], __th_8);
+}
+
+/** Helper: true if any instruction in `ir` has opcode `op`. */
+// local
+function xaBeX64StHasOpP(ir, op) {
+  if ((ir === null)) {
+    return null;
+  } else if ((head(head(ir)) === op)) {
+    return true;
+  } else {
+    return xaBeX64StHasOpP(tail(ir), op);
+  }
+}
+
+/** Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores. */
+function xaBeX64PeepSextSelftest() {
+  const p1 = xaBeX64LivenessOpt(
+    [
+      [135n, 2n, 0n, 0n],
+      [145n, 32n, 2n, 2n],
+      [14n, 6n, 1n, -4n],
+      [148n, 11n, 0n, 6n, 1n, 0n],
+      [135n, 0n, 11n, 0n],
+      [136n, 7n, 0n, 2n],
+      [21n]
+    ]
+  );
+  const p2 = xaBeX64LivenessOpt([[143n, 2n, 0n, 0n], [145n, 16n, 2n, 2n], [144n, 7n, 0n, 2n], [21n]]);
+  const p3 = xaBeX64LivenessOpt([[135n, 2n, 0n, 0n], [145n, 32n, 2n, 2n], [43n, 7n, 6n, 2n], [21n]]);
+  const n1 = xaBeX64LivenessOpt([[135n, 2n, 0n, 0n], [145n, 32n, 2n, 2n], [136n, 7n, 0n, 2n], [23n, 0n, 2n], [21n]]);
+  const n2 = xaBeX64LivenessOpt([[135n, 2n, 0n, 0n], [145n, 32n, 2n, 2n], [136n, 2n, 0n, 2n], [21n]]);
+  const n3 = xaBeX64LivenessOpt([[135n, 2n, 0n, 0n], [145n, 32n, 2n, 2n], [3n, 7n, 0n, 2n], [21n]]);
+  const n4 = xaBeX64LivenessOpt([[143n, 2n, 0n, 0n], [145n, 16n, 2n, 2n], [136n, 7n, 0n, 2n], [21n]]);
+  const n5 = xaBeX64LivenessOpt([[135n, 2n, 0n, 0n], [145n, 32n, 2n, 2n], [43n, 7n, 2n, 2n], [21n]]);
+  if (((!(al_truthy(xaBeX64StHasOpP(p1, 145n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(p2, 145n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(p3, 145n)))) &&
+    al_truthy(xaBeX64StHasOpP(n1, 145n)) &&
+    al_truthy(xaBeX64StHasOpP(n2, 145n)) &&
+    al_truthy(xaBeX64StHasOpP(n3, 145n)) &&
+    al_truthy(xaBeX64StHasOpP(n4, 145n)) &&
+    al_truthy(xaBeX64StHasOpP(n5, 145n)))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: dead movs{b,w,l}q peephole regression");
+  }
+}
+
+/** Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination. */
+function xaBeX64PeepCtzSelftest() {
+  const p1 = xaBeX64LivenessOpt(
+    [
+      [28n, 2n, 2n],
+      [5n, "e", ".Lz"],
+      [4n, 11n, 64n],
+      [78n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 0n],
+      [21n]
+    ]
+  );
+  const p2 = xaBeX64LivenessOpt(
+    [
+      [10n, 2n, 0n],
+      [5n, "e", ".Lz"],
+      [4n, 11n, 127n],
+      [139n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [33n, 0n, 63n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 64n],
+      [21n]
+    ]
+  );
+  const p3 = xaBeX64LivenessOpt(
+    [
+      [28n, 1n, 1n],
+      [5n, "ne", ".Lhit"],
+      [4n, 0n, 0n],
+      [21n],
+      [0n, ".Lhit"],
+      [4n, 11n, 64n],
+      [78n, 0n, 1n],
+      [76n, "e", 0n, 11n],
+      [21n]
+    ]
+  );
+  const n1 = xaBeX64LivenessOpt(
+    [
+      [28n, 2n, 2n],
+      [5n, "ne", ".Lz"],
+      [4n, 11n, 64n],
+      [78n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 0n],
+      [21n]
+    ]
+  );
+  const n2 = xaBeX64LivenessOpt(
+    [
+      [28n, 6n, 6n],
+      [5n, "e", ".Lmid"],
+      [28n, 2n, 2n],
+      [5n, "e", ".Lz"],
+      [0n, ".Lmid"],
+      [4n, 11n, 64n],
+      [78n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 0n],
+      [21n]
+    ]
+  );
+  const n3 = xaBeX64LivenessOpt(
+    [
+      [28n, 6n, 6n],
+      [5n, "e", ".Lz"],
+      [4n, 11n, 64n],
+      [78n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 0n],
+      [21n]
+    ]
+  );
+  const n4 = xaBeX64LivenessOpt(
+    [
+      [28n, 2n, 2n],
+      [5n, "e", ".Lz"],
+      [4n, 11n, 64n],
+      [78n, 0n, 2n],
+      [76n, "e", 0n, 11n],
+      [23n, 0n, 11n],
+      [21n],
+      [0n, ".Lz"],
+      [4n, 0n, 0n],
+      [21n]
+    ]
+  );
+  const n5 = xaBeX64LivenessOpt(
+    [
+      [28n, 1n, 1n],
+      [5n, "ne", ".Lhit"],
+      [7n, ".Lhit"],
+      [0n, ".Lhit"],
+      [4n, 11n, 64n],
+      [78n, 0n, 1n],
+      [76n, "e", 0n, 11n],
+      [21n]
+    ]
+  );
+  if (((!(al_truthy(xaBeX64StHasOpP(p1, 76n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(p2, 76n)))) &&
+    (!(al_truthy(xaBeX64StHasOpP(p3, 76n)))) &&
+    al_truthy(xaBeX64StHasOpP(n1, 76n)) &&
+    al_truthy(xaBeX64StHasOpP(n2, 76n)) &&
+    al_truthy(xaBeX64StHasOpP(n3, 76n)) &&
+    al_truthy(xaBeX64StHasOpP(n4, 76n)) &&
+    al_truthy(xaBeX64StHasOpP(n5, 76n)))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: non-zero bsf/bsr cmove peephole regression");
+  }
 }
 

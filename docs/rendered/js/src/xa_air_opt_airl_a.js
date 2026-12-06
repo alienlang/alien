@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2800,7 +2800,13 @@ function xaAirOptLSbposRtGatedP(rtn) {
                       al_equal(rtn, "rt_ffi_write_i64") ||
                       (
                         al_equal(rtn, "rt_ffi_read_f64") ||
-                        (al_equal(rtn, "rt_ffi_write_f64") || al_equal(rtn, "rt_ffi_parse_f64_to"))
+                        (
+                          al_equal(rtn, "rt_ffi_write_f64") ||
+                          (
+                            al_equal(rtn, "rt_ffi_parse_f64_to") ||
+                            (al_equal(rtn, "rt_ffi_scan_copy_json_str") || al_equal(rtn, "rt_ffi_parse_i64_to"))
+                          )
+                        )
                       )
                     )
                   )
@@ -2819,42 +2825,36 @@ function xaAirOptLSbposRtPureP(rtn) {
   return al_or(
     xaAirOptLSbposRtGatedP(rtn),
     () => (
-      al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
+      al_equal(rtn, "rt_b_bytes_find_json_special") ||
       (
-        al_equal(rtn, "rt_ffi_parse_i64_to") ||
+        al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
         (
-          al_equal(rtn, "rt_b_bytes_find_json_special") ||
+          al_equal(rtn, "rt_b_bytes_find_byte") ||
           (
-            al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
+            al_equal(rtn, "rt_b_bytes_find_byte_in") ||
             (
-              al_equal(rtn, "rt_b_bytes_find_byte") ||
+              al_equal(rtn, "rt_b_bytes_u32_at") ||
               (
-                al_equal(rtn, "rt_b_bytes_find_byte_in") ||
+                al_equal(rtn, "rt_b_string_eq_at") ||
                 (
-                  al_equal(rtn, "rt_b_bytes_u32_at") ||
+                  al_equal(rtn, "rt_b_char_code_at") ||
                   (
-                    al_equal(rtn, "rt_b_string_eq_at") ||
+                    al_equal(rtn, "rt_add2") ||
                     (
-                      al_equal(rtn, "rt_b_char_code_at") ||
+                      al_equal(rtn, "rt_sub2") ||
                       (
-                        al_equal(rtn, "rt_add2") ||
+                        al_equal(rtn, "rt_mul2") ||
                         (
-                          al_equal(rtn, "rt_sub2") ||
+                          al_equal(rtn, "rt_add2_fold") ||
                           (
-                            al_equal(rtn, "rt_mul2") ||
+                            al_equal(rtn, "rt_sub2_fold") ||
                             (
-                              al_equal(rtn, "rt_add2_fold") ||
+                              al_equal(rtn, "rt_mul2_fold") ||
                               (
-                                al_equal(rtn, "rt_sub2_fold") ||
+                                al_equal(rtn, "rt_b_lt") ||
                                 (
-                                  al_equal(rtn, "rt_mul2_fold") ||
-                                  (
-                                    al_equal(rtn, "rt_b_lt") ||
-                                    (
-                                      al_equal(rtn, "rt_b_le") ||
-                                      (al_equal(rtn, "rt_b_gt") || (al_equal(rtn, "rt_b_ge") || al_equal(rtn, "rt_b_eq")))
-                                    )
-                                  )
+                                  al_equal(rtn, "rt_b_le") ||
+                                  (al_equal(rtn, "rt_b_gt") || (al_equal(rtn, "rt_b_ge") || al_equal(rtn, "rt_b_eq")))
                                 )
                               )
                             )
@@ -2962,7 +2962,13 @@ function xaAirOptLSbposSafeOpP(op) {
             al_equal(op, "l.shl") ||
             (
               al_equal(op, "l.shr") ||
-              (al_equal(op, "l.sar") || (al_equal(op, "l.select") || al_equal(op, "l.sext")))
+              (
+                al_equal(op, "l.sar") ||
+                (
+                  al_equal(op, "l.select") ||
+                  (al_equal(op, "l.sext") || (al_equal(op, "l.store") || al_equal(op, "l.storex")))
+                )
+              )
             )
           )
         )
@@ -3126,25 +3132,60 @@ function xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzM) {
     al_equal(rtn, "rt_ffi_read_i64") ||
     al_equal(rtn, "rt_ffi_write_i64") ||
     al_equal(rtn, "rt_ffi_read_f64") ||
-    al_equal(rtn, "rt_ffi_write_f64"))) {
-    const a2 = (pairp(tail(tail(args))) ? nth(2n, args) : null);
-    if (((!(a2 === null)) && al_eq(xaAirVOpTag(a2), sym("var")) && zeroM.has(xaAirVOpArg1(a2)))) {
-      return mapPut(nzM, p1, true);
-    } else {
-      return nzM;
-    }
+    al_equal(rtn, "rt_ffi_write_f64") ||
+    al_equal(rtn, "rt_ffi_ptr_add"))) {
+    return mapPut(nzM, p1, true);
   } else {
     return nzM;
   }
 }
 
+/** True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path. */
+function xaAirOptLSbposRtFixRetP(rtn) {
+  return (
+    al_equal(rtn, "rt_ffi_read_u8") ||
+    (
+      al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
+      (
+        al_equal(rtn, "rt_ffi_parse_i64_to") ||
+        (
+          al_equal(rtn, "rt_ffi_parse_f64_to") ||
+          (al_equal(rtn, "rt_ffi_find_json_special") || al_equal(rtn, "rt_ffi_skip_json_ws"))
+        )
+      )
+    )
+  );
+}
+
 /**
- * True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word` and any
- * instruction whose refinement facts already carry the "fix" bit (e.g. `call.rt` with a proven fix return
- * or a prior `h.check fix` forwarded from AIR-H).
+ * True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
+ * instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
+ * runtime routine proven to always return a tagged fixnum on normal return.
  */
 function xaAirOptLSbposDefAddsFixP(op, ins) {
-  return (al_equal(op, "l.fix.word") ? true : xaAirVHasFactP(xaAirInstFacts(ins), "fix"));
+  return (
+    al_equal(op, "l.fix.word")
+      ? true
+      : al_or(
+        xaAirVHasFactP(xaAirInstFacts(ins), "fix"),
+        () => (
+          al_equal(op, "call.rt")
+            ? (() => {
+              const a0 = head(xaAirInstArgs(ins));
+              return (
+                (!(a0 === null))
+                  ? (
+                    al_eq(xaAirVOpTag(a0), sym("imm-sym"))
+                      ? xaAirOptLSbposRtFixRetP(al_str(xaAirVOpArg1(a0)))
+                      : null
+                  )
+                  : null
+              );
+            })()
+            : null
+        )
+      )
+  );
 }
 
 /**
@@ -3165,9 +3206,9 @@ function xaAirOptLSbposInitFixVParams(params, acc) {
 }
 
 /** Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates. */
-function xaAirOptLSbposPrescanInsts(insts, i, n, hasCand, zeroM, vbM, a7M, fixM, gt0M) {
+function xaAirOptLSbposPrescanInsts(insts, i, n, hasCand, zeroM, vbM, a7M, fixM, nfixM, gt0M) {
   if ((i >= n)) {
-    return [hasCand, zeroM, vbM, a7M, fixM, gt0M];
+    return [hasCand, zeroM, vbM, a7M, fixM, nfixM, gt0M];
   } else {
     const ins = al_vec_ref(insts, i);
     const op0 = xaAirInstOp(ins);
@@ -3176,14 +3217,6 @@ function xaAirOptLSbposPrescanInsts(insts, i, n, hasCand, zeroM, vbM, a7M, fixM,
     const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
     const args = xaAirInstArgs(ins);
     const attrs = xaAirInstAttrs(ins);
-    const cand1 = (
-      al_truthy(hasCand)
-        ? hasCand
-        : al_or(
-          xaAirOptLSbposTcSbP(op, args, attrs),
-          () => al_bool((!(xaAirOptLSbposGt0Var(op, args) === null)))
-        )
-    );
     const z1 = (
       ((!(d0 === null)) &&
         al_equal(op, "h.const") &&
@@ -3207,20 +3240,36 @@ function xaAirOptLSbposPrescanInsts(insts, i, n, hasCand, zeroM, vbM, a7M, fixM,
     const a71 = (((!(a7v === null)) && vb1.has(a7v)) ? mapPut(a7M, d0, vb1.get(a7v)) : a7M);
     const eq0v = (((!(d0 === null)) && al_equal(op, "l.eq")) ? xaAirOptLSbposVarImm(args, 0n) : null);
     const fix1 = (((!(eq0v === null)) && a71.has(eq0v)) ? mapPut(fixM, d0, a71.get(eq0v)) : fixM);
+    const ne0v = (((!(d0 === null)) && al_equal(op, "l.ne")) ? xaAirOptLSbposVarImm(args, 0n) : null);
+    const nfix1 = (((!(ne0v === null)) && a71.has(ne0v)) ? mapPut(nfixM, d0, a71.get(ne0v)) : nfixM);
     const gtv = ((!(d0 === null)) ? xaAirOptLSbposGt0Var(op, args) : null);
     const gt1 = ((!(gtv === null)) ? mapPut(gt0M, d0, gtv) : gt0M);
-    return xaAirOptLSbposPrescanInsts(insts, al_wrap((i + 1n)), n, cand1, z1, vb1, a71, fix1, gt1);
+    const cand1 = (
+      al_truthy(hasCand)
+        ? hasCand
+        : al_or(
+          xaAirOptLSbposTcSbP(op, args, attrs),
+          () => (
+            al_bool((!(xaAirOptLSbposGt0Var(op, args) === null))) ||
+            (
+              (al_bool((!(eq0v === null))) && al_bool(a71.has(eq0v))) ||
+              (al_bool((!(ne0v === null))) && al_bool(a71.has(ne0v)))
+            )
+          )
+        )
+    );
+    return xaAirOptLSbposPrescanInsts(insts, al_wrap((i + 1n)), n, cand1, z1, vb1, a71, fix1, nfix1, gt1);
   }
 }
 
 /** Prescans all reachable blocks in RPO order so every SSA def is seen before its uses. */
-function xaAirOptLSbposPrescanRpo(rpo, blocks, hasCand, zeroM, vbM, a7M, fixM, gt0M) {
+function xaAirOptLSbposPrescanRpo(rpo, blocks, hasCand, zeroM, vbM, a7M, fixM, nfixM, gt0M) {
   if ((rpo === null)) {
-    return [hasCand, zeroM, vbM, fixM, gt0M];
+    return [hasCand, zeroM, vbM, fixM, nfixM, gt0M];
   } else {
     const insts = xaAirBlkInsts(al_vec_ref(blocks, head(rpo)));
-    const r = xaAirOptLSbposPrescanInsts(insts, 0n, al_len(insts), hasCand, zeroM, vbM, a7M, fixM, gt0M);
-    return xaAirOptLSbposPrescanRpo(tail(rpo), blocks, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r), nth(4n, r), nth(5n, r));
+    const r = xaAirOptLSbposPrescanInsts(insts, 0n, al_len(insts), hasCand, zeroM, vbM, a7M, fixM, nfixM, gt0M);
+    return xaAirOptLSbposPrescanRpo(tail(rpo), blocks, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r), nth(4n, r), nth(5n, r), nth(6n, r));
   }
 }
 
@@ -3380,7 +3429,7 @@ function xaAirOptLSbposEdgeState(outPair, term, blkidx, info, dstB) {
       const fixV = nth(4n, st);
       const vbM = nth(2n, info);
       const fixM = nth(3n, info);
-      const gt0M = nth(4n, info);
+      const gt0M = nth(5n, info);
       if ((dstB === bf)) {
         if (sbEq2s.has(cn)) {
           return [true, posM, posV, nzV, fixV];
@@ -3434,7 +3483,7 @@ function xaAirOptLSbposSolveRpo(rpo, blocks, preds, blkidx, info, initBot, inM, 
   } else {
     const b = head(rpo);
     const ps = preds.get(b);
-    const stIn = (((b === 0n) || al_eq(ps, sym("handler")) || (ps === null)) ? initBot : (() => {
+    const stIn0 = (((b === 0n) || al_eq(ps, sym("handler")) || (ps === null)) ? initBot : (() => {
       const m = xaAirOptLSbposMeetPreds(ps, b, blocks, outM, blkidx, info, sym("top"));
       if (al_eq(m, sym("top"))) {
         return initBot;
@@ -3442,6 +3491,18 @@ function xaAirOptLSbposSolveRpo(rpo, blocks, preds, blkidx, info, initBot, inM, 
         return m;
       }
     })());
+    const bparams = ((b === 0n) ? null : xaAirBlkParams(al_vec_ref(blocks, b)));
+    const stIn = (
+      (bparams === null)
+        ? stIn0
+        : [
+          nth(0n, stIn0),
+          nth(1n, stIn0),
+          nth(2n, stIn0),
+          nth(3n, stIn0),
+          xaAirOptLSbposInitFixVParams(bparams, nth(4n, stIn0))
+        ]
+    );
     const prevIn = inM.get(b);
     const bchg = (al_bool((prevIn === null)) || al_bool((!(al_truthy(xaAirOptLSbposStateEqP(prevIn, stIn))))));
     const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
@@ -3520,6 +3581,24 @@ function xaAirOptLSbposRwInsts(insts, i, n, sb, posM, posV, nzV, fixV, sbLoads, 
       const nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, true);
       return xaAirOptLSbposRwInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nzV, fixV_2, sbLoads, info, mapPut(foldedB1, d0, sym("true")), cons(nins, acc0), true);
     } else if (((!(d0 === null)) &&
+      al_truthy((() => {
+        const fixM = nth(3n, info);
+        const fv = fixM.get(d0);
+        return (al_bool((!(fv === null))) && al_bool(fixV_2.has(fv)));
+      })()))) {
+      const acc0 = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
+      const nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, true);
+      return xaAirOptLSbposRwInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nzV, fixV_2, sbLoads, info, mapPut(foldedB1, d0, sym("true")), cons(nins, acc0), true);
+    } else if (((!(d0 === null)) &&
+      al_truthy((() => {
+        const nfixM = nth(4n, info);
+        const nfv = nfixM.get(d0);
+        return (al_bool((!(nfv === null))) && al_bool(fixV_2.has(nfv)));
+      })()))) {
+      const acc0 = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
+      const nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, null);
+      return xaAirOptLSbposRwInsts(insts, al_wrap((i + 1n)), n, sb, posM, posV, nzV, fixV_2, sbLoads, info, mapPut(foldedB1, d0, sym("false")), cons(nins, acc0), true);
+    } else if (((!(d0 === null)) &&
       al_equal(op, "call.rt") &&
       pairp(args) &&
       al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
@@ -3578,7 +3657,7 @@ function xaAirOptLSbPosCore(blocks, blkidx, rrOpt, hasHnd, hasHcase) {
   } else {
     const rr = ((rrOpt === null) ? xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) : rrOpt);
     const rpo = head(rr);
-    const info = xaAirOptLSbposPrescanRpo(rpo, blocks, null, new Map(), new Map(), new Map(), new Map(), new Map());
+    const info = xaAirOptLSbposPrescanRpo(rpo, blocks, null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
     if ((!(al_truthy(nth(0n, info))))) {
       return cons(blocks, null);
     } else {

@@ -1870,6 +1870,8 @@ def xa_be_x64_guard_selftest(cmod0):
 # Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
 def xa_be_x64_selftest():
     _jtbl_mask_check = xa_be_x64_jtbl_mask_selftest()
+    _peep_sext_check = xa_be_x64_peep_sext_selftest()
+    _peep_ctz_check = xa_be_x64_peep_ctz_selftest()
     abi_vec = xa_be_x64_rt_abi("rt_b_vec")
     abi_cons = xa_be_x64_rt_abi("rt_b_cons")
     abi_fxadd = xa_be_x64_rt_abi("rt_b_fx_add")
