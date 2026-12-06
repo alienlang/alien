@@ -6423,8 +6423,8 @@ func xaAirRtW1dBeamSearchA() any {
 			[]any{
 				alSym("let*"),
 				[]any{
-					[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("ws"), 11}}},
-					[]any{alSym("gp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("wg"), 11}}},
+					[]any{alSym("sa"), alSym("i64"), []any{alSym("+"), alSym("ws"), 11}},
+					[]any{alSym("ga"), alSym("i64"), []any{alSym("+"), alSym("wg"), 11}},
 					[]any{
 						alSym("ng"),
 						alSym("i64"),
@@ -6447,7 +6447,10 @@ func xaAirRtW1dBeamSearchA() any {
 					[]any{
 						alSym("k"),
 						alSym("i64"),
-						[]any{alSym("f64->i64"), []any{alSym("loadx"), alSym("f64"), alSym("sp"), alSym("b"), 8, 0}},
+						[]any{
+							alSym("f64->i64"),
+							[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("sa")}, alSym("b"), 8, 0},
+						},
 					},
 					[]any{alSym("sb"), alSym("i64"), []any{alSym("tc-load"), alSym("sandbox")}},
 					[]any{alSym("go"), alSym("i64"), 1},
@@ -6463,13 +6466,19 @@ func xaAirRtW1dBeamSearchA() any {
 						},
 						[]any{
 							alSym("=="),
-							[]any{alSym("f64->i64"), []any{alSym("loadx"), alSym("f64"), alSym("sp"), alSym("b"), 8, 8}},
+							[]any{
+								alSym("f64->i64"),
+								[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("sa")}, alSym("b"), 8, 8},
+							},
 							0,
 						},
 						[]any{alSym(">="), alSym("k"), 1},
 						[]any{
 							alSym(">="),
-							[]any{alSym("f64->i64"), []any{alSym("loadx"), alSym("f64"), alSym("sp"), alSym("b"), 8, 16}},
+							[]any{
+								alSym("f64->i64"),
+								[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("sa")}, alSym("b"), 8, 16},
+							},
 							alSym("k"),
 						},
 						[]any{alSym("<"), alSym("k"), 2147483648},
@@ -6499,7 +6508,14 @@ func xaAirRtW1dBeamSearchA() any {
 							[]any{
 								alSym("uf"),
 								alSym("f64"),
-								[]any{alSym("loadx"), alSym("f64"), alSym("sp"), []any{alSym("-"), alSym("b"), 1}, 8, 0},
+								[]any{
+									alSym("loadx"),
+									alSym("f64"),
+									[]any{alSym("i64->ptr"), alSym("sa")},
+									[]any{alSym("-"), alSym("b"), 1},
+									8,
+									0,
+								},
 							},
 							[]any{alSym("u"), alSym("i64"), []any{alSym("f64->i64"), alSym("uf")}},
 						},
@@ -6536,7 +6552,7 @@ func xaAirRtW1dBeamSearchA() any {
 											[]any{
 												alSym("sext"),
 												alSym("i64"),
-												[]any{alSym("loadx"), alSym("i32"), alSym("gp"), alSym("base"), 4, 0},
+												[]any{alSym("loadx"), alSym("i32"), []any{alSym("i64->ptr"), alSym("ga")}, alSym("base"), 4, 0},
 											},
 										},
 										[]any{alSym("i"), alSym("i64"), 0},
@@ -6570,7 +6586,7 @@ func xaAirRtW1dBeamSearchA() any {
 														[]any{
 															alSym("loadx"),
 															alSym("i32"),
-															alSym("gp"),
+															[]any{alSym("i64->ptr"), alSym("ga")},
 															[]any{alSym("+"), []any{alSym("+"), alSym("base"), 1}, alSym("i")},
 															4,
 															0,
@@ -6870,17 +6886,14 @@ func xaAirRtW1dBeamSearchB() any {
 			[]any{
 				alSym("let*"),
 				[]any{
-					[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 4096}},
-					[]any{alSym("ids"), alSym("ptr"), []any{alSym("alloca"), 2048}},
-					[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("ws"), 11}}},
-					[]any{alSym("gp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("wg"), 11}}},
+					[]any{alSym("buf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 4096}}},
+					[]any{alSym("ids"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2048}}},
+					[]any{alSym("sa"), alSym("i64"), []any{alSym("+"), alSym("ws"), 11}},
+					[]any{alSym("ga"), alSym("i64"), []any{alSym("+"), alSym("wg"), 11}},
 					[]any{
 						alSym("st"),
-						alSym("ptr"),
-						[]any{
-							alSym("i64->ptr"),
-							[]any{alSym("+"), []any{alSym("+"), alSym("ws"), 11}, []any{alSym("shl"), alSym("sl"), 3}},
-						},
+						alSym("i64"),
+						[]any{alSym("+"), alSym("sa"), []any{alSym("shl"), alSym("sl"), 3}},
 					},
 					[]any{
 						alSym("g32"),
@@ -6893,7 +6906,14 @@ func xaAirRtW1dBeamSearchB() any {
 								alSym("i32"),
 								[]any{
 									alSym("f64->i64"),
-									[]any{alSym("loadx"), alSym("f64"), alSym("sp"), []any{alSym("-"), alSym("sl"), 1}, 8, 0},
+									[]any{
+										alSym("loadx"),
+										alSym("f64"),
+										[]any{alSym("i64->ptr"), alSym("sa")},
+										[]any{alSym("-"), alSym("sl"), 1},
+										8,
+										0,
+									},
 								},
 							},
 						},
@@ -6901,19 +6921,15 @@ func xaAirRtW1dBeamSearchB() any {
 					[]any{
 						alSym("k"),
 						alSym("i64"),
-						[]any{alSym("f64->i64"), []any{alSym("loadx"), alSym("f64"), alSym("sp"), alSym("b"), 8, 0}},
+						[]any{
+							alSym("f64->i64"),
+							[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("sa")}, alSym("b"), 8, 0},
+						},
 					},
 					[]any{
-						alSym("rp"),
-						alSym("ptr"),
-						[]any{
-							alSym("i64->ptr"),
-							[]any{
-								alSym("+"),
-								[]any{alSym("+"), alSym("ws"), 11},
-								[]any{alSym("shl"), []any{alSym("+"), alSym("b"), 4}, 3},
-							},
-						},
+						alSym("ra"),
+						alSym("i64"),
+						[]any{alSym("+"), alSym("sa"), []any{alSym("shl"), []any{alSym("+"), alSym("b"), 4}, 3}},
 					},
 					[]any{
 						alSym("ng"),
@@ -6927,7 +6943,14 @@ func xaAirRtW1dBeamSearchB() any {
 					[]any{
 						alSym("uf"),
 						alSym("f64"),
-						[]any{alSym("loadx"), alSym("f64"), alSym("sp"), []any{alSym("-"), alSym("b"), 1}, 8, 0},
+						[]any{
+							alSym("loadx"),
+							alSym("f64"),
+							[]any{alSym("i64->ptr"), alSym("sa")},
+							[]any{alSym("-"), alSym("b"), 1},
+							8,
+							0,
+						},
 					},
 					[]any{alSym("go"), alSym("i64"), 1},
 				},
@@ -6935,7 +6958,10 @@ func xaAirRtW1dBeamSearchB() any {
 				[]any{
 					alSym("set!"),
 					alSym("rn"),
-					[]any{alSym("f64->i64"), []any{alSym("loadx"), alSym("f64"), alSym("sp"), alSym("b"), 8, 24}},
+					[]any{
+						alSym("f64->i64"),
+						[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("sa")}, alSym("b"), 8, 24},
+					},
 				},
 				[]any{
 					alSym("if"),
@@ -6952,14 +6978,14 @@ func xaAirRtW1dBeamSearchB() any {
 					[]any{
 						alSym("storex"),
 						alSym("f64"),
-						alSym("rp"),
+						[]any{alSym("i64->ptr"), alSym("ra")},
 						alSym("j"),
 						16,
 						8,
 						[]any{
 							alSym("fsub"),
 							[]any{alSym("f"), -1.0},
-							[]any{alSym("loadx"), alSym("f64"), alSym("rp"), alSym("j"), 16, 8},
+							[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("ra")}, alSym("j"), 16, 8},
 						},
 					},
 					[]any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}},
@@ -7003,7 +7029,7 @@ func xaAirRtW1dBeamSearchB() any {
 									[]any{
 										alSym("sext"),
 										alSym("i64"),
-										[]any{alSym("loadx"), alSym("i32"), alSym("gp"), alSym("base"), 4, 0},
+										[]any{alSym("loadx"), alSym("i32"), []any{alSym("i64->ptr"), alSym("ga")}, alSym("base"), 4, 0},
 									},
 								},
 								[]any{alSym("w"), alSym("i64"), 0},
@@ -7037,15 +7063,11 @@ func xaAirRtW1dBeamSearchB() any {
 								[]any{
 									alSym("call"),
 									"rt_w1d_pool_stamp",
-									[]any{
-										alSym("+"),
-										[]any{alSym("ptr->i64"), alSym("gp")},
-										[]any{alSym("shl"), []any{alSym("+"), alSym("base"), 1}, 2},
-									},
+									[]any{alSym("+"), alSym("ga"), []any{alSym("shl"), []any{alSym("+"), alSym("base"), 1}, 2}},
 									alSym("cnt"),
-									[]any{alSym("ptr->i64"), alSym("st")},
+									alSym("st"),
 									alSym("g32"),
-									[]any{alSym("ptr->i64"), alSym("ids")},
+									alSym("ids"),
 									alSym("xmax"),
 								},
 							},
@@ -7067,10 +7089,10 @@ func xaAirRtW1dBeamSearchB() any {
 										[]any{alSym("+"), alSym("wf"), 11},
 										alSym("rs"),
 										alSym("rs"),
-										[]any{alSym("ptr->i64"), alSym("ids")},
+										alSym("ids"),
 										0,
 										alSym("w"),
-										[]any{alSym("ptr->i64"), alSym("buf")},
+										alSym("buf"),
 									},
 									[]any{
 										alSym("set!"),
@@ -7078,12 +7100,12 @@ func xaAirRtW1dBeamSearchB() any {
 										[]any{
 											alSym("call"),
 											"rt_w1d_pool_merge",
-											[]any{alSym("ptr->i64"), alSym("rp")},
+											alSym("ra"),
 											alSym("k"),
 											alSym("rn"),
 											alSym("cur"),
-											[]any{alSym("ptr->i64"), alSym("buf")},
-											[]any{alSym("ptr->i64"), alSym("ids")},
+											alSym("buf"),
+											alSym("ids"),
 											alSym("w"),
 										},
 									},
@@ -7098,7 +7120,7 @@ func xaAirRtW1dBeamSearchB() any {
 									[]any{alSym("<"), alSym("cur"), alSym("rn")},
 									[]any{
 										alSym("f<"),
-										[]any{alSym("loadx"), alSym("f64"), alSym("rp"), alSym("cur"), 16, 8},
+										[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("ra")}, alSym("cur"), 16, 8},
 										[]any{alSym("f"), 0.0},
 									},
 								},
@@ -7113,12 +7135,12 @@ func xaAirRtW1dBeamSearchB() any {
 									[]any{
 										alSym("set!"),
 										alSym("uf"),
-										[]any{alSym("loadx"), alSym("f64"), alSym("rp"), alSym("cur"), 16, 8},
+										[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("ra")}, alSym("cur"), 16, 8},
 									},
 									[]any{
 										alSym("storex"),
 										alSym("f64"),
-										alSym("rp"),
+										[]any{alSym("i64->ptr"), alSym("ra")},
 										alSym("cur"),
 										16,
 										8,
@@ -7137,29 +7159,32 @@ func xaAirRtW1dBeamSearchB() any {
 					[]any{
 						alSym("storex"),
 						alSym("f64"),
-						alSym("rp"),
+						[]any{alSym("i64->ptr"), alSym("ra")},
 						alSym("j"),
 						16,
 						8,
 						[]any{
 							alSym("fsub"),
 							[]any{alSym("f"), -1.0},
-							[]any{alSym("loadx"), alSym("f64"), alSym("rp"), alSym("j"), 16, 8},
+							[]any{alSym("loadx"), alSym("f64"), []any{alSym("i64->ptr"), alSym("ra")}, alSym("j"), 16, 8},
 						},
 					},
 					[]any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}},
 				},
-				[]any{
-					alSym("call-void"),
-					"rt_w1d_pairs_reverse",
-					[]any{alSym("ptr->i64"), alSym("rp")},
-					alSym("rn"),
-				},
-				[]any{alSym("storex"), alSym("f64"), alSym("sp"), alSym("b"), 8, 8, []any{alSym("f"), 0.0}},
+				[]any{alSym("call-void"), "rt_w1d_pairs_reverse", alSym("ra"), alSym("rn")},
 				[]any{
 					alSym("storex"),
 					alSym("f64"),
-					alSym("sp"),
+					[]any{alSym("i64->ptr"), alSym("sa")},
+					alSym("b"),
+					8,
+					8,
+					[]any{alSym("f"), 0.0},
+				},
+				[]any{
+					alSym("storex"),
+					alSym("f64"),
+					[]any{alSym("i64->ptr"), alSym("sa")},
 					alSym("b"),
 					8,
 					24,
@@ -7168,7 +7193,7 @@ func xaAirRtW1dBeamSearchB() any {
 				[]any{
 					alSym("storex"),
 					alSym("f64"),
-					alSym("sp"),
+					[]any{alSym("i64->ptr"), alSym("sa")},
 					[]any{alSym("-"), alSym("b"), 1},
 					8,
 					0,
