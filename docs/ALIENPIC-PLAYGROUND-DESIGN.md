@@ -16,8 +16,8 @@ Core pure-Alien libraries were compiled with `build/alien --target wasm32-web -O
 
 | Module | Pure `.aln` Dependencies | Raw Size | Gzip Size | Measured Probe (Node v24) / Target | Loading & Thread |
 |---|---|---:|---:|---|---|
-| `alien_mobile_vm_dev.wasm` | `ext/mobile/core/*` (C11->wasm32) | 101 KiB | 41.6 KiB | `< 1 ms` hot-reload (measured) | Eager, main thread |
-| `alien_mobile_compiler.wasm` | `exp.mobile.{fe,bc_emit}` | 1.65 MiB | 478 KiB | `10.3 ms` full compile (measured) | Eager, main thread |
+| `alien_touch_vm_dev.wasm` | `ext/touch/core/*` (C11->wasm32) | 101 KiB | 41.6 KiB | `< 1 ms` hot-reload (measured) | Eager, main thread |
+| `alien_touch_compiler.wasm` | `exp.touch.{fe,bc_emit}` | 1.65 MiB | 478 KiB | `10.3 ms` full compile (measured) | Eager, main thread |
 | `alienpic_backend.wasm` | `exp.web.*` + `exp.db.{store,btree,graph,wal}` | 2.95 MiB | 810 KiB | `2-8 ms` HTTP/MVCC/WAL (measured) | Eager, main thread |
 | `alienpic_warehouse.wasm` | `exp.dw.{schema,column,format,sql_parser,sql_bridge,ref_eval}` | 2.56 MiB | 777 KiB | `2.1 ms` 3-row ALNDW1+SQL probe (measured); 40K direct-column scan target `< 80 ms` (gated in Group 10) | Lazy, **`playground_wh_worker.mjs`** |
 | `alienpic_ml.wasm` | `exp.ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}` | 1.89 MiB | 542 KiB | `3.5 ms` DCNv2 2-row fwd+bwd (measured); 32-row mini-batch target `< 40 ms` | Lazy, **`playground_ml_worker.mjs`** |

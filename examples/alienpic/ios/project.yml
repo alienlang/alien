@@ -20,14 +20,14 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: AlienPicApp
-      - path: ../../../ext/mobile/core/am_codec.c
-      - path: ../../../ext/mobile/core/am_layout.c
-      - path: ../../../ext/mobile/core/am_reconcile.c
-      - path: ../../../ext/mobile/core/am_runtime.c
-      - path: ../../../ext/mobile/core/am_vm.c
-      - path: ../../../ext/mobile/ios/AMUIKitHost.m
-      - path: ../../../ext/mobile/ios/am_ios_reconciler.c
-      - path: ../../../ext/mobile/ios/swiftui/AMSwiftUIBridge.swift
+      - path: ../../../ext/touch/core/am_codec.c
+      - path: ../../../ext/touch/core/am_layout.c
+      - path: ../../../ext/touch/core/am_reconcile.c
+      - path: ../../../ext/touch/core/am_runtime.c
+      - path: ../../../ext/touch/core/am_vm.c
+      - path: ../../../ext/touch/ios/AMUIKitHost.m
+      - path: ../../../ext/touch/ios/am_ios_reconciler.c
+      - path: ../../../ext/touch/ios/swiftui/AMSwiftUIBridge.swift
       - path: GeneratedResources
         buildPhase: resources
         optional: true
@@ -39,15 +39,15 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: AlienPicApp/AlienPic-Bridging-Header.h
         CLANG_ENABLE_OBJC_ARC: YES
         HEADER_SEARCH_PATHS:
-          - "$(SRCROOT)/../../../ext/mobile/core"
-          - "$(SRCROOT)/../../../ext/mobile/ios"
+          - "$(SRCROOT)/../../../ext/touch/core"
+          - "$(SRCROOT)/../../../ext/touch/ios"
         GCC_C_LANGUAGE_STANDARD: c11
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
       configs:
         Release:
           GCC_PREPROCESSOR_DEFINITIONS:
-            - "ALIEN_MOBILE_RELEASE=1"
+            - "ALIEN_TOUCH_RELEASE=1"
             - "$(inherited)"
           SWIFT_OPTIMIZATION_LEVEL: "-O"
           GCC_OPTIMIZATION_LEVEL: "s"

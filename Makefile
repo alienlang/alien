@@ -648,7 +648,7 @@ build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/exp/sh.aln lib/exp/str.aln \
 	lib/exp/mvc/schema.aln lib/exp/mvc/core.aln lib/exp/mvc/changeset.aln lib/exp/db/types.aln \
 	lib/exp/json.aln lib/exp/json_scan.aln lib/exp/regex.aln lib/exp/regex_syntax.aln lib/exp/regex_dfa.aln \
-	lib/exp/mobile/fe_builtins.aln lib/exp/mobile/fe_sexpr.aln lib/exp/mobile/codec.aln lib/exp/mobile/proto_ids.aln
+	lib/exp/touch/fe_builtins.aln lib/exp/touch/fe_sexpr.aln lib/exp/touch/codec.aln lib/exp/touch/proto_ids.aln
 build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")

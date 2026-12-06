@@ -30,10 +30,10 @@ function run(script, ...args) {
 }
 
 function fixture(tmp, name, source) {
-  const src = source === undefined ? `examples/mobile/${name}.aln` : join(tmp, `${name}.aln`);
+  const src = source === undefined ? `examples/touch/${name}.aln` : join(tmp, `${name}.aln`);
   if (source !== undefined) writeFileSync(src, source);
   const file = join(tmp, `${name}.ambc`);
-  run('examples/mobile/emit_bytecode.aln', src, file);
+  run('examples/touch/emit_bytecode.aln', src, file);
   return readFileSync(file);
 }
 
@@ -242,10 +242,14 @@ function exerciseCounter(w, counter, dev, profile = LEGACY) {
   return first;
 }
 
-// Request a full reset alongside each event. The profile must admit the
-// wire kind before the core will produce a patch. A malformed PINCH still fails.
+// Verify profile admission for Wave 3 (DEEP_LINK) and UI (PINCH) wire events.
+// Per Wave 3 §A.5.4, DEEP_LINK is a singleton flags-0 batch stamped with
+// committed_code_epoch and a canonical route; PINCH accepts REQUEST_RESET=1.
 function exerciseProfileEvents(w, profile) {
-  const deepLink = batch(w, DEEP_LINK);
+  const route = Buffer.from('/photo/0', 'utf8');
+  const deepLink = Buffer.concat([batch(w, DEEP_LINK), route]);
+  deepLink.writeUInt16LE(route.length, 22);
+  deepLink.writeUInt32LE(w.am_wasm_committed_code_epoch(), 52);
   const pinch = batch(w, PINCH);
   pinch.writeUInt32LE(1, 24); // node_id
   pinch.writeUInt32LE(1, 28); // handler_id (counter has no pinch binding)
@@ -253,13 +257,16 @@ function exerciseProfileEvents(w, profile) {
   const malformed = Buffer.from(pinch);
   malformed.writeBigInt64LE(15n, 36);
   const sequence = w.am_wasm_committed_frame_seq();
-  for (const [event, admitted] of [
-    [deepLink, profile !== LEGACY], [pinch, profile === UI], [malformed, false],
+  for (const [event, admitted, reqReset] of [
+    [deepLink, profile !== LEGACY, false],
+    [pinch, profile === UI, true],
+    [malformed, false, true],
   ]) {
-    event.writeUInt16LE(1, 6); // AM_EV_FLAG_REQUEST_RESET
+    if (reqReset) event.writeUInt16LE(1, 6); // AM_EV_FLAG_REQUEST_RESET
     const status = w.am_wasm_step(stage(w, AMEV, event));
     if (admitted) {
-      assert.equal(untilPatch(w, status).readUInt16LE(6), 1);
+      const pf = untilPatch(w, status).readUInt16LE(6);
+      assert.ok(reqReset ? pf === 1 : (pf === 0 || pf === 1), `unexpected patch flags ${pf}`);
       assert.equal(w.am_wasm_abort(out(w).token, 2), 0);
     } else {
       assert.equal(status, INVALID, `profile ${profile}, event ${event[20]}`);
@@ -447,7 +454,7 @@ function expectAuditRejection(tmp, bytes, problem) {
   writeFileSync(fakeLd, `#!${process.execPath}\nconst fs = require('node:fs');\n`
     + `fs.copyFileSync(${JSON.stringify(input)}, process.argv[process.argv.indexOf('-o') + 1]);\n`, { mode: 0o700 });
   const dest = join(tmp, 'reject-output');
-  const result = spawnSync(runner, ['ext/mobile/web/build_wasm.aln', '--release', '--out-dir', dest], {
+  const result = spawnSync(runner, ['ext/touch/web/build_wasm.aln', '--release', '--out-dir', dest], {
     cwd: root, encoding: 'utf8', timeout: 120_000, env: { ...process.env, ALIEN_WASM_LD: fakeLd },
   });
   assert.ifError(result.error);
@@ -626,10 +633,10 @@ function nativeParity(tmp, patch) {
   assert.equal(probe.status, 0, probe.stderr?.toString());
   const src = join(tmp, 'native-counter.c');
   const exe = join(tmp, 'native-counter');
-  const core = 'ext/mobile/core';
+  const core = 'ext/touch/core';
   writeFileSync(src, nativeCounter);
   const ccResult = spawnSync(cc, ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-    '-DALIEN_MOBILE_RELEASE', '-DAM_NO_HOST_ALLOC', '-I', core, src,
+    '-DALIEN_TOUCH_RELEASE', '-DAM_NO_HOST_ALLOC', '-I', core, src,
     ...['codec', 'layout', 'reconcile', 'runtime', 'vm'].map(n => `${core}/am_${n}.c`), '-o', exe],
   { cwd: root, timeout: 60_000 });
   assert.ifError(ccResult.error);
@@ -657,8 +664,8 @@ try {
   const vmOverflow = fixture(tmp, 'vm-257', treeSource(256, 1));
   let firstRelease;
   for (const dev of [false, true]) {
-    const log = run('ext/mobile/web/build_wasm.aln', dev ? '--dev' : '--release', '--out-dir', tmp);
-    const file = dev ? 'alien_mobile_vm_dev.wasm' : 'alien_mobile_vm.wasm';
+    const log = run('ext/touch/web/build_wasm.aln', dev ? '--dev' : '--release', '--out-dir', tmp);
+    const file = dev ? 'alien_touch_vm_dev.wasm' : 'alien_touch_vm.wasm';
     const bytes = readFileSync(join(tmp, file));
     if (!dev) assert(!bytes.includes(Buffer.from('hot_reload')), 'Release retains a hot reload symbol');
     const metrics = log.match(/raw=(\d+) gzip=(\d+) stack=(\d+) bytes/u);
@@ -687,7 +694,12 @@ try {
     ui.am_wasm_destroy();
     assert.equal(ui.am_wasm_init(WAVE3, 0, WIDGET), 0);
     assert.equal(ui.am_wasm_load_bytecode(stage(ui, BC, counter)), 0);
-    untilPatch(ui, ui.am_wasm_step(stage(ui, AMEV, batch(ui, 1))));
+    const vpIn = Buffer.alloc(20 + 44 * 2);
+    batch(ui, 1).copy(vpIn, 0, 0, 64);
+    vpIn.writeUInt32LE(2, 16); // event_count = 2 ([VIEWPORT, INSETS] pair per Wave 3 §A.5.3)
+    vpIn[64] = 13; // AM_EV_INSETS
+    vpIn.writeUInt32LE(1, 64 + 40); // matching aux_seq = 1
+    untilPatch(ui, ui.am_wasm_step(stage(ui, AMEV, vpIn)));
     commit(ui);
     exerciseProfileEvents(ui, WAVE3);
     await memoryLifecycle(bytes, mod, dev);

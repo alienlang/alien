@@ -1,0 +1,505 @@
+#!/usr/bin/env alien-run
+;; Build and audit the freestanding AlienTouch browser VM. No SDK required.
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Construct the runtime vector that represents a typed tuple.
+(defmacro tuple (&rest items) (cons 'vec items))
+;; Compare strings and integers by value, not object identity.
+(def- (includes a) ((x a) (xs (list a))) -> bool
+  (and (not (null xs)) (or (equal x (car xs)) (includes x (cdr xs)))))
+
+;; Remove the matched export or collapse a self edge.
+(def- (without a) ((x a) (xs (list a))) -> (list a)
+  (cond ((null xs) nil)
+        ((equal x (car xs)) (cdr xs))
+        (t (cons (car xs) (without x (cdr xs))))))
+
+;; Map small build-time name and source lists.
+(def- prefix-names ((prefix str) (names (list str))) -> (list str)
+  (if (null names) nil
+    (cons (cat prefix (car names)) (prefix-names prefix (cdr names)))))
+;; Audit assertions abort publication and label unsupported compiler output.
+(def- need ((ok bool) (problem str)) -> bool
+  (if ok t (error (cat "wasm audit: " problem))))
+
+;; Read a bounded unsigned LEB (also used for positive i32 constants).
+(def- leb-loop ((b str) (p i64) (shift i64) (value i64)) -> (tuple i64 i64)
+  (let* ((x (byte b p)) (v (+ value (fxshl (fxand x 127) shift))))
+    (need (and (<= shift 28) (<= v 4294967295)) "invalid u32 LEB")
+    (if (< x 128) (tuple v (+ p 1)) (leb-loop b (+ p 1) (+ shift 7) v))))
+
+;; Read a u32 immediate and the address of the next byte.
+(def- leb ((b str) (p i64)) -> (tuple i64 i64)
+  (leb-loop b p 0 0))
+
+;; Skip a (possibly signed) integer immediate when its value is irrelevant.
+(def- skip-leb ((b str) (p i64) (left i64)) -> i64
+  (need (> left 0) "oversize signed LEB")
+  (if (< (byte b p) 128) (+ p 1) (skip-leb b (+ p 1) (- left 1))))
+
+;; Read a sized section, body or name without crossing the enclosing slice.
+(def- sized ((b str) (p i64)) -> (tuple str i64)
+  (let* ((n (leb b p)) (start (at n 1)) (end (+ start (at n 0))))
+    (need (<= end (len b)) "truncated sized item")
+    (tuple (sub b start end) end)))
+
+;; Collect standard sections and retain the optional linker function-name map.
+(def- sections ((b str) (p i64) (parts (map i64 str))) -> (map i64 str)
+  (if (= p (len b)) parts
+    (let* ((id (byte b p)) (item (sized b (+ p 1))) (body (at item 0)) (q (at item 1)))
+      (cond
+        ((= id 0)
+         (let ((name (sized body 0)))
+           (if (equal (at name 0) "name")
+             (progn (need (not (has parts 0)) "duplicate name section")
+                    (sections b q (put parts 0 (sub body (at name 1) (len body)))))
+             (sections b q parts))))
+        (t (need (and (<= id 11) (not (has parts id)) (not (= id 8))) "unexpected section (including start)")
+           (sections b q (put parts id body)))))))
+
+;; Decode a counted vector of integer indexes.
+(def- indexes ((b str) (p i64) (n i64) (out (list i64))) -> (tuple (list i64) i64)
+  (if (= n 0) (tuple (reverse out) p)
+    (let ((i (leb b p)))
+      (indexes b (at i 1) (- n 1) (cons (at i 0) out)))))
+
+;; Read the actual type signatures so duplicate equivalent types still match.
+(def- signatures ((b str) (p i64) (n i64) (out (list (tuple str str)))) -> (vec (tuple str str))
+  (if (= n 0)
+    (progn (need (= p (len b)) "trailing function type data") (apply vec (reverse out)))
+    (let* ((args (sized b (+ p 1))) (res (sized b (at args 1))))
+      (need (= (byte b p) 96) "unsupported function type")
+      (signatures b (at res 1) (- n 1) (cons (tuple (at args 0) (at res 0)) out)))))
+
+;; Read debug function names only for binding audited recursion to core code.
+(def- function-names ((b str) (p i64) (n i64) (out (map i64 str))) -> (map i64 str)
+  (if (= n 0)
+    (progn (need (= p (len b)) "trailing function names") out)
+    (let* ((idx (leb b p)) (name (sized b (at idx 1))))
+      (need (not (has out (at idx 0))) "duplicate function name index")
+      (function-names b (at name 1) (- n 1) (put out (at idx 0) (at name 0))))))
+
+;; Ignore unrelated name subsections; missing names cannot authorize recursion.
+(def- name-map ((b str) (p i64)) -> (map i64 str)
+  (if (= p (len b)) (map)
+    (let ((item (sized b (+ p 1))))
+      (if (= (byte b p) 1)
+        (let* ((names (at item 0)) (n (leb names 0)))
+          (function-names names (at n 1) (at n 0) (map)))
+        (name-map b (at item 1))))))
+
+;; Return the exact linked table targets. Disallow table imports, exports,
+;; mutations, nonlegacy element encodings and additional tables.
+(def- table-targets ((table str) (elems str)) -> (list i64)
+  (if (= (len table) 0)
+    (progn (need (= (len elems) 0) "element segment without table") nil)
+    (let* ((lo (leb table 3)) (hi (leb table (at lo 1)))
+           (size (at lo 0)))
+      (need (and (= (byte table 0) 1) (= (byte table 1) 112) (= (byte table 2) 1)
+                 (= size (at hi 0)) (= (len table) (at hi 1))) "table is not fixed funcref")
+      (if (= (len elems) 0) nil
+        (let* ((off (leb elems 3)) (p (at off 1))
+               (count (leb elems (+ p 1)))
+               (targets (indexes elems (at count 1) (at count 0) nil)))
+          (need (and (= (byte elems 0) 1) (= (byte elems 1) 0) (= (byte elems 2) 65)
+                     (= (byte elems p) 11) (<= (+ (at off 0) (at count 0)) size)
+                     (= (len elems) (at targets 1))) "unsupported table initializer")
+          (at targets 0))))))
+
+;; The public ABI is exact, not a required subset.
+(def- expected-exports ((dev bool)) -> (list str)
+  (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
+                    "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
+                    "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch"
+                    "committed_frame_seq")))
+    (prefix-names "am_wasm_" (if dev (cons "hot_reload" base) base))))
+
+;; Exact wasm32 signatures, with 7e = i64 token and 7f = i32.
+(def- abi-type ((name str)) -> (tuple str str)
+  (let ((args
+          (cond
+            ((equal name "am_wasm_init") "7f7f7f")
+            ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step")) "7f")
+            ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
+            ((equal name "am_wasm_commit") "7e")
+            ((equal name "am_wasm_hot_reload") "7f7f")
+            (t ""))))
+    (tuple args (if (equal name "am_wasm_destroy") "" "7f"))))
+
+;; Validate the exact export names, kinds and linked types.
+(def- check-exports ((b str) (p i64) (n i64) (expected (list str)) (mem bool)
+                     (types (vec (tuple str str))) (ft (vec i64))) -> bool
+  (if (= n 0)
+    (need (and mem (null expected) (= p (len b))) "export allowlist mismatch")
+    (let* ((x (sized b p)) (name (at x 0)) (kind (byte b (at x 1))) (idx (leb b (+ (at x 1) 1))))
+      (if (equal name "memory")
+        (progn (need (and (not mem) (= kind 2) (= (at idx 0) 0)) "bad memory export")
+               (check-exports b (at idx 1) (- n 1) expected t types ft))
+        (progn
+          (need (and (= kind 0) (includes name expected)) (cat "unexpected export: " name))
+          (let ((sig (at types (at ft (at idx 0)))) (want (abi-type name)))
+            (need (and (equal (s/bytes-to-hex (at sig 0)) (at want 0))
+                       (equal (s/bytes-to-hex (at sig 1)) (at want 1))) (cat "wrong export signature: " name)))
+          (check-exports b (at idx 1) (- n 1) (without name expected) mem types ft))))))
+
+;; Get the largest branch label, including the default, without retaining it.
+(def- max-label ((b str) (p i64) (n i64) (high i64)) -> (tuple i64 i64)
+  (if (= n 0) (tuple high p)
+    (let* ((x (leb b p)) (v (at x 0)))
+      (max-label b (at x 1) (- n 1) (if (> v high) v high)))))
+
+;; The decoder accepts only the linked toolchain's integer/core instructions.
+;; In particular no table writes, reference calls, exception or tail-call ops.
+(def- instruction ((b str) (p i64)) -> (tuple i64 i64 i64 i64)
+  (let ((op (byte b p)) (q (+ p 1)))
+    (cond
+      ((or (= op 2) (= op 3) (= op 4))
+       (need (includes (byte b q) '(64 126 127)) "unsupported block type")
+       (tuple op 0 0 (+ q 1)))
+      ((includes op '(12 13 16 32 33 34 35 36 63 64))
+       (let ((x (leb b q))) (tuple op (at x 0) 0 (at x 1))))
+      ((or (= op 17) (and (>= op 40) (<= op 62)))
+       (let* ((x (leb b q)) (y (leb b (at x 1)))) (tuple op (at x 0) (at y 0) (at y 1))))
+      ((= op 14)
+       (let* ((n (leb b q)) (ix (max-label b (at n 1) (+ (at n 0) 1) 0)))
+         (tuple op (at ix 0) 0 (at ix 1))))
+      ((= op 65) (tuple op q 0 (skip-leb b q 5)))
+      ((= op 66) (tuple op 0 0 (skip-leb b q 10)))
+      ((= op 252)
+       (let* ((subop (leb b q)) (x (leb b (at subop 1))))
+         (need (and (includes (at subop 0) '(10 11)) (= 0 (at x 0))) "unsupported prefixed instruction")
+         (if (= (at subop 0) 10)
+           (let ((y (leb b (at x 1))))
+             (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
+           (tuple op 0 0 (at x 1)))))
+      ((or (includes op '(0 1 5 11 15 26 27 167 172 173 192 193 194 195 196))
+           (and (>= op 69) (<= op 90)) (and (>= op 103) (<= op 138))) (tuple op 0 0 q))
+      (t (error (cat "wasm audit: unsupported opcode " (str op)))))))
+
+;; Stack arithmetic uses only nonnegative signed i32 constants. Check the
+;; sign bit at the actual termination byte rather than comparing raw ULEBs.
+(def- stack-constant ((b str) (p i64)) -> i64
+  (let* ((x (leb b p)) (last (byte b (- (at x 1) 1))))
+    (need (and (= (fxand last 64) 0) (<= (at x 0) 262144)) "invalid stack constant")
+    (at x 0)))
+
+;; Each linked C function has zero or one constant entry frame. Leaf red-zone
+;; frames use the same subtraction but omit the global set.
+(def- prologue ((b str) (p i64)) -> (tuple i64 i64 i64 i64)
+  (if (not (= (byte b p) 35)) (tuple 0 -1 p 0)
+    (let* ((g (instruction b p)) (k (instruction b (at g 3)))
+           (subop (instruction b (at k 3))) (local (instruction b (at subop 3)))
+           (size (stack-constant b (at k 1))) (q (at local 3)))
+      (need (and (= (at g 1) 0) (= (at k 0) 65) (= (at subop 0) 107)
+                 (includes (at local 0) '(33 34)) (<= size 262144) (= (fxand size 15) 0)) "nonconstant stack prologue")
+      (if (= (byte b q) 36)
+        (let ((write (instruction b q)))
+          (need (and (= (at local 0) 34) (= (at write 1) 0)) "invalid stack prologue store")
+          (tuple size (at local 1) (at write 3) 1))
+        (tuple size (at local 1) q 0)))))
+
+;; Account for all calls and reject stack pointer accesses outside the
+;; recognized entry and restore sequences. The frame local must stay fixed.
+(def- scan-body ((b str) (p i64) (id i64) (frame (tuple i64 i64 i64 i64))
+                 (prev (list (tuple i64 i64 i64 i64))) (edges (map i64 bool))
+                 (types (vec (tuple str str))) (ft (vec i64)) (table (list i64))
+                 (level i64) (restored bool)) -> (map i64 bool)
+  (let* ((x (instruction b p)) (op (at x 0)) (arg (at x 1)) (q (at x 3))
+         (size (at frame 0)) (local (at frame 1)) (adjusted (= (at frame 3) 1)))
+    (need (<= q (len b)) "instruction crosses function body")
+    (if (and (= op 11) (= level 0))
+      (progn
+        (need (= q (len b)) "trailing function instructions")
+        (need (or (not adjusted) restored) "missing stack restore at exit")
+        edges)
+      (let* ((next-level (cond ((includes op '(2 3 4)) (+ level 1)) ((= op 11) (- level 1)) (t level)))
+           (next
+             (cond
+               ((= op 16) (need (< arg (len ft)) "bad direct call index") (put edges arg t))
+               ((= op 17)
+                (need (and (= 0 (at x 2)) (< arg (len types)) (not (null table)))
+                      "unknown indirect call type/table")
+                (indirect-edges id (at types arg) types ft table edges))
+               ((= op 35) (error "wasm audit: unexpected global read"))
+               ((= op 36) (need (and (= arg 0) adjusted (= level 0) (restore-p b prev local size))
+                                "unknown stack-pointer write") edges)
+               ((and (includes op '(33 34)) (= arg local))
+                (error "wasm audit: clobbered stack frame local"))
+               (t edges))))
+        ;; LLVM emits a single top-level epilogue in framed functions. Forbid
+        ;; any branch to the implicit function label or an explicit return.
+        ;; After restoring, only straight-line return-value ops may follow.
+        (need (or (not adjusted) (not (or (= op 15) (and (includes op '(12 13 14)) (>= arg level)))))
+              "stack restore bypassed by early exit")
+        (need (or (not restored) (includes op '(32 65 66 113))) "control or side effect after stack restore")
+        (need (or (= size 0) adjusted (and (not (= op 16)) (not (= op 17))))
+              "call from a leaf red-zone frame")
+        (scan-body b q id frame (cons x (if (>= (len prev) 3) (list (car prev) (car (cdr prev))) prev))
+                   next types ft table next-level (or restored (= op 36)))))))
+
+;; A restore must write the saved frame base plus the original frame size.
+(def- restore-p ((b str) (prev (list (tuple i64 i64 i64 i64))) (local i64) (size i64)) -> bool
+  (and (= (len prev) 3)
+       (let ((add (car prev)) (k (car (cdr prev))) (base (car (cdr (cdr prev)))))
+         (and (= (at add 0) 106) (= (at k 0) 65) (= (at base 0) 32) (= (at base 1) local)
+              (= (stack-constant b (at k 1)) size)))))
+
+;; Match every function of the requested signature in the closed table.
+(def- indirect-edges ((caller i64) (sig (tuple str str)) (types (vec (tuple str str))) (ft (vec i64))
+                      (table (list i64)) (edges (map i64 bool))) -> (map i64 bool)
+  (if (null table) edges
+    (let ((i (car table)))
+      (need (< i (len ft)) "bad table function index")
+      (let ((matches (equal sig (at types (at ft i)))))
+        (need (not (and matches (= i caller))) "indirect recursion is not bounded")
+        (indirect-edges caller sig types ft (cdr table) (if matches (put edges i t) edges))))))
+
+;; Skip local declarations; only integer locals are needed by this engine.
+(def- skip-locals ((b str) (p i64) (n i64)) -> i64
+  (if (= n 0) p
+    (let* ((count (leb b p)) (ty (at count 1)))
+      (need (includes (byte b ty) '(126 127)) "unsupported local type")
+      (skip-locals b (+ ty 1) (- n 1)))))
+
+;; Length-frame binary slices and call names before hashing the witness.
+(def- framed ((s str)) -> str
+  (cat (str (len s)) ":" s))
+
+;; Normalize only direct function indices, not branches, constants, locals,
+;; indirect operands or memory instructions. Link order can then vary safely.
+(def- witness-bytes ((b str) (p i64) (start i64) (names (map i64 str)) (acc (list str))) -> str
+  (if (= p (len b))
+    (s/join-nonempty (reverse (cons (framed (sub b start p)) acc)) "")
+    (let* ((x (instruction b p)) (q (at x 3)))
+      (if (= (at x 0) 16)
+        (let ((callee (get-or names (at x 1) "")))
+          (need (not (equal callee "")) "unnamed call in recursion witness")
+          (witness-bytes b q q names (cons (framed callee) (cons (framed (sub b start p)) acc))))
+        (witness-bytes b q start names acc)))))
+
+;; Linked guard witnesses for the reviewed LLVM code shape. These include the
+;; producers of the validated flat layout tree used by the recursive passes.
+;; Re-audit changed instructions before adding a new compiler/core witness.
+(def- linked-witnesses ((dev bool)) -> (map str str)
+  (let ((base
+          (map "am_layout_run" "976157821c1900f4f9534a438ef043fbdf9d86303a8258942a34caa43c038733"
+               "conf_val" "7e8b6e0196419b490e619e90d897b44cbfb780a9bcc9583f10db4448aaff0d06"
+               "lay_assign_h" "1d28a5382304d797c58b4bb1be66b43a0c6a28ad8a4943486f0f43c2ca116f5c"
+               "lay_assign_w" "1b9595715da91adc6ba8016c988150345e7e62396abf432ac8b21012bf9f29a3"
+               "lay_build_roots" "bc5f83200b07eb0a93ed479435b4406ac696291ce2235aa0c52653e6fae2d99a"
+               "lay_fill" "e27f15f1a39eaf0b791b17775ceb793b2334df01488b42dae295378a2fc066ec"
+               "lay_fill_children" "21822f337f602985e61de3592b586914c387f8d0d2c89b252e9f13cda63ccd09"
+               "lay_intrinsic_h" "20f822ebe9f67998845940355749b18a59dde65b8072276591f5112d6a97b56f"
+               "lay_intrinsic_w" "ed40fa5f9002e2bad0cc99859a2532f901e0252441d3a869ee52851fc214cf69"
+               "lay_lists" "266b5043d249de5db6306584e1fd91d7f5267520ef66c5a433eba33a0df6aa11"
+               "lay_round1" "c4399b0363146cb425c397628c1c01c5cddd4baf4c3f46284652d8f3a5ff8a22"
+               "lay_round2" "b7a6d3f9b878beea3db78a39983d765d3836aae02611dcaf52c055724abfaa09"
+               "rec_match_children" "e9182c0c04f90855da75447d5370c8ad0d19ecc3aad46233412fb202e94f344d"
+               "rec_postorder_from" "a96981ba9aa5649fbc27a1b5efccadcf82a23e9cdc9b54a241107e8bf699f32e"
+               "rec_preorder_from" "7863a576e57ce43ad96a0645cba6a1a99a55d110d3f98f59ba2e2cf16d3d4eba"
+               "val_eq_rec" "832f6c4651a8e9e67373e19ae343f71b0bd60a7b93b493c27efcd4cb42086abb")))
+    (if dev
+      (put (put (put base "dec_direct" "b0a87e347fafa7d4987fdfcfef5c5074aaf634f8c241f92b983f5c9555fdca4f")
+                "dec_generic" "62ca7d53903fe728be7d7e98a229e34210a762258dd3c7804bc500f26ca00f86")
+           "enc_val" "e6c2cafeb3d6233318ff2b1b03095b2b82e73de5ce4afdb9d457692b8c1f98b5")
+      base)))
+
+;; Bind each bounded edge to verified linked instructions, not just a symbol.
+(def- check-witness ((proofs (map str str)) (left (map str str)) (name str) (b str) (entry i64)
+                     (names (map i64 str))) -> (map str str)
+  (if (not (has proofs name)) left
+    (progn
+      (need (has left name) (cat "duplicate recursion witness: " name))
+      (need (equal (s/bytes-to-hex (sha256 (witness-bytes b entry 0 names nil))) (get proofs name))
+            (cat "changed linked recursion witness: " name))
+      (del left name))))
+
+;; Record each frame and its linked edges; consume each proof exactly once.
+(def- bodies ((code str) (p i64) (n i64) (types (vec (tuple str str))) (ft (vec i64))
+              (table (list i64)) (out (list (tuple i64 (list i64)))) (names (map i64 str))
+              (proofs (map str str)) (left (map str str))) -> (vec (tuple i64 (list i64)))
+  (if (= n 0)
+    (progn
+      (need (= p (len code)) "trailing code data")
+      (need (null (map-keys left)) "missing linked recursion witness")
+      (apply vec (reverse out)))
+    (let* ((id (- (len ft) n)) (item (sized code p)) (b (at item 0)) (locals (leb b 0))
+           (entry (skip-locals b (at locals 1) (at locals 0))) (frame (prologue b entry))
+           (edges (scan-body b (at frame 2) id frame nil (map) types ft table 0 nil))
+           (name (get-or names id ""))
+           (left2 (check-witness proofs left name b entry names)))
+      (need (or (not (has edges id)) (has proofs name)) (cat "unaudited recursive edge: " name))
+      (bodies code (at item 1) (- n 1) types ft table
+              (cons (tuple (at frame 0) (map-keys edges)) out) names proofs left2))))
+
+;; Recursive self edges are exceptional. The linked function must belong to a
+;; reviewed core revision (see bound-sources). Counts include the guard-failure
+;; frame. Walks without a local guard run only over the validated layout tree.
+(def- recursion-frames ((name str)) -> i64
+  (cond
+    ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
+    ((equal name "val_eq_rec") 258)
+    ((includes name '("lay_round1" "lay_intrinsic_w" "lay_assign_w" "lay_round2" "lay_intrinsic_h" "lay_assign_h")) 258)
+    ((includes name '("rec_match_children" "rec_preorder_from" "rec_postorder_from")) 260)
+    (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
+
+;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
+;; depth constants, increment and guard order, and the validated-tree premise
+;; before updating these digests (including when adopting the UI profile core).
+(def- bound-sources () -> (list (tuple str str))
+  (list (tuple "am_layout.c" "d1c5e8d19e51566c4bbbf25bfb20f1ce41f7bc21dd3a303e0aa66ad884307874")
+        (tuple "am_reconcile.c" "a38e8300e70082fdf5e1a4d50cbcff078b5a7f8ea464fd3facf43efbf190854e")
+        (tuple "am_vm.c" "e80c00f109439584594895b70ff1c4443d042a62ef8b1dd463dd8369b81044ab")
+        (tuple "am_codec.c" "0e23d6e9282e11bb18348964741107722fba44d6c99d87e6d36786b06818073b")))
+
+;; Reject unreviewed source drift before relying on any finite recursion bound.
+(def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
+  (if (null pins) t
+    (let* ((pin (car pins)) (name (at pin 0)) (bytes (read-file (cat core "/" name))))
+      (need (equal (s/bytes-to-hex (sha256 bytes)) (at pin 1)) (cat "re-audit recursion after changing " name))
+      (check-bound-sources core (cdr pins)))))
+
+;; The layout cycle's two linked names were checked exactly once in bodies.
+(def- named-id ((ids (list i64)) (names (map i64 str)) (want str)) -> i64
+  (need (not (null ids)) (cat "missing layout cycle member: " want))
+  (if (equal (get-or names (car ids) "") want) (car ids) (named-id (cdr ids) names want)))
+
+;; M1's lay_fill no longer inlines lay_fill_children at -Os. The pinned
+;; bodies allow only guarded descent: fill checks depth <= 256 before calling
+;; children, which increments it before calling fill. Root and row producers
+;; start at 1 and parent depth + 1. Charge 258 of each frame (including the
+;; possible guard failure), and retain both members' outgoing calls.
+(def- collapse-fill ((graph (vec (tuple i64 (list i64)))) (names (map i64 str))) -> (vec (tuple i64 (list i64)))
+  (let* ((ids (map-keys names)) (fill (named-id ids names "lay_fill"))
+         (children (named-id ids names "lay_fill_children"))
+         (f (at graph fill)) (c (at graph children)) (fc (at f 1)) (cc (at c 1)))
+    (need (and (includes children fc) (includes fill cc) (not (includes fill fc)) (not (includes children cc)))
+          "unexpected layout recursion shape")
+    (put (put graph fill (tuple (* 258 (+ (at f 0) (at c 0)))
+                                (append (without children fc) (without fill cc))))
+         children (tuple 0 (list fill)))))
+
+;; Calculate longest simultaneous native frame usage on the collapsed graph.
+;; Only witnessed self recursion is bounded; all other cycles fail.
+(def- depth ((id i64) (graph (vec (tuple i64 (list i64)))) (names (map i64 str))
+             (active (map i64 bool)) (memo (map i64 i64))) -> (tuple i64 (map i64 i64))
+  (need (< id (len graph)) "invalid function index")
+  (need (not (has active id)) (cat "call cycle at " (get-or names id (str id))))
+  (if (has memo id) (tuple (get memo id) memo)
+    (let* ((node (at graph id)) (calls (at node 1))
+           (frames (if (includes id calls) (recursion-frames (get-or names id "<unnamed>")) 1))
+           (rest (without id calls))
+           (below (longest rest graph names (put active id t) memo 0))
+           (high (+ (* (at node 0) frames) (at below 0))))
+      (tuple high (put (at below 1) id high)))))
+
+;; Reuse completed subgraphs while accumulating the maximum over a set of roots.
+(def- longest ((ids (list i64)) (graph (vec (tuple i64 (list i64)))) (names (map i64 str))
+               (active (map i64 bool)) (memo (map i64 i64)) (high i64)) -> (tuple i64 (map i64 i64))
+  (if (null ids) (tuple high memo)
+    (let ((d (depth (car ids) graph names active memo)))
+      (longest (cdr ids) graph names active (at d 1) (if (> high (at d 0)) high (at d 0))))))
+
+;; Visit all linked functions, even if some are unreachable from public roots.
+(def- all-ids ((n i64) (out (list i64))) -> (list i64)
+  (if (= n 0) out (all-ids (- n 1) (cons (- n 1) out))))
+
+;; Check the exact ABI and audit the linked binary's linear-memory stack.
+(def- audit ((wasm str) (dev bool)) -> i64
+  (need (and (>= (len wasm) 8) (equal (sub wasm 1 4) "asm") (= (byte wasm 0) 0)
+             (= (byte wasm 4) 1) (= 0 (+ (byte wasm 5) (byte wasm 6) (byte wasm 7)))) "bad Wasm header")
+  (let* ((parts (sections wasm 8 (map))) (imports (get-or parts 2 ""))
+         (g (get parts 6)) (sp (leb g 4)) (p (at sp 1))
+         (types (get parts 1)) (nt (leb types 0)) (sig (signatures types (at nt 1) (at nt 0) nil))
+         (funcs (get parts 3)) (nf (leb funcs 0)) (ft (indexes funcs (at nf 1) (at nf 0) nil))
+         (fn-types (apply vec (at ft 0)))
+         (ex (get parts 7)) (ne (leb ex 0))
+         (table (table-targets (get-or parts 4 "") (get-or parts 9 "")))
+         (code (get parts 10)) (nc (leb code 0))
+         (names (name-map (get-or parts 0 "") 0)))
+    (need (or (= (len imports) 0) (and (= (len imports) 1) (= (byte imports 0) 0))) "imports are forbidden")
+    (need (and (= (byte g 0) 1) (= (byte g 1) 127) (= (byte g 2) 1) (= (byte g 3) 65)
+               (= (stack-constant g 4) 262144) (= (byte g p) 11) (= (+ p 1) (len g))) "expected one 256 KiB stack-pointer global")
+    (need (and (= (at nf 0) (at nc 0)) (= (at ft 1) (len funcs))) "function/code count mismatch")
+    (check-exports ex (at ne 1) (at ne 0) (expected-exports dev) nil sig fn-types)
+    (let* ((proofs (linked-witnesses dev))
+           (linked (bodies code (at nc 1) (at nc 0) sig fn-types table nil names proofs proofs))
+           (graph (collapse-fill linked names))
+           (max-stack (at (longest (all-ids (len graph) nil) graph names (map) (map) 0) 0)))
+      (need (<= max-stack 196608) (cat "stack budget exceeded: " (str max-stack)))
+      max-stack)))
+
+;; Resolve tool overrides and compiler-reported linker names without a shell.
+(def- executable ((name str)) -> (? str) (!fs-ro !exec)
+  (if (s/starts-with name "/") (if (sh/exec-p name) name nil) (sh/which name)))
+
+;; Try the candidate compiler's bundled linker before a generic PATH lookup.
+(def- find-linker ((cc str)) -> (? str) (!fs-ro !exec)
+  (let ((override (sh/getenv-or "ALIEN_WASM_LD" "")))
+    (if (not (equal override "")) (executable override)
+      (let* ((r (sh/exec-cmd (list cc "--print-prog-name=wasm-ld") ""))
+             (name (s/trim (at r 1))))
+        (or (and (= (at r 0) 0) (not (equal name "")) (executable name)) (executable "wasm-ld"))))))
+
+;; A clang installation without wasm-ld is not a complete toolchain.
+(def- find-toolchain ((candidates (list str))) -> (tuple str str) (!fs-ro !exec)
+  (if (null candidates) (tuple "" "")
+    (let* ((cc (executable (car candidates))) (ld (if cc (find-linker cc) nil)))
+      (if (and cc ld) (tuple cc ld) (find-toolchain (cdr candidates))))))
+
+;; Run a preflighted tool, propagating its diagnostic on any nonzero return.
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "build_wasm: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Compile each object with the same target, warnings and freestanding flags.
+(def- compile-files ((sources (list str)) (flags (list str)) (tmp str) (out (list str))) -> (list str) !exec
+  (if (null sources) (reverse out)
+    (let* ((src (car sources)) (obj (cat tmp "/" (sh/basename src) ".o")))
+      (command (append flags (list "-c" src "-o" obj)))
+      (compile-files (cdr sources) flags tmp (cons obj out)))))
+
+;; Stage the build privately and publish only after all gates pass.
+(def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
+         (engine (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
+                    (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
+         (src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") engine)))
+         (flags (append (list cc "--target=wasm32" "-std=c11" "-Os" "-ffreestanding" "-fno-builtin"
+                              "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
+                              "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" (cat "-I" core))
+                        (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
+         (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
+         (wasm (cat tmp "/" file)))
+    (check-bound-sources core (bound-sources))
+    (let ((objects (compile-files src flags tmp nil)))
+      (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
+                            "--strip-debug" "-o" wasm) objects)))
+    (check-bound-sources core (bound-sources))
+    (let* ((bytes (read-file wasm)) (raw (len bytes)) (gz (len (command (list gzip "-6nc" wasm))))
+           (stack (audit bytes dev)))
+      (need (<= raw (* 1024 (if dev 135 115))) "raw size budget exceeded")
+      (need (<= gz (* 1024 (if dev 56 48))) "gzip size budget exceeded")
+      (need (sh/mkdir-p out-dir) "cannot create output directory")
+      (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
+      (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
+      0)))
+
+;; CLI uses the script location so it can build from outside the repo root.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv))) (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (web (sh/dirname script)))
+    (if (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev"))
+                  (or (= (len args) 1) (equal (car (cdr args)) "--out-dir"))))
+      (progn (print-err "usage: build_wasm.aln (--release|--dev) [--out-dir DIR]") 2)
+      (let* ((preferred (sh/getenv-or "ALIEN_WASM_CLANG" ""))
+             (override (if (equal preferred "") (sh/getenv-or "CLANG" "") preferred))
+             (tools (find-toolchain (if (equal override "") '("clang" "clang.par") (list override))))
+             (gzip (executable "gzip")) (dev (equal (car args) "--dev"))
+             (out-dir (if (= (len args) 3) (car (cdr (cdr args))) "build/wasm")))
+        (cond
+          ((equal (at tools 0) "") (print-err "[SKIP] Wasm build: clang with wasm-ld not found") 1)
+          ((not gzip) (print-err "[SKIP] Wasm build: gzip not found") 1)
+          (t (sh/with-temp-dir "alien-wasm" (lambda ((tmp str)) (build web out-dir tmp tools gzip dev)))))))))

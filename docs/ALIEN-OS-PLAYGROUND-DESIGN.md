@@ -13,7 +13,7 @@
 
 ### 1.1 Architectural Thesis
 
-Playground v2 (`f63cd88aa`) runs six real pure-Alien WebAssembly engines in the browser (`alien_mobile_vm_dev.wasm`, `alien_mobile_compiler.wasm`, `alienpic_backend.wasm`, `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`), coordinated by ad-hoc JavaScript glue. AlienOS (`2ef6722de`, `examples/alien_os/`) provides a pure-Alien (`--caps none`) capability/actor microkernel (`alien_os.wasm`, ~283 KiB gzipped) with domains, supervision trees, authoritative `ObjectTable` epochs, attenuated `CapTable` slots, linear frame IPC with `ERR_MOVED` tombstones, capability-gated RamFS, and domain crash reclamation.
+Playground v2 (`f63cd88aa`) runs six real pure-Alien WebAssembly engines in the browser (`alien_touch_vm_dev.wasm`, `alien_touch_compiler.wasm`, `alienpic_backend.wasm`, `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`), coordinated by ad-hoc JavaScript glue. AlienOS (`2ef6722de`, `examples/alien_os/`) provides a pure-Alien (`--caps none`) capability/actor microkernel (`alien_os.wasm`, ~283 KiB gzipped) with domains, supervision trees, authoritative `ObjectTable` epochs, attenuated `CapTable` slots, linear frame IPC with `ERR_MOVED` tombstones, capability-gated RamFS, and domain crash reclamation.
 
 Rebuilding the Playground **as a multi-domain application suite on top of AlienOS** unifies the full vertical Alien stack:
 
@@ -55,7 +55,7 @@ When booted with `boot_profile("playground", framed_ro, init_files)`, `alien_os.
 | 4 | `aliendw` | `service` | `init` | Yes (preemptive) | Web Worker `playground_wh_worker.mjs` + `alienpic_warehouse.wasm` (lazy) |
 | 5 | `alienml` | `service` | `init` | Yes (preemptive) | Web Worker `playground_ml_worker.mjs` + `alienpic_ml.wasm` (lazy) |
 | 6 | `alienai` | `untrusted` | `init` | Yes (preemptive) | Web Worker `playground_llm_worker.mjs` + `alienpic_llm.wasm` (on-demand) |
-| 7 | `alienpic-ui` | `app` | `init` | Yes (cooperative) | Main-thread `alien_mobile_vm_dev.wasm` + `alien_mobile_compiler.wasm` |
+| 7 | `alienpic-ui` | `app` | `init` | Yes (cooperative) | Main-thread `alien_touch_vm_dev.wasm` + `alien_touch_compiler.wasm` |
 | 8 | `workbench` | `app` | `init` | No | Main-thread 4-tab IDE (`Web | DB | Warehouse | ML`) |
 | 9 | `shell` | `service` | `init` | No | Main-thread AlienOS Terminal & Kernel Inspector |
 
@@ -236,7 +236,7 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
    - **`alienml`**: Cancels in-flight continuations via `(boot_id, ml_gen, model_rev, wh_reset_epoch)` and clears derived UI scores/metrics. If active, spawns fresh Worker and re-transfers pretrained `recsys_pretrained.alnm` via `transferLinearBuffer`.
    - **`alienai`**: Remains unloaded (on-demand), all pending approval records cancelled.
    - **`aliendb`**: Re-instantiates `alienpic_backend.wasm`, reloads committed `db_bundle` + per-post media from IndexedDB (in normal mode; memory-only seed in `framed_ro`, distinguishing `missing` vs `corrupt`/`io_error`), reads `/apps/alienpic/backend.aln` from VFS, re-establishes session, and syncs `alienpic-ui`.
-   - **`alienpic-ui`**: Reads `/apps/alienpic/alienpic.aln` from VFS, recompiles with `alien_mobile_compiler.wasm`, mounts fresh `AlienWebHost`.
+   - **`alienpic-ui`**: Reads `/apps/alienpic/alienpic.aln` from VFS, recompiles with `alien_touch_compiler.wasm`, mounts fresh `AlienWebHost`.
 6. **Phase E -- `domain_finish_respawn(dom, new_gen, ok)` (`init` port only)**:
    - Verifies `status == "recovering"` and `domain_gen == new_gen`.
    - On `ok == true`: transitions `status = "running"`, increments `restarts`, allocates a fresh respawn frame, publishes new `KernelPort(boot_id, dom, new_gen)`, and logs `SUPERVISOR(init): restarted <dom>`.
@@ -314,7 +314,7 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 | `README.md`, `examples/alienpic/README.md`, `examples/alienpic/playground/README.md` | EDIT | Document AlienOS-hosted Playground architecture & live URL |
 
 ### 6.2 Byte Budget
-- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with P2 + P2b Wasm32 optimizations): `~190-220 KiB` gzipped, loaded in parallel with `alienpic_backend.wasm` and `alien_mobile_compiler.wasm`. Total 7-Wasm-module bundle is smaller than Playground v2 before P2!
+- `alien_os.wasm` (`examples/alien_os/os_wasm_live.aln` with P2 + P2b Wasm32 optimizations): `~190-220 KiB` gzipped, loaded in parallel with `alienpic_backend.wasm` and `alien_touch_compiler.wasm`. Total 7-Wasm-module bundle is smaller than Playground v2 before P2!
 - `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`, 50K packs, and `q8` LLM remain strictly lazy on-demand.
 
 ### 6.3 Mandatory Verification Gates
