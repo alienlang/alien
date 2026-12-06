@@ -2041,6 +2041,7 @@
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
     (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
+    (xrt-cmd-job "exp-cp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cp")) env-s wd nil)
     (xrt-cmd-job "exp-timeseries-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "timeseries")) env-s wd nil)
     (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)

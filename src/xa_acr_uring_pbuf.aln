@@ -55,6 +55,9 @@
 ;;;   +4176 ACCEPT queue depth; +4192 allocation failures; +4200 idle scan needed
 ;;;   +4224 terminal accept successes; +4232 next ACCEPT test mode (1 single-shot, 2 EMFILE)
 ;;; acr_uring_pbuf_on: requested buffer count (0 off), bit 16 set by ALIEN_ACR_URING_SEND_ALL=1.
+;;; acr_upb_stg_slots: lock-free cache of 64 KiB SEND/read staging slabs (acr_upb_stg_cap - 1 usable slots, from
+;;;   ALIEN_ACR_URING_SEND_POOL_CAP bytes, default 4 MiB, at most 8 MiB, 0 off), so staged writes above 4 KiB and
+;;;   large reads on shallow stacks map nothing on the hot path; ring teardown and --acr --lib unmap every slab.
 ;;; Spill (mapping at handle slot +32, 1 = bytes were lost): +0 size, +8 bytes, +16 read offset,
 ;;;   +24 end (1 EOF or -errno), data from +32.
 ;;;
@@ -68,7 +71,8 @@
   '((data "acr_d_env_uring_pbuf" "raw" "ALIEN_ACR_URING_PBUF=")
     (data "acr_d_env_uring_send_all" "raw" "ALIEN_ACR_URING_SEND_ALL=")
     (data "acr_d_env_uring_accept" "raw" "ALIEN_ACR_URING_ACCEPT=")
-    (data "acr_d_env_uring_batch" "raw" "ALIEN_ACR_URING_BATCH=")))
+    (data "acr_d_env_uring_batch" "raw" "ALIEN_ACR_URING_BATCH=")
+    (data "acr_d_env_uring_send_pool_cap" "raw" "ALIEN_ACR_URING_SEND_POOL_CAP=")))
 
 ;; Return the provided-buffer-ring lifecycle routines: mode choice, setup, teardown and
 ;; buffer return. Setup runs on the enabled ring owner under the shard lock.
@@ -89,6 +93,9 @@
                             (call "rt_acr_upb_accept_probe") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_uring_batch_on")) 0 batch)
           (store-rel i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0 accept))
+        ;; Staging slab pool: ALIEN_ACR_URING_SEND_POOL_CAP bytes (default 4 MiB, at most 8 MiB) in 64 KiB slots.
+        (let ((pc i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_send_pool_cap")) 30 4194304 0 8388608)))
+          (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 (+ (shr pc 16) 1)))
         (ret 12801)))
 
     ;; Map the state region and buffers and register the ring as group 1. Only the enabled owner
@@ -151,6 +158,7 @@
         (call-void "rt_acr_uring_clear_queue" r)
         (let ((m i64 (load i64 (i64->ptr r) 4096)))
           (if (!= m 0) (sys-void munmap m 524288)))
+        (call-void "rt_acr_upb_stg_drain")
         (sys-void munmap r 8192)))
 
     ;; Return buffer bid to the ring tail after its bytes were copied out. The release store
@@ -1088,12 +1096,16 @@
     ;; Snapshot ring counters for regression tests (rt_acr_tcp_xfer op 5): selectors below 16 are the
     ;; multishot ones (rt_acr_uring_test_stat); 16 counts rings with a buffer ring, 17..24 sum the ring
     ;; +320..+376 fields over shards, 25 is the requested buffer count, and 26 requests retirement of
-    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many.
+    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many; 40 counts cached
+    ;; staging slabs, 41 the staging slabs ever mapped, and 42 the nodes in the global message-node pool.
     (routine "rt_acr_upb_test_stat" ((which i64)) -> (i64)
       (attrs noguard)
       (if (< which 16) (tailcall "rt_acr_uring_test_stat" which))
       (if (== which 25) (ret (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 65535)))
       (if (== which 36) (ret (load-acq i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0)))
+      (if (== which 40) (tailcall "rt_acr_upb_stg_cached"))
+      (if (== which 41) (ret (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0)))
+      (if (== which 42) (ret (load-acq i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0)))
       (if (or (u> which 39) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
       (let ((ws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
             (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
@@ -1289,7 +1301,7 @@
         ;; may lag, so a reader parked there gets an absolute deadline from the clock now.
         (if (== tmo_ms 0) (store i64 (i64->ptr w) 32 -1))
         (if (and (== (and sbl 1) 0) (!= rel 0))
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (store i64 (i64->ptr w) 144 0)
             (store i64 (i64->ptr w) 32 (if (< now 0) 1 (+ now rel)))))
         (tailcall "rt_acr_upb_recv_locked" (and sbl -2) w fd (and sbl 1))))
@@ -1331,7 +1343,7 @@
         (ret (call "rt_acr_upb_read_staged" th fd stg limit tmo_ms))))
 
     ;; Pick bounded staging that survives a park (unlike worker-local scratch).
-    ;; Avoid mapping churn on normal actor stacks; shallow stacks keep the mapped path.
+    ;; Large reads stage on the actor stack when it has headroom, else on a pooled 64 KiB slab (rt_acr_upb_stg_get).
     (routine "rt_acr_upb_read" ((th i64) (fd i64) (max_b i64) (tmo_ms i64)) -> (val)
       (if (or (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 0)
               (== (call "rt_acr_upb_stream_p" th) 0)) (ret (fix-word 0)))
@@ -1340,10 +1352,10 @@
           (let ((floor i64 (tc-load stack-limit)) (limit i64 (if (> max_b 65536) 65536 max_b)))
             (if (and (!= floor 0) (u> sbuf (+ floor 98304)))
               (tailcall "rt_acr_upb_read_large" th fd limit tmo_ms))
-            (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
-              (if (and (> m 0) (u<= m -4096))
+            (let ((m i64 (call "rt_acr_upb_stg_get")))
+              (if (!= m 0)
                 (let ((v val (call "rt_acr_upb_read_staged" th fd m limit tmo_ms)))
-                  (sys-void munmap m 65536)
+                  (call-void "rt_acr_upb_stg_put" m)
                   (ret v))))))
         (ret (call "rt_acr_upb_read_staged" th fd sbuf (if (> max_b 4096) 4096 max_b) tmo_ms))))
    ))
@@ -1583,12 +1595,73 @@
           (ret (if (!= ok 0) tot -1)))))
    ))
 
+;; Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+;; ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+(def- xa-acr-upb-stg-routines ()
+  '(
+    ;; Take a cached 64 KiB staging slab (xchg claims a slot, so two takers never share one), else map a fresh one
+    ;; and count the mapping in acr_upb_stg_miss. Returns 0 when the mapping fails. Callers own the slab until put.
+    (routine "rt_acr_upb_stg_get" () -> (i64)
+      (attrs noguard)
+      (let ((n i64 (- (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0) 1))
+            (base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i n)
+          (let ((sp i64 (+ base (shl i 3))))
+            (if (!= (load-acq i64 (i64->ptr sp) 0) 0)
+              (let ((p i64 (xchg i64 (i64->ptr sp) 0 0)))
+                (if (!= p 0) (ret p)))))
+          (set! i (+ i 1)))
+        (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
+          (if (or (<= m 0) (u> m -4096)) (ret 0))
+          (xadd i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 1)
+          (ret m))))
+
+    ;; Return staging slab p (no kernel op still references it) to the first empty pool slot (cas 0 -> p), else
+    ;; unmap it once every enabled slot is full.
+    (routine "rt_acr_upb_stg_put" ((p i64)) -> ()
+      (attrs noguard)
+      (if (== p 0) (ret))
+      (let ((n i64 (- (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0) 1))
+            (base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i n)
+          (let ((sp i64 (+ base (shl i 3))))
+            (if (== (load-acq i64 (i64->ptr sp) 0) 0)
+              (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 0 p)
+                (if ok (ret)))))
+          (set! i (+ i 1)))
+        (sys-void munmap p 65536)))
+
+    ;; Unmap every cached staging slab: ring teardown and rt_acr_lib_free_reactor (TC = 0) leave 0 bytes. No-TC.
+    (routine "rt_acr_upb_stg_drain" () -> ()
+      (attrs noguard no-tc)
+      (let ((base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i 128)
+          (let ((p i64 (xchg i64 (i64->ptr (+ base (shl i 3))) 0 0)))
+            (if (!= p 0) (sys-void munmap p 65536)))
+          (set! i (+ i 1)))
+        (ret)))
+
+    ;; Count the cached staging slabs (test selector 39).
+    (routine "rt_acr_upb_stg_cached" () -> (i64)
+      (attrs noguard)
+      (let ((base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0)
+            (c i64 0))
+        (while (< i 128)
+          (if (!= (load-acq i64 (i64->ptr (+ base (shl i 3))) 0) 0) (set! c (+ c 1)))
+          (set! i (+ i 1)))
+        (ret c)))
+   ))
+
 ;; Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 ;; that finishes a write whose ring retired mid-transfer without resending any byte.
 (def- xa-acr-upb-send-routines ()
   '(
     ;; Send data from byte off0 through SEND ops on locked shard sb, copying each chunk into stg
-    ;; (4 KiB stack or 64 KiB mapping) so a moving heap never feeds the kernel; the caller already
+    ;; (4 KiB stack or pooled 64 KiB slab) so a moving heap never feeds the kernel; the caller already
     ;; copied the first chunk before taking sb. Partial results advance within the chunk. Returns
     ;; (bytes sent, 0 done | 1 failed | 2 ring gone).
     (routine "rt_acr_upb_send_loop" ((sb i64) (th i64) (fd i64) (data val) (tmo_ms i64) (stg i64) (off0 i64)) -> (i64 i64)
@@ -1664,28 +1737,31 @@
         (call-void "rt_acr_tcp_fd_put" th)
         (ret (if (>= total 0) (fix-word (shl total 3)) (nil)))))
 
-    ;; Queue SEND ops for data from byte off0 on the owner. The first chunk is staged before the shard
-    ;; lock, so no page fault or 64 KiB copy runs under sb; slot +40 counts the handle's SEND writers.
+    ;; Queue SEND ops for data from byte off0 on the owner, staging writes above 4 KiB in a pooled 64 KiB slab. The
+    ;; first chunk is staged before the shard lock, so no page fault or 64 KiB copy runs under sb; slot +40 counts
+    ;; the handle's SEND writers.
     (routine "rt_acr_upb_write_ops" ((th i64) (fd i64) (data val) (tmo_ms i64) (off0 i64)) -> (val)
       (let* ((slen i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
              (big i64 (if (> (- slen off0) 4096) 1 0))
              (sbuf i64 (ptr->i64 (alloca 4096)))
              (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6)))
-             (stg i64 (if (!= big 0) (sys mmap 0 65536 3 34 -1 0) sbuf)))
-        (if (or (<= stg 0) (u> stg -4096)) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
+             (stg i64 (if (!= big 0) (call "rt_acr_upb_stg_get") sbuf)))
+        (if (== stg 0) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
         (let ((chunk i64 (if (> (- slen off0) (if (!= big 0) 65536 4096)) (if (!= big 0) 65536 4096) (- slen off0))))
           (memcpy (i64->ptr stg) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off0)) chunk))
         (let ((sbl i64 (call "rt_acr_upb_begin" fd)))
           (if (== (and sbl 1) 0)
             (progn
               (if (!= sbl 0) (call-void "rt_spin_unlock" sbl))
-              (if (!= big 0) (sys-void munmap stg 65536))
+              (if (!= big 0) (call-void "rt_acr_upb_stg_put" stg))
               (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms)))
           (xadd i64 (i64->ptr tslot) 40 1)
           ;; Every op has completed (or its ring is closed) when the loop returns.
           (let-mv ((off i64) (status i64)) (call "rt_acr_upb_send_loop" (and sbl -2) th fd data tmo_ms stg off0)
             (xadd i64 (i64->ptr tslot) 40 -1)
-            (if (!= big 0) (sys-void munmap stg 65536))
+            ;; Only a write whose every SEND op completed through its CQE returns the slab to the pool: after a failure
+            ;; or ring retirement a cancelled op may not have reached its CQE, so that slab is unmapped as before.
+            (if (!= big 0) (if (== status 0) (call-void "rt_acr_upb_stg_put" stg) (sys-void munmap stg 65536)))
             (let ((total i64 (if (== status 0) off
                                (if (== status 2) (call "rt_acr_upb_send_sync" th fd data off tmo_ms) -1))))
               (call-void "rt_acr_tcp_fd_put" th)
@@ -1699,7 +1775,7 @@
         (ret (if (and (!= cw 0) (== (load-acq i64 (i64->ptr cw) 152) 0) (== (load-acq i64 (i64->ptr cw) 80) 0)) 1 0))))
 
     ;; Try sendto for writes above one buffer and up to 64 KiB: staging would add an
-    ;; extra copy and mmap to the coalesced RECV fast path. Small writes still batch
+    ;; extra copy to the coalesced RECV fast path. Small writes still batch
     ;; when other actors are runnable. SEND_ALL and pending SENDs keep the op path.
     (routine "rt_acr_upb_write" ((th i64) (fd i64) (data val) (tmo_ms i64)) -> (val)
       (let* ((on i64 (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0))
@@ -1726,7 +1802,8 @@
       (xa-acr-upb-accept-actor-routines) (xa-acr-upb-accept-close-routines)
       (xa-acr-upb-stash-routines) (xa-acr-upb-cqe-routines) (xa-acr-upb-cancel-routines)
       (xa-acr-upb-op-routines) (xa-acr-upb-read-routines) (xa-acr-upb-spill-routines)
-      (xa-acr-upb-splice-routines) (xa-acr-upb-send-routines))))
+      (xa-acr-upb-splice-routines) (xa-acr-upb-stg-routines)
+      (xa-acr-upb-send-routines))))
 
 ;; Return the exact signature allowlist for every routine in xa-acr-upb-routines.
 (def xa-acr-upb-expected-sigs ()
@@ -1805,6 +1882,10 @@
     (list "rt_acr_upb_splice_pre" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_tcp_splice_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_splice_pipe" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_stg_get" nil (list "i64"))
+    (list "rt_acr_upb_stg_put" (list "i64") nil)
+    (list "rt_acr_upb_stg_drain" nil nil)
+    (list "rt_acr_upb_stg_cached" nil (list "i64"))
     (list "rt_acr_upb_send_loop" (list "i64" "i64" "i64" "val" "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_upb_send_sync" (list "i64" "i64" "val" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_write_sync" (list "i64" "i64" "val" "i64" "i64") (list "val"))
@@ -1812,11 +1893,23 @@
     (list "rt_acr_upb_alone_p" nil (list "i64"))
     (list "rt_acr_upb_write" (list "i64" "i64" "val" "i64") (list "val"))))
 
-;; Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-;; buffer count. Emitters place it after all other data so no epoll offset moves.
+;; Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+(def- xa-acr-upb-zero-quads (acc n)
+  (if (fx<= n 0)
+    acc
+    (xa-acr-upb-zero-quads (xa-asm acc (quad-data 0)) (fx- n 1))))
+
+;; Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+;; staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+;; offset moves.
 (def xa-acr-upb-uring-data-ir ()
-  (reverse (xa-asm nil
-    (label "acr_uring_eexist") (quad-data 0)
-    (label "acr_uring_pbuf_on") (quad-data 0)
-    (label "acr_uring_batch_on") (quad-data 0)
-    (label "acr_uring_accept_ok") (quad-data 0))))
+  (reverse (xa-acr-upb-zero-quads
+    (xa-asm nil
+      (label "acr_uring_eexist") (quad-data 0)
+      (label "acr_uring_pbuf_on") (quad-data 0)
+      (label "acr_uring_batch_on") (quad-data 0)
+      (label "acr_uring_accept_ok") (quad-data 0)
+      (label "acr_upb_stg_cap") (quad-data 0)
+      (label "acr_upb_stg_miss") (quad-data 0)
+      (label "acr_upb_stg_slots"))
+    128)))

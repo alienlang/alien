@@ -1065,7 +1065,7 @@ xa_acr_reactor_core_poll_routines() ->
                                     [
                                         'if',
                                         ['or', ['!=', ndl, 0], ['and', ['!=', blocking, 0], ['>', timer_dl, 0]]],
-                                        [call, "rt_w1s_now_ns"],
+                                        [call, "rt_acr_now_ns"],
                                         0
                                     ]
                                 ],
@@ -1127,7 +1127,7 @@ xa_acr_reactor_core_poll_routines() ->
                                             ['and', ['!=', ndl2, 0], ['or', ['==', early, 0], ['<', ndl2, early]]],
                                             [
                                                 progn,
-                                                ['if', ['==', now, 0], ['set!', now, [call, "rt_w1s_now_ns"]]],
+                                                ['if', ['==', now, 0], ['set!', now, [call, "rt_acr_now_ns"]]],
                                                 ['set!', ns, [call, "rt_acr_reactor_timeout_ns", ndl2, now]],
                                                 [xchg, i64, ['i64->ptr', sh], 72, ['+', now, ['*', [sdiv, ['+', ns, 999999], 1000000], 1000000]]]
                                             ]
@@ -1244,7 +1244,7 @@ xa_acr_reactor_core_poll_routines() ->
                 ],
                 [
                     'let',
-                    [[now, i64, [call, "rt_w1s_now_ns"]], [t0, i64, [load, i64, ['i64->ptr', snap], 8]]],
+                    [[now, i64, [call, "rt_acr_now_ns"]], [t0, i64, [load, i64, ['i64->ptr', snap], 8]]],
                     [
                         'if',
                         ['==', t0, 0],
@@ -1326,7 +1326,7 @@ xa_acr_reactor_core_steal_routines() ->
                                             ],
                                             [
                                                 progn,
-                                                ['if', ['==', now_p, 0], ['set!', now_p, [call, "rt_w1s_now_ns"]]],
+                                                ['if', ['==', now_p, 0], ['set!', now_p, [call, "rt_acr_now_ns"]]],
                                                 [
                                                     'if',
                                                     ['>', now_p, 0],
@@ -2365,7 +2365,7 @@ xa_acr_reactor_ensure_thread_forms() ->
 %% Emit the dedicated reactor thread loop and lazy reactor initialization.
 % local
 xa_acr_reactor_core_ensure_routines() ->
-    [[routine, "rt_acr_reactor_entry", [[sb, i64]], '->', nil, [attrs, noguard], ['let', [[epfd, i64, [load, i64, ['i64->ptr', sb], 8]], [ev_buf, i64, ['ptr->i64', [alloca, 1024]]], [ts, i64, ['ptr->i64', [alloca, 16]]], [need_drain, i64, 0], [spin, i64, 0], [rspin, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_rspin"]], 0]]], [while, ['==', 1, 1], [impl, ['acr-lib', ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]]], ['if', ['!=', need_drain, 0], [progn, ['call-void', "rt_acr_reactor_evfd_drain", sb], ['set!', need_drain, 0]]], ['let*', [[next, i64, ['load-acq', i64, ['i64->ptr', sb], 32]], [now, i64, ['if', ['==', next, 0], 0, [call, "rt_w1s_now_ns"]]]], ['if', ['and', ['!=', next, 0], ['or', ['<', now, 0], ['<=', next, now]]], ['set!', next, [call, "rt_acr_reactor_expire", sb, ['if', ['<', now, 0], 9223372036854775807, now]]]], ['let*', [[ns, i64, ['if', ['>', spin, 0], 0, [call, "rt_acr_reactor_timeout_ns", next, now]]], [n, i64, [call, "rt_acr_reactor_epoll_wait", epfd, ev_buf, ns, ts]]], ['if', ['and', ['<', n, 0], ['!=', n, -4]], [progn, [store, i64, ['i64->ptr', ts], 0, 0], [store, i64, ['i64->ptr', ts], 8, 1000000], ['sys-void', nanosleep, ts, 0]]], ['if', ['>', n, 0], [progn, ['set!', need_drain, ['and', [call, "rt_acr_reactor_dispatch", sb, ev_buf, n], 1]], ['set!', spin, rspin]], ['if', ['>', spin, 0], ['set!', spin, ['-', spin, 1]]]]]]]]], [routine, "rt_acr_reactor_ensure", nil, '->', nil, [attrs, noguard], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [ret]], ['call-void', "rt_w2p_enter_multicore"], ['let', [[lk, i64, ['sym-addr', "acr_reactor_init_lock"]]], ['call-void', "rt_spin_lock", lk], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret]]], ['let*', [[uring_req, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_uring"]], 19, 0, 0, 1]], [explicit_n, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_reactors"]], 19, 0, 1, 16]], [sim_on, i64, ['if', ['or', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_sim_seed"]], 0], 0], ['!=', [call, "rt_acr_parse_sim_seed"], 0]], 1, 0]], [inline_ring, i64, ['if', ['and', ['!=', uring_req, 0], ['==', explicit_n, 0], ['==', sim_on, 0]], [call, "rt_acr_uring_choose_mode"], 0]], [nshards, i64, ['if', ['!=', explicit_n, 0], explicit_n, ['if', ['and', ['!=', uring_req, 0], ['==', inline_ring, 0]], 4, 1]]]], ['if', ['==', inline_ring, 12801], [call, "rt_acr_upb_choose"]], ['let', [[shards, i64, [sys, mmap, 0, 4096, 3, 34, -1, 0]]], ['if', ['or', ['<=', shards, 0], ['u>', shards, -4096]], [progn, ['call-void', "rt_spin_unlock", lk], ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]], [ret]]], ['let', [[fst, i64, [sys, mmap, 0, 4194304, 3, 34, -1, 0]]], ['if', ['or', ['<=', fst, 0], ['u>', fst, -4096]], [progn, ['sys-void', munmap, shards, 4096], ['call-void', "rt_spin_unlock", lk], ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]], [ret]]], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, fst], ['let', [[rspin_n, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_rspin"]], 23, 0, 0, 4096]]], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_rspin"]], 0, rspin_n]], (['let'] ++ [[[si, i64, 0], [ev_i, i64, ['ptr->i64', [alloca, 16]]]]] ++ xa_acr_reactor_ensure_thread_forms() ++ xa_acr_reactor_ensure_worker_forms() ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0, nshards]] ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0, shards]] ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 1]] ++ [['call-void', "rt_spin_unlock", lk]])]]]]]].
+    [[routine, "rt_acr_reactor_entry", [[sb, i64]], '->', nil, [attrs, noguard], ['let', [[epfd, i64, [load, i64, ['i64->ptr', sb], 8]], [ev_buf, i64, ['ptr->i64', [alloca, 1024]]], [ts, i64, ['ptr->i64', [alloca, 16]]], [need_drain, i64, 0], [spin, i64, 0], [rspin, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_rspin"]], 0]]], [while, ['==', 1, 1], [impl, ['acr-lib', ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]]], ['if', ['!=', need_drain, 0], [progn, ['call-void', "rt_acr_reactor_evfd_drain", sb], ['set!', need_drain, 0]]], ['let*', [[next, i64, ['load-acq', i64, ['i64->ptr', sb], 32]], [now, i64, ['if', ['==', next, 0], 0, [call, "rt_acr_now_ns"]]]], ['if', ['and', ['!=', next, 0], ['or', ['<', now, 0], ['<=', next, now]]], ['set!', next, [call, "rt_acr_reactor_expire", sb, ['if', ['<', now, 0], 9223372036854775807, now]]]], ['let*', [[ns, i64, ['if', ['>', spin, 0], 0, [call, "rt_acr_reactor_timeout_ns", next, now]]], [n, i64, [call, "rt_acr_reactor_epoll_wait", epfd, ev_buf, ns, ts]]], ['if', ['and', ['<', n, 0], ['!=', n, -4]], [progn, [store, i64, ['i64->ptr', ts], 0, 0], [store, i64, ['i64->ptr', ts], 8, 1000000], ['sys-void', nanosleep, ts, 0]]], ['if', ['>', n, 0], [progn, ['set!', need_drain, ['and', [call, "rt_acr_reactor_dispatch", sb, ev_buf, n], 1]], ['set!', spin, rspin]], ['if', ['>', spin, 0], ['set!', spin, ['-', spin, 1]]]]]]]]], [routine, "rt_acr_reactor_ensure", nil, '->', nil, [attrs, noguard], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [ret]], ['call-void', "rt_w2p_enter_multicore"], ['let', [[lk, i64, ['sym-addr', "acr_reactor_init_lock"]]], ['call-void', "rt_spin_lock", lk], ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0], 0], [progn, ['call-void', "rt_spin_unlock", lk], [ret]]], ['let*', [[uring_req, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_uring"]], 19, 0, 0, 1]], [explicit_n, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_reactors"]], 19, 0, 1, 16]], [sim_on, i64, ['if', ['or', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_sim_seed"]], 0], 0], ['!=', [call, "rt_acr_parse_sim_seed"], 0]], 1, 0]], [inline_ring, i64, ['if', ['and', ['!=', uring_req, 0], ['==', explicit_n, 0], ['==', sim_on, 0]], [call, "rt_acr_uring_choose_mode"], 0]], [nshards, i64, ['if', ['!=', explicit_n, 0], explicit_n, ['if', ['and', ['!=', uring_req, 0], ['==', inline_ring, 0]], 4, 1]]]], ['if', ['==', inline_ring, 12801], [call, "rt_acr_upb_choose"]], ['let', [[shards, i64, [sys, mmap, 0, 4096, 3, 34, -1, 0]]], ['if', ['or', ['<=', shards, 0], ['u>', shards, -4096]], [progn, ['call-void', "rt_spin_unlock", lk], ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]], [ret]]], ['let', [[fst, i64, [sys, mmap, 0, 4194304, 3, 34, -1, 0]]], ['if', ['or', ['<=', fst, 0], ['u>', fst, -4096]], [progn, ['sys-void', munmap, shards, 4096], ['call-void', "rt_spin_unlock", lk], ['call-void', "rt_fatal_str", [data, "acr_d_msg_reactor_init_err"]], [ret]]], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, fst], ['let', [[rspin_n, i64, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_rspin"]], 23, 0, 0, 4096]]], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_rspin"]], 0, rspin_n]], (['let'] ++ [[[si, i64, 0], [ev_i, i64, ['ptr->i64', [alloca, 16]]]]] ++ xa_acr_reactor_ensure_thread_forms() ++ xa_acr_reactor_ensure_worker_forms() ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nshards"]], 0, nshards]] ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_shard_base"]], 0, shards]] ++ [['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 1]] ++ [['call-void', "rt_spin_unlock", lk]])]]]]]].
 
 %% Emit ring test counters, shard selection and the wait-fd entry points.
 % local
@@ -2563,7 +2563,7 @@ xa_acr_reactor_core_wait_fd_routines() ->
                     ['>', timeout_ms, 0],
                     [
                         'let',
-                        [[now, i64, [call, "rt_w1s_now_ns"]]],
+                        [[now, i64, [call, "rt_acr_now_ns"]]],
                         ['if', ['<', now, 0], [ret, now]],
                         [
                             'let',
@@ -3059,7 +3059,7 @@ xa_acr_reactor_wait_routines() ->
                             [progn, ['set!', dl, 1], [store, i64, ['i64->ptr', w], 144, tns]],
                             [
                                 'let',
-                                [[now, i64, [call, "rt_w1s_now_ns"]]],
+                                [[now, i64, [call, "rt_acr_now_ns"]]],
                                 ['if', ['<', now, 0], [progn, ['call-void', "rt_spin_unlock", sb], [ret, 0]]],
                                 ['set!', dl, ['+', now, tns]]
                             ]
