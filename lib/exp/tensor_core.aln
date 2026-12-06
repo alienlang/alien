@@ -1,0 +1,254 @@
+;;; Dense row-major tensors, checked matricizations and shared thin factorizations.
+;;; Modes are zero-based. Unfolding preserves the order of the remaining axes.
+
+(module exp.tensor_core
+  (export Tensor tensor-shape tensor-data tensor-p
+          TensorLimits make-tensorlimits tensorlimits-elements tensorlimits-work tensorlimits-sweeps
+          tensor-default-limits tensor-limits? tensor-size tensor-new tensor-zeros tensor-order
+          tensor-unfold tensor-fold tensor-mode-prod tensor-multi-mode-prod
+          tensor-khatri-rao tensor-mttkrp tensor-dot tensor-norm
+          tensor-matrix-check tensor-thin-svd tensor-thin-qr)
+  (import result :as r)
+  (import macros :as m)
+  (import exp.linalg_core :as l)
+  (import exp.linalg_decomp :as d)
+
+  ;; Stores a validated shape and its contiguous last-index-fastest values.
+  (struct Tensor (shape i64-vec) (data f64-vec))
+
+  ;; Caps per-buffer lanes, estimated work per kernel, and iterative sweeps.
+  (struct TensorLimits (elements int) (work int) (sweeps int))
+
+  ;; Leaves headroom for the dense linear-algebra backend and bounds expensive iterations.
+  (def tensor-default-limits () -> TensorLimits (make-tensorlimits 16777216 4294967296 1000))
+
+  ;; Rejects wide integers before any fixnum arithmetic and bounds every configured limit.
+  (def tensor-limits? ((lim TensorLimits)) -> bool
+    (let ((n (tensorlimits-elements lim)) (w (tensorlimits-work lim)) (s (tensorlimits-sweeps lim)))
+      (and (fixnump n) (fx> n 0) (fx<= n 33554432)
+        (fixnump w) (fx> w 0) (fx<= w 68719476736)
+        (fixnump s) (fx> s 0) (fx<= s 10000))))
+
+  ;; Narrows already validated limits for calls with a fixnum-only signature.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Multiplies positive dimensions under the caller's cap, without machine overflow.
+  (def- size-loop ((sh i64-vec) (i i64) (end i64) (n i64) (cap i64)) -> i64
+    (if (fx>= i end) n
+      (let ((v (at sh i)))
+        (if (and (fixnump v) (fx> v 0) (fx<= n (fx/ cap v)))
+          (size-loop sh (fx+ i 1) end (fx* n v) cap)
+          -1))))
+
+  ;; Verifies order and reports the allocation size before touching data.
+  (def tensor-size ((sh i64-vec) (lim TensorLimits)) -> (r/Result i64 str)
+    (if (not (and (tensor-limits? lim) (fx>= (len sh) 1) (fx<= (len sh) 8)))
+      (r/Err "tensor: invalid limits or order outside 1..8")
+      (let ((n (size-loop sh 0 (len sh) 1 (narrow (tensorlimits-elements lim)))))
+        (if (fx< n 0) (r/Err "tensor: invalid or oversized shape") (r/Ok n)))))
+
+  ;; Ensures dimensions, length and finiteness agree even for a foreign struct value.
+  (def tensor-new ((sh i64-vec) (data f64-vec) (lim TensorLimits)) -> (r/Result Tensor str)
+    (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim)))
+      (if (and (fx= (len data) n) (l/f64-vec-all-finite-p data))
+        (r/Ok (make-tensor sh data))
+        (r/Err "tensor: buffer length mismatch or non-finite data"))))
+
+  ;; Builds the additive identity only after checking the requested storage.
+  (def tensor-zeros ((sh i64-vec) (lim TensorLimits)) -> (r/Result Tensor str)
+    (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim)))
+      (r/Ok (make-tensor sh (f64-vec-make n 0.0)))))
+
+  ;; Reports the number of axes without traversing the buffer.
+  (def tensor-order ((x Tensor)) -> i64 (len (tensor-shape x)))
+
+  ;; Checks the shared linear algebra backend's stricter ceiling and rejects forged matrices.
+  (def tensor-matrix-check ((a l/Matrix) (lim TensorLimits)) -> (r/Result i64 str)
+    (let ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)))
+      (if (not (and (tensor-limits? lim) (fixnump rows) (fixnump cols) (fx> rows 0) (fx> cols 0)
+                 (fx<= rows (fx/ (narrow (tensorlimits-elements lim)) cols))
+                 (fx<= rows (fx/ (l/mat-max-elems) cols))))
+        (r/Err "tensor: invalid or oversized matrix")
+        (l/mat-validate a))))
+
+  ;; Exchanges the leading block and mode indices, copying all trailing lanes as one run.
+  (def- block-permute ((src f64-vec) (dst !f64-vec) (block i64) (width i64) (cols i64)
+                       (row i64) (off i64) (fold? bool)) -> f64-vec
+    (cond
+      ((fx>= row width) dst)
+      ((fx>= off cols) (block-permute src dst block width cols (fx+ row 1) 0 fold?))
+      (t (let ((a (fx+ (fx* off width) (fx* row block))) (b (fx+ (fx* row cols) off)))
+           (if fold?
+             (block-permute src (l/copy-f64-into src b dst a 0 block) block width cols row (fx+ off block) fold?)
+             (block-permute src (l/copy-f64-into src a dst b 0 block) block width cols row (fx+ off block) fold?))))))
+
+  ;; Shares contiguous unfoldings and uses the packed matrix transpose for the last axis.
+  (def- layout ((data f64-vec) (sh i64-vec) (mode i64) (width i64) (cols i64) (fold? bool)) -> (r/Result f64-vec str)
+    (let* ((n (len data)) (block (size-loop sh (fx+ mode 1) (len sh) 1 n)))
+      (cond
+        ((or (fx= cols block) (fx= width 1)) (r/Ok data))
+        ((fx= block 1)
+         (let ((a (if fold? (l/make-matrix width cols data) (l/make-matrix cols width data))))
+           (m/let-result (r/Ok r/Err) ((tr (l/mat-transpose a))) (r/Ok (l/matrix-data tr)))))
+        (t (r/Ok (block-permute data (f64-vec-make n 0.0) block width cols 0 0 fold?))))))
+
+  ;; Checks a mode before any indexing, including arguments that are not fixnums.
+  (def- mode? ((mode int) (sh i64-vec)) -> bool
+    (and (fixnump mode) (fx>= mode 0) (fx< mode (len sh))))
+
+  ;; Gathers mode fibers into rows while preserving natural order in the columns.
+  (def tensor-unfold ((x Tensor) (mode int) (lim TensorLimits)) -> (r/Result l/Matrix str)
+    (let ((sh (tensor-shape x)) (data (tensor-data x)))
+      (if (not (mode? mode sh)) (r/Err "tensor: invalid unfolding mode")
+        (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim)))
+          (if (or (fx> n (l/mat-max-elems)) (not (fx= (len data) n)) (not (l/f64-vec-all-finite-p data)))
+            (r/Err "tensor: invalid unfolding input or matrix too large")
+            (let* ((k (narrow mode)) (width (at sh k)) (cols (fx/ n width)))
+              (m/let-result (r/Ok r/Err) ((out (layout data sh k width cols nil)))
+                (r/Ok (l/make-matrix width cols out)))))))))
+
+  ;; Inverts matricization without arithmetic on the stored floating-point values.
+  (def tensor-fold ((a l/Matrix) (sh i64-vec) (mode int) (lim TensorLimits)) -> (r/Result Tensor str)
+    (if (not (mode? mode sh)) (r/Err "tensor: invalid folding mode")
+      (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim)) (count (tensor-matrix-check a lim)))
+        (let* ((k (narrow mode)) (width (at sh k)) (cols (fx/ n width)))
+          (if (not (and (fx= count n) (fx= (l/matrix-rows a) width)))
+            (r/Err "tensor: incompatible folding shape")
+            (m/let-result (r/Ok r/Err) ((out (layout (l/matrix-data a) sh k width cols t)))
+              (r/Ok (make-tensor sh out))))))))
+
+  ;; Projects each mode fiber with a row-major out-dimension by in-dimension matrix.
+  (def tensor-mode-prod ((x Tensor) (mode int) (a l/Matrix) (lim TensorLimits)) -> (r/Result Tensor str)
+    (let ((sh (tensor-shape x)))
+      (if (not (mode? mode sh)) (r/Err "tensor: invalid product mode")
+        (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim))
+                                   (_ (tensor-matrix-check a lim)))
+          (let* ((width (at sh (narrow mode))) (out (l/matrix-rows a)) (cols (fx/ n width))
+                 (count (l/checked-mul-max out cols (narrow (tensorlimits-elements lim)))))
+            (if (or (not (fx= width (l/matrix-cols a))) (fx< count 0) (fx> count (l/mat-max-elems))
+                  (fx> count (fx/ (narrow (tensorlimits-work lim)) width)))
+              (r/Err "tensor: incompatible mode product or limit exceeded")
+              (m/let-result (r/Ok r/Err) ((u (tensor-unfold x mode lim))
+                                         (p (l/mat-mul a u)))
+                (tensor-fold p (put sh (narrow mode) out) mode lim))))))))
+
+  ;; Applies a bounded sequence of checked contractions in caller-specified order.
+  (def- multi-loop ((x Tensor) (modes i64-vec) (as (vec l/Matrix)) (i i64) (lim TensorLimits)) -> (r/Result Tensor str)
+    (if (fx>= i (len modes)) (r/Ok x)
+      (m/let-result (r/Ok r/Err) ((next (tensor-mode-prod x (at modes i) (at as i) lim)))
+        (multi-loop next modes as (fx+ i 1) lim))))
+
+  ;; Contracts a list of mode/matrix pairs, permitting a mode to occur more than once.
+  (def tensor-multi-mode-prod ((x Tensor) (modes i64-vec) (as (vec l/Matrix)) (lim TensorLimits)) -> (r/Result Tensor str)
+    (if (or (not (fx= (len modes) (len as))) (fx> (len modes) 8)) (r/Err "tensor: invalid contraction list")
+      (m/let-result (r/Ok r/Err) ((valid (tensor-new (tensor-shape x) (tensor-data x) lim)))
+        (multi-loop valid modes as 0 lim))))
+
+  ;; Multiplies one pair of contiguous factor rows without dividing lane indices.
+  (def- kr-row ((ad f64-vec) (bd f64-vec) (out !f64-vec) (a i64) (b i64) (p i64) (k i64) (rank i64)) -> !f64-vec
+    (if (fx>= k rank) out
+      (kr-row ad bd (put out (fx+ p k) (f64* (at ad (fx+ a k)) (at bd (fx+ b k))))
+        a b p (fx+ k 1) rank)))
+
+  ;; Enumerates row pairs with the second operand varying fastest.
+  (def- kr-fill ((ad f64-vec) (bd f64-vec) (out !f64-vec) (a i64) (b i64) (p i64) (rank i64)) -> f64-vec
+    (cond
+      ((fx>= a (len ad)) out)
+      ((fx>= b (len bd)) (kr-fill ad bd out (fx+ a rank) 0 p rank))
+      (t (kr-fill ad bd (kr-row ad bd out a b p 0 rank) a (fx+ b rank) (fx+ p rank) rank))))
+
+  ;; Builds a columnwise Kronecker product with the second operand's rows varying fastest.
+  (def tensor-khatri-rao ((a l/Matrix) (b l/Matrix) (lim TensorLimits)) -> (r/Result l/Matrix str)
+    (m/let-result (r/Ok r/Err) ((_ (tensor-matrix-check a lim))
+                               (bn (tensor-matrix-check b lim)))
+      (let* ((rank (l/matrix-cols a)) (rows (l/matrix-rows a))
+             (n (l/checked-mul-max rows bn (narrow (tensorlimits-elements lim)))))
+        (if (or (not (fx= rank (l/matrix-cols b))) (fx< n 0) (fx> n (l/mat-max-elems))
+              (fx> n (narrow (tensorlimits-work lim))))
+          (r/Err "tensor: incompatible Khatri-Rao operands or limit exceeded")
+          (let ((out (kr-fill (l/matrix-data a) (l/matrix-data b) (f64-vec-make n 0.0) 0 0 0 rank)))
+            (l/mat-new (fx/ n rank) rank out))))))
+
+  ;; Checks every contributing factor before materializing any columnwise products.
+  (def- factors? ((as (vec l/Matrix)) (sh i64-vec) (mode i64) (rank i64) (i i64) (lim TensorLimits)) -> bool
+    (cond
+      ((fx>= i (len sh)) t)
+      ((fx= i mode) (factors? as sh mode rank (fx+ i 1) lim))
+      (t (let ((a (at as i)))
+           (and (equal (l/matrix-rows a) (at sh i)) (equal (l/matrix-cols a) rank)
+             (match (tensor-matrix-check a lim)
+               ((r/Err _) nil)
+               ((r/Ok _) (factors? as sh mode rank (fx+ i 1) lim))))))))
+
+  ;; Extends the Khatri-Rao product in the same axis order used by matricization.
+  (def- kr-chain ((as (vec l/Matrix)) (mode i64) (i i64) (a l/Matrix) (lim TensorLimits)) -> (r/Result l/Matrix str)
+    (cond
+      ((fx>= i (len as)) (r/Ok a))
+      ((fx= i mode) (kr-chain as mode (fx+ i 1) a lim))
+      (t (m/let-result (r/Ok r/Err) ((next (tensor-khatri-rao a (at as i) lim)))
+           (kr-chain as mode (fx+ i 1) next lim)))))
+
+  ;; Multiplies a matricization by the Khatri-Rao product of all factors except its row mode.
+  (def tensor-mttkrp ((x Tensor) (mode int) (as (vec l/Matrix)) (lim TensorLimits)) -> (r/Result l/Matrix str)
+    (let ((sh (tensor-shape x)))
+      (if (not (and (mode? mode sh) (fx= (len as) (len sh)) (fx>= (len sh) 2)))
+        (r/Err "tensor: invalid MTTKRP mode or factor count")
+        (m/let-result (r/Ok r/Err) ((n (tensor-size sh lim)))
+          (let* ((first (if (fx= (narrow mode) 0) 1 0)) (rank (l/matrix-cols (at as first)))
+                 (cols (fx/ n (at sh (narrow mode)))))
+            (if (not (and (fixnump rank) (fx> rank 0) (fx<= rank (fx/ (narrow (tensorlimits-work lim)) n))
+                       (fx<= rank (fx/ (narrow (tensorlimits-elements lim)) cols))
+                       (fx<= rank (fx/ (l/mat-max-elems) cols))
+                       (fx<= rank (fx/ (narrow (tensorlimits-elements lim)) (at sh (narrow mode))))
+                       (fx<= rank (fx/ (l/mat-max-elems) (at sh (narrow mode))))
+                       (factors? as sh (narrow mode) rank 0 lim)))
+              (r/Err "tensor: incompatible MTTKRP factors or limit exceeded")
+              (m/let-result (r/Ok r/Err) ((u (tensor-unfold x mode lim))
+                                         (kr (kr-chain as (narrow mode) (fx+ first 1) (at as first) lim)))
+                (l/mat-mul u kr))))))))
+
+  ;; Compares packed shapes without relying on identity of their backing buffers.
+  (def- shape-eq ((a i64-vec) (b i64-vec) (i i64)) -> bool
+    (or (fx>= i (len a)) (and (equal (at a i) (at b i)) (shape-eq a b (fx+ i 1)))))
+
+  ;; Contracts all axes of tensors with identical shapes and rejects overflow.
+  (def tensor-dot ((x Tensor) (y Tensor) (lim TensorLimits)) -> (r/Result f64 str)
+    (let ((a (tensor-shape x)) (b (tensor-shape y)))
+      (if (not (and (fx= (len a) (len b)) (fx<= (len a) 8) (shape-eq a b 0)))
+        (r/Err "tensor: dot shape mismatch")
+        (m/let-result (r/Ok r/Err) ((_ (tensor-new a (tensor-data x) lim))
+                                   (_ (tensor-new b (tensor-data y) lim)))
+          (let ((v (f64-vec-dot (tensor-data x) (tensor-data y))))
+            (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: dot overflow")))))))
+
+  ;; Computes a scale-safe Frobenius norm including subnormal entries.
+  (def tensor-norm ((x Tensor) (lim TensorLimits)) -> (r/Result f64 str)
+    (m/let-result (r/Ok r/Err) ((n (tensor-size (tensor-shape x) lim)))
+      (let ((data (tensor-data x)))
+        (if (or (not (fx= n (len data))) (not (l/f64-vec-all-finite-p data)))
+          (r/Err "tensor: invalid norm input")
+          (let* ((peak (l/vec-max-abs data 0 n 0.0)) (sf (l/pow2-scale-factors peak))
+                 (scaled (l/scale-f64-vec-2step data (at sf 0) (at sf 1)))
+                 (v (l/scale-f64-2step (f64sqrt (f64-vec-dot scaled scaled)) (at sf 2) (at sf 3))))
+            (if (l/f64-finite-p v) (r/Ok v) (r/Err "tensor: norm overflow")))))))
+
+  ;; Checks the Jacobi/Householder panel work before either backend allocates workspace.
+  (def- factor-check ((a l/Matrix) (lim TensorLimits) (cost i64)) -> (r/Result i64 str)
+    (m/let-result (r/Ok r/Err) ((n (tensor-matrix-check a lim)))
+      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (k (if (fx< rows cols) rows cols)))
+        (if (fx> k (fx/ (fx/ (narrow (tensorlimits-work lim)) cost) n))
+          (r/Err "tensor: factorization work limit exceeded") (r/Ok n)))))
+
+  ;; Uses the pure scaled Jacobi backend with thin factors and descending singular values.
+  (def tensor-thin-svd ((a l/Matrix) (lim TensorLimits)) -> (r/Result d/SvdResult str)
+    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 2)) (sv (d/svd a))
+                               (_ (tensor-matrix-check (d/svdresult-u sv) lim))
+                               (_ (tensor-matrix-check (d/svdresult-vt sv) lim)))
+      (r/Ok sv)))
+
+  ;; Uses power-of-two prescaled Householder QR for an economy Q and upper trapezoid R.
+  (def tensor-thin-qr ((a l/Matrix) (lim TensorLimits)) -> (r/Result d/QrFactor str)
+    (m/let-result (r/Ok r/Err) ((_ (factor-check a lim 1)) (qr (d/qr a))
+                               (_ (tensor-matrix-check (d/qrfactor-q qr) lim))
+                               (_ (tensor-matrix-check (d/qrfactor-r qr) lim)))
+      (r/Ok qr))))
