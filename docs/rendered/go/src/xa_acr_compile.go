@@ -1747,6 +1747,30 @@ func xaAcrLibStopRoutines() any {
 										8,
 										0,
 									},
+									[]any{
+										alSym("call-void"),
+										"rt_acr_lib_drain_cap_list",
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+											0,
+										},
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+										0,
+										0,
+									},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 127600}},
+										8,
+										0,
+									},
 									[]any{alSym("call-void"), "rt_acr_lib_drain_old_mags", alSym("tc")},
 									[]any{alSym("call-void"), "rt_lib_tc_free", alSym("tc")},
 									[]any{
@@ -2027,6 +2051,7 @@ func xaAcrLibFreeRoutines() any {
 						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 262144},
 					},
 				},
+				[]any{alSym("call-void"), "rt_acr_upb_stg_drain"},
 				[]any{
 					alSym("store-rel"),
 					alSym("i64"),

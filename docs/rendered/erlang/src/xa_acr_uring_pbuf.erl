@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_upb_routines/0, xa_acr_upb_expected_sigs/0, xa_acr_upb_uring_data_ir/0]).
 
@@ -9,7 +9,8 @@ xa_acr_upb_data_forms() ->
         [data, "acr_d_env_uring_pbuf", "raw", "ALIEN_ACR_URING_PBUF="],
         [data, "acr_d_env_uring_send_all", "raw", "ALIEN_ACR_URING_SEND_ALL="],
         [data, "acr_d_env_uring_accept", "raw", "ALIEN_ACR_URING_ACCEPT="],
-        [data, "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="]
+        [data, "acr_d_env_uring_batch", "raw", "ALIEN_ACR_URING_BATCH="],
+        [data, "acr_d_env_uring_send_pool_cap", "raw", "ALIEN_ACR_URING_SEND_POOL_CAP="]
     ].
 
 %% Return the provided-buffer-ring lifecycle routines: mode choice, setup, teardown and
@@ -73,6 +74,25 @@ xa_acr_upb_ring_routines() ->
                     ],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_uring_batch_on"]], 0, batch],
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_uring_accept_ok"]], 0, accept]
+                ],
+                [
+                    'let',
+                    [
+                        [
+                            pc,
+                            i64,
+                            [
+                                call,
+                                "rt_acr_parse_env_u64",
+                                ['val->i64', [data, "acr_d_env_uring_send_pool_cap"]],
+                                30,
+                                4194304,
+                                0,
+                                8388608
+                            ]
+                        ]
+                    ],
+                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_cap"]], 0, ['+', [shr, pc, 16], 1]]
                 ],
                 [ret, 12801]
             ]
@@ -190,6 +210,7 @@ xa_acr_upb_ring_routines() ->
                     [[m, i64, [load, i64, ['i64->ptr', r], 4096]]],
                     ['if', ['!=', m, 0], ['sys-void', munmap, m, 524288]]
                 ],
+                ['call-void', "rt_acr_upb_stg_drain"],
                 ['sys-void', munmap, r, 8192]
             ]
         ],
@@ -2346,6 +2367,13 @@ xa_acr_upb_cancel_routines() ->
                 ['==', which, 36],
                 [ret, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_accept_ok"]], 0]]
             ],
+            ['if', ['==', which, 40], [tailcall, "rt_acr_upb_stg_cached"]],
+            [
+                'if',
+                ['==', which, 41],
+                [ret, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0]]
+            ],
+            ['if', ['==', which, 42], [ret, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_msg_cnt"]], 0]]],
             [
                 'if',
                 [
@@ -2788,7 +2816,7 @@ xa_acr_upb_read_routines() ->
                     ['and', ['==', ['and', sbl, 1], 0], ['!=', rel, 0]],
                     [
                         'let',
-                        [[now, i64, [call, "rt_w1s_now_ns"]]],
+                        [[now, i64, [call, "rt_acr_now_ns"]]],
                         [store, i64, ['i64->ptr', w], 144, 0],
                         [store, i64, ['i64->ptr', w], 32, ['if', ['<', now, 0], 1, ['+', now, rel]]]
                     ]
@@ -2915,14 +2943,14 @@ xa_acr_upb_read_routines() ->
                         ],
                         [
                             'let',
-                            [[m, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]]],
+                            [[m, i64, [call, "rt_acr_upb_stg_get"]]],
                             [
                                 'if',
-                                ['and', ['>', m, 0], ['u<=', m, -4096]],
+                                ['!=', m, 0],
                                 [
                                     'let',
                                     [[v, val, [call, "rt_acr_upb_read_staged", th, fd, m, limit, tmo_ms]]],
-                                    ['sys-void', munmap, m, 65536],
+                                    ['call-void', "rt_acr_upb_stg_put", m],
                                     [ret, v]
                                 ]
                             ]
@@ -3432,6 +3460,128 @@ xa_acr_upb_splice_routines() ->
         ]
     ].
 
+%% Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+%% ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+% local
+xa_acr_upb_stg_routines() ->
+    [
+        [
+            routine,
+            "rt_acr_upb_stg_get",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [n, i64, ['-', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_cap"]], 0], 1]],
+                    [base, i64, ['sym-addr', "acr_upb_stg_slots"]],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let',
+                        [[sp, i64, ['+', base, [shl, i, 3]]]],
+                        [
+                            'if',
+                            ['!=', ['load-acq', i64, ['i64->ptr', sp], 0], 0],
+                            ['let', [[p, i64, [xchg, i64, ['i64->ptr', sp], 0, 0]]], ['if', ['!=', p, 0], [ret, p]]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [xadd, i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_miss"]], 0, 1],
+                [
+                    'let',
+                    [[m, i64, [sys, mmap, 0, 65536, 3, 34, -1, 0]]],
+                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                    [ret, m]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_stg_put",
+            [[p, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['==', p, 0], [ret]],
+            [
+                'let',
+                [
+                    [n, i64, ['-', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_upb_stg_cap"]], 0], 1]],
+                    [base, i64, ['sym-addr', "acr_upb_stg_slots"]],
+                    [i, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let',
+                        [[sp, i64, ['+', base, [shl, i, 3]]]],
+                        [
+                            'if',
+                            ['==', ['load-acq', i64, ['i64->ptr', sp], 0], 0],
+                            ['let-mv', [['_old', i64], [ok, b1]], [cas, i64, ['i64->ptr', sp], 0, 0, p], ['if', ok, [ret]]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                ['sys-void', munmap, p, 65536]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_stg_drain",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[base, i64, ['sym-addr', "acr_upb_stg_slots"]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 128],
+                    [
+                        'let',
+                        [[p, i64, [xchg, i64, ['i64->ptr', ['+', base, [shl, i, 3]]], 0, 0]]],
+                        ['if', ['!=', p, 0], ['sys-void', munmap, p, 65536]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_stg_cached",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[base, i64, ['sym-addr', "acr_upb_stg_slots"]], [i, i64, 0], [c, i64, 0]],
+                [
+                    while,
+                    ['<', i, 128],
+                    [
+                        'if',
+                        ['!=', ['load-acq', i64, ['i64->ptr', ['+', base, [shl, i, 3]]], 0], 0],
+                        ['set!', c, ['+', c, 1]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, c]
+            ]
+        ]
+    ].
+
 %% Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 %% that finishes a write whose ring retired mid-transfer without resending any byte.
 % local
@@ -3622,13 +3772,9 @@ xa_acr_upb_send_routines() ->
                             [shl, ['and', th, 4095], 6]
                         ]
                     ],
-                    [stg, i64, ['if', ['!=', big, 0], [sys, mmap, 0, 65536, 3, 34, -1, 0], sbuf]]
+                    [stg, i64, ['if', ['!=', big, 0], [call, "rt_acr_upb_stg_get"], sbuf]]
                 ],
-                [
-                    'if',
-                    ['or', ['<=', stg, 0], ['u>', stg, -4096]],
-                    [tailcall, "rt_acr_upb_write_sync", th, fd, data, off0, tmo_ms]
-                ],
+                ['if', ['==', stg, 0], [tailcall, "rt_acr_upb_write_sync", th, fd, data, off0, tmo_ms]],
                 [
                     'let',
                     [
@@ -3659,7 +3805,7 @@ xa_acr_upb_send_routines() ->
                         [
                             progn,
                             ['if', ['!=', sbl, 0], ['call-void', "rt_spin_unlock", sbl]],
-                            ['if', ['!=', big, 0], ['sys-void', munmap, stg, 65536]],
+                            ['if', ['!=', big, 0], ['call-void', "rt_acr_upb_stg_put", stg]],
                             [tailcall, "rt_acr_upb_write_sync", th, fd, data, off0, tmo_ms]
                         ]
                     ],
@@ -3669,7 +3815,7 @@ xa_acr_upb_send_routines() ->
                         [[off, i64], [status, i64]],
                         [call, "rt_acr_upb_send_loop", ['and', sbl, -2], th, fd, data, tmo_ms, stg, off0],
                         [xadd, i64, ['i64->ptr', tslot], 40, -1],
-                        ['if', ['!=', big, 0], ['sys-void', munmap, stg, 65536]],
+                        ['if', ['!=', big, 0], ['call-void', "rt_acr_upb_stg_put", stg]],
                         [
                             'let',
                             [
@@ -3799,6 +3945,7 @@ xa_acr_upb_routines() ->
             xa_acr_upb_read_routines(),
             xa_acr_upb_spill_routines(),
             xa_acr_upb_splice_routines(),
+            xa_acr_upb_stg_routines(),
             xa_acr_upb_send_routines()
         ]
     ).
@@ -3880,6 +4027,10 @@ xa_acr_upb_expected_sigs() ->
         ["rt_acr_upb_splice_pre", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_tcp_splice_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_splice_pipe", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_upb_stg_get", nil, ["i64"]],
+        ["rt_acr_upb_stg_put", ["i64"], nil],
+        ["rt_acr_upb_stg_drain", nil, nil],
+        ["rt_acr_upb_stg_cached", nil, ["i64"]],
         ["rt_acr_upb_send_loop", ["i64", "i64", "i64", "val", "i64", "i64", "i64"], ["i64", "i64"]],
         ["rt_acr_upb_send_sync", ["i64", "i64", "val", "i64", "i64"], ["i64"]],
         ["rt_acr_upb_write_sync", ["i64", "i64", "val", "i64", "i64"], ["val"]],
@@ -3888,18 +4039,40 @@ xa_acr_upb_expected_sigs() ->
         ["rt_acr_upb_write", ["i64", "i64", "val", "i64"], ["val"]]
     ].
 
-%% Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-%% buffer count. Emitters place it after all other data so no epoll offset moves.
+%% Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+% local
+xa_acr_upb_zero_quads(Acc, N) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_acr_upb_zero_quads(xa_asm(Acc, quad_data(0)), al_wrap((N - 1)))
+    end.
+
+%% Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+%% staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+%% offset moves.
 xa_acr_upb_uring_data_ir() ->
-    lists:reverse(xa_asm(
-    nil,
-    label("acr_uring_eexist"),
-    quad_data(0),
-    label("acr_uring_pbuf_on"),
-    quad_data(0),
-    label("acr_uring_batch_on"),
-    quad_data(0),
-    label("acr_uring_accept_ok"),
-    quad_data(0)
+    lists:reverse(xa_acr_upb_zero_quads(
+    xa_asm(
+        nil,
+        label("acr_uring_eexist"),
+        quad_data(0),
+        label("acr_uring_pbuf_on"),
+        quad_data(0),
+        label("acr_uring_batch_on"),
+        quad_data(0),
+        label("acr_uring_accept_ok"),
+        quad_data(0),
+        label("acr_upb_stg_cap"),
+        quad_data(0),
+        label("acr_upb_stg_miss"),
+        quad_data(0),
+        label("acr_upb_stg_slots")
+    ),
+    128
 )).
+
+%% Alien semantics helpers
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 

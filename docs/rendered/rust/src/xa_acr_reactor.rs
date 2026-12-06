@@ -221,7 +221,15 @@ pub fn xa_acr_uring_data_ir() -> Val {
 
 /// Declare the trailing uring-only data for manifest validation.
 pub fn xa_acr_uring_data_labels() -> Val {
-    vec!["acr_uring_eexist", "acr_uring_pbuf_on", "acr_uring_batch_on", "acr_uring_accept_ok"]
+    vec![
+        "acr_uring_eexist",
+        "acr_uring_pbuf_on",
+        "acr_uring_batch_on",
+        "acr_uring_accept_ok",
+        "acr_upb_stg_cap",
+        "acr_upb_stg_miss",
+        "acr_upb_stg_slots"
+    ]
 }
 
 /// Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.

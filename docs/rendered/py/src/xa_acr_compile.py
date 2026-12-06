@@ -1267,6 +1267,13 @@ def xa_acr_lib_stop_routines():
                                     ],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 0, 0],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 8, 0],
+                                    [
+                                        sym("call-void"),
+                                        "rt_acr_lib_drain_cap_list",
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0]
+                                    ],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0, 0],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 8, 0],
                                     [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                                     [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     [sym("if"), [sym("!="), sym("etc"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072]]
@@ -1449,6 +1456,7 @@ def xa_acr_lib_free_routines():
                         [sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 262144]
                     ]
                 ],
+                [sym("call-void"), "rt_acr_upb_stg_drain"],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0, 0],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0, 0],
