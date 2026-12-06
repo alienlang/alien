@@ -1009,6 +1009,18 @@ func xarCppPreludeMaps(used map[any]any) string {
 			"  } else { (void)m; return std::vector<AlVal>{}; }\n",
 			"}\n",
 		),
+		"al_map_fold"(
+			"template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {\n",
+			"  using DM = std::decay_t<M>;\n",
+			"  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {\n",
+			"    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);\n",
+			"    return acc;\n",
+			"  } else if constexpr (std::is_same_v<DM, AlVal>) {\n",
+			"    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);\n",
+			"    throw std::runtime_error(\"Expected map\");\n",
+			"  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error(\"Expected map\"); }\n",
+			"}\n",
+		),
 	)
 }
 
@@ -1386,6 +1398,7 @@ func xarCppRenderPrelude(body any) any {
 		alHas(u7, "al_str") ||
 		alHas(u7, "al_get") ||
 		alHas(u7, "al_map_get_or") ||
+		alHas(u7, "al_map_fold") ||
 		alHas(u7, "al_map_keys") ||
 		alHas(u7, "al_map_vals") ||
 		alHas(u7, "al_apply") ||

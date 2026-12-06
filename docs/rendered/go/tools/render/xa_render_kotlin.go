@@ -1599,6 +1599,13 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 		return alCat("(", xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), " + (", xarKtRenderExpr(alHead(alTail(args)), env, stbl), " to ", xarKtRenderExpr(alHead(alTail(alTail(args))), env, stbl), "))")
 	} else if (alTruthy(xarStrEq2(hn, "del", "map-del")) && (n == 2)) {
 		return alCat("(", xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), " - ", xarKtRenderExpr(alHead(alTail(args)), env, stbl), ")")
+	} else if (alEqual(hn, "map-fold") && (n == 3)) {
+		fnNm, e1 := xarKtEnvAlloc(alSym("mf_fn"), env)
+		initNm, e2 := xarKtEnvAlloc(alSym("mf_init"), e1)
+		mapNm, e3 := xarKtEnvAlloc(alSym("mf_map"), e2)
+		accNm, e4 := xarKtEnvAlloc(alSym("mf_acc"), e3)
+		kvNm, _ := xarKtEnvAlloc(alSym("mf_kv"), e4)
+		return alCat("run { val ", fnNm, " = ", xarKtRenderExpr(alHead(args), env, stbl), "; val ", initNm, " = ", xarKtRenderExpr(alHead(alTail(args)), env, stbl), "; val ", mapNm, " = ", xarKtRenderExpr(alHead(alTail(alTail(args))), env, stbl), "; ", mapNm, ".entries.fold(", initNm, ") { ", accNm, ", ", kvNm, " -> ", fnNm, "(", accNm, ", ", kvNm, ".key, ", kvNm, ".value) } }")
 	} else if (alEqual(hn, "string-length") && (n == 1)) {
 		return alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(args), env, stbl)), ".length")
 	} else if (alEqual(hn, "len") && (n == 1)) {

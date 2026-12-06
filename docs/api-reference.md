@@ -143,8 +143,8 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | [`cat`](../src/xa_air_rt_core_str.aln#L212) | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
 | [`sub`](../src/xa_air_rt_core_str.aln#L515) | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
 | [`byte`](../src/xa_air_rt_core_str.aln#L63) | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
-| [`get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
-| [`has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1729) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
+| [`get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1827) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
+| [`has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1912) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
 | [`del`](../src/xa_air_rt_w1_data_hamt_b.aln#L1342) | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
 
 **Arithmetic & comparison overloading on `f64`**:
@@ -279,16 +279,17 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`map`](../src/xa_air_lower_plan.aln#L1177) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
-| [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1514) | `(make-map)` | `pure` | Construct an empty HAMT map. |
-| [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error. |
+| [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1492) | `(make-map)` | `pure` | Construct an empty HAMT map. |
+| [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1827) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error. |
 | [`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L809) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field. |
-| [`map-has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1729) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch. |
+| [`map-has`](../src/xa_air_rt_w1_data_hamt_a.aln#L1912) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch. |
 | [`map-del`](../src/xa_air_rt_w1_data_hamt_b.aln#L1342) | `(map-del m key)` | `pure` | Functional HAMT key removal (explicit equivalent of `del`). Always lowers to persistent `rt_b_map_del` (no FBIP delete routine); on `(!record ...)` or `(!map K V)` it transfers ownership of the unique handle. On a rigid `record`, deleting a required or undeclared key is a static error while deleting an optional key preserves the record type. |
-| [`map-len`](../src/xa_air_rt_w1_data_hamt_a.aln#L1525) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`). |
+| [`map-len`](../src/xa_air_rt_w1_data_hamt_a.aln#L1503) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`). |
 | [`map-keys`](../src/xa_air_rt_w1_data_hamt_b.aln#L2079) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
+| [`map-fold`](../src/xa_air_rt_w1_data_hamt_b.aln#L2257) | `(map-fold fn init m)` | `pure` (or `fn`'s effects) | Unordered zero-allocation HAMT traversal: calls `(fn acc k v)` on every entry of `m` starting from `init` without allocating or sorting a key list (1 fuel/slot in sandbox). Traversal order varies per process run (and across native/`alien-eval`/`alien-air-eval`) and must not be relied on (use [`map-keys`](language-guide.md#canonical-map-keys-order) when deterministic order is needed); `alien-lean` and `alien-verify` fail closed on it. |
 | [`map-from-pairs`](../src/xa_air_rt_w1_data_hamt_b.aln#L2103) | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
 | [`map-merge`](../src/xa_air_rt_w1_data_hamt_b.aln#L2138) | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). On two closed records, computes the merged field map (required `m2` keys override; optional `m2` keys join field types and remain required if required in `m1`). |
-| [`mapp`](../src/xa_air_rt_w1_data_hamt_a.aln#L1518) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
+| [`mapp`](../src/xa_air_rt_w1_data_hamt_a.aln#L1496) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
 
 ### Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)
 

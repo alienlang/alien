@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,14 +57,100 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
 }
 
 /**
+ * Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
+ * enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it.
+ */
+// local
+function xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn) {
+  const gid = tail(dyn);
+  const uk = ["uv", gid];
+  const uv = ["uv", (gid + 1n)];
+  const uacc = ["uv", (gid + 2n)];
+  const uret = ["uv", (gid + 3n)];
+  const fexp = ["fn", [uacc, uk, uv], uret];
+  const dyn0 = cons(head(dyn), (gid + 4n));
+  const tm = xaGtypVnUnindex(xaGtypDeref(nth(2n, arg_vals), head(dyn0)));
+  const isGmap = (
+    pairp(tm) &&
+    ((al_equal(head(tm), "g") || al_equal(head(tm), "m")) && al_equal(nth(1n, tm), "map"))
+  );
+  const isUnkM = (
+    (tm === null)
+      ? true
+      : (
+        al_equal(tm, "map")
+          ? true
+          : ((pairp(tm) && al_equal(head(tm), "uv")) ? true : xaGtrecTermP(tm))
+      )
+  );
+  const dyn1 = (al_truthy(isUnkM) ? cons(xaGtypAbsorbUnkDeep(uv, xaGtypAbsorbUnkDeep(uk, head(dyn0))), tail(dyn0)) : ((al_truthy(isGmap) || al_equal(tm, "__err__")) ? dyn0 : (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to map-fold expected map, got " + xaGtypFmtEval(tm, head(dyn0), null))))); })()));
+  const mexp = (al_truthy(isGmap) ? ["g", "map", [uk, uv]] : null);
+  const exps = [fexp, uacc, mexp];
+  const dyn2 = xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1);
+  const _sl = xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2);
+  const dyn3 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2);
+  const ft = xaGtypDeref(nth(0n, arg_vals), head(dyn3));
+  const _efok = (
+    (pairp(ft) && al_equal(head(ft), "fn"))
+      ? xaGtypChkCallEffAllowed(hn, xaGtypFnEff(ft), state)
+      : true
+  );
+  const tinit = xaGtypOwnUvOrNil(xaGtypResolveEval(uacc, head(dyn3), null), (gid + 2n));
+  const tret = xaGtypOwnUvOrNil(xaGtypResolveEval(uret, head(dyn3), null), (gid + 3n));
+  const dyn4 = (
+    ((!(tret === null)) && (!(al_equal(tret, "__err__"))))
+      ? (() => {
+        const gid4 = tail(dyn3);
+        const uret2 = ["uv", gid4];
+        const rk = xaGtypResolveEval(uk, head(dyn3), null);
+        const rv = xaGtypResolveEval(uv, head(dyn3), null);
+        const fexp2 = ["fn", [tret, rk, rv], uret2];
+        const f0 = nth(0n, args_orig);
+        const dyn4a = cons(head(dyn3), (gid4 + 1n));
+        if ((pairp(f0) && symbolp(head(f0)) && al_equal(al_str(head(f0)), "lambda"))) {
+          return xaGtypRefineLambdaArgs(hn, [f0], [nth(0n, arg_vals)], [fexp2], env, state, dyn4a);
+        } else {
+          return xaGtypChkArgPairs(hn, [nth(0n, arg_vals)], [fexp2], state, dyn4a);
+        }
+      })()
+      : dyn3
+  );
+  if (al_equal(tinit, "__err__")) {
+    return cons(tret, dyn4);
+  } else if (al_equal(tret, "__err__")) {
+    return cons(tinit, dyn4);
+  } else if ((tinit === null)) {
+    return cons((al_truthy(xaGtypClaimBotP([tret], head(dyn4))) ? null : tret), dyn4);
+  } else if ((tret === null)) {
+    return cons((al_truthy(xaGtypClaimBotP([tinit], head(dyn4))) ? null : tinit), dyn4);
+  } else {
+    const ur = xaGtypUnifyOne(tinit, tret, dyn4);
+    if (al_truthy(head(ur))) {
+      const dyn5 = tail(ur);
+      return cons(xaGtypBotKeep(tinit, tret, head(dyn5)), dyn5);
+    } else {
+      const ur2 = xaGtypUnifyOne(tret, tinit, dyn4);
+      if (al_truthy(head(ur2))) {
+        const dyn5 = tail(ur2);
+        return cons(xaGtypBotKeep(tret, tinit, head(dyn5)), dyn5);
+      } else {
+        return cons(["u", tinit, tret], dyn4);
+      }
+    }
+  }
+}
+
+/**
  * Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
- * `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
+ * `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
  * `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
  * effectful callback extracted from a container still demands its capability instead of escaping unchecked;
  * its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
  */
 function xaGtypEvalHoBiCore(hn, argc, args_orig, arg_vals, env, state, dyn) {
-  if ((al_equal(hn, "funcall") && pairp(arg_vals))) {
+  if ((al_equal(hn, "map-fold") && al_equal(argc, 3n))) {
+    return xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn);
+  } else if ((al_equal(hn, "funcall") && pairp(arg_vals))) {
     const _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([head(args_orig)], null, state, dyn) : true);
     return xaGtypCallFnType(
       "funcall",

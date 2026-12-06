@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1468,6 +1468,13 @@ fn xar_sw_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
         concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".merging([", xar_sw_render_expr(head(tail(args)), env, stbl), ": ", v, "]) { _, new in new }")
     } else if (al_truthy(&(xar_str_eq2(hn, "del", "map-del"))) && (n == 2)) {
         concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".filter { $0.key != ", xar_sw_render_expr(head(tail(args)), env, stbl), " }")
+    } else if ((hn == "map-fold") && (n == 3)) {
+        let (fn_nm, e1) = xar_sw_env_alloc(sym("mf_fn"), env);
+        let (init_nm, e2) = xar_sw_env_alloc(sym("mf_init"), e1);
+        let (map_nm, e3) = xar_sw_env_alloc(sym("mf_map"), e2);
+        let (acc_nm, e4) = xar_sw_env_alloc(sym("mf_acc"), e3);
+        let (kv_nm, _e5) = xar_sw_env_alloc(sym("mf_kv"), e4);
+        concat("({ let ", fn_nm, " = ", xar_sw_render_expr(head(args), env, stbl), "; let ", init_nm, " = ", xar_sw_render_expr(head(tail(args)), env, stbl), "; let ", map_nm, " = ", xar_sw_render_expr(head(tail(tail(args))), env, stbl), "; return ", map_nm, ".reduce(", init_nm, ") { ", acc_nm, ", ", kv_nm, " in ", fn_nm, "(", acc_nm, ", ", kv_nm, ".key, ", kv_nm, ".value) } }())")
     } else if (((hn == "string-length") ||
             (hn == "vec-len") ||
             (hn == "map-len") ||

@@ -115,14 +115,10 @@
 
   ;; Pointwise maximum of a and b (the join).
   (def vc-merge ((a VClock) (b VClock)) -> VClock
-    (make-vclock (vc-merge-keys (map-keys (vclock-m b)) (vclock-m b) (vclock-m a))))
-
-  ;; Folds the entries of b listed in ks into acc by maximum.
-  (def- vc-merge-keys ((ks (list i64)) (b (map i64 i64)) (acc (map i64 i64))) -> (map i64 i64)
-    (if (null ks)
-      acc
-      (let* ((k (car ks)) (x (get-or b k 0)))
-        (vc-merge-keys (cdr ks) b (if (fx> x (get-or acc k 0)) (put acc k x) acc)))))
+    (make-vclock
+      (map-fold (lambda ((acc (map i64 i64)) (k i64) (x i64)) -> (map i64 i64)
+                  (if (fx> x (get-or acc k 0)) (put acc k x) acc))
+                (vclock-m a) (vclock-m b))))
 
   ;; True when every counter of a is at most b's.
   (def vc-leq ((a VClock) (b VClock)) -> bool
@@ -222,25 +218,24 @@
       ((< k 0) (res/Err "crdt: decrement must be non-negative"))
       (t (res/Ok (pncounter-with-n c (bump (pncounter-n c) r k))))))
 
-  ;; Sum of the totals for the listed replicas plus acc.
-  (def- sum-of ((ks (list i64)) (m (map i64 int)) (acc int)) -> int
-    (if (null ks) acc (sum-of (cdr ks) m (+ acc (get-or m (car ks) 0)))))
+  ;; Sums every integer value in m without sorting keys.
+  (def- sum-int-map ((m (map i64 int))) -> int
+    (map-fold (lambda ((acc int) (_k i64) (v int)) -> int (+ acc v)) 0 m))
 
   ;; Current value: increments minus decrements.
   (def pn-value ((c PNCounter)) -> int
-    (- (sum-of (map-keys (pncounter-p c)) (pncounter-p c) 0) (sum-of (map-keys (pncounter-n c)) (pncounter-n c) 0)))
+    (- (sum-int-map (pncounter-p c)) (sum-int-map (pncounter-n c))))
 
-  ;; Pointwise maximum of exact-integer maps.
-  (def- max-int-map ((ks (list i64)) (b (map i64 int)) (acc (map i64 int))) -> (map i64 int)
-    (if (null ks)
-      acc
-      (let* ((k (car ks)) (x (get-or b k 0)))
-        (max-int-map (cdr ks) b (if (> x (get-or acc k 0)) (put acc k x) acc)))))
+  ;; Pointwise maximum of exact-integer maps via unordered map-fold.
+  (def- max-int-map ((b (map i64 int)) (acc (map i64 int))) -> (map i64 int)
+    (map-fold (lambda ((m (map i64 int)) (k i64) (x int)) -> (map i64 int)
+                (if (> x (get-or m k 0)) (put m k x) m))
+              acc b))
 
   ;; Join of two counters (pointwise maximum of both totals).
   (def pn-merge ((a PNCounter) (b PNCounter)) -> PNCounter
-    (make-pncounter (max-int-map (map-keys (pncounter-p b)) (pncounter-p b) (pncounter-p a))
-                    (max-int-map (map-keys (pncounter-n b)) (pncounter-n b) (pncounter-n a))))
+    (make-pncounter (max-int-map (pncounter-p b) (pncounter-p a))
+                    (max-int-map (pncounter-n b) (pncounter-n a))))
 
   ;; True when both totals agree for every replica of xs.
   (def- int-maps-agree ((ks (list i64)) (a (map i64 int)) (b (map i64 int))) -> bool
@@ -414,14 +409,10 @@
 
   ;; Join of two maps: per key the greater register.
   (def lww-merge ((a LwwMap) (b LwwMap)) -> LwwMap
-    (make-lwwmap (lww-fold (map-keys (lwwmap-m b)) (lwwmap-m b) (lwwmap-m a))))
-
-  ;; Offers b's registers for the listed keys to acc.
-  (def- lww-fold ((ks (list str)) (b (map str LwwEntry)) (acc (map str LwwEntry))) -> (map str LwwEntry)
-    (if (null ks)
-      acc
-      (let ((x (get b (car ks))))
-        (lww-fold (cdr ks) b (if (null x) acc (offer acc (car ks) x))))))
+    (make-lwwmap
+      (map-fold (lambda ((acc (map str LwwEntry)) (k str) (x LwwEntry)) -> (map str LwwEntry)
+                  (offer acc k x))
+                (lwwmap-m a) (lwwmap-m b))))
 
   ;; True when a and b hold the same registers (tombstones included).
   (def lww-equal ((a LwwMap) (b LwwMap)) -> bool

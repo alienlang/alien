@@ -2950,6 +2950,8 @@ def xa_air_l_rt_builtin_mid(hn):
         return [1, 1, "rt_b_map_from_pairs", None]
     elif al_equal(hn, "map-merge"):
         return [2, 2, "rt_b_map_merge", None]
+    elif al_equal(hn, "map-fold"):
+        return [3, 3, "rt_b_map_fold", None]
     elif al_equal(hn, "number-to-string"):
         return [1, 1, "rt_b_number_to_string", None]
     elif al_equal(hn, "numberp"):

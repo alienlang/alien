@@ -635,7 +635,7 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
             (RtName =:= "rt_b_member") orelse
             (RtName =:= "rt_b_make_pid")) of
             true -> 2;
-            false -> case (RtName =:= "rt_b_map_put") of
+            false -> case ((RtName =:= "rt_b_map_put") orelse (RtName =:= "rt_b_map_fold")) of
                 true -> 3;
                 false -> case ((RtName =:= "rt_b_mapp") orelse
                     (RtName =:= "rt_b_map_len") orelse

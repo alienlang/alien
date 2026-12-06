@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -339,6 +339,7 @@ func xacMayHaveDefmacroP(s any) bool {
 // !caps: (!fs-ro !exec !try)
 func xacMacroCacheEnabledP(opts XacOpts) bool {
 	return ((!(alTruthy(alGet(opts, "no-macro-cache")))) &&
+		(!(alEqual(xacGetenv("NO_CACHE"), "1"))) &&
 		(!(alEqual(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1"))) &&
 		(!(alEqual(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
 		(!(alEqual(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
@@ -356,36 +357,38 @@ func xacMacroCacheEnv(name string) any {
 	}
 }
 
-// Select an absolute cache path and whether its managed immediate parent may be created.
+// Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
+// Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
+// Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
+// `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
 // local
 // !caps: (!fs-ro !exec !try)
-func xacMacroCacheRoot() any {
+func xacMacroCacheRoots() []any {
 	direct := xacMacroCacheEnv("ALIEN_MACRO_CACHE")
 	if alTruthy(direct) {
 		if alTruthy(xacAbsPathP(direct)) {
-			return alCons(direct, nil)
+			return []any{alCons(direct, nil)}
 		} else {
-			return nil
+			panic("non-exhaustive")
 		}
 	} else {
 		derived := xacMacroCacheEnv("ALIEN_DERIVED_CACHE")
 		if alTruthy(derived) {
 			if alTruthy(xacAbsPathP(derived)) {
-				return alCons(xacPathJoin(derived, "macros"), true)
+				return []any{alCons(xacPathJoin(derived, "macros"), true)}
 			} else {
-				return nil
+				panic("non-exhaustive")
 			}
 		} else {
 			xdg := xacMacroCacheEnv("XDG_CACHE_HOME")
 			if alTruthy(xacAbsPathP(xdg)) {
-				return alCons(xacPathJoin(xdg, "alien-macros"), nil)
+				return []any{alCons(xacPathJoin(xdg, "alien-macros"), nil)}
 			} else {
 				home := xacMacroCacheEnv("HOME")
-				if alTruthy(xacAbsPathP(home)) {
-					return alCons(xacPathJoin(home, ".cache/alien-macros"), true)
-				} else {
-					return nil
-				}
+				rt := xacMacroCacheEnv("XDG_RUNTIME_DIR")
+				c2 := func() any { if alTruthy(xacAbsPathP(rt)) { return []any{alCons(xacPathJoin(rt, "alien-macros"), nil)} }; return nil }()
+				c1 := func() any { if alTruthy(xacAbsPathP(home)) { return alCons(alCons(xacPathJoin(home, ".cache/alien-macros"), true), alCons(alCons(xacPathJoin(home, ".alien-macros"), nil), c2)) }; return c2 }()
+				return c1
 			}
 		}
 	}
@@ -493,24 +496,33 @@ func xacMacroEnsureDir(dir string, segs XacStrlist, makeParent bool) any {
 	}
 }
 
+// Try each `(abs-path . make-parent)` candidate in order until one passes every safety check.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMacroTryRoots(roots []any) any {
+	if (roots == nil) {
+		return nil
+	} else {
+		root := alHead(roots)
+		abs := alHead(root)
+		segs := xacSplitPathSegs(abs)
+		ready := func() any { if (alTruthy(segs) && (!alTruthy(xacHasBadPathCtrlP(abs))) && (!alTruthy(xacHasDotSegP(segs)))) { return xacMacroEnsureDir(alCat("/", stringJoin(segs, "/")), segs, alTail(root)) }; return nil }()
+		if alTruthy(ready) {
+			return ready
+		} else {
+			return xacMacroTryRoots(alTail(roots))
+		}
+	}
+}
+
 // Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
 // local
 // !caps: (!fs-ro !exec !try)
 func xacMacroCacheDir(opts XacOpts) any {
-	if (!alTruthy(xacMacroCacheEnabledP(opts))) {
-		return nil
+	if (alTruthy(xacMacroCacheEnabledP(opts)) && alTruthy(xacMacroCacheDacP())) {
+		return xacMacroTryRoots(xacMacroCacheRoots())
 	} else {
-		root := xacMacroCacheRoot()
-		abs := func() any { if alTruthy(root) { return alHead(root) }; return nil }()
-		segs := func() any { if alTruthy(abs) { return xacSplitPathSegs(abs) }; return nil }()
-		if (alTruthy(segs) &&
-			(!alTruthy(xacHasBadPathCtrlP(abs))) &&
-			(!alTruthy(xacHasDotSegP(segs))) &&
-			alTruthy(xacMacroCacheDacP())) {
-			return xacMacroEnsureDir(alCat("/", stringJoin(segs, "/")), segs, alTail(root))
-		} else {
-			return nil
-		}
+		return nil
 	}
 }
 
@@ -716,7 +728,8 @@ func xacMacroCompilerDigest(dir string, path string, size int64) any {
 	}
 }
 
-// Bind both tiers to the resolved compiler's stat tuple and full content fingerprint. Failed probes bypass caching.
+// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 // local
 // !caps: (!fs !exec !try)
 func xacMacroContext(opts XacOpts, compiler string) any {
@@ -724,8 +737,9 @@ func xacMacroContext(opts XacOpts, compiler string) any {
 	path := func() any { if alTruthy(dir) { return xacRealpath(compiler) }; return nil }()
 	st := func() any { if alTruthy(path) { return xacTryStat(path) }; return nil }()
 	digest := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(dir, path, alHead(st)) }; return nil }()
+	mode := func() any { if alTruthy(alGet(opts, "acr")) { return "acr" }; return "stock" }()
 	if (alTruthy(digest) && alEqual(st, xacTryStat(path))) {
-		return alCons(dir, formatSexp([]any{path, st, digest}))
+		return alCons(dir, formatSexp([]any{path, st, digest, mode}))
 	} else {
 		return nil
 	}

@@ -611,6 +611,7 @@ func xaAirRtBcloTable() any {
 			[]any{"slice_eq", 2},
 			[]any{"map_from_pairs", 1},
 			[]any{"map_merge", 2},
+			[]any{"map_fold", 3},
 			[]any{"f64_vec_from_list", 1},
 			[]any{"f64_vec_len", 1},
 			[]any{"f64_vec_ref", 2},
