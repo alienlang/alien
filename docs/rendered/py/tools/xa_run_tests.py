@@ -2361,7 +2361,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_mime_test.aln",
         "tests/exp_mime_scale_test.aln",
         "tests/exp_cron_test.aln",
-        "tests/exp_cron_scale_test.aln"
+        "tests/exp_cron_scale_test.aln",
+        "tests/exp_unicode_test.aln",
+        "tests/exp_unicode_scale_test.aln",
+        "tests/exp_unicode_python_test.aln"
     ]
     return append(
         src_fs,
@@ -2466,7 +2469,8 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), env_s, wd, None),
         xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mime"]), env_s, wd, None),
-        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cron"]), env_s, wd, None)
+        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cron"]), env_s, wd, None),
+        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.

@@ -225,13 +225,33 @@
   (def- valid-same-site-p ((s str)) -> bool
     (or (equal s "Strict") (equal s "Lax") (equal s "None")))
 
+  ;; Verify every byte of a key-id is [A-Za-z0-9_-] so it can never contain the '.' separator or cookie syntax bytes.
+  (def- kid-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
+          (kid-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff kid is a 1..64 byte [A-Za-z0-9_-] key-id that cookie-open can split back off the sealed value.
+  (def- valid-kid-p ((kid str)) -> bool
+    (and (fx> (len kid) 0) (fx<= (len kid) 64) (kid-loop kid 0 (len kid))))
+
   ;; Seal a cookie payload with authenticated server-side expiry (now-unix + max-age) inside AEAD plaintext.
+  ;; Fails closed on cookie names/key-ids that would inject Set-Cookie attributes or never reopen, and on
+  ;; SameSite=None without Secure (browsers drop such cookies).
   (def cookie-seal ((cfg CookieCfg) (nonce12 str) (payload str) (now-unix i64)) -> (res/Result str str)
     (let* ((kid (cookiecfg-key-id cfg))
            (key (get (cookiecfg-keys cfg) kid))
            (ss (cookiecfg-same-site cfg))
            (ma (cookiecfg-max-age cfg)))
       (cond
+        ((not (wt/valid-header-name-p (cookiecfg-name cfg))) (res/Err "cookie: invalid cookie name token"))
+        ((not (valid-kid-p kid)) (res/Err "cookie: key-id must be 1..64 bytes of [A-Za-z0-9_-]"))
+        ((fx<= now-unix 0) (res/Err "cookie: trusted wall-clock time unavailable (fail-closed)"))
+        ((and (equal ss "None") (not (cookiecfg-tls cfg))) (res/Err "cookie: SameSite=None requires Secure (tls)"))
         ((null key) (res/Err "cookie: active key-id missing from keyring"))
         ((not (fx= (len nonce12) 12)) (res/Err "cookie: nonce must be 12 bytes"))
         ((not (valid-same-site-p ss)) (res/Err "cookie: invalid SameSite value"))
@@ -413,40 +433,88 @@
         (not (null (wt/req-header-get req "cookie")))
         (resp-has-sensitive-hdr-p (wt/webresp-headers resp))))
 
-  ;; Parse comma-separated Accept-Encoding tokens, accepting exact "gzip" only when q-value is not 0.
-  (def- ae-token-allows-gzip-p ((tok str)) -> bool
+  ;; Accumulate up to 3 qvalue fraction digits as thousandths, returning -1 on any non-digit byte.
+  (def- qfrac-loop ((s str) (i i64) (n i64) (acc i64) (scale i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (qfrac-loop s (fx+ i 1) n (fx+ acc (fx* (fx- b 48) scale)) (fx/ scale 10))))))
+
+  ;; Parse an RFC 9110 qvalue ("0" ["." 0*3DIGIT] / "1" ["." 0*3"0"]) into thousandths, or -1 when malformed.
+  (def- parse-qvalue ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((or (fx= n 0) (fx> n 5)) -1)
+        ((and (fx> n 1) (not (fx= (byte s 1) 46))) -1)
+        ((fx= (byte s 0) 48) (qfrac-loop s 2 n 0 100))
+        ((fx= (byte s 0) 49) (if (fx= (qfrac-loop s 2 n 0 100) 0) 1000 -1))
+        (t -1))))
+
+  ;; Classify one Accept-Encoding member: 1 = gzip with q > 0, 0 = gzip refused (q=0 or malformed weight), -1 = other coding.
+  (def- ae-token-gzip-class ((tok str)) -> i64
     (let* ((semi (bytes-find-byte tok 0 59))
            (name (wt/ascii-lower (trim-ows (if (fx< semi 0) tok (sub tok 0 semi))))))
       (cond
-        ((not (equal name "gzip")) nil)
-        ((fx< semi 0) t)
+        ((not (equal name "gzip")) -1)
+        ((fx< semi 0) 1)
         (t
-         (let* ((qpart (wt/ascii-lower (trim-ows (sub tok (fx+ semi 1) (len tok))))))
-           (not (or (equal qpart "q=0") (equal qpart "q=0.0") (equal qpart "q=0.00") (equal qpart "q=0.000"))))))))
+         (let ((wpart (trim-ows (sub tok (fx+ semi 1) (len tok)))))
+           (cond
+             ((or (fx< (len wpart) 2)
+                  (fx>= (bytes-find-byte wpart 0 59) 0)
+                  (not (equal (wt/ascii-lower (sub wpart 0 2)) "q=")))
+              0)
+             ((fx> (parse-qvalue (sub wpart 2 (len wpart))) 0) 1)
+             (t 0)))))))
 
-  ;; Scan comma-separated Accept-Encoding list for an enabled gzip token.
-  (def- ae-scan-gzip ((s str) (pos i64) (n i64)) -> bool
+  ;; Scan the comma-separated Accept-Encoding list: any refused gzip member wins (fail-safe identity), else any enabled one.
+  (def- ae-scan-gzip ((s str) (pos i64) (n i64) (seen bool)) -> bool
     (if (fx>= pos n)
-      nil
+      seen
       (let* ((c0 (bytes-find-byte s pos 44))
-             (end (if (fx< c0 0) n c0)))
-        (if (ae-token-allows-gzip-p (sub s pos end))
-          t
-          (ae-scan-gzip s (fx+ end 1) n)))))
+             (end (if (fx< c0 0) n c0))
+             (cls (ae-token-gzip-class (sub s pos end))))
+        (if (fx= cls 0)
+          nil
+          (ae-scan-gzip s (fx+ end 1) n (or seen (fx= cls 1)))))))
 
   ;; True iff Accept-Encoding advertises gzip with q > 0.
   (def- accepts-gzip-p ((req wt/WebReq)) -> bool
     (let ((ae (wt/req-header-get req "accept-encoding")))
-      (and (not (null ae)) (ae-scan-gzip ae 0 (len ae)))))
+      (and (not (null ae)) (ae-scan-gzip ae 0 (len ae) nil))))
 
-  ;; Compress eligible non-sensitive responses >= min-bytes via pure exp.deflate; skips bodyless & pre-encoded responses,
-  ;; and adds Vary: Accept-Encoding on both compressed and identity variants of eligible responses.
+  ;; True iff the response carries a header named lk (case-insensitive).
+  (def- resp-has-hdr-p ((hs (list (pair str str))) (lk str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) lk) t)
+      (t (resp-has-hdr-p (cdr hs) lk))))
+
+  ;; Weaken every strong ETag on a gzip-encoded variant (RFC 9110 Section 8.8.3: a strong validator must change
+  ;; with the content-coding), so If-None-Match / If-Range never treat gzip and identity bytes as identical.
+  (def- weaken-etags ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let* ((kv (car hs))
+             (v (cdr kv))
+             (weak (and (fx>= (len v) 2) (string-eq-at v 0 "W/"))))
+        (if (and (equal (wt/ascii-lower (car kv)) "etag") (not weak))
+          (weaken-etags (cdr hs) (cons (cons (car kv) (cat "W/" v)) acc))
+          (weaken-etags (cdr hs) (cons kv acc))))))
+
+  ;; Compress eligible non-sensitive responses >= min-bytes via pure exp.deflate; skips bodyless, pre-encoded, and
+  ;; partial (206 / Content-Range) responses, weakens strong ETags on the gzip variant, and adds Vary: Accept-Encoding
+  ;; on both compressed and identity variants of eligible responses.
   (def (mw-gzip !e) ((min-bytes i64)) -> (PureMiddleware !e) !e
     (lambda ((next (WebHandler !e))) -> (WebHandler !e)
       (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
         (let ((r0 (funcall next req env)))
           (if (or (response-sensitive-p req env r0)
                   (wt/resp-status-bodyless-p (wt/webresp-status r0))
+                  (fx= (wt/webresp-status r0) 206)
+                  (resp-has-hdr-p (wt/webresp-headers r0) "content-range")
                   (resp-has-ce-p (wt/webresp-headers r0)))
             r0
             (match (wt/webresp-body r0)
@@ -459,7 +527,7 @@
                      (let ((gz (deflate/gzip-compress body)))
                        (if (fx>= (len gz) (len body))
                          r-vary
-                         (let ((r1 (wt/make-webresp (wt/webresp-status r-vary) (wt/webresp-headers r-vary)
+                         (let ((r1 (wt/make-webresp (wt/webresp-status r-vary) (weaken-etags (wt/webresp-headers r-vary) nil)
                                      (wt/webresp-trailers r-vary) (wt/RespBytes gz) (wt/webresp-raw-html-unsafe r-vary))))
                            (wt/resp-with-header r1 "content-encoding" "gzip"))))))))
               (_ r0))))))))
