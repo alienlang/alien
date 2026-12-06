@@ -28,6 +28,14 @@ For updates follow [@yarivs](http://x.com/yarivs).
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-lang-banner-light.svg">
+    <img src="docs/assets/alien-lang-banner-light.svg" alt="Alien Language: Pure, Native, Self-Hosted and Verifiable" width="440">
+  </picture>
+</p>
+
 ## 1. Language
 
 Alien is a pure-by-default, zero-libc native language compiling pure S-expression ASTs through one portable SSA compiler (**AIR**) straight to **[10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** across x86-64, AArch64, and WebAssembly (`wasm32`) with no external assembler, linker, or libc. Green actors, gradual-to-strict static types, machine-checked bug prevention, and 9-language code rendering come built in.
@@ -153,9 +161,9 @@ The [ACR runners](docs/ACR.md#test-gates-make-test-acr-make-test-acr-a64) config
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
-    <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-banner-light.svg">
+    <img src="docs/assets/alien-db-banner-light.svg" alt="AlienDB: Embedded and Distributed Verified Database" width="440">
   </picture>
 </p>
 
@@ -218,9 +226,9 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
-    <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-banner-light.svg">
+    <img src="docs/assets/alien-web-banner-light.svg" alt="AlienWeb: Native HTTP/1.1, HTTP/2, HTTP/3 and Typed RPC" width="440">
   </picture>
 </p>
 
@@ -298,9 +306,9 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
-    <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-banner-light.svg">
+    <img src="docs/assets/alien-mobile-banner-light.svg" alt="Alien-Mobile: Native iOS UIKit, Android Views and Web/PWA" width="440">
   </picture>
 </p>
 
@@ -455,9 +463,9 @@ fun view(s: State): Any? {
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg">
-    <img src="docs/assets/alien-ml-icon.svg" alt="Alien-ML icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
+    <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
   </picture>
 </p>
 
@@ -534,9 +542,9 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg">
-    <img src="docs/assets/alien-warehouse-icon.svg" alt="AlienDW icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-dw-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-dw-banner-light.svg">
+    <img src="docs/assets/alien-dw-banner-light.svg" alt="AlienDW: Columnar Lakehouse, Full SQL and GPU OLAP" width="440">
   </picture>
 </p>
 
@@ -585,9 +593,9 @@ ORDER BY region ASC
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg">
-    <img src="docs/assets/alien-os-icon.svg" alt="AlienOS icon" width="40">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-banner-light.svg">
+    <img src="docs/assets/alien-os-banner-light.svg" alt="AlienOS: Three-Layer Capability Microkernel and SDK" width="440">
   </picture>
 </p>
 
