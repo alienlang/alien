@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A top-level expansion of a definition macro that rebinds the global a module's expansion generated would silently
+;; redirect that module's calls (main printed (3 3) before R91); the different same-named definition is rejected.
+(module mk
+  (export defhelper)
+  (defmacro defhelper (val)
+    (list 'def- 'helper '() val)))
+
+(module ma
+  (export a-get)
+  (import mk)
+  (defhelper 1)
+  (def a-get () (helper)))
+
+(import mk)
+(import ma)
+(defhelper 3)
+(def main () (list (a-get) (helper)))
