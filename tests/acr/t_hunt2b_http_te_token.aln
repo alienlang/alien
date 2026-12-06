@@ -40,9 +40,8 @@
         (check "client rejects xchunked transfer-coding" (null resp))))))
 
 ;; Echo /echo request bodies and return SECOND-HIT if /second is ever dispatched.
-(def- (te-close-handler v w) ((req0 (map sym v))) -> (map sym w)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path)))
+(def- te-close-handler ((req http/HttpReq)) -> http/HttpHandlerOut
+  (let ((path (get req ':path)))
     (cond
       ((equal path "/echo") (http/acr-http-text 200 (cat "echo:" (get req ':body))))
       ((equal path "/second") (http/acr-http-text 200 "SECOND-HIT"))
@@ -157,15 +156,13 @@
         t))))
 
 ;; Stream "hello " and "world" for /stream through acr-http-stream-start/chunk/end, else 404.
-(def- (stream-handler v w) ((req0 (map sym v))) -> (map sym w) (!io !actors)
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (path (get req ':path)))
-    (if (equal path "/stream")
-      (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain" "connection" "keep-alive"))))
-        (http/acr-http-stream-chunk st "hello ")
-        (http/acr-http-stream-chunk st "world")
-        (http/acr-http-stream-end st))
-      (http/acr-http-text 404 "missing"))))
+(def- stream-handler ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (if (equal (get req ':path) "/stream")
+    (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain" "connection" "keep-alive"))))
+      (http/acr-http-stream-chunk st "hello ")
+      (http/acr-http-stream-chunk st "world")
+      (http/acr-http-stream-end st))
+    (http/acr-http-text 404 "missing")))
 
 ;; Return the bytes after the first CRLFCRLF of wire, or "" when there is no complete head.
 (def- wire-body ((wire str)) -> str

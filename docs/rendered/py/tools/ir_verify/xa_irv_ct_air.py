@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -661,7 +661,7 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_fbip_strbuf_push_u16") or
         al_equal(name, "rt_fbip_strbuf_push_byte")):
         return "sbpush"
-    elif al_equal(name, "rt_b_strbuf_to_str"):
+    elif (al_equal(name, "rt_b_strbuf_to_str") or al_equal(name, "rt_fbip_strbuf_to_str")):
         return "sbstr"
     elif (al_equal(name, "rt_w1d_vec_writable") or
         al_equal(name, "rt_w1d_strbuf_writable") or
@@ -672,6 +672,7 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_prim_oob") or
         al_equal(name, "rt_b_error") or
         al_equal(name, "rt_sb_stack_err") or
+        al_equal(name, "rt_div_zero") or
         al_truthy(xav_str_starts_with_p(name, "rt_err_"))):
         return "abort"
     else:
@@ -737,7 +738,11 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         c1 = xct_need_pub(c, a0, ("buffer pointer passed to " + name), where)
         ms, mfx = xct_rg_read_loop(c1, xct_base_ids(a0), 8, None, True)
         cs, cfx = xct_rg_read_loop(c1, xct_base_ids(a0), 24, None, True)
-        return (xct_rg_put(c1, site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
+        return (xct_rg_put((
+            xct_viol(c1, (where + ": secret buffer length passed to " + name + " (length-dependent copy)"))
+            if al_truthy(ms)
+            else c1
+        ), site, ms, cs, None, "str"), xct_ptr_av(site, "str"))
 
 # Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 # Helpers without a summary fail closed when any input (or anything it points to) is secret.
@@ -1428,12 +1433,18 @@ def xct_float_op_p(op: str) -> bool:
                             (
                                 al_equal(op, "l.fmsub") or
                                 (
-                                    al_equal(op, "l.fcmp") or
+                                    al_equal(op, "l.fmin") or
                                     (
-                                        al_equal(op, "l.cvt.i64.f64") or
+                                        al_equal(op, "l.fmax") or
                                         (
-                                            al_equal(op, "l.cvt.f64.i64") or
-                                            (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                            al_equal(op, "l.fcmp") or
+                                            (
+                                                al_equal(op, "l.cvt.i64.f64") or
+                                                (
+                                                    al_equal(op, "l.cvt.f64.i64") or
+                                                    (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -1591,13 +1602,36 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
     else:
         return xct_viol(c_2, (xct_where(c_2) + ": unmodeled AIR-L opcode " + op + " (fail closed)"))
 
-# Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+# True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+def xct_fix_mul_no_ovf_p(a, b) -> bool:
+    return (
+        (
+            (al_bool((xct_ko(b) >= 0)) and al_bool((xct_ko(b) <= 8)))
+            if al_truthy(xct_known_p(b))
+            else None
+        )
+        if al_truthy(xct_fx(a))
+        else None
+    )
+
+# Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+# (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 def xct_eval_multi(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     avs = xct_opnds(c, args)
-    if al_truthy(xct_all_p(avs)):
-        return xct_def_dsts(c, dsts, xct_data(avs))
-    else:
+    if (not al_truthy(xct_all_p(avs))):
         return c
+    elif (al_equal(op, "l.mul.ovf") and
+        al_num_eq(xav_list_len(dsts), 2) and
+        al_num_eq(xav_list_len(avs), 2) and
+        (al_truthy(xct_fix_mul_no_ovf_p(nth(0, avs), nth(1, avs))) or
+            al_truthy(xct_fix_mul_no_ovf_p(nth(1, avs), nth(0, avs))))):
+        a = nth(0, avs)
+        b = nth(1, avs)
+        prod = (xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b)))
+        c1 = xct_def(c, head(nth(0, dsts)), prod)
+        return xct_def(c1, head(nth(1, dsts)), xct_const(0))
+    else:
+        return xct_def_dsts(c, dsts, xct_data(avs))
 
 # A secret store into the thread control block would make later runtime decisions secret: fail closed.
 def xct_eval_tcstore(c: XaiCfgMap, args: list[Any]):
@@ -1915,9 +1949,11 @@ def xct_get_parsed(c: XaiCfgMap, name: str):
         pf = xct_parse_func(c.get("fns").get(name))
         return (map_put(c, "pfs", map_put(c.get("pfs"), name, pf)), pf)
 
-# Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+# Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+# once a function has many contexts, bounding recursion: the widened values range over a finite set.
 def xct_widen(v):
-    return xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v))
+    p = xct_po(v)
+    return xct_with_po(xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v)), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
 
 # Serialize an argument list into a context key suffix.
 def xct_ser_list(avs: list[Any]) -> str:

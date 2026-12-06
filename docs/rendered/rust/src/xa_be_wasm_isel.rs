@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1263,6 +1263,26 @@ pub fn xa_be_wasm_fbin(ins: Val, o64: Val, o32: Val, fx: Val, mc: Val, acc: Val)
     )
 }
 
+/// Lower l.fmin / l.fmax (exact `(a < b) ? a : b` / `(a > b) ? a : b`) as `select a b (f64.lt|f64.gt a b)`: the
+/// ordered compare is false on NaN, so NaN and equal (signed-zero) operands pick `b` as on x86-64 and AArch64 (never
+/// the NaN-propagating, zero-ordering `f64.min` / `f64.max`).
+pub fn xa_be_wasm_fminmax(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let d = head(xa_air_inst_dsts(ins));
+    let tf = fx.get("tf");
+    let tf2 = fx.get("tf2");
+    let r0 = xa_be_wasm_op(nth(0, args), 124, None, fx, mc, acc);
+    let a0 = xa_obj_wasm_local_set(tf, head(r0));
+    let r1 = xa_be_wasm_op(nth(1, args), 124, None, fx, tail(r0), a0);
+    let a1 = xa_obj_wasm_local_set(tf2, head(r1));
+    let ab = xa_obj_wasm_local_get(tf2, xa_obj_wasm_local_get(tf, a1));
+    let cmp = cons(
+        (if (xa_air_inst_op(ins).to_string() == "l.fmin") { 99 } else { 100 }),
+        xa_obj_wasm_local_get(tf2, xa_obj_wasm_local_get(tf, ab))
+    );
+    cons(xa_be_wasm_set(xa_air_v_dst_name(d), 124, fx, xa_obj_wasm_select(cmp)), tail(r1))
+}
+
 /// Lower l.fcmp (pred a b) producing b1, covering ordered and unordered IEEE predicates.
 pub fn xa_be_wasm_fcmp(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
@@ -2164,6 +2184,7 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         "l.fma"(xa_be_wasm_emit_fma(ins, fx, mc, acc)),
         "l.fmsub"(xa_be_wasm_emit_fma_ex(ins, true, fx, mc, acc)),
         "l.fcmp"(xa_be_wasm_fcmp(ins, fx, mc, acc)),
+        "l.fmin"("l.fmax")(xa_be_wasm_fminmax(ins, fx, mc, acc)),
         ("l.zext"(
             "l.sext",
             "l.trunc",

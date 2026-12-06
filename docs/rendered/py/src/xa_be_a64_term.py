@@ -3326,7 +3326,7 @@ def xa_be_a64_chk_one_inst(ins, idx, errs):
                 return errs
             else:
                 return cons(("invalid tst-bm operand at #" + str(idx)), errs)
-        elif al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")):
+        elif al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("fcsel-d")):
             if (al_truthy(xa_be_a64_chk_reg31_p(nth(1, ins))) and
                 al_truthy(xa_be_a64_chk_reg31_p(nth(2, ins))) and
                 al_truthy(xa_be_a64_chk_reg31_p(nth(3, ins))) and

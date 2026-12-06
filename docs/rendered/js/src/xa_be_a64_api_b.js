@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 121 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -889,6 +889,7 @@ function xaBeA64CcswReadsFlagsP(ins) {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }
@@ -2659,10 +2660,24 @@ function xaBeA64RematSelftest() {
 }
 
 /**
+ * Compile one AIR-L function to AArch64 IR with an optional module `sv-m`; runtime stubs tagged `a64-aead-hw`
+ * take their hand-written AESE/PMULL leaf body from `xa-a64-aead-leaf-ir` instead of the AIR body.
+ */
+function xaBeA64CompileFnWithTgtSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM) {
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else {
+    return xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM);
+  }
+}
+
+/**
  * Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
  * RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
  */
-function xaBeA64CompileFnWithTgtSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM) {
+// local
+function xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM) {
   const rm = xaBeA64RaRemat(airLFn0, fastRaP, checkP, target, fnLblMap);
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);

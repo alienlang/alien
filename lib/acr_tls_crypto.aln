@@ -17,6 +17,8 @@
     der-bitstring ed25519-oid P256Point)
   (import exp.crypto_field25519)
   (import exp.crypto_scalar25519)
+  (import result :as r)
+  (import exp.x509_crypto :as x509c)
 
   ;; ============================================================
   ;; 1. Byte helpers and constant-time comparison
@@ -520,93 +522,31 @@
               (and (not (= (int (p256point-z rpoint)) 0))
                    (= (mod (int (p256-affine-x rpoint)) pn) r))))))))
 
-  ;; The NIST P-256 base point G in Jacobian form.
-  (def- p256-generator () -> P256Point
-    (make-p256point
-      "48439561293906451759052585252797914202762949526041747995844080717082404635286"
-      "36134250956749795798585127919587881956611106672985015071877198253568414405109" "1"))
-
-  ;; Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-  ;; Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-  (def- p256-ladder ((kb str) (i i64) (r0 P256Point) (r1 P256Point)) -> P256Point
-    (if (fx< i 0) r0
-      (let* ((bit (fxand (fxshr (byte kb (fx- 32 (fxshr i 3))) (fxand i 7)) 1))
-             (sum (p256-add r0 r1))
-             (dbl (p256-double (if (fx= bit 1) r1 r0))))
-        (if (fx= bit 1)
-          (p256-ladder kb (fx- i 1) sum dbl)
-          (p256-ladder kb (fx- i 1) dbl sum)))))
-
-  ;; Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-  ;; congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-  (def- p256-mul-base-secret ((kb str)) -> P256Point
-    (let* ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
-           (k1 (+ (int (be-to-decimal-loop kb 0 "0")) pn))
-           (k2 (if (< k1 115792089237316195423570985008687907853269984665640564039457584007913129639936) (+ k1 pn) k1)))
-      (p256-ladder (int-string-to-be-loop (str k2) 33 nil) 255 (p256-generator) (p256-double (p256-generator)))))
-
-  ;; Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-  (def- p256-encode-affine ((p P256Point)) -> str
-    (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
-           (zi (int (mod-pow-loop (str (mod (int (p256point-z p)) pp)) (str (- pp 2)) (str pp) "1")))
-           (zi2 (mod (* zi zi) pp)) (zi3 (mod (* zi2 zi) pp)))
-      (cat (bytes-byte 4) (int-string-to-be-loop (str (mod (* (int (p256point-x p)) zi2) pp)) 32 nil)
-           (int-string-to-be-loop (str (mod (* (int (p256point-y p)) zi3) pp)) 32 nil))))
-
-  ;; A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+  ;; A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+  ;; radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
   (def p256-scalar-ok ((d str)) -> bool
-    (and (fx= (len d) 32)
-         (let ((v (int (be-to-decimal-loop d 0 "0"))))
-           (and (> v 0) (< v 115792089210356248762697446949407573529996955224135760342422259061068512044369)))))
+    (x509c/p256-scalar-ok? d))
 
-  ;; Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+  ;; Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+  ;; with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
   (def ecdsa-p256-public-key-impl ((private-key str)) -> (? str)
-    (if (not (p256-scalar-ok private-key)) nil
-      (p256-encode-affine (p256-mul-base-secret private-key))))
+    (match (x509c/p256-public-key private-key)
+      ((r/Ok pub) pub)
+      ((r/Err _) nil)))
 
-  ;; Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+  ;; Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
   (def- der-uint32-bytes ((v str) (i i64)) -> str
     (cond
       ((and (fx< i 31) (fx= (byte v i) 0)) (der-uint32-bytes v (fx+ i 1)))
       ((fx>= (byte v i) 128) (der-wrap 2 (cat (bytes-byte 0) (sub v i 32))))
       (t (der-wrap 2 (sub v i 32)))))
 
-  ;; One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-  (def- ecdsa-p256-sign-with ((d-bytes str) (z-bytes str) (kb str)) -> (? str)
-    (let* ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
-           (d (int (be-to-decimal-loop d-bytes 0 "0")))
-           (z (int (be-to-decimal-loop z-bytes 0 "0")))
-           (k (int (be-to-decimal-loop kb 0 "0")))
-           (r (mod (int (p256-affine-x (p256-mul-base-secret kb))) pn))
-           (s (mod (* (int (mod-pow-loop (str (mod k pn)) (str (- pn 2)) (str pn) "1")) (+ z (* r d))) pn)))
-      (if (or (= r 0) (= s 0)) nil
-        (der-seq (cat (der-uint32-bytes (int-string-to-be-loop (str r) 32 nil) 0)
-                      (der-uint32-bytes (int-string-to-be-loop (str s) 32 nil) 0))))))
-
-  ;; RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-  ;; nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-  (def- ecdsa-rfc6979-loop ((d str) (z str) (kk str) (v0 str) (tries i64)) -> (? str)
-    (if (fx<= tries 0) nil
-      (let* ((v (hmac-sha256 kk v0))
-             (sig (if (p256-scalar-ok v) (ecdsa-p256-sign-with d z v) nil)))
-        (if (not (null sig)) sig
-          (let ((kk2 (hmac-sha256 kk (cat v (bytes-byte 0)))))
-            (ecdsa-rfc6979-loop d z kk2 (hmac-sha256 kk2 v) (fx- tries 1)))))))
-
-  ;; Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-  ;; outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+  ;; Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+  ;; 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
   (def ecdsa-p256-sign-impl ((private-key str) (msg str)) -> (? str)
-    (if (not (p256-scalar-ok private-key)) nil
-      (let* ((h1 (int-string-to-be-loop
-                   (str (mod (int (be-to-decimal-loop (sha256 msg) 0 "0"))
-                             115792089210356248762697446949407573529996955224135760342422259061068512044369))
-                   32 nil))
-             (one (bytes-u64 72340172838076673))
-             (v0 (cat one one one one))
-             (k1 (hmac-sha256 (zero-bytes 32) (cat v0 (bytes-byte 0) private-key h1)))
-             (v1 (hmac-sha256 k1 v0))
-             (k2 (hmac-sha256 k1 (cat v1 (bytes-byte 1) private-key h1))))
-        (ecdsa-rfc6979-loop private-key h1 k2 (hmac-sha256 k2 v1) 64))))
+    (match (x509c/p256-sign private-key msg)
+      ((r/Ok rs) (der-seq (cat (der-uint32-bytes (car rs) 0) (der-uint32-bytes (cdr rs) 0))))
+      ((r/Err _) nil)))
 
   ;; Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
   (def- mgf1-loop ((seed str) (mask-len i64) (counter i64) (acc str)) -> str

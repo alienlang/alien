@@ -795,15 +795,36 @@
                (p1 (cdr pr)))
            (compile-all-fns (cdr fns) p1 (compiledfn-pc-end cf) (cons cf acc)))))))
 
-  ;; Serialize constant pool entries (12 bytes each: kind:u8, pad[3]=0, payload:i64).
-  (def- enc-consts-loop ((cs (list BcConst)) (acc (list str))) -> str
+  ;; Push one little-endian u32 word directly into a zero-copy !strbuf.
+  (def- sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+
+  ;; Push one little-endian u16 field directly into !strbuf.
+  (def- sb-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+  ;; Push one little-endian i64 field directly into !strbuf.
+  (def- sb-i64! ((sb !strbuf) (v i64)) -> !strbuf
+    (sb-u32! (sb-u32! sb v) (fxshr v 32)))
+
+  ;; Serialize constant pool entries (12 bytes each) into zero-copy !strbuf.
+  (def- enc-consts-sb ((cs (list BcConst)) (sb !strbuf)) -> str
     (if (null cs)
-      (bytes-concat (reverse acc))
-      (let* ((c (car cs))
-             (ent (bytes-concat (list (bytes-byte (bcconst-kind c))
-                                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
-                                      (wr-i64 (bcconst-payload c))))))
-        (enc-consts-loop (cdr cs) (cons ent acc)))))
+      (strbuf-to-str sb)
+      (let ((c (car cs)))
+        (enc-consts-sb (cdr cs)
+          (sb-i64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+            (strbuf-push-byte! sb (bcconst-kind c)) 0) 0) 0)
+            (bcconst-payload c))))))
+
+  (def- enc-consts-loop ((cs (list BcConst)) (_acc (list str))) -> str
+    (enc-consts-sb cs (strbuf-new (* (len cs) 12))))
 
   ;; Serialize length-delimited string section with 4-byte zero padding.
   (def- enc-str-section-loop ((ss (list str)) (off i64) (ents (list str))
@@ -823,28 +844,34 @@
              (ent (cat (wr-u32 off) (wr-u32 bl))))
         (enc-str-section-loop (cdr ss) (+ off bl) (cons ent ents) (cons s raws)))))
 
-  ;; Serialize function table entries (12 bytes each: pc_start:u32, pc_end:u32, arity:u16, locals:u16).
-  (def- enc-fn-table-loop ((cfs (list CompiledFn)) (acc (list str))) -> str
+  ;; Serialize function table entries (12 bytes each) into zero-copy !strbuf.
+  (def- enc-fn-table-sb ((cfs (list CompiledFn)) (sb !strbuf)) -> str
     (if (null cfs)
-      (bytes-concat (reverse acc))
-      (let* ((cf (car cfs))
-             (ent (bytes-concat (list (wr-u32 (compiledfn-pc-start cf))
-                                      (wr-u32 (compiledfn-pc-end cf))
-                                      (wr-u16 (compiledfn-arity cf))
-                                      (wr-u16 (compiledfn-locals cf))))))
-        (enc-fn-table-loop (cdr cfs) (cons ent acc)))))
+      (strbuf-to-str sb)
+      (let ((cf (car cfs)))
+        (enc-fn-table-sb (cdr cfs)
+          (sb-u16! (sb-u16! (sb-u32! (sb-u32! sb (compiledfn-pc-start cf))
+                                     (compiledfn-pc-end cf))
+                            (compiledfn-arity cf))
+                   (compiledfn-locals cf))))))
 
-  ;; Serialize one function's 32-bit instruction words as little-endian bytes.
-  (def- enc-words-loop ((ws (list i64)) (acc (list str))) -> str
+  (def- enc-fn-table-loop ((cfs (list CompiledFn)) (_acc (list str))) -> str
+    (enc-fn-table-sb cfs (strbuf-new (* (len cfs) 12))))
+
+  ;; Serialize one function's 32-bit instruction words directly into !strbuf.
+  (def- enc-words-sb ((ws (list i64)) (sb !strbuf)) -> !strbuf
     (if (null ws)
-      (bytes-concat (reverse acc))
-      (enc-words-loop (cdr ws) (cons (wr-u32 (car ws)) acc))))
+      sb
+      (enc-words-sb (cdr ws) (sb-u32! sb (car ws)))))
 
-  ;; Serialize code sections of all compiled functions in order.
-  (def- enc-all-code-loop ((cfs (list CompiledFn)) (acc (list str))) -> str
+  ;; Serialize code sections of all compiled functions in order via one !strbuf.
+  (def- enc-all-code-sb ((cfs (list CompiledFn)) (sb !strbuf)) -> str
     (if (null cfs)
-      (bytes-concat (reverse acc))
-      (enc-all-code-loop (cdr cfs) (cons (enc-words-loop (compiledfn-words (car cfs)) nil) acc))))
+      (strbuf-to-str sb)
+      (enc-all-code-sb (cdr cfs) (enc-words-sb (compiledfn-words (car cfs)) sb))))
+
+  (def- enc-all-code-loop ((cfs (list CompiledFn)) (_acc (list str))) -> str
+    (enc-all-code-sb cfs (strbuf-new (* (sum-code-words cfs 0) 4))))
 
   ;; Sum total code words across all compiled functions.
   (def- sum-code-words ((cfs (list CompiledFn)) (acc i64)) -> i64
