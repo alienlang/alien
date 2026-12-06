@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -790,6 +790,10 @@ export function xctRtKind(name: string): unknown {
     return "vmake";
   } else if ((al_equal(name, "rt_b_i64_vec_ntt") || al_equal(name, "rt_fbip_i64_vec_ntt"))) {
     return "vntt";
+  } else if ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
+    al_equal(name, "rt_b_bytes_keccak_absorb") ||
+    al_equal(name, "rt_b_bytes_keccak_sponge"))) {
+    return "keccak";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if ((al_equal(name, "rt_fbip_strbuf_push_u56") ||
@@ -874,6 +878,8 @@ export function xctRtWrite(c: XaiCfgMap, kind: string, name: string, args: reado
     return [xctRgWriteLoop(c2, xctBaseIds(a0), 16n, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0];
   } else if (al_equal(kind, "vntt")) {
     return xctRtNtt(c, name, args, site, where);
+  } else if (al_equal(kind, "keccak")) {
+    return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
     const c1 = xctNeedFixnum(xctNeedPub(c, a0, ("allocation length passed to " + name), where), a1, name, where);
     return [xctRgPut(c1, site, null, xctS(a1), xctFixnumP(a1), "i64vec"), xctPtrAv(site, "i64vec")];
@@ -910,6 +916,26 @@ export function xctRtNtt(c: XaiCfgMap, name: string, args: readonly unknown[], s
   } else {
     return [xctRgPut(c2, site, null, s, true, "i64vec"), xctPtrAv(site, "i64vec")];
   }
+}
+
+/**
+ * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+ * rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+ * permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+ */
+export function xctRtKeccak(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
+  const a0 = xctArg(args, 0n);
+  const na = (al_equal(name, "rt_b_bytes_keccak_f1600") ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
+  const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
+  const c2 = (
+    (na < 3n)
+      ? c1
+      : xctNeedPub(xctNeedPub(c1, xctArg(args, 1n), ("rate passed to " + name), where), xctArg(args, 2n), ("domain byte passed to " + name), where)
+  );
+  const c3 = ((na < 4n) ? c2 : xctNeedPub(c2, xctArg(args, 3n), ("output length passed to " + name), where));
+  const [ms, mfx] = xctRgReadLoop(c3, xctBaseIds(a0), 8n, null, true);
+  const [cs, cfx] = xctRgReadLoop(c3, xctBaseIds(a0), 16n, null, true);
+  return [xctRgPut((al_truthy(ms) ? xctViol(c3, (where + ": secret message length passed to " + name)) : c3), site, null, cs, null, "str"), xctPtrAv(site, "str")];
 }
 
 /**

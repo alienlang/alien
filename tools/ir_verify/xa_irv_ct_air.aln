@@ -466,6 +466,8 @@
     ((or (equal name "rt_b_put") (equal name "rt_fbip_i64_vec_set") (equal name "rt_b_i64_vec_set")) "vset")
     ((equal name "rt_b_i64_vec_make") "vmake")
     ((or (equal name "rt_b_i64_vec_ntt") (equal name "rt_fbip_i64_vec_ntt")) "vntt")
+    ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
+         (equal name "rt_b_bytes_keccak_sponge")) "keccak")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
          (equal name "rt_fbip_strbuf_push_byte")) "sbpush")
@@ -519,6 +521,7 @@
               (c2 (xct-need-fixnum c1 a2 name where)))
          (values (xct-rg-write-loop c2 (xct-base-ids a0) 16 (xct-store-taint c2 a2) (xct-fixnum-p a2)) a0)))
       ((equal kind "vntt") (xct-rt-ntt c name args site where))
+      ((equal kind "keccak") (xct-rt-keccak c name args site where))
       ((equal kind "vmake")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "allocation length passed to " name) where) a1 name where)))
          (values (xct-rg-put c1 site nil (xct-s a1) (xct-fixnum-p a1) "i64vec") (xct-ptr-av site "i64vec"))))
@@ -550,6 +553,24 @@
       (if (equal name "rt_fbip_i64_vec_ntt")
         (values (xct-rg-write-loop c2 (xct-base-ids a0) 16 s t) a0)
         (values (xct-rg-put c2 site nil s t "i64vec") (xct-ptr-av site "i64vec"))))))
+
+;; CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
+;; rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
+;; permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+(def xct-rt-keccak ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (na (cond ((equal name "rt_b_bytes_keccak_f1600") 1) ((equal name "rt_b_bytes_keccak_absorb") 3) (t 4)))
+         (c1 (xct-need-pub c a0 (cat "string pointer passed to " name) where))
+         (c2 (if (fx< na 3)
+               c1
+               (xct-need-pub (xct-need-pub c1 (xct-arg args 1) (cat "rate passed to " name) where) (xct-arg args 2)
+                             (cat "domain byte passed to " name) where)))
+         (c3 (if (fx< na 4) c2 (xct-need-pub c2 (xct-arg args 3) (cat "output length passed to " name) where))))
+    (bind (ms mfx) (xct-rg-read-loop c3 (xct-base-ids a0) 8 nil t)
+      (bind (cs cfx) (xct-rg-read-loop c3 (xct-base-ids a0) 16 nil t)
+        (values (xct-rg-put (if ms (xct-viol c3 (cat where ": secret message length passed to " name)) c3) site nil cs nil
+                            "str")
+                (xct-ptr-av site "str"))))))
 
 ;; Apply a runtime helper call: (values c result handled-p); result nil means the helper never returns.
 ;; Helpers without a summary fail closed when any input (or anything it points to) is secret.
