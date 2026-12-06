@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2004,10 +2004,9 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
         ? origArgs
         : xaAirH2lSubstScan(origArgs, origArgs, subst)
     );
-    if ((al_truthy(stringEqAt(op, 0n, "l.")) ||
-      al_equal(op, "h.const") ||
-      al_equal(op, "call") ||
-      al_equal(op, "call.clo"))) {
+    if (al_equal(op, "h.const")) {
+      return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0));
+    } else if ((al_truthy(stringEqAt(op, 0n, "l.")) || al_equal(op, "call") || al_equal(op, "call.clo"))) {
       return xaAirH2lEmitInst(
         (al_eq(args, origArgs) ? ins : xaAirMkInst(dsts, op0, args, head(meta), src, nth(2n, meta))),
         st0
@@ -2015,6 +2014,32 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
     } else {
       return xaAirH2lInstH(ins, op0, op, dsts, origArgs, args, head(meta), src, nth(2n, meta), subst, valtbl, blocks, st0);
     }
+  }
+}
+
+/**
+ * After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
+ * exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64
+ * consumer the definition dominates uses that register instead of loading through the boxed constant, which DCE then
+ * drops when nothing needs the box.
+ */
+function xaAirH2lF64ConstRaw(dsts, args, st) {
+  const a = (pairp(args) ? head(args) : null);
+  const fv = (
+    (al_eq(xaAirVOpTag(a), sym("imm-data")) && pairp(dsts) && (tail(dsts) === null))
+      ? xaSbGetVal(("$f:" + al_str(xaAirVOpArg1(a))), xaAirH2lStDkmap(st))
+      : null
+  );
+  if (((!f64p(fv)) || (!(fv === fv)))) {
+    return st;
+  } else {
+    const r = xaAirH2lEmitFresh(
+      "f64",
+      "l.bitcast",
+      [[sym("imm-type"), "f64"], [sym("imm-i"), xaBeA64F64ToBits(fv)]],
+      st
+    );
+    return xaAirH2lStSetF64map(tail(r), xaSbPut(head(head(dsts)), head(r), xaAirH2lStF64map(tail(r))));
   }
 }
 

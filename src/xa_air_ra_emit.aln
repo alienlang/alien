@@ -1057,7 +1057,7 @@
            (tcall-p (if (fx= (fxand fl 3) 0) nil (xa-air-v-tailcall-op-p (vec-ref mi 0))))
            (csp-p (not (fx= (fxand fl 256) 0)))
            (sp-p (and (not tcall-p) (not csp-p) (not (fx= (fxand fl 1) 0))))
-           (call-p (and (not tcall-p) (not (fx= (fxand fl 2) 0))))
+           (call-p (and (not tcall-p) (not csp-p) (not (fx= (fxand fl 2) 0))))
            (clobs0 (vec-ref mi 3))
            (clobs (if (or call-p (and sp-p (null clobs0))) all-caller clobs0))
            (defs (vec-ref mi 2))

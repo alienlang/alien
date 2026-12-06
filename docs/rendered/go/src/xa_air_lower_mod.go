@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4166,58 +4166,83 @@ func xaAirLRccPushClausesCtx(cls any, ctx any, caseP any, stk any) any {
 	}
 }
 
-// Push the arguments of a binary/unary f64 builtin, skipping a `p` operand the builtin consumes unboxed (a binary
-// operand needs the other operand statically f64).
-func xaAirLRccPushF64Args(args any, p any, cls any, fpar any, fnSigs any, stk any) any {
+// True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
+// `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+func xaAirLRccKnownF64TailsP(stk any, fpar any, fnSigs any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		e := alHead(stk)
+		hn0 := func() any { if (pairp(e) && symbolp(alHead(e))) { return symbolToString(alHead(e)) }; return "" }()
+		if (alEqual(hn0, "if") &&
+			pairp(alTail(e)) &&
+			pairp(alTail(alTail(e))) &&
+			pairp(alTail(alTail(alTail(e))))) {
+			return xaAirLRccKnownF64TailsP(alCons(nth(2, e), alCons(nth(3, e), alTail(stk))), fpar, fnSigs)
+		} else if alEqual(hn0, "cond") {
+			return xaAirLRccKnownF64TailsP(xaAirLRccCondTails(alTail(e), alTail(stk)), fpar, fnSigs)
+		} else if ((alEqual(hn0, "let") || alEqual(hn0, "let*")) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
+			return xaAirLRccKnownF64TailsP(xaAirLRccPushLast(alTail(alTail(e)), alTail(stk)), fpar, fnSigs)
+		} else if alTruthy(xaAirLRccKnownF64P(e, fpar, fnSigs)) {
+			return xaAirLRccKnownF64TailsP(alTail(stk), fpar, fnSigs)
+		} else {
+			return nil
+		}
+	}
+}
+
+// The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
+// `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+func xaAirLRccCondTails(cls any, stk any) any {
+	if (!pairp(cls)) {
+		return alCons(nil, stk)
+	} else if (!(pairp(alHead(cls)) && pairp(alTail(alHead(cls))))) {
+		return alCons(nil, stk)
+	} else if ((alTail(cls) == nil) &&
+		symbolp(alHead(alHead(cls))) &&
+		(alEqual(symbolToString(alHead(alHead(cls))), "t") ||
+			alEqual(symbolToString(alHead(alHead(cls))), "else"))) {
+		return xaAirLRccPushLast(alTail(alHead(cls)), stk)
+	} else {
+		return xaAirLRccCondTails(alTail(cls), xaAirLRccPushLast(alTail(alHead(cls)), stk))
+	}
+}
+
+// Push the operands of a binary/unary f64 builtin: an operand H->L lowering consumes unboxed gets context 'f64 (a
+// binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads the box),
+// the others 'none.
+func xaAirLRccPushF64Args(args any, cls any, fpar any, fnSigs any, stk any) any {
 	if ((cls == 2) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
 		a := alHead(args)
 		b := alHead(alTail(args))
-		ap := (symbolp(a) && alEqual(symbolToString(a), p))
-		bp := (symbolp(b) && alEqual(symbolToString(b), p))
-		s1 := func() any { if (alTruthy(ap) && alTruthy(xaAirLRccKnownF64P(b, fpar, fnSigs))) { return stk }; return alCons(alCons(a, alSym("none")), stk) }()
-		if (alTruthy(bp) && alTruthy(xaAirLRccKnownF64P(a, fpar, fnSigs))) {
-			return s1
-		} else {
-			return alCons(alCons(b, alSym("none")), s1)
-		}
-	} else if ((cls == 1) &&
-		pairp(args) &&
-		(alTail(args) == nil) &&
-		symbolp(alHead(args)) &&
-		alEqual(symbolToString(alHead(args)), p)) {
-		return stk
+		return alCons(alCons(b, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{a}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), alCons(alCons(a, func() any { if alTruthy(xaAirLRccKnownF64TailsP([]any{b}, fpar, fnSigs)) { return alSym("f64") }; return alSym("none") }()), stk))
+	} else if ((cls == 1) && pairp(args) && (alTail(args) == nil)) {
+		return alCons(alCons(alHead(args), alSym("f64")), stk)
 	} else {
 		return xaAirLRccPushNone(args, stk)
 	}
 }
 
-// Push the arguments of a raw-convention call, skipping a `p` argument at a raw-`f64` position.
-func xaAirLRccPushCallArgs(args any, ptys any, p any, stk any) any {
+// Push the arguments of a raw-convention call: one at a raw-`f64` position gets context 'f64 (the caller unboxes it),
+// the others 'none.
+func xaAirLRccPushCallArgs(args any, ptys any, stk any) any {
 	if (!pairp(args)) {
 		return stk
 	} else {
 		return xaAirLRccPushCallArgs(
 			alTail(args),
 			func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(),
-			p,
-			func() any {
-				if (pairp(ptys) &&
-					alEqual(alHead(ptys), "f64") &&
-					symbolp(alHead(args)) &&
-					alEqual(symbolToString(alHead(args)), p)) {
-					return stk
-				} else {
-					return alCons(alCons(alHead(args), alSym("none")), stk)
-				}
-			}(),
+			alCons(alCons(alHead(args), func() any { if (pairp(ptys) && alEqual(alHead(ptys), "f64")) { return alSym("f64") }; return alSym("none") }()), stk),
 		)
 	}
 }
 
 // Profitability check for a raw `f64` parameter `p`: true when every occurrence in the body is consumed unboxed (an f64
-// builtin operand, a raw-position argument of a raw-convention call in `pm`, or a tail result of a raw-return
-// function when `rraw`), so the callee never needs to box it. Worklist items are `(expr . ctx)`, ctx 'tail or 'none.
-// Correctness does not depend on this (H->L lowering boxes whenever a use needs the box).
+// builtin operand, a raw-position argument of a raw-convention call in `pm`, a packed setter lane, or a tail result of
+// a raw-return function when `rraw`, also through the arms of an `if`/`cond` and the tail of a `let` in such a
+// position: H->L lowering keeps that join unboxed), so the callee never needs to box it. Worklist items are
+// `(expr . ctx)`, ctx 'tail, 'f64 (consumed unboxed) or 'none. Correctness does not depend on this (H->L lowering
+// boxes whenever a use needs the box).
 func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) any {
 	if (stk == nil) {
 		return true
@@ -4227,7 +4252,9 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 		tl := alTail(it)
 		rem := alTail(stk)
 		if symbolp(e) {
-			if (alEqual(symbolToString(e), p) && (!(alTruthy(rraw) && alEq(tl, alSym("tail"))))) {
+			if (alEqual(symbolToString(e), p) &&
+				(!(alEq(tl, alSym("f64")))) &&
+				(!(alTruthy(rraw) && alEq(tl, alSym("tail"))))) {
 				return nil
 			} else {
 				return xaAirLRccUsesOkP(rem, p, rraw, fpar, pm, fnSigs)
@@ -4265,16 +4292,22 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 						} else {
 							return rem
 						}
-					} else if (alEqual(hn0, "progn") || alEqual(hn0, "and") || alEqual(hn0, "or")) {
+					} else if alEqual(hn0, "progn") {
 						return xaAirLRccPushBody(args, tl, rem)
+					} else if (alEqual(hn0, "and") || alEqual(hn0, "or")) {
+						return xaAirLRccPushBody(
+							args,
+							func() any { if alEq(tl, alSym("f64")) { return alSym("none") }; return tl }(),
+							rem,
+						)
 					} else if alEqual(hn0, "lambda") {
 						return xaAirLRccPushNone(args, rem)
 					} else if (cls > 0) {
-						return xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem)
+						return xaAirLRccPushF64Args(args, cls, fpar, fnSigs, rem)
 					} else if alTruthy(xaAirLRccFsetP(hn, args, fnSigs)) {
-						return xaAirLRccPushSetArgs(args, p, rem)
+						return xaAirLRccPushSetArgs(args, rem)
 					} else if alTruthy(xaSbHasP(hn0, pm)) {
-						return xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem)
+						return xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), rem)
 					} else {
 						return xaAirLRccPushNone(args, rem)
 					}
@@ -4300,15 +4333,9 @@ func xaAirLRccFsetP(hn any, args any, fnSigs any) any {
 		(alTail(alTail(alTail(args))) == nil))
 }
 
-// Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`.
-func xaAirLRccPushSetArgs(args any, p any, stk any) any {
-	x := nth(2, args)
-	s1 := alCons(alCons(alHead(args), alSym("none")), alCons(alCons(nth(1, args), alSym("none")), stk))
-	if (symbolp(x) && alEqual(symbolToString(x), p)) {
-		return s1
-	} else {
-		return alCons(alCons(x, alSym("none")), s1)
-	}
+// Push the operands of a packed f64/f32 setter: the vector and index with context 'none, the lane value 'f64.
+func xaAirLRccPushSetArgs(args any, stk any) any {
+	return alCons(alCons(nth(2, args), alSym("f64")), alCons(alCons(alHead(args), alSym("none")), alCons(alCons(nth(1, args), alSym("none")), stk)))
 }
 
 // Push every element of a list with context `ctx` (the branches of an `if`).

@@ -2155,7 +2155,8 @@ function xaAirRaIvWalkInstFull(minsts: readonly unknown[], i: bigint, n: bigint,
     al_bool((!al_truthy(tcallP))) &&
     (al_bool((!((fl & 1n) === 0n))) && al_bool(((fl & 256n) === 0n)))
   );
-  const callP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 2n) === 0n))));
+  const rcallP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 2n) === 0n))));
+  const callP = (al_truthy(rcallP) ? al_bool(((fl & 256n) === 0n)) : null);
   const fdefP = al_bool((!((fl & 4n) === 0n)));
   const fuseP = al_bool((!((fl & 8n) === 0n)));
   const aenterP = al_bool((!((fl & 16n) === 0n)));
@@ -2164,7 +2165,7 @@ function xaAirRaIvWalkInstFull(minsts: readonly unknown[], i: bigint, n: bigint,
     ((!(flagOpen === null)) &&
       (!al_truthy(fuseP)) &&
       (al_truthy(fdefP) ||
-        al_truthy(callP) ||
+        al_truthy(rcallP) ||
         (pairp(clobs) && al_truthy(xaAirRaInListP("flags", clobs)))))
       ? cons(ipos, fclobAcc)
       : fclobAcc
