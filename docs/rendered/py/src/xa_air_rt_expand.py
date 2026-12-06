@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1055,6 +1056,9 @@ def xa_air_rt_s_expr_type(x, env, fs):
             idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
             mode = xa_air_rt_s_check_mode(nth(2, x), sl, w, env, fs)
             return cons(sym("i64"), [sym("xa-s-load-w"), w, 0, mode, head(sl), nth(1, sl), idx])
+        elif ((al_eq(op, sym("mmio-load-u32")) or al_eq(op, sym("mmio-load-u64"))) and
+            al_truthy(xa_air_rt_s_form_p(x, 3))):
+            return cons(sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, None))
         elif (al_eq(op, sym("sizeof")) and al_truthy(xa_air_rt_s_form_p(x, 2))):
             return cons(sym("i64"), nth(0, xa_air_rt_s_lookup_struct(nth(1, x), env)))
         elif (al_eq(op, sym("offsetof")) and al_truthy(xa_air_rt_s_form_p(x, 3))):
@@ -1312,6 +1316,22 @@ def xa_air_rt_s_while_fix(x, env, base, cands, brk):
             brk
         ]
 
+# Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+def xa_air_rt_s_mmio_form(x, env, fs, write_p):
+    op = head(x)
+    w = (4 if (al_eq(op, sym("mmio-load-u32")) or al_eq(op, sym("mmio-put-u32!"))) else 8)
+    sl = (
+        xa_air_rt_s_mut_slice(nth(1, x), env)
+        if al_truthy(write_p)
+        else xa_air_rt_s_slice(nth(1, x), env)
+    )
+    idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)
+    args = [w, head(sl), nth(1, sl), nth(3, sl), idx]
+    if al_truthy(write_p):
+        return cons(sym("xa-s-mmio-put"), append(args, [xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs)]))
+    else:
+        return cons(sym("xa-s-mmio-load"), args)
+
 # Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 # of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
 def xa_air_rt_s_stmt(x, env, fs, brk):
@@ -1354,6 +1374,19 @@ def xa_air_rt_s_stmt(x, env, fs, brk):
             return [
                 [sym("xa-s-put-w"), w, 0, mode, head(sl), nth(1, sl), idx, val],
                 xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs),
+                None,
+                brk
+            ]
+        elif ((al_eq(op, sym("mmio-put-u32!")) or al_eq(op, sym("mmio-put-u64!"))) and al_num_eq(n, 4)):
+            return [xa_air_rt_s_mmio_form(x, env, fs, True), fs, None, brk]
+        elif (al_num_eq(n, 1) and
+            al_truthy(xa_air_rt_in_list_p(op, [sym("fence-acq"), sym("fence-rel"), sym("fence-seq")]))):
+            return [
+                [
+                    sym("fence"),
+                    (sym("io-acq") if al_eq(op, sym("fence-acq")) else (sym("io-rel") if al_eq(op, sym("fence-rel")) else sym("io-seq")))
+                ],
+                fs,
                 None,
                 brk
             ]
@@ -1565,7 +1598,7 @@ def xa_air_rt_s_call_args(args, kinds, env, fs, seen_sl, acc):
         else:
             raise RuntimeError("Alien-S: internal invalid call-leaf parameter kind")
 
-# Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+# Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 def xa_air_rt_s_expand_call_leaf(callee, args, env, fs):
     cnm = xa_air_rt_s_name(callee)
     ftbl = xa_sb_get_val("xa-s-fns", env)
@@ -1573,25 +1606,78 @@ def xa_air_rt_s_expand_call_leaf(callee, args, env, fs):
     if (e is None):
         raise RuntimeError(("Alien-S: unknown call-leaf callee " + cnm))
     else:
-        return cons(sym("xa-s-call-leaf"), cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, {}, None)))
+        syncs = xa_sb_get_val("xa-s-syncs", env)
+        op = (
+            sym("xa-s-call-leaf-sync")
+            if al_eq(xa_sb_get_val(cnm, syncs), sym("sync"))
+            else sym("xa-s-call-leaf")
+        )
+        return cons(op, cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, {}, None)))
 
-# Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
-def xa_air_rt_s_collect_calls(stk, acc):
-    if (stk is None):
-        return acc
-    elif (not pairp(head(stk))):
-        return xa_air_rt_s_collect_calls(tail(stk), acc)
-    elif (al_truthy(xa_air_proper_list_p(head(stk))) and
-        (xa_list_len(head(stk)) >= 2) and
-        al_eq(head(head(stk)), sym("call-leaf")) and
-        symbolp(nth(1, head(stk)))):
-        cnm = symbol_to_string(nth(1, head(stk)))
-        acc1 = (acc if al_truthy(xa_air_rt_in_list_p(cnm, acc)) else cons(cnm, acc))
-        return xa_air_rt_s_collect_calls(xa_append_fast(tail(tail(head(stk))), tail(stk)), acc1)
+# Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+def xa_air_rt_s_io_op_p(op):
+    return (
+        al_eq(op, sym("fence-acq")) or
+        (
+            al_eq(op, sym("fence-rel")) or
+            (
+                al_eq(op, sym("fence-seq")) or
+                (
+                    al_eq(op, sym("mmio-load-u32")) or
+                    (
+                        al_eq(op, sym("mmio-load-u64")) or
+                        (al_eq(op, sym("mmio-put-u32!")) or al_eq(op, sym("mmio-put-u64!")))
+                    )
+                )
+            )
+        )
+    )
+
+# Pushes let initializers, not bindings themselves: a variable name is not an operator.
+def xa_air_rt_s_push_inits(bindings, stk):
+    if (not pairp(bindings)):
+        return stk
     else:
-        return xa_air_rt_s_collect_calls(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+        b = head(bindings)
+        return xa_air_rt_s_push_inits(tail(bindings), (
+            cons(nth(2, b), stk)
+            if (pairp(b) and al_truthy(xa_air_proper_list_p(b)) and al_num_eq(xa_list_len(b), 3))
+            else stk
+        ))
 
-# Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+# Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
+def xa_air_rt_s_collect_deps(stk, callees, sync):
+    if (stk is None):
+        return cons(callees, sync)
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if (not (pairp(x) and al_truthy(xa_air_proper_list_p(x)))):
+            return xa_air_rt_s_collect_deps(rest, callees, sync)
+        else:
+            op = head(x)
+            args = tail(x)
+            if ((al_eq(op, sym("let")) or al_eq(op, sym("let*"))) and pairp(args)):
+                return xa_air_rt_s_collect_deps(xa_air_rt_s_push_inits(head(args), xa_append_fast(tail(args), rest)), callees, sync)
+            elif (al_eq(op, sym("call-leaf")) and pairp(args) and symbolp(head(args))):
+                nm = symbol_to_string(head(args))
+                cs = (callees if al_truthy(xa_air_rt_in_list_p(nm, callees)) else cons(nm, callees))
+                return xa_air_rt_s_collect_deps(xa_append_fast(tail(args), rest), cs, sync)
+            else:
+                tail_2 = xa_append_fast(args, rest)
+                todo = (cons(op, tail_2) if pairp(op) else tail_2)
+                return xa_air_rt_s_collect_deps(todo, callees, (sync if al_truthy(sync) else xa_air_rt_s_io_op_p(op)))
+
+# Queries already-completed callees in dependency order to propagate synchronization transitively.
+def xa_air_rt_s_sync_callee_p(callees, state):
+    if (callees is None):
+        return None
+    elif al_eq(xa_sb_get_val(head(callees), state), sym("sync")):
+        return True
+    else:
+        return xa_air_rt_s_sync_callee_p(tail(callees), state)
+
+# Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
 def xa_air_rt_s_dag_dfs(stk, edges, state):
     if (stk is None):
         return state
@@ -1599,15 +1685,18 @@ def xa_air_rt_s_dag_dfs(stk, edges, state):
         top = head(stk)
         kind = head(top)
         nm = tail(top)
+        mark = xa_sb_get_val(nm, state)
         if al_eq(kind, sym("done")):
-            return xa_air_rt_s_dag_dfs(tail(stk), edges, xa_sb_put(nm, sym("black"), state))
-        elif al_eq(xa_sb_get_val(nm, state), sym("gray")):
+            dep = xa_sb_get_val(nm, edges)
+            sync = (al_or(tail(dep), lambda: xa_air_rt_s_sync_callee_p(head(dep), state)) if pairp(dep) else None)
+            return xa_air_rt_s_dag_dfs(tail(stk), edges, xa_sb_put(nm, (sym("sync") if al_truthy(sync) else sym("nosync")), state))
+        elif al_eq(mark, sym("gray")):
             raise RuntimeError(("Alien-S: recursive call-leaf cycle involving " + nm))
-        elif al_eq(xa_sb_get_val(nm, state), sym("black")):
+        elif (not (mark is None)):
             return xa_air_rt_s_dag_dfs(tail(stk), edges, state)
         else:
-            callees = xa_sb_get_val(nm, edges)
-            return xa_air_rt_s_dag_dfs(xa_air_rt_s_push_visits(callees, cons(cons(sym("done"), nm), tail(stk))), edges, xa_sb_put(nm, sym("gray"), state))
+            dep = xa_sb_get_val(nm, edges)
+            return xa_air_rt_s_dag_dfs(xa_air_rt_s_push_visits((head(dep) if pairp(dep) else None), cons(cons(sym("done"), nm), tail(stk))), edges, xa_sb_put(nm, sym("gray"), state))
 
 # Pushes `(visit . callee)` entries onto the DFS worklist.
 def xa_air_rt_s_push_visits(cs, stk):
@@ -1616,10 +1705,10 @@ def xa_air_rt_s_push_visits(cs, stk):
     else:
         return xa_air_rt_s_push_visits(tail(cs), cons(cons(sym("visit"), head(cs)), stk))
 
-# Checks every leaf in `names` for acyclicity in `edges`.
+# Checks every leaf and returns the finalized name-to-sync-mark map.
 def xa_air_rt_s_check_dag(names, edges, state):
     if (names is None):
-        return True
+        return state
     else:
         return xa_air_rt_s_check_dag(tail(names), edges, xa_air_rt_s_dag_dfs([cons(sym("visit"), head(names))], edges, state))
 
@@ -1642,13 +1731,13 @@ def xa_air_rt_s_scan_mod(forms, stbl, ftbl, edges, defs, names):
             dup = (True if (xa_sb_get(nm, ftbl) is None) else raise_err(("Alien-S: duplicate leaf def " + nm)))
             kinds = xa_air_rt_s_param_kinds(nth(2, f), None, 0)
             src = tail(tail(tail(tail(tail(f)))))
-            cs = xa_air_rt_s_collect_calls(src, None)
-            return xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, cs, edges), cons(f, defs), cons(nm, names))
+            dep = xa_air_rt_s_collect_deps(src, None, None)
+            return xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, dep, edges), cons(f, defs), cons(nm, names))
         else:
             raise RuntimeError("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module")
 
 # Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-def xa_air_rt_s_expand_in(form, stbl, ftbl):
+def xa_air_rt_s_expand_in(form, stbl, ftbl, syncs):
     if (not (pairp(form) and
         al_truthy(xa_air_proper_list_p(form)) and
         (xa_list_len(form) >= 6) and
@@ -1667,7 +1756,7 @@ def xa_air_rt_s_expand_in(form, stbl, ftbl):
             nth(0, p)
         )
         env1 = (env0 if (stbl is None) else xa_sb_put("xa-s-structs", stbl, env0))
-        env = (env1 if (ftbl is None) else xa_sb_put("xa-s-fns", ftbl, env1))
+        env = (env1 if (ftbl is None) else xa_sb_put("xa-s-syncs", syncs, xa_sb_put("xa-s-fns", ftbl, env1)))
         body = nth(0, xa_air_rt_s_stmts(src, env, None, sym("none"), None, None))
         ptrs = nth(2, p)
         stmts = (body if (ptrs is None) else [cons(sym("let"), cons(ptrs, body))])
@@ -1689,14 +1778,14 @@ def xa_air_rt_s_expand_in(form, stbl, ftbl):
 
 # Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 def xa_air_rt_s_expand(form):
-    return xa_air_rt_s_expand_in(form, None, None)
+    return xa_air_rt_s_expand_in(form, None, None, None)
 
 # Expands all def forms in a scanned module into routine ASTs in declaration order.
-def xa_air_rt_s_expand_defs(defs, stbl, ftbl, acc):
+def xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, acc):
     if (defs is None):
         return reverse(acc)
     else:
-        return xa_air_rt_s_expand_defs(tail(defs), stbl, ftbl, cons(xa_air_rt_s_expand_in(head(defs), stbl, ftbl), acc))
+        return xa_air_rt_s_expand_defs(tail(defs), stbl, ftbl, syncs, cons(xa_air_rt_s_expand_in(head(defs), stbl, ftbl, syncs), acc))
 
 # Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines.
 def xa_air_rt_s_expand_mod(forms):
@@ -1706,6 +1795,6 @@ def xa_air_rt_s_expand_mod(forms):
     edges = nth(2, sc)
     defs = nth(3, sc)
     names = nth(4, sc)
-    dag_ok = xa_air_rt_s_check_dag(names, edges, {})
-    return xa_air_rt_s_expand_defs(defs, stbl, ftbl, None)
+    syncs = xa_air_rt_s_check_dag(names, edges, {})
+    return xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, None)
 

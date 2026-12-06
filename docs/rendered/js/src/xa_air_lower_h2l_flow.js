@@ -2730,10 +2730,7 @@ function xaAirH2lVsVloadSlot(ins, subst) {
   }
 }
 
-/**
- * True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
- * `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
- */
+/** True when a call, raw write, volatile read or fence invalidates heap-vector forwarding. */
 function xaAirH2lVsCallClobbersP(ins) {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
@@ -2745,7 +2742,10 @@ function xaAirH2lVsCallClobbersP(ins) {
     al_equal(op, "l.storex") ||
     al_equal(op, "l.store.rel") ||
     al_equal(op, "l.store.sc") ||
-    al_equal(op, "l.store.wb"))) {
+    al_equal(op, "l.store.wb") ||
+    al_equal(op, "l.store.vol") ||
+    al_equal(op, "l.load.vol") ||
+    al_equal(op, "l.fence"))) {
     return true;
   } else if (al_equal(op, "call.rt")) {
     const args = xaAirInstArgs(ins);

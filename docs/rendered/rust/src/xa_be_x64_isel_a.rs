@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1269,7 +1269,7 @@ pub fn xa_be_x64_load_i16_safe(dst_xloc: Val, base_reg: Val, disp: Val, fr: Val,
     }
 }
 
-/// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol)
+/// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
 pub fn xa_be_x64_load_i16_atomic(dst_xloc: Val, op_base: Val, op_off: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let dg = xa_be_x64_op_gpr_id(dst_xloc);
     let need_save_rcx = (!(dg == 1));
@@ -1409,6 +1409,35 @@ pub fn xa_be_x64_emit_sc_fence(fr: Val, st: Val) -> Val {
     let __th_1 = st;
     let __th_2 = xa_be_x64_emit(vec![4, 11, 0], __th_1);
     xa_be_x64_emit(vec![73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
+}
+
+/// Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+/// preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+pub fn xa_be_x64_emit_fence(ins: Val, args: Val, fr: Val, st: Val) -> Val {
+    let io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins));
+    if (io_ord == "io-acq") {
+        xa_be_x64_emit(vec![186, 0], st)
+    } else if (io_ord == "io-rel") {
+        xa_be_x64_emit(vec![186, 1], st)
+    } else if (io_ord == "io-seq") {
+        xa_be_x64_emit(vec![186, 2], st)
+    } else {
+        let ord = {
+            let h = xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord");
+            if h.is_none() {
+                "sc"
+            } else {
+                tail(h).to_string()
+            }
+        };
+        if ((ord == "sc") || (ord == "acqrel")) {
+            let __th_1 = st;
+            let __th_2 = xa_be_x64_emit(vec![4, 11, 0], __th_1);
+            xa_be_x64_emit(vec![73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
+        } else {
+            st
+        }
+    }
 }
 
 /// Emit a typed store (f64/f32/b1/i8/i16/i32/i64/val) to [base+disp], using xchg or a
@@ -1557,7 +1586,7 @@ pub fn xa_be_x64_store_to_mem(ty: Val, base_reg: Val, disp: Val, op_val: Val, sc
     }
 }
 
-/// Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
+/// Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp.
 pub fn xa_be_x64_emit_store(args: Val, sc_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
     let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });

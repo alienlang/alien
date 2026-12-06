@@ -2120,7 +2120,7 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
         return cons(xaBeWasmSet(d0, 126n, fx, cons(131n, xaObjWasmI64Const(-8n, head(r)))), tail(r));
       })()
     ),
-    ("l.load"("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
+    ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
     ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx, mc, acc)),
     "l.loadx"(xaBeWasmEmitLoadx(ins, fx, mc, acc)),
     "l.storex"(xaBeWasmEmitStorex(ins, fx, mc, acc)),
@@ -2186,7 +2186,14 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
     "l.rotr32"(xaBeWasmEmitRotr32(ins, fx, mc, acc)),
     "l.cycles"(xaBeWasmEmitNullaryCall(ins, "rt_wasm_clock_ns", xaObjWasmI64Const(1n, null), fx, mc, acc)),
     "l.cpu.has"(cons(xaBeWasmSet(d0, 126n, fx, xaObjWasmI64Const(0n, acc)), mc)),
-    ("l.fence"("l.spin-hint", "l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
+    "l.fence"(
+      (
+        al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))
+          ? (() => { throw new Error("unsupported on wasm32: native hardware I/O fence"); })()
+          : cons(acc, mc)
+      )
+    ),
+    ("l.spin-hint"("l.icache.flush", "v.zeroupper"))(cons(acc, mc)),
     "l.sys"(xaBeWasmEmitSys(ins, bi, ii, fx, mc, acc)),
     ("call"("call.u", "call.rt"))(xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc)),
     "call.clo"("h.mv.call")(xaBeWasmEmitCallClo(ins, bi, ii, fx, mc, acc)),
@@ -2779,7 +2786,13 @@ function xaBeWasmOpSupportedP(op) {
                                   al_bool((al_len(op) >= 2n)) &&
                                   (
                                     al_equal(al_sub(op, 0n, 2n), "l.") &&
-                                    (al_bool((!(xaAirOpInfo(op) === null))) && al_bool((!(al_equal(op, "l.alloca.dyn")))))
+                                    (
+                                      al_bool((!(xaAirOpInfo(op) === null))) &&
+                                      (
+                                        al_bool((!(al_equal(op, "l.alloca.dyn")))) &&
+                                        (al_bool((!(al_equal(op, "l.load.vol")))) && al_bool((!(al_equal(op, "l.store.vol")))))
+                                      )
+                                    )
                                   )
                                 )
                               )
@@ -2843,7 +2856,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
+    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : ((al_equal(op, "l.fence") && al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) ? "native hardware I/O fence" : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
       const s = al_str(xaAirVOpArg1(head(args)));
       const imp = mc.get("imports").get(s);
       if (((imp === null) ||
@@ -2871,7 +2884,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
       (xaBeA64CloLbl(xaAirVCalleeName(args), mc.get("flm-any")) === null)
         ? ("closure of " + xaAirVCalleeName(args))
         : null
-    ) : null))))));
+    ) : null)))))));
     if ((!(m === null))) {
       return m;
     } else {

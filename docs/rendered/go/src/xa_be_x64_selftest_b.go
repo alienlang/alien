@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2008,6 +2008,85 @@ func xaBeX64NhrHardenSelftest() any {
 		return true
 	} else {
 		panic("x64 selftest: no-heap-regs hardening regression")
+	}
+}
+
+// Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
+func xaBeX64MmioSelftestSrc() any {
+	return "(air-module mmio_be_st\n     (func mmio_rw32 ((p ptr) (v i32)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v i32))\n         (l.store.vol (type i32) p (i 4) v)\n         (l.fence io-rel)\n         (= (r32 i32) (l.load.vol (type i32) p (i 0)))\n         (= (r64 i64) (l.zext (type i64) r32))\n         (l.fence (ord io-acq))\n         (ret r64)))\n     (func mmio_rw64 ((p ptr) (v0 i64) (v1 i64)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v0 i64) (v1 i64))\n         (l.store.vol (type i64) p (i 0) v0)\n         (l.store.vol (type i64) p (i 8) v1)\n         (l.fence (attr ordering \"io-seq\"))\n         (= (d0 i64) (l.load.vol (type i64) p (i 0)))\n         (= (d1 i64) (l.load.vol (type i64) p (i 0)))\n         (ret d1)))\n     (func mmio_pair64 ((p ptr)) -> (i64)\n       (attrs (effects read sync) (caps))\n       (block entry ((p ptr))\n         (= (a i64) (l.load.vol (type i64) p (i 0)))\n         (= (b i64) (l.load.vol (type i64) p (i 8)))\n         (= (s i64) (l.add a b))\n         (ret s)))\n     (func fence_legacy ((p ptr)) -> (i64)\n       (attrs (effects write sync) (caps))\n       (block entry ((p ptr))\n         (l.fence (ord sc))\n         (l.fence (ord acq))\n         (l.fence (ord rel))\n         (ret (i 0)))))"
+}
+
+// Count non-rbp x86-64 loads (`op 2`) or stores (`op 3`/`142`) in an IR list for MMIO preservation checks.
+// local
+func xaBeX64StNonfpMemCnt(ir any, storeP any, n any) any {
+	if (ir == nil) {
+		return n
+	} else {
+		ins := alHead(ir)
+		op := alHead(ins)
+		hit := func() any { if alTruthy(storeP) { return (((op == 3) || (op == 142)) && (!(nth(1, ins) == 5))) }; return ((op == 2) && (!(nth(2, ins) == 5))) }()
+		return xaBeX64StNonfpMemCnt(
+			alTail(ir),
+			storeP,
+			func() any { if alTruthy(hit) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// Collect opcode-186 fence kinds in order from an x86-64 IR list.
+// local
+func xaBeX64StFenceKinds(ir any, acc any) any {
+	if (ir == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(ir)) && (alHead(alHead(ir)) == 186)) {
+		return xaBeX64StFenceKinds(alTail(ir), alCons(nth(1, alHead(ir)), acc))
+	} else {
+		return xaBeX64StFenceKinds(alTail(ir), acc)
+	}
+}
+
+// Verify x86-64 lowering, peephole preservation, encoding, and sanity checks for volatile MMIO ops and op 186 fences.
+func xaBeX64MmioSelftest() any {
+	pr := xaAirParseStr(xaBeX64MmioSelftestSrc())
+	full := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileMod(alTail(pr), map[any]any{}, xaCmodNew(), nil) }; return xaAirErr("mmio parse") }()
+	fast := func() any { if alTruthy(alHead(pr)) { return xaBeX64CompileMod(alTail(pr), map[any]any{}, xaCmodNew(), true) }; return xaAirErr("mmio parse") }()
+	fi := func() any { if alTruthy(xaAirErrP(full)) { return nil }; return nth(0, alTail(full)) }()
+	ai := func() any { if alTruthy(xaAirErrP(fast)) { return nil }; return nth(0, alTail(fast)) }()
+	rw32 := func() any { if (fi == nil) { return nil }; return nth(0, fi) }()
+	rw64 := func() any { if (fi == nil) { return nil }; return nth(1, fi) }()
+	rw64P := func() any { if (rw64 == nil) { return nil }; return xaPeepholeO2(rw64) }()
+	leg := func() any { if (fi == nil) { return nil }; return nth(3, fi) }()
+	if ((!alTruthy(xaAirErrP(full))) &&
+		(!alTruthy(xaAirErrP(fast))) &&
+		alTruthy(xaBeX64StHasOpP(rw32, 136)) &&
+		alTruthy(xaBeX64StHasOpP(rw32, 135)) &&
+		(!(alTruthy(xaBeX64StHasOpP(rw32, 73)))) &&
+		alEqual(xaBeX64StFenceKinds(rw32, nil), []any{1, 0}) &&
+		alEqual(xaBeX64StFenceKinds(nth(0, ai), nil), []any{1, 0}) &&
+		alEqual(xaBeX64StFenceKinds(rw64, nil), []any{2}) &&
+		(xaBeX64StNonfpMemCnt(rw64, true, 0) == 2) &&
+		(xaBeX64StNonfpMemCnt(rw64, nil, 0) == 2) &&
+		(xaBeX64StNonfpMemCnt(rw64P, nil, 0) == 2) &&
+		alTruthy(xaBeX64StHasOpP(leg, 73)) &&
+		(xaBeX64StFenceKinds(leg, nil) == nil) &&
+		(xaOpId("fence") == 186) &&
+		(xaInstSize([]any{186, 0}, 0) == 3) &&
+		(xaInstSizeOpts([]any{186, 2}, 0, true) == 3) &&
+		alEqual(xaEncInstRaw([]any{186, 0}, 0, map[any]any{}, nil), []any{xaPk3(15, 174, 232)}) &&
+		alEqual(xaEncInstRaw([]any{186, 1}, 0, map[any]any{}, nil), []any{xaPk3(15, 174, 248)}) &&
+		alEqual(xaEncInstRaw([]any{186, 2}, 0, map[any]any{}, nil), []any{xaPk3(15, 174, 240)}) &&
+		alEqual(xaGasInst([]any{186, 0}), "  lfence\n") &&
+		alEqual(xaGasInst([]any{186, 1}), "  sfence\n") &&
+		alEqual(xaGasInst([]any{186, 2}), "  mfence\n") &&
+		(xaBeX64ChkOneInst([]any{186, 0}, 0, nil) == nil) &&
+		(xaBeX64ChkOneInst([]any{186, 1}, 0, nil) == nil) &&
+		(xaBeX64ChkOneInst([]any{186, 2}, 0, nil) == nil) &&
+		(!(xaBeX64ChkOneInst([]any{186, 3}, 0, nil) == nil)) &&
+		(!(xaBeX64ChkOneInst([]any{184, 0, 1}, 0, nil) == nil)) &&
+		(!(xaBeX64ChkOneInst([]any{185, 0, 1}, 0, nil) == nil))) {
+		return true
+	} else {
+		panic("x64 selftest: MMIO volatile load/store and op 186 fence regression")
 	}
 }
 

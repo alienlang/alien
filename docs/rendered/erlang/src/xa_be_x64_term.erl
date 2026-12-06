@@ -4132,114 +4132,128 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
                 false -> case ((Op < 0) orelse
-                    (Op > 183) orelse
+                    (Op > 186) orelse
                     (Op =:= 146) orelse
                     (Op =:= 147) orelse
                     (Op =:= 149) orelse
-                    (Op =:= 182)) of
-                    true -> al_cons(("opcode out of range 0..183 at #" ++ al_str(Idx)), Errs);
-                    false -> case ((Op =:= 177) orelse (Op =:= 178)) of
-                        true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
+                    (Op =:= 182) orelse
+                    (Op =:= 184) orelse
+                    (Op =:= 185)) of
+                    true -> al_cons(("opcode out of range 0..186 at #" ++ al_str(Idx)), Errs);
+                    false -> case (Op =:= 186) of
+                        true -> Kind = al_nth(1, Ins),
+                        case (al_pairp(al_cdr(Ins)) andalso
+                            al_null(al_cdr(al_cdr(Ins))) andalso
+                            is_number(Kind) andalso
+                            (not is_float(Kind)) andalso
+                            (Kind >= 0) andalso
+                            (Kind =< 2)) of
                             true -> Errs;
-                            false -> al_cons(("invalid rdgsbase/wrgsbase reg at #" ++ al_str(Idx)), Errs)
+                            false -> al_cons(("invalid fence kind (0..2) at #" ++ al_str(Idx)), Errs)
                         end;
-                        false -> case (Op =:= 0) of
-                            true -> case al_null(al_nth(1, Ins)) of
-                                true -> al_cons(("missing label name at #" ++ al_str(Idx)), Errs);
-                                false -> Errs
+                        false -> case ((Op =:= 177) orelse (Op =:= 178)) of
+                            true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
+                                true -> Errs;
+                                false -> al_cons(("invalid rdgsbase/wrgsbase reg at #" ++ al_str(Idx)), Errs)
                             end;
-                            false -> case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
+                            false -> case (Op =:= 0) of
                                 true -> case al_null(al_nth(1, Ins)) of
-                                    true -> al_cons(("missing jump/call target at #" ++ al_str(Idx)), Errs);
+                                    true -> al_cons(("missing label name at #" ++ al_str(Idx)), Errs);
                                     false -> Errs
                                 end;
-                                false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                                    true -> case (al_truthy(xa_be_x64_chk_cc_p(al_nth(1, Ins))) andalso (not al_null(al_nth(2, Ins)))) of
-                                        true -> Errs;
-                                        false -> al_cons(("invalid jcc operand at #" ++ al_str(Idx)), Errs)
+                                false -> case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
+                                    true -> case al_null(al_nth(1, Ins)) of
+                                        true -> al_cons(("missing jump/call target at #" ++ al_str(Idx)), Errs);
+                                        false -> Errs
                                     end;
-                                    false -> case (Op =:= 4) of
-                                        true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso is_number(al_nth(2, Ins))) of
+                                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                        true -> case (al_truthy(xa_be_x64_chk_cc_p(al_nth(1, Ins))) andalso (not al_null(al_nth(2, Ins)))) of
                                             true -> Errs;
-                                            false -> al_cons(("invalid mov-ri operand at #" ++ al_str(Idx)), Errs)
+                                            false -> al_cons(("invalid jcc operand at #" ++ al_str(Idx)), Errs)
                                         end;
-                                        false -> case ((Op =:= 10) orelse
-                                            (Op =:= 11) orelse
-                                            (Op =:= 12) orelse
-                                            (Op =:= 13) orelse
-                                            (Op =:= 31) orelse
-                                            (Op =:= 32) orelse
-                                            (Op =:= 33)) of
-                                            true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
-                                                is_number(al_nth(2, Ins)) andalso
-                                                al_truthy(xa_be_x64_i32_fits(al_nth(2, Ins)))) of
+                                        false -> case (Op =:= 4) of
+                                            true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso is_number(al_nth(2, Ins))) of
                                                 true -> Errs;
-                                                false -> al_cons(("invalid reg-imm32 operand at #" ++ al_str(Idx)), Errs)
+                                                false -> al_cons(("invalid mov-ri operand at #" ++ al_str(Idx)), Errs)
                                             end;
-                                            false -> case ((Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36) orelse (Op =:= 137) orelse (Op =:= 183)) of
+                                            false -> case ((Op =:= 10) orelse
+                                                (Op =:= 11) orelse
+                                                (Op =:= 12) orelse
+                                                (Op =:= 13) orelse
+                                                (Op =:= 31) orelse
+                                                (Op =:= 32) orelse
+                                                (Op =:= 33)) of
                                                 true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
                                                     is_number(al_nth(2, Ins)) andalso
-                                                    (al_nth(2, Ins) >= 0) andalso
-                                                    (al_nth(2, Ins) =< 63)) of
+                                                    al_truthy(xa_be_x64_i32_fits(al_nth(2, Ins)))) of
                                                     true -> Errs;
-                                                    false -> al_cons(("invalid shift/rot imm operand at #" ++ al_str(Idx)), Errs)
+                                                    false -> al_cons(("invalid reg-imm32 operand at #" ++ al_str(Idx)), Errs)
                                                 end;
-                                                false -> case ((Op =:= 15) orelse (Op =:= 16) orelse (Op =:= 180)) of
-                                                    true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso (not al_null(al_nth(2, Ins)))) of
+                                                false -> case ((Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36) orelse (Op =:= 137) orelse (Op =:= 183)) of
+                                                    true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
+                                                        is_number(al_nth(2, Ins)) andalso
+                                                        (al_nth(2, Ins) >= 0) andalso
+                                                        (al_nth(2, Ins) =< 63)) of
                                                         true -> Errs;
-                                                        false -> al_cons(("invalid rip load operand at #" ++ al_str(Idx)), Errs)
+                                                        false -> al_cons(("invalid shift/rot imm operand at #" ++ al_str(Idx)), Errs)
                                                     end;
-                                                    false -> case (Op =:= 17) of
-                                                        true -> case ((not al_null(al_nth(1, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
+                                                    false -> case ((Op =:= 15) orelse (Op =:= 16) orelse (Op =:= 180)) of
+                                                        true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso (not al_null(al_nth(2, Ins)))) of
                                                             true -> Errs;
-                                                            false -> al_cons(("invalid rip store operand at #" ++ al_str(Idx)), Errs)
+                                                            false -> al_cons(("invalid rip load operand at #" ++ al_str(Idx)), Errs)
                                                         end;
-                                                        false -> case ((Op =:= 18) orelse
-                                                            (Op =:= 19) orelse
-                                                            (Op =:= 57) orelse
-                                                            (Op =:= 58) orelse
-                                                            (Op =:= 59) orelse
-                                                            (Op =:= 60) orelse
-                                                            (Op =:= 61) orelse
-                                                            (Op =:= 62) orelse
-                                                            (Op =:= 63) orelse
-                                                            (Op =:= 64) orelse
-                                                            (Op =:= 65) orelse
-                                                            (Op =:= 66) orelse
-                                                            (Op =:= 67) orelse
-                                                            (Op =:= 138)) of
-                                                            true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
+                                                        false -> case (Op =:= 17) of
+                                                            true -> case ((not al_null(al_nth(1, Ins))) andalso al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
                                                                 true -> Errs;
-                                                                false -> al_cons(("invalid unary/shift reg operand at #" ++ al_str(Idx)), Errs)
+                                                                false -> al_cons(("invalid rip store operand at #" ++ al_str(Idx)), Errs)
                                                             end;
-                                                            false -> case (Op =:= 20) of
-                                                                true -> case (is_number(al_nth(1, Ins)) andalso al_truthy(xa_be_x64_i32_fits(al_nth(1, Ins)))) of
+                                                            false -> case ((Op =:= 18) orelse
+                                                                (Op =:= 19) orelse
+                                                                (Op =:= 57) orelse
+                                                                (Op =:= 58) orelse
+                                                                (Op =:= 59) orelse
+                                                                (Op =:= 60) orelse
+                                                                (Op =:= 61) orelse
+                                                                (Op =:= 62) orelse
+                                                                (Op =:= 63) orelse
+                                                                (Op =:= 64) orelse
+                                                                (Op =:= 65) orelse
+                                                                (Op =:= 66) orelse
+                                                                (Op =:= 67) orelse
+                                                                (Op =:= 138)) of
+                                                                true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
                                                                     true -> Errs;
-                                                                    false -> al_cons(("invalid push-i operand at #" ++ al_str(Idx)), Errs)
+                                                                    false -> al_cons(("invalid unary/shift reg operand at #" ++ al_str(Idx)), Errs)
                                                                 end;
-                                                                false -> case (Op =:= 70) of
-                                                                    true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
-                                                                        is_number(al_nth(2, Ins)) andalso
-                                                                        al_truthy(xa_be_x64_i32_fits(al_nth(2, Ins)))) of
+                                                                false -> case (Op =:= 20) of
+                                                                    true -> case (is_number(al_nth(1, Ins)) andalso al_truthy(xa_be_x64_i32_fits(al_nth(1, Ins)))) of
                                                                         true -> Errs;
-                                                                        false -> al_cons(("invalid mov-rgs operand at #" ++ al_str(Idx)), Errs)
+                                                                        false -> al_cons(("invalid push-i operand at #" ++ al_str(Idx)), Errs)
                                                                     end;
-                                                                    false -> case (Op =:= 71) of
-                                                                        true -> case (is_number(al_nth(1, Ins)) andalso
-                                                                            al_truthy(xa_be_x64_i32_fits(al_nth(1, Ins))) andalso
-                                                                            al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
+                                                                    false -> case (Op =:= 70) of
+                                                                        true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
+                                                                            is_number(al_nth(2, Ins)) andalso
+                                                                            al_truthy(xa_be_x64_i32_fits(al_nth(2, Ins)))) of
                                                                             true -> Errs;
-                                                                            false -> al_cons(("invalid mov-gsr operand at #" ++ al_str(Idx)), Errs)
+                                                                            false -> al_cons(("invalid mov-rgs operand at #" ++ al_str(Idx)), Errs)
                                                                         end;
-                                                                        false -> case (Op =:= 77) of
-                                                                            true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
-                                                                                al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
-                                                                                is_number(al_nth(3, Ins)) andalso
-                                                                                al_truthy(xa_be_x64_i32_fits(al_nth(3, Ins)))) of
+                                                                        false -> case (Op =:= 71) of
+                                                                            true -> case (is_number(al_nth(1, Ins)) andalso
+                                                                                al_truthy(xa_be_x64_i32_fits(al_nth(1, Ins))) andalso
+                                                                                al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
                                                                                 true -> Errs;
-                                                                                false -> al_cons(("invalid imul-rri operand at #" ++ al_str(Idx)), Errs)
+                                                                                false -> al_cons(("invalid mov-gsr operand at #" ++ al_str(Idx)), Errs)
                                                                             end;
-                                                                            false -> xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs)
+                                                                            false -> case (Op =:= 77) of
+                                                                                true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
+                                                                                    al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins))) andalso
+                                                                                    is_number(al_nth(3, Ins)) andalso
+                                                                                    al_truthy(xa_be_x64_i32_fits(al_nth(3, Ins)))) of
+                                                                                    true -> Errs;
+                                                                                    false -> al_cons(("invalid imul-rri operand at #" ++ al_str(Idx)), Errs)
+                                                                                end;
+                                                                                false -> xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs)
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

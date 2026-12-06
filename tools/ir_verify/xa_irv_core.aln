@@ -422,8 +422,9 @@
 (def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
   (equal a b))
 
-;; Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`) into a 3-bit code `0..5`,
-;; or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly).
+;; Encode a known rslots tag (`nil`, `'fx`, `'nfx`, `'uninit`, `t`, `'alloc`, `'clob`) into a 3-bit code `0..6`,
+;; or `-1` for any unknown tag (which routes to the overflow HAMT map losslessly). `'clob` (code 6) marks a frame
+;; spill of a call-clobbered dead register: raw for GC purposes and the top of the join lattice.
 (def- xav-rs-enc (v) -> i64
   (cond
     ((null v) 0)
@@ -432,13 +433,14 @@
     ((eq v 'uninit) 3)
     ((eq v t) 4)
     ((eq v 'alloc) 5)
+    ((eq v 'clob) 6)
     (t -1)))
 
-;; Decode a 3-bit rslots code `0..5` back to its symbolic/boolean tag.
+;; Decode a 3-bit rslots code `0..6` back to its symbolic/boolean tag.
 (def- xav-rs-dec ((c i64))
-  (case c (0 nil) (1 'fx) (2 'nfx) (3 'uninit) (5 'alloc) (else t)))
+  (case c (0 nil) (1 'fx) (2 'nfx) (3 'uninit) (5 'alloc) (6 'clob) (else t)))
 
-;; Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..5`).
+;; Replace 3-bit lane `slot` (`0..18`, bits `0..56`, leaving bits `57..60` always zero) in word `w` with code `c` (`0..6`).
 (def- xav-rs-set-lane ((w i64) (slot i64) (c i64)) -> i64
   (let ((sh (fx* slot 3)))
     (fxor (fxand w (fxxor (fxshl 7 sh) -1)) (fxshl c sh))))
@@ -525,6 +527,7 @@
 ;; Join two 3-bit slot codes `ca`, `cb` using the exact `xav-rslots-merge-val` lattice.
 (def- xav-rs-merge-code ((ca i64) (cb i64)) -> i64
   (cond
+    ((or (fx= ca 6) (fx= cb 6)) 6)
     ((or (fx= ca 4) (fx= cb 4)) 4)
     ((and (fx= ca 5) (fx= cb 5)) 5)
     ((or (fx= ca 5) (fx= cb 5)) 4)
@@ -545,9 +548,11 @@
             (wa1 (if (fx= cm ca) wa (fxor (fxand wa (fxxor (fxshl 7 sh) -1)) (fxshl cm sh)))))
        (xav-rs-merge-word wa1 wb (fxshr diff 3) (fx+ sh 3))))))
 
-;; Join stack-slot taints. An allocation pointer survives only when both paths agree.
+;; Join stack-slot taints. A call-clobbered dead spill (`'clob`) dominates; an allocation pointer survives only when
+;; both paths agree.
 (def xav-rslots-merge-val (va vb)
   (cond
+    ((or (eq va 'clob) (eq vb 'clob)) 'clob)
     ((or (eq va t) (eq vb t)) t)
     ((and (eq va 'alloc) (eq vb 'alloc)) 'alloc)
     ((or (eq va 'alloc) (eq vb 'alloc)) t)
@@ -627,13 +632,13 @@
          ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a) (eq nov ova)) a)
          (t (cons nw0 (cons nw1 nov))))))))
 
-;; True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5`) below `hi` or `'uninit` (`3`) below `lo`.
+;; True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`4/5/6`) below `hi` or `'uninit` (`3`) below `lo`.
 (def xav-rs-word-bad-p ((w i64) (slot i64) (rem i64) (lo i64) (hi i64)) -> bool
   (cond
     ((or (fx= w 0) (fx<= rem 0) (fx>= slot hi)) nil)
     (t
      (let ((c (fxand w 7)))
-       (if (or (fx= c 4) (fx= c 5) (and (fx= c 3) (fx< slot lo)))
+       (if (or (fx>= c 4) (and (fx= c 3) (fx< slot lo)))
          t
          (xav-rs-word-bad-p (fxshr w 3) (fx+ slot 1) (fx- rem 1) lo hi))))))
 
@@ -1011,17 +1016,17 @@
 ;;; Section 3: Analysis 1 -- x86-64 IR Opcode Structural & Encoding Bounds Check
 ;;; ============================================================================
 
-;; Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+;; Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15 (an exact fixnum, never an f64).
 (def xav-reg-ok-p (x) -> bool
-  (and (numberp x) (>= x 0) (<= x 15)))
+  (and (fixnump x) (fx>= x 0) (fx<= x 15)))
 
-;; Check that a displacement or immediate fits in a signed 32-bit integer.
+;; Check that a displacement or immediate is an exact integer (never an f64) fitting in a signed 32-bit integer.
 (def xav-i32-ok-p (x) -> bool
-  (and (numberp x) (>= x -2147483648) (<= x 2147483647)))
+  (and (fixnump x) (fx>= x -2147483648) (fx<= x 2147483647)))
 
-;; Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+;; Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 (def xav-i64-ok-p (x) -> bool
-  (and (numberp x) (>= x -9223372036854775808) (<= x 18446744073709551615)))
+  (and (numberp x) (not (f64p x)) (>= x -9223372036854775808) (<= x 18446744073709551615)))
 
 ;; Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 (def xav-lbl-operand-ok-p (x) -> bool
@@ -1293,10 +1298,13 @@
     (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
         (and (fx= op 9) (pairp (cdr ins)) (xav-trap-label-p (xav-i1 ins))))))
 
-;; True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds (jump-table dispatch or staged-array call).
+;; True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
+;; address (`lea-rip` of an `xjtbl_*` label, whose loads are bounded), a staged-array call, or a multi-value count store.
 (def- xav-inst-needs-ubnd-p ((ins list) (op i64)) -> bool
   (cond
     ((fx= op 60) t)
+    ((fx= op 15) (let ((l (xav-i2 ins))) (and (stringp l) (xav-str-contains-p l "xjtbl_"))))
+    ((fx= op 71) (equal (xav-i1 ins) 216))
     ((and (or (fx= op 5) (fx= op 6)) (pairp (cdr ins)) (pairp (cdr (cdr ins))))
      (let ((tgt (xav-i2 ins)))
        (and (stringp tgt) (or (equal tgt "rt_call_clo") (xav-rt-variadic-name-p tgt)))))

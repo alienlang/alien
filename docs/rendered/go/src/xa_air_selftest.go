@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1333,6 +1333,7 @@ func xaAirVComputeHeapPtrs(blocks any, edgesM any) any {
 // Lists low-level store/atomic opcodes that bypass the GC write barrier and require a young base for val stores.
 func xaAirVWbOpP(opstr any) any {
 	return (alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.storex") ||
 		alEqual(opstr, "l.store.rel") ||
 		alEqual(opstr, "l.store.sc") ||
@@ -1346,6 +1347,7 @@ func xaAirVWbValOps(opstr any, args any) any {
 	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 	rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
 	if (alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.store.rel") ||
 		alEqual(opstr, "l.store.sc") ||
 		alEqual(opstr, "l.xchg")) {
@@ -3014,6 +3016,7 @@ func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtb
 				e1,
 			)
 		} else if (alEqual(opstr, "l.store") ||
+			alEqual(opstr, "l.store.vol") ||
 			alEqual(opstr, "l.store.rel") ||
 			alEqual(opstr, "l.store.sc") ||
 			alEqual(opstr, "l.store.wb")) {
@@ -4827,6 +4830,39 @@ func xaAirM4aOwStage(e6 any) any {
 	return e8
 }
 
+// Covers device fence syntax, op-specific ordering and the volatile-store write barrier invariant.
+func xaAirM4aMmioStage(errs any) any {
+	prefix := "(air-module mmio (func f ((dst val) (v val) (p ptr) (n i64)) -> ()\n                   (attrs (effects write sync)) (block entry ((dst val) (v val) (p ptr) (n i64)) "
+	suffix := " (ret))))"
+	good := []any{
+		[]any{
+			"volatile-store-and-fence",
+			alCat(prefix, "(l.store.vol i64 p (i 0) n) (l.fence (ord io-rel)) (l.fence io-seq)", suffix),
+		},
+	}
+	bad := []any{
+		[]any{"volatile-val-store-needs-wb", alCat(prefix, "(l.store.vol val dst (i 8) v)", suffix)},
+		[]any{
+			"io-order-is-not-atomic-order",
+			alCat(prefix, "(l.store.rel i64 p (i 0) n (ord io-rel))", suffix),
+		},
+		[]any{"fence-has-no-result", alCat(prefix, "(= (u i64) (l.fence) (ord io-acq))", suffix)},
+		[]any{"mixed-fence-orders", alCat(prefix, "(l.fence io-acq (ord io-seq))", suffix)},
+		[]any{"fence-does-not-ignore-operand", alCat(prefix, "(l.fence (i 42) (ord io-seq))", suffix)},
+		[]any{"fence-must-name-order", alCat(prefix, "(l.fence n)", suffix)},
+		[]any{
+			"volatile-store-has-no-order",
+			alCat(prefix, "(l.store.vol i64 p (i 0) n (ord sc))", suffix),
+		},
+		[]any{
+			"io-order-cannot-hide",
+			alCat(prefix, "(l.store.vol i64 p (i 0) n (ord sc) (attr ordering io-rel))", suffix),
+		},
+		[]any{"term-has-no-order", alCat(prefix, "(ret (ord io-seq)))))")},
+	}
+	return xaAirM4aCheckRejectAll(bad, nil, xaAirM4aCheckPassAll(good, nil, errs))
+}
+
 // End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 func xaAirM4aSelftest() any {
 	e0 := xaAirM4aCheckTcSlots(
@@ -4851,10 +4887,11 @@ func xaAirM4aSelftest() any {
 		nil,
 	)
 	e8 := xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))))
-	if (e8 == nil) {
+	e9 := xaAirM4aMmioStage(e8)
+	if (e9 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
-		return []any{nil, "xa-air-m4a-selftest", reverse(e8)}
+		return []any{nil, "xa-air-m4a-selftest", reverse(e9)}
 	}
 }
 

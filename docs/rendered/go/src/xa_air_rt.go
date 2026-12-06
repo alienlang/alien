@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1853,15 +1853,82 @@ func xaAirRtSPutW(w any, off any, mode any, ptr any, len_2 any, idx any, val any
 	}
 }
 
-// Emits a verified non-GC typed Alien-S leaf call as `call.rt` with `(nogc t)` and effects `99` (read|write|trap|div).
-func xaAirRtSCallLeaf(fnm any, vals any, st any) any {
+// Checks both the mapping base and the byte offset for natural alignment, then bounds.
+// Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+func xaAirRtSMmioChecked(w any, len_2 any, base any, idx any, val any, st any) any {
+	mask := func() any {
+		if (w == 4) {
+			return 3
+		} else if (w == 8) {
+			return 7
+		} else {
+			panic("xa-air-rt: invalid MMIO width")
+		}
+	}()
+	nativeP := func() any { if alTruthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st)))) { return func() any { panic("Alien-S: MMIO is not supported on wasm32") }() }; return true }()
+	bits := xaAirRtEmit1("mo_", "i64", "l.or", []any{base, idx}, st)
+	low := xaAirRtEmit1(
+		"ma_",
+		"i64",
+		"l.and",
+		[]any{alHead(alHead(bits)), []any{alSym("imm-i"), mask}},
+		alTail(bits),
+	)
+	checks := alCons([]any{"l.ne", alHead(alHead(low)), []any{alSym("imm-i"), 0}}, xaAirRtSIdxSpecs("both", len_2, idx, w))
+	checks_2 := func() any { if (alTruthy(val) && (w == 4)) { return xaAppendFast(checks, []any{[]any{"l.ugt", val, []any{alSym("imm-i"), 4294967295}}}) }; return checks }()
+	return xaAirRtSGuarded(checks_2, alTail(low))
+}
+
+// Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
+func xaAirRtSMmioLoad(w any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	st1 := xaAirRtSMmioChecked(w, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, nil, st)
+	ty := xaAirRtSWidthTy(w)
+	ld := xaAirRtEmit1("mv_", ty, "l.load.vol", []any{[]any{alSym("imm-type"), ty}, ptr, idx}, st1)
+	if (w == 8) {
+		return ld
+	} else {
+		return xaAirRtEmit1(
+			"cv_",
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(ld))},
+			alTail(ld),
+		)
+	}
+}
+
+// Issues a single volatile register write (never a read/modify/write) after validation.
+func xaAirRtSMmioPut(w any, vals any, st any) any {
+	ptr := alHead(nth(0, vals))
+	idx := alHead(nth(3, vals))
+	val := alHead(nth(4, vals))
+	st1 := xaAirRtSMmioChecked(w, alHead(nth(1, vals)), alHead(nth(2, vals)), idx, val, st)
+	ty := xaAirRtSWidthTy(w)
+	v := func() any {
+		if (w == 8) {
+			return alCons(val, st1)
+		} else {
+			tr := xaAirRtEmit1("cv_", ty, "l.trunc", []any{[]any{alSym("imm-type"), ty}, val}, st1)
+			return alCons(alHead(alHead(tr)), alTail(tr))
+		}
+	}()
+	return xaAirRtEmit0("l.store.vol", []any{[]any{alSym("imm-type"), ty}, ptr, idx, alHead(v)}, alTail(v))
+}
+
+// Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
+func xaAirRtSCallLeaf(callee any, vals any, st any) any {
 	ops := xaAirRtCollectOps(vals, nil)
 	return xaAirRtEmit1Attrs(
 		"sl_",
 		"i64",
 		"call.rt",
-		alCons([]any{alSym("imm-sym"), fnm}, ops),
-		[]any{[]any{"nogc", true}, []any{"eff", 99}},
+		alCons([]any{alSym("imm-sym"), alHead(callee)}, ops),
+		[]any{
+			[]any{"nogc", true},
+			[]any{"eff", func() any { if alTruthy(alTail(callee)) { return 227 }; return 99 }()},
+		},
 		st,
 	)
 }
@@ -1933,6 +2000,8 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 			alHead(nth(2, vals)),
 			st,
 		)
+	} else if alEqual(kind, alSym("s-mmio-load")) {
+		return xaAirRtSMmioLoad(extra, vals, st)
 	} else if alEqual(kind, alSym("s-call-leaf")) {
 		return xaAirRtSCallLeaf(extra, vals, st)
 	} else if alEqual(kind, alSym("load")) {
@@ -2182,6 +2251,8 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 			alHead(nth(3, vals)),
 			st,
 		)
+	} else if alEqual(kind, alSym("s-mmio-put")) {
+		return xaAirRtSMmioPut(extra, vals, st)
 	} else if alEqual(kind, alSym("store")) {
 		return xaAirRtEmit0(
 			"l.store",
@@ -3245,10 +3316,12 @@ func xaAirRtStepExprMem(hd any, form any, kstk any, st any) any {
 			kstk,
 			st,
 		)
-	} else if alEqual(hd, "xa-s-call-leaf") {
+	} else if alEqual(hd, "xa-s-mmio-load") {
+		return xaAirRtEvalArgs(alSym("s-mmio-load"), nth(1, form), alTail(alTail(form)), nil, kstk, st)
+	} else if (alEqual(hd, "xa-s-call-leaf") || alEqual(hd, "xa-s-call-leaf-sync")) {
 		return xaAirRtEvalArgs(
 			alSym("s-call-leaf"),
-			xaAirRtLblStr(nth(1, form)),
+			alCons(xaAirRtLblStr(nth(1, form)), alEqual(hd, "xa-s-call-leaf-sync")),
 			alTail(alTail(form)),
 			nil,
 			kstk,
@@ -3764,6 +3837,8 @@ func xaAirRtStepStmtCtl(hd any, form any, kstk any, st any) any {
 			kstk,
 			st,
 		)
+	} else if alEqual(hd, "xa-s-mmio-put") {
+		return xaAirRtEvalArgs(alSym("s-mmio-put"), nth(1, form), alTail(alTail(form)), true, kstk, st)
 	} else {
 		return xaAirRtStepStmtMem(hd, form, kstk, st)
 	}

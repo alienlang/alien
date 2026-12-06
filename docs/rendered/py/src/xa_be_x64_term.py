@@ -3274,12 +3274,25 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 183) or
+            (op > 186) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
-            al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..183 at #" + str(idx)), errs)
+            al_num_eq(op, 182) or
+            al_num_eq(op, 184) or
+            al_num_eq(op, 185)):
+            return cons(("opcode out of range 0..186 at #" + str(idx)), errs)
+        elif al_num_eq(op, 186):
+            kind = nth(1, ins)
+            if (pairp(tail(ins)) and
+                (tail(tail(ins)) is None) and
+                numberp(kind) and
+                (not f64p(kind)) and
+                (kind >= 0) and
+                (kind <= 2)):
+                return errs
+            else:
+                return cons(("invalid fence kind (0..2) at #" + str(idx)), errs)
         elif (al_num_eq(op, 177) or al_num_eq(op, 178)):
             if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))):
                 return errs

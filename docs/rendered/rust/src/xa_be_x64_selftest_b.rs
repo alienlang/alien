@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1827,6 +1827,93 @@ pub fn xa_be_x64_nhr_harden_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: no-heap-regs hardening regression");
+    }
+}
+
+/// Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
+pub fn xa_be_x64_mmio_selftest_src() -> Val {
+    "(air-module mmio_be_st\n     (func mmio_rw32 ((p ptr) (v i32)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v i32))\n         (l.store.vol (type i32) p (i 4) v)\n         (l.fence io-rel)\n         (= (r32 i32) (l.load.vol (type i32) p (i 0)))\n         (= (r64 i64) (l.zext (type i64) r32))\n         (l.fence (ord io-acq))\n         (ret r64)))\n     (func mmio_rw64 ((p ptr) (v0 i64) (v1 i64)) -> (i64)\n       (attrs (effects read write sync) (caps))\n       (block entry ((p ptr) (v0 i64) (v1 i64))\n         (l.store.vol (type i64) p (i 0) v0)\n         (l.store.vol (type i64) p (i 8) v1)\n         (l.fence (attr ordering \"io-seq\"))\n         (= (d0 i64) (l.load.vol (type i64) p (i 0)))\n         (= (d1 i64) (l.load.vol (type i64) p (i 0)))\n         (ret d1)))\n     (func mmio_pair64 ((p ptr)) -> (i64)\n       (attrs (effects read sync) (caps))\n       (block entry ((p ptr))\n         (= (a i64) (l.load.vol (type i64) p (i 0)))\n         (= (b i64) (l.load.vol (type i64) p (i 8)))\n         (= (s i64) (l.add a b))\n         (ret s)))\n     (func fence_legacy ((p ptr)) -> (i64)\n       (attrs (effects write sync) (caps))\n       (block entry ((p ptr))\n         (l.fence (ord sc))\n         (l.fence (ord acq))\n         (l.fence (ord rel))\n         (ret (i 0)))))"
+}
+
+/// Count non-rbp x86-64 loads (`op 2`) or stores (`op 3`/`142`) in an IR list for MMIO preservation checks.
+// local
+fn xa_be_x64_st_nonfp_mem_cnt(ir: Val, store_p: Val, n: Val) -> Val {
+    if ir.is_none() {
+        n
+    } else {
+        let ins = head(ir);
+        let op = head(ins);
+        let hit = if al_truthy(&(store_p)) {
+            (((op == 3) || (op == 142)) && (!(nth(1, ins) == 5)))
+        } else {
+            ((op == 2) && (!(nth(2, ins) == 5)))
+        };
+        xa_be_x64_st_nonfp_mem_cnt(tail(ir), store_p, (if al_truthy(&(hit)) { al_wrap((n + 1)) } else { n }))
+    }
+}
+
+/// Collect opcode-186 fence kinds in order from an x86-64 IR list.
+// local
+fn xa_be_x64_st_fence_kinds(ir: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        reverse(acc)
+    } else if (pairp(head(ir)) && (head(head(ir)) == 186)) {
+        xa_be_x64_st_fence_kinds(tail(ir), cons(nth(1, head(ir)), acc))
+    } else {
+        xa_be_x64_st_fence_kinds(tail(ir), acc)
+    }
+}
+
+/// Verify x86-64 lowering, peephole preservation, encoding, and sanity checks for volatile MMIO ops and op 186 fences.
+pub fn xa_be_x64_mmio_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_mmio_selftest_src());
+    let full = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod(tail(pr), HashMap::new(), xa_cmod_new(), None)
+    } else {
+        xa_air_err("mmio parse")
+    };
+    let fast = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod(tail(pr), HashMap::new(), xa_cmod_new(), true)
+    } else {
+        xa_air_err("mmio parse")
+    };
+    let fi = (if al_truthy(&(xa_air_err_p(full))) { None } else { nth(0, tail(full)) });
+    let ai = (if al_truthy(&(xa_air_err_p(fast))) { None } else { nth(0, tail(fast)) });
+    let rw32 = (if fi.is_none() { None } else { nth(0, fi) });
+    let rw64 = (if fi.is_none() { None } else { nth(1, fi) });
+    let rw64_p = (if rw64.is_none() { None } else { xa_peephole_o2(rw64) });
+    let leg = (if fi.is_none() { None } else { nth(3, fi) });
+    if ((!al_truthy(&(xa_air_err_p(full)))) &&
+        (!al_truthy(&(xa_air_err_p(fast)))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(rw32, 136))) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(rw32, 135))) &&
+        (!(al_truthy(&(xa_be_x64_st_has_op_p(rw32, 73))))) &&
+        (xa_be_x64_st_fence_kinds(rw32, None) == vec![1, 0]) &&
+        (xa_be_x64_st_fence_kinds(nth(0, ai), None) == vec![1, 0]) &&
+        (xa_be_x64_st_fence_kinds(rw64, None) == vec![2]) &&
+        (xa_be_x64_st_nonfp_mem_cnt(rw64, true, 0) == 2) &&
+        (xa_be_x64_st_nonfp_mem_cnt(rw64, None, 0) == 2) &&
+        (xa_be_x64_st_nonfp_mem_cnt(rw64_p, None, 0) == 2) &&
+        al_truthy(&(xa_be_x64_st_has_op_p(leg, 73))) &&
+        (xa_be_x64_st_fence_kinds(leg, None)).is_none() &&
+        (xa_op_id("fence") == 186) &&
+        (xa_inst_size(vec![186, 0], 0) == 3) &&
+        (xa_inst_size_opts(vec![186, 2], 0, true) == 3) &&
+        (xa_enc_inst_raw(vec![186, 0], 0, HashMap::new(), None) == vec![xa_pk3(15, 174, 232)]) &&
+        (xa_enc_inst_raw(vec![186, 1], 0, HashMap::new(), None) == vec![xa_pk3(15, 174, 248)]) &&
+        (xa_enc_inst_raw(vec![186, 2], 0, HashMap::new(), None) == vec![xa_pk3(15, 174, 240)]) &&
+        (xa_gas_inst(vec![186, 0]) == "  lfence\n") &&
+        (xa_gas_inst(vec![186, 1]) == "  sfence\n") &&
+        (xa_gas_inst(vec![186, 2]) == "  mfence\n") &&
+        (xa_be_x64_chk_one_inst(vec![186, 0], 0, None)).is_none() &&
+        (xa_be_x64_chk_one_inst(vec![186, 1], 0, None)).is_none() &&
+        (xa_be_x64_chk_one_inst(vec![186, 2], 0, None)).is_none() &&
+        (!(xa_be_x64_chk_one_inst(vec![186, 3], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![185, 0, 1], 0, None)).is_none())) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: MMIO volatile load/store and op 186 fence regression");
     }
 }
 
