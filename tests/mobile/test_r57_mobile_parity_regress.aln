@@ -14,7 +14,15 @@
 ;;;        of vn_parse_style's ranges, or a LAZY_LIST/SCROLL_VIEW jump with a negative target or a sequence
 ;;;        outside u32. The pure Alien engine checked none of these, so such views mounted (or a too-wide size
 ;;;        failed in the flex solver with AM_ERR_OVERFLOW) where the C core rejects them at construction.
-;;; The expected codes were measured on the C core (am_turn_view_and_pipeline under AM_PROFILE_UI_V1).
+;;; R57-4: decode-ambp-profile, the Alien mirror of am_ambp_next_op_profile, accepted REMOVE/MOVE/INSERT_CHILD with
+;;;        one node twice, a zero id or an index >= AM_MAX_CHILDREN, zero node ids on the other node ops, and
+;;;        LIST_WINDOW ops whose total, item height, window, content height, origin, restore offset or scroll
+;;;        generation C rejects; it returned OVERFLOW for a bad SET_FRAME and FRAME_LIMIT for more than 65,536
+;;;        ops, and read ops before rejecting a count the buffer cannot hold (C: INVALID for all of these);
+;;;        decode-ammr likewise returned MEASURE_LIMIT and OVERFLOW where am_ammr_parse_header and
+;;;        measures_validate return INVALID.
+;;; The expected codes were measured on the C core (am_turn_view_and_pipeline under AM_PROFILE_UI_V1, and
+;;; am_ambp_parse_header plus am_ambp_next_op_profile for the AMBP vectors).
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
 (import exp.mobile.app :as app)
@@ -236,11 +244,64 @@
 (def- zero-binds ((n i64) (acc (list ui/EventBind))) -> (list ui/EventBind)
   (if (<= n 0) acc (zero-binds (- n 1) (cons (ui/make-eventbind (p/AM-EV-LONG-PRESS) 0) acc))))
 
+;; Value of one hex digit.
+(def- hexval ((c i64)) -> i64 (if (<= c 57) (- c 48) (- c 87)))
+
+;; Bytes of an even-length lowercase hex string.
+(def- unhex ((h str)) -> str (unhex-loop h 0 nil))
+
+;; Accumulates unhex bytes from offset i.
+(def- unhex-loop ((h str) (i i64) (acc (list str))) -> str
+  (if (>= i (len h)) (bytes-concat (reverse acc))
+    (unhex-loop h (+ i 2) (cons (bytes-byte (+ (* 16 (hexval (byte h i))) (hexval (byte h (+ i 1))))) acc))))
+
+;; Status of decode-ambp-profile under LEGACY_V1 on hex AMBP bytes (0 when it decodes).
+(def- dec-rc ((h str)) -> i64
+  (match (cod/decode-ambp-profile (p/AM-PROFILE-LEGACY-V1) (unhex h)) ((res/Ok _) 0) ((res/Err e) e)))
+
+;; R57-4: AMBP decode statuses equal am_ambp_parse_header + am_ambp_next_op_profile on the same bytes.
+(def- decode-checks () -> i64
+  (let ((inv (p/AM-ERR-INVALID)) (hd "414d4250010000000100000001000000") (lw "0d0500000009000000"))
+    (progn
+      (check (dec-rc (cat hd "01000000040500000005000000")) inv "REMOVE_CHILD of a node from itself")
+      (check (dec-rc (cat hd "0100000006010000000200000000000100")) inv "MOVE_CHILD index 65536")
+      (check (dec-rc (cat hd "01000000060100000002000000ffff0000")) 0 "MOVE_CHILD index 65535")
+      (check (dec-rc (cat hd "0100000007010000000000000000000000")) inv "INSERT_CHILD of node 0")
+      (check (dec-rc (cat hd "010000000500000000")) inv "DESTROY node 0")
+      (check (dec-rc (cat hd "010000000800000000010005000000")) inv "SET_PROP_I32 on node 0")
+      (check (dec-rc (cat hd "01000000090000000064000100ff")) (p/AM-ERR-UTF8) "a bad UTF-8 string precedes node 0")
+      (check (dec-rc (cat hd "010000000c010000000000000000000000000000200a000000")) inv "SET_FRAME width 2^29 (not OVERFLOW)")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c00000000000090010000000000009c010000000000000300000007000000"))
+             0 "a valid LIST_WINDOW")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000419c00000000000090010000000000009c010000000000000300000007000000"))
+             inv "LIST_WINDOW content height other than total * item height")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c0000000000009001000000000000419c0000000000000300000007000000"))
+             inv "LIST_WINDOW restore offset past the content height")
+      (check (dec-rc (cat hd "01000000" lw "0f0000000a00000014000000280000005802000000000000900100000000000000000000000000000300000007000000"))
+             inv "LIST_WINDOW end past total")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a0000001400000028000000409c00000000000090010000000000009c0100000000000000ffffff07000000"))
+             inv "LIST_WINDOW scroll generation at AM_ROLLOVER_LIMIT")
+      (check (dec-rc (cat hd "01000000" lw "e80300000a000000140000000f000000983a000000000000960000000000000000000000000000000300000007000000"))
+             inv "LIST_WINDOW item height 15")
+      (check (dec-rc (cat hd "010000000d0000000009000000e80300000a0000001400000028000000409c00000000000090010000000000009c010000000000000300000007000000"))
+             inv "LIST_WINDOW on node 0")
+      (check (dec-rc (cat hd "01000100")) inv "65,537 ops (not FRAME_LIMIT)")
+      (check (dec-rc (cat hd "09000000090100000064000100ff")) inv "an op count the buffer cannot hold precedes a bad op")
+      (check (ammr-rc "01020000") inv "an AMMR batch of 513 (not MEASURE_LIMIT)")
+      (check (ammr-rc "0100000001000000ffffffff00000000") inv "an AMMR width of -1 (not OVERFLOW)")
+      (check (ammr-rc "010000000100000040010000a0000000") 0 "a valid AMMR answer")
+      0)))
+
+;; Status of decode-ammr on an AMMR header (round 0, token 0, env gen 1) followed by the hex count and records.
+(def- ammr-rc ((tail str)) -> i64
+  (match (cod/decode-ammr (unhex (cat "414d4d52010000000000000000000000" "01000000" tail))) ((res/Ok _) 0) ((res/Err e) e)))
+
 ;; Entry point.
 (def main () -> i64 !io
   (progn
     (depth-checks)
     (order-checks)
     (shape-checks)
-    (print "[PASS] R57 layout depth cap, lay_build_roots entry/OOM order and am_rt_mk_vnode shape rules ALL_TESTS_PASSED")
+    (decode-checks)
+    (print "[PASS] R57 layout depth cap, lay_build_roots order, am_rt_mk_vnode shape and AMBP reader parity ALL_TESTS_PASSED")
     0))
