@@ -2,6 +2,7 @@
   "schema_version": 1,
   "meta": {
     "source": "bench/web/README.md",
+    "commit": "944d1f30",
     "platform": "Linux x86-64",
     "workers": 4,
     "runs": 5,
@@ -19,28 +20,22 @@
       "checksum": "9d384daea609491a",
       "results": {
         "alien": {
-          "rate_per_sec": 501739,
-          "p50_us": 106.2,
-          "p99_us": 305.3,
-          "vmhwm_kib": 4980
+          "rate_per_sec": 474594,
+          "p50_us": 99.5,
+          "p99_us": 333.5,
+          "vmhwm_mb": 4.86
         },
         "c": {
-          "rate_per_sec": 536903,
-          "p50_us": 85.1,
-          "p99_us": 281.8,
-          "vmhwm_kib": 2752
+          "rate_per_sec": 562457,
+          "p50_us": 78.8,
+          "p99_us": 305.6,
+          "vmhwm_mb": 2.74
         },
         "go": {
-          "rate_per_sec": 219928,
-          "p50_us": 221.6,
-          "p99_us": 1123.8,
-          "vmhwm_kib": 22592
+          "rate_per_sec": 215173
         },
         "node": {
-          "rate_per_sec": 158705,
-          "p50_us": 295.2,
-          "p99_us": 1128.5,
-          "vmhwm_kib": 411748
+          "rate_per_sec": 129528
         }
       }
     },
@@ -50,28 +45,21 @@
       "checksum": "5b902f80",
       "results": {
         "alien": {
-          "rate_per_sec": 603642,
-          "p50_us": 45.9,
-          "p99_us": 125.7,
-          "vmhwm_kib": 3648
+          "rate_per_sec": 574845,
+          "p50_us": 45.0,
+          "p99_us": 121.5,
+          "vmhwm_mb": 3.44
         },
         "c": {
-          "rate_per_sec": 596785,
-          "p50_us": 41.2,
-          "p99_us": 117.6,
-          "vmhwm_kib": 2572
+          "rate_per_sec": 552367,
+          "p50_us": 44.3,
+          "p99_us": 122.5
         },
         "go": {
-          "rate_per_sec": 526033,
-          "p50_us": 54.5,
-          "p99_us": 137.0,
-          "vmhwm_kib": 13768
+          "rate_per_sec": 489425
         },
         "node": {
-          "rate_per_sec": 321170,
-          "p50_us": 72.3,
-          "p99_us": 287.4,
-          "vmhwm_kib": 362456
+          "rate_per_sec": 253270
         }
       }
     },
@@ -82,34 +70,26 @@
       "go_checksum": "3f4ec3b52cc7f440",
       "results": {
         "alien": {
-          "rate_per_sec": 53778,
-          "p50_us": 464.3,
-          "p99_us": 965.6,
-          "vmhwm_kib": 3596
+          "rate_per_sec": 86447,
+          "p50_us": 257.0,
+          "p99_us": 536.5,
+          "vmhwm_mb": 3.75
         },
         "alien_n64": {
-          "rate_per_sec": 87102,
-          "p50_us": 243.2,
-          "p99_us": 511.5,
-          "vmhwm_kib": 4964
+          "rate_per_sec": 110372,
+          "p50_us": 230.1,
+          "p99_us": 424.9,
+          "vmhwm_mb": 5.26
         },
         "c": {
-          "rate_per_sec": 83615,
-          "p50_us": 230.3,
-          "p99_us": 632.3,
-          "vmhwm_kib": 2704
+          "rate_per_sec": 89961,
+          "p99_us": 791.3
         },
         "go": {
-          "rate_per_sec": 6664,
-          "p50_us": 3974.5,
-          "p99_us": 13607.1,
-          "vmhwm_kib": 21888
+          "rate_per_sec": 6127
         },
         "node": {
-          "rate_per_sec": 19998,
-          "p50_us": 1191.2,
-          "p99_us": 3631.1,
-          "vmhwm_kib": 405192
+          "rate_per_sec": 15047
         }
       }
     },
@@ -119,28 +99,19 @@
       "checksum": "23199743cb0209d8",
       "results": {
         "alien": {
-          "rate_per_sec": 561562,
-          "p50_us": 99.4,
-          "p99_us": 295.7,
-          "vmhwm_kib": 6356
+          "rate_per_sec": 498802,
+          "p50_us": 101.5,
+          "p99_us": 299.4,
+          "vmhwm_mb": 6.31
         },
         "c": {
-          "rate_per_sec": 650270,
-          "p50_us": 71.5,
-          "p99_us": 232.5,
-          "vmhwm_kib": 2796
+          "rate_per_sec": 562751
         },
         "go": {
-          "rate_per_sec": 260201,
-          "p50_us": 189.6,
-          "p99_us": 918.5,
-          "vmhwm_kib": 23264
+          "rate_per_sec": 223040
         },
         "node": {
-          "rate_per_sec": 150763,
-          "p50_us": 311.9,
-          "p99_us": 1170.4,
-          "vmhwm_kib": 406888
+          "rate_per_sec": 126503
         }
       }
     }
