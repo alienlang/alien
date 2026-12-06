@@ -272,11 +272,33 @@
 (def- dpt-supported ((phase str)) -> bool
   (not (null (member phase (list "1" "6" "7" "8" "9" "17" "18" "19" "21")))))
 
+;; Standalone self-check when invoked with zero arguments (e.g. multi-target CI directory discovery): verify the
+;; portable phase registry and fixture source builders everywhere, and skip native Darwin execution on non-Darwin hosts.
+(def- dpt-standalone () -> i64 (!io !fs-ro !exec)
+  (let* ((reg-ok (and (dpt-supported "1") (dpt-supported "6") (dpt-supported "7") (dpt-supported "8")
+                      (dpt-supported "9") (dpt-supported "17") (dpt-supported "18") (dpt-supported "19")
+                      (dpt-supported "21") (not (dpt-supported "0")) (not (dpt-supported "2"))))
+         (src-ok (and (fx> (len (dpt-runtime-src)) 0) (fx> (len (dpt-collections-src)) 0)
+                      (fx> (len (dpt-opt-src)) 0) (fx> (len (dpt-typed-src)) 0)
+                      (fx> (len (dpt-stdlib-src)) 0) (fx> (len (dpt-generics-src)) 0)
+                      (fx> (len (dpt-numeric-src)) 0) (fx> (len (dpt-macro-src)) 0)
+                      (fx> (len (dpt-actor-src)) 0)))
+         (c1 (dpt-check "Darwin portable subset registry and fixture builders" (and reg-ok src-ok) "registry or builder empty"))
+         (uname (sh/which "uname"))
+         (host (if uname (dpt-run (list uname "-sm")) (vec 127 "" "uname not found"))))
+    (cond
+      ((not (fx= c1 0)) 1)
+      ((not (fx= (at host 0) 0)) (dpt-check "host preflight" nil (dpt-diag host)))
+      ((equal (s/trim (at host 1)) "Darwin arm64")
+       (progn (print "[PASS] Darwin arm64 host detected (run phase subsets via alien-test)") 0))
+      (t (progn (print "[SKIP] Darwin portable subsets: native Darwin arm64 host required") 0)))))
+
 ;; Validate the invocation and host, then report the subset result separately from full Linux phase coverage.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((raw (cdr (sys-argv)))
          (args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw)))
     (cond
+      ((null args) (dpt-standalone))
       ((not (fx= (len args) 5))
        (progn (print-err "Usage: darwin_portable_test.aln PHASE WORK_DIRECTORY COMPILER EVAL CLI") 1))
       ((not (dpt-supported (car args)))
