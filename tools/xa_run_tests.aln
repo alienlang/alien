@@ -2014,7 +2014,8 @@
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
-    (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)))
+    (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
+    (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
