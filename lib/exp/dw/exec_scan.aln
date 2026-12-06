@@ -110,41 +110,68 @@
       ((s/DwValI32 x) (f64 x))
       (_ nil)))
 
-  ;; Evaluate binary arithmetic op on two non-NULL DwVals (BinDivChecked traps on zero).
+  ;; Wraps an exact integer result, failing closed outside the fixnum-backed DwValI64 domain instead of letting the
+  ;; 61-bit fx operators wrap (2^60 would silently become -2^60).
+  (def- i64-result ((v int)) -> (res/Result s/DwVal s/DwErr)
+    (if (fixnump v) (res/Ok (s/DwValI64 v)) (res/Err (s/DwErrOverflow "integer arithmetic overflow"))))
+
+  ;; Exact integer arithmetic on two fixnum-domain operands (I32 operands widen to I64).
+  (def- eval-bin-int ((op p/DwBinOp) (x i64) (y i64)) -> (res/Result s/DwVal s/DwErr)
+    (match op
+      (p/BinAdd (i64-result (+ x y)))
+      (p/BinSub (i64-result (- x y)))
+      (p/BinMul (i64-result (* x y)))
+      (p/BinDivSafe
+        (cond
+          ((fx= y 0) (res/Ok (s/DwValNull)))
+          ((fx= y -1) (i64-result (- 0 x)))
+          (t (res/Ok (s/DwValI64 (fx/ x y))))))
+      (p/BinDivChecked
+        (cond
+          ((fx= y 0) (res/Err (s/DwErrOverflow "division by zero")))
+          ((fx= y -1) (i64-result (- 0 x)))
+          (t (res/Ok (s/DwValI64 (fx/ x y))))))))
+
+  ;; Dec64 operand x rescaled exactly from scale from to scale to, or nil when it leaves the symmetric domain.
+  (def- dec-rescale ((x i64) (from i64) (to i64)) -> (? i64)
+    (let ((v (if (fx= from to) x (* x (s/dw-dec-scale-pow10 (fx- to from))))))
+      (if (and (fixnump v) (s/dw-dec-valid-p v)) v nil)))
+
+  ;; Dec64 arithmetic: + and - align both operands to the larger scale first; * needs equal scales.
+  (def- eval-bin-dec ((op p/DwBinOp) (x i64) (sa i64) (y i64) (sb i64)) -> (res/Result s/DwVal s/DwErr)
+    (let* ((to (if (fx< sa sb) sb sa))
+           (xa (dec-rescale x sa to))
+           (yb (dec-rescale y sb to)))
+      (cond
+        ((or (null xa) (null yb)) (res/Err (s/DwErrOverflow "Dec64 rescale overflow")))
+        (t
+         (match op
+           (p/BinAdd (match (s/dw-dec-add xa yb) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r to)))))
+           (p/BinSub (match (s/dw-dec-sub xa yb) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r to)))))
+           (p/BinMul
+            (if (not (fx= sa sb))
+              (res/Err (s/DwErrTypeError "Dec64 multiply needs equal scales"))
+              (match (s/dw-dec-mul x y sa) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sa))))))
+           (_ (res/Err (s/DwErrUnsupported "Dec64 division not supported"))))))))
+
+  ;; Evaluate binary arithmetic op on two non-NULL DwVals (BinDivChecked traps on zero, integer overflow fails closed).
   (def- eval-bin-vals ((op p/DwBinOp) (a s/DwVal) (b s/DwVal)) -> (res/Result s/DwVal s/DwErr)
     (if (or (s/dw-val-null-p a) (s/dw-val-null-p b))
       (res/Ok (s/DwValNull))
       (match a
         ((s/DwValI64 x)
          (match b
-           ((s/DwValI64 y)
-            (match op
-              (p/BinAdd (res/Ok (s/DwValI64 (fx+ x y))))
-              (p/BinSub (res/Ok (s/DwValI64 (fx- x y))))
-              (p/BinMul (res/Ok (s/DwValI64 (fx* x y))))
-              (p/BinDivSafe (if (fx= y 0) (res/Ok (s/DwValNull)) (res/Ok (s/DwValI64 (fx/ x y)))))
-              (p/BinDivChecked (if (fx= y 0) (res/Err (s/DwErrOverflow "division by zero")) (res/Ok (s/DwValI64 (fx/ x y)))))))
-           ((s/DwValI32 y) (eval-bin-vals op a (s/DwValI64 y)))
+           ((s/DwValI64 y) (eval-bin-int op x y))
+           ((s/DwValI32 y) (eval-bin-int op x y))
            (_ (eval-bin-f64 op (f64 x) (val-as-f64 b)))))
         ((s/DwValI32 x)
          (match b
-           ((s/DwValI32 y)
-            (match op
-              (p/BinAdd (res/Ok (s/DwValI64 (fx+ x y))))
-              (p/BinSub (res/Ok (s/DwValI64 (fx- x y))))
-              (p/BinMul (res/Ok (s/DwValI64 (fx* x y))))
-              (p/BinDivSafe (if (fx= y 0) (res/Ok (s/DwValNull)) (res/Ok (s/DwValI64 (fx/ x y)))))
-              (p/BinDivChecked (if (fx= y 0) (res/Err (s/DwErrOverflow "division by zero")) (res/Ok (s/DwValI64 (fx/ x y)))))))
-           ((s/DwValI64 _) (eval-bin-vals op (s/DwValI64 x) b))
+           ((s/DwValI32 y) (eval-bin-int op x y))
+           ((s/DwValI64 y) (eval-bin-int op x y))
            (_ (eval-bin-f64 op (f64 x) (val-as-f64 b)))))
         ((s/DwValDec64 x sc)
          (match b
-           ((s/DwValDec64 y _)
-            (match op
-              (p/BinAdd (match (s/dw-dec-add x y) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
-              (p/BinSub (match (s/dw-dec-sub x y) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
-              (p/BinMul (match (s/dw-dec-mul x y sc) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
-              (_ (res/Err (s/DwErrUnsupported "Dec64 division not supported")))))
+           ((s/DwValDec64 y sb) (eval-bin-dec op x sc y sb))
            (_ (res/Err (s/DwErrTypeError "Dec64 binary operand type mismatch")))))
         (_
          (let ((fa (val-as-f64 a))
@@ -185,8 +212,8 @@
          ((res/Ok v)
           (match v
             (s/DwValNull (res/Ok (s/DwValNull)))
-            ((s/DwValI64 n) (res/Ok (s/DwValI64 (fx- 0 n))))
-            ((s/DwValI32 n) (res/Ok (s/DwValI64 (fx- 0 n))))
+            ((s/DwValI64 n) (i64-result (- 0 n)))
+            ((s/DwValI32 n) (i64-result (- 0 n)))
             ((s/DwValF64 f) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64- 0.0 f)))))
             ((s/DwValF32 f) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64- 0.0 f)))))
             (_ (res/Err (s/DwErrTypeError "negation on non-numeric value")))))))
@@ -300,22 +327,37 @@
   ;; 4. Stripe Zone-Map Pruning & Fast Vectorized SelVec Filters
   ;; ---------------------------------------------------------------------------
 
+  ;; Maps a zone-check literal into the zone's raw domain for column type ty, or nil when no sound image exists:
+  ;; a Dec64 zone holds unscaled integers, so only a Dec64 literal of the column's own scale maps onto it.
+  (def- zone-literal ((ty s/DwType) (v s/DwVal)) -> (? s/DwVal)
+    (match ty
+      ((s/DwDec64 sc)
+       (match v
+         (s/DwValNull v)
+         ((s/DwValDec64 x s2) (if (fx= s2 sc) (s/DwValI64 x) nil))
+         (_ nil)))
+      (_ v)))
+
   ;; Test all extracted zone-map checks against stripe st; returns t iff stripe can be skipped.
-  (def- checks-prune-loop ((zms (pvec c/DwZoneMap)) (chks (list (tuple i64 c/DwZoneOp s/DwVal s/DwVal)))) -> bool
+  (def- checks-prune-loop ((sc s/DwSchema) (zms (pvec c/DwZoneMap)) (chks (list (tuple i64 c/DwZoneOp s/DwVal s/DwVal)))) -> bool
     (if (null chks)
       nil
       (let* ((ck (car chks))
-             (cidx (vec-ref ck 0)))
-        (if (and (fx>= cidx 0) (fx< cidx (pvec-len zms))
-                 (not (c/dw-zone-may-match (pvec-ref zms cidx) (vec-ref ck 1) (vec-ref ck 2) (vec-ref ck 3))))
+             (cidx (vec-ref ck 0))
+             (ok-idx (and (fx>= cidx 0) (fx< cidx (pvec-len zms)) (fx< cidx (s/dw-schema-col-count sc))))
+             (ty (if ok-idx (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) cidx)) (s/DwI64)))
+             (l1 (zone-literal ty (vec-ref ck 2)))
+             (l2 (zone-literal ty (vec-ref ck 3))))
+        (if (and ok-idx (not (null l1)) (not (null l2))
+                 (not (c/dw-zone-may-match (pvec-ref zms cidx) (vec-ref ck 1) l1 l2)))
           t
-          (checks-prune-loop zms (cdr chks))))))
+          (checks-prune-loop sc zms (cdr chks))))))
 
-  ;; True iff stripe st is proven to contain 0 rows matching total predicate pred.
-  (def dw-stripe-pruned-p ((st c/DwStripe) (pred (? p/DwPred))) -> bool
+  ;; True iff stripe st (of schema sc) is proven to contain 0 rows matching total predicate pred.
+  (def dw-stripe-pruned-p ((sc s/DwSchema) (st c/DwStripe) (pred (? p/DwPred))) -> bool
     (if (or (null pred) (not (p/dw-pred-total-p pred)))
       nil
-      (checks-prune-loop (c/dwstripe-zones st) (p/dw-pred-extract-zone-checks pred))))
+      (checks-prune-loop sc (c/dwstripe-zones st) (p/dw-pred-extract-zone-checks pred))))
 
   ;; Build boolean dictionary-code LUT u8-vec for ChunkStrDict prefix matching (Q5 fast path!).
   (def- build-dict-pfx-lut ((dict (pvec str)) (pfx str) (out !u8-vec) (i i64) (n i64)) -> u8-vec
@@ -469,6 +511,12 @@
              (filter-general-loop sc ch pred in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
              (filter-general-loop sc ch pred in-idx in-len (fx+ i 1) out o)))))))
 
+  ;; True iff column col-idx stores plain integers in its ChunkI64 lanes; a Dec64 column stores unscaled values,
+  ;; so the raw integer fast paths would compare 1.50 (stored 150) against the literal 2 as 150 < 2.
+  (def- raw-int-col-p ((sc s/DwSchema) (col-idx i64)) -> bool
+    (and (fx>= col-idx 0) (fx< col-idx (s/dw-schema-col-count sc))
+         (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) col-idx)) ((s/DwDec64 _) nil) (_ t))))
+
   ;; Filter active SelVec on DwChunk ch using specialized vectorized fast paths with general fallback.
   (def dw-filter-chunk-sel ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred) (sel c/DwSelVec))
                            -> (res/Result c/DwSelVec s/DwErr)
@@ -495,7 +543,7 @@
              (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
                                   (i32-vec-make (c/dwselvec-len sel) 0) 0))))
         ((p/PredBetween (p/ExprCol col-idx) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi)))
-         (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+         (match (if (raw-int-col-p sc col-idx) (pvec-ref (c/dwchunk-cols ch) col-idx) (c/ChunkI64 (i64-vec-make 0 0) nil))
            ((c/ChunkI64 d val)
             (let ((n (c/dwselvec-len sel)))
               (res/Ok (filter-i64-between-loop d val lo hi (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
@@ -506,7 +554,7 @@
                (n (c/dwselvec-len sel)))
            (match col
              ((c/ChunkI64 d val)
-              (match lit
+              (match (if (raw-int-col-p sc col-idx) lit (s/DwValNull))
                 ((s/DwValI64 k) (res/Ok (filter-i64-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
                 ((s/DwValI32 k) (res/Ok (filter-i64-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
                 (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
@@ -615,7 +663,7 @@
     (if (fx>= si ns)
       (res/Ok acc)
       (let ((st (pvec-ref stripes si)))
-        (if (dw-stripe-pruned-p st pred)
+        (if (dw-stripe-pruned-p sc st pred)
           (scan-stripes-loop sc stripes proj pred (fx+ si 1) ns acc)
           (match (scan-chunks-loop sc (c/dwstripe-chunks st) proj pred 0 (pvec-len (c/dwstripe-chunks st)) acc)
             ((res/Err e) (res/Err e))
