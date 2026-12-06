@@ -1274,9 +1274,12 @@ function xaAirRtPalDataLabelSet(ds, m) {
   }
 }
 
-/** Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins. */
+/** Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`). */
 function xaAirRtPalFfiStrP(nm) {
-  return (al_bool((al_len(nm) >= 9n)) && al_equal(al_sub(nm, 0n, 9n), "rt_d_ffi_"));
+  return (
+    (al_bool((al_len(nm) >= 9n)) && al_equal(al_sub(nm, 0n, 9n), "rt_d_ffi_")) ||
+    al_equal(nm, "rt_d_pow10_16")
+  );
 }
 
 /** Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`). */

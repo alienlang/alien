@@ -698,8 +698,8 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..179: ", op.to_string())
+        if ((!numberp(op)) || (op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..181: ", op.to_string())
         } else if ((op == 177) || (op == 178)) {
             if (!((alen == 2) && al_truthy(&(xav_reg_ok_p(nth(1, ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid FSGSBASE reg operand in op ", op.to_string())
@@ -848,7 +848,8 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbl
             (op == 158) ||
             (op == 159) ||
             (op == 160) ||
-            (op == 179)) {
+            (op == 179) ||
+            (op == 181)) {
             if ((alen == 3) &&
                 al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(2, ins))))) {
@@ -919,6 +920,16 @@ fn xav_amir_check_inst_labels(ins: Vec<Val>, fn_name: String, idx: i64, local_lb
             concat(fn_name, "@", idx.to_string(), ": rip-relative reference to another function's internal code label: ", (nth(2, ins)).to_string())
         } else if (!(al_truthy(&(xav_amir_lrip_lbl_ok_p(nth(2, ins), local_lbls, fn_entries, code_lbls))))) {
             concat(fn_name, "@", idx.to_string(), ": forbidden lea-rip of a label outside the user code and static data namespaces: ", (nth(2, ins)).to_string())
+        } else {
+            None
+        }
+    } else if (op == 180) {
+        if (!((alen == 3) &&
+            al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+            al_truthy(&(xav_lbl_operand_ok_p(nth(2, ins)))))) {
+            concat(fn_name, "@", idx.to_string(), ": invalid movdqu-xrip operand in op 180")
+        } else if (!(al_truthy(&(xav_amir_static_obj_lbl_p(nth(2, ins), code_lbls))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden movdqu-xrip of a non-static-data label: ", (nth(2, ins)).to_string())
         } else {
             None
         }

@@ -2356,7 +2356,7 @@ export function xavAmirShapeErr(fents: unknown): unknown {
     const okEnt = (al_bool((flen === 5n)) || al_bool((flen === 6n)));
     const ngc = (al_truthy(okEnt) ? nth(1n, fe) : 0n);
     const e = ((!al_truthy(okEnt)) ? null : ((!(numberp(ngc) && (ngc >= 0n) && (ngc <= 2147483647n))) ? (al_str(nth(0n, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + al_str(ngc)) : (() => {
-      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 179n);
+      const ie = xavIrShapeErr(nth(4n, fe), 0n, al_str(nth(0n, fe)), 181n);
       if ((!(ie === null))) {
         return ie;
       } else if ((flen === 6n)) {

@@ -494,7 +494,7 @@
 (def xa-be-x64-peep-flag-transp-p (op)
   (case op
     ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 45 51 56 70 71
-      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152) t)
+      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 180 181) t)
     (else nil)))
 
 ;; Look through a bounded run of transparent instructions or to a separately proven jump target or non-local tailcall.

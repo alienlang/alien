@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_str_in_p/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_fs_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_routines/0]).
 
@@ -57,6 +57,26 @@ xa_air_rt_pal_concat_rev(Groups, Acc) ->
 xa_air_rt_pal_concat(Groups) ->
     lists:reverse(xa_air_rt_pal_concat_rev(Groups, nil)).
 
+%% Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
+% local
+xa_air_rt_pal_u64_bytes(V, K, Acc) ->
+    case (K =< 0) of
+        true -> lists:reverse(Acc);
+        false ->
+            Q = al_div(V, 256),
+            xa_air_rt_pal_u64_bytes(Q, (K - 1), al_cons((V - (Q * 256)), Acc))
+    end.
+
+%% Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes.
+% local
+xa_air_rt_pal_u64s_bytes(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Bs = xa_air_rt_pal_u64_bytes(al_car(Xs), 8, nil),
+            xa_air_rt_pal_u64s_bytes(al_cdr(Xs), xa_rev_prepend(Bs, Acc))
+    end.
+
 %% Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
 %% futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 xa_air_rt_pal_data() ->
@@ -85,6 +105,32 @@ xa_air_rt_pal_data() ->
         [data, "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
         [data, "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
         [data, "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+        [
+            data,
+            "rt_d_pow10_16",
+            "raw",
+            xa_air_rt_pal_u64s_bytes(
+                [
+                    4607182418800017408,
+                    4621819117588971520,
+                    4636737291354636288,
+                    4652007308841189376,
+                    4666723172467343360,
+                    4681608360884174848,
+                    4696837146684686336,
+                    4711630319722168320,
+                    4726483295884279808,
+                    4741671816366391296,
+                    4756540486875873280,
+                    4771362005757984768,
+                    4786511204640096256,
+                    4801453603149578240,
+                    4816244402031689728,
+                    4831355200913801216
+                ],
+                nil
+            )
+        ],
         [data, "rt_d_lib_init_fail", "string", "alien_lib_init: initialization failed"],
         [
             data,
@@ -4271,6 +4317,15 @@ xa_air_rt_pal_routines() ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

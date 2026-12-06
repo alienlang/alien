@@ -2661,7 +2661,7 @@ func xavAmirShapeErr(fents any) any {
 			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
 				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
 			} else {
-				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 179)
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 181)
 				if (!(ie == nil)) {
 					return ie
 				} else if (flen == 6) {

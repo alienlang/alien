@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -363,11 +363,17 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return alWrap((3 + tl))
 		}
-	case 152, 153, 154, 158, 159, 160, 179:
+	case 152, 153, 154, 158, 159, 160, 179, 181:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 5
 		} else {
 			return 4
+		}
+	case 180:
+		if (nth(1, ins) >= 8) {
+			return 9
+		} else {
+			return 8
 		}
 	case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178:
 		return 5
@@ -958,6 +964,10 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncGsbaseRaw(1, nth(1, ins), acc)
 	case 178:
 		return xaEncGsbaseRaw(3, nth(1, ins), acc)
+	case 180:
+		return xaEncMovdquXripRaw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+	case 181:
+		return xaEncXxRaw(102, 100, nth(1, ins), nth(2, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
@@ -1416,6 +1426,22 @@ func xaEncRipopDst(opc any, r any, lbl any, dst any, vaddr any, acc any) any {
 // Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 func xaEncRipopRaw(opc any, r any, lbl any, vaddr any, lbls any, acc any) any {
 	return xaEncRipopDst(opc, r, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
+}
+
+// Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+func xaEncMovdquXripDst(xmm any, lbl any, dst any, vaddr any, acc any) any {
+	x := xaChkReg16(xmm, "movdqu-xrip")
+	hi := xaRegHi(x)
+	mrm := xaModrm(0, xaRegLo(x), 5)
+	sz := func() any { if (hi == 1) { return 9 }; return 8 }()
+	rel := xaChkI32Lbl(alWrap((dst - alWrap((vaddr + sz)))), lbl)
+	pfx := func() any { if (hi == 1) { return xaPk5(243, 68, 15, 111, mrm) }; return xaPk4(243, 15, 111, mrm) }()
+	return alCons(xaPkU32(rel), alCons(pfx, acc))
+}
+
+// Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
+func xaEncMovdquXripRaw(xmm any, lbl any, vaddr any, lbls any, acc any) any {
+	return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
 }
 
 // Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
@@ -2304,6 +2330,21 @@ func xaStreamEncRipop(opc any, r any, lbl any, vaddr any, lbls any, acc any) any
 	}
 }
 
+// Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+func xaStreamEncMovdquXrip(xmm any, lbl any, vaddr any, lbls any, acc any) any {
+	dst := xaLblGetVal(lbl, lbls)
+	if (dst == nil) {
+		x := xaChkReg16(xmm, "movdqu-xrip")
+		hi := xaRegHi(x)
+		mrm := xaModrm(0, xaRegLo(x), 5)
+		sz := func() any { if (hi == 1) { return 9 }; return 8 }()
+		pfx := func() any { if (hi == 1) { return xaPk5(243, 68, 15, 111, mrm) }; return xaPk4(243, 15, 111, mrm) }()
+		return alCons(alCons(lbl, alWrap((vaddr + sz))), alCons(pfx, acc))
+	} else {
+		return xaEncMovdquXripDst(xmm, lbl, dst, vaddr, acc)
+	}
+}
+
 // Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 // cons pair) for allocation-free short-branch checks.
 func xaPackPosAcnt(pos any, acnt any) any {
@@ -2653,6 +2694,15 @@ func xaStreamFnEncInst(ins any, vaddr any, gtbl any, ltbl any, acc any) any {
 		return xaStreamEncRipop(
 			137,
 			nth(2, ins),
+			lbl,
+			vaddr,
+			func() any { if numberp(lbl) { return ltbl }; return gtbl }(),
+			acc,
+		)
+	case 180:
+		lbl := nth(2, ins)
+		return xaStreamEncMovdquXrip(
+			nth(1, ins),
 			lbl,
 			vaddr,
 			func() any { if numberp(lbl) { return ltbl }; return gtbl }(),
@@ -3876,6 +3926,35 @@ func xaObjX64ClassifyLbl(lbl any, textM any, dataM any, bssM any, extM any) any 
 	}
 }
 
+// Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`.
+// local
+func xaObjX64EncMovdquXrip(ins any, pos any, sz any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
+	x := xaChkReg16(nth(1, ins), "movdqu-xrip")
+	lbl := nth(2, ins)
+	hi := xaRegHi(x)
+	mrm := xaModrm(0, xaRegLo(x), 5)
+	skind := xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM)
+	localP := (alEq(skind, alSym("text")) && (!stringp(lbl)))
+	disp := func() any { if alTruthy(localP) { return alWrap((alGet(textM, lbl) - alWrap((pos + sz)))) }; return 0 }()
+	pfx := func() any { if (hi == 1) { return xaPk5(243, 68, 15, 111, mrm) }; return xaPk4(243, 15, 111, mrm) }()
+	nb := alCons(xaPkU32(disp), alCons(pfx, bytesAcc))
+	nr := func() any {
+		if alTruthy(localP) {
+			return relsAcc
+		} else {
+			return alCons([]any{
+				alWrap((pos + func() any { if (hi == 1) { return 5 }; return 4 }())),
+				alSym("x64-pc32"),
+				skind,
+				lbl,
+				0,
+				alWrap((pos + sz)),
+			}, relsAcc)
+		}
+	}()
+	return alCons(nb, nr)
+}
+
 // Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
 // RIP and external PLT32 relocs.
 func xaObjX64Pass2Code(insts any, pos any, textM any, dataM any, bssM any, extM any, bytesAcc any, relsAcc any) any {
@@ -3961,6 +4040,18 @@ func xaObjX64Pass2Code(insts any, pos any, textM any, dataM any, bssM any, extM 
 			nb := alCons(xaPk3U32(xaRexW1(xaRegHi(r), 0), opc, xaModrm(0, xaRegLo(r), 5), disp), bytesAcc)
 			nr := func() any { if alTruthy(localP) { return relsAcc }; return alCons([]any{alWrap((pos + 3)), alSym("x64-pc32"), skind, lbl, 0, alWrap((pos + 7))}, relsAcc) }()
 			return xaObjX64Pass2Code(alTail(insts), alWrap((pos + sz)), textM, dataM, bssM, extM, nb, nr)
+		case 180:
+			res := xaObjX64EncMovdquXrip(ins, pos, sz, textM, dataM, bssM, extM, bytesAcc, relsAcc)
+			return xaObjX64Pass2Code(
+				alTail(insts),
+				alWrap((pos + sz)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				alHead(res),
+				alTail(res),
+			)
 		case 47:
 			panic(alCat("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: ", alStr(nth(1, ins))))
 		default:
@@ -4429,6 +4520,20 @@ func xaObjX64Pass2CodeOpts(insts any, pos any, textM any, dataM any, bssM any, e
 				extM,
 				nb,
 				nr,
+				tcR15P,
+				win64P,
+			)
+		case 180:
+			res := xaObjX64EncMovdquXrip(ins, pos, sz, textM, dataM, bssM, extM, bytesAcc, relsAcc)
+			return xaObjX64Pass2CodeOpts(
+				alTail(insts),
+				alWrap((pos + sz)),
+				textM,
+				dataM,
+				bssM,
+				extM,
+				alHead(res),
+				alTail(res),
 				tcR15P,
 				win64P,
 			)

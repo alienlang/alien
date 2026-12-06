@@ -1019,6 +1019,8 @@ export function xaBeX64PeepFlagTranspP(op: unknown): unknown {
     case 150n:
     case 151n:
     case 152n:
+    case 180n:
+    case 181n:
     {
       return true;
     }

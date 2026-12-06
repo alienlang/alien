@@ -2305,8 +2305,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 179) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cons (cat "opcode out of range 0..179 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 181) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cons (cat "opcode out of range 0..181 at #" (str idx)) errs))
         ((or (fx= op 177) (fx= op 178))
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs
@@ -2340,7 +2340,7 @@
                   (fx<= (nth 2 ins) 63))
            errs
            (cons (cat "invalid shift/rot imm operand at #" (str idx)) errs)))
-        ((or (fx= op 15) (fx= op 16))
+        ((or (fx= op 15) (fx= op 16) (fx= op 180))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (not (null (nth 2 ins))))
            errs
            (cons (cat "invalid rip load operand at #" (str idx)) errs)))
@@ -2385,7 +2385,7 @@
          (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139) (fx= op 163)
          (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160)
          (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 168) (fx= op 169) (fx= op 170)
-         (fx= op 173) (fx= op 179))
+         (fx= op 173) (fx= op 179) (fx= op 181))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
        errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))

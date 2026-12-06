@@ -1394,9 +1394,9 @@ func xaAirRtPalDataLabelSet(ds any, m any) any {
 	}
 }
 
-// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 func xaAirRtPalFfiStrP(nm any) any {
-	return ((alLen(nm) >= 9) && alEqual(alSub(nm, 0, 9), "rt_d_ffi_"))
+	return (((alLen(nm) >= 9) && alEqual(alSub(nm, 0, 9), "rt_d_ffi_")) || alEqual(nm, "rt_d_pow10_16"))
 }
 
 // Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).

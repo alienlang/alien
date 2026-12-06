@@ -1668,6 +1668,80 @@
          (fx= (xa-air-opt-st-count-op ff "call") 0)
          (fx= (xa-air-opt-st-count-op ff "call.rt") 1))))
 
+;; W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
+;; returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
+;; `nil` leaves that slot unproven (soundness negative).
+(def- xa-air-opt-st-w8a-fn-fix-map-p ()
+  (let* ((src (cat "(air-module w8a_fix "
+                   "(func mv_fix ((x i64)) -> (val val) "
+                   "(block entry ((x i64)) (ret (i 1) (i 2)))) "
+                   "(func mv_mix ((x i64)) -> (val val) "
+                   "(block entry ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0)) "
+                   "(block t0 () (ret (i 3) (i 4))) "
+                   "(block f0 () (ret (i 5) nil))))"))
+         (p (xa-air-parse-str src))
+         (mod (if (xa-air-err-p p) nil (cdr p)))
+         (funcs (if (null mod) nil (xa-air-mod-funcs mod)))
+         (fm (if (null funcs) (map) (xa-air-opt-h-fn-slot-fix-build funcs)))
+         (fix-bs (get fm "mv_fix"))
+         (mix-bs (get fm "mv_mix"))
+         (csrc (cat "(air-module w8a_chain "
+                    "(func f0 ((x i64)) -> (val val) (block e ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0b)) (block t0 () (ret (i 1) (i 2))) (block f0b () (tailcall (sym f1) x))) "
+                    "(func f1 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f2) x))) "
+                    "(func f2 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f3) x))) "
+                    "(func f3 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f4) x))) "
+                    "(func f4 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f5) x))) "
+                    "(func f5 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f6) x))) "
+                    "(func f6 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f7) x))) "
+                    "(func f7 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f8) x))) "
+                    "(func f8 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f9) x))) "
+                    "(func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))"))
+         (cp (xa-air-parse-str csrc))
+         (cfm (if (xa-air-err-p cp) nil (xa-air-opt-h-fn-slot-fix-build (xa-air-mod-funcs (cdr cp)))))
+         (f0-bs (if (null cfm) '(t t) (get cfm "f0"))))
+    (and (not (null fix-bs)) (not (null mix-bs))
+         (equal fix-bs '(t t)) (equal mix-bs '(t nil))
+         (or (null f0-bs) (not (nth 1 f0-bs))))))
+
+;; W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.
+(def- xa-air-opt-st-w8a-init-fix-v-p ()
+  (let ((m (xa-air-opt-l-sbpos-init-fix-v-params '(("p" i64 ("fix")) ("q" i64) ("r" val ("kind" "vec"))) (map))))
+    (and (fx= (map-len m) 1) (has m "p"))))
+
+;; W8A regression: new FFI builtins (`rt_ffi_scan_copy_json_str`, `rt_ffi_parse_i64_to`,
+;; `rt_ffi_parse_f64_to`) propagate nz facts on their pointer slots (slots 0 and 3).
+(def- xa-air-opt-st-w8a-rt-nz-args-p ()
+  (let* ((args (list (list 'imm-sym "rt_ffi_scan_copy_json_str") (list 'var "p") (list 'var "i")
+                     (list 'var "n") (list 'var "dst") (list 'var "cap") (list 'var "pos")))
+         (m (xa-air-opt-l-sbpos-rt-nz-args "rt_ffi_scan_copy_json_str" args (map) (map)))
+         (args2 (list (list 'imm-sym "rt_ffi_parse_i64_to") (list 'var "src") (list 'var "i")
+                      (list 'var "n") (list 'var "out") (list 'var "neg")))
+         (m2 (xa-air-opt-l-sbpos-rt-nz-args "rt_ffi_parse_i64_to" args2 (map) (map)))
+         (args3 (list (list 'imm-sym "rt_ffi_parse_f64_to") (list 'var "src") (list 'var "i")
+                      (list 'var "n") (list 'var "out") (list 'var "neg")))
+         (m3 (xa-air-opt-l-sbpos-rt-nz-args "rt_ffi_parse_f64_to" args3 (map) (map))))
+    (and (has m "p") (has m "dst") (fx= (map-len m) 2)
+         (has m2 "src") (has m2 "out") (fx= (map-len m2) 2)
+         (has m3 "src") (has m3 "out") (fx= (map-len m3) 2))))
+
+;; W8A regression: the `l.gt > 0` guard on a `(p i64)` param with `(facts fix)` folds to a b1 constant after
+;; a gated FFI runtime call, because init-fix-v is now seeded from parameter facts.
+(def- xa-air-opt-st-w8a-sbpos-param-fold-p ()
+  (let* ((src (cat "(air-module w8a_fold "
+                   "(func f ((p i64 fix) (lo i64) (hi i64)) -> (i64) "
+                   "(attrs (effects read write alloc move hp trap div sync) (caps ffi)) "
+                   "(block entry ((p i64 fix) (lo i64) (hi i64)) "
+                   "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) "
+                   "(= (s b1) (l.eq sb (i 2))) (br s cold fast)) "
+                   "(block fast () (= (r0 val) (call.rt (sym rt_ffi_skip_json_ws) p lo hi) (cap ffi)) "
+                   "(= (pb i64) (l.val.bits p)) (= (gt b1) (l.gt pb (i 0))) (br gt use cold)) "
+                   "(block use () (ret (i 1))) (block cold () (ret (i 0)))))"))
+         (p (xa-air-parse-str src))
+         (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
+         (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.gt") 0)
+         (car (xa-air-verify-mod-opts (cdr r) t)))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -1697,7 +1771,11 @@
         (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val val" "(r val) (s val) (t0 val)" "" 0) "inline-three-results")
         (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val" "(r val) (s val)" "(attr ret-guard fix)" 1)
           "inline-ret-guard-kept")
-        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val val" "(r val) (s val)" "" 1) "inline-arity-mismatch")))
+        (xa-air-opt-st-check (xa-air-opt-st-mv-inline-p "val val val" "(r val) (s val)" "" 1) "inline-arity-mismatch")
+        (xa-air-opt-st-check (xa-air-opt-st-w8a-fn-fix-map-p) "w8a-fn-slot-fix-map")
+        (xa-air-opt-st-check (xa-air-opt-st-w8a-init-fix-v-p) "w8a-init-fix-v-params")
+        (xa-air-opt-st-check (xa-air-opt-st-w8a-rt-nz-args-p) "w8a-rt-nz-args-new-ffi")
+        (xa-air-opt-st-check (xa-air-opt-st-w8a-sbpos-param-fold-p) "w8a-sbpos-param-fix-fold")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()

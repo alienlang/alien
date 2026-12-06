@@ -2958,6 +2958,7 @@ function xaBeX64JitNeedLbls(insts, localLbls, need) {
         case 6n:
         case 15n:
         case 16n:
+        case 180n:
         {
           return nth(2n, ins);
         }
@@ -3127,6 +3128,19 @@ function xaBeX64JitRwIns(ins, jc, nextId, venMap, venRev, acc) {
         return [cons([3n, 11n, 0n, reg], cons([4n, 11n, addr], acc)), nextId, venMap, venRev];
       }
     }
+  } else if ((op === 180n)) {
+    const ext = xaBeX64JitExtTarget(nth(2n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      const addr = xaBeX64JitLookupExt(ext, extTbl);
+      const reg = nth(1n, ins);
+      if (al_truthy(xaBeX64JitRel32SafeP(addr, jitvbase))) {
+        return [cons(ins, acc), nextId, venMap, venRev];
+      } else {
+        return [cons([81n, reg, 11n, 0n], cons([4n, 11n, addr], acc)), nextId, venMap, venRev];
+      }
+    }
   } else if ((op === 47n)) {
     const ext = xaBeX64JitExtTarget(nth(1n, ins), localLbls);
     if ((ext === null)) {
@@ -3155,6 +3169,7 @@ function xaBeX64JitRwLoop(insts, jc, nextId, venMap, venRev, acc) {
       case 16n:
       case 17n:
       case 47n:
+      case 180n:
       {
         const r = xaBeX64JitRwIns(ins, jc, nextId, venMap, venRev, acc);
         return xaBeX64JitRwLoop(tail(insts), jc, nth(1n, r), nth(2n, r), nth(3n, r), nth(0n, r));

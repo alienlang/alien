@@ -3150,8 +3150,8 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         op = head(ins)
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
-        elif ((op < 0) or (op > 179) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
-            return cons(("opcode out of range 0..179 at #" + str(idx)), errs)
+        elif ((op < 0) or (op > 181) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
+            return cons(("opcode out of range 0..181 at #" + str(idx)), errs)
         elif (al_num_eq(op, 177) or al_num_eq(op, 178)):
             if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))):
                 return errs
@@ -3198,7 +3198,7 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
                 return errs
             else:
                 return cons(("invalid shift/rot imm operand at #" + str(idx)), errs)
-        elif (al_num_eq(op, 15) or al_num_eq(op, 16)):
+        elif (al_num_eq(op, 15) or al_num_eq(op, 16) or al_num_eq(op, 180)):
             if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and (not (nth(2, ins) is None))):
                 return errs
             else:
@@ -3314,7 +3314,8 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
         al_num_eq(op, 169) or
         al_num_eq(op, 170) or
         al_num_eq(op, 173) or
-        al_num_eq(op, 179)):
+        al_num_eq(op, 179) or
+        al_num_eq(op, 181)):
         if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and al_truthy(xa_be_x64_chk_reg_p(nth(2, ins)))):
             return errs
         else:

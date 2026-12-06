@@ -586,7 +586,7 @@ xa_be_x64_rcs_mask_sr(Xs, OffM, Acc) ->
 xa_be_x64_rcs_def_mask(Ins, LblToBid) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 3; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 51; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 151; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 179 -> 0;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 3; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 51; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 79; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 97; AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 105; AlCase_1 =:= 106; AlCase_1 =:= 107; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 111; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 121; AlCase_1 =:= 122; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 126; AlCase_1 =:= 127; AlCase_1 =:= 128; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 134; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 150; AlCase_1 =:= 151; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 171; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181 -> 0;
         AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8 -> case ((not (LblToBid =:= nil orelse LblToBid =:= [])) andalso
             (not al_null(maps:get(al_nth(1, Ins), LblToBid, nil)))) of
             true -> 0;
@@ -733,7 +733,7 @@ xa_be_x64_rcs_r(R, RemapM) ->
 xa_be_x64_rcs_subst_ins(Ins, RemapM) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 94; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 179 -> Ins;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 94; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 112; AlCase_1 =:= 113; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131; AlCase_1 =:= 133; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 158; AlCase_1 =:= 159; AlCase_1 =:= 160; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 164; AlCase_1 =:= 165; AlCase_1 =:= 166; AlCase_1 =:= 167; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 172; AlCase_1 =:= 173; AlCase_1 =:= 174; AlCase_1 =:= 175; AlCase_1 =:= 176; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181 -> Ins;
         1 -> D = xa_be_x64_rcs_r(al_nth(1, Ins), RemapM),
         S = xa_be_x64_rcs_r(al_nth(2, Ins), RemapM),
         case (D =:= S) of
@@ -883,7 +883,30 @@ xa_be_x64_rcs_can_strip_frame_p(Xs, SeenPro) ->
                             (Op =:= 54) orelse
                             (Op =:= 55) orelse
                             (Op =:= 68) orelse
-                            (Op =:= 75)) of
+                            (Op =:= 75) orelse
+                            (Op =:= 82) orelse
+                            (Op =:= 83) orelse
+                            (Op =:= 85) orelse
+                            (Op =:= 86) orelse
+                            (Op =:= 87) orelse
+                            (Op =:= 88) orelse
+                            (Op =:= 89) orelse
+                            (Op =:= 90) orelse
+                            (Op =:= 91) orelse
+                            (Op =:= 94) orelse
+                            (Op =:= 99) orelse
+                            (Op =:= 100) orelse
+                            (Op =:= 101) orelse
+                            (Op =:= 102) orelse
+                            (Op =:= 116) orelse
+                            (Op =:= 117) orelse
+                            (Op =:= 118) orelse
+                            (Op =:= 119) orelse
+                            (Op =:= 152) orelse
+                            (Op =:= 168) orelse
+                            (Op =:= 179) orelse
+                            (Op =:= 180) orelse
+                            (Op =:= 181)) of
                             true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
                             false -> case ((Op =:= 57) orelse
                                 (Op =:= 58) orelse
@@ -892,23 +915,41 @@ xa_be_x64_rcs_can_strip_frame_p(Xs, SeenPro) ->
                                 (Op =:= 65) orelse
                                 (Op =:= 66) orelse
                                 (Op =:= 67) orelse
+                                (Op =:= 80) orelse
+                                (Op =:= 84) orelse
+                                (Op =:= 93) orelse
+                                (Op =:= 96) orelse
+                                (Op =:= 98) orelse
+                                (Op =:= 115) orelse
                                 (Op =:= 137) orelse
-                                (Op =:= 138)) of
+                                (Op =:= 138) orelse
+                                (Op =:= 151)) of
                                 true -> case ((al_nth(1, Ins) =:= 4) orelse (al_nth(1, Ins) =:= 5)) of
                                     true -> nil;
                                     false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
                                 end;
-                                false -> case ((Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 139)) of
-                                    true -> case ((al_nth(1, Ins) =:= 4) orelse
-                                        (al_nth(1, Ins) =:= 5) orelse
-                                        (al_nth(2, Ins) =:= 4) orelse
-                                        (al_nth(2, Ins) =:= 5)) of
+                                false -> case ((Op =:= 79) orelse
+                                    (Op =:= 81) orelse
+                                    (Op =:= 92) orelse
+                                    (Op =:= 95) orelse
+                                    (Op =:= 97) orelse
+                                    (Op =:= 114)) of
+                                    true -> case ((al_nth(2, Ins) =:= 4) orelse (al_nth(2, Ins) =:= 5)) of
                                         true -> nil;
                                         false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
                                     end;
-                                    false -> case ((U >= 0) andalso ((U band 48) =:= 0)) of
-                                        true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
-                                        false -> nil
+                                    false -> case ((Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 139)) of
+                                        true -> case ((al_nth(1, Ins) =:= 4) orelse
+                                            (al_nth(1, Ins) =:= 5) orelse
+                                            (al_nth(2, Ins) =:= 4) orelse
+                                            (al_nth(2, Ins) =:= 5)) of
+                                            true -> nil;
+                                            false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                                        end;
+                                        false -> case ((U >= 0) andalso ((U band 48) =:= 0)) of
+                                            true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
@@ -970,14 +1011,17 @@ xa_be_x64_remap_callee_saved(Ir, Fr, CloSelfVids, HasFpGetP, CallArityM) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
-        al_null(xa_be_x64_fr_saved_raw_offs(Fr)) orelse
         (not al_null(xa_be_x64_fr_prof_fid(Fr))) orelse
         al_truthy(xa_be_x64_fr_has_simd(Fr)) orelse
         (xa_be_x64_fr_alloca_base(Fr) < 0) orelse
         al_truthy(HasFpGetP)) of
         true -> Ir;
-        false ->
-            Sb = xa_be_x64_rcs_build_saved(xa_be_x64_fr_saved_raw_offs(Fr), nil, #{}, 0),
+        false -> case al_null(xa_be_x64_fr_saved_raw_offs(Fr)) of
+            true -> case al_truthy(xa_be_x64_rcs_can_strip_frame_p(Ir, nil)) of
+                true -> xa_be_x64_rcs_strip_frame(Ir, nil, nil);
+                false -> Ir
+            end;
+            false -> Sb = xa_be_x64_rcs_build_saved(xa_be_x64_fr_saved_raw_offs(Fr), nil, #{}, 0),
             CsList = al_nth(0, Sb),
             CsOffM = al_nth(1, Sb),
             CsMask = al_nth(2, Sb),
@@ -1039,6 +1083,7 @@ end),
                             end
                     end
             end
+        end
     end.
 
 %% Return `(cons rmask wmask)` of GPRs read/written by a pure/load/cmp instruction allowed in shrink-wrap hoisted

@@ -768,9 +768,10 @@
 (def xa-air-rt-pal-data-label-set (ds m)
   (if (null ds) m (xa-air-rt-pal-data-label-set (cdr ds) (xa-sb-put (nth 1 (car ds)) t m))))
 
-;; Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+;; Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 (def xa-air-rt-pal-ffi-str-p (nm)
-  (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_")))
+  (or (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_"))
+      (equal nm "rt_d_pow10_16")))
 
 ;; Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
 (def xa-air-rt-pal-nonffi-label-set (ds m)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -36,6 +36,14 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 
 /** Return the canonical PAL open-flag bit for the named flag (for cross-target translation). */
@@ -90,6 +98,28 @@ function xaAirRtPalConcat(groups) {
   return reverse(xaAirRtPalConcatRev(groups, null));
 }
 
+/** Extract k little-endian bytes from an unsigned 64-bit integer for static table emission. */
+// local
+function xaAirRtPalU64Bytes(v, k, acc) {
+  if ((k <= 0n)) {
+    return reverse(acc);
+  } else {
+    const q = al_div(v, 256n);
+    return xaAirRtPalU64Bytes(q, (k - 1n), cons((v - (q * 256n)), acc));
+  }
+}
+
+/** Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes. */
+// local
+function xaAirRtPalU64sBytes(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const bs = xaAirRtPalU64Bytes(head(xs), 8n, null);
+    return xaAirRtPalU64sBytes(tail(xs), xaRevPrepend(bs, acc));
+  }
+}
+
 /**
  * Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
  * futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
@@ -120,6 +150,29 @@ function xaAirRtPalData() {
     [sym("data"), "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
     [sym("data"), "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
     [sym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+    [
+      sym("data"),
+      "rt_d_pow10_16",
+      "raw",
+      xaAirRtPalU64sBytes([
+        4607182418800017408n,
+        4621819117588971520n,
+        4636737291354636288n,
+        4652007308841189376n,
+        4666723172467343360n,
+        4681608360884174848n,
+        4696837146684686336n,
+        4711630319722168320n,
+        4726483295884279808n,
+        4741671816366391296n,
+        4756540486875873280n,
+        4771362005757984768n,
+        4786511204640096256n,
+        4801453603149578240n,
+        4816244402031689728n,
+        4831355200913801216n
+      ], null)
+    ],
     [sym("data"), "rt_d_lib_init_fail", "string", "alien_lib_init: initialization failed"],
     [
       sym("data"),

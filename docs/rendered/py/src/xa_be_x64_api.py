@@ -2299,7 +2299,7 @@ def xa_be_x64_jit_need_lbls(insts, local_lbls, need):
         return need
     else:
         ins = head(insts)
-        lbl = (lambda __xar_k: (nth(1, ins) if al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 9) or al_equal(__xar_k, 17) or al_equal(__xar_k, 47) else (nth(2, ins) if al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) else None)))(head(ins))
+        lbl = (lambda __xar_k: (nth(1, ins) if al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 9) or al_equal(__xar_k, 17) or al_equal(__xar_k, 47) else (nth(2, ins) if al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 180) else None)))(head(ins))
         return xa_be_x64_jit_need_lbls(tail(insts), local_lbls, (
             map_put(need, lbl, True)
             if (stringp(lbl) and (not (lbl in local_lbls)) and (not (lbl in need)))
@@ -2429,6 +2429,17 @@ def xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc):
                 raise RuntimeError("x86-64 JIT far mov-ripr from r11 unsupported")
             else:
                 return [cons([3, 11, 0, reg], cons([4, 11, addr], acc)), next_id, ven_map, ven_rev]
+    elif al_num_eq(op, 180):
+        ext = xa_be_x64_jit_ext_target(nth(2, ins), local_lbls)
+        if (ext is None):
+            return [cons(ins, acc), next_id, ven_map, ven_rev]
+        else:
+            addr = xa_be_x64_jit_lookup_ext(ext, ext_tbl)
+            reg = nth(1, ins)
+            if al_truthy(xa_be_x64_jit_rel32_safe_p(addr, jitvbase)):
+                return [cons(ins, acc), next_id, ven_map, ven_rev]
+            else:
+                return [cons([81, reg, 11, 0], cons([4, 11, addr], acc)), next_id, ven_map, ven_rev]
     elif al_num_eq(op, 47):
         ext = xa_be_x64_jit_ext_target(nth(1, ins), local_lbls)
         if (ext is None):
@@ -2445,7 +2456,7 @@ def xa_be_x64_jit_rw_loop(insts, jc, next_id, ven_map, ven_rev, acc):
     else:
         ins = head(insts)
         __xar_case_k = head(ins)
-        if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
+        if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
             r = xa_be_x64_jit_rw_ins(ins, jc, next_id, ven_map, ven_rev, acc)
             return xa_be_x64_jit_rw_loop(tail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
         else:

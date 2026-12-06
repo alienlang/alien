@@ -3163,7 +3163,7 @@ func xaBeX64JitNeedLbls(insts any, localLbls any, need any) any {
 			switch __xar_case_k {
 			case 7, 8, 9, 17, 47:
 				return nth(1, ins)
-			case 5, 6, 15, 16:
+			case 5, 6, 15, 16, 180:
 				return nth(2, ins)
 			default:
 				return nil
@@ -3346,6 +3346,19 @@ func xaBeX64JitRwIns(ins any, jc any, nextId any, venMap any, venRev any, acc an
 				return []any{alCons([]any{3, 11, 0, reg}, alCons([]any{4, 11, addr}, acc)), nextId, venMap, venRev}
 			}
 		}
+	} else if (op == 180) {
+		ext := xaBeX64JitExtTarget(nth(2, ins), localLbls)
+		if (ext == nil) {
+			return []any{alCons(ins, acc), nextId, venMap, venRev}
+		} else {
+			addr := xaBeX64JitLookupExt(ext, extTbl)
+			reg := nth(1, ins)
+			if alTruthy(xaBeX64JitRel32SafeP(addr, jitvbase)) {
+				return []any{alCons(ins, acc), nextId, venMap, venRev}
+			} else {
+				return []any{alCons([]any{81, reg, 11, 0}, alCons([]any{4, 11, addr}, acc)), nextId, venMap, venRev}
+			}
+		}
 	} else if (op == 47) {
 		ext := xaBeX64JitExtTarget(nth(1, ins), localLbls)
 		if (ext == nil) {
@@ -3366,7 +3379,7 @@ func xaBeX64JitRwLoop(insts any, jc any, nextId any, venMap any, venRev any, acc
 		ins := alHead(insts)
 		__xar_case_k := alHead(ins)
 		switch __xar_case_k {
-		case 5, 6, 7, 8, 9, 15, 16, 17, 47:
+		case 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
 			r := xaBeX64JitRwIns(ins, jc, nextId, venMap, venRev, acc)
 			return xaBeX64JitRwLoop(alTail(insts), jc, nth(1, r), nth(2, r), nth(3, r), nth(0, r))
 		default:

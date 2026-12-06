@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 223 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 227 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
+-export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_idxop_disp_raw/8, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_air_jit_code_off/0, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_obj_unpack_pk/3, xa_obj_unpack_zeros/2, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 
 %% Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
 % local
@@ -161,9 +161,13 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> al_wrap((4 + Tl_3));
             false -> al_wrap((3 + Tl_3))
         end;
-        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
+        AlCase_23 when AlCase_23 =:= 152; AlCase_23 =:= 153; AlCase_23 =:= 154; AlCase_23 =:= 158; AlCase_23 =:= 159; AlCase_23 =:= 160; AlCase_23 =:= 179; AlCase_23 =:= 181 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
+        end;
+        180 -> case (al_nth(1, Ins) >= 8) of
+            true -> 9;
+            false -> 8
         end;
         AlCase_24 when AlCase_24 =:= 164; AlCase_24 =:= 165; AlCase_24 =:= 166; AlCase_24 =:= 167; AlCase_24 =:= 172; AlCase_24 =:= 173; AlCase_24 =:= 174; AlCase_24 =:= 175; AlCase_24 =:= 176; AlCase_24 =:= 177; AlCase_24 =:= 178 -> 5;
         168 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
@@ -592,6 +596,8 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
         176 -> xa_enc_vex_yyy_pp_raw(2, 1, 0, 168, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         177 -> xa_enc_gsbase_raw(1, al_nth(1, Ins), Acc);
         178 -> xa_enc_gsbase_raw(3, al_nth(1, Ins), Acc);
+        180 -> xa_enc_movdqu_xrip_raw(al_nth(1, Ins), al_nth(2, Ins), Vaddr, Lbls, Acc);
+        181 -> xa_enc_xx_raw(102, 100, al_nth(1, Ins), al_nth(2, Ins), Acc);
         _ -> xa_enc_unary_raw(Op, al_nth(1, Ins), Acc)
     end.
 
@@ -981,6 +987,26 @@ xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc) ->
 %% Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 xa_enc_ripop_raw(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
     xa_enc_ripop_dst(Opc, R, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
+
+%% Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+xa_enc_movdqu_xrip_dst(Xmm, Lbl, Dst, Vaddr, Acc) ->
+    X = xa_chk_reg16(Xmm, "movdqu-xrip"),
+    Hi = xa_reg_hi(X),
+    Mrm = xa_modrm(0, xa_reg_lo(X), 5),
+    Sz = case (Hi =:= 1) of
+        true -> 9;
+        false -> 8
+    end,
+    Rel = xa_chk_i32_lbl(al_wrap((Dst - al_wrap((Vaddr + Sz)))), Lbl),
+    Pfx = case (Hi =:= 1) of
+        true -> xa_pk5(243, 68, 15, 111, Mrm);
+        false -> xa_pk4(243, 15, 111, Mrm)
+    end,
+    [xa_pk_u32(Rel) | al_cons(Pfx, Acc)].
+
+%% Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
+xa_enc_movdqu_xrip_raw(Xmm, Lbl, Vaddr, Lbls, Acc) ->
+    xa_enc_movdqu_xrip_dst(Xmm, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
 
 %% Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 xa_enc_movri_raw(Dst, Imm, Acc) ->
@@ -1784,6 +1810,26 @@ xa_stream_enc_ripop(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
         false -> xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc)
     end.
 
+%% Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+xa_stream_enc_movdqu_xrip(Xmm, Lbl, Vaddr, Lbls, Acc) ->
+    Dst = xa_lbl_get_val(Lbl, Lbls),
+    case (Dst =:= nil orelse Dst =:= []) of
+        true ->
+            X = xa_chk_reg16(Xmm, "movdqu-xrip"),
+            Hi = xa_reg_hi(X),
+            Mrm = xa_modrm(0, xa_reg_lo(X), 5),
+            Sz = case (Hi =:= 1) of
+                true -> 9;
+                false -> 8
+            end,
+            Pfx = case (Hi =:= 1) of
+                true -> xa_pk5(243, 68, 15, 111, Mrm);
+                false -> xa_pk4(243, 15, 111, Mrm)
+            end,
+            [al_cons(Lbl, al_wrap((Vaddr + Sz))) | al_cons(Pfx, Acc)];
+        false -> xa_enc_movdqu_xrip_dst(Xmm, Lbl, Dst, Vaddr, Acc)
+    end.
+
 %% Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 %% cons pair) for allocation-free short-branch checks.
 xa_pack_pos_acnt(Pos, Acnt) ->
@@ -2182,8 +2228,8 @@ xa_stream_fn_enc_inst(Ins, Vaddr, Gtbl, Ltbl, Acc) ->
             end,
             Acc
         );
-        6 -> Lbl_6 = al_nth(2, Ins),
-        xa_enc_jccs_raw(
+        180 -> Lbl_6 = al_nth(2, Ins),
+        xa_stream_enc_movdqu_xrip(
             al_nth(1, Ins),
             Lbl_6,
             Vaddr,
@@ -2193,8 +2239,9 @@ xa_stream_fn_enc_inst(Ins, Vaddr, Gtbl, Ltbl, Acc) ->
             end,
             Acc
         );
-        8 -> Lbl_7 = al_nth(1, Ins),
-        xa_enc_jmps_raw_to(
+        6 -> Lbl_7 = al_nth(2, Ins),
+        xa_enc_jccs_raw(
+            al_nth(1, Ins),
             Lbl_7,
             Vaddr,
             case is_number(Lbl_7) of
@@ -2203,11 +2250,21 @@ xa_stream_fn_enc_inst(Ins, Vaddr, Gtbl, Ltbl, Acc) ->
             end,
             Acc
         );
-        47 -> Lbl_8 = al_nth(1, Ins),
+        8 -> Lbl_8 = al_nth(1, Ins),
+        xa_enc_jmps_raw_to(
+            Lbl_8,
+            Vaddr,
+            case is_number(Lbl_8) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
+        47 -> Lbl_9 = al_nth(1, Ins),
         xa_enc_inst_raw(
             Ins,
             Vaddr,
-            case is_number(Lbl_8) of
+            case is_number(Lbl_9) of
                 true -> Ltbl;
                 false -> Gtbl
             end,
@@ -3544,6 +3601,41 @@ xa_obj_x64_classify_lbl(Lbl, TextM, DataM, BssM, ExtM) ->
         end
     end.
 
+%% Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`.
+% local
+xa_obj_x64_enc_movdqu_xrip(Ins, Pos, Sz, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) ->
+    X = xa_chk_reg16(al_nth(1, Ins), "movdqu-xrip"),
+    Lbl = al_nth(2, Ins),
+    Hi = xa_reg_hi(X),
+    Mrm = xa_modrm(0, xa_reg_lo(X), 5),
+    Skind = xa_obj_x64_classify_lbl(Lbl, TextM, DataM, BssM, ExtM),
+    LocalP = ((Skind =:= text) andalso (not is_list(Lbl))),
+    Disp = case al_truthy(LocalP) of
+        true -> al_wrap((maps:get(Lbl, TextM, nil) - al_wrap((Pos + Sz))));
+        false -> 0
+    end,
+    Pfx = case (Hi =:= 1) of
+        true -> xa_pk5(243, 68, 15, 111, Mrm);
+        false -> xa_pk4(243, 15, 111, Mrm)
+    end,
+    Nb = [xa_pk_u32(Disp) | al_cons(Pfx, BytesAcc)],
+    Nr = case al_truthy(LocalP) of
+        true -> RelsAcc;
+        false ->
+            al_cons([
+    al_wrap((Pos + case (Hi =:= 1) of
+        true -> 5;
+        false -> 4
+    end)),
+    'x64-pc32',
+    Skind,
+    Lbl,
+    0,
+    al_wrap((Pos + Sz))
+], RelsAcc)
+    end,
+    al_cons(Nb, Nr).
+
 %% Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
 %% RIP and external PLT32 relocs.
 xa_obj_x64_pass2_code(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) ->
@@ -3636,6 +3728,17 @@ xa_obj_x64_pass2_code(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc) -
                     false -> al_cons([al_wrap((Pos + 3)), 'x64-pc32', Skind, Lbl_2, 0, al_wrap((Pos + 7))], RelsAcc)
                 end,
                 xa_obj_x64_pass2_code(al_cdr(Insts), al_wrap((Pos + Sz)), TextM, DataM, BssM, ExtM, Nb_1, Nr);
+                180 -> Res = xa_obj_x64_enc_movdqu_xrip(Ins, Pos, Sz, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc),
+                xa_obj_x64_pass2_code(
+                    al_cdr(Insts),
+                    al_wrap((Pos + Sz)),
+                    TextM,
+                    DataM,
+                    BssM,
+                    ExtM,
+                    al_car(Res),
+                    al_cdr(Res)
+                );
                 47 -> error(("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " ++ al_str(al_nth(1, Ins))));
                 _ -> xa_obj_x64_pass2_code(
                     al_cdr(Insts),
@@ -4094,6 +4197,19 @@ xa_obj_x64_pass2_code_opts(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsA
                     ExtM,
                     Nb_1,
                     Nr,
+                    TcR15P,
+                    Win64P
+                );
+                180 -> Res = xa_obj_x64_enc_movdqu_xrip(Ins, Pos, Sz, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc),
+                xa_obj_x64_pass2_code_opts(
+                    al_cdr(Insts),
+                    al_wrap((Pos + Sz)),
+                    TextM,
+                    DataM,
+                    BssM,
+                    ExtM,
+                    al_car(Res),
+                    al_cdr(Res),
                     TcR15P,
                     Win64P
                 );

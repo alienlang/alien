@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1521,6 +1521,121 @@ function xaAirOptStFfiCapIsolatedP() {
   );
 }
 
+/**
+ * W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
+ * returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
+ * `nil` leaves that slot unproven (soundness negative).
+ */
+// local
+function xaAirOptStW8aFnFixMapP() {
+  const src = ("(air-module w8a_fix " + "(func mv_fix ((x i64)) -> (val val) " + "(block entry ((x i64)) (ret (i 1) (i 2)))) " + "(func mv_mix ((x i64)) -> (val val) " + "(block entry ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0)) " + "(block t0 () (ret (i 3) (i 4))) " + "(block f0 () (ret (i 5) nil))))");
+  const p = xaAirParseStr(src);
+  const mod = (al_truthy(xaAirErrP(p)) ? null : tail(p));
+  const funcs = ((mod === null) ? null : xaAirModFuncs(mod));
+  const fm = ((funcs === null) ? new Map() : xaAirOptHFnSlotFixBuild(funcs));
+  const fixBs = fm.get("mv_fix");
+  const mixBs = fm.get("mv_mix");
+  const csrc = ("(air-module w8a_chain " + "(func f0 ((x i64)) -> (val val) (block e ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0b)) (block t0 () (ret (i 1) (i 2))) (block f0b () (tailcall (sym f1) x))) " + "(func f1 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f2) x))) " + "(func f2 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f3) x))) " + "(func f3 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f4) x))) " + "(func f4 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f5) x))) " + "(func f5 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f6) x))) " + "(func f6 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f7) x))) " + "(func f7 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f8) x))) " + "(func f8 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f9) x))) " + "(func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))");
+  const cp = xaAirParseStr(csrc);
+  const cfm = (al_truthy(xaAirErrP(cp)) ? null : xaAirOptHFnSlotFixBuild(xaAirModFuncs(tail(cp))));
+  const f0Bs = ((cfm === null) ? [true, true] : cfm.get("f0"));
+  return (
+    al_bool((!(fixBs === null))) &&
+    (
+      al_bool((!(mixBs === null))) &&
+      (
+        al_equal(fixBs, [true, true]) &&
+        (
+          al_equal(mixBs, [true, null]) &&
+          (al_bool((f0Bs === null)) || al_bool((!(al_truthy(nth(1n, f0Bs))))))
+        )
+      )
+    )
+  );
+}
+
+/** W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params. */
+// local
+function xaAirOptStW8aInitFixVP() {
+  const m = xaAirOptLSbposInitFixVParams(
+    [["p", sym("i64"), ["fix"]], ["q", sym("i64")], ["r", sym("val"), ["kind", "vec"]]],
+    new Map()
+  );
+  return (al_bool((al_len(m) === 1n)) && al_bool(m.has("p")));
+}
+
+/**
+ * W8A regression: new FFI builtins (`rt_ffi_scan_copy_json_str`, `rt_ffi_parse_i64_to`,
+ * `rt_ffi_parse_f64_to`) propagate nz facts on their pointer slots (slots 0 and 3).
+ */
+// local
+function xaAirOptStW8aRtNzArgsP() {
+  const args = [
+    [sym("imm-sym"), "rt_ffi_scan_copy_json_str"],
+    [sym("var"), "p"],
+    [sym("var"), "i"],
+    [sym("var"), "n"],
+    [sym("var"), "dst"],
+    [sym("var"), "cap"],
+    [sym("var"), "pos"]
+  ];
+  const m = xaAirOptLSbposRtNzArgs("rt_ffi_scan_copy_json_str", args, new Map(), new Map());
+  const args2 = [
+    [sym("imm-sym"), "rt_ffi_parse_i64_to"],
+    [sym("var"), "src"],
+    [sym("var"), "i"],
+    [sym("var"), "n"],
+    [sym("var"), "out"],
+    [sym("var"), "neg"]
+  ];
+  const m2 = xaAirOptLSbposRtNzArgs("rt_ffi_parse_i64_to", args2, new Map(), new Map());
+  const args3 = [
+    [sym("imm-sym"), "rt_ffi_parse_f64_to"],
+    [sym("var"), "src"],
+    [sym("var"), "i"],
+    [sym("var"), "n"],
+    [sym("var"), "out"],
+    [sym("var"), "neg"]
+  ];
+  const m3 = xaAirOptLSbposRtNzArgs("rt_ffi_parse_f64_to", args3, new Map(), new Map());
+  return (
+    al_bool(m.has("p")) &&
+    (
+      al_bool(m.has("dst")) &&
+      (
+        al_bool((al_len(m) === 2n)) &&
+        (
+          al_bool(m2.has("src")) &&
+          (
+            al_bool(m2.has("out")) &&
+            (
+              al_bool((al_len(m2) === 2n)) &&
+              (al_bool(m3.has("src")) && (al_bool(m3.has("out")) && al_bool((al_len(m3) === 2n))))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * W8A regression: the `l.gt > 0` guard on a `(p i64)` param with `(facts fix)` folds to a b1 constant after
+ * a gated FFI runtime call, because init-fix-v is now seeded from parameter facts.
+ */
+// local
+function xaAirOptStW8aSbposParamFoldP() {
+  const src = ("(air-module w8a_fold " + "(func f ((p i64 fix) (lo i64) (hi i64)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync) (caps ffi)) " + "(block entry ((p i64 fix) (lo i64) (hi i64)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (r0 val) (call.rt (sym rt_ffi_skip_json_ws) p lo hi) (cap ffi)) " + "(= (pb i64) (l.val.bits p)) (= (gt b1) (l.gt pb (i 0))) (br gt use cold)) " + "(block use () (ret (i 1))) (block cold () (ret (i 0)))))");
+  const p = xaAirParseStr(src);
+  const r = (al_truthy(xaAirErrP(p)) ? p : xaAirOptLMod(tail(p)));
+  const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
+  return (
+    al_truthy(fn)
+      ? ((xaAirOptStCountOp(fn, "l.gt") === 0n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      : null
+  );
+}
+
 /** Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls. */
 // local
 function xaAirOptStFfiMvChecks() {
@@ -1548,7 +1663,11 @@ function xaAirOptStFfiMvChecks() {
     xaAirOptStCheck(xaAirOptStMvInlineP("val val", "(r val) (s val)", "", 0n), "inline-two-results"),
     xaAirOptStCheck(xaAirOptStMvInlineP("val val val", "(r val) (s val) (t0 val)", "", 0n), "inline-three-results"),
     xaAirOptStCheck(xaAirOptStMvInlineP("val val", "(r val) (s val)", "(attr ret-guard fix)", 1n), "inline-ret-guard-kept"),
-    xaAirOptStCheck(xaAirOptStMvInlineP("val val val", "(r val) (s val)", "", 1n), "inline-arity-mismatch")
+    xaAirOptStCheck(xaAirOptStMvInlineP("val val val", "(r val) (s val)", "", 1n), "inline-arity-mismatch"),
+    xaAirOptStCheck(xaAirOptStW8aFnFixMapP(), "w8a-fn-slot-fix-map"),
+    xaAirOptStCheck(xaAirOptStW8aInitFixVP(), "w8a-init-fix-v-params"),
+    xaAirOptStCheck(xaAirOptStW8aRtNzArgsP(), "w8a-rt-nz-args-new-ffi"),
+    xaAirOptStCheck(xaAirOptStW8aSbposParamFoldP(), "w8a-sbpos-param-fix-fold")
   ];
 }
 

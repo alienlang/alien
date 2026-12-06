@@ -2210,17 +2210,132 @@
           (nth 3 cl)
           (fx+ next-bid 1))))))
 
-;; Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
-(def xa-air-opt-h-inline-post-params (dsts facts acc)
+;; Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
+(def xa-air-opt-h-op-proven-fix-p (opnd valtbl)
+  (let ((tag (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tag 'imm-i)
+       (let ((v (xa-air-v-op-arg1 opnd)))
+         (and (numberp v) (not (f64p v)) (xa-air-l-fixnum-fits v))))
+      ((eq tag 'var) (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 opnd) valtbl) "fix"))
+      (t nil))))
+
+;; Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits).
+(def xa-air-opt-h-mkbs (n v acc)
+  (if (fx<= n 0) acc (xa-air-opt-h-mkbs (fx- n 1) v (cons v acc))))
+
+;; Pairwise-AND of two equal-length boolean lists.
+(def xa-air-opt-h-and-bools (xs ys acc)
+  (cond
+    ((or (null xs) (null ys)) (reverse acc))
+    (t (xa-air-opt-h-and-bools (cdr xs) (cdr ys) (cons (and (car xs) (car ys)) acc)))))
+
+;; Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil.
+(def xa-air-opt-h-ret-args-fix (args valtbl i nrets acc)
+  (if (fx>= i nrets)
+    (reverse acc)
+    (let ((a (if (fx< i (xa-list-len args)) (nth i args) nil)))
+      (xa-air-opt-h-ret-args-fix args valtbl (fx+ i 1) nrets
+        (cons (and (not (null a)) (xa-air-opt-h-op-proven-fix-p a valtbl)) acc)))))
+
+;; Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable.
+(def xa-air-opt-h-ret-slot-fix (term valtbl fn-fix-map nrets)
+  (let* ((op (str (xa-air-term-op term)))
+         (args (xa-air-term-args term)))
+    (cond
+      ((equal op "ret") (xa-air-opt-h-ret-args-fix args valtbl 0 nrets nil))
+      ((or (equal op "tailcall") (equal op "tailcall.u"))
+       (let* ((cn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                    (str (xa-air-v-op-arg1 (car args))) nil))
+              (entry (if (null cn) nil (get fn-fix-map cn))))
+         (if (and (not (null entry)) (fx= (xa-list-len entry) nrets)) entry nil)))
+      (t nil))))
+
+;; Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
+;; terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
+(def xa-air-opt-h-fn-slot-fix-visit-blks (blocks b nb valtbl fn-fix-map nrets acc)
+  (if (fx>= b nb)
+    (if (null acc) (xa-air-opt-h-mkbs nrets nil nil) acc)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (op (if (null term) nil (str (xa-air-term-op term)))))
+      (cond
+        ((or (null op) (equal op "jump") (equal op "br") (equal op "switch"))
+         (xa-air-opt-h-fn-slot-fix-visit-blks blocks (fx+ b 1) nb valtbl fn-fix-map nrets acc))
+        ((or (equal op "ret") (equal op "tailcall") (equal op "tailcall.u"))
+         (let* ((this (xa-air-opt-h-ret-slot-fix term valtbl fn-fix-map nrets))
+                (this2 (if (null this) (xa-air-opt-h-mkbs nrets nil nil) this))
+                (nacc (if (null acc) this2 (xa-air-opt-h-and-bools acc this2 nil))))
+           (xa-air-opt-h-fn-slot-fix-visit-blks blocks (fx+ b 1) nb valtbl fn-fix-map nrets nacc)))
+        (t (xa-air-opt-h-mkbs nrets nil nil))))))
+
+;; Seeds GFP with all-true booleans for every local fn with at least one return.
+(def xa-air-opt-h-fn-slot-fix-init (funcs acc)
+  (if (null funcs)
+    acc
+    (let* ((fn (car funcs))
+           (nrets (xa-list-len (xa-air-fn-rets fn))))
+      (xa-air-opt-h-fn-slot-fix-init (cdr funcs)
+        (if (fx<= nrets 0) acc (put acc (xa-air-fn-name fn) (xa-air-opt-h-mkbs nrets t nil)))))))
+
+;; One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
+(def xa-air-opt-h-fn-slot-fix-iter (funcs acc chg prev-map)
+  (if (null funcs)
+    (cons acc chg)
+    (let* ((fn (car funcs))
+           (nrets (xa-list-len (xa-air-fn-rets fn))))
+      (if (fx<= nrets 0)
+        (xa-air-opt-h-fn-slot-fix-iter (cdr funcs) acc chg prev-map)
+        (let* ((bs (xa-air-opt-h-fn-slot-fix-visit-blks (xa-air-fn-blocks fn) 0
+                     (vec-len (xa-air-fn-blocks fn)) (xa-air-fn-valtbl fn) prev-map nrets nil))
+               (name (xa-air-fn-name fn))
+               (diff (not (equal (get prev-map name) bs))))
+          (xa-air-opt-h-fn-slot-fix-iter (cdr funcs) (put acc name bs) (or chg diff) prev-map))))))
+
+;; Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
+;; bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
+;; function whose matching slot is not proven fix.
+(def xa-air-opt-h-fn-slot-fix-fp (funcs prev iter maxi)
+  (if (fx>= iter maxi)
+    (map)
+    (let ((r (xa-air-opt-h-fn-slot-fix-iter funcs (map) nil prev)))
+      (if (not (cdr r)) (car r) (xa-air-opt-h-fn-slot-fix-fp funcs (car r) (fx+ iter 1) maxi)))))
+
+;; Public builder: returns the converged fn-slot-fix-map keyed by local fn name.
+(def xa-air-opt-h-fn-slot-fix-build (funcs)
+  (xa-air-opt-h-fn-slot-fix-fp funcs (xa-air-opt-h-fn-slot-fix-init funcs (map)) 0 8))
+
+;; Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+(def xa-air-opt-h-inline-mv-slot-facts (fix-bs dsts acc)
   (if (null dsts)
     (reverse acc)
-    (let ((d0 (car dsts)))
-      (xa-air-opt-h-inline-post-params (cdr dsts) nil
-        (cons (list (xa-air-v-dst-name d0) (xa-air-v-dst-type d0) facts) acc)))))
+    (xa-air-opt-h-inline-mv-slot-facts
+      (if (pairp fix-bs) (cdr fix-bs) nil) (cdr dsts)
+      (cons (if (and (pairp fix-bs) (car fix-bs)) (list "fix") nil) acc))))
+
+;; Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
+;; multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
+(def xa-air-opt-h-inline-post-slot-facts (dsts callee-name fn-fix-m scalar-facts)
+  (cond
+    ((null dsts) nil)
+    ((null (cdr dsts)) (list scalar-facts))
+    (t (xa-air-opt-h-inline-mv-slot-facts (get fn-fix-m callee-name) dsts nil))))
+
+;; Makes one continuation parameter per call result; `per-slot-facts` lists the facts attached to each dst in
+;; order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
+;; `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
+(def xa-air-opt-h-inline-post-params (dsts per-slot-facts acc)
+  (if (null dsts)
+    (reverse acc)
+    (let ((d0 (car dsts))
+          (sf (if (pairp per-slot-facts) (car per-slot-facts) nil)))
+      (xa-air-opt-h-inline-post-params (cdr dsts)
+        (if (pairp per-slot-facts) (cdr per-slot-facts) nil)
+        (cons (list (xa-air-v-dst-name d0) (xa-air-v-dst-type d0) sf) acc)))))
 
 ;; Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 ;; types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-(def xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map
+(def xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m
                                 cur-bid cur-bname cur-bparams cur-battrs orig-nb
                                 used-names cur-vt cnt used-bnames b-cnt next-bid
                                 ret-subst added blks-m extra-blks-m acc chg)
@@ -2249,7 +2364,7 @@
                  (if (equal cn caller-name) nil (get cand-map cn)))
                nil)))
       (if (null callee)
-        (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
+        (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
           cur-bid cur-bname cur-bparams cur-battrs orig-nb
           used-names cur-vt cnt used-bnames b-cnt next-bid
           ret-subst added blks-m extra-blks-m (cons ins acc) (or chg sub-chg))
@@ -2273,7 +2388,7 @@
                       (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb caller-name))))
           (cond
             ((null can-inline)
-             (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
+             (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                cur-bid cur-bname cur-bparams cur-battrs orig-nb
                used-names cur-vt cnt used-bnames b-cnt next-bid
                ret-subst added blks-m extra-blks-m (cons ins acc) (or chg sub-chg)))
@@ -2288,7 +2403,7 @@
                     (srets (xa-air-opt-h-inline-subst-ops ret-args (nth 3 cl) nil))
                     (br (xa-air-opt-h-inline-bind-rets dsts srets csrc ret-subst (nth 4 cl) 0))
                     (net-added (fx- (fx+ cni (fx+ (nth 5 bp) (nth 2 br))) 1)))
-               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
+               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                  cur-bid cur-bname cur-bparams cur-battrs orig-nb
                  (nth 0 cl) (nth 1 cl) (nth 2 cl) used-bnames b-cnt next-bid
                  (nth 0 br) (fx+ added net-added) blks-m extra-blks-m (nth 1 br) t)))
@@ -2326,15 +2441,17 @@
                     (post-bid next-bid1)
                     (next-bid2 (fx+ post-bid 1))
                     (post-params (xa-air-opt-h-inline-post-params dsts
-                                   (if (null (cdr dsts)) (xa-air-inst-facts ins) nil) nil))
+                                   (xa-air-opt-h-inline-post-slot-facts dsts
+                                     (xa-air-fn-name callee) fn-fix-m (xa-air-inst-facts ins))
+                                   nil))
                     (net-added (fx+ tot-cni (fx+ bp-emit cnb))))
-               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
+               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                  post-bid post-bn post-params nil orig-nb
                  u2 vt2 cnt2 ub2 bc2 next-bid2
                  ret-subst (fx+ added net-added) blks-m1 ex2 nil t)))))))))
 
 ;; Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
-(def xa-air-opt-h-inline-rpo-loop (rpo blocks orig-nb caller-name caller-caps cand-map
+(def xa-air-opt-h-inline-rpo-loop (rpo blocks orig-nb caller-name caller-caps cand-map fn-fix-m
                                    used-names cur-vt cnt used-bnames b-cnt next-bid
                                    ret-subst added blks-m extra-blks-m)
   (if (null rpo)
@@ -2342,7 +2459,7 @@
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (ir (xa-air-opt-h-inline-insts insts 0 (vec-len insts) caller-name caller-caps cand-map
+           (ir (xa-air-opt-h-inline-insts insts 0 (vec-len insts) caller-name caller-caps cand-map fn-fix-m
                  b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-attrs blk) orig-nb
                  used-names cur-vt cnt used-bnames b-cnt next-bid
                  ret-subst added blks-m extra-blks-m nil nil))
@@ -2374,7 +2491,7 @@
            (nex (if (fx>= fin-bid orig-nb)
                   (put ex1 fin-bid fin-blk)
                   ex1)))
-      (xa-air-opt-h-inline-rpo-loop (cdr rpo) blocks orig-nb caller-name caller-caps cand-map
+      (xa-air-opt-h-inline-rpo-loop (cdr rpo) blocks orig-nb caller-name caller-caps cand-map fn-fix-m
         u1 vt1 cnt1 ub1 bc1 nbid1 rsub1 add1 nblks-m nex))))
 
 ;; Converts a block vector into a reversed list for O(N) appending of newly cloned inline blocks.
@@ -2391,7 +2508,7 @@
       (cons (get extra-blks-m b) acc))))
 
 ;; Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
-(def xa-air-opt-h-inline-fn (fn cand-map)
+(def xa-air-opt-h-inline-fn (fn cand-map fn-fix-m)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
     (if (fx<= nb 0)
@@ -2403,7 +2520,7 @@
              (used-bnames (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)))
              (caller-caps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
              (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn)))))
-             (rr (xa-air-opt-h-inline-rpo-loop rpo blocks nb (xa-air-fn-name fn) caller-caps cand-map
+             (rr (xa-air-opt-h-inline-rpo-loop rpo blocks nb (xa-air-fn-name fn) caller-caps cand-map fn-fix-m
                    used-names valtbl 0 used-bnames 0 nb (map) 0 (map) (map)))
              (ret-subst (nth 0 rr))
              (blks-m (nth 1 rr))
@@ -2424,12 +2541,12 @@
             (xa-air-opt-rebuild-fn fn blks2)))))))
 
 ;; Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
-(def xa-air-opt-h-inline-fns-loop (fns orig cand-map acc chg)
+(def xa-air-opt-h-inline-fns-loop (fns orig cand-map fn-fix-m acc chg)
   (if (null fns)
     (if chg (reverse acc) orig)
     (let* ((fn (car fns))
-           (nfn (xa-air-opt-h-inline-fn fn cand-map)))
-      (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map
+           (nfn (xa-air-opt-h-inline-fn fn cand-map fn-fix-m)))
+      (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map fn-fix-m
         (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
 ;; Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
@@ -2559,17 +2676,19 @@
       (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
                           (xa-air-opt-h-inline-build-cands devirt-fns data-kinds (map))))
-             (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 nil nil)))
+             (fix-m1 (xa-air-opt-h-fn-slot-fix-build devirt-fns))
+             (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m1 nil nil)))
         (if (eq pass1 devirt-fns)
           pass1
           (let* ((cand-p1 (xa-air-opt-h-inline-build-cands pass1 data-kinds (map)))
                  (devirt2 (if (fx= (map-len cand-p1) 0) pass1
                             (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
                  (cand-map3 (if (eq devirt2 pass1) cand-p1
-                              (xa-air-opt-h-inline-build-cands devirt2 data-kinds (map)))))
+                              (xa-air-opt-h-inline-build-cands devirt2 data-kinds (map))))
+                 (fix-m2 (xa-air-opt-h-fn-slot-fix-build devirt2)))
             (if (fx= (map-len cand-map3) 0)
               devirt2
-              (xa-air-opt-h-inline-fns-loop devirt2 devirt2 cand-map3 nil nil))))))))
+              (xa-air-opt-h-inline-fns-loop devirt2 devirt2 cand-map3 fix-m2 nil nil))))))))
 
 ;; Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 (def xa-air-opt-h-known-clo-origin (opnd caller)

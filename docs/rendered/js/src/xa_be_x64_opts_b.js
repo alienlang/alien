@@ -993,6 +993,8 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 175n:
     case 176n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return 0n;
     }
@@ -1277,6 +1279,8 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 175n:
     case 176n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return ins;
     }
@@ -1536,7 +1540,30 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         (op === 54n) ||
         (op === 55n) ||
         (op === 68n) ||
-        (op === 75n))) {
+        (op === 75n) ||
+        (op === 82n) ||
+        (op === 83n) ||
+        (op === 85n) ||
+        (op === 86n) ||
+        (op === 87n) ||
+        (op === 88n) ||
+        (op === 89n) ||
+        (op === 90n) ||
+        (op === 91n) ||
+        (op === 94n) ||
+        (op === 99n) ||
+        (op === 100n) ||
+        (op === 101n) ||
+        (op === 102n) ||
+        (op === 116n) ||
+        (op === 117n) ||
+        (op === 118n) ||
+        (op === 119n) ||
+        (op === 152n) ||
+        (op === 168n) ||
+        (op === 179n) ||
+        (op === 180n) ||
+        (op === 181n))) {
         return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
       } else if (((op === 57n) ||
         (op === 58n) ||
@@ -1545,9 +1572,22 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         (op === 65n) ||
         (op === 66n) ||
         (op === 67n) ||
+        (op === 80n) ||
+        (op === 84n) ||
+        (op === 93n) ||
+        (op === 96n) ||
+        (op === 98n) ||
+        (op === 115n) ||
         (op === 137n) ||
-        (op === 138n))) {
+        (op === 138n) ||
+        (op === 151n))) {
         if (((nth(1n, ins) === 4n) || (nth(1n, ins) === 5n))) {
+          return null;
+        } else {
+          return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
+        }
+      } else if (((op === 79n) || (op === 81n) || (op === 92n) || (op === 95n) || (op === 97n) || (op === 114n))) {
+        if (((nth(2n, ins) === 4n) || (nth(2n, ins) === 5n))) {
           return null;
         } else {
           return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
@@ -1618,12 +1658,17 @@ function xaBeX64RemapCalleeSaved(ir, fr, cloSelfVids, hasFpGetP, callArityM) {
   if (((ir === null) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     al_truthy(xaBeX64FrCountedP(fr)) ||
-    (xaBeX64FrSavedRawOffs(fr) === null) ||
     (!(xaBeX64FrProfFid(fr) === null)) ||
     al_truthy(xaBeX64FrHasSimd(fr)) ||
     (xaBeX64FrAllocaBase(fr) < 0n) ||
     al_truthy(hasFpGetP))) {
     return ir;
+  } else if ((xaBeX64FrSavedRawOffs(fr) === null)) {
+    if (al_truthy(xaBeX64RcsCanStripFrameP(ir, null))) {
+      return xaBeX64RcsStripFrame(ir, null, null);
+    } else {
+      return ir;
+    }
   } else {
     const sb = xaBeX64RcsBuildSaved(xaBeX64FrSavedRawOffs(fr), null, new Map(), 0n);
     const csList = nth(0n, sb);

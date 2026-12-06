@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 227 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -463,11 +463,20 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 159n:
     case 160n:
     case 179n:
+    case 181n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
       } else {
         return 4n;
+      }
+    }
+    case 180n:
+    {
+      if ((nth(1n, ins) >= 8n)) {
+        return 9n;
+      } else {
+        return 8n;
       }
     }
     case 164n:
@@ -1461,6 +1470,14 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return xaEncGsbaseRaw(3n, nth(1n, ins), acc);
     }
+    case 180n:
+    {
+      return xaEncMovdquXripRaw(nth(1n, ins), nth(2n, ins), vaddr, lbls, acc);
+    }
+    case 181n:
+    {
+      return xaEncXxRaw(102n, 100n, nth(1n, ins), nth(2n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
@@ -1933,6 +1950,22 @@ export function xaEncRipopDst(opc: unknown, r: unknown, lbl: unknown, dst: unkno
 /** Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32). */
 export function xaEncRipopRaw(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   return xaEncRipopDst(opc, r, lbl, xaLookupLabel(lbl, lbls), vaddr, acc);
+}
+
+/** Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target. */
+export function xaEncMovdquXripDst(xmm: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
+  const x = xaChkReg16(xmm, "movdqu-xrip");
+  const hi = xaRegHi(x);
+  const mrm = xaModrm(0n, xaRegLo(x), 5n);
+  const sz = ((hi === 1n) ? 9n : 8n);
+  const rel = xaChkI32Lbl(al_wrap((dst - al_wrap((vaddr + sz)))), lbl);
+  const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
+  return cons(xaPkU32(rel), cons(pfx, acc));
+}
+
+/** Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`). */
+export function xaEncMovdquXripRaw(xmm: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+  return xaEncMovdquXripDst(xmm, lbl, xaLookupLabel(lbl, lbls), vaddr, acc);
 }
 
 /** Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs. */
@@ -2789,6 +2822,21 @@ export function xaStreamEncRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: 
   }
 }
 
+/** Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref. */
+export function xaStreamEncMovdquXrip(xmm: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+  const dst = xaLblGetVal(lbl, lbls);
+  if ((dst === null)) {
+    const x = xaChkReg16(xmm, "movdqu-xrip");
+    const hi = xaRegHi(x);
+    const mrm = xaModrm(0n, xaRegLo(x), 5n);
+    const sz = ((hi === 1n) ? 9n : 8n);
+    const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
+    return cons(cons(lbl, al_wrap((vaddr + sz))), cons(pfx, acc));
+  } else {
+    return xaEncMovdquXripDst(xmm, lbl, dst, vaddr, acc);
+  }
+}
+
 /**
  * Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
  * cons pair) for allocation-free short-branch checks.
@@ -3115,6 +3163,11 @@ export function xaStreamFnEncInst(ins: unknown, vaddr: unknown, gtbl: unknown, l
     {
       const lbl = nth(1n, ins);
       return xaStreamEncRipop(137n, nth(2n, ins), lbl, vaddr, (numberp(lbl) ? ltbl : gtbl), acc);
+    }
+    case 180n:
+    {
+      const lbl = nth(2n, ins);
+      return xaStreamEncMovdquXrip(nth(1n, ins), lbl, vaddr, (numberp(lbl) ? ltbl : gtbl), acc);
     }
     case 6n:
     {
@@ -4047,6 +4100,29 @@ export function xaObjX64ClassifyLbl(lbl: unknown, textM: unknown, dataM: unknown
   }
 }
 
+/** Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`. */
+// local
+function xaObjX64EncMovdquXrip(ins: unknown, pos: unknown, sz: unknown, textM: unknown, dataM: unknown, bssM: unknown, extM: unknown, bytesAcc: unknown, relsAcc: unknown): unknown {
+  const x = xaChkReg16(nth(1n, ins), "movdqu-xrip");
+  const lbl = nth(2n, ins);
+  const hi = xaRegHi(x);
+  const mrm = xaModrm(0n, xaRegLo(x), 5n);
+  const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
+  const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
+  const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + sz)))) : 0n);
+  const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
+  const nb = cons(xaPkU32(disp), cons(pfx, bytesAcc));
+  const nr = (
+    al_truthy(localP)
+      ? relsAcc
+      : cons(
+        [al_wrap((pos + ((hi === 1n) ? 5n : 4n))), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + sz))],
+        relsAcc
+      )
+  );
+  return cons(nb, nr);
+}
+
 /**
  * Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
  * RIP and external PLT32 relocs.
@@ -4135,6 +4211,11 @@ export function xaObjX64Pass2Code(insts: unknown, pos: unknown, textM: unknown, 
             : cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc)
         );
         return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr);
+      }
+      case 180n:
+      {
+        const res = xaObjX64EncMovdquXrip(ins, pos, sz, textM, dataM, bssM, extM, bytesAcc, relsAcc);
+        return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, head(res), tail(res));
       }
       case 47n:
       {
@@ -4510,6 +4591,11 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
             : cons([al_wrap((pos + 3n)), sym("x64-pc32"), skind, lbl, 0n, al_wrap((pos + 7n))], relsAcc)
         );
         return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, nb, nr, tcR15P, win64P);
+      }
+      case 180n:
+      {
+        const res = xaObjX64EncMovdquXrip(ins, pos, sz, textM, dataM, bssM, extM, bytesAcc, relsAcc);
+        return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, head(res), tail(res), tcR15P, win64P);
       }
       case 47n:
       {

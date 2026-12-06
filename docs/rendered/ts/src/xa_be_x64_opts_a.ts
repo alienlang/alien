@@ -474,6 +474,8 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 175n:
     case 176n:
     case 179n:
+    case 180n:
+    case 181n:
     {
       return live;
     }
@@ -559,6 +561,8 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 175n:
       case 176n:
       case 179n:
+      case 180n:
+      case 181n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -1882,7 +1886,15 @@ export function xaBeX64LvRewriteBlk(revInsts: unknown, live: unknown, out: unkno
         );
       })())) ? [148n, nth(1n, ins0), nth(2n, ins0), nth(2n, ins0), xaBeX64MulLeaSc(nth(3n, ins0)), 0n] : ins0))));
     const op = head(ins);
-    if (al_truthy(xaBeX64LvDeadDefP(ins, live))) {
+    if ((al_truthy(xaBeX64LvDeadDefP(ins, live)) ||
+      ((op === 145n) &&
+        (nth(1n, ins) === 8n) &&
+        (nth(2n, ins) === nth(3n, ins)) &&
+        pairp(out) &&
+        (head(head(out)) === 39n) &&
+        (nth(3n, head(out)) === nth(2n, ins)) &&
+        (!(nth(1n, head(out)) === nth(2n, ins))) &&
+        ((head(outLives) & al_wrap((1n << (nth(2n, ins) & 63n)))) === 0n)))) {
       return xaBeX64LvRewriteBlk(rem, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin);
     } else if ((out === null)) {
       const nlive = xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask);
@@ -3593,6 +3605,8 @@ export function xaBeX64LeaCse(xs: unknown, ref: unknown, lm: unknown, acc: unkno
         case 175n:
         case 176n:
         case 179n:
+        case 180n:
+        case 181n:
         {
           return true;
         }
