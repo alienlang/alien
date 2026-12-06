@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 10 structs | 28 effectful]
+// [Alien pure view (rust) | 130 fns, 12 structs | 43 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19,480 +19,40 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h3 {
-    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+    // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
     use acr_quic as q;
 
-    /// Emit the continuation bytes of a prefix integer, 7 bits at a time.
-    // local
-    fn qint_tail(v: i64, acc: Vec<String>) -> String {
-        if (v < 128) {
-            bytes_concat(reverse(cons(bytes_byte(v), acc)))
-        } else {
-            qint_tail((v >> 7), cons(bytes_byte((128 | (v & 127))), acc))
-        }
-    }
+    use acr_h3_qpack as qp;
 
     /// Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
     pub fn qpack_encode_int(flags: i64, n: i64, v: i64) -> String {
-        let maxp = al_wrap((al_wrap((1 << (n & 63))) - 1));
-        if (v < maxp) {
-            bytes_byte((flags | v))
-        } else {
-            concat(bytes_byte((flags | maxp)), qint_tail(al_wrap((v - maxp)), None))
-        }
-    }
-
-    /// Largest prefix integer accepted (2^53 - 1), far below the fixnum range so sums never wrap.
-    // local
-    fn qint_max() -> i64 {
-        9007199254740991
-    }
-
-    /// Fold continuation bytes, rejecting a shift beyond 49 bits and any value above qint-max, so a
-    /// hostile encoding can never wrap into a negative index or length.
-    // local
-    fn qint_loop(s: String, off: i64, acc: i64, shift: i64) -> Option<(i64, i64)> {
-        if ((off >= s.len()) || (shift > 49)) {
-            None
-        } else if (al_at(s, off) < 128) {
-            let v = al_wrap((acc + al_wrap((al_at(s, off) << (shift & 63)))));
-            if ((v < 0) || (v > qint_max())) {
-                None
-            } else {
-                cons(v, al_wrap((off + 1)))
-            }
-        } else {
-            qint_loop(s, al_wrap((off + 1)), al_wrap((acc + al_wrap(((al_at(s, off) & 127) << (shift & 63))))), al_wrap((shift + 7)))
-        }
+        qp::qpack_encode_int(flags, n, v)
     }
 
     /// Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized.
     pub fn qpack_decode_int(s: String, off: i64, n: i64) -> Option<(i64, i64)> {
-        if ((off < 0) || (off >= s.len()) || (n < 1) || (n > 8)) {
-            None
-        } else {
-            let maxp = al_wrap((al_wrap((1 << (n & 63))) - 1));
-            let v = (al_at(s, off) & maxp);
-            if (v < maxp) {
-                cons(v, al_wrap((off + 1)))
-            } else {
-                qint_loop(s, al_wrap((off + 1)), maxp, 0)
-            }
-        }
+        qp::qpack_decode_int(s, off, n)
     }
 
-    /// Encode a raw (non-Huffman) string literal with an n-bit length prefix under flags.
-    // local
-    fn qstr(flags: i64, n: i64, s: String) -> String {
-        concat(qpack_encode_int(flags, n, s.len()), s)
-    }
-
-    /// Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected.
-    // local
-    fn qstr_dec(s: String, off: i64, n: i64) -> Option<(String, i64)> {
-        if ((off >= s.len()) || ((al_at(s, off) & al_wrap((1 << (n & 63)))) == al_wrap((1 << (n & 63))))) {
-            None
-        } else {
-            let r = qpack_decode_int(s, off, n);
-            if (r.is_none() || (head(r) < 0) || (al_wrap((tail(r) + head(r))) > s.len())) {
-                None
-            } else {
-                cons(
-                    (&s[tail(r)..al_wrap((tail(r) + head(r)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    al_wrap((tail(r) + head(r)))
-                )
-            }
-        }
-    }
-
-    /// Static table names, indexed 0..98.
-    // local
-    fn st_names() -> Vec<String> {
-        vec![
-            ":authority",
-            ":path",
-            "age",
-            "content-disposition",
-            "content-length",
-            "cookie",
-            "date",
-            "etag",
-            "if-modified-since",
-            "if-none-match",
-            "last-modified",
-            "link",
-            "location",
-            "referer",
-            "set-cookie",
-            ":method",
-            ":method",
-            ":method",
-            ":method",
-            ":method",
-            ":method",
-            ":method",
-            ":scheme",
-            ":scheme",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            "accept",
-            "accept",
-            "accept-encoding",
-            "accept-ranges",
-            "access-control-allow-headers",
-            "access-control-allow-headers",
-            "access-control-allow-origin",
-            "cache-control",
-            "cache-control",
-            "cache-control",
-            "cache-control",
-            "cache-control",
-            "cache-control",
-            "content-encoding",
-            "content-encoding",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "content-type",
-            "range",
-            "strict-transport-security",
-            "strict-transport-security",
-            "strict-transport-security",
-            "vary",
-            "vary",
-            "x-content-type-options",
-            "x-xss-protection",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            ":status",
-            "accept-language",
-            "access-control-allow-credentials",
-            "access-control-allow-credentials",
-            "access-control-allow-headers",
-            "access-control-allow-methods",
-            "access-control-allow-methods",
-            "access-control-allow-methods",
-            "access-control-expose-headers",
-            "access-control-request-headers",
-            "access-control-request-method",
-            "access-control-request-method",
-            "alt-svc",
-            "authorization",
-            "content-security-policy",
-            "early-data",
-            "expect-ct",
-            "forwarded",
-            "if-range",
-            "origin",
-            "purpose",
-            "server",
-            "timing-allow-origin",
-            "upgrade-insecure-requests",
-            "user-agent",
-            "x-forwarded-for",
-            "x-frame-options",
-            "x-frame-options"
-        ]
-    }
-
-    /// Static table values, indexed 0..98.
-    // local
-    fn st_values() -> Vec<String> {
-        vec![
-            "",
-            "/",
-            "0",
-            "",
-            "0",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "CONNECT",
-            "DELETE",
-            "GET",
-            "HEAD",
-            "OPTIONS",
-            "POST",
-            "PUT",
-            "http",
-            "https",
-            "103",
-            "200",
-            "304",
-            "404",
-            "503",
-            "*/*",
-            "application/dns-message",
-            "gzip, deflate, br",
-            "bytes",
-            "cache-control",
-            "content-type",
-            "*",
-            "max-age=0",
-            "max-age=2592000",
-            "max-age=604800",
-            "no-cache",
-            "no-store",
-            "public, max-age=31536000",
-            "br",
-            "gzip",
-            "application/dns-message",
-            "application/javascript",
-            "application/json",
-            "application/x-www-form-urlencoded",
-            "image/gif",
-            "image/jpeg",
-            "image/png",
-            "text/css",
-            "text/html; charset=utf-8",
-            "text/plain",
-            "text/plain;charset=utf-8",
-            "bytes=0-",
-            "max-age=31536000",
-            "max-age=31536000; includesubdomains",
-            "max-age=31536000; includesubdomains; preload",
-            "accept-encoding",
-            "origin",
-            "nosniff",
-            "1; mode=block",
-            "100",
-            "204",
-            "206",
-            "302",
-            "400",
-            "403",
-            "421",
-            "425",
-            "500",
-            "",
-            "FALSE",
-            "TRUE",
-            "*",
-            "get",
-            "get, post, options",
-            "options",
-            "content-length",
-            "content-type",
-            "get",
-            "post",
-            "clear",
-            "",
-            "script-src 'none'; object-src 'none'; base-uri 'none'",
-            "1",
-            "",
-            "",
-            "",
-            "",
-            "prefetch",
-            "",
-            "*",
-            "1",
-            "",
-            "",
-            "deny",
-            "sameorigin"
-        ]
-    }
-
-    /// Number of static table entries.
+    /// Number of static table entries (99).
     pub fn qpack_static_count() -> i64 {
-        99
+        qp::qpack_static_count()
     }
 
     /// Static table entry i as (name . value); i must be 0..98.
     pub fn qpack_static_entry(i: i64) -> (String, String) {
-        cons(al_at(st_names(), i), al_at(st_values(), i))
+        qp::qpack_static_entry(i)
     }
 
-    /// Index of the first entry matching name (and value when want-value), or -1.
-    // local
-    fn st_find(ns: Vec<String>, vs: Vec<String>, name: String, value: String, want_value: bool, i: i64) -> i64 {
-        if (i >= 99) {
-            -1
-        } else if ((al_at(ns, i) == name) && ((!al_truthy(&(want_value))) || (al_at(vs, i) == value))) {
-            i
-        } else {
-            st_find(ns, vs, name, value, want_value, al_wrap((i + 1)))
-        }
-    }
-
-    /// Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
-    // local
-    fn enc_field_fast(name: String, value: String) -> String {
-        if ((name == ":method") && (value == "GET")) {
-            bytes_byte(209)
-        } else if ((name == ":method") && (value == "POST")) {
-            bytes_byte(212)
-        } else if ((name == ":scheme") && (value == "https")) {
-            bytes_byte(215)
-        } else if ((name == ":status") && (value == "200")) {
-            bytes_byte(217)
-        } else if ((name == ":path") && (value == "/")) {
-            bytes_byte(193)
-        } else if (name == ":path") {
-            concat(bytes_byte(81), qstr(0, 7, value))
-        } else if ((name == ":authority") && (value.len() > 0)) {
-            concat(bytes_byte(80), qstr(0, 7, value))
-        } else {
-            ""
-        }
-    }
-
-    /// Encode one field line: indexed (static) when exact, else literal with static name reference,
-    /// else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
-    // local
-    fn enc_field(ns: Vec<String>, vs: Vec<String>, name: String, value: String) -> String {
-        let fast = enc_field_fast(name, value);
-        if (fast.len() > 0) {
-            fast
-        } else {
-            let exact = st_find(ns, vs, name, value, true, 0);
-            if (exact >= 0) {
-                qpack_encode_int(192, 6, exact)
-            } else {
-                let ni = st_find(ns, vs, name, "", None, 0);
-                if (ni >= 0) {
-                    concat(qpack_encode_int(80, 4, ni), qstr(0, 7, value))
-                } else {
-                    concat(qstr(32, 3, name), qstr(0, 7, value))
-                }
-            }
-        }
-    }
-
-    /// Encode field lines in order.
-    // local
-    fn enc_fields(ns: Vec<String>, vs: Vec<String>, fs: Vec<(String, String)>, acc: Vec<String>) -> String {
-        if fs.is_none() {
-            bytes_concat(reverse(acc))
-        } else {
-            enc_fields(ns, vs, tail(fs), cons(enc_field(ns, vs, head(head(fs)), tail(head(fs))), acc))
-        }
-    }
-
-    /// Encode a field section: zero Required Insert Count and Delta Base prefix, then the field lines.
+    /// Encode a static-only field section (Required Insert Count = 0, Delta Base = 0).
     pub fn qpack_encode_field_section(fields: Vec<(String, String)>) -> String {
-        concat(bytes_byte(0), bytes_byte(0), enc_fields(st_names(), st_values(), fields, None))
+        qp::qpack_encode_field_section_static(fields)
     }
 
-    /// Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
-    /// never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
-    // local
-    fn dec_field(ns: Vec<String>, vs: Vec<String>, s: String, off: i64) -> Option<((String, String), i64)> {
-        let b = al_at(s, off);
-        if ((b & 192) == 192) {
-            let r = qpack_decode_int(s, off, 6);
-            if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
-                None
-            } else {
-                cons(cons(al_at(ns, head(r)), al_at(vs, head(r))), tail(r))
-            }
-        } else if ((b & 208) == 80) {
-            let r = qpack_decode_int(s, off, 4);
-            if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
-                None
-            } else {
-                let v = qstr_dec(s, tail(r), 7);
-                if v.is_none() {
-                    None
-                } else {
-                    cons(cons(al_at(ns, head(r)), head(v)), tail(v))
-                }
-            }
-        } else if ((b & 224) == 32) {
-            let nm = qstr_dec(s, off, 3);
-            if nm.is_none() {
-                None
-            } else {
-                let v = qstr_dec(s, tail(nm), 7);
-                if v.is_none() {
-                    None
-                } else {
-                    cons(cons(head(nm), head(v)), tail(v))
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
-    /// counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
-    // local
-    fn max_field_section_size() -> i64 {
-        65536
-    }
-
-    /// Most field lines accepted in one field section.
-    // local
-    fn max_field_lines() -> i64 {
-        1024
-    }
-
-    /// Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
-    /// or the line count passes its limit, so a small encoded block cannot expand without bound.
-    // local
-    fn dec_fields(ns: Vec<String>, vs: Vec<String>, s: String, off: i64, size: i64, n: i64, acc: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
-        if (off >= s.len()) {
-            reverse(acc)
-        } else {
-            let r = dec_field(ns, vs, s, off);
-            if r.is_none() {
-                None
-            } else {
-                let sz = al_wrap((size + al_wrap((32 + al_wrap((head(head(r)).len() + tail(head(r)).len()))))));
-                if ((sz > max_field_section_size()) || (n >= max_field_lines())) {
-                    None
-                } else {
-                    dec_fields(ns, vs, s, tail(r), sz, al_wrap((n + 1)), cons(head(r), acc))
-                }
-            }
-        }
-    }
-
-    /// Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
-    /// Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
-    /// allowed since the section references no dynamic entry. Sections larger than the advertised
-    /// field section size are rejected, and an empty section decodes to the empty list.
+    /// Decode a static-only field section (rejecting dynamic references and Huffman literals).
     pub fn qpack_decode_field_section(s: String) -> Option<Vec<(String, String)>> {
-        let ric = qpack_decode_int(s, 0, 8);
-        if (ric.is_none() ||
-            (!(head(ric) == 0)) ||
-            (tail(ric) >= s.len()) ||
-            ((al_at(s, tail(ric)) & 128) == 128)) {
-            None
-        } else {
-            let base = qpack_decode_int(s, tail(ric), 7);
-            if base.is_none() {
-                None
-            } else {
-                dec_fields(st_names(), st_values(), s, tail(base), 0, 0, None)
-            }
-        }
+        qp::qpack_decode_field_section_static(s)
     }
 
     /// Value of the first field named name, or "".
@@ -573,18 +133,23 @@ pub mod acr_h3 {
         concat(vlq(head(p)), vlq(tail(p).len()), tail(p))
     }
 
-    /// Concatenated wire encoding of several frames.
-    pub fn h3_encode_frames(fs: Vec<H3Frame>) -> String {
-        bytes_concat(h3_enc_list(fs, None))
-    }
-
-    /// Encode frames into an ordered chunk list.
+    /// Append type varint, length varint, and payload of each frame into a single reversed chunk list.
     // local
-    fn h3_enc_list(fs: Vec<H3Frame>, acc: Vec<String>) -> Vec<String> {
+    fn h3_enc_parts(fs: Vec<H3Frame>, acc: Vec<String>) -> Vec<String> {
         if fs.is_none() {
             reverse(acc)
         } else {
-            h3_enc_list(tail(fs), cons(h3_encode_frame(head(fs)), acc))
+            let p = frame_parts(head(fs));
+            h3_enc_parts(tail(fs), cons(tail(p), cons(vlq(tail(p).len()), cons(vlq(head(p)), acc))))
+        }
+    }
+
+    /// Concatenated wire encoding of several frames in a single bytes-concat allocation.
+    pub fn h3_encode_frames(fs: Vec<H3Frame>) -> String {
+        if fs.is_none() {
+            ""
+        } else {
+            bytes_concat(h3_enc_parts(fs, None))
         }
     }
 
@@ -779,16 +344,26 @@ pub mod acr_h3 {
     pub enum H3Ctl {
         H3Stop(Pid<H3Ack>, i64),
         H3GoawaySeen(i64),
+        H3PeerSettings(i64, i64),
+        H3QpackEncBytes(String),
+        H3QpackDecBytes(String),
+        H3QpackEncReq(Pid<H3Ack>, i64, i64, Vec<(String, String)>),
+        H3QpackDecReq(Pid<H3Ack>, i64, i64, String),
+        H3QpackCancel(i64),
+        H3QpackStats(Pid<H3Ack>, i64),
         H3Query(Pid<H3Ack>, i64),
         H3Polling(Pid<H3Ack>, i64),
         H3Claim(Pid<H3Ack>, i64, i64),
         H3Charge(Pid<H3Ack>, i64, i64),
     }
 
-    /// Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused).
+    /// Replies to H3Ctl RPCs.
     #[derive(Debug, Clone, PartialEq)]
     pub enum H3Ack {
         H3Ok(i64, i64),
+        H3EncReply(i64, String),
+        H3DecReply(i64, Option<Vec<(String, String)>>, i64),
+        H3Pair(i64, i64, i64),
     }
 
     /// Running HTTP/3 server handle.
@@ -802,28 +377,29 @@ pub mod acr_h3 {
         H3Server { lst, pid, port }
     }
 
-    /// Connected HTTP/3 client handle: QUIC connection, control stream id and helper actor.
+    /// Connected HTTP/3 client handle: QUIC connection, control stream id, helper actor, authority, and QPACK flag.
     pub struct H3Client {
         pub conn: q::Quicconn,
         pub ctl_sid: i64,
         pub ctl: Pid<H3Ctl>,
         pub host: String,
+        pub qpack: bool,
     }
 
-    pub fn make_h3client(conn: q::Quicconn, ctl_sid: i64, ctl: Pid<H3Ctl>, host: String) -> H3Client {
-        H3Client { conn, ctl_sid, ctl, host }
+    pub fn make_h3client(conn: q::Quicconn, ctl_sid: i64, ctl: Pid<H3Ctl>, host: String, qpack: bool) -> H3Client {
+        H3Client { conn, ctl_sid, ctl, host, qpack }
     }
 
-    /// Our SETTINGS: no dynamic table, no blocked streams, 64 KiB field sections, plus one grease pair.
+    /// Our SETTINGS: QPACK table capacity & blocked stream cap, 64 KiB field sections, plus one grease pair.
     // local
-    fn our_settings() -> H3Frame {
-        acr_h3::H3Frame::H3Settings(vec![cons(1, 0), cons(7, 0), cons(6, 65536), cons(64, 7)])
+    fn our_settings(qcap: i64, qblocked: i64) -> H3Frame {
+        acr_h3::H3Frame::H3Settings(vec![cons(1, qcap), cons(7, qblocked), cons(6, 65536), cons(64, 7)])
     }
 
     /// Control stream preface: stream type 0x00, SETTINGS, then a reserved frame receivers must skip.
     // local
-    fn control_preface() -> String {
-        concat(bytes_byte(0), h3_encode_frame(our_settings()), h3_encode_frame(acr_h3::H3Frame::H3Unknown(33, "grease")))
+    fn control_preface(qcap: i64, qblocked: i64) -> String {
+        concat(bytes_byte(0), h3_encode_frame(our_settings(qcap, qblocked)), h3_encode_frame(acr_h3::H3Frame::H3Unknown(33, "grease")))
     }
 
     /// Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names).
@@ -1214,7 +790,13 @@ pub mod acr_h3 {
     // local
     fn data_body(fs: Vec<H3Frame>, acc: Vec<String>, trailers: bool) -> Option<String> {
         if fs.is_none() {
-            bytes_concat(reverse(acc))
+            if acc.is_none() {
+                ""
+            } else if tail(acc).is_none() {
+                head(acc)
+            } else {
+                bytes_concat(reverse(acc))
+            }
         } else {
             match head(fs) {
                 acr_h3::H3Frame::H3Data(d) => {
@@ -1258,10 +840,14 @@ pub mod acr_h3 {
         }
     }
 
-    /// Split DATA bodies into frames of at most 16 KiB.
+    /// Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB).
     // local
     fn data_frames(body: String, off: i64, acc: Vec<H3Frame>) -> Vec<H3Frame> {
-        if (off >= body.len()) {
+        if ((off == 0) && (body.len() == 0)) {
+            None
+        } else if ((off == 0) && (body.len() <= 16384)) {
+            vec![acr_h3::H3Frame::H3Data(body)]
+        } else if (off >= body.len()) {
             reverse(acc)
         } else {
             let e = (if (al_wrap((off + 16384)) < body.len()) { al_wrap((off + 16384)) } else { body.len() });
@@ -1269,6 +855,29 @@ pub mod acr_h3 {
                 acr_h3::H3Frame::H3Data((&body[off..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
                 acc
             ))
+        }
+    }
+
+    /// Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed.
+    // local
+    fn build_request(fields: Option<Vec<(String, String)>>, rest: Vec<H3Frame>) -> Option<H3Request> {
+        if fields.is_none() {
+            None
+        } else {
+            let body = data_body(rest, None, None);
+            if (body.is_none() ||
+                (!al_truthy(&(request_fields_ok(fields)))) ||
+                (!(al_truthy(&(length_ok(fields, body.len(), true)))))) {
+                None
+            } else {
+                make_h3request(
+                    h3_header_get(fields, ":method"),
+                    h3_header_get(fields, ":path"),
+                    h3_header_get(fields, ":authority"),
+                    regular_fields(fields, None),
+                    body
+                )
+            }
         }
     }
 
@@ -1284,22 +893,7 @@ pub mod acr_h3 {
             } else {
                 match head(fs) {
                     acr_h3::H3Frame::H3Headers(blk) => {
-                        let fields = qpack_decode_field_section(blk);
-                        let body = data_body(tail(fs), None, None);
-                        if (fields.is_none() ||
-                            body.is_none() ||
-                            (!al_truthy(&(request_fields_ok(fields)))) ||
-                            (!(al_truthy(&(length_ok(fields, body.len(), true)))))) {
-                            None
-                        } else {
-                            make_h3request(
-                                h3_header_get(fields, ":method"),
-                                h3_header_get(fields, ":path"),
-                                h3_header_get(fields, ":authority"),
-                                regular_fields(fields, None),
-                                body
-                            )
-                        }
+                        build_request(qpack_decode_field_section(blk), tail(fs))
                     }
                     _ => {
                         None
@@ -1444,23 +1038,39 @@ pub mod acr_h3 {
         }
     }
 
-    /// Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
-    /// responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
-    /// responses keep content-length without DATA.
+    /// Response header fields for r.
     // local
-    fn response_wire(r: H3Response, head_2: bool) -> String {
+    fn response_fields(r: H3Response) -> Vec<(String, String)> {
         let body = h3response_body(r);
         let st = h3response_status(r);
         let bare = ((st == 204) || (st == 304));
-        let fields = append(
-            vec![cons(":status", st.to_string())],
-            user_headers(lower_headers(h3response_headers(r), None), None),
-            (if al_truthy(&(bare)) { None } else { vec![cons("content-length", body.len().to_string())] })
-        );
+        let uhs = h3response_headers(r);
+        let cl = (if al_truthy(&(bare)) { None } else { vec![cons("content-length", body.len().to_string())] });
+        if uhs.is_none() {
+            cons(cons(":status", st.to_string()), cl)
+        } else {
+            append(vec![cons(":status", st.to_string())], user_headers(lower_headers(uhs, None), None), cl)
+        }
+    }
+
+    /// Wire form of a response using a pre-encoded QPACK header block blk.
+    // local
+    fn response_wire_blk(r: H3Response, head_2: bool, blk: String) -> String {
+        let st = h3response_status(r);
         h3_encode_frames(cons(
-            acr_h3::H3Frame::H3Headers(qpack_encode_field_section(fields)),
-            (if (al_truthy(&(head_2)) || al_truthy(&(bare))) { None } else { data_frames(body, 0, None) })
+            acr_h3::H3Frame::H3Headers(blk),
+            if (al_truthy(&(head_2)) || (st == 204) || (st == 304)) {
+                None
+            } else {
+                data_frames(h3response_body(r), 0, None)
+            }
         ))
+    }
+
+    /// Wire form of a response using static-only QPACK encoding.
+    // local
+    fn response_wire(r: H3Response, head_2: bool) -> String {
+        response_wire_blk(r, head_2, qpack_encode_field_section(response_fields(r)))
     }
 
     /// H3 connection error for the first frame that may not appear on a request stream (RFC 9114 Sections
@@ -1525,18 +1135,32 @@ pub mod acr_h3 {
         }
     }
 
+    /// Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent.
+    // local
+    fn setting_val(ps: Vec<(i64, i64)>, k: i64, defval: i64) -> i64 {
+        if ps.is_none() {
+            defval
+        } else if (head(head(ps)) == k) {
+            tail(head(ps))
+        } else {
+            setting_val(tail(ps), k, defval)
+        }
+    }
+
     /// Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
-    /// means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag), and any code >= 256
-    /// is the H3 error to close the connection with.
+    /// means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
+    /// and any code >= 256 is the H3 error to close the connection with.
     pub struct H3CtlStep {
         pub code: i64,
         pub next: i64,
         pub goaway: i64,
         pub settings: bool,
+        pub qcap: i64,
+        pub qblk: i64,
     }
 
-    pub fn make_h3ctlstep(code: i64, next: i64, goaway: i64, settings: bool) -> H3CtlStep {
-        H3CtlStep { code, next, goaway, settings }
+    pub fn make_h3ctlstep(code: i64, next: i64, goaway: i64, settings: bool, qcap: i64, qblk: i64) -> H3CtlStep {
+        H3CtlStep { code, next, goaway, settings, qcap, qblk }
     }
 
     /// Largest control stream buffer kept while waiting for a frame to complete (64 KiB).
@@ -1573,72 +1197,68 @@ pub mod acr_h3 {
         with_vlq_pair(t1(l1), buf, 0, (if l1.is_none() { -1 } else { head(l1) }))
     }
 
-    /// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
-    /// SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
-    /// payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
-    /// the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
-    /// client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
+    /// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
     // local
     fn control_next(buf: String, got: bool, client: bool, last: i64) -> H3CtlStep {
         let st = frame_status(buf, 0);
         if (st < 0) {
-            make_h3ctlstep(262, 0, -1, None)
+            make_h3ctlstep(262, 0, -1, None, 0, 0)
         } else if (declared_len(buf) > ctl_buf_max()) {
-            make_h3ctlstep(263, 0, -1, None)
+            make_h3ctlstep(263, 0, -1, None, 0, 0)
         } else if (st == 0) {
             if (buf.len() > al_wrap((ctl_buf_max() + 16))) {
-                make_h3ctlstep(263, 0, -1, None)
+                make_h3ctlstep(263, 0, -1, None, 0, 0)
             } else {
-                make_h3ctlstep(0, 0, -1, None)
+                make_h3ctlstep(0, 0, -1, None, 0, 0)
             }
         } else {
             let r = frame_at(buf, 0);
             if r.is_none() {
-                make_h3ctlstep(bad_ctl_code(buf, got), 0, -1, None)
+                make_h3ctlstep(bad_ctl_code(buf, got), 0, -1, None, 0, 0)
             } else {
                 let nx = tail(r);
                 match head(r) {
-                    acr_h3::H3Frame::H3Settings(_) => {
+                    acr_h3::H3Frame::H3Settings(ps) => {
                         if al_truthy(&(got)) {
-                            make_h3ctlstep(261, 0, -1, None)
+                            make_h3ctlstep(261, 0, -1, None, 0, 0)
                         } else {
-                            make_h3ctlstep(1, nx, -1, true)
+                            make_h3ctlstep(1, nx, -1, true, setting_val(ps, 1, 0), setting_val(ps, 7, 0))
                         }
                     }
                     acr_h3::H3Frame::H3Goaway(id) => {
                         if (!al_truthy(&(got))) {
-                            make_h3ctlstep(266, 0, -1, None)
+                            make_h3ctlstep(266, 0, -1, None, 0, 0)
                         } else if ((al_truthy(&(client)) && (!((id & 3) == 0))) || ((last >= 0) && (id > last))) {
-                            make_h3ctlstep(264, 0, -1, None)
+                            make_h3ctlstep(264, 0, -1, None, 0, 0)
                         } else {
-                            make_h3ctlstep(1, nx, id, None)
+                            make_h3ctlstep(1, nx, id, None, 0, 0)
                         }
                     }
                     acr_h3::H3Frame::H3Unknown(_, _) => {
                         if al_truthy(&(got)) {
-                            make_h3ctlstep(1, nx, -1, None)
+                            make_h3ctlstep(1, nx, -1, None, 0, 0)
                         } else {
-                            make_h3ctlstep(266, 0, -1, None)
+                            make_h3ctlstep(266, 0, -1, None, 0, 0)
                         }
                     }
                     acr_h3::H3Frame::H3MaxPushId(_) => {
                         if (!al_truthy(&(got))) {
-                            make_h3ctlstep(266, 0, -1, None)
+                            make_h3ctlstep(266, 0, -1, None, 0, 0)
                         } else if al_truthy(&(client)) {
-                            make_h3ctlstep(261, 0, -1, None)
+                            make_h3ctlstep(261, 0, -1, None, 0, 0)
                         } else {
-                            make_h3ctlstep(1, nx, -1, None)
+                            make_h3ctlstep(1, nx, -1, None, 0, 0)
                         }
                     }
                     acr_h3::H3Frame::H3CancelPush(_) => {
                         if al_truthy(&(got)) {
-                            make_h3ctlstep(1, nx, -1, None)
+                            make_h3ctlstep(1, nx, -1, None, 0, 0)
                         } else {
-                            make_h3ctlstep(266, 0, -1, None)
+                            make_h3ctlstep(266, 0, -1, None, 0, 0)
                         }
                     }
                     _ => {
-                        make_h3ctlstep((if al_truthy(&(got)) { 261 } else { 266 }), 0, -1, None)
+                        make_h3ctlstep((if al_truthy(&(got)) { 261 } else { 266 }), 0, -1, None, 0, 0)
                     }
                 }
             }
@@ -1710,6 +1330,9 @@ pub mod acr_h3 {
             q::quic_close(c, code, "control stream error");
             sym("error")
         } else if (code == 1) {
+            if al_truthy(&(h3ctlstep_settings(s))) {
+                send(owner, acr_h3::H3Ctl::H3PeerSettings(h3ctlstep_qcap(s), h3ctlstep_qblk(s)));
+            }
             if (h3ctlstep_goaway(s) >= 0) {
                 send(owner, acr_h3::H3Ctl::H3GoawaySeen(h3ctlstep_goaway(s)));
             }
@@ -1738,16 +1361,25 @@ pub mod acr_h3 {
         }
     }
 
-    /// Discard QPACK encoder/decoder instructions (the dynamic table is disabled); the stream ending is
-    /// H3_CLOSED_CRITICAL_STREAM.
+    /// Forward QPACK encoder (0x02) or decoder (0x03) stream bytes to owner; closing is H3_CLOSED_CRITICAL_STREAM.
     // local
     // !caps: (!io !actors)
-    fn critical_drain(c: q::Quicconn, sid: i64) -> Symbol {
+    fn qpack_uni_loop(c: q::Quicconn, sid: i64, owner: Pid<H3Ctl>, is_enc: bool, init: String) -> Symbol {
+        if (init.len() > 0) {
+            send(
+                owner,
+                if al_truthy(&(is_enc)) {
+                    acr_h3::H3Ctl::H3QpackEncBytes(init)
+                } else {
+                    acr_h3::H3Ctl::H3QpackDecBytes(init)
+                }
+            );
+        }
         let r = q::quic_stream_recv(c, sid, 30000);
         if (r.is_none() || al_truthy(&(tail(r)))) {
             critical_closed(c)
         } else {
-            critical_drain(c, sid)
+            qpack_uni_loop(c, sid, owner, is_enc, head(r))
         }
     }
 
@@ -1801,8 +1433,349 @@ pub mod acr_h3 {
                 sym("error")
             } else if (head(ty) == 0) {
                 control_loop(c, sid, rest, None, owner, client, -1)
+            } else if (head(ty) == 2) {
+                qpack_uni_loop(c, sid, owner, true, rest)
             } else {
-                critical_drain(c, sid)
+                qpack_uni_loop(c, sid, owner, None, rest)
+            }
+        }
+    }
+
+    /// One stream blocked awaiting Required Insert Count <= decoder insert-count.
+    pub struct H3QpackBlk {
+        pub reply: Pid<H3Ack>,
+        pub tag: i64,
+        pub sid: i64,
+        pub blk: String,
+        pub ric: i64,
+    }
+
+    pub fn make_h3qpackblk(reply: Pid<H3Ack>, tag: i64, sid: i64, blk: String, ric: i64) -> H3QpackBlk {
+        H3QpackBlk { reply, tag, sid, blk, ric }
+    }
+
+    /// Per-connection QPACK state owned by server-conn or client-ctl.
+    pub struct H3QpackCtx {
+        pub local_cap: i64,
+        pub local_blk: i64,
+        pub enc_sid: i64,
+        pub dec_sid: i64,
+        pub dec_acked: i64,
+        pub enc_tbl: qp::Qpacktable,
+        pub dec_tbl: qp::Qpacktable,
+        pub enc_buf: String,
+        pub dec_buf: String,
+        pub blocked: Vec<H3QpackBlk>,
+    }
+
+    pub fn make_h3qpackctx(local_cap: i64, local_blk: i64, enc_sid: i64, dec_sid: i64, dec_acked: i64, enc_tbl: qp::Qpacktable, dec_tbl: qp::Qpacktable, enc_buf: String, dec_buf: String, blocked: Vec<H3QpackBlk>) -> H3QpackCtx {
+        H3QpackCtx { local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_buf, dec_buf, blocked }
+    }
+
+    /// Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
+    // local
+    fn h3_qpack_new(local_cap: i64, local_blk: i64, enc_sid: i64, dec_sid: i64) -> H3QpackCtx {
+        make_h3qpackctx(
+            local_cap,
+            local_blk,
+            enc_sid,
+            dec_sid,
+            0,
+            qp::qpack_table_new(0, 0),
+            qp::qpack_table_new(local_cap, local_blk),
+            "",
+            "",
+            None
+        )
+    }
+
+    /// Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec).
+    // local
+    // !caps: (!io !actors)
+    fn open_qpack_streams(c: q::Quicconn, local_cap: i64) -> (i64, i64) {
+        if (local_cap <= 0) {
+            cons(-1, -1)
+        } else {
+            let es = q::quic_open_stream(c, None);
+            let ds = q::quic_open_stream(c, None);
+            if (es >= 0) {
+                q::quic_stream_send(c, es, bytes_byte(2), None);
+            }
+            if (ds >= 0) {
+                q::quic_stream_send(c, ds, bytes_byte(3), None);
+            }
+            cons(es, ds)
+        }
+    }
+
+    /// Apply peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS,
+    /// preserving peer-max-cap separately from active eff-cap for RFC 9204 Section 3.2.3 MaxEntries.
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_on_settings(c: q::Quicconn, qctx: H3QpackCtx, pcap: i64, pblk: i64) -> H3QpackCtx {
+        let lcap = h3qpackctx_local_cap(qctx);
+        let eff = (if ((lcap <= 0) || (pcap <= 0)) { 0 } else { (if (lcap < pcap) { lcap } else { pcap }) });
+        let es = h3qpackctx_enc_sid(qctx);
+        if ((eff <= 0) || (es < 0)) {
+            qctx
+        } else {
+            let t1 = qp::qpack_table_new_encoder(pcap, eff, pblk);
+            if t1.is_none() {
+                qctx
+            } else {
+                q::quic_stream_send(c, es, qp::qpack_enc_set_cap(eff), None);
+                h3qpackctx_with_enc_tbl(qctx, t1)
+            }
+        }
+    }
+
+    /// Retry blocked QPACK decode waiters after dec-tbl insert-count advances; returns (kept . dec-acked).
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_unblock(c: q::Quicconn, dec_sid: i64, dt: qp::Qpacktable, ws: Vec<H3QpackBlk>, keep: Vec<H3QpackBlk>, dack: i64) -> (Vec<H3QpackBlk>, i64) {
+        if ws.is_none() {
+            cons(reverse(keep), dack)
+        } else {
+            let w = head(ws);
+            if (h3qpackblk_ric(w) > qp::qpacktable_insert_count(dt)) {
+                h3_qpack_unblock(c, dec_sid, dt, tail(ws), cons(w, keep), dack)
+            } else {
+                let r = qp::qpack_decode_section_dyn(dt, h3qpackblk_blk(w));
+                if (qp::qpackdecres_status(r) == 0) {
+                    let ric = qp::qpackdecres_ric(r);
+                    let ndack = if ((ric > 0) && (dec_sid >= 0)) {
+                        {
+                            q::quic_stream_send(c, dec_sid, qp::qpack_enc_section_ack(h3qpackblk_sid(w)), None);
+                            if (ric > dack) {
+                                ric
+                            } else {
+                                dack
+                            }
+                        }
+                    } else {
+                        dack
+                    };
+                    send(
+                        h3qpackblk_reply(w),
+                        acr_h3::H3Ack::H3DecReply(h3qpackblk_tag(w), qp::qpackdecres_fields(r), 0)
+                    );
+                    h3_qpack_unblock(c, dec_sid, dt, tail(ws), keep, ndack)
+                } else {
+                    q::quic_close(c, 512, "QPACK decompression failed");
+                    send(h3qpackblk_reply(w), acr_h3::H3Ack::H3DecReply(h3qpackblk_tag(w), None, 512));
+                    h3_qpack_unblock(c, dec_sid, dt, tail(ws), keep, dack)
+                }
+            }
+        }
+    }
+
+    /// Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
+    /// Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_on_enc(c: q::Quicconn, qctx: H3QpackCtx, chunk: String) -> H3QpackCtx {
+        let buf = if (h3qpackctx_enc_buf(qctx).len() == 0) {
+            chunk
+        } else {
+            concat(h3qpackctx_enc_buf(qctx), chunk)
+        };
+        let r = qp::qpack_apply_encoder_stream(h3qpackctx_dec_tbl(qctx), buf);
+        if (qp::qpackstreamres_err(r) > 0) {
+            q::quic_close(c, qp::qpackstreamres_err(r), "QPACK encoder stream error");
+            qctx
+        } else {
+            let dt2 = qp::qpackstreamres_tbl(r);
+            let ds = h3qpackctx_dec_sid(qctx);
+            let dack0 = h3qpackctx_dec_acked(qctx);
+            let ub = if h3qpackctx_blocked(qctx).is_none() {
+                cons(None, dack0)
+            } else {
+                h3_qpack_unblock(c, ds, dt2, h3qpackctx_blocked(qctx), None, dack0)
+            };
+            let rem = head(ub);
+            let dack1 = tail(ub);
+            let nic = qp::qpacktable_insert_count(dt2);
+            let dack2 = if ((nic > dack1) && (ds >= 0)) {
+                {
+                    q::quic_stream_send(c, ds, qp::qpack_enc_ic_inc(al_wrap((nic - dack1))), None);
+                    nic
+                }
+            } else {
+                dack1
+            };
+            h3qpackctx_with_dec_acked(
+                h3qpackctx_with_blocked(
+                    h3qpackctx_with_enc_buf(h3qpackctx_with_dec_tbl(qctx, dt2), qp::qpackstreamres_rest(r)),
+                    rem
+                ),
+                dack2
+            )
+        }
+    }
+
+    /// Apply incoming peer QPACK decoder stream bytes (0x03).
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_on_dec(c: q::Quicconn, qctx: H3QpackCtx, chunk: String) -> H3QpackCtx {
+        let buf = if (h3qpackctx_dec_buf(qctx).len() == 0) {
+            chunk
+        } else {
+            concat(h3qpackctx_dec_buf(qctx), chunk)
+        };
+        let r = qp::qpack_apply_decoder_stream(h3qpackctx_enc_tbl(qctx), buf);
+        if (qp::qpackstreamres_err(r) > 0) {
+            q::quic_close(c, qp::qpackstreamres_err(r), "QPACK decoder stream error");
+            qctx
+        } else {
+            h3qpackctx_with_dec_buf(
+                h3qpackctx_with_enc_tbl(qctx, qp::qpackstreamres_tbl(r)),
+                qp::qpackstreamres_rest(r)
+            )
+        }
+    }
+
+    /// Partition blocked waiters removing entries for sid; returns (kept . removed-any).
+    // local
+    fn drop_blocked_sid(ws: Vec<H3QpackBlk>, sid: i64, keep: Vec<H3QpackBlk>, hit: bool) -> (Vec<H3QpackBlk>, bool) {
+        if ws.is_none() {
+            cons(reverse(keep), hit)
+        } else if (h3qpackblk_sid(head(ws)) == sid) {
+            drop_blocked_sid(tail(ws), sid, keep, true)
+        } else {
+            drop_blocked_sid(tail(ws), sid, cons(head(ws), keep), hit)
+        }
+    }
+
+    /// Release any blocked QPACK decoder entry for stream sid and emit RFC 9204 Section 4.4.2
+    /// Stream Cancellation whenever QPACK dynamic table decoding is active.
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_cancel_sid(c: q::Quicconn, qctx: H3QpackCtx, sid: i64) -> H3QpackCtx {
+        let ds = h3qpackctx_dec_sid(qctx);
+        let active = ((sid >= 0) && ((ds >= 0) && (qp::qpacktable_max_cap(h3qpackctx_dec_tbl(qctx)) > 0)));
+        let r = if h3qpackctx_blocked(qctx).is_none() {
+            cons(None, None)
+        } else {
+            drop_blocked_sid(h3qpackctx_blocked(qctx), sid, None, None)
+        };
+        if al_truthy(&(active)) {
+            q::quic_stream_send(c, ds, qp::qpack_enc_stream_cancel(sid), None);
+        }
+        if al_truthy(&(tail(r))) {
+            h3qpackctx_with_blocked(qctx, head(r))
+        } else {
+            qctx
+        }
+    }
+
+    /// Encode outbound fields for stream sid via dynamic table, transmitting encoder stream instructions first.
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_do_enc(c: q::Quicconn, qctx: H3QpackCtx, reply: Pid<H3Ack>, tag: i64, sid: i64, fields: Vec<(String, String)>) -> H3QpackCtx {
+        let r = qp::qpack_encode_section_stream(h3qpackctx_enc_tbl(qctx), sid, fields, true);
+        let insts = qp::qpackencres_enc_insts(r);
+        if ((insts.len() > 0) && (h3qpackctx_enc_sid(qctx) >= 0)) {
+            q::quic_stream_send(c, h3qpackctx_enc_sid(qctx), insts, None);
+        }
+        send(reply, acr_h3::H3Ack::H3EncReply(tag, qp::qpackencres_block(r)));
+        h3qpackctx_with_enc_tbl(qctx, qp::qpackencres_tbl(r))
+    }
+
+    /// Decode an inbound HEADERS block via dynamic table, enforcing 64 KiB blocked cap & SETTINGS_QPACK_BLOCKED_STREAMS.
+    // local
+    // !caps: (!io !actors)
+    fn h3_qpack_do_dec(c: q::Quicconn, qctx: H3QpackCtx, reply: Pid<H3Ack>, tag: i64, sid: i64, blk: String) -> H3QpackCtx {
+        if (blk.len() > 65536) {
+            q::quic_close(c, 512, "QPACK field section exceeds 64 KiB cap");
+            send(reply, acr_h3::H3Ack::H3DecReply(tag, None, 512));
+            qctx
+        } else {
+            let r = qp::qpack_decode_section_dyn(h3qpackctx_dec_tbl(qctx), blk);
+            if (qp::qpackdecres_status(r) == 0) {
+                let ric = qp::qpackdecres_ric(r);
+                let ds = h3qpackctx_dec_sid(qctx);
+                let dack = h3qpackctx_dec_acked(qctx);
+                let ndack = if ((ric > 0) && (ds >= 0)) {
+                    {
+                        q::quic_stream_send(c, ds, qp::qpack_enc_section_ack(sid), None);
+                        if (ric > dack) {
+                            ric
+                        } else {
+                            dack
+                        }
+                    }
+                } else {
+                    dack
+                };
+                send(reply, acr_h3::H3Ack::H3DecReply(tag, qp::qpackdecres_fields(r), 0));
+                if (ndack == dack) {
+                    qctx
+                } else {
+                    h3qpackctx_with_dec_acked(qctx, ndack)
+                }
+            } else if (qp::qpackdecres_status(r) == 1) {
+                if (h3qpackctx_blocked(qctx).len() >= h3qpackctx_local_blk(qctx)) {
+                    q::quic_close(c, 512, "QPACK blocked streams exceeded");
+                    send(reply, acr_h3::H3Ack::H3DecReply(tag, None, 512));
+                    qctx
+                } else {
+                    h3qpackctx_with_blocked(
+                        qctx,
+                        append(
+                            h3qpackctx_blocked(qctx),
+                            vec![make_h3qpackblk(reply, tag, sid, blk, qp::qpackdecres_ric(r))]
+                        )
+                    )
+                }
+            } else {
+                q::quic_close(c, 512, "QPACK decompression failed");
+                send(reply, acr_h3::H3Ack::H3DecReply(tag, None, 512));
+                qctx
+            }
+        }
+    }
+
+    /// RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+    // local
+    // !caps: (!io !actors)
+    fn qpack_rpc_enc(owner: Pid<H3Ctl>, sid: i64, fields: Vec<(String, String)>) -> String {
+        let tag = sys_time_ns();
+        send(owner, acr_h3::H3Ctl::H3QpackEncReq(self_(), tag, sid, fields));
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                qpack_encode_field_section(fields)
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3EncReply(tg, blk) if (tg == tag) => {
+                        blk
+                    }
+                    _ => None
+                }
+            }
+        }
+    }
+
+    /// RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+    // local
+    // !caps: (!io !actors)
+    fn qpack_rpc_dec(owner: Pid<H3Ctl>, sid: i64, blk: String) -> Option<Vec<(String, String)>> {
+        let tag = sys_time_ns();
+        send(owner, acr_h3::H3Ctl::H3QpackDecReq(self_(), tag, sid, blk));
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                send(owner, acr_h3::H3Ctl::H3QpackCancel(sid));
+                None
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3DecReply(tg, fs, _) if (tg == tag) => {
+                        fs
+                    }
+                    _ => None
+                }
             }
         }
     }
@@ -1888,7 +1861,11 @@ pub mod acr_h3 {
                 } else if ((grant > 0) && (!(al_truthy(&(reserve(owner, grant)))))) {
                     make_h3body(None, held, true)
                 } else if al_truthy(&(tail(r))) {
-                    make_h3body(bytes_concat(reverse(cons(head(r), acc))), al_wrap((held + grant)), None)
+                    make_h3body(
+                        (if acc.is_none() { head(r) } else { bytes_concat(reverse(cons(head(r), acc))) }),
+                        al_wrap((held + grant)),
+                        None
+                    )
                 } else {
                     read_request(c, sid, owner, cons(head(r), acc), n, al_wrap((held + grant)), deadline)
                 }
@@ -1914,16 +1891,101 @@ pub mod acr_h3 {
         }
     }
 
-    /// Request stream actor: read within the connection budget, release the reservation, run the
-    /// handler and write the response with FIN. A frame that may not appear on a request stream closes the
-    /// connection with its H3 error code; a malformed or oversized request resets the stream with
-    /// H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
-    /// The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+    /// Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+    // local
+    // !caps: (!io !actors)
+    fn parse_request_opt(wire: String, sid: i64, owner: Pid<H3Ctl>, qpack_on: bool) -> Option<H3Request> {
+        if (!al_truthy(&(qpack_on))) {
+            h3_parse_request(wire)
+        } else {
+            let fs0 = h3_decode_frames(wire);
+            if fs0.is_none() {
+                None
+            } else {
+                let fs = skip_unknown(fs0);
+                if fs.is_none() {
+                    None
+                } else {
+                    match head(fs) {
+                        acr_h3::H3Frame::H3Headers(blk) => {
+                            build_request(qpack_rpc_dec(owner, sid, blk), tail(fs))
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+    // local
+    // !caps: (!io !actors)
+    fn parse_response_opt(wire: String, sid: i64, owner: Pid<H3Ctl>, head_2: bool, qpack_on: bool) -> Option<H3Response> {
+        if (!al_truthy(&(qpack_on))) {
+            h3_parse_response(wire, head_2)
+        } else {
+            let fs0 = h3_decode_frames(wire);
+            if fs0.is_none() {
+                None
+            } else {
+                let fs = skip_unknown(fs0);
+                if fs.is_none() {
+                    None
+                } else {
+                    match head(fs) {
+                        acr_h3::H3Frame::H3Headers(blk) => {
+                            let fields = qpack_rpc_dec(owner, sid, blk);
+                            if (fields.is_none() || (!al_truthy(&(response_fields_ok(fields))))) {
+                                None
+                            } else {
+                                let status = parse_status(h3_header_get(fields, ":status"));
+                                let body = data_body(tail(fs), None, None);
+                                if (body.is_none() ||
+                                    (status < 0) ||
+                                    (status == 101) ||
+                                    (al_truthy(&(no_content(status, head_2))) && (body.len() > 0)) ||
+                                    (!(al_truthy(&(length_ok(fields, body.len(), (!(al_truthy(&(no_content(status, head_2))))))))))) {
+                                    None
+                                } else {
+                                    make_h3response(status, regular_fields(fields, None), body)
+                                }
+                            }
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+    /// release any reservation, run the handler and write the response with FIN asynchronously.
     // local
     // !caps: (!io !actors !e)
-    fn request_actor(c: q::Quicconn, sid: i64, owner: Pid<H3Ctl>, handler: impl Fn(H3Request) -> H3Response) -> Symbol {
+    fn request_actor(c: q::Quicconn, sid: i64, owner: Pid<H3Ctl>, handler: impl Fn(H3Request) -> H3Response, qpack_on: bool, init: String, init_fin: bool) -> Symbol {
         let deadline = al_wrap((sys_time_ns() + 30000000000));
-        let rd = read_request(c, sid, owner, None, 0, 0, deadline);
+        let ilen = init.len();
+        let rd = (if (al_truthy(&(init_fin)) && (ilen <= body_quantum())) { make_h3body(init, 0, None) } else { (if (ilen > 0) { {
+            let need = al_wrap((ilen - body_quantum()));
+            let grant = if (need <= 0) {
+                0
+            } else {
+                al_wrap((body_quantum() * al_wrap(al_div(al_wrap((need + al_wrap((body_quantum() - 1)))), body_quantum()))))
+            };
+            if (ilen > max_request_bytes()) {
+                make_h3body(None, 0, None)
+            } else if ((grant > 0) && (!(al_truthy(&(reserve(owner, grant)))))) {
+                make_h3body(None, 0, true)
+            } else if al_truthy(&(init_fin)) {
+                make_h3body(init, grant, None)
+            } else {
+                read_request(c, sid, owner, vec![init], ilen, grant, deadline)
+            }
+        } } else { read_request(c, sid, owner, None, 0, 0, deadline) }) });
         let _rel = if (h3body_held(rd) > 0) {
             send(owner, acr_h3::H3Ctl::H3Charge(self_(), 0, al_wrap((0 - h3body_held(rd)))))
         } else {
@@ -1931,11 +1993,18 @@ pub mod acr_h3 {
         };
         let wire = h3body_wire(rd);
         let code = (if wire.is_none() { 0 } else { request_frame_code(wire, 0, None) });
-        let req = (if (wire.is_none() || (code > 0)) { None } else { h3_parse_request(wire) });
+        let req = if (wire.is_none() || (code > 0)) {
+            None
+        } else {
+            parse_request_opt(wire, sid, owner, qpack_on)
+        };
         if (code > 0) {
             q::quic_close(c, code, "frame not allowed on request stream");
             sym("error")
         } else if req.is_none() {
+            if al_truthy(&(qpack_on)) {
+                send(owner, acr_h3::H3Ctl::H3QpackCancel(sid));
+            }
             q::quic_stream_reset(c, sid, (if al_truthy(&(h3body_refused(rd))) { 263 } else { 270 }));
             if wire.is_none() {
                 drain_until(c, sid, deadline)
@@ -1944,7 +2013,13 @@ pub mod acr_h3 {
             }
         } else {
             let resp = handler(req);
-            q::quic_stream_send(c, sid, response_wire(resp, (h3request_method(req) == "HEAD")), true);
+            let head_2 = (h3request_method(req) == "HEAD");
+            let out = if al_truthy(&(qpack_on)) {
+                response_wire_blk(resp, head_2, qpack_rpc_enc(owner, sid, response_fields(resp)))
+            } else {
+                response_wire(resp, head_2)
+            };
+            q::quic_stream_send_async(c, sid, out, true);
             sym("served")
         }
     }
@@ -2036,19 +2111,20 @@ pub mod acr_h3 {
     }
 
     /// Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-    /// registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
+    /// registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
     // local
     // !caps: (!io !actors !e)
-    fn server_conn(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, ctl_sid: i64, tag: i64, active: HashMap<Pid<H3Ctl>, i64>, max_bidi: i64, claimed: Vec<i64>, bud: H3Budget) -> Symbol {
+    fn server_conn(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, ctl_sid: i64, tag: i64, active: HashMap<Pid<H3Ctl>, i64>, max_bidi: i64, claimed: Vec<i64>, bud: H3Budget, qctx: H3QpackCtx) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
-                server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
+                server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
             }
             Some(__xar_m) => {
                 if (false && (tg == tag)) {
                     if (sid >= 0) {
                         let me = self_();
+                        let qon = (h3qpackctx_local_cap(qctx) > 0);
                         let p = if ((sid & 2) == 2) {
                             spawn(
                                 (|| {
@@ -2059,22 +2135,22 @@ pub mod acr_h3 {
                         } else {
                             spawn(
                                 (|| {
-                                    request_actor(c, sid, me, handler)
+                                    request_actor(c, sid, me, handler, qon, init, fin)
                                 }),
                                 None
                             )
                         };
                         let ntag = sys_time_ns();
                         monitor(p);
-                        q::quic_accept_stream_async(c, ntag, 1000);
-                        server_conn(c, handler, ctl_sid, ntag, (if ((sid & 2) == 2) { active } else { map_put(active, p, sid) }), (if ((sid & 2) == 2) { max_bidi } else { (if (sid > max_bidi) { sid } else { max_bidi }) }), claimed, bud)
+                        q::quic_accept_stream_data_async(c, ntag, 1000);
+                        server_conn(c, handler, ctl_sid, ntag, (if ((sid & 2) == 2) { active } else { map_put(active, p, sid) }), (if ((sid & 2) == 2) { max_bidi } else { (if (sid > max_bidi) { sid } else { max_bidi }) }), claimed, bud, qctx)
                     } else {
                         if (!al_truthy(&(conn_open(c)))) {
                             sym("closed")
                         } else {
                             let ntag = sys_time_ns();
-                            q::quic_accept_stream_async(c, ntag, 1000);
-                            server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed, bud)
+                            q::quic_accept_stream_data_async(c, ntag, 1000);
+                            server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed, bud, qctx)
                         }
                     }
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Claim(..)) {
@@ -2083,7 +2159,32 @@ pub mod acr_h3 {
                     let ty = __xar_m.ty;
                     let code = h3_uni_check(claimed, ty);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, code));
-                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, (if (code == 0) { cons(ty, claimed) } else { claimed }), bud)
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, (if (code == 0) { cons(ty, claimed) } else { claimed }), bud, qctx)
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3PeerSettings(..)) {
+                    let pcap = __xar_m.qcap;
+                    let pblk = __xar_m.qblocked;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_on_settings(c, qctx, pcap, pblk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackEncBytes(..)) {
+                    let chunk = __xar_m.data;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_on_enc(c, qctx, chunk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackDecBytes(..)) {
+                    let chunk = __xar_m.data;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_on_dec(c, qctx, chunk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackEncReq(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let sid = __xar_m.sid;
+                    let fields = __xar_m.fields;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_do_enc(c, qctx, reply, rtag, sid, fields))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackDecReq(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let sid = __xar_m.sid;
+                    let blk = __xar_m.blk;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_do_dec(c, qctx, reply, rtag, sid, blk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackCancel(..)) {
+                    let sid = __xar_m.sid;
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, h3_qpack_cancel_sid(c, qctx, sid))
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Charge(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
@@ -2092,14 +2193,31 @@ pub mod acr_h3 {
                     if (n > 0) {
                         send(reply, acr_h3::H3Ack::H3Ok(rtag, head(r)));
                     }
-                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, tail(r))
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, tail(r), qctx)
                 } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                     let p = head(tail(__xar_m));
                     let reason = head(tail(tail(__xar_m)));
-                    if (active.contains_key(p) && (!(al_eq(reason, sym("normal"))))) {
-                        q::quic_stream_reset(c, active.get(p), 258);
-                    }
-                    server_conn(c, handler, ctl_sid, tag, untrack(active, p), max_bidi, claimed, budget_drop(bud, p))
+                    let qctx2 = if active.contains_key(p) {
+                        {
+                            let asid = active.get(p);
+                            if (!(al_eq(reason, sym("normal")))) {
+                                q::quic_stream_reset(c, asid, 258);
+                                h3_qpack_cancel_sid(c, qctx, asid)
+                            } else if h3qpackctx_blocked(qctx).is_none() {
+                                qctx
+                            } else {
+                                let r = drop_blocked_sid(h3qpackctx_blocked(qctx), asid, None, None);
+                                if al_truthy(&(tail(r))) {
+                                    h3_qpack_cancel_sid(c, qctx, asid)
+                                } else {
+                                    qctx
+                                }
+                            }
+                        }
+                    } else {
+                        qctx
+                    };
+                    server_conn(c, handler, ctl_sid, tag, untrack(active, p), max_bidi, claimed, budget_drop(bud, p), qctx2)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Stop(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
@@ -2109,7 +2227,7 @@ pub mod acr_h3 {
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
                     sym("stopped")
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3GoawaySeen(..)) {
-                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud)
+                    server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
                 } else {
                     None
                 }
@@ -2117,19 +2235,20 @@ pub mod acr_h3 {
         }
     }
 
-    /// Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes.
+    /// Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve.
     // local
     // !caps: (!io !actors !e)
-    fn server_conn_start(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, cap: i64) -> Symbol {
+    fn server_conn_start(c: q::Quicconn, handler: impl Fn(H3Request) -> H3Response, cap: i64, qcap: i64, qblk: i64) -> Symbol {
         let ctl = q::quic_open_stream(c, None);
         let tag = sys_time_ns();
         if (ctl < 0) {
             q::quic_close(c, 259, "cannot open control stream");
             sym("error")
         } else {
-            q::quic_stream_send(c, ctl, control_preface(), None);
-            q::quic_accept_stream_async(c, tag, 1000);
-            server_conn(c, handler, ctl, tag, HashMap::new(), -1, None, make_h3budget(cap, 0, HashMap::new()))
+            let qs = open_qpack_streams(c, qcap);
+            q::quic_stream_send(c, ctl, control_preface(qcap, qblk), None);
+            q::quic_accept_stream_data_async(c, tag, 1000);
+            server_conn(c, handler, ctl, tag, HashMap::new(), -1, None, make_h3budget(cap, 0, HashMap::new()), h3_qpack_new(qcap, qblk, head(qs), tail(qs)))
         }
     }
 
@@ -2185,15 +2304,14 @@ pub mod acr_h3 {
         }
     }
 
-    /// Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
-    /// until stopped.
+    /// Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped.
     // local
     // !caps: (!io !actors !e)
-    fn acceptor(l: q::Quiclistener, handler: impl Fn(H3Request) -> H3Response, tag: i64, conns: Vec<Pid<H3Ctl>>, cap: i64) -> Symbol {
+    fn acceptor(l: q::Quiclistener, handler: impl Fn(H3Request) -> H3Response, tag: i64, conns: Vec<Pid<H3Ctl>>, cap: i64, qcap: i64, qblk: i64) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
-                acceptor(l, handler, tag, conns, cap)
+                acceptor(l, handler, tag, conns, cap, qcap, qblk)
             }
             Some(__xar_m) => {
                 if (false && (tg == tag)) {
@@ -2203,18 +2321,18 @@ pub mod acr_h3 {
                         let qc = q::make_quicconn(p, None);
                         let cp = spawn(
                             (|| {
-                                server_conn_start(qc, handler, cap)
+                                server_conn_start(qc, handler, cap, qcap, qblk)
                             }),
                             None
                         );
                         monitor(cp);
-                        acceptor(l, handler, ntag, cons(cp, conns), cap)
+                        acceptor(l, handler, ntag, cons(cp, conns), cap, qcap, qblk)
                     } else {
-                        acceptor(l, handler, ntag, conns, cap)
+                        acceptor(l, handler, ntag, conns, cap, qcap, qblk)
                     }
                 } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                     let p = head(tail(__xar_m));
-                    acceptor(l, handler, tag, remove_pid(conns, p, None), cap)
+                    acceptor(l, handler, tag, remove_pid(conns, p, None), cap, qcap, qblk)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Stop(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
@@ -2233,13 +2351,13 @@ pub mod acr_h3 {
         }
     }
 
-    /// Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
-    /// max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
-    /// H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
+    /// Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits.
     // !caps: (!io !actors !fs-ro !e)
-    pub fn acr_h3_start_opts(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response, max_buffered: i64) -> Option<H3Server> {
+    pub fn acr_h3_start_qpack(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response, max_buffered: i64, qpack_cap: i64, qpack_blocked: i64) -> Option<H3Server> {
         let l = q::quic_listen(host, port, cfg);
         let cap = (if (max_buffered < 0) { 0 } else { max_buffered });
+        let qc = (if (qpack_cap < 0) { 0 } else { (if (qpack_cap > 65536) { 65536 } else { qpack_cap }) });
+        let qb = (if (qpack_blocked < 0) { 0 } else { (if (qpack_blocked > 1024) { 1024 } else { qpack_blocked }) });
         if l.is_none() {
             None
         } else {
@@ -2247,12 +2365,18 @@ pub mod acr_h3 {
                 (|| {
                     let tag = sys_time_ns();
                     q::quic_accept_async(l, tag, 1000);
-                    acceptor(l, handler, tag, None, cap)
+                    acceptor(l, handler, tag, None, cap, qc, qb)
                 }),
                 None
             );
             make_h3server(l, p, q::quic_listener_port(l))
         }
+    }
+
+    /// Start an HTTP/3 server on host:port with max-buffered request-body budget and static QPACK (cap=0).
+    // !caps: (!io !actors !fs-ro !e)
+    pub fn acr_h3_start_opts(host: String, port: i64, cfg: q::Quicconfig, handler: impl Fn(H3Request) -> H3Response, max_buffered: i64) -> Option<H3Server> {
+        acr_h3_start_qpack(host, port, cfg, handler, max_buffered, 0, 0)
     }
 
     /// Start an HTTP/3 server with the default 16 MiB per-connection request-body budget.
@@ -2288,18 +2412,16 @@ pub mod acr_h3 {
         }
     }
 
-    /// Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
-    /// H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
-    /// GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
-    /// of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
+    /// Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
+    /// drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
     // local
     // !caps: (!io !actors)
-    fn client_ctl(c: q::Quicconn, tag: i64, goaway: i64, claimed: Vec<i64>) -> Symbol {
+    fn client_ctl(c: q::Quicconn, tag: i64, goaway: i64, claimed: Vec<i64>, qctx: H3QpackCtx) -> Symbol {
         let __xar_msg = recv_timeout(60000); // recv-match
         match __xar_msg {
             None => {
                 if al_truthy(&(conn_open(c))) {
-                    client_ctl(c, tag, goaway, claimed)
+                    client_ctl(c, tag, goaway, claimed, qctx)
                 } else {
                     client_ctl_closed(goaway)
                 }
@@ -2327,7 +2449,7 @@ pub mod acr_h3 {
                             );
                         }
                         q::quic_accept_stream_async(c, ntag, 1000);
-                        client_ctl(c, ntag, goaway, claimed)
+                        client_ctl(c, ntag, goaway, claimed, qctx)
                     }
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Claim(..)) {
                     let reply = __xar_m.reply;
@@ -2335,25 +2457,63 @@ pub mod acr_h3 {
                     let ty = __xar_m.ty;
                     let code = h3_uni_check(claimed, ty);
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, code));
-                    client_ctl(c, tag, goaway, (if (code == 0) { cons(ty, claimed) } else { claimed }))
+                    client_ctl(c, tag, goaway, (if (code == 0) { cons(ty, claimed) } else { claimed }), qctx)
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3PeerSettings(..)) {
+                    let pcap = __xar_m.qcap;
+                    let pblk = __xar_m.qblocked;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_on_settings(c, qctx, pcap, pblk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackEncBytes(..)) {
+                    let chunk = __xar_m.data;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_on_enc(c, qctx, chunk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackDecBytes(..)) {
+                    let chunk = __xar_m.data;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_on_dec(c, qctx, chunk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackEncReq(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let sid = __xar_m.sid;
+                    let fields = __xar_m.fields;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_do_enc(c, qctx, reply, rtag, sid, fields))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackDecReq(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    let sid = __xar_m.sid;
+                    let blk = __xar_m.blk;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_do_dec(c, qctx, reply, rtag, sid, blk))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackCancel(..)) {
+                    let sid = __xar_m.sid;
+                    client_ctl(c, tag, goaway, claimed, h3_qpack_cancel_sid(c, qctx, sid))
+                } else if matches!(__xar_m, acr_h3::H3Ctl::H3QpackStats(..)) {
+                    let reply = __xar_m.reply;
+                    let rtag = __xar_m.tag;
+                    send(
+                        reply,
+                        acr_h3::H3Ack::H3Pair(
+                            rtag,
+                            qp::qpacktable_insert_count(h3qpackctx_enc_tbl(qctx)),
+                            qp::qpacktable_insert_count(h3qpackctx_dec_tbl(qctx))
+                        )
+                    );
+                    client_ctl(c, tag, goaway, claimed, qctx)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3GoawaySeen(..)) {
                     let id = __xar_m.id;
                     if ((goaway >= 0) && (id > goaway)) {
                         q::quic_close(c, 264, "GOAWAY id increased");
-                        client_ctl(c, tag, goaway, claimed)
+                        client_ctl(c, tag, goaway, claimed, qctx)
                     } else {
-                        client_ctl(c, tag, id, claimed)
+                        q::quic_set_goaway(c, id);
+                        client_ctl(c, tag, id, claimed, qctx)
                     }
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Query(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
-                    client_ctl(c, tag, goaway, claimed)
+                    client_ctl(c, tag, goaway, claimed, qctx)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Polling(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
                     send(reply, acr_h3::H3Ack::H3Ok(rtag, 1));
-                    client_ctl(c, tag, goaway, claimed)
+                    client_ctl(c, tag, goaway, claimed, qctx)
                 } else if matches!(__xar_m, acr_h3::H3Ctl::H3Stop(..)) {
                     let reply = __xar_m.reply;
                     let rtag = __xar_m.tag;
@@ -2366,8 +2526,7 @@ pub mod acr_h3 {
         }
     }
 
-    /// Client helper after the QUIC connection closed: answer queries without polling the connection and
-    /// exit on H3Stop or after 60 s without messages.
+    /// Client helper after the QUIC connection closed: answer queries without polling the connection.
     // local
     // !caps: !actors
     fn client_ctl_closed(goaway: i64) -> Symbol {
@@ -2393,6 +2552,21 @@ pub mod acr_h3 {
                         send(reply, acr_h3::H3Ack::H3Ok(rtag, 0));
                         client_ctl_closed(goaway)
                     }
+                    acr_h3::H3Ctl::H3QpackStats(reply, rtag) => {
+                        send(reply, acr_h3::H3Ack::H3Pair(rtag, 0, 0));
+                        client_ctl_closed(goaway)
+                    }
+                    acr_h3::H3Ctl::H3QpackDecReq(reply, rtag, _, _) => {
+                        send(reply, acr_h3::H3Ack::H3DecReply(rtag, None, 512));
+                        client_ctl_closed(goaway)
+                    }
+                    acr_h3::H3Ctl::H3QpackEncReq(reply, rtag, _, fields) => {
+                        send(reply, acr_h3::H3Ack::H3EncReply(rtag, qpack_encode_field_section(fields)));
+                        client_ctl_closed(goaway)
+                    }
+                    acr_h3::H3Ctl::H3QpackCancel(_) => {
+                        client_ctl_closed(goaway)
+                    }
                     acr_h3::H3Ctl::H3Stop(reply, rtag) => {
                         send(reply, acr_h3::H3Ack::H3Ok(rtag, goaway));
                         sym("closed")
@@ -2402,28 +2576,59 @@ pub mod acr_h3 {
         }
     }
 
-    /// Connect to an HTTP/3 server: QUIC handshake (ALPN from cfg), control stream with SETTINGS.
+    /// Connect to an HTTP/3 server with explicit RFC 9204 QPACK dynamic table capacity and blocked-stream cap.
     // !caps: (!io !actors !fs-ro)
-    pub fn acr_h3_connect(host: String, port: i64, cfg: q::Quicconfig, tmo: i64) -> Option<H3Client> {
+    pub fn acr_h3_connect_qpack(host: String, port: i64, cfg: q::Quicconfig, tmo: i64, qpack_cap: i64, qpack_blocked: i64) -> Option<H3Client> {
         let c = q::quic_connect(host, port, cfg, tmo);
+        let qc = (if (qpack_cap < 0) { 0 } else { (if (qpack_cap > 65536) { 65536 } else { qpack_cap }) });
+        let qb = (if (qpack_blocked < 0) { 0 } else { (if (qpack_blocked > 1024) { 1024 } else { qpack_blocked }) });
         if c.is_none() {
             None
         } else {
             let ctl = q::quic_open_stream(c, None);
-            if ((ctl < 0) || (!(al_truthy(&(q::quic_stream_send(c, ctl, control_preface(), None)))))) {
+            if ((ctl < 0) || (!(al_truthy(&(q::quic_stream_send(c, ctl, control_preface(qc, qb), None)))))) {
                 q::quic_close(c, 258, "control stream");
                 None
             } else {
+                let qs = open_qpack_streams(c, qc);
+                let qctx = h3_qpack_new(qc, qb, head(qs), tail(qs));
                 let p = spawn(
                     (|| {
                         let tag = sys_time_ns();
                         monitor(q::quicconn_pid(c));
                         q::quic_accept_stream_async(c, tag, 1000);
-                        client_ctl(c, tag, -1, None)
+                        client_ctl(c, tag, -1, None, qctx)
                     }),
                     None
                 );
-                make_h3client(c, ctl, p, host)
+                make_h3client(c, ctl, p, host, (qc > 0))
+            }
+        }
+    }
+
+    /// Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0).
+    // !caps: (!io !actors !fs-ro)
+    pub fn acr_h3_connect(host: String, port: i64, cfg: q::Quicconfig, tmo: i64) -> Option<H3Client> {
+        acr_h3_connect_qpack(host, port, cfg, tmo, 0, 0)
+    }
+
+    /// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
+    // !caps: (!io !actors)
+    pub fn acr_h3_qpack_stats(cl: H3Client) -> (i64, i64) {
+        let tag = sys_time_ns();
+        send(h3client_ctl(cl), acr_h3::H3Ctl::H3QpackStats(self_(), tag));
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                cons(0, 0)
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_h3::H3Ack::H3Pair(tg, a, b) if (tg == tag) => {
+                        cons(a, b)
+                    }
+                    _ => None
+                }
             }
         }
     }
@@ -2471,31 +2676,35 @@ pub mod acr_h3 {
         }
     }
 
-    /// Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-    /// Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
-    /// appear on a request stream also closes the connection with its H3 error code.
+    /// Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
+    /// stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
     // !caps: (!io !actors)
     pub fn acr_h3_request(cl: H3Client, method: String, path: String, headers: Vec<(String, String)>, body: String, tmo: i64) -> Option<H3Response> {
-        if (acr_h3_goaway(cl) >= 0) {
-            None
+        let c = h3client_conn(cl);
+        let qon = h3client_qpack(cl);
+        let base = vec![
+            cons(":method", method),
+            cons(":scheme", "https"),
+            cons(":authority", h3client_host(cl)),
+            cons(":path", path)
+        ];
+        let tail_2 = (if (body.len() > 0) { vec![cons("content-length", body.len().to_string())] } else { None });
+        let fields = if headers.is_none() {
+            (if tail_2.is_none() { base } else { append(base, tail_2) })
         } else {
-            let c = h3client_conn(cl);
-            let sid = q::quic_open_stream(c, true);
-            let fields = append(
-                vec![
-                    cons(":method", method),
-                    cons(":scheme", "https"),
-                    cons(":authority", h3client_host(cl)),
-                    cons(":path", path)
-                ],
-                user_headers(lower_headers(headers, None), None),
-                (if (body.len() > 0) { vec![cons("content-length", body.len().to_string())] } else { None })
-            );
+            append(base, user_headers(lower_headers(headers, None), None), tail_2)
+        };
+        let deadline = al_wrap((sys_time_ns() + al_wrap((tmo * 1000000))));
+        if (!al_truthy(&(qon))) {
             let wire = h3_encode_frames(cons(acr_h3::H3Frame::H3Headers(qpack_encode_field_section(fields)), data_frames(body, 0, None)));
-            if ((sid < 0) || (!(al_truthy(&(q::quic_stream_send(c, sid, wire, true)))))) {
+            let r0 = q::quic_stream_rpc(c, wire, tmo);
+            if r0.is_none() {
                 None
             } else {
-                let resp = read_to_fin(c, sid, None, 0, 67108864, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))));
+                let sid = head(r0);
+                let first = head(tail(r0));
+                let fin = tail(tail(r0));
+                let resp = (if al_truthy(&(fin)) { first } else { (if (first.len() > 67108864) { None } else { read_to_fin(c, sid, vec![first], first.len(), 67108864, deadline) }) });
                 let code = (if resp.is_none() { 0 } else { request_frame_code(resp, 0, true) });
                 if resp.is_none() {
                     None
@@ -2503,7 +2712,35 @@ pub mod acr_h3 {
                     q::quic_close(c, code, "frame not allowed on request stream");
                     None
                 } else {
-                    h3_parse_response(resp, (method == "HEAD"))
+                    parse_response_opt(resp, sid, h3client_ctl(cl), (method == "HEAD"), None)
+                }
+            }
+        } else if (acr_h3_goaway(cl) >= 0) {
+            None
+        } else {
+            let sid = q::quic_open_stream(c, true);
+            if (sid < 0) {
+                None
+            } else {
+                let hblk = qpack_rpc_enc(h3client_ctl(cl), sid, fields);
+                let wire = h3_encode_frames(cons(acr_h3::H3Frame::H3Headers(hblk), data_frames(body, 0, None)));
+                let _s = q::quic_stream_send_async(c, sid, wire, true);
+                let resp = read_to_fin(c, sid, None, 0, 67108864, deadline);
+                let code = (if resp.is_none() { 0 } else { request_frame_code(resp, 0, true) });
+                if resp.is_none() {
+                    send(h3client_ctl(cl), acr_h3::H3Ctl::H3QpackCancel(sid));
+                    None
+                } else if (code > 0) {
+                    q::quic_close(c, code, "frame not allowed on request stream");
+                    None
+                } else {
+                    let pr = parse_response_opt(resp, sid, h3client_ctl(cl), (method == "HEAD"), true);
+                    if pr.is_none() {
+                        send(h3client_ctl(cl), acr_h3::H3Ctl::H3QpackCancel(sid));
+                        None
+                    } else {
+                        pr
+                    }
                 }
             }
         }

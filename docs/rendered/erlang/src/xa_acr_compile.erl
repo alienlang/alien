@@ -1345,7 +1345,7 @@ xa_acr_lib_free_routines() ->
                         [
                             'let',
                             [[up, i64, [xchg, i64, ['i64->ptr', ['+', ub, [shl, us, 3]]], 0, 0]]],
-                            ['if', ['!=', up, 0], ['call-void', "rt_pal_munmap_raw", up, 65536]]
+                            ['if', ['!=', up, 0], ['call-void', "rt_pal_munmap_raw", up, 69632]]
                         ],
                         ['set!', us, ['+', us, 1]]
                     ]

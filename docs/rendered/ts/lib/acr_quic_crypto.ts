@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 1 structs | 0 effectful]
+// [Alien pure view (ts) | 83 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,7 +57,7 @@ import * as kem from "./exp/crypto_mlkem";
 import * as aesct from "./exp/crypto_aes_ct";
 
 export namespace acr_quic_crypto {
-  // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
+  // export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv
 
   /** RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301). */
   export function cipherAes128Gcm(): bigint {
@@ -302,6 +302,70 @@ export namespace acr_quic_crypto {
   /** RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated. */
   export function quicKuSecret(secret: string): string {
     return tls.hkdfExpandLabel(secret, "quic ku", "", 32n);
+  }
+
+  /** Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret. */
+  export function quicNextAppSecret(secret: string): string {
+    return quicKuSecret(secret);
+  }
+
+  /** RFC 9001 Section 6.6 AEAD confidentiality packet-count limit per key phase (2^23 for AES-GCM, 2^53 cap for ChaCha20). */
+  export function quicAeadConfLimit(cipher: bigint): bigint {
+    if ((cipher === cipherChacha20Poly1305())) {
+      return 9007199254740991n;
+    } else {
+      return 8388608n;
+    }
+  }
+
+  /** RFC 9001 Section 6.6 AEAD integrity failed-packet limit per connection (2^52 for AES-GCM, 2^36 for ChaCha20). */
+  export function quicAeadIntegLimit(cipher: bigint): bigint {
+    if ((cipher === cipherChacha20Poly1305())) {
+      return 68719476736n;
+    } else {
+      return 4503599627370496n;
+    }
+  }
+
+  /** Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys. */
+  export interface UnmaskedShort {
+    readonly pn: bigint;
+    readonly hdr: string;
+    readonly ctOff: bigint;
+    readonly b0: bigint;
+  }
+
+  /** Remove RFC 9001 header protection from a 1-RTT short header once (hp key never rotates across key updates). */
+  export function unmaskShortCipher(cipher: bigint, pkt: string, pnoff: bigint, end: bigint, hp: string, largest: bigint): UnmaskedShort | null {
+    const klen = quicKeyLen(cipher);
+    if (((!((cipher === cipherAes128Gcm()) ||
+        (cipher === cipherAes256Gcm()) ||
+        (cipher === cipherChacha20Poly1305()))) ||
+      (!(al_len(hp) === klen)) ||
+      (pnoff < 1n) ||
+      (al_wrap((pnoff + 20n)) > end) ||
+      (end > al_len(pkt)) ||
+      (!((al_at(pkt, 0n) & 128n) === 0n)))) {
+      return null;
+    } else {
+      const mask = quicHpMaskFor(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4n)), al_wrap((pnoff + 20n))));
+      const b0 = (al_at(pkt, 0n) ^ (al_at(mask, 0n) & 31n));
+      const pnlen = al_wrap(((b0 & 3n) + 1n));
+      const pnraw = w.xorBytes(al_sub(pkt, pnoff, al_wrap((pnoff + pnlen))), al_sub(mask, 1n, al_wrap((1n + pnlen))));
+      const pn = w.pnDecode(largest, w.beInt(pnraw, 0n, al_len(pnraw), 0n), al_wrap((8n * pnlen)));
+      const hdr = (w.b1(b0) + al_sub(pkt, 1n, pnoff) + pnraw);
+      return makeUnmaskedshort(pn, hdr, al_wrap((pnoff + pnlen)), b0);
+    }
+  }
+
+  /** Authenticate and decrypt a previously unmasked 1-RTT short header packet with candidate (key, iv). */
+  export function openShortUnmasked(cipher: bigint, pkt: string, u: UnmaskedShort, end: bigint, key: string, iv: string): string | null {
+    const klen = quicKeyLen(cipher);
+    if (((!(al_len(key) === klen)) || (!(al_len(iv) === 12n)))) {
+      return null;
+    } else {
+      return quicAeadOpen(cipher, key, w.pnNonce(iv, unmaskedshortPn(u)), unmaskedshortHdr(u), al_sub(pkt, unmaskedshortCtOff(u), end));
+    }
   }
 
   /** Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite. */
@@ -549,10 +613,10 @@ export namespace acr_quic_crypto {
         } else {
           return 0n;
         }
-      } else if (al_truthy(hasCc)) {
-        return cipherChacha20Poly1305();
       } else if (al_truthy(hasAes)) {
         return cipherAes128Gcm();
+      } else if (al_truthy(hasCc)) {
+        return cipherChacha20Poly1305();
       } else {
         return 0n;
       }

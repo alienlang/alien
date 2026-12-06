@@ -1606,14 +1606,16 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
     elif al_truthy(string_eq_at(nm, 7, "udp_")):
         if al_equal(nm, "rt_acr_udp_close"):
             return 1
-        elif al_equal(nm, "rt_acr_udp_bind"):
+        elif (al_equal(nm, "rt_acr_udp_bind") or al_equal(nm, "rt_acr_udp_set_gro")):
             return 2
-        elif al_equal(nm, "rt_acr_udp_recv_from"):
+        elif (al_equal(nm, "rt_acr_udp_recv_from") or al_equal(nm, "rt_acr_udp_recv_gro")):
             return 3
-        elif al_equal(nm, "rt_acr_udp_recv_batch"):
+        elif (al_equal(nm, "rt_acr_udp_recv_batch") or al_equal(nm, "rt_acr_udp_gro_split")):
             return 4
         elif (al_equal(nm, "rt_acr_udp_send_batch") or al_equal(nm, "rt_acr_udp_send_to")):
             return 5
+        elif al_equal(nm, "rt_acr_udp_send_gso"):
+            return 6
         else:
             return -1
     elif al_truthy(string_eq_at(nm, 7, "unix_")):

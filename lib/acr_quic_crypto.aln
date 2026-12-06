@@ -12,6 +12,9 @@
     group-x25519 group-x25519-mlkem768 kex-pq-flag kex-pq-only-flag kex-classic-flag
     aes128-ecb-block aes256-ecb-block aes128-hp-mask aes256-hp-mask quic-hp-mask quic-hp-mask-for
     quic-aead-encrypt quic-aead-decrypt quic-aead-seal quic-aead-open quic-key-len quic-packet-keys quic-ku-secret
+    quic-next-app-secret quic-aead-conf-limit quic-aead-integ-limit
+    UnmaskedShort make-unmaskedshort unmaskedshort-pn unmaskedshort-hdr unmaskedshort-ct-off unmaskedshort-b0
+    unmask-short-cipher open-short-unmasked
     protect-short-raw protect-long-raw unprotect-raw unprotect-raw-any
     protect-short-cipher protect-long-cipher unprotect-cipher
     quic-hybrid-client-share quic-srv-kex quic-cli-kex quic-build-ch
@@ -175,6 +178,43 @@
   ;; RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
   (def quic-ku-secret ((secret str)) -> str (tls/hkdf-expand-label secret "quic ku" "" 32))
 
+  ;; Alias of quic-ku-secret: RFC 9001 Section 6.1 next-generation 1-RTT application traffic secret.
+  (def quic-next-app-secret ((secret str)) -> str (quic-ku-secret secret))
+
+  ;; RFC 9001 Section 6.6 AEAD confidentiality packet-count limit per key phase (2^23 for AES-GCM, 2^53 cap for ChaCha20).
+  (def quic-aead-conf-limit ((cipher i64)) -> i64
+    (if (fx= cipher (cipher-chacha20-poly1305)) 9007199254740991 8388608))
+
+  ;; RFC 9001 Section 6.6 AEAD integrity failed-packet limit per connection (2^52 for AES-GCM, 2^36 for ChaCha20).
+  (def quic-aead-integ-limit ((cipher i64)) -> i64
+    (if (fx= cipher (cipher-chacha20-poly1305)) 68719476736 4503599627370496))
+
+  ;; Unmasked 1-RTT short header ready for AEAD verification under current, previous, or next-generation keys.
+  (struct UnmaskedShort (pn i64) (hdr str) (ct-off i64) (b0 i64))
+
+  ;; Remove RFC 9001 header protection from a 1-RTT short header once (hp key never rotates across key updates).
+  (def unmask-short-cipher ((cipher i64) (pkt str) (pnoff i64) (end i64) (hp str) (largest i64)) -> (? UnmaskedShort)
+    (let ((klen (quic-key-len cipher)))
+      (if (or (not (or (fx= cipher (cipher-aes-128-gcm)) (fx= cipher (cipher-aes-256-gcm))
+                       (fx= cipher (cipher-chacha20-poly1305))))
+              (not (fx= (len hp) klen)) (fx< pnoff 1) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))
+              (not (fx= (fxand (byte pkt 0) 128) 0)))
+        nil
+        (let* ((mask (quic-hp-mask-for cipher hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20))))
+               (b0 (fxxor (byte pkt 0) (fxand (byte mask 0) 31)))
+               (pnlen (fx+ (fxand b0 3) 1))
+               (pnraw (w/xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
+               (pn (w/pn-decode largest (w/be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen)))
+               (hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw)))
+          (make-unmaskedshort pn hdr (fx+ pnoff pnlen) b0)))))
+
+  ;; Authenticate and decrypt a previously unmasked 1-RTT short header packet with candidate (key, iv).
+  (def open-short-unmasked ((cipher i64) (pkt str) (u UnmaskedShort) (end i64) (key str) (iv str)) -> (? str)
+    (let ((klen (quic-key-len cipher)))
+      (if (or (not (fx= (len key) klen)) (not (fx= (len iv) 12))) nil
+        (quic-aead-open cipher key (w/pn-nonce iv (unmaskedshort-pn u)) (unmaskedshort-hdr u)
+          (sub pkt (unmaskedshort-ct-off u) end)))))
+
   ;; Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
   (def- protect-raw ((cipher i64) (hdr str) (pnoff i64) (pnlen i64) (pn i64) (payload str) (key str) (iv str) (hp str)
                      (long bool)) -> str
@@ -333,8 +373,8 @@
       (cond
         ((fx= pref (cipher-aes-128-gcm)) (if has-aes (cipher-aes-128-gcm) 0))
         ((fx= pref (cipher-chacha20-poly1305)) (if has-cc (cipher-chacha20-poly1305) 0))
-        (has-cc (cipher-chacha20-poly1305))
         (has-aes (cipher-aes-128-gcm))
+        (has-cc (cipher-chacha20-poly1305))
         (t 0))
       (let ((cs (rd16 s p)))
         (pick-cipher s (fx+ p 2) end pref
