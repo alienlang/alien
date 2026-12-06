@@ -169,21 +169,28 @@
 
 ;; The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 ;; `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
+;; Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
+(def xa-dwo-bytes (p)
+  (let ((s (car p))) (if (stringp s) s "")))
+
 (def xa-dwo-debug-sections (ufs usrcs rfs rsrcs comp-dir rt-comp-dir)
   (let* ((l1 (xa-dwo-line ufs usrcs 0))
-         (l2 (xa-dwo-line rfs rsrcs (string-length (car l1))))
+         (l1b (xa-dwo-bytes l1))
+         (l2 (xa-dwo-line rfs rsrcs (string-length l1b)))
          (u-runs (xa-dwo-rel-runs ufs))
          (r-runs (xa-dwo-rel-runs rfs))
          (rg1 (xa-dw-ranges u-runs nil))
          (i1 (xa-dwo-cu-info ufs (if (null usrcs) "<unknown>" (car usrcs)) comp-dir 0 0 0))
-         (i2 (xa-dwo-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1) (string-length (car l1))
-               (string-length (car i1))))
+         (i1b (xa-dwo-bytes i1))
+         (i2 (xa-dwo-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1) (string-length l1b)
+               (string-length i1b)))
          (a1 (xa-dwo-aranges (xa-dw-runs ufs 0 nil nil) 0 0))
-         (a2 (xa-dwo-aranges (xa-dw-runs rfs 0 nil nil) (string-length (car i1)) (string-length (car a1)))))
-    (vec (xa-dwo-zero (string-append (car i1) (car i2)) (append (cdr i1) (cdr i2))) (append (cdr i1) (cdr i2))
-         (xa-dwo-zero (string-append (car l1) (car l2)) (append (cdr l1) (cdr l2))) (append (cdr l1) (cdr l2))
+         (a1b (xa-dwo-bytes a1))
+         (a2 (xa-dwo-aranges (xa-dw-runs rfs 0 nil nil) (string-length i1b) (string-length a1b))))
+    (vec (xa-dwo-zero (string-append i1b (xa-dwo-bytes i2)) (append (cdr i1) (cdr i2))) (append (cdr i1) (cdr i2))
+         (xa-dwo-zero (string-append l1b (xa-dwo-bytes l2)) (append (cdr l1) (cdr l2))) (append (cdr l1) (cdr l2))
          (string-append rg1 (xa-dw-ranges r-runs nil))
-         (xa-dwo-zero (string-append (car a1) (car a2)) (append (cdr a1) (cdr a2))) (append (cdr a1) (cdr a2)))))
+         (xa-dwo-zero (string-append a1b (xa-dwo-bytes a2)) (append (cdr a1) (cdr a2))) (append (cdr a1) (cdr a2)))))
 
 ;; Bytes of `s` with every relocated field zeroed (8 bytes for R_X86_64_64, 4 for R_X86_64_32): the value lives in
 ;; the RELA addend only, as assemblers write it, so linkers that add the field's contents to the addend agree with

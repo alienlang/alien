@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 2 structs | 2 effectful]
+# [Alien pure view (python) | 112 fns, 2 structs | 2 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated
@@ -177,52 +177,92 @@ def acr_tls_crypto__zero_bytes_run(n: int) -> str:
 def acr_tls_crypto__zero_bytes(n: int) -> str:
     return acr_tls_crypto__zero_bytes_run(n)
 
-# Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-type AcrTlsCrypto__Field = Annotated[list[int], 15]
+# Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
+# modulo p. Limbs are kept nonnegative.
+type AcrTlsCrypto__Field = Annotated[list[int], 10]
 
 # Build the public field constants smaller than one limb.
 def acr_tls_crypto__fp_small(x: int) -> AcrTlsCrypto__Field:
-    return map_put(([0] * 15), 0, x)
+    return map_put(([0] * 10), 0, x)
 
-# Load successive 17-bit little-endian digits, ignoring bit 255.
-def acr_tls_crypto__fp_load(s: str, i: int, v: Annotated[list[int], 15]) -> AcrTlsCrypto__Field:
-    if al_num_eq(i, 15):
+# Bit width of limb i.
+# local
+def acr_tls_crypto__fp_width(i: int) -> int:
+    if al_num_eq((i & 1), 0):
+        return 26
+    else:
+        return 25
+
+# Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255.
+# local
+def acr_tls_crypto__fp_load_bits(s: str, b: int, acc: int, nbits: int, i: int, v: Annotated[list[int], 10]) -> AcrTlsCrypto__Field:
+    if al_num_eq(i, 10):
+        return v
+    elif (nbits >= acr_tls_crypto__fp_width(i)):
+        v_2: Annotated[list[int], 10] = map_put(v, i, (acc & al_wrap((al_wrap((1 << (acr_tls_crypto__fp_width(i) & 63))) - 1))))
+        return acr_tls_crypto__fp_load_bits(s, b, (acc >> (acr_tls_crypto__fp_width(i) & 63)), al_wrap((nbits - acr_tls_crypto__fp_width(i))), al_wrap((i + 1)), v_2)
+    else:
+        return acr_tls_crypto__fp_load_bits(s, al_wrap((b + 1)), (acc | al_wrap((al_at(s, b) << (nbits & 63)))), al_wrap((nbits + 8)), i, v)
+
+# Load a 32-byte little-endian field element, ignoring bit 255.
+def acr_tls_crypto__fp_load(s: str) -> AcrTlsCrypto__Field:
+    return acr_tls_crypto__fp_load_bits(s, 0, 0, 0, 0, ([0] * 10))
+
+# Copy limbs i.. of a into the unique vector v.
+# local
+def acr_tls_crypto__fp_copy(a: AcrTlsCrypto__Field, v: Annotated[list[int], 10], i: int) -> Annotated[list[int], 10]:
+    if al_num_eq(i, 10):
         return v
     else:
-        bit = al_wrap((i * 17))
-        off = (bit >> 3)
-        x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1))) << 8)) | al_wrap((al_at(s, al_wrap((off + 2))) << 16))))
-        v_2: Annotated[list[int], 15] = map_put(v, i, ((x >> ((bit & 7) & 63)) & 131071))
-        return acr_tls_crypto__fp_load(s, al_wrap((i + 1)), v_2)
+        v_2: Annotated[list[int], 10] = map_put(v, i, al_vec_ref(a, i))
+        return acr_tls_crypto__fp_copy(a, v_2, al_wrap((i + 1)))
 
-# Evaluate whether every limb above limb zero is all ones, without early exits.
+# One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
+# added back to limb 0 times fold (19, or 0 to drop bit 255).
 # local
-def acr_tls_crypto__fp_high_difference(v: AcrTlsCrypto__Field, i: int, d: int) -> int:
-    if al_num_eq(i, 15):
-        return d
+def acr_tls_crypto__fp_norm_pass(v: Annotated[list[int], 10], i: int, c: int, fold: int) -> Annotated[list[int], 10]:
+    if al_num_eq(i, 10):
+        x = al_wrap((v[0] + al_wrap((c * fold))))
+        v_2: Annotated[list[int], 10] = map_put(v, 0, x)
+        return v_2
     else:
-        return acr_tls_crypto__fp_high_difference(v, al_wrap((i + 1)), (d | (al_vec_ref(v, i) ^ 131071)))
+        x = al_wrap((al_vec_ref(v, i) + c))
+        v_2: Annotated[list[int], 10] = map_put(v, i, (x & al_wrap((al_wrap((1 << (acr_tls_crypto__fp_width(i) & 63))) - 1))))
+        return acr_tls_crypto__fp_norm_pass(v_2, al_wrap((i + 1)), (x >> (acr_tls_crypto__fp_width(i) & 63)), fold)
 
-# Serialize the field value one byte at a time; the subtraction mask selects v or v-p.
+# Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
+# [0, 2^255) with every limb within its width.
 # local
-def acr_tls_crypto__fp_store(v: AcrTlsCrypto__Field, low: int, high_mask: int, i: int, acc: list[str]) -> str:
-    if (i < 0):
-        return bytes_concat(acc)
-    else:
-        bit = al_wrap((i * 8))
-        j = al_wrap((bit // 17))
-        shift = (bit % 17)
-        a = (low if al_num_eq(j, 0) else (high_mask & al_vec_ref(v, j)))
-        b = (0 if al_num_eq(j, 14) else (high_mask & al_vec_ref(v, al_wrap((j + 1)))))
-        x = (a | al_wrap((b << 17)))
-        return acr_tls_crypto__fp_store(v, low, high_mask, al_wrap((i - 1)), cons(bytes_byte((x >> (shift & 63))), acc))
+def acr_tls_crypto__fp_normalize(a: AcrTlsCrypto__Field) -> AcrTlsCrypto__Field:
+    v: Annotated[list[int], 10] = acr_tls_crypto__fp_norm_pass(acr_tls_crypto__fp_copy(a, ([0] * 10), 0), 0, 0, 19)
+    return acr_tls_crypto__fp_norm_pass(v, 0, 0, 19)
 
-# Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17.
-def acr_tls_crypto__fp_to_bytes(v: AcrTlsCrypto__Field) -> str:
-    lo = v[0]
-    sub_mask = ((al_wrap((acr_tls_crypto__fp_high_difference(v, 1, 0) - 1)) >> 17) & al_wrap((-(al_wrap((lo + 19)) >> 17))))
-    low = al_wrap((lo - (sub_mask & 131053)))
-    return acr_tls_crypto__fp_store(v, low, (sub_mask ^ -1), 31, None)
+# Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p.
+# local
+def acr_tls_crypto__fp_ge_p(v: AcrTlsCrypto__Field, i: int, c: int) -> int:
+    if al_num_eq(i, 10):
+        return c
+    else:
+        return acr_tls_crypto__fp_ge_p(v, al_wrap((i + 1)), (al_wrap((al_vec_ref(v, i) + c)) >> (acr_tls_crypto__fp_width(i) & 63)))
+
+# Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits).
+# local
+def acr_tls_crypto__fp_pack(v: AcrTlsCrypto__Field, i: int, acc: int, nbits: int, out: list[str]) -> str:
+    if (nbits >= 8):
+        return acr_tls_crypto__fp_pack(v, i, (acc >> 8), al_wrap((nbits - 8)), cons(bytes_byte((acc & 255)), out))
+    elif al_num_eq(i, 10):
+        return bytes_concat(reverse(cons(bytes_byte(acc), out)))
+    else:
+        return acr_tls_crypto__fp_pack(v, al_wrap((i + 1)), (acc | al_wrap((al_vec_ref(v, i) << (nbits & 63)))), al_wrap((nbits + acr_tls_crypto__fp_width(i))), out)
+
+# Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
+# (add 19, drop bit 255) exactly when the value is at least p.
+def acr_tls_crypto__fp_to_bytes(a: AcrTlsCrypto__Field) -> str:
+    n = acr_tls_crypto__fp_normalize(a)
+    x0 = al_wrap((n[0] + al_wrap((19 * acr_tls_crypto__fp_ge_p(n, 0, 19)))))
+    v: Annotated[list[int], 10] = acr_tls_crypto__fp_copy(n, ([0] * 10), 0)
+    v_2: Annotated[list[int], 10] = map_put(v, 0, x0)
+    return acr_tls_crypto__fp_pack(acr_tls_crypto__fp_norm_pass(v_2, 0, 0, 0), 0, 0, 0, None)
 
 # Public curve-point validation compares canonical field encodings.
 def acr_tls_crypto__fp_eq(a: AcrTlsCrypto__Field, b: AcrTlsCrypto__Field) -> bool:
@@ -671,103 +711,23 @@ def acr_tls_crypto__sha512_impl(msg: str) -> str:
 
 # Twice the Edwards constant, used in the extended-coordinate addition formula.
 def acr_tls_crypto__ed_d2() -> AcrTlsCrypto__Field:
-    return list([
-        61785,
-        4953,
-        108261,
-        56698,
-        15125,
-        54292,
-        98386,
-        24577,
-        62417,
-        31095,
-        25504,
-        105699,
-        93695,
-        52962,
-        36891
-    ])
+    return list([45281625, 27714825, 36363642, 13898781, 229458, 15978800, 54557047, 27058993, 29715967, 9444199])
 
 # Ed25519 curve constant d = -121665 / 121666 mod p.
 def acr_tls_crypto__ed_d() -> AcrTlsCrypto__Field:
-    return list([
-        96419,
-        68012,
-        54130,
-        93885,
-        7562,
-        27146,
-        114729,
-        77824,
-        96744,
-        15547,
-        78288,
-        118385,
-        46847,
-        92017,
-        83981
-    ])
+    return list([56195235, 13857412, 51736253, 6949390, 114729, 24766616, 60832955, 30306712, 48412415, 21499315])
 
 # Ed25519 base point y coordinate (4/5 mod p).
 def acr_tls_crypto__ed_by() -> AcrTlsCrypto__Field:
-    return list([
-        26200,
-        78643,
-        104857,
-        52428,
-        26214,
-        78643,
-        104857,
-        52428,
-        26214,
-        78643,
-        104857,
-        52428,
-        26214,
-        78643,
-        104857
-    ])
+    return list([40265304, 26843545, 13421772, 20132659, 26843545, 6710886, 53687091, 13421772, 40265318, 26843545])
 
 # RFC 8032 square root of -1, used when the first root candidate has the opposite square.
 def acr_tls_crypto__ed_sqrt_minus_one() -> AcrTlsCrypto__Field:
-    return list([
-        41136,
-        107783,
-        100041,
-        71837,
-        65095,
-        13673,
-        68704,
-        85598,
-        130007,
-        19614,
-        54080,
-        123237,
-        64541,
-        74754,
-        44556
-    ])
+    return list([34513072, 25610706, 9377949, 3500415, 12389472, 33281959, 41962654, 31548777, 326685, 11406482])
 
 # Ed25519 base point x coordinate.
 def acr_tls_crypto__ed_bx() -> AcrTlsCrypto__Field:
-    return list([
-        120090,
-        18322,
-        101208,
-        22826,
-        23163,
-        66729,
-        45853,
-        47314,
-        120540,
-        71934,
-        10552,
-        32728,
-        55013,
-        112286,
-        34212
-    ])
+    return list([52811034, 25909283, 16144682, 17082669, 27570973, 30858332, 40966398, 8378388, 20764389, 8758491])
 
 # Ed25519 identity point.
 def acr_tls_crypto__ed_identity() -> list[AcrTlsCrypto__Field]:
@@ -778,12 +738,12 @@ def acr_tls_crypto__ed_identity() -> list[AcrTlsCrypto__Field]:
         acr_tls_crypto__fp_small(0)
     ]
 
-# Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
-def acr_tls_crypto__ed_table_store(tbl: Annotated[list[int], 960], pt: list[AcrTlsCrypto__Field], base: int, i: int) -> Annotated[list[int], 960]:
-    if al_num_eq(i, 60):
+# Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table.
+def acr_tls_crypto__ed_table_store(tbl: Annotated[list[int], 640], pt: list[AcrTlsCrypto__Field], base: int, i: int) -> Annotated[list[int], 640]:
+    if al_num_eq(i, 40):
         return tbl
     else:
-        tbl_2: Annotated[list[int], 960] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap((i // 15)), pt), (i % 15)))
+        tbl_2: Annotated[list[int], 640] = map_put(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap((i // 10)), pt), (i % 10)))
         return acr_tls_crypto__ed_table_store(tbl_2, pt, base, al_wrap((i + 1)))
 
 # Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
@@ -797,35 +757,35 @@ def acr_tls_crypto__ed_digit_masks(digit: int, m: Annotated[list[int], 16], j: i
 
 # OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
 # local
-def acr_tls_crypto__ed_table_limb(tbl: Annotated[list[int], 960], masks: Annotated[list[int], 16], off: int, j: int, acc: int) -> int:
+def acr_tls_crypto__ed_table_limb(tbl: Annotated[list[int], 640], masks: Annotated[list[int], 16], off: int, j: int, acc: int) -> int:
     if al_num_eq(j, 16):
         return acc
     else:
-        return acr_tls_crypto__ed_table_limb(tbl, masks, al_wrap((off + 60)), al_wrap((j + 1)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))))
+        return acr_tls_crypto__ed_table_limb(tbl, masks, al_wrap((off + 40)), al_wrap((j + 1)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))))
 
 # Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
 # local
-def acr_tls_crypto__ed_table_coord(tbl: Annotated[list[int], 960], masks: Annotated[list[int], 16] | None, digit: int, c: int, v: Annotated[list[int], 15], i: int) -> AcrTlsCrypto__Field:
-    if al_num_eq(i, 15):
+def acr_tls_crypto__ed_table_coord(tbl: Annotated[list[int], 640], masks: Annotated[list[int], 16] | None, digit: int, c: int, v: Annotated[list[int], 10], i: int) -> AcrTlsCrypto__Field:
+    if al_num_eq(i, 10):
         return v
     else:
-        off = al_wrap((al_wrap((c * 15)) + i))
+        off = al_wrap((al_wrap((c * 10)) + i))
         x = (
-            al_vec_ref(tbl, al_wrap((al_wrap((digit * 60)) + off)))
+            al_vec_ref(tbl, al_wrap((al_wrap((digit * 40)) + off)))
             if (masks is None)
             else acr_tls_crypto__ed_table_limb(tbl, masks, off, 0, 0)
         )
-        v_2: Annotated[list[int], 15] = map_put(v, i, x)
+        v_2: Annotated[list[int], 10] = map_put(v, i, x)
         return acr_tls_crypto__ed_table_coord(tbl, masks, digit, c, v_2, al_wrap((i + 1)))
 
 # Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
-def acr_tls_crypto__ed_table_entry(tbl: Annotated[list[int], 960], digit: int, secret: bool) -> list[AcrTlsCrypto__Field]:
+def acr_tls_crypto__ed_table_entry(tbl: Annotated[list[int], 640], digit: int, secret: bool) -> list[AcrTlsCrypto__Field]:
     masks = (acr_tls_crypto__ed_digit_masks(digit, ([0] * 16), 0) if al_truthy(secret) else None)
     return [
-        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 0, ([0] * 15), 0),
-        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 1, ([0] * 15), 0),
-        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 2, ([0] * 15), 0),
-        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 3, ([0] * 15), 0)
+        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 0, ([0] * 10), 0),
+        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 1, ([0] * 10), 0),
+        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 2, ([0] * 10), 0),
+        acr_tls_crypto__ed_table_coord(tbl, masks, digit, 3, ([0] * 10), 0)
     ]
 
 # Expand Ed25519 secret: returns (cons scalar prefix).

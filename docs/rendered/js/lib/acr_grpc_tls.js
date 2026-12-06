@@ -1,4 +1,5 @@
-// [Alien pure view (js) | 19 fns, 2 structs | 11 effectful]
+// [Alien pure view (js) | 29 fns, 3 structs | 20 effectful]
+// effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,7 +49,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_grpc_tls
 
-// export: grpc-send, grpctlsdir, make-grpctlsdir, grpctlsdir-secret, grpctlsdir-key, grpctlsdir-iv, grpctlsdir-seq-hi, grpctlsdir-seq-lo, grpctlspost, make-grpctlspost, grpctlspost-parts, grpctlspost-have, grpctlspost-need, tls-until, tls-left, tls-dir-live, tls-dir-next, tls-dir-rotate, tls-record-write, tls-write-update, tls-record-read, tls-ticket-ok, tr-watch, tr-read, tr-write-all, tr-close
+// export: grpc-send, grpctlsdir, make-grpctlsdir, grpctlsdir-secret, grpctlsdir-key, grpctlsdir-iv, grpctlsdir-seq-hi, grpctlsdir-seq-lo, grpctlspost, make-grpctlspost, grpctlspost-parts, grpctlspost-have, grpctlspost-need, tls-until, tls-left, tls-dir-live, tls-dir-next, tls-dir-rotate, tls-record-write, tls-write-update, tls-record-read, tls-ticket-ok, tr-watch, tr-read, tr-write-all, tr-close, grpctlsctl, grpctlskeyupdate, grpctlspeerupdated, tls-split
 
 // import acr_net as net
 
@@ -184,20 +185,47 @@ function acr_grpc_tls__tlsWriteUpdate(fd, d, request, until) {
   }
 }
 
-/** Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time. */
+/**
+ * Read-ahead chunk: the largest read acr-tcp-read serves from its stack buffer (larger reads map and unmap a
+ * temporary buffer every call).
+ */
 // local
-/** @param {bigint} fd @param {bigint} n @param {bigint} until @param {readonly string[]} acc @caps !io @returns {(string | null)} */
-function acr_grpc_tls__tlsReadExact(fd, n, until, acc) {
-  if ((n === 0n)) {
+/** @returns {bigint} */
+function acr_grpc_tls__tlsReadChunk() {
+  return 4096n;
+}
+
+/**
+ * Read chunks under one absolute deadline until have + the chunks (newest first) reach n bytes, then join them
+ * once; nil on EOF, error or deadline.
+ */
+// local
+/** @param {bigint} fd @param {bigint} have @param {bigint} n @param {bigint} until @param {readonly string[]} acc @caps !io @returns {(string | null)} */
+function acr_grpc_tls__tlsFillLoop(fd, have, n, until, acc) {
+  if ((have >= n)) {
     return bytesConcat(reverse(acc));
   } else {
     const left = acr_grpc_tls__tlsLeft(until);
-    const c = ((left === 0n) ? null : net.acrTcpReadOpt(fd, n, left));
+    const c = ((left === 0n) ? null : net.acrTcpReadOpt(fd, acr_grpc_tls__tlsReadChunk(), left));
     if (((c === null) || (al_len(c) === 0n))) {
       return null;
     } else {
-      return acr_grpc_tls__tlsReadExact(fd, al_wrap((n - al_len(c))), until, cons(c, acc));
+      return acr_grpc_tls__tlsFillLoop(fd, al_wrap((have + al_len(c))), n, until, cons(c, acc));
     }
+  }
+}
+
+/**
+ * Buffered input raw extended to at least n bytes. Each socket read asks for a whole chunk, so a small record
+ * (or several queued ones) costs one read instead of two.
+ */
+// local
+/** @param {bigint} fd @param {string} raw @param {bigint} n @param {bigint} until @caps !io @returns {(string | null)} */
+function acr_grpc_tls__tlsFill(fd, raw, n, until) {
+  if ((al_len(raw) >= n)) {
+    return raw;
+  } else {
+    return acr_grpc_tls__tlsFillLoop(fd, al_len(raw), n, until, [raw]);
   }
 }
 
@@ -219,26 +247,40 @@ function acr_grpc_tls__tlsInner(s, i) {
   }
 }
 
-/** Authenticate exactly one encrypted application-epoch record, keeping its type visible. */
-/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {bigint} until @caps !io @returns {([bigint, string] | null)} */
-function acr_grpc_tls__tlsRecordRead(fd, d, until) {
-  const header = (
-    al_truthy(acr_grpc_tls__tlsDirLive(d))
-      ? acr_grpc_tls__tlsReadExact(fd, 5n, until, null)
-      : null
-  );
-  if (((header === null) || (!(al_at(header, 0n) === 23n)) || (!(gc.rdU16(header, 1n) === 771n)))) {
+/**
+ * Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
+ * needed), returning its (type . content) and the unconsumed input, or nil.
+ */
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} raw @param {bigint} until @caps !io @returns {([[bigint, string], string] | null)} */
+function acr_grpc_tls__tlsRecordRead(fd, d, raw, until) {
+  const buf = (al_truthy(acr_grpc_tls__tlsDirLive(d)) ? acr_grpc_tls__tlsFill(fd, raw, 5n, until) : null);
+  if (((buf === null) || (!(al_at(buf, 0n) === 23n)) || (!(gc.rdU16(buf, 1n) === 771n)))) {
     return null;
   } else {
-    const n = gc.rdU16(header, 3n);
-    const wire = (((n >= 17n) && (n <= 16640n)) ? acr_grpc_tls__tlsReadExact(fd, n, until, null) : null);
-    const key = acr_grpc_tls__grpctlsdirKey(d);
-    const nonce = acr_grpc_tls__tlsDirNonce(d);
-    const inner = ((wire === null) ? null : ((al_len(key) === 16n) ? tls.aes128GcmDecrypt(key, nonce, header, wire) : tls.aeadDecrypt(key, nonce, header, wire)));
-    if ((inner === null)) {
+    const n = gc.rdU16(buf, 3n);
+    const all = (
+      ((n >= 17n) && (n <= 16640n))
+        ? acr_grpc_tls__tlsFill(fd, buf, al_wrap((5n + n)), until)
+        : null
+    );
+    if ((all === null)) {
       return null;
     } else {
-      return acr_grpc_tls__tlsInner(inner, al_wrap((al_len(inner) - 1n)));
+      const header = al_sub(all, 0n, 5n);
+      const wire = al_sub(all, 5n, al_wrap((5n + n)));
+      const key = acr_grpc_tls__grpctlsdirKey(d);
+      const nonce = acr_grpc_tls__tlsDirNonce(d);
+      const inner = (
+        (al_len(key) === 16n)
+          ? tls.aes128GcmDecrypt(key, nonce, header, wire)
+          : tls.aeadDecrypt(key, nonce, header, wire)
+      );
+      const rec = ((inner === null) ? null : acr_grpc_tls__tlsInner(inner, al_wrap((al_len(inner) - 1n))));
+      if ((rec === null)) {
+        return null;
+      } else {
+        return cons(rec, al_sub(all, al_wrap((5n + n)), al_len(all)));
+      }
     }
   }
 }
@@ -402,6 +444,279 @@ function acr_grpc_tls__trClose(tr) {
     );
     acr_grpc_tls__grpcSend(reader, h2.h2trclose(me));
     return ok;
+  }
+  return null;
+}
+
+/**
+ * Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol: an explicit
+ * KeyUpdate, or the reader's report that the peer requested one.
+ */
+/** @typedef {{ tag: "AcrGrpcTls__GrpcTlsKeyUpdate", requestPeer: boolean } | { tag: "AcrGrpcTls__GrpcTlsPeerUpdated" }} AcrGrpcTls__GrpcTlsCtl */
+/** @param {boolean} requestPeer @returns {AcrGrpcTls__GrpcTlsCtl} */
+function AcrGrpcTls__GrpcTlsKeyUpdate(requestPeer) { return { tag: "AcrGrpcTls__GrpcTlsKeyUpdate", requestPeer }; }
+/** @returns {AcrGrpcTls__GrpcTlsCtl} */
+function AcrGrpcTls__GrpcTlsPeerUpdated() { return { tag: "AcrGrpcTls__GrpcTlsPeerUpdated" }; }
+
+/** Give each authenticated requested KeyUpdate priority over the next application record. */
+// local
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {bigint} until @caps (!io !actors) @returns {(AcrGrpcTls__GrpcTlsDir | null)} */
+function acr_grpc_tls__tlsWriteOwed(fd, d, until) {
+  const __xar_msg = recvTimeout(0n); // recv-match
+  if (__xar_msg === null) {
+    return d;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcTls__GrpcTlsPeerUpdated")) {
+      const next = acr_grpc_tls__tlsWriteUpdate(fd, d, null, until);
+      if ((next === null)) {
+        return null;
+      } else {
+        return acr_grpc_tls__tlsWriteOwed(fd, next, until);
+      }
+    }
+    return null;
+  }
+}
+
+/** Chunk a transport write into TLS records, sharing the same deadline throughout. */
+// local
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} data @param {bigint} off @param {bigint} until @caps (!io !actors) @returns {(AcrGrpcTls__GrpcTlsDir | null)} */
+function acr_grpc_tls__tlsWriteData(fd, d, data, off, until) {
+  if ((off === al_len(data))) {
+    return d;
+  } else {
+    const end = gc.imin(al_len(data), al_wrap((off + 16384n)));
+    const ready = acr_grpc_tls__tlsWriteOwed(fd, d, until);
+    if (((!(ready === null)) &&
+      al_truthy(acr_grpc_tls__tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
+      return acr_grpc_tls__tlsWriteData(fd, acr_grpc_tls__tlsDirNext(ready), data, end, until);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Serialize all writes and close_notify. A failed or partial record write closes the socket
+ * without attempting another encrypted record at that record number.
+ */
+// local
+/** @param {bigint} fd @param {(AcrGrpcTls__GrpcTlsDir | null)} d @param {boolean} closed @caps (!io !actors !try) @returns {string} */
+function acr_grpc_tls__tlsWriterLoop(fd, d, closed) {
+  const me = self();
+  const __xar_msg = recv(); // recv-match
+  if (false) {
+    const next = ((d === null) ? null : acr_grpc_tls__tlsWriteData(fd, d, data, 0n, acr_grpc_tls__tlsUntil(ms)));
+    const done = (((d === null) || (!(next === null))) ? closed : net.acrTcpClose(fd));
+    if (al_truthy(acr_grpc_tls__grpcSend(reply, h2.h2trwriteres(me, ((next === null) ? null : al_len(data)))))) {
+      return acr_grpc_tls__tlsWriterLoop(fd, next, done);
+    } else {
+      if ((next === null)) {
+        null;
+      } else {
+        net.acrTcpClose(fd);
+      }
+      return sym("reply-failed");
+    }
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpcTls__GrpcTlsKeyUpdate")) {
+    const request = __xar_msg.requestPeer;
+    return acr_grpc_tls__tlsWriterUpdate(fd, d, closed, request);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrGrpcTls__GrpcTlsPeerUpdated")) {
+    return acr_grpc_tls__tlsWriterUpdate(fd, d, closed, null);
+  }
+  if (false) {
+    acr_grpc_tls__grpcSend(reply, h2.h2trreadres(me, null));
+    return acr_grpc_tls__tlsWriterLoop(fd, d, closed);
+  }
+  if (false) {
+    const done = (
+      (d === null)
+        ? closed
+        : (() => {
+          acr_grpc_tls__tlsRecordWrite(fd, d, 21n, gc.u16Be(256n), acr_grpc_tls__tlsUntil(500n));
+          return net.acrTcpClose(fd);
+        })()
+    );
+    acr_grpc_tls__grpcSend(reply, h2.h2trcloseres(me, done));
+    if (al_truthy(done)) {
+      return sym("closed");
+    } else {
+      throw new Error("TLS socket close unconfirmed");
+    }
+  }
+  return acr_grpc_tls__tlsWriterLoop(fd, d, closed);
+}
+
+/** An explicit or peer-requested update follows the same failure-to-close rule as application writes. */
+// local
+/** @param {bigint} fd @param {(AcrGrpcTls__GrpcTlsDir | null)} d @param {boolean} closed @param {boolean} request @caps (!io !actors !try) @returns {string} */
+function acr_grpc_tls__tlsWriterUpdate(fd, d, closed, request) {
+  if ((d === null)) {
+    return acr_grpc_tls__tlsWriterLoop(fd, null, closed);
+  } else {
+    const next = acr_grpc_tls__tlsWriteUpdate(fd, d, request, acr_grpc_tls__tlsUntil(1500n));
+    return acr_grpc_tls__tlsWriterLoop(fd, next, ((next === null) ? net.acrTcpClose(fd) : null));
+  }
+}
+
+/**
+ * Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
+ * queues exactly one write notification for each update_requested, never for an unrequested update.
+ */
+// local
+/** @param {AcrGrpcTls__GrpcTlsDir} d @param {string} body @param {bigint} off @param {AcrGrpcTls__GrpcTlsPost} p @param {boolean} client @param {Pid<AcrGrpcTls__GrpcTlsCtl>} writer @caps (!actors !try) @returns {([AcrGrpcTls__GrpcTlsDir, AcrGrpcTls__GrpcTlsPost] | null)} */
+function acr_grpc_tls__tlsPostRead(d, body, off, p, client, writer) {
+  if ((off === al_len(body))) {
+    return cons(d, p);
+  } else {
+    const have = acr_grpc_tls__grpctlspostHave(p);
+    const need = acr_grpc_tls__grpctlspostNeed(p);
+    const n = gc.imin(al_wrap((need - have)), al_wrap((al_len(body) - off)));
+    const end = al_wrap((off + n));
+    const parts = cons(al_sub(body, off, end), acr_grpc_tls__grpctlspostParts(p));
+    const total = al_wrap((have + n));
+    if ((total < need)) {
+      return cons(d, acr_grpc_tls__makeGrpctlspost(parts, total, need));
+    } else if ((need === 4n)) {
+      const hdr = bytesConcat(reverse(parts));
+      const typ = al_at(hdr, 0n);
+      const size = al_wrap((4n + (gc.rdU32(hdr, 0n) & 16777215n)));
+      if (((al_truthy(client) && (typ === 4n) && (size >= 17n) && (size <= 131850n)) ||
+        ((typ === 24n) && (size === 5n)))) {
+        return acr_grpc_tls__tlsPostRead(d, body, end, acr_grpc_tls__makeGrpctlspost([hdr], 4n, size), client, writer);
+      } else {
+        return null;
+      }
+    } else {
+      const msg = bytesConcat(reverse(parts));
+      const empty = acr_grpc_tls__makeGrpctlspost(null, 0n, 4n);
+      if ((al_at(msg, 0n) === 4n)) {
+        if (al_truthy(acr_grpc_tls__tlsTicketOk(msg))) {
+          return acr_grpc_tls__tlsPostRead(d, body, end, empty, client, writer);
+        } else {
+          return null;
+        }
+      } else {
+        const request = al_at(msg, 4n);
+        if (((end === al_len(body)) &&
+          (request <= 1n) &&
+          ((request === 0n) ||
+            al_truthy(acr_grpc_tls__grpcSend(writer, AcrGrpcTls__GrpcTlsPeerUpdated()))))) {
+          return cons(acr_grpc_tls__tlsDirRotate(d), empty);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
+ * Returns the next read epoch, the application data and the input read ahead past it.
+ */
+// local
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} raw @param {boolean} client @param {Pid<AcrGrpcTls__GrpcTlsCtl>} writer @param {bigint} until @param {AcrGrpcTls__GrpcTlsPost} p @param {bigint} budget @caps (!io !actors !try) @returns {([AcrGrpcTls__GrpcTlsDir, string, string] | null)} */
+function acr_grpc_tls__tlsReadData(fd, d, raw, client, writer, until, p, budget) {
+  const rr = ((budget > 0n) ? acr_grpc_tls__tlsRecordRead(fd, d, raw, until) : null);
+  if ((rr === null)) {
+    return null;
+  } else {
+    const next = acr_grpc_tls__tlsDirNext(d);
+    const typ = head(head(rr));
+    const body = tail(head(rr));
+    const rest = tail(rr);
+    if ((typ === 22n)) {
+      const up = acr_grpc_tls__tlsPostRead(next, body, 0n, p, client, writer);
+      if ((up === null)) {
+        return null;
+      } else {
+        return acr_grpc_tls__tlsReadData(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1n)));
+      }
+    } else if ((!(acr_grpc_tls__grpctlspostHave(p) === 0n))) {
+      return null;
+    } else if (((typ === 23n) && (al_len(body) > 0n))) {
+      return [next, body, rest];
+    } else if ((typ === 23n)) {
+      return acr_grpc_tls__tlsReadData(fd, next, rest, client, writer, until, p, al_wrap((budget - 1n)));
+    } else if (al_equal(body, gc.u16Be(256n))) {
+      return [next, "", rest];
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
+ * decrypted bytes not yet delivered, raw the ciphertext read ahead.
+ */
+// local
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} buf @param {string} raw @param {boolean} client @param {Pid<AcrGrpcTls__GrpcTlsCtl>} writer @caps (!io !actors !try) @returns {string} */
+function acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer) {
+  const me = self();
+  const __xar_msg = recv(); // recv-match
+  if (false) {
+    const r = (
+      (al_len(buf) > 0n)
+        ? [d, buf, raw]
+        : acr_grpc_tls__tlsReadData(fd, d, raw, client, writer, acr_grpc_tls__tlsUntil(ms), acr_grpc_tls__makeGrpctlspost(null, 0n, 4n), 32n)
+    );
+    if (((r === null) || (al_len(al_at(r, 1n)) === 0n))) {
+      acr_grpc_tls__grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
+      return sym("input-ended");
+    } else {
+      const data = al_at(r, 1n);
+      const n = al_len(data);
+      const take = ((maxBytes > 0n) ? gc.imin(n, maxBytes) : n);
+      if (al_truthy(acr_grpc_tls__grpcSend(reply, h2.h2trreadres(me, al_sub(data, 0n, take))))) {
+        return acr_grpc_tls__tlsReaderLoop(fd, al_at(r, 0n), al_sub(data, take, n), al_at(r, 2n), client, writer);
+      } else {
+        return sym("reply-failed");
+      }
+    }
+  }
+  if (false) {
+    acr_grpc_tls__grpcSend(reply, h2.h2trcloseres(me, true));
+    return sym("closed");
+  }
+  if (false) {
+    acr_grpc_tls__grpcSend(reply, h2.h2trwriteres(me, null));
+    return acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer);
+  }
+  return acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer);
+}
+
+/**
+ * Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
+ * structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+ */
+/** @param {tls.Tlsconnection} conn @caps (!io !actors !try) @returns {[h2.H2transport, Pid<AcrGrpcTls__GrpcTlsCtl>]} */
+function acr_grpc_tls__tlsSplit(conn) {
+  const __xar_m = conn;
+  if (false) {
+    const c = acr_grpc_tls__makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
+    const s = acr_grpc_tls__makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
+    const out = (al_truthy(client) ? c : s);
+    const in_ = (al_truthy(client) ? s : c);
+    const wp = spawn(
+      (() => {
+        return acr_grpc_tls__tlsWriterLoop(fd, out, null);
+      }),
+      null
+    );
+    const wCmd = wp;
+    const wCtl = wp;
+    const rCmd = spawn(
+      (() => {
+        return acr_grpc_tls__tlsReaderLoop(fd, in_, "", "", client, wCtl);
+      }),
+      null
+    );
+    return cons(h2.h2actortransport(rCmd, wCmd), wCtl);
   }
   return null;
 }

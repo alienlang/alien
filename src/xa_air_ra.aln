@@ -1059,7 +1059,10 @@
          (raw-args (xa-air-inst-args ins))
          (def-vids (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil))
          (attrs (xa-air-inst-attrs ins))
-         (call-p (xa-air-v-any-call-op-p opstr))
+         (in-nurs-p (and x64-p (equal opstr "call.rt")
+                         (equal (xa-air-v-callee-name raw-args) "rt_w1d_in_nursery")
+                         (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
+         (call-p (and (not in-nurs-p) (xa-air-v-any-call-op-p opstr)))
          (ext-call-p (equal opstr "call.ext"))
          (ext-raw-p (equal opstr "call.ext.raw"))
          (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
@@ -1079,7 +1082,7 @@
                           catch-enter-p
                           catch-exit-p
                           (xa-air-ra-bridge-is-h-gc-op-p opstr)))
-         (flag-def-p (xa-air-ra-bridge-is-flag-def-op-p opstr))
+         (flag-def-p (or in-nurs-p (xa-air-ra-bridge-is-flag-def-op-p opstr)))
          (flag-use-p (equal opstr "l.select"))
          (f0 (if safepoint-p 1 0))
          (f1 (if call-p (fxor f0 2) f0))
@@ -1100,6 +1103,7 @@
               (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-root target)))
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
+             (in-nurs-p (list "r10"))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))

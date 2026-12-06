@@ -1476,13 +1476,17 @@
          (->> st
            (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
            (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig 11) (list sib-op bg ig 11 disp-val))))))
-      (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
-             (tmp0 (xa-be-x64-fr-tmp0 fr)))
+      (if (and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0))
         (->> st
-          (xa-be-x64-emit (list 3 5 tmp0 areg))
-          (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map)
-          (xa-be-x64-store-to-mem mty areg 0 op-val nil loc-map vmap fr data-map)
-          (xa-be-x64-emit (list 2 areg 5 tmp0)))))))
+          (xa-be-x64-emit-idx-addr-clean 11 op-base op-idx op-sc op-disp loc-map vmap fr data-map)
+          (xa-be-x64-store-to-mem mty 11 0 op-val nil loc-map vmap fr data-map))
+        (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
+               (tmp0 (xa-be-x64-fr-tmp0 fr)))
+          (->> st
+            (xa-be-x64-emit (list 3 5 tmp0 areg))
+            (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map)
+            (xa-be-x64-store-to-mem mty areg 0 op-val nil loc-map vmap fr data-map)
+            (xa-be-x64-emit (list 2 areg 5 tmp0))))))))
 
 ;; Lower l.store.wb: store the value, fast-skip fixnums/nil and nursery-only writes with no
 ;; active arena, and call rt_rem_slot only for old-gen or arena-active heap pointer writes.
@@ -2333,6 +2337,35 @@
           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))))
 
 ;; Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
+;; Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests
+;; `obj >=u gs:[16]` (nursery-start), `obj >=u gs:[65488]` (arena-base), and
+;; `obj <u r13` (pinned heap limit == nursery-end) using only clean TC slots
+;; (`xav-tc-clean-p`) and scratch regs r10/r11 (zero call, zero XMM/GPR spills).
+(def- xa-be-x64-emit-in-nursery (d0 op-obj loc-map vmap fr data-map st)
+  (let* ((dloc (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr))
+         (dg (xa-be-x64-op-gpr-id dloc))
+         (rd (if (fx>= dg 0) dg 11))
+         (lno-r (xa-be-x64-new-lbl ".Linn_" st))
+         (lno (car lno-r))
+         (ldn-r (xa-be-x64-new-lbl ".Lind_" (cdr lno-r)))
+         (ldn (car ldn-r)))
+    (->> (cdr ldn-r)
+      (xa-be-x64-load-op-gpr op-obj 11 loc-map vmap fr nil data-map)
+      (xa-be-x64-emit (list 70 10 16))
+      (xa-be-x64-emit (list 22 11 10))
+      (xa-be-x64-emit (list 5 "b" lno))
+      (xa-be-x64-emit (list 70 10 65488))
+      (xa-be-x64-emit (list 22 11 10))
+      (xa-be-x64-emit (list 5 "b" lno))
+      (xa-be-x64-emit (list 22 11 13))
+      (xa-be-x64-emit (list 5 "ae" lno))
+      (xa-be-x64-emit (list 4 rd 1))
+      (xa-be-x64-emit (list 7 ldn))
+      (xa-be-x64-emit (list 0 lno))
+      (xa-be-x64-emit (list 4 rd 0))
+      (xa-be-x64-emit (list 0 ldn))
+      (xa-be-x64-store-gpr dloc rd))))
+
 (def xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
@@ -2340,23 +2373,27 @@
          (st0 (if (fx> (xa-list-len dsts) 1)
                 (xa-be-x64-emit (list 150 224 0) st)
                 st)))
-    (if var-p
-      (let* ((argc (xa-list-len cargs))
-             (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
-        (->>
-          (->> st1
-            (xa-be-x64-emit (list 4 7 argc))
-            (xa-be-x64-emit
-              (if (fx= argc 0)
-                (list 4 6 0)
-                (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
-            (xa-be-x64-emit (list 9 rt-name)))
-          (xa-be-x64-scrub-stage-slots argc fr)
-          (xa-be-x64-emit-recv-results dsts loc-map vmap fr)))
-      (let ((st1 (->> st0
-                   (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-                   (xa-be-x64-emit (list 9 rt-name)))))
-        (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1)))))
+    (cond
+      ((and (equal rt-name "rt_w1d_in_nursery") (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1))
+       (xa-be-x64-emit-in-nursery (car dsts) (car cargs) loc-map vmap fr data-map st0))
+      (var-p
+       (let* ((argc (xa-list-len cargs))
+              (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
+         (->>
+           (->> st1
+             (xa-be-x64-emit (list 4 7 argc))
+             (xa-be-x64-emit
+               (if (fx= argc 0)
+                 (list 4 6 0)
+                 (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
+             (xa-be-x64-emit (list 9 rt-name)))
+           (xa-be-x64-scrub-stage-slots argc fr)
+           (xa-be-x64-emit-recv-results dsts loc-map vmap fr))))
+      (t
+       (let ((st1 (->> st0
+                    (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                    (xa-be-x64-emit (list 9 rt-name)))))
+         (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
 
 ;; Count GPR and FP arguments for C-ABI call.ext / call.ext.raw, returning (cons ngpr nfp).
 (def xa-be-x64-count-c-args (cargs valtbl ng nf)

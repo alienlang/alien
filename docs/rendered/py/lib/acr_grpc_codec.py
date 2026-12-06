@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 1 structs | 0 effectful]
+# [Alien pure view (python) | 65 fns, 1 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -35,7 +35,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_grpc_codec
 
-# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len
+# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 import acr_h2 as h2
 
@@ -702,4 +702,80 @@ def acr_grpc_codec__chunks_len(xs: list[str], acc: int) -> int:
         return acc
     else:
         return acr_grpc_codec__chunks_len(tail(xs), al_wrap((acc + al_len(head(xs)))))
+
+# Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame.
+def acr_grpc_codec__header_frames(sid: int, block: str, off: int, max_frame: int, es: bool, first: bool, acc: list[str]) -> str:
+    n = al_len(block)
+    take = acr_grpc_codec__imin(al_wrap((n - off)), max_frame)
+    last = al_bool((al_wrap((off + take)) >= n))
+    flags = ((1 if (al_truthy(first) and al_truthy(es)) else 0) | (4 if al_truthy(last) else 0))
+    frame = h2.acr_h2_encode_frame(
+        (1 if al_truthy(first) else 9),
+        flags,
+        sid,
+        al_sub(block, off, al_wrap((off + take)))
+    )
+    acc1 = cons(frame, acc)
+    if al_truthy(last):
+        return bytes_concat(reverse(acc1))
+    else:
+        return acr_grpc_codec__header_frames(sid, block, al_wrap((off + take)), max_frame, es, None, acc1)
+
+# Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+# metadata (the same rules as client metadata).
+def acr_grpc_codec__status_pairs(status: int, message: str, md: dict[str, str]) -> list[tuple[str, str]]:
+    base = (
+        [cons("grpc-status", str(status))]
+        if al_num_eq(al_len(message), 0)
+        else [cons("grpc-status", str(status)), cons("grpc-message", acr_grpc_codec__grpc_pct_encode(message))]
+    )
+    return append(base, acr_grpc_codec__md_to_wire(md, map_keys(md), None))
+
+# Initial response header pairs for a gRPC response.
+def acr_grpc_codec__resp_pairs() -> list[tuple[str, str]]:
+    return [
+        cons(":status", "200"),
+        cons("content-type", "application/grpc"),
+        cons("grpc-accept-encoding", "identity")
+    ]
+
+# Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+# and validated custom metadata.
+def acr_grpc_codec__call_headers(md: dict[str, str], timeout_ms: int) -> dict[str, str]:
+    base = {"content-type": "application/grpc", "te": "trailers", "user-agent": "alien-grpc/1.0"}
+    b1 = (
+        map_put(base, "grpc-timeout", acr_grpc_codec__grpc_format_timeout(timeout_ms))
+        if (timeout_ms > 0)
+        else base
+    )
+    return acr_grpc_codec__pairs_to_map(acr_grpc_codec__md_to_wire(md, map_keys(md), None), b1)
+
+# Parse a grpc-status value: a decimal code, or -1 when malformed.
+def acr_grpc_codec__parse_status(s: str) -> int:
+    if (al_num_eq(al_len(s), 0) or (al_len(s) > 2)):
+        return -1
+    else:
+        v = acr_grpc_codec__parse_digits(s, 0, al_len(s), 0)
+        if (v > 16):
+            return -1
+        else:
+            return v
+
+# Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection).
+# local
+def acr_grpc_codec__path_ok_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    elif al_truthy((lambda c: (al_bool((c >= 33)) and al_bool((c <= 126))))(al_at(s, i))):
+        return acr_grpc_codec__path_ok_loop(s, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes.
+def acr_grpc_codec__grpc_path_ok(path: str) -> bool:
+    return (
+        (acr_grpc_codec__path_ok_loop(path, 0, al_len(path)) if al_num_eq(al_at(path, 0), 47) else None)
+        if (al_len(path) > 0)
+        else None
+    )
 

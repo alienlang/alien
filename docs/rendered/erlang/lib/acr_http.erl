@@ -3944,9 +3944,12 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
 %% keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
 % local
 % !caps: (!io !fs-ro !actors !e)
-% -spec https_conn_actor(integer(), string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
-https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, Reaper) ->
-    Conn = acr_tls:acr_tls_accept_fd(Cfd, CertDer, PrivSeed, maps:get(':handshake-timeout-ms', Cfg, nil)),
+% -spec https_conn_actor(integer(), acr_tls:tlsservercfg() | nil, fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid()) -> atom().
+https_conn_actor(Cfd, Tcfg, Handler, Cfg, Reaper) ->
+    Conn = case (Tcfg =:= nil orelse Tcfg =:= []) of
+        true -> nil;
+        false -> acr_tls:acr_tls_accept_fd_opts(Cfd, Tcfg, maps:get(':handshake-timeout-ms', Cfg, nil))
+    end,
     case (Conn =:= nil orelse Conn =:= []) of
         true ->
             acr_net:acr_tcp_close(Cfd),
@@ -4013,21 +4016,21 @@ https_reaper_await_downs(Active, DeadlineNs) ->
 %% so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
 % local
 % !caps: (!io !fs-ro !actors !e)
-% -spec https_reaper_loop(string(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
-https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
+% -spec https_reaper_loop(acr_tls:tlsservercfg() | nil, fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, pid(), #{pid() => integer()}) -> atom().
+https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active) ->
     Msg = receive AlMsg_1 -> AlMsg_1 end,
     case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'accept-fd')) of
         true -> Cfd = al_nth(1, Msg),
-        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, CertDer, PrivSeed, Handler, Cfg, ReaperSelf) end, nil) end),
+        Cpid = spawn(fun() -> al_apply(fun() -> https_conn_actor(Cfd, Tcfg, Handler, Cfg, ReaperSelf) end, nil) end),
         erlang:monitor(process, Cpid),
-        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
+        https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, al_put(Active, Cpid, Cfd));
         false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= closed)) of
             true -> Cpid_1 = al_nth(1, Msg),
             NextActive = case maps:is_key(Cpid_1, Active) of
                 true -> maps:remove(Cpid_1, Active);
                 false -> Active
             end,
-            https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive);
+            https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, NextActive);
             false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
                 true -> Cpid_2 = al_nth(1, Msg),
                 Reason = al_nth(2, Msg),
@@ -4037,19 +4040,19 @@ https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active) ->
                             true -> acr_net:acr_tcp_close(maps:get(Cpid_2, Active, nil));
                             false -> nil
                         end,
-                        https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
-                    false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                        https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, maps:remove(Cpid_2, Active));
+                    false -> https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active)
                 end;
                 false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= drain)) of
                     true -> NextActive_1 = reaper_drain(Active, al_nth(1, Msg), nil, (sys_time_ns() + 3000000000), nil),
                     (al_nth(2, Msg) ! ['reaper-drained', ReaperSelf]),
-                    https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, NextActive_1);
+                    https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, NextActive_1);
                     false -> case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= stop)) of
                         true -> reaper_kill_all(Active, maps:keys(Active)),
                         https_reaper_await_downs(Active, (sys_time_ns() + 2000000000)),
                         (al_nth(1, Msg) ! ['reaper-stopped', ReaperSelf]),
                         stopped;
-                        false -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, ReaperSelf, Active)
+                        false -> https_reaper_loop(Tcfg, Handler, Cfg, ReaperSelf, Active)
                     end
                 end
             end
@@ -4088,7 +4091,8 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             RdTmo = opt_i64(Opts, ':read-timeout-ms', 15000),
             Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000), ':handshake-timeout-ms' => opt_i64(Opts, ':handshake-timeout-ms', RdTmo)},
             PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
-            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(CertDer, PrivSeed, Handler, Cfg, self(), #{}) end, nil) end),
+            Tcfg = acr_tls:acr_tls_server_cfg_opts(CertDer, PrivSeed, #{}),
+            Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Tcfg, Handler, Cfg, self(), #{}) end, nil) end),
             Specs = [
                 acr_supervisor:acr_child_spec(
                     'https-listener',
