@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 22 structs | 79 effectful]
+// [Alien pure view (go) | 129 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 package acr_reload
 
@@ -1657,19 +1657,50 @@ func modActorLoop[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, 
 	return modActorLoop(spec)
 }
 
+// Startup handshake from a newly spawned module actor after trap-exit is armed.
+type ModActorReady[S any, Q any, R any, K any, X any] interface {
+	isModActorReady()
+}
+
+type ModReadyAck[S any, Q any, R any, K any, X any] struct {
+	Who ModActorPid[S, Q, R, K, X]
+}
+
+func (ModReadyAck[S, Q, R, K, X]) isModActorReady() {}
+
 // Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
 // servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
 // dispatcher (and with it every other server on the version) down; the exit notices are discarded.
+// Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
 // local
 // !caps: (!io !actors !try !e)
 func spawnModActor[S any, Q any, R any, K any, X any](spec VersionSpecE[S, Q, R, K, X]) ModActorPid[S, Q, R, K, X] {
-	return spawn(
+	var caller AlPid[ModActorReady[S, Q, R, K, X]] = self()
+	mp := spawn(
 		func() any {
 			sup.trapExit(true)
+			{
+				var me ModActorPid[S, Q, R, K, X] = self()
+				send(caller, ModReadyAck{Who: me})
+			}
 			return modActorLoop(spec)
 		},
 		nil,
 	)
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return mp
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(ModReadyAck); ok {
+			who := __xar_v.Who
+			_ = who
+			if alEqual(who, mp) {
+				return mp
+			}
+		}
+		panic("non-exhaustive")
+	}
 }
 
 // Synchronous request protocol for the versioned code registry GenServer.
