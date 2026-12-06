@@ -3,7 +3,8 @@
   (import result :as res)
   (import exp.stats_num :as num)
   (export TsLimits make-tslimits tslimits-max-elems tslimits-max-work ts-default-limits limits? fits?
-    series? probability? copy-into window ts-rolling-mean ts-rolling-std ts-ewma ts-ewm-var ts-diff ts-undiff)
+    series? probability? copy-into window pow2-scale unscale2 max-mag data-scale ts-rolling-mean ts-rolling-std ts-ewma ts-ewm-var
+    ts-diff ts-undiff)
 
   ;; Bounds aggregate numeric workspace (lanes) and algorithm-specific work units per call.
   (struct TsLimits (max-elems i64) (max-work i64))
@@ -35,6 +36,47 @@
   ;; Collects an already validated window in a new packed vector.
   (def window ((xs f64-vec) (start i64) (length i64)) -> f64-vec
     (copy-into (f64-vec-make length 0.0) xs 0 start length))
+
+  ;; Moves m * s into [2^-400, 2^480] in exact 2^32 steps (zero and the range itself keep s).
+  (def- pow2-step ((m f64) (s f64)) -> f64
+    (let ((v (f64* m s)))
+      (cond ((f64> v 3.1217485503159922e+144) (pow2-step m (f64* s 2.3283064365386963e-10)))
+            ((and (f64< v 3.8725919148493183e-121) (f64> v 0.0)) (pow2-step m (f64* s 4294967296.0)))
+            (t s))))
+
+  ;; Exact power-of-two factor for a magnitude m: 1.0 when m is 0, not finite or inside [2^-400, 2^480], else the
+  ;; 2^(32k) that moves m just inside, so squares of values up to m (and sums of 2^25 of them) stay normal and finite
+  ;; while values far below m keep as much range as one factor allows. Typical data takes the 1.0 path unchanged.
+  (def pow2-scale ((m f64)) -> f64
+    (if (num/finite? m) (pow2-step m 1.0) 1.0))
+
+  ;; Undoes a pow2-scale factor s applied to both factors of a squared quantity v.
+  (def unscale2 ((v f64) (s f64)) -> f64
+    (if (f64= s 1.0) v (let ((r (f64/ 1.0 s))) (f64* (f64* v r) r))))
+
+  ;; Largest |x[i]| over lanes i..n-1, as a call-free loop.
+  (def- max-mag-loop ((x f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m
+      (let* ((v (f64-vec-ref x i)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (max-mag-loop x (fx+ i 1) n (if (f64> a m) a m)))))
+
+  ;; Largest magnitude in x (0.0 when empty), the input of pow2-scale.
+  (def max-mag ((x f64-vec)) -> f64 (max-mag-loop x 0 (f64-vec-len x) 0.0))
+
+  ;; max(x) - min(x) over lanes i.. (inf when it overflows): the deviation scale of every rolling window.
+  (def- spread ((x f64-vec) (i i64) (lo f64) (hi f64)) -> f64
+    (if (fx>= i (f64-vec-len x)) (f64- hi lo)
+      (let ((v (f64-vec-ref x i))) (spread x (fx+ i 1) (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))
+
+  ;; pow2-scale factor for a validated series: 1.0 without a scalar pass when one SIMD sum of squares q puts max |x|
+  ;; in (2^-357, 2^450) (q in (2^-690, 2^900), as max^2 <= q <= 2^25 max^2), where squared deviations are normal
+  ;; and finite; otherwise from the exact spread (spread? set, rolling windows) or largest magnitude.
+  (def data-scale ((x f64-vec) (spread? bool)) -> f64
+    (let ((q (f64-vec-dot x x)))
+      (cond ((and (f64> q 1.9467177638862437e-208) (f64< q 8.452712498170644e+270)) 1.0)
+            ((fx= (f64-vec-len x) 0) 1.0)
+            (spread? (pow2-scale (spread x 0 (f64-vec-ref x 0) (f64-vec-ref x 0))))
+            (t (pow2-scale (max-mag x))))))
 
   ;; Anchors the running mean so large common offsets do not consume the precision of small updates.
   (def- seed-mean ((xs f64-vec) (start i64) (w i64) (k i64) (anchor f64) (mu f64)) -> f64
@@ -99,16 +141,21 @@
                   (mu2 (f64+ mu (f64/ d n))) (s (f64+ m2 (f64* d (f64* d (f64/ (f64 r) n))))))
              (std-range xs base end next w ddof a b mu2 s suffix dst))))))
 
-  ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations.
+  ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations. A series
+  ;; whose spread lies outside [2^-400, 2^480] is processed as an exactly rescaled copy (pow2-scale) and the results
+  ;; are scaled back, so squared deviations neither underflow to zero nor overflow; other series are untouched.
   (def ts-rolling-std ((xs f64-vec) (w i64) (ddof i64) (lim TsLimits)) -> (res/Result f64-vec str)
     (let ((n (f64-vec-len xs)))
       (if (not (and (fx>= ddof 0) (fx> w ddof) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
         (res/Err "rolling: invalid sample, window, ddof, or work limit")
-        (let ((count (fx+ (fx- n w) 1)))
+        (let* ((count (fx+ (fx- n w) 1)) (sc (data-scale xs t)))
           (cond
             ((fx= w 1) (res/Ok (f64-vec-make n 0.0)))
-            ((not (fits? w 2 (fx- (tslimits-max-elems lim) count))) (res/Err "rolling: workspace exceeded"))
-            (t (let ((v (std-block xs 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0))))
+            ((not (fits? w 2 (fx- (fx- (tslimits-max-elems lim) count) (if (f64= sc 1.0) 0 n))))
+             (res/Err "rolling: workspace exceeded"))
+            (t (let* ((ys (if (f64= sc 1.0) xs (f64-vec-scale xs sc)))
+                      (v0 (std-block ys 0 w ddof (f64-vec-make (fx* w 2) 0.0) (f64-vec-make count 0.0)))
+                      (v (if (f64= sc 1.0) v0 (f64-vec-scale v0 (f64/ 1.0 sc)))))
                  (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))))
 
   ;; Updates the exponentially weighted population central moment without subtracting raw squares.
