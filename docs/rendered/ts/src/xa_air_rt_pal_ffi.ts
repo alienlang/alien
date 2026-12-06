@@ -4751,12 +4751,18 @@ function xaAirRtPalFfiJsonEntry(): unknown {
               ],
               0n
             ],
-            [sym("<="), sym("wd"), 0n],
-            [sym("<="), sym("ws"), 0n],
+            [
+              sym("<"),
+              [
+                sym("or"),
+                [sym("or"), [sym("-"), sym("wd"), 8n], sym("wd")],
+                [sym("or"), [sym("-"), sym("ws"), 8n], sym("ws")]
+              ],
+              0n
+            ],
             [sym("u>"), sym("wo"), sym("wc")],
-            [sym("u>"), sym("wc"), 2147483648n],
-            [sym("u>"), sym("wl"), sym("we")],
-            [sym("u>"), sym("we"), 2147483648n]
+            [sym("u>="), [sym("or"), sym("wc"), sym("we")], 2147483648n],
+            [sym("u>"), sym("wl"), sym("we")]
           ],
           [
             sym("tailcall"),
@@ -5125,8 +5131,15 @@ function xaAirRtPalFfiParseI64Routines(): unknown {
                   ],
                   0n
                 ],
-                [sym("<="), sym("ws"), 0n],
-                [sym("<="), sym("wo"), 0n],
+                [
+                  sym("<"),
+                  [
+                    sym("or"),
+                    [sym("or"), [sym("-"), sym("ws"), 8n], sym("ws")],
+                    [sym("or"), [sym("-"), sym("wo"), 8n], sym("wo")]
+                  ],
+                  0n
+                ],
                 [sym("u>"), sym("wp"), sym("we")],
                 [sym("u>"), sym("we"), 2147483648n],
                 [sym("<="), sym("wf"), [sym("-"), 0n, sym("wo")]]
@@ -5636,8 +5649,15 @@ function xaAirRtPalFfiParseF64Routines(): unknown {
               ],
               0n
             ],
-            [sym("<="), sym("ws"), 0n],
-            [sym("<="), sym("wo"), 0n],
+            [
+              sym("<"),
+              [
+                sym("or"),
+                [sym("or"), [sym("-"), sym("ws"), 8n], sym("ws")],
+                [sym("or"), [sym("-"), sym("wo"), 8n], sym("wo")]
+              ],
+              0n
+            ],
             [sym("u>"), sym("wp"), sym("we")],
             [sym("u>"), sym("we"), 2147483648n],
             [sym("<="), sym("wf"), [sym("-"), 0n, sym("wo")]]

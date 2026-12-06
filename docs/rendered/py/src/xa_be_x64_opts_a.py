@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1011,13 +1011,196 @@ def xa_be_x64_lv_try_mov_next2(ins, op, o0, o1, l1, out, out_lives, lbl_to_bid, 
     else:
         return None
 
+# Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
+# local
+def xa_be_x64_lv_straight_rw_mask(ins):
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 163):
+        return (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+    elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 151):
+        return al_wrap((1 << (nth(1, ins) & 63)))
+    elif al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 171):
+        return al_wrap((1 << (nth(2, ins) & 63)))
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
+        return (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+    elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148):
+        return (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 145):
+        return (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63))))
+    elif al_equal(__xar_case_k, 150):
+        return 0
+    else:
+        return -1
+
+# True when `(145 w r r)` is followed within `steps` straight-line instructions not touching `r` by an equal-or-narrower
+# store of `r` (not using `r` as base or index) after which `r` is dead in `ls`.
+# local
+def xa_be_x64_lv_dead_sext_p(w, r, xs, ls, steps):
+    if (xs is None):
+        return None
+    else:
+        x = head(xs)
+        lx = head(ls)
+        xop = head(x)
+        rbit = al_wrap((1 << (r & 63)))
+        if ((al_num_eq(xop, 39) or
+                (al_num_eq(xop, 144) and (w >= 16)) or
+                (al_num_eq(xop, 136) and (w >= 32))) and
+            al_num_eq(nth(3, x), r) and
+            (not al_num_eq(nth(1, x), r))):
+            return al_bool(al_num_eq((lx & rbit), 0))
+        elif ((al_num_eq(xop, 41) or (al_num_eq(xop, 43) and (w >= 32))) and
+            al_num_eq(nth(3, x), r) and
+            (not al_num_eq(nth(1, x), r)) and
+            (not al_num_eq(nth(2, x), r))):
+            return al_bool(al_num_eq((lx & rbit), 0))
+        elif (steps <= 0):
+            return None
+        else:
+            rw = xa_be_x64_lv_straight_rw_mask(x)
+            if ((rw >= 0) and al_num_eq((rw & rbit), 0)):
+                return xa_be_x64_lv_dead_sext_p(w, r, tail(xs), tail(ls), al_wrap((steps - 1)))
+            else:
+                return None
+
+# Return the GPR tested against zero by `(28 r r)` or `(10 r 0)`, or -1 otherwise.
+# local
+def xa_be_x64_lv_nz_test_reg(ins):
+    op = head(ins)
+    if (al_num_eq(op, 28) and al_num_eq(nth(1, ins), nth(2, ins))):
+        return nth(1, ins)
+    elif (al_num_eq(op, 10) and numberp(nth(2, ins)) and al_num_eq(nth(2, ins), 0)):
+        return nth(1, ins)
+    else:
+        return -1
+
+# True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
+# local
+def xa_be_x64_lv_ctz_guard_match_p(src, xs, ls):
+    if ((src >= 0) and
+        (not al_num_eq(src, 11)) and
+        pairp(xs) and
+        pairp(tail(xs)) and
+        pairp(tail(tail(xs)))):
+        x0 = nth(0, xs)
+        x1 = nth(1, xs)
+        x2 = nth(2, xs)
+        l2 = nth(2, ls)
+        return (
+            (
+                (
+                    (
+                        (
+                            lambda dst:
+                                (
+                                    al_bool((not al_num_eq(dst, 11))) and
+                                    (
+                                        al_bool(al_num_eq(head(x2), 76)) and
+                                        (
+                                            al_equal(nth(1, x2), "e") and
+                                            (
+                                                al_bool(al_num_eq(nth(2, x2), dst)) and
+                                                (al_bool(al_num_eq(nth(3, x2), 11)) and al_bool(al_num_eq((l2 & 2048), 0)))
+                                            )
+                                        )
+                                    )
+                                )
+                        )(nth(1, x1))
+                        if al_num_eq(nth(2, x1), src)
+                        else None
+                    )
+                    if (al_num_eq(head(x1), 78) or al_num_eq(head(x1), 139))
+                    else None
+                )
+                if al_num_eq(nth(1, x0), 11)
+                else None
+            )
+            if al_num_eq(head(x0), 4)
+            else None
+        )
+    else:
+        return None
+
+# Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` immediately after `test/cmp src, 0; je lbl`.
+# local
+def xa_be_x64_lv_rw_nz_ctz(ins, rem, o0, o0_op, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+    src = xa_be_x64_lv_nz_test_reg(ins)
+    if ((src >= 0) and
+        (al_num_eq(o0_op, 5) or al_num_eq(o0_op, 6)) and
+        al_equal(nth(1, o0), "e") and
+        al_truthy(xa_be_x64_lv_ctz_guard_match_p(src, tail(out), tail(out_lives)))):
+        o2 = nth(2, out)
+        l3 = nth(3, out_lives)
+        tail_o = tail(tail(tail(tail(out))))
+        tail_l = tail(tail(tail(tail(out_lives))))
+        l0_new = xa_be_x64_lv_step(o2, l3, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+        l_ins = xa_be_x64_lv_step(o0, l0_new, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+        nlive = xa_be_x64_lv_step(ins, l_ins, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+        return [rem, nlive, cons(ins, cons(o0, cons(o2, tail_o))), cons(l_ins, cons(l0_new, cons(l3, tail_l)))]
+    else:
+        return None
+
+# Finalize a rewritten block, stripping a leading `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is proven non-zero on entry.
+# local
+def xa_be_x64_lv_finish_blk(nz_r, out, out_lives):
+    if al_truthy(xa_be_x64_lv_ctz_guard_match_p(nz_r, out, out_lives)):
+        return cons(nth(1, out), tail(tail(tail(out))))
+    else:
+        return out
+
+# Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
+# local
+def xa_be_x64_lv_nz_lbl_merge(m, lbl, r):
+    cur = m.get(lbl)
+    if (cur is None):
+        return map_put(m, lbl, r)
+    elif al_num_eq(cur, r):
+        return m
+    else:
+        return map_put(m, lbl, -1)
+
+# Scan one block's reversed instructions for `test/cmp r, 0; jne lbl` provenance, poisoning all other label uses;
+# returns `nil` if an indirect `jmp-r` (op 60) is present.
+# local
+def xa_be_x64_lv_nz_scan_rev(xs, m):
+    if (xs is None):
+        return m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        rest = tail(xs)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 60):
+            return None
+        elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+            r = (xa_be_x64_lv_nz_test_reg(head(rest)) if (al_equal(nth(1, ins), "ne") and pairp(rest)) else -1)
+            return xa_be_x64_lv_nz_scan_rev(rest, xa_be_x64_lv_nz_lbl_merge(m, nth(2, ins), r))
+        elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
+            return xa_be_x64_lv_nz_scan_rev(rest, map_put(m, nth(1, ins), -1))
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 180):
+            return xa_be_x64_lv_nz_scan_rev(rest, map_put(m, nth(2, ins), -1))
+        else:
+            return xa_be_x64_lv_nz_scan_rev(rest, m)
+
+# Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.
+# local
+def xa_be_x64_lv_nz_lbls(blks, i, nb, m):
+    if (i >= nb):
+        return m
+    else:
+        m1 = xa_be_x64_lv_nz_scan_rev((al_vec_ref(blks, i))[2], m)
+        if (m1 is None):
+            return None
+        else:
+            return xa_be_x64_lv_nz_lbls(blks, al_wrap((i + 1)), nb, m1)
+
 # Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 # live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
 # `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
 # promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
-def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min):
+def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r):
     if (rev_insts is None):
-        return out
+        return xa_be_x64_lv_finish_blk(nz_r, out, out_lives)
     else:
         ins0 = head(rev_insts)
         rem = tail(rev_insts)
@@ -1053,17 +1236,19 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
         op = head(ins)
         if (al_truthy(xa_be_x64_lv_dead_def_p(ins, live)) or
             (al_num_eq(op, 145) and
-                al_num_eq(nth(1, ins), 8) and
                 al_num_eq(nth(2, ins), nth(3, ins)) and
-                pairp(out) and
-                al_num_eq(head(head(out)), 39) and
-                al_num_eq(nth(3, head(out)), nth(2, ins)) and
-                (not al_num_eq(nth(1, head(out)), nth(2, ins))) and
-                al_num_eq((head(out_lives) & al_wrap((1 << (nth(2, ins) & 63)))), 0))):
-            return xa_be_x64_lv_rewrite_blk(rem, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                al_truthy((
+                    lambda w:
+                        (
+                            xa_be_x64_lv_dead_sext_p(w, nth(2, ins), out, out_lives, 8)
+                            if (al_num_eq(w, 8) or al_num_eq(w, 16) or al_num_eq(w, 32))
+                            else None
+                        )
+                )(nth(1, ins))))):
+            return xa_be_x64_lv_rewrite_blk(rem, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
         elif (out is None):
             nlive = xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
-            return xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+            return xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
         else:
             o0 = head(out)
             o0_op = head(o0)
@@ -1096,9 +1281,9 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                         (w0 if al_eq(ins_rw, sym("drop")) else xa_append_fast(w0, [ins_rw]))
                 )(xa_append_fast(pre_rev, [o0_rw]))
                 res = xa_be_x64_lv_prepend_rewritten(all_rev, l_ld, tail_o, tail_l, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
-                return xa_be_x64_lv_rewrite_blk(rem, nth(0, res), nth(1, res), nth(2, res), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                return xa_be_x64_lv_rewrite_blk(rem, nth(0, res), nth(1, res), nth(2, res), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
             else:
-                op_hit = (lambda __xar_k: (xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 140) else ((
+                op_hit = (lambda __xar_k: (xa_be_x64_lv_rw_nz_ctz(ins, rem, o0, o0_op, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 10) or al_equal(__xar_k, 28) else (xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 140) else ((
                     (
                         lambda o1:
                             (
@@ -1222,9 +1407,9 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                                             ))
                                 )(nth(3, ins))
                         )(nth(2, ins))
-                )(nth(1, ins)) if al_equal(__xar_k, 14) else (xa_be_x64_lv_rw_mov(ins, rem, o0, o0_op, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 1) else None))))))(op)
+                )(nth(1, ins)) if al_equal(__xar_k, 14) else (xa_be_x64_lv_rw_mov(ins, rem, o0, o0_op, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask) if al_equal(__xar_k, 1) else None)))))))(op)
                 if (not (op_hit is None)):
-                    return xa_be_x64_lv_rewrite_blk(nth(0, op_hit), nth(1, op_hit), nth(2, op_hit), nth(3, op_hit), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                    return xa_be_x64_lv_rewrite_blk(nth(0, op_hit), nth(1, op_hit), nth(2, op_hit), nth(3, op_hit), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                 else:
                     mv1 = (
                         xa_be_x64_lv_try_mov_next(ins, op, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
@@ -1232,7 +1417,7 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                         else None
                     )
                     if (not (mv1 is None)):
-                        return xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                        return xa_be_x64_lv_rewrite_blk(nth(0, mv1), nth(1, mv1), nth(2, mv1), nth(3, mv1), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                     else:
                         mv2 = (
                             xa_be_x64_lv_try_mov_next2(ins, op, o0, nth(1, out), nth(1, out_lives), out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
@@ -1240,14 +1425,14 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                             else None
                         )
                         if (not (mv2 is None)):
-                            return xa_be_x64_lv_rewrite_blk(rem, nth(0, mv2), nth(1, mv2), nth(2, mv2), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                            return xa_be_x64_lv_rewrite_blk(rem, nth(0, mv2), nth(1, mv2), nth(2, mv2), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
                         else:
                             nlive = (
                                 ((l0 & (131071 ^ al_wrap((1 << (nth(2, ins) & 63))))) | 65536)
                                 if (al_num_eq(op, 140) and al_num_eq(o0_op, 141) and al_num_eq(nth(1, o0), nth(2, ins)))
                                 else xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
                             )
-                            return xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
+                            return xa_be_x64_lv_rewrite_blk(rem, nlive, cons(ins, out), cons(live, out_lives), lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
 
 # Setcc-after-movzx-rb peephole: when the current `setcc r` is followed by a `movzx r, r` and a test/jcc on r,
 # collapse the sequence into a direct `jcc` (and propagate through a subsequent `cmov r, ..` when the pattern fits).
@@ -1508,7 +1693,7 @@ def xa_be_x64_lv_rw_mov_subst(o0, o0_op, r, s):
 # Rewrite from the last block to the first, prepending each rewritten body once.
 # Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
 # local
-def xa_be_x64_lv_emit_blks(blks, i, nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, acc):
+def xa_be_x64_lv_emit_blks(blks, i, nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, acc):
     if (i < 0):
         return acc
     else:
@@ -1516,8 +1701,19 @@ def xa_be_x64_lv_emit_blks(blks, i, nb, lbl_to_bid, live_in_m, call_arity_m, ret
         next = al_wrap((i + 1))
         ft_raw = (xa_be_x64_lv_get(live_in_m, next) if (al_truthy(blk[3]) and (next < nb)) else None)
         live_out = (0 if (ft_raw is None) else ft_raw)
-        rw_insts = xa_be_x64_lv_rewrite_blk(blk[2], live_out, None, None, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min)
-        return xa_be_x64_lv_emit_blks(blks, al_wrap((i - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, xa_append_fast(blk[1], xa_append_fast(rw_insts, acc)))
+        lbls = blk[1]
+        nz_r = (
+            (lambda v: (-1 if (v is None) else v))(nz_m.get(nth(1, head(lbls))))
+            if ((not (nz_m is None)) and
+                (i > 0) and
+                (not al_truthy((al_vec_ref(blks, al_wrap((i - 1))))[3])) and
+                pairp(lbls) and
+                (tail(lbls) is None) and
+                al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(lbls)))))
+            else -1
+        )
+        rw_insts = xa_be_x64_lv_rewrite_blk(blk[2], live_out, None, None, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r)
+        return xa_be_x64_lv_emit_blks(blks, al_wrap((i - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, xa_append_fast(lbls, xa_append_fast(rw_insts, acc)))
 
 # Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 # stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
@@ -1541,7 +1737,7 @@ def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slo
                 al_bool((nth(1, head(rev0)) in lbl_to_bid))
             )
             if (not al_truthy(self_jmp)):
-                rw0 = xa_be_x64_lv_rewrite_blk(rev0, 0, None, None, lbl_to_bid, None, call_arity_m, ret_mask, safe_slot_min)
+                rw0 = xa_be_x64_lv_rewrite_blk(rev0, 0, None, None, lbl_to_bid, None, call_arity_m, ret_mask, safe_slot_min, -1)
                 return xa_append_fast(b0[1], rw0)
             else:
                 blks = xa_be_x64_lv_prep_blks(blks_raw, lbl_to_bid, call_arity_m, ret_mask, None)
@@ -1549,7 +1745,7 @@ def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slo
                 if (live_in_m is None):
                     return ir_list
                 else:
-                    return xa_be_x64_lv_emit_blks(blks, 0, 1, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None)
+                    return xa_be_x64_lv_emit_blks(blks, 0, 1, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None, None)
         else:
             blks = xa_be_x64_lv_prep_blks(blks_raw, lbl_to_bid, call_arity_m, ret_mask, None)
             nb = al_len(blks)
@@ -1557,7 +1753,8 @@ def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slo
             if (live_in_m is None):
                 return ir_list
             else:
-                return xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, None)
+                nz_m = (xa_be_x64_lv_nz_lbls(blks, 0, nb, {}) if (nb > 1) else None)
+                return xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, None)
 
 # Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).
 def xa_be_x64_liveness_opt_ex(ir_list, ref_m, cold_first, call_arity_m):

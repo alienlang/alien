@@ -1538,10 +1538,13 @@
       (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wd i64 (val->i64 dpv)) (wo i64 (val->i64 dov)) (wc i64 (val->i64 dcv))
             (ws i64 (val->i64 spv)) (wl i64 (val->i64 sov)) (we i64 (val->i64 sev)))
+        ;; Guard compression: 1 OR-of-tags, 1 sign check for wd/ws <= 0, 1 u>= for wc/we >= 2^31.
+        ;; Routing exact 256 MiB to slow path is safe (slow path handles <= 256 MiB).
         (if (or (!= (and (or (or (or wd wo) wc) (or (or ws wl) we)) 7) 0)
-                (<= wd 0) (<= ws 0) (u> wo wc) (u> wc 2147483648) (u> wl we) (u> we 2147483648))
+                (< (or (or (- wd 8) wd) (or (- ws 8) ws)) 0)
+                (u> wo wc) (u>= (or wc we) 2147483648) (u> wl we))
           (tailcall "rt_ffi_scan_copy_json_str_slow" dpv dov dcv spv sov sev))
-        ;; Validated pointers are below 2^60 and bounds are at most 2^28, so (ws+wl) and (wd+wo) cannot wrap u64.
+        ;; Folded (== wl we): when wl == we, the opening-quote check always fails -> ret -2.
         (if (== wl we) (ret (fix-word -16)))
         (let* ((s_cur i64 (shr (+ ws wl) 3)) (sp ptr (i64->ptr s_cur)))
           (if (!= (zext i64 (load i8 sp 0)) 34) (ret (fix-word -16)))
@@ -1633,8 +1636,10 @@
         (xa-append-fast
           '(let* ((ws i64 (val->i64 sv)) (wp i64 (val->i64 pv)) (we i64 (val->i64 ev))
                   (wo i64 (val->i64 ov)) (wf i64 (val->i64 ofv)))
+             ;; Guard compression: combine (<= ws 0)||(<= wo 0) into one sign test.
              (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
-                     (<= ws 0) (<= wo 0) (u> wp we) (u> we 2147483648)
+                     (< (or (or (- ws 8) ws) (or (- wo 8) wo)) 0)
+                     (u> wp we) (u> we 2147483648)
                      (<= wf (- 0 wo)))
                (tailcall "rt_ffi_parse_i64_to_slow" sv pv ev ov ofv)))
           (list
@@ -1788,8 +1793,10 @@
        (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
        (let* ((ws i64 (val->i64 sv)) (wp i64 (val->i64 pv)) (we i64 (val->i64 ev))
               (wo i64 (val->i64 ov)) (wf i64 (val->i64 ofv)))
+         ;; Guard compression: combine (<= ws 0)||(<= wo 0) into one sign test.
          (if (or (!= (and (or (or ws wp) (or we (or wo wf))) 7) 0)
-                 (<= ws 0) (<= wo 0) (u> wp we) (u> we 2147483648)
+                 (< (or (or (- ws 8) ws) (or (- wo 8) wo)) 0)
+                 (u> wp we) (u> we 2147483648)
                  (<= wf (- 0 wo)))
            (tailcall "rt_ffi_parse_f64_to_slow" sv pv ev ov ofv))
          (let* ((s i64 (shr ws 3)) (pos0 i64 (shr wp 3)) (end i64 (shr we 3))

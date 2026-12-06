@@ -1976,6 +1976,8 @@ func xaBeX64GuardSelftest(cmod0 any) any {
 // Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
 func xaBeX64Selftest() any {
 	_jtblMaskCheck := xaBeX64JtblMaskSelftest()
+	_peepSextCheck := xaBeX64PeepSextSelftest()
+	_peepCtzCheck := xaBeX64PeepCtzSelftest()
 	abiVec := xaBeX64RtAbi("rt_b_vec")
 	abiCons := xaBeX64RtAbi("rt_b_cons")
 	abiFxadd := xaBeX64RtAbi("rt_b_fx_add")
