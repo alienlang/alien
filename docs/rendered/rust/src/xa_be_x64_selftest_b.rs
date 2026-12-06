@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1773,6 +1773,60 @@ pub fn xa_be_x64_rotate_selftest() -> Val {
         true
     } else {
         panic!("{}", "x64 selftest: 64-bit rotate idiom (ror r64) regression");
+    }
+}
+
+/// Helper: build a stub AIR-L instruction with op and optional symbolic callee arg.
+// local
+fn xa_be_x64_st_nhr_ins(op: Val, callee: Val) -> Val {
+    xa_air_mk_inst(
+        None,
+        op,
+        (if callee.is_none() { None } else { vec![vec![sym("imm-sym"), callee]] }),
+        None,
+        None,
+        None
+    )
+}
+
+/// Helper: build a minimal one-block AIR-L function from an explicit instruction list.
+// local
+fn xa_be_x64_st_nhr_fn(name: Val, insts: Val) -> Val {
+    xa_air_mk_fn(
+        name,
+        None,
+        None,
+        None,
+        None,
+        vec![xa_air_mk_blk(None, None, None, insts, xa_air_mk_term(sym("ret"), None, None, None), None)],
+        None,
+        None,
+        None,
+        None
+    )
+}
+
+/// Selftest: no-heap-regs GFP rejects hp/hl-reading RT helpers, l.arena.*, and transitive non-tail callers.
+pub fn xa_be_x64_nhr_harden_selftest() -> Val {
+    let fn_pure = xa_be_x64_st_nhr_fn("nhr_pure", None);
+    let fn_okcall = xa_be_x64_st_nhr_fn("nhr_okcall", vec![xa_be_x64_st_nhr_ins(sym("call"), "nhr_pure")]);
+    let fn_sbuf = xa_be_x64_st_nhr_fn("nhr_sbuf", vec![xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_w1d_strbuf_writable")]);
+    let fn_eq = xa_be_x64_st_nhr_fn("nhr_eq", vec![xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_equal")]);
+    let fn_map = xa_be_x64_st_nhr_fn("nhr_map", vec![xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_map_get")]);
+    let fn_ar = xa_be_x64_st_nhr_fn("nhr_ar", vec![xa_be_x64_st_nhr_ins(sym("l.arena.enter"), None)]);
+    let fn_badcall = xa_be_x64_st_nhr_fn("nhr_badcall", vec![xa_be_x64_st_nhr_ins(sym("call"), "nhr_eq")]);
+    let m = xa_be_x64_compute_nhr_fns(vec![fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall]);
+    if (al_truthy(&(m)) &&
+        m.contains_key("nhr_pure") &&
+        m.contains_key("nhr_okcall") &&
+        (!m.contains_key("nhr_sbuf")) &&
+        (!m.contains_key("nhr_eq")) &&
+        (!m.contains_key("nhr_map")) &&
+        (!m.contains_key("nhr_ar")) &&
+        (!m.contains_key("nhr_badcall"))) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: no-heap-regs hardening regression");
     }
 }
 
