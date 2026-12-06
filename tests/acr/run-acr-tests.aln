@@ -175,9 +175,11 @@
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
          (t61-p (equal name "t61_acr_darwin_kqueue"))
-         ;; t_r16_iouring_shutwr_udp_rebind runs its O1/O2 cells on io_uring (DEFER_TASKRUN when available), its
-         ;; O2 uring coop cells on cooperative rings, and its O2 epoll cells on epoll.
-         (r16-p (equal name "t_r16_iouring_shutwr_udp_rebind"))
+         ;; t_r16_iouring_shutwr_udp_rebind and t_r47_acr_uring_close_release run their O1/O2 cells on io_uring
+         ;; (DEFER_TASKRUN when available), their O2 uring coop cells on cooperative rings, and their O2 epoll
+         ;; cells on epoll; t_r47 also runs with a 64 KiB young generation.
+         (r47-p (equal name "t_r47_acr_uring_close_release"))
+         (r16-p (or r47-p (equal name "t_r16_iouring_shutwr_udp_rebind")))
          (coop-p (equal tier "O2 uring coop"))
          (dedicated-p (equal tier "O2 dedicated migrate"))
          (inline-migrate-p (equal tier "O2 inline migrate"))
@@ -207,7 +209,7 @@
                  (append (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0")
                                (cons "ALIEN_ACR_TC_CACHE" "2")) base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p t61-p) (list "--gc-size" "65536") nil))
+         (args (if (or budget1-p t56-p t61-p r47-p) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
                    (if (or budget1-p t61-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
@@ -302,7 +304,7 @@
                      (e4 (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))
                      (d (run-acr-matrix-cell (car e4) name "O2 dedicated migrate" bin-o2 1 nil verbose (cdr e4))))
                 (car (run-acr-matrix-cell (car d) name "O2 inline migrate" bin-o2 1 nil verbose (cdr d)))))
-             ((equal name "t_r16_iouring_shutwr_udp_rebind")
+             ((or (equal name "t_r16_iouring_shutwr_udp_rebind") (equal name "t_r47_acr_uring_close_release"))
               (let* ((c1 (run-acr-matrix-cell (car r) name "O2 uring coop" bin-o2 1 nil verbose (cdr r)))
                      (c4 (run-acr-matrix-cell (car c1) name "O2 uring coop" bin-o2 4 nil verbose (cdr c1)))
                      (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
@@ -687,6 +689,7 @@
                                  "t54_acr_dio_hol_isolation"
                                  "t56_acr_io_uring_reactor"
                                  "t_r16_iouring_shutwr_udp_rebind"
+                                 "t_r47_acr_uring_close_release"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"
