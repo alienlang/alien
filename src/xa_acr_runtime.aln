@@ -22,7 +22,8 @@
 ;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
-;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511); the rest is free.
+;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
+;;; (head, count); the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -254,7 +255,14 @@
     (label "acr_idle_nappers")
     (quad-data 0)
     ;; --acr --lib shutdown stop flag (rt_acr_lib_stop_threads), read only on idle paths.
-    (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+    (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Pooled small closure-capture blocks (4 KiB x86-64 / 16 KiB AArch64) for zero-mmap spawn/reap.
+    (label "acr_cap_lock") (quad-data 0)
+    (label "acr_cap_free") (quad-data 0)
+    (label "acr_cap_cnt") (quad-data 0)
+    ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
+    (label "acr_vdso_clock_fn") (quad-data 0)
+    (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
 
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()
@@ -296,6 +304,8 @@
     "acr_rwatch_fl_lock" "acr_rwatch_fl_head"
     "acr_conn_fl_lock" "acr_conn_fl_head"
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
+    "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+    "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
     "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
@@ -447,7 +457,10 @@
     (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
     (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
+    (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
+    (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
+    (data "acr_d_vdso_sym_a64" "raw" "__kernel_clock_gettime")
     (data "acr_d_down_normal" "raw" (
       5 4 4 0 0 0 100 111 119 110 5 8 0 0 0 0 0 0 0 0 5 4 6 0 0 0 110 111 114 109 97 108))
     (data "acr_d_down_error" "raw" (
@@ -682,7 +695,7 @@
     ;; bound of the current time that proves a deadline has passed without another clock_gettime.
     (routine "rt_acr_clock_now" ((stc i64)) -> (i64)
       (attrs noguard)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (> now (load i64 (i64->ptr (+ stc 126464)) 0))
           (store i64 (i64->ptr (+ stc 126464)) 0 now))
         (ret now)))
@@ -818,7 +831,7 @@
                   (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))))
           (if (> dl_ns 0)
             (progn
-              (set! now (call "rt_w1s_now_ns"))
+              (set! now (call "rt_acr_now_ns"))
               (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0)))))
         (if (!= is_green 0)
           (let* ((tc i64 (tc-load base))
@@ -1029,7 +1042,7 @@
         (cap_bump i64 0)
         (cap_e i64 0))
     (if (or (== slab 0) (!= tc 0))
-      (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_w2p_copy_capture" fn_keep tc)
+      (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_acr_copy_capture" fn_keep tc)
         (set! c_fn cf)
         (set! cap_b cb)
         (set! cap_bump cbump)
@@ -1045,7 +1058,7 @@
               (call-void "rt_w2p_fut_drain_dead" tc)
               (call-void "rt_w1s_fut_weak_unmap_tab" tc)
               (if (!= slab 0) (call-void "rt_acr_tc_put" tc))))
-          (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
+          (if (> cap_b 0) (call-void "rt_acr_cap_release" cap_b (- cap_e cap_b)))
           (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
           (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
           (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
@@ -1733,7 +1746,7 @@
               (set! dl (- -2 (* mc 1000000)))
               (let-mv ((mv0 val) (ok0 i64)) (call "rt_acr_recv_mbox_impl" 0)
                 (if (!= ok0 0) (tailcall "rt_acr_ok_cons" mv0))
-                (let ((now i64 (call "rt_w1s_now_ns")))
+                (let ((now i64 (call "rt_acr_now_ns")))
                   (if (>= now 0)
                     (set! dl (call "rt_acr_dl_after" now (* mc 1000000))))))))
           (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" dl)
@@ -1880,10 +1893,31 @@
       (xa-acr-rt-abi-routines)
       (xa-acr-links-routines))))
 
+;; Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+(def- xa-acr-rt-expected-sigs-w9b ()
+  (list
+    (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
+    (list "rt_acr_tc_alloc_ex" nil (list "i64" "i64"))
+    (list "rt_acr_cap_pgz" nil (list "i64"))
+    (list "rt_acr_cap_alloc" nil (list "i64"))
+    (list "rt_acr_cap_release" (list "i64" "i64") nil)
+    (list "rt_acr_cap_reclaim_idle" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_cap_copy_one_small"
+      (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
+    (list "rt_acr_auxv_ehdr" nil (list "i64"))
+    (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))
+    (list "rt_acr_vdso_lookup" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_vdso_init" nil nil)
+    (list "rt_acr_now_ns" nil (list "i64"))))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
   (xa-append-fast
-    (list
+    (xa-append-fast
+      (xa-acr-rt-expected-sigs-w9b)
+      (list
       (list "rt_acr_parse_env_u64" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_parse_sim_seed" nil (list "i64"))
       (list "rt_acr_sim_rand" nil (list "i64"))
@@ -2014,7 +2048,7 @@
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_ok_cons" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================

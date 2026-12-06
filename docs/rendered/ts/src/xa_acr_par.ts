@@ -333,7 +333,7 @@ function xaAcrParSpawnRoutines(): unknown {
                     [sym("cap_bump"), sym("i64")],
                     [sym("cap_e"), sym("i64")]
                   ],
-                  [sym("call"), "rt_w2p_copy_capture", sym("fn_keep"), sym("tc")],
+                  [sym("call"), "rt_acr_copy_capture", sym("fn_keep"), sym("tc")],
                   [
                     sym("if"),
                     [sym("<"), sym("cap_b"), 0n],
