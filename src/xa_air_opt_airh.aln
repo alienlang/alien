@@ -229,7 +229,8 @@
          (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
          (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii")
          (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
-         (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at"))
+         (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at")
+         (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to"))
      "fix")
     ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
      (list "tag" 7))
@@ -1509,7 +1510,30 @@
         (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_copy_at")
         (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
         (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
-        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64"))))
+        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64")
+        (equal rt-name "rt_ffi_scan_copy_json_str") (equal rt-name "rt_ffi_parse_i64_to"))))
+
+;; True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
+;; Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
+;; expansion; caller-name indirect recursion is already bounded by the 360/200-inst caller growth budget and the
+;; 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
+;; `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
+;; facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+(def xa-air-opt-h-inline-dir-call-ok-p (opstr callee-name valtbl data-kinds args attrs facts dsts)
+  (and (or (equal opstr "call") (equal opstr "call.u"))
+       (pairp args)
+       (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (not (equal (str (xa-air-v-op-arg1 (car args))) callee-name))
+       (not (xa-air-v-has-attr-p attrs "ret-guard"))
+       (not (xa-air-v-has-attr-p attrs "handler"))
+       (not (xa-air-v-has-attr-p attrs "noinline"))
+       (let ((ca (xa-air-v-get-attr attrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+       (not (xa-air-v-has-attr-p attrs "caps"))
+       (not (xa-air-v-has-attr-p attrs "safepoint"))
+       (not (xa-air-v-has-attr-p attrs "unique"))
+       (not (xa-air-v-has-fact-p facts "unique"))
+       (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
+       (xa-air-opt-h-inline-data-ok-p args data-kinds)))
 
 ;; True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
 ;; `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
@@ -1532,7 +1556,7 @@
 ;; `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
 ;; small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
 ;; existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
-(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p)
+(def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p callee-name)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (info (xa-air-op-info op)))
@@ -1546,6 +1570,8 @@
         (cond
           ((equal opstr "call.rt")
            (xa-air-opt-h-inline-call-rt-ok-p ins valtbl data-kinds args attrs facts dsts))
+          ((or (equal opstr "call") (equal opstr "call.u"))
+           (xa-air-opt-h-inline-dir-call-ok-p opstr callee-name valtbl data-kinds args attrs facts dsts))
           ((xa-air-v-any-call-op-p opstr) nil)
           ((equal opstr "h.refine")
            (let* ((a0 (if (pairp args) (car args) nil))
@@ -1585,24 +1611,39 @@
           (t t))))))
 
 ;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p)
+(def xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p callee-name)
   (cond
     ((fx>= i n) t)
-    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p)) nil)
-    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p))))
+    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p callee-name)) nil)
+    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p callee-name))))
 
-;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
-(def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p)
+;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
+;; is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
+;; (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
+;; `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+(def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p callee-name)
   (if (null term)
     nil
     (let ((opstr (str (xa-air-term-op term)))
-          (targs (xa-air-term-args term)))
+          (targs (xa-air-term-args term))
+          (tattrs (xa-air-term-attrs term)))
       (and (xa-air-opt-h-inline-data-ok-p targs data-kinds)
            (cond
              ((equal opstr "ret")
               (fx= (xa-list-len targs) nrets))
              ((and allow-ctrl-p (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")))
               t)
+             ((and allow-ctrl-p (or (equal opstr "tailcall") (equal opstr "tailcall.u")))
+              (and (pairp targs)
+                   (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                   (not (equal (str (xa-air-v-op-arg1 (car targs))) callee-name))
+                   (not (xa-air-v-has-attr-p tattrs "ret-guard"))
+                   (not (xa-air-v-has-attr-p tattrs "handler"))
+                   (not (xa-air-v-has-attr-p tattrs "noinline"))
+                   (let ((ca (xa-air-v-get-attr tattrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+                   (not (xa-air-v-has-attr-p tattrs "caps"))
+                   (not (xa-air-v-has-attr-p tattrs "safepoint"))
+                   (not (xa-air-v-has-attr-p tattrs "unique"))))
              (t nil))))))
 
 ;; Verifies that every 'blk-ref and 'sw-arm target in a candidate terminator resolves in the callee's blkidx.
@@ -1676,7 +1717,7 @@
 ;; Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 ;; safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 ;; into a jump passing all return values to the caller's split continuation block.
-(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts)
+(def xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts callee-name)
   (if (fx>= b nb)
     (fx>= ret-count 1)
     (let* ((blk (vec-ref blocks b))
@@ -1688,10 +1729,10 @@
       (if (and (fx<= (fx+ ntot nb) max-insts)
                (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
-               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t)
-               (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t)
+               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t callee-name)
+               (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t callee-name)
                (xa-air-opt-h-inline-term-refs-valid-p (xa-air-term-args term) blkidx))
-        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts)
+        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts callee-name)
         nil))))
 
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
@@ -1721,16 +1762,16 @@
                 (term (xa-air-blk-term blk0)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
                 (fx<= (vec-len insts) (if pure-p 20 40))
-                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil)
+                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil (xa-air-fn-name fn))
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
-                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
+                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
               (if pure-p (fx<= nb (if (fx> nrets 1) 12 48)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts)
+                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts (xa-air-fn-name fn))
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
         (t nil)))))
 
@@ -1749,15 +1790,46 @@
             (put next 'literal-vecs (put (if (null old) (map) old) name payload)))
           next)))))
 
-;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
-(def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
+;; Indexes each module function name to its declared AIR return-type list.
+(def- xa-air-opt-h-inline-build-rets-map (fns acc)
+  (if (null fns)
+    acc
+    (let ((fn (car fns)))
+      (xa-air-opt-h-inline-build-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
+
+;; True when every `tailcall` / `tailcall.u` terminator in `blocks` targets a known function whose return
+;; signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
+;; enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
+(def- xa-air-opt-h-inline-tc-rets-match-p (blocks b nb fn-rets rets-map)
+  (if (fx>= b nb)
+    t
+    (let ((term (xa-air-blk-term (vec-ref blocks b))))
+      (if (null term)
+        nil
+        (let ((opstr (str (xa-air-term-op term)))
+              (targs (xa-air-term-args term)))
+          (if (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+            (let ((tgt (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                         (str (xa-air-v-op-arg1 (car targs))) nil)))
+              (if (and (not (null tgt)) (has rets-map tgt) (equal (get rets-map tgt) fn-rets))
+                (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)
+                nil))
+            (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)))))))
+
+;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+(def- xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
   (if (null fns)
     acc
     (let* ((fn (car fns))
-           (nacc (if (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
-                   (put acc (xa-air-fn-name fn) fn)
-                   acc)))
-      (xa-air-opt-h-inline-build-cands (cdr fns) data-kinds nacc))))
+           (blks (xa-air-fn-blocks fn))
+           (ok (and (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
+                    (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map)))
+           (nacc (if ok (put acc (xa-air-fn-name fn) fn) acc)))
+      (xa-air-opt-h-inline-build-cands-loop (cdr fns) data-kinds rets-map nacc))))
+
+;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
+(def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
+  (xa-air-opt-h-inline-build-cands-loop fns data-kinds (xa-air-opt-h-inline-build-rets-map fns (map)) acc))
 
 ;; Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
 (def xa-air-opt-h-inline-args-match-p (cargs cparams valtbl)
@@ -1985,6 +2057,59 @@
         (xa-air-opt-h-inline-rewrite-term-ops targs inl-subst bname-map nil)
         tsrc (xa-air-term-attrs term)))))
 
+;; Allocates fresh caller-unique SSA dsts (names `_tc_r0`..`_tc_r{k-1}`) of types `frets` for a tailcall rewrite,
+;; registering each in `cur-vt`. Returns (list dsts var-ops used-names cur-vt cnt) with var-ops as the `(var name)`
+;; operand list the follow-on `jump` will carry as continuation-block arguments.
+(def xa-air-opt-h-inline-tc-fresh-dsts (frets i n used-names cur-vt cnt dsts-acc vars-acc)
+  (if (fx>= i n)
+    (list (reverse dsts-acc) (reverse vars-acc) used-names cur-vt cnt)
+    (let* ((ty (car frets))
+           (fr (xa-air-opt-fresh-var "_tc_r" cnt used-names))
+           (nm (car fr))
+           (ncnt (cdr fr)))
+      (xa-air-opt-h-inline-tc-fresh-dsts (cdr frets) (fx+ i 1) n
+        (put used-names nm t)
+        (put cur-vt nm (list -1 ty nil -1 -1 "call"))
+        ncnt
+        (cons (list nm ty) dsts-acc)
+        (cons (list 'var nm) vars-acc)))))
+
+;; Tailcall-aware variant of `xa-air-opt-h-inline-clone-term` used by `xa-air-opt-h-inline-clone-blks-rpo-tc`.
+;; Lowers `ret` into a jump to the caller's split continuation block, and lowers a non-self direct `tailcall` /
+;; `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
+;; pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
+;; extra-insts is nil for non-tailcall terminators.
+(def xa-air-opt-h-inline-clone-term-tc (term post-bname call-src inl-subst bname-map
+                                        frets used-names cur-vt cnt)
+  (let* ((opstr (str (xa-air-term-op term)))
+         (targs (xa-air-term-args term))
+         (tsrc (let ((s (xa-air-term-src term))) (if (null s) call-src s))))
+    (cond
+      ((equal opstr "ret")
+       (let ((srets (xa-air-opt-h-inline-subst-ops targs inl-subst nil)))
+         (list (xa-air-mk-term "jump" (list (list 'blk-ref post-bname srets)) tsrc nil)
+               nil used-names cur-vt cnt)))
+      ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+       (let* ((nargs (xa-air-opt-h-inline-subst-ops targs inl-subst nil))
+              (tattrs (xa-air-term-attrs term))
+              (nrets (xa-list-len frets))
+              (fr (xa-air-opt-h-inline-tc-fresh-dsts frets 0 nrets used-names cur-vt cnt nil nil))
+              (ndsts (nth 0 fr))
+              (nvars (nth 1 fr))
+              (u1 (nth 2 fr))
+              (vt1 (nth 3 fr))
+              (cnt1 (nth 4 fr))
+              (call-op (if (equal opstr "tailcall.u") "call.u" "call"))
+              (call-ins (xa-air-mk-inst ndsts call-op nargs nil tsrc tattrs))
+              (jump-term (xa-air-mk-term "jump"
+                           (list (list 'blk-ref post-bname nvars)) tsrc nil)))
+         (list jump-term (list call-ins) u1 vt1 cnt1)))
+      (t
+       (list (xa-air-mk-term (xa-air-term-op term)
+               (xa-air-opt-h-inline-rewrite-term-ops targs inl-subst bname-map nil)
+               tsrc (xa-air-term-attrs term))
+             nil used-names cur-vt cnt)))))
+
 ;; Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 (def xa-air-opt-h-inline-clone-blks-rpo (crpo cblocks bname-map post-bname call-src
                                          used-names cur-vt cnt inl-subst next-bid extra-blks-m)
@@ -2014,6 +2139,72 @@
           (nth 0 cl)
           (nth 1 cl)
           (nth 2 cl)
+          (nth 3 cl)
+          (fx+ next-bid 1))))))
+
+;; True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
+;; cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
+;; the caller: a non-tail self-recursion that the compiler can never prove bounded. Rejecting such inlinings
+;; preserves mutual tail recursion (e.g. the classic `even-p` <-> `odd-p` pair) under our fast-path cold-call
+;; inlining extension.
+(def xa-air-opt-h-inline-blk-tc-targets-p (blk caller-name)
+  (let ((term (xa-air-blk-term blk)))
+    (if (null term)
+      nil
+      (let ((opstr (str (xa-air-term-op term)))
+            (targs (xa-air-term-args term)))
+        (and (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+             (pairp targs)
+             (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+             (equal (str (xa-air-v-op-arg1 (car targs))) caller-name))))))
+
+;; Walks every block of a candidate callee rejecting it when any tailcall terminator targets caller-name.
+(def xa-air-opt-h-inline-callee-tc-safe-p (blocks b nb caller-name)
+  (cond
+    ((fx>= b nb) t)
+    ((xa-air-opt-h-inline-blk-tc-targets-p (vec-ref blocks b) caller-name) nil)
+    (t (xa-air-opt-h-inline-callee-tc-safe-p blocks (fx+ b 1) nb caller-name))))
+
+;; Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
+;; `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
+;; so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+(def xa-air-opt-h-inline-clone-blks-rpo-tc (crpo cblocks bname-map post-bname call-src callee-frets
+                                            used-names cur-vt cnt inl-subst next-bid extra-blks-m)
+  (if (null crpo)
+    (list used-names cur-vt cnt inl-subst next-bid extra-blks-m)
+    (let* ((cb (car crpo))
+           (cblk (vec-ref cblocks cb))
+           (new-bn (get bname-map (xa-air-blk-name cblk)))
+           (pr (if (fx= cb 0)
+                 (list nil used-names cur-vt cnt inl-subst)
+                 (xa-air-opt-h-inline-rename-bparams (xa-air-blk-params cblk) used-names cur-vt cnt inl-subst nil)))
+           (nbparams (nth 0 pr))
+           (cinsts (xa-air-blk-insts cblk))
+           (cl (xa-air-opt-h-inline-clone-insts cinsts 0 (vec-len cinsts) call-src
+                 (nth 1 pr) (nth 2 pr) (nth 3 pr) (nth 4 pr) nil))
+           (tr (xa-air-opt-h-inline-clone-term-tc (xa-air-blk-term cblk) post-bname call-src
+                 (nth 3 cl) bname-map callee-frets (nth 0 cl) (nth 1 cl) (nth 2 cl)))
+           (nterm (nth 0 tr))
+           (tc-extra (nth 1 tr))
+           (u2 (nth 2 tr))
+           (vt2 (nth 3 tr))
+           (cnt2 (nth 4 tr))
+           (ninsts (xa-air-list-to-vec
+                     (reverse (if (null tc-extra) (nth 4 cl)
+                                (cons (car tc-extra) (nth 4 cl)))))))
+      (->> cblk
+        xa-air-blk-attrs
+        (xa-air-mk-blk next-bid new-bn nbparams ninsts nterm)
+        (put extra-blks-m next-bid)
+        (xa-air-opt-h-inline-clone-blks-rpo-tc (cdr crpo)
+          cblocks
+          bname-map
+          post-bname
+          call-src
+          callee-frets
+          u2
+          vt2
+          cnt2
           (nth 3 cl)
           (fx+ next-bid 1))))))
 
@@ -2074,7 +2265,10 @@
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (fx<= (fx+ added est-max) caller-budget)
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
-                      (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee)))))
+                      (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee))
+                      ;; W6A soundness: never clone a callee whose tailcall targets the caller (would
+                      ;; convert mutual tail recursion into non-tail self recursion and overflow the stack).
+                      (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb caller-name))))
           (cond
             ((null can-inline)
              (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map
@@ -2120,8 +2314,8 @@
                     (blks-m1 (if (fx< cur-bid orig-nb) (put blks-m cur-bid pre-blk) blks-m))
                     (ex1 (if (fx>= cur-bid orig-nb) (put extra-blks-m cur-bid pre-blk) extra-blks-m))
                     (crpo (car (xa-air-opt-blks-rpo cblocks (xa-air-fn-blkidx callee))))
-                    (clb (xa-air-opt-h-inline-clone-blks-rpo crpo cblocks bname-map post-bn csrc
-                           u1 vt1 cnt1 inl-sub1 next-bid ex1))
+                    (clb (xa-air-opt-h-inline-clone-blks-rpo-tc crpo cblocks bname-map post-bn csrc
+                           (xa-air-fn-rets callee) u1 vt1 cnt1 inl-sub1 next-bid ex1))
                     (u2 (nth 0 clb))
                     (vt2 (nth 1 clb))
                     (cnt2 (nth 2 clb))
@@ -2236,15 +2430,51 @@
       (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map
         (cons nfn acc) (or chg (not (eq nfn fn)))))))
 
-;; True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
-;; a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
-;; DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
-;; (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
+;; Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
+(def xa-air-opt-h-fn-insts-have-call-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (str (xa-air-inst-op (vec-ref insts i)))))
+       (or (equal op "call") (equal op "call.u")))
+     t)
+    (t (xa-air-opt-h-fn-insts-have-call-p insts (fx+ i 1) n))))
+
+;; True when one block's instruction stream or terminator contains a `call`/`call.u`/`tailcall`/`tailcall.u` site.
+(def xa-air-opt-h-fn-blk-has-call-site-p (blk)
+  (let ((term (xa-air-blk-term blk)))
+    (if (and (not (null term))
+             (let ((top (str (xa-air-term-op term))))
+               (or (equal top "tailcall") (equal top "tailcall.u"))))
+      t
+      (let ((insts (xa-air-blk-insts blk)))
+        (xa-air-opt-h-fn-insts-have-call-p insts 0 (vec-len insts))))))
+
+;; Tail-recursive block loop backing `xa-air-opt-h-fn-leaf-only-p`.
+(def xa-air-opt-h-fn-leaf-only-blks (blocks b nb)
+  (cond
+    ((fx>= b nb) t)
+    ((xa-air-opt-h-fn-blk-has-call-site-p (vec-ref blocks b)) nil)
+    (t (xa-air-opt-h-fn-leaf-only-blks blocks (fx+ b 1) nb))))
+
+;; True when a callee is a leaf: no `call`/`call.u` insts and no `tailcall`/`tailcall.u` terminators.
+;; Required by `xa-air-opt-h-tc-devirt-ok-p`: rewriting a caller's `(tailcall callee ...)` into
+;; `(call callee ...) + (ret result)` is only sound when callee cannot reach back into the caller
+;; (preserving mutual tail recursion such as `even-p` <-> `odd-p` after the W6A fast-path / cold
+;; -slow-path extension relaxed `xa-air-opt-h-inline-term-ok-p` to accept non-self tailcalls).
+(def xa-air-opt-h-fn-leaf-only-p (fn)
+  (xa-air-opt-h-fn-leaf-only-blks (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn))))
+
+;; True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
+;; devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
+;; caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
+;; acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
+;; requires `(null attrs)` to preserve `ret-guard`.
 (def xa-air-opt-h-tc-devirt-ok-p (callee)
   (and (not (null callee))
        (not (xa-air-opt-h-inline-fn-forbidden-attr-p callee))
        (equal (xa-air-fn-caps callee) 0)
-       (fx= (xa-list-len (xa-air-fn-rets callee)) 1)))
+       (fx= (xa-list-len (xa-air-fn-rets callee)) 1)
+       (xa-air-opt-h-fn-leaf-only-p callee)))
 
 ;; Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 ;; trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 50 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1485,8 +1485,6 @@ def xac_print_help() -> int:
     print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
-    print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
-    print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     print("                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos),")
     print("                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")
@@ -1494,6 +1492,8 @@ def xac_print_help() -> int:
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+    print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
     print("                            default: temp file cleaned up after run)")
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
@@ -1663,6 +1663,10 @@ def xac_target_name(opts: XacOpts) -> str:
 # Check whether the parsed CLI options target aarch64-linux.
 def xac_a64_target_p(opts: XacOpts) -> bool:
     return al_equal(opts.get("target"), "aarch64-linux")
+
+# Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator).
+def xac_any_a64_target_p(opts: XacOpts) -> bool:
+    return xac_starts_with_p(xac_target_name(opts), "aarch64-")
 
 # Check whether the parsed CLI options target aarch64-apple-darwin.
 def xac_darwin_target_p(opts: XacOpts) -> bool:

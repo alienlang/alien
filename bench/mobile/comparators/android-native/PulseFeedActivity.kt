@@ -6,7 +6,7 @@
 // header + filter switch + search EditText + row-tap bump counter.
 //
 // This file is a source-only scaffold. It is NOT built by the Linux prototype
-// benchmark runner; see build_android.sh for the Android Studio / Gradle
+// benchmark runner; see build_android.aln for the Android Studio / Gradle
 // command-line build + emulator run path producing real device numbers.
 
 package com.alien.mobile.comparators.pulsefeed

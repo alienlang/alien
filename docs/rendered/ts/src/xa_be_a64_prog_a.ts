@@ -337,6 +337,8 @@ export function xaBeA64RtDataGlobalsBase(): unknown {
     [sym("u64"), 0n],
     [sym("lbl"), "rt_proc_tab"],
     [sym("zeros"), 2048n],
+    [sym("lbl"), "rt_mmap_tab"],
+    [sym("zeros"), 8200n],
     [sym("lbl"), "rt_opt_sbworker"],
     [sym("u64"), 0n],
     [sym("lbl"), "a64_opt_call_cstr"],

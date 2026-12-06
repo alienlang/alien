@@ -18,6 +18,14 @@
 #if defined(__clang__)
 #pragma float_control(push)
 #pragma clang fp contract(off)
+/* Clang's module-level -ffp-contract=fast (AllowFPOpFusion::Fast in SelectionDAG) overrides
+ * `contract(off)`, `#pragma STDC FP_CONTRACT OFF` and `float_control(precise, on)`, and silently
+ * fused the kernels below into FMAs, breaking the bit-identical AVX-512 / scalar contract. Strict
+ * exception semantics inhibit that fusion, so the contract holds whatever the caller passes. It also
+ * stops Clang auto-vectorizing the scalar tails of these headers (measured on this host: +9% on
+ * rt_tbe_fwd_one_bag and 2x on rt_ann_t16_raw against Clang without it, both then matching GCC,
+ * which the daemon builder prefers and whose own pragma costs nothing). */
+#pragma clang fp exceptions(strict)
 #elif defined(__GNUC__)
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
@@ -164,6 +172,53 @@ static bool rt_ann_check_finite(const float *x, int64_t cnt) {
  * Distance kernels
  * ------------------------------------------------------------------------- */
 
+#if defined(__AVX512F__)
+/* Live-lane mask of T16 block `b` of a kernel call covering `live` real vectors from its first block
+ * (0xFFFF when the block is full, 0 when it lies entirely past the end). */
+static inline __mmask16 rt_ann_blk_mask(int64_t live, int b) {
+    int64_t rem = live - (int64_t)b * 16;
+    if (rem >= 16) return (__mmask16)0xFFFFu;
+    if (rem <= 0) return (__mmask16)0u;
+    return (__mmask16)((1u << (unsigned)rem) - 1u);
+}
+
+/* Accumulates one dimension of a PARTIALLY live T16 block under live-lane mask `m`.
+ * A block holding fewer than 16 real vectors is zero padded, and `q[j] - 0` squared overflows to
+ * +inf for a large coordinate (q = 2e20), so the unmasked kernels raised FE_OVERFLOW on lanes whose
+ * scores are discarded, killing a daemon that traps FE_INVALID | FE_OVERFLOW. The padding lanes are
+ * zeroed first (BOTH operands: Clang 22 lowers a maskz op to an unmasked op plus a blend) and the
+ * arithmetic is hardware masked, so a dead lane only ever computes 0 - 0, 0 * 0 and acc + 0. Live lanes are bit-identical to the
+ * unmasked kernels, and the dead lanes they leave in `acc` stay +0.0. */
+static inline __m512 rt_ann_t16_acc_masked(__m512 acc, __m512 qj, const float *row,
+                                           __mmask16 m, int metric) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    __m512 v = _mm512_maskz_loadu_ps(m, row);
+    __m512 qm = _mm512_maskz_mov_ps(m, qj);
+    if (metric == RT_ANN_L2) {
+        __m512 t = _mm512_maskz_sub_ps(m, qm, v);
+        return _mm512_mask_add_ps(acc, m, acc, _mm512_maskz_mul_ps(m, t, t));
+    }
+    return _mm512_mask_add_ps(acc, m, acc, _mm512_maskz_mul_ps(m, qm, v));
+}
+#endif
+
+/* One ADC accumulation step over a T16 code block under live-lane mask `m16`: a partly filled block
+ * pads with code 0, so an unmasked gather+add summed M copies of lut[m][0] on lanes whose scores the
+ * caller discards, overflowing to +inf for a large table entry and raising FE_OVERFLOW. A dead lane
+ * keeps its `init` and is never accumulated into; live lanes are bit-identical to the unmasked form. */
+#if defined(__AVX512F__)
+static inline __m512 rt_ann_adc_step(__m512 acc, __m512i idx, const float *lut_m, __mmask16 m16) {
+#if defined(__clang__)
+#pragma clang fp exceptions(strict)
+#endif
+    if (m16 == (__mmask16)0xFFFFu) return _mm512_add_ps(acc, _mm512_i32gather_ps(idx, lut_m, 4));
+    return _mm512_mask_add_ps(acc, m16, acc,
+                              _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m16, idx, lut_m, 4));
+}
+#endif
+
 /* SEQ-order raw distance (squared L2 or dot) of two row-major vectors. */
 static float rt_ann_seq_raw(const float *a, const float *b, int64_t d, int metric) {
     float acc = 0.0f;
@@ -182,11 +237,14 @@ static inline float rt_ann_raw_to_score(float raw, int metric) {
     return rt_ann_fix_nan(metric == RT_ANN_L2 ? raw : -raw);
 }
 
-/* SEQ-order raw distances from q to nb (1..4) consecutive T16 blocks; out[nb*16]. */
-static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, int metric, float *out) {
+/* SEQ-order raw distances from q to nb (1..4) consecutive T16 blocks; out[nb*16].
+ * `live` counts the real vectors from the first block: lanes past it are zero padding whose
+ * arithmetic is masked off (`rt_ann_t16_acc_masked`) and whose `out` slots read +0.0. */
+static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, int64_t live,
+                           int metric, float *out) {
     const int64_t bs = d * 16;
 #if defined(__AVX512F__)
-    if (nb == 4) {
+    if (nb == 4 && live >= 64) {
         __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
         __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
         const float *b0 = blk, *b1 = blk + bs, *b2 = blk + 2 * bs, *b3 = blk + 3 * bs;
@@ -219,15 +277,22 @@ static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, 
     }
     for (int b = 0; b < nb; ++b) {
         const float *bb = blk + (int64_t)b * bs;
+        __mmask16 m = rt_ann_blk_mask(live, b);
         __m512 a0 = _mm512_setzero_ps();
-        if (metric == RT_ANN_L2) {
-            for (int64_t j = 0; j < d; ++j) {
-                __m512 t0 = _mm512_sub_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16));
-                a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+        if (m == (__mmask16)0xFFFFu) {
+            if (metric == RT_ANN_L2) {
+                for (int64_t j = 0; j < d; ++j) {
+                    __m512 t0 = _mm512_sub_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16));
+                    a0 = _mm512_add_ps(a0, _mm512_mul_ps(t0, t0));
+                }
+            } else {
+                for (int64_t j = 0; j < d; ++j) {
+                    a0 = _mm512_add_ps(a0, _mm512_mul_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16)));
+                }
             }
-        } else {
+        } else if (m != (__mmask16)0u) {
             for (int64_t j = 0; j < d; ++j) {
-                a0 = _mm512_add_ps(a0, _mm512_mul_ps(_mm512_set1_ps(q[j]), _mm512_loadu_ps(bb + j * 16)));
+                a0 = rt_ann_t16_acc_masked(a0, _mm512_set1_ps(q[j]), bb + j * 16, m, metric);
             }
         }
         _mm512_storeu_ps(out + b * 16, a0);
@@ -235,13 +300,15 @@ static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, 
 #else
     for (int b = 0; b < nb; ++b) {
         const float *bb = blk + (int64_t)b * bs;
+        int64_t rem = live - (int64_t)b * 16;
+        int nl = rem >= 16 ? 16 : (rem > 0 ? (int)rem : 0);
         float acc[16];
         for (int l = 0; l < 16; ++l) acc[l] = 0.0f;
         if (metric == RT_ANN_L2) {
             for (int64_t j = 0; j < d; ++j) {
                 const float qj = q[j];
                 const float *row = bb + j * 16;
-                for (int l = 0; l < 16; ++l) {
+                for (int l = 0; l < nl; ++l) {
                     float t = qj - row[l];
                     acc[l] = acc[l] + t * t;
                 }
@@ -250,7 +317,7 @@ static void rt_ann_t16_raw(const float *q, const float *blk, int64_t d, int nb, 
             for (int64_t j = 0; j < d; ++j) {
                 const float qj = q[j];
                 const float *row = bb + j * 16;
-                for (int l = 0; l < 16; ++l) acc[l] = acc[l] + qj * row[l];
+                for (int l = 0; l < nl; ++l) acc[l] = acc[l] + qj * row[l];
             }
         }
         for (int l = 0; l < 16; ++l) out[b * 16 + l] = acc[l];
@@ -432,14 +499,18 @@ static inline void rt_ann_l16_score2(const float *q, const float *b0, const floa
 }
 
 #if !defined(__AVX512F__)
-/* ADC: 16 codes of one T16 code block (layout [m][16]), acc = init + sum_m lut[m][code] in m order. */
-static void rt_ann_adc16(const uint8_t *cblk, const float *lut, int M, float init, float *out) {
+/* ADC: 16 codes of one T16 code block (layout [m][16]), acc = init + sum_m lut[m][code] in m order,
+ * over the block's first `lim` live lanes. */
+static void rt_ann_adc16(const uint8_t *cblk, const float *lut, int M, int lim, float init, float *out) {
     float acc[16];
+    int nl = lim >= 16 ? 16 : (lim > 0 ? lim : 0);
     for (int l = 0; l < 16; ++l) acc[l] = init;
     for (int m = 0; m < M; ++m) {
         const uint8_t *row = cblk + (size_t)m * 16;
         const float *t = lut + (size_t)m * RT_ANN_PQ_KSUB;
-        for (int l = 0; l < 16; ++l) acc[l] = acc[l] + t[row[l]];
+        /* Only the `lim` live lanes: a partly filled block pads with code 0, and summing M copies of
+         * lut[m][0] overflows for a large table entry on lanes the caller then discards. */
+        for (int l = 0; l < nl; ++l) acc[l] = acc[l] + t[row[l]];
     }
     for (int l = 0; l < 16; ++l) out[l] = acc[l];
 }
@@ -710,12 +781,36 @@ typedef struct {
 } RtAnnAssignCtx;
 
 #if defined(__AVX512F__)
+/* 8 queries x 1 PARTIALLY live T16 block into `out[r * ostride + 0..15]`, masking the block's zero
+ * padding lanes so their arithmetic raises no FP exception (`rt_ann_t16_acc_masked`). */
+static inline void rt_ann_t16_raw_q8_blk_masked(const float *q0, int64_t qstride, const float *b0,
+                                                int64_t d, __mmask16 m, int metric,
+                                                float *out, int64_t ostride) {
+    __m512 a[8];
+    for (int r = 0; r < 8; ++r) a[r] = _mm512_setzero_ps();
+    if (m != (__mmask16)0u) {
+        for (int64_t j = 0; j < d; ++j) {
+            const float *row = b0 + j * 16;
+            for (int r = 0; r < 8; ++r) {
+                a[r] = rt_ann_t16_acc_masked(a[r], _mm512_set1_ps(q0[(int64_t)r * qstride + j]), row, m, metric);
+            }
+        }
+    }
+    for (int r = 0; r < 8; ++r) _mm512_storeu_ps(out + (int64_t)r * ostride, a[r]);
+}
+
 /* SEQ-order raw distances from 8 queries (stride qstride) to 2 consecutive T16 blocks;
- * out[r * 32 + 0..31] gets block 0 and block 1 for query r. Non-FMA, bit-identical to rt_ann_t16_raw. */
+ * out[r * 32 + 0..31] gets block 0 and block 1 for query r. Non-FMA, bit-identical to rt_ann_t16_raw.
+ * `live` counts the real vectors from block 0; a partially live block takes the masked path. */
 static inline void rt_ann_t16_raw_q8_b2(const float *q0, int64_t qstride, const float *blk,
-                                        int64_t d, int metric, float *out) {
+                                        int64_t d, int64_t live, int metric, float *out) {
     const float *b0 = blk;
     const float *b1 = blk + d * 16;
+    if (live < 32) {
+        rt_ann_t16_raw_q8_blk_masked(q0, qstride, b0, d, rt_ann_blk_mask(live, 0), metric, out, 32);
+        rt_ann_t16_raw_q8_blk_masked(q0, qstride, b1, d, rt_ann_blk_mask(live, 1), metric, out + 16, 32);
+        return;
+    }
     const float *q1 = q0 + qstride, *q2 = q0 + 2 * qstride, *q3 = q0 + 3 * qstride;
     const float *q4 = q0 + 4 * qstride, *q5 = q0 + 5 * qstride, *q6 = q0 + 6 * qstride, *q7 = q0 + 7 * qstride;
     __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
@@ -773,9 +868,14 @@ static inline void rt_ann_t16_raw_q8_b2(const float *q0, int64_t qstride, const 
     _mm512_storeu_ps(out + 7 * 32,      a70); _mm512_storeu_ps(out + 7 * 32 + 16, a71);
 }
 
-/* SEQ-order raw distances from 8 queries (stride qstride) to 1 T16 block; out[r * 16 + 0..15]. */
+/* SEQ-order raw distances from 8 queries (stride qstride) to 1 T16 block; out[r * 16 + 0..15].
+ * `live` counts the block's real vectors; a partially live block takes the masked path. */
 static inline void rt_ann_t16_raw_q8_b1(const float *q0, int64_t qstride, const float *b0,
-                                        int64_t d, int metric, float *out) {
+                                        int64_t d, int64_t live, int metric, float *out) {
+    if (live < 16) {
+        rt_ann_t16_raw_q8_blk_masked(q0, qstride, b0, d, rt_ann_blk_mask(live, 0), metric, out, 16);
+        return;
+    }
     const float *q1 = q0 + qstride, *q2 = q0 + 2 * qstride, *q3 = q0 + 3 * qstride;
     const float *q4 = q0 + 4 * qstride, *q5 = q0 + 5 * qstride, *q6 = q0 + 6 * qstride, *q7 = q0 + 7 * qstride;
     __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
@@ -825,7 +925,7 @@ static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t 
     float tmp[64];
     for (int64_t b = 0; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
-        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, metric, tmp);
+        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, k - b * 16, metric, tmp);
         for (int u = 0; u < nb; ++u) {
             int64_t base = (b + u) * 16;
             int64_t lim = k - base;
@@ -860,7 +960,7 @@ static int32_t rt_ann_best_centroid(const float *xi, const float *ct16, int64_t 
     bool have = false;
     for (int64_t b = 0; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
-        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, metric, tmp);
+        rt_ann_t16_raw(xi, ct16 + b * d * 16, d, nb, k - b * 16, metric, tmp);
         for (int t = 0; t < nb * 16; ++t) {
             int64_t c = b * 16 + t;
             if (c >= k) break;
@@ -890,7 +990,7 @@ static void rt_ann_best_centroid_q8(const float *x0, int64_t xstride, const floa
     float tmp[8 * 32];
     int64_t b = 0;
     for (; b + 2 <= nblk; b += 2) {
-        rt_ann_t16_raw_q8_b2(x0, xstride, ct16 + b * d * 16, d, metric, tmp);
+        rt_ann_t16_raw_q8_b2(x0, xstride, ct16 + b * d * 16, d, k - b * 16, metric, tmp);
         int64_t base0 = b * 16;
         int64_t base1 = (b + 1) * 16;
         int64_t lim1 = k - base1;
@@ -917,7 +1017,7 @@ static void rt_ann_best_centroid_q8(const float *x0, int64_t xstride, const floa
         }
     }
     if (b < nblk) {
-        rt_ann_t16_raw_q8_b1(x0, xstride, ct16 + b * d * 16, d, metric, tmp);
+        rt_ann_t16_raw_q8_b1(x0, xstride, ct16 + b * d * 16, d, k - b * 16, metric, tmp);
         int64_t base0 = b * 16;
         int64_t lim0 = k - base0;
         __mmask16 vlim0 = (lim0 >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)lim0) - 1u);
@@ -2125,10 +2225,26 @@ static inline void rt_ann_prune_zmm16_pq(RtAnnHeap *h, __m512 raw_v, const int64
     }
 }
 
-/* 8-block T16 SEQ-order raw distance kernel returning 8 live ZMMs (zero intermediate memory). */
-static inline void rt_ann_t16_raw8_zmm(const float *q, const float *blk, int64_t d, int metric,
-                                       __m512 out[8]) {
+/* 8-block T16 SEQ-order raw distance kernel returning 8 live ZMMs (zero intermediate memory).
+ * `live` counts the real vectors from the first block; when the last block is only partly live the
+ * masked per-block path runs instead, so no zero-padding lane is ever squared. */
+static inline void rt_ann_t16_raw8_zmm(const float *q, const float *blk, int64_t d, int64_t live,
+                                       int metric, __m512 out[8]) {
     const int64_t bs = d * 16;
+    if (live < 128) {
+        for (int u = 0; u < 8; ++u) {
+            __mmask16 m = rt_ann_blk_mask(live, u);
+            __m512 au = _mm512_setzero_ps();
+            if (m != (__mmask16)0u) {
+                const float *bu = blk + (int64_t)u * bs;
+                for (int64_t j = 0; j < d; ++j) {
+                    au = rt_ann_t16_acc_masked(au, _mm512_set1_ps(q[j]), bu + j * 16, m, metric);
+                }
+            }
+            out[u] = au;
+        }
+        return;
+    }
     __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
     __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
     __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
@@ -2183,6 +2299,22 @@ static inline void rt_ann_flat_6x4_prune_avx512(const float *qbase, const float 
     const float *q0 = qbase, *q1 = qbase + d, *q2 = qbase + 2 * d;
     const float *q3 = qbase + 3 * d, *q4 = qbase + 4 * d, *q5 = qbase + 5 * d;
     const float *b0 = blk, *b1 = blk + bs, *b2 = blk + 2 * bs, *b3 = blk + 3 * bs;
+
+    /* A group whose last block is only partly live routes through the masked kernel, which keeps the
+     * same per-(query, block) SEQ accumulation order and skips the zero-padding lanes. */
+    if (rem_vecs < 64) {
+        float tmp[64];
+        for (int r = 0; r < 6; ++r) {
+            rt_ann_t16_raw(qbase + (int64_t)r * d, blk, d, 4, rem_vecs, metric, tmp);
+            for (int u = 0; u < 4; ++u) {
+                int64_t rem = rem_vecs - (int64_t)u * 16;
+                int lim = rem >= 16 ? 16 : (rem > 0 ? (int)rem : 0);
+                rt_ann_prune_zmm16(&hs[r], _mm512_loadu_ps(tmp + u * 16), ids_base + (int64_t)u * 16,
+                                   lim, metric, filter, fbits);
+            }
+        }
+        return;
+    }
 
     __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
     __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
@@ -2314,7 +2446,7 @@ static void rt_ann_coarse(RtAnnIndex *ix, const float *q, int64_t nprobe, RtAnnH
 #if defined(__AVX512F__)
     for (; b + 8 <= nblk; b += 8) {
         __m512 z[8];
-        rt_ann_t16_raw8_zmm(q, ix->cent_t16 + b * ix->d * 16, ix->d, ix->metric, z);
+        rt_ann_t16_raw8_zmm(q, ix->cent_t16 + b * ix->d * 16, ix->d, ix->nlist - b * 16, ix->metric, z);
         for (int u = 0; u < 8; ++u) {
             int64_t base_id = (b + u) * 16;
             int64_t rem = ix->nlist - base_id;
@@ -2326,7 +2458,7 @@ static void rt_ann_coarse(RtAnnIndex *ix, const float *q, int64_t nprobe, RtAnnH
     float tmp[64];
     for (; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
-        rt_ann_t16_raw(q, ix->cent_t16 + b * ix->d * 16, ix->d, nb, ix->metric, tmp);
+        rt_ann_t16_raw(q, ix->cent_t16 + b * ix->d * 16, ix->d, nb, ix->nlist - b * 16, ix->metric, tmp);
         for (int t = 0; t < nb * 16; ++t) {
             int64_t l = b * 16 + t;
             if (l >= ix->nlist) break;
@@ -2344,7 +2476,7 @@ static void rt_ann_scan_flat_list(RtAnnSearchCtx *c, const RtAnnList *L, const f
 #if defined(__AVX512F__)
     for (; b + 8 <= nblk; b += 8) {
         __m512 z[8];
-        rt_ann_t16_raw8_zmm(q, L->vec + b * d * 16, d, ix->metric, z);
+        rt_ann_t16_raw8_zmm(q, L->vec + b * d * 16, d, L->n - b * 16, ix->metric, z);
         for (int u = 0; u < 8; ++u) {
             int64_t base = (b + u) * 16;
             int64_t rem = L->n - base;
@@ -2356,7 +2488,7 @@ static void rt_ann_scan_flat_list(RtAnnSearchCtx *c, const RtAnnList *L, const f
     float tmp[64];
     for (; b < nblk; b += 4) {
         int nb = (int)((nblk - b) < 4 ? (nblk - b) : 4);
-        rt_ann_t16_raw(q, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+        rt_ann_t16_raw(q, L->vec + b * d * 16, d, nb, L->n - b * 16, ix->metric, tmp);
         int64_t lim = L->n - b * 16;
         if (lim > nb * 16) lim = nb * 16;
         for (int64_t t = 0; t < lim; ++t) {
@@ -2472,7 +2604,7 @@ static void rt_ann_pq_lut(RtAnnIndex *ix, const float *v, float *lut) {
         _mm512_storeu_ps(lm + 14 * 16, a14); _mm512_storeu_ps(lm + 15 * 16, a15);
 #else
         for (int64_t b = 0; b < RT_ANN_PQ_KSUB / 16; b += 4) {
-            rt_ann_t16_raw(vm, cbt + b * ds * 16, ds, 4, metric, lm + b * 16);
+            rt_ann_t16_raw(vm, cbt + b * ds * 16, ds, 4, RT_ANN_PQ_KSUB - b * 16, metric, lm + b * 16);
         }
 #endif
     }
@@ -2517,38 +2649,41 @@ static void rt_ann_search_ivf_query(RtAnnSearchCtx *c, RtAnnQScratch *s, int64_t
         for (; b + 2 <= nblk; b += 2) {
             const uint8_t *cb0 = L->codes + b * M * 16;
             const uint8_t *cb1 = cb0 + M * 16;
+            int64_t base0 = b * 16, base1 = (b + 1) * 16;
+            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
+            int lim1 = (L->n - base1 >= 16) ? 16 : (int)(L->n - base1);
+            __mmask16 k0 = rt_ann_blk_mask(lim0, 0);
+            __mmask16 k1 = rt_ann_blk_mask(lim1, 0);
             __m512 acc0 = _mm512_set1_ps(init);
             __m512 acc1 = _mm512_set1_ps(init);
             for (int64_t m = 0; m < M; ++m) {
                 const float *lm = s->lut + m * RT_ANN_PQ_KSUB;
                 __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb0 + m * 16)));
                 __m512i i1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb1 + m * 16)));
-                acc0 = _mm512_add_ps(acc0, _mm512_i32gather_ps(i0, lm, 4));
-                acc1 = _mm512_add_ps(acc1, _mm512_i32gather_ps(i1, lm, 4));
+                acc0 = rt_ann_adc_step(acc0, i0, lm, k0);
+                acc1 = rt_ann_adc_step(acc1, i1, lm, k1);
             }
-            int64_t base0 = b * 16, base1 = (b + 1) * 16;
-            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
-            int lim1 = (L->n - base1 >= 16) ? 16 : (int)(L->n - base1);
             rt_ann_prune_zmm16_pq(ch, acc0, L->ids + base0, l, base0, lim0, ix->metric, c->filter, c->fbits);
             rt_ann_prune_zmm16_pq(ch, acc1, L->ids + base1, l, base1, lim1, ix->metric, c->filter, c->fbits);
         }
         for (; b < nblk; ++b) {
             const uint8_t *cb0 = L->codes + b * M * 16;
+            int64_t base0 = b * 16;
+            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
+            __mmask16 k0 = rt_ann_blk_mask(lim0, 0);
             __m512 acc0 = _mm512_set1_ps(init);
             for (int64_t m = 0; m < M; ++m) {
                 __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(cb0 + m * 16)));
-                acc0 = _mm512_add_ps(acc0, _mm512_i32gather_ps(i0, s->lut + m * RT_ANN_PQ_KSUB, 4));
+                acc0 = rt_ann_adc_step(acc0, i0, s->lut + m * RT_ANN_PQ_KSUB, k0);
             }
-            int64_t base0 = b * 16;
-            int lim0 = (L->n - base0 >= 16) ? 16 : (int)(L->n - base0);
             rt_ann_prune_zmm16_pq(ch, acc0, L->ids + base0, l, base0, lim0, ix->metric, c->filter, c->fbits);
         }
         (void)tmp;
 #else
         for (; b < nblk; ++b) {
-            rt_ann_adc16(L->codes + b * M * 16, s->lut, (int)M, init, tmp);
             int64_t lim = L->n - b * 16;
             if (lim > 16) lim = 16;
+            rt_ann_adc16(L->codes + b * M * 16, s->lut, (int)M, (int)lim, init, tmp);
             for (int64_t t = 0; t < lim; ++t) {
                 int64_t pos = b * 16 + t;
                 int64_t id = L->ids[pos];
@@ -2650,7 +2785,7 @@ static void rt_ann_search_flat_worker(void *vctx, int tid, int nthreads) {
                     int64_t lim = L->n - b * 16;
                     if (lim > nb * 16) lim = nb * 16;
                     for (int64_t u = 0; u < 6; ++u) {
-                        rt_ann_t16_raw(qgrp + u * d, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+                        rt_ann_t16_raw(qgrp + u * d, L->vec + b * d * 16, d, nb, L->n - b * 16, ix->metric, tmp);
                         RtAnnHeap *h = &hs[t + u];
                         for (int64_t v = 0; v < lim; ++v) {
                             int64_t id = L->ids[b * 16 + v];
@@ -2670,7 +2805,7 @@ static void rt_ann_search_flat_worker(void *vctx, int tid, int nthreads) {
 #if defined(__AVX512F__)
                 for (; b + 8 <= b1; b += 8) {
                     __m512 z[8];
-                    rt_ann_t16_raw8_zmm(qt, L->vec + b * d * 16, d, ix->metric, z);
+                    rt_ann_t16_raw8_zmm(qt, L->vec + b * d * 16, d, L->n - b * 16, ix->metric, z);
                     for (int u = 0; u < 8; ++u) {
                         int64_t base = (b + u) * 16;
                         int64_t rem = L->n - base;
@@ -2681,7 +2816,7 @@ static void rt_ann_search_flat_worker(void *vctx, int tid, int nthreads) {
 #endif
                 for (; b < b1; b += 4) {
                     int nb = (int)((b1 - b) < 4 ? (b1 - b) : 4);
-                    rt_ann_t16_raw(qt, L->vec + b * d * 16, d, nb, ix->metric, tmp);
+                    rt_ann_t16_raw(qt, L->vec + b * d * 16, d, nb, L->n - b * 16, ix->metric, tmp);
                     int64_t lim = L->n - b * 16;
                     if (lim > nb * 16) lim = nb * 16;
                     for (int64_t v = 0; v < lim; ++v) {

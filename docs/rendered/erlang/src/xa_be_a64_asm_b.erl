@@ -4227,6 +4227,7 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                         _ -> nil
                                     end;
                                     109 -> case N of
+                                        11 -> (Lbl =:= "rt_mmap_tab");
                                         14 -> (Lbl =:= "rt_mon_fl_lock");
                                         15 -> ((Lbl =:= "rt_mon_freelist") orelse (Lbl =:= "rt_msg_slab_cnt"));
                                         16 -> ((Lbl =:= "rt_msg_slab_head") orelse (Lbl =:= "rt_msg_slab_lock"));

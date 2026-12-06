@@ -828,6 +828,10 @@ pub fn xa_air_rt_sys_pal_name(sname: Val) -> Val {
         "rt_pal_sys_enosys1"
     } else if (sname == "flock") {
         "rt_pal_sys_enosys2"
+    } else if (sname == "io_uring_setup") {
+        "rt_pal_sys_enosys2"
+    } else if (sname == "io_uring_enter") {
+        "rt_pal_sys_enosys6"
     } else {
         "rt_pal_sys_enosys0"
     }

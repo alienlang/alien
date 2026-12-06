@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 120 fns, 17 structs | 52 effectful]
-// effects: spawn=1
+// [Alien pure view (js) | 113 fns, 15 structs | 60 effectful]
+// effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -75,6 +75,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // import acr_ws as ws
 
 // import acr_supervisor as sup
+
+// import acr_observer_http (queryparamres, qpmissing, qpfound, qpduplicate, parseNonnegI64, parsePosI64, constTimeEqP, originLoopbackSyntaxP, allowedOriginP, hostHeaderOkP, parseUniqueQueryParam, jsonStr, htmlEscapeStr, jsonEscapeStr, bytesToHex)
 
 /**
  * Configuration options for an ACR observer instance.
@@ -182,11 +184,13 @@ class AcrObserver__ObsInternals {
 /** Opaque HTTP server handle map returned by lib/acr_http.aln. */
 /** @typedef {ReadonlyMap<string, (bigint | AcrObserver__ObsTargetPid)>} AcrObserver__HttpSrvHandle */
 
-/** Running observer instance handle returned by observer-start / observer-start-opts. */
+/**
+ * Running observer instance handle returned by observer-start / observer-start-opts. router is the
+ * stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
+ */
 class AcrObserver__Observer {
-  constructor(engine, engineSup, httpPort, wsPort, httpSrv, wsSrv, opts, killToken) {
-    this.engine = engine;
-    this.engineSup = engineSup;
+  constructor(router, httpPort, wsPort, httpSrv, wsSrv, opts, killToken) {
+    this.router = router;
     this.httpPort = httpPort;
     this.wsPort = wsPort;
     this.httpSrv = httpSrv;
@@ -233,15 +237,6 @@ class AcrObserver__SupDeadQueue {
   }
 }
 
-/** Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate). */
-/** @typedef {{ tag: "AcrObserver__QpMissing" } | { tag: "AcrObserver__QpFound", val: string } | { tag: "AcrObserver__QpDuplicate" }} AcrObserver__QueryParamRes */
-/** @returns {AcrObserver__QueryParamRes} */
-function AcrObserver__QpMissing() { return { tag: "AcrObserver__QpMissing" }; }
-/** @param {string} val @returns {AcrObserver__QueryParamRes} */
-function AcrObserver__QpFound(val) { return { tag: "AcrObserver__QpFound", val }; }
-/** @returns {AcrObserver__QueryParamRes} */
-function AcrObserver__QpDuplicate() { return { tag: "AcrObserver__QpDuplicate" }; }
-
 /** Internal mutable-by-recursion state owned exclusively by the observer engine actor. */
 class AcrObserver__ObsState {
   constructor(startNs, opts, httpPort, myNode, nextId, nextSupId, procs, pidToId, monitored, deadHead, deadTail, deadCount, deadQLen, maxDead, sups, supPidToId, supDeadHead, supDeadTail, supDeadCount, supDeadQLen, maxDeadSups, ring, totalMessages, crashes, wsSubs) {
@@ -274,11 +269,6 @@ class AcrObserver__ObsState {
   }
 }
 
-/** Startup handshake message delivered from the supervised engine actor to observer-start-opts. */
-/** @typedef {{ tag: "AcrObserver__ObsEngineReady", engine: Pid<AcrObserver__ObsCmd> }} AcrObserver__ObsReadyMsg */
-/** @param {Pid<AcrObserver__ObsCmd>} engine @returns {AcrObserver__ObsReadyMsg} */
-function AcrObserver__ObsEngineReady(engine) { return { tag: "AcrObserver__ObsEngineReady", engine }; }
-
 /** Messages sent from the observer engine to a per-client WebSocket pusher actor. */
 /** @typedef {{ tag: "AcrObserver__WsPushJson", payload: string } | { tag: "AcrObserver__WsSubStop" }} AcrObserver__WsSubCmd */
 /** @param {string} payload @returns {AcrObserver__WsSubCmd} */
@@ -286,8 +276,11 @@ function AcrObserver__WsPushJson(payload) { return { tag: "AcrObserver__WsPushJs
 /** @returns {AcrObserver__WsSubCmd} */
 function AcrObserver__WsSubStop() { return { tag: "AcrObserver__WsSubStop" }; }
 
-/** Messages accepted by the observer engine actor (each RPC carries a unique correlation ref). */
-/** @typedef {{ tag: "AcrObserver__ObsSetHttpPort", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, port: bigint } | { tag: "AcrObserver__ObsGetHttpPort", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsReg", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid, name: string, role: string, tags: readonly string[] } | { tag: "AcrObserver__ObsUnreg", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsMetric", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid, msgDelta: bigint, latencyUs: bigint } | { tag: "AcrObserver__ObsRecordEvent", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, kind: string, pidId: bigint, name: string, detail: string, latencyUs: bigint } | { tag: "AcrObserver__ObsGetProcesses", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetProcessInfo", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsGetSummary", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetInternals", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsRegSup", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supPid: AcrObserver__ObsTargetPid, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string } | { tag: "AcrObserver__ObsUnregSup", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supPid: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsRecordRestart", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supId: bigint, detail: string } | { tag: "AcrObserver__ObsGetTree", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetEvents", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetSnapshotJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetSummaryJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetProcessesJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetTreeJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetEventsJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsKillById", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, id: bigint, origin: string } | { tag: "AcrObserver__ObsWsAttach", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsWsAck", sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsWsDetach", sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsShutdown", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint }} AcrObserver__ObsCmd */
+/**
+ * Messages accepted by the observer engine actor through its router (each RPC carries a unique
+ * correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
+ */
+/** @typedef {{ tag: "AcrObserver__ObsSetHttpPort", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, port: bigint } | { tag: "AcrObserver__ObsGetHttpPort", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsReg", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid, name: string, role: string, tags: readonly string[] } | { tag: "AcrObserver__ObsUnreg", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsMetric", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid, msgDelta: bigint, latencyUs: bigint } | { tag: "AcrObserver__ObsRecordEvent", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, kind: string, pidId: bigint, name: string, detail: string, latencyUs: bigint } | { tag: "AcrObserver__ObsGetProcesses", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetProcessInfo", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, target: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsGetSummary", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetInternals", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsRegSup", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supPid: AcrObserver__ObsTargetPid, name: string, strategy: string, parentId: bigint, children: readonly bigint[], restarts: bigint, health: string } | { tag: "AcrObserver__ObsUnregSup", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supPid: AcrObserver__ObsTargetPid } | { tag: "AcrObserver__ObsRecordRestart", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, supId: bigint, detail: string } | { tag: "AcrObserver__ObsGetTree", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetEvents", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetSnapshotJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetSummaryJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetProcessesJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetTreeJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsGetEventsJson", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsKillById", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, id: bigint, origin: string } | { tag: "AcrObserver__ObsWsAttach", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint, sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsWsAck", sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsWsDetach", sub: Pid<AcrObserver__WsSubCmd> } | { tag: "AcrObserver__ObsShutdown", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsEngineUp", engine: Pid<AcrObserver__ObsCmd> } | { tag: "AcrObserver__ObsPushHttpPort", port: bigint } | { tag: "AcrObserver__ObsGetEngine", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint } | { tag: "AcrObserver__ObsRouterStop", replyTo: Pid<AcrObserver__ObsReply>, ref: bigint }} AcrObserver__ObsCmd */
 /** @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @param {bigint} port @returns {AcrObserver__ObsCmd} */
 function AcrObserver__ObsSetHttpPort(replyTo, ref, port) { return { tag: "AcrObserver__ObsSetHttpPort", replyTo, ref, port }; }
 /** @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @returns {AcrObserver__ObsCmd} */
@@ -338,9 +331,17 @@ function AcrObserver__ObsWsAck(sub) { return { tag: "AcrObserver__ObsWsAck", sub
 function AcrObserver__ObsWsDetach(sub) { return { tag: "AcrObserver__ObsWsDetach", sub }; }
 /** @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @returns {AcrObserver__ObsCmd} */
 function AcrObserver__ObsShutdown(replyTo, ref) { return { tag: "AcrObserver__ObsShutdown", replyTo, ref }; }
+/** @param {Pid<AcrObserver__ObsCmd>} engine @returns {AcrObserver__ObsCmd} */
+function AcrObserver__ObsEngineUp(engine) { return { tag: "AcrObserver__ObsEngineUp", engine }; }
+/** @param {bigint} port @returns {AcrObserver__ObsCmd} */
+function AcrObserver__ObsPushHttpPort(port) { return { tag: "AcrObserver__ObsPushHttpPort", port }; }
+/** @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @returns {AcrObserver__ObsCmd} */
+function AcrObserver__ObsGetEngine(replyTo, ref) { return { tag: "AcrObserver__ObsGetEngine", replyTo, ref }; }
+/** @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @returns {AcrObserver__ObsCmd} */
+function AcrObserver__ObsRouterStop(replyTo, ref) { return { tag: "AcrObserver__ObsRouterStop", replyTo, ref }; }
 
 /** Correlated replies sent back from the observer engine actor to callers. */
-/** @typedef {{ tag: "AcrObserver__ObsAck", ref: bigint, ok: boolean } | { tag: "AcrObserver__ObsIdReply", ref: bigint, id: bigint } | { tag: "AcrObserver__ObsProcessesReply", ref: bigint, procs: readonly AcrObserver__ObsProcess[] } | { tag: "AcrObserver__ObsProcInfoReply", ref: bigint, proc: (AcrObserver__ObsProcess | null) } | { tag: "AcrObserver__ObsSummaryReply", ref: bigint, summary: AcrObserver__ObsSummary } | { tag: "AcrObserver__ObsInternalsReply", ref: bigint, internals: AcrObserver__ObsInternals } | { tag: "AcrObserver__ObsTreeReply", ref: bigint, nodes: readonly AcrObserver__ObsSupNode[] } | { tag: "AcrObserver__ObsEventsReply", ref: bigint, events: readonly AcrObserver__ObsEvent[] } | { tag: "AcrObserver__ObsJsonReply", ref: bigint, json: string } | { tag: "AcrObserver__ObsKillReply", ref: bigint, status: bigint, json: string }} AcrObserver__ObsReply */
+/** @typedef {{ tag: "AcrObserver__ObsAck", ref: bigint, ok: boolean } | { tag: "AcrObserver__ObsIdReply", ref: bigint, id: bigint } | { tag: "AcrObserver__ObsProcessesReply", ref: bigint, procs: readonly AcrObserver__ObsProcess[] } | { tag: "AcrObserver__ObsProcInfoReply", ref: bigint, proc: (AcrObserver__ObsProcess | null) } | { tag: "AcrObserver__ObsSummaryReply", ref: bigint, summary: AcrObserver__ObsSummary } | { tag: "AcrObserver__ObsInternalsReply", ref: bigint, internals: AcrObserver__ObsInternals } | { tag: "AcrObserver__ObsTreeReply", ref: bigint, nodes: readonly AcrObserver__ObsSupNode[] } | { tag: "AcrObserver__ObsEventsReply", ref: bigint, events: readonly AcrObserver__ObsEvent[] } | { tag: "AcrObserver__ObsJsonReply", ref: bigint, json: string } | { tag: "AcrObserver__ObsKillReply", ref: bigint, status: bigint, json: string } | { tag: "AcrObserver__ObsEngineReply", ref: bigint, engine: Pid<AcrObserver__ObsCmd> }} AcrObserver__ObsReply */
 /** @param {bigint} ref @param {boolean} ok @returns {AcrObserver__ObsReply} */
 function AcrObserver__ObsAck(ref, ok) { return { tag: "AcrObserver__ObsAck", ref, ok }; }
 /** @param {bigint} ref @param {bigint} id @returns {AcrObserver__ObsReply} */
@@ -361,97 +362,19 @@ function AcrObserver__ObsEventsReply(ref, events) { return { tag: "AcrObserver__
 function AcrObserver__ObsJsonReply(ref, json) { return { tag: "AcrObserver__ObsJsonReply", ref, json }; }
 /** @param {bigint} ref @param {bigint} status @param {string} json @returns {AcrObserver__ObsReply} */
 function AcrObserver__ObsKillReply(ref, status, json) { return { tag: "AcrObserver__ObsKillReply", ref, status, json }; }
-
-/** Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character. */
-// local
-/** @param {bigint} n @returns {string} */
-function acr_observer__hexDigit(n) {
-  return bytesByte(((n < 10n) ? al_wrap((48n + n)) : al_wrap((87n + n))));
-}
-
-/** Escape a single byte according to RFC 8259 JSON string rules. */
-// local
-/** @param {bigint} b @returns {string} */
-function acr_observer__jsonEscapeByte(b) {
-  if ((b === 34n)) {
-    return "\\\"";
-  } else if ((b === 92n)) {
-    return "\\\\";
-  } else if ((b === 8n)) {
-    return "\\b";
-  } else if ((b === 12n)) {
-    return "\\f";
-  } else if ((b === 10n)) {
-    return "\\n";
-  } else if ((b === 13n)) {
-    return "\\r";
-  } else if ((b === 9n)) {
-    return "\\t";
-  } else if ((b < 32n)) {
-    return ("\\u00" + acr_observer__hexDigit((b >> 4n)) + acr_observer__hexDigit((b & 15n)));
-  } else {
-    return bytesByte(b);
-  }
-}
-
-/** Tail-recursively escape bytes of s for RFC 8259 JSON string output. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_observer__jsonEscapeLoop(s, i, n, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    return acr_observer__jsonEscapeLoop(s, al_wrap((i + 1n)), n, cons(acr_observer__jsonEscapeByte(al_at(s, i)), acc));
-  }
-}
+/** @param {bigint} ref @param {Pid<AcrObserver__ObsCmd>} engine @returns {AcrObserver__ObsReply} */
+function AcrObserver__ObsEngineReply(ref, engine) { return { tag: "AcrObserver__ObsEngineReply", ref, engine }; }
 
 /** Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings. */
 /** @param {string} s @returns {string} */
 function acr_observer__obsJsonEscape(s) {
-  return acr_observer__jsonEscapeLoop(s, 0n, al_len(s), null);
-}
-
-/** Wrap string s in double quotes with full RFC 8259 JSON escaping. */
-// local
-/** @param {string} s @returns {string} */
-function acr_observer__jsonStr(s) {
-  return ("\"" + acr_observer__obsJsonEscape(s) + "\"");
-}
-
-/** Escape a single byte for safe HTML text and attribute rendering (XSS prevention). */
-// local
-/** @param {bigint} b @returns {string} */
-function acr_observer__htmlEscapeByte(b) {
-  if ((b === 38n)) {
-    return "&amp;";
-  } else if ((b === 60n)) {
-    return "&lt;";
-  } else if ((b === 62n)) {
-    return "&gt;";
-  } else if ((b === 34n)) {
-    return "&quot;";
-  } else if ((b === 39n)) {
-    return "&#39;";
-  } else {
-    return bytesByte(b);
-  }
-}
-
-/** Tail-recursively escape bytes of s for HTML XSS safety. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_observer__htmlEscapeLoop(s, i, n, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    return acr_observer__htmlEscapeLoop(s, al_wrap((i + 1n)), n, cons(acr_observer__htmlEscapeByte(al_at(s, i)), acc));
-  }
+  return jsonEscapeStr(s);
 }
 
 /** Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection. */
 /** @param {string} s @returns {string} */
 function acr_observer__obsHtmlEscape(s) {
-  return acr_observer__htmlEscapeLoop(s, 0n, al_len(s), null);
+  return htmlEscapeStr(s);
 }
 
 /** Join a list of strings with separator sep using O(n) tail recursion. */
@@ -506,140 +429,12 @@ function acr_observer__elapsedMs(startNs) {
   }
 }
 
-/** Encode raw binary bytes as a lowercase hexadecimal string. */
-// local
-/** @param {string} b @param {bigint} i @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_observer__bytesToHexLoop(b, i, n, acc) {
-  if ((i >= n)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const v = al_at(b, i);
-    return acr_observer__bytesToHexLoop(b, al_wrap((i + 1n)), n, cons(acr_observer__hexDigit((v & 15n)), cons(acr_observer__hexDigit((v >> 4n)), acc)));
-  }
-}
-
 /** Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy). */
 // local
 /** @caps !fs-ro @returns {string} */
 function acr_observer__generateKillToken() {
   const raw = ws.acrWsRandBytes(16n);
-  return acr_observer__bytesToHexLoop(raw, 0n, al_len(raw), null);
-}
-
-/** Constant-time byte comparison loop accumulating XOR differences across all bytes. */
-// local
-/** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {bigint} diff @returns {boolean} */
-function acr_observer__constTimeEqLoop(a, b, i, n, diff) {
-  if ((i >= n)) {
-    return al_bool((diff === 0n));
-  } else {
-    return acr_observer__constTimeEqLoop(a, b, al_wrap((i + 1n)), n, (diff | (al_at(a, i) ^ al_at(b, i))));
-  }
-}
-
-/** Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs. */
-// local
-/** @param {string} a @param {string} b @returns {boolean} */
-function acr_observer__constTimeEqP(a, b) {
-  const na = al_len(a);
-  const nb = al_len(b);
-  if (((na <= 0n) || (!(na === nb)))) {
-    return null;
-  } else {
-    return acr_observer__constTimeEqLoop(a, b, 0n, na, 0n);
-  }
-}
-
-/**
- * Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
- * Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
- */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
-function acr_observer__parseNonnegI64Loop(s, i, n, acc) {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    const c = al_at(s, i);
-    if (((c < 48n) || (c > 57n))) {
-      return -1n;
-    } else {
-      const d = al_wrap((c - 48n));
-      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
-        return -1n;
-      } else {
-        return acr_observer__parseNonnegI64Loop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
-      }
-    }
-  }
-}
-
-/** Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow. */
-// local
-/** @param {string} s @returns {bigint} */
-function acr_observer__parseNonnegI64(s) {
-  if ((al_len(s) <= 0n)) {
-    return -1n;
-  } else {
-    return acr_observer__parseNonnegI64Loop(s, 0n, al_len(s), 0n);
-  }
-}
-
-/** Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow. */
-// local
-/** @param {string} s @returns {bigint} */
-function acr_observer__parsePosI64(s) {
-  const v = acr_observer__parseNonnegI64(s);
-  if ((v <= 0n)) {
-    return -1n;
-  } else {
-    return v;
-  }
-}
-
-/** Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535. */
-// local
-/** @param {string} origin @returns {boolean} */
-function acr_observer__originLoopbackSyntaxP(origin) {
-  const n = al_len(origin);
-  if ((n === 0n)) {
-    return true;
-  } else {
-    const portStr = (((n > 17n) && al_equal(al_sub(origin, 0n, 17n), "http://127.0.0.1:")) ? al_sub(origin, 17n, n) : (((n > 17n) && al_equal(al_sub(origin, 0n, 17n), "http://localhost:")) ? al_sub(origin, 17n, n) : (((n > 13n) && al_equal(al_sub(origin, 0n, 13n), "http://[::1]:")) ? al_sub(origin, 13n, n) : ((al_equal(origin, "http://127.0.0.1") ||
-      al_equal(origin, "http://localhost") ||
-      al_equal(origin, "http://[::1]")) ? "80" : ""))));
-    const p = acr_observer__parsePosI64(portStr);
-    return (al_bool((p >= 1n)) && al_bool((p <= 65535n)));
-  }
-}
-
-/** Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin. */
-// local
-/** @param {string} origin @param {bigint} httpPort @returns {boolean} */
-function acr_observer__allowedOriginP(origin, httpPort) {
-  if ((al_len(origin) === 0n)) {
-    return true;
-  } else if (((httpPort <= 0n) || (httpPort > 65535n))) {
-    return null;
-  } else {
-    const pstr = al_str(httpPort);
-    return (
-      al_equal(origin, ("http://127.0.0.1:" + pstr)) ||
-      (
-        al_equal(origin, ("http://localhost:" + pstr)) ||
-        (
-          al_equal(origin, ("http://[::1]:" + pstr)) ||
-          (
-            al_bool((httpPort === 80n)) &&
-            (
-              al_equal(origin, "http://127.0.0.1") ||
-              (al_equal(origin, "http://localhost") || al_equal(origin, "http://[::1]"))
-            )
-          )
-        )
-      )
-    );
-  }
+  return bytesToHex(raw);
 }
 
 /** Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format. */
@@ -657,8 +452,8 @@ function acr_observer__parsePidParts(p) {
     if (((dot <= 6n) || (dot >= al_wrap((n - 1n))))) {
       return cons(-1n, -1n);
     } else {
-      const nodeId = acr_observer__parseNonnegI64(al_sub(s, 6n, dot));
-      const localId = acr_observer__parseNonnegI64(al_sub(s, al_wrap((dot + 1n)), al_wrap((n - 1n))));
+      const nodeId = parseNonnegI64(al_sub(s, 6n, dot));
+      const localId = parseNonnegI64(al_sub(s, al_wrap((dot + 1n)), al_wrap((n - 1n))));
       if (((nodeId < 0n) || (localId < 0n))) {
         return cons(-1n, -1n);
       } else {
@@ -666,43 +461,6 @@ function acr_observer__parsePidParts(p) {
       }
     }
   }
-}
-
-/** Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences. */
-// local
-/** @param {string} q @param {bigint} pos @param {bigint} qlen @param {string} key @param {bigint} klen @param {string} prefix @param {bigint} plen @param {boolean} found @param {string} val @returns {AcrObserver__QueryParamRes} */
-function acr_observer__findUniqueQueryParamLoop(q, pos, qlen, key, klen, prefix, plen, found, val) {
-  if ((pos >= qlen)) {
-    if (al_truthy(found)) {
-      return AcrObserver__QpFound(val);
-    } else {
-      return AcrObserver__QpMissing();
-    }
-  } else {
-    const amp = stringFind(q, "&", pos);
-    const segEnd = ((amp >= 0n) ? amp : qlen);
-    const segLen = al_wrap((segEnd - pos));
-    const nextPos = ((amp >= 0n) ? al_wrap((amp + 1n)) : qlen);
-    const isKv = (al_bool((segLen >= plen)) && al_equal(al_sub(q, pos, al_wrap((pos + plen))), prefix));
-    const isBare = (al_bool((segLen === klen)) && al_equal(al_sub(q, pos, segEnd), key));
-    if ((al_truthy(isKv) || al_truthy(isBare))) {
-      if (al_truthy(found)) {
-        return AcrObserver__QpDuplicate();
-      } else {
-        return acr_observer__findUniqueQueryParamLoop(q, nextPos, qlen, key, klen, prefix, plen, true, (al_truthy(isKv) ? al_sub(q, al_wrap((pos + plen)), segEnd) : ""));
-      }
-    } else {
-      return acr_observer__findUniqueQueryParamLoop(q, nextPos, qlen, key, klen, prefix, plen, found, val);
-    }
-  }
-}
-
-/** Extract a unique query parameter value for key, returning QpDuplicate if repeated. */
-// local
-/** @param {string} q @param {string} key @returns {AcrObserver__QueryParamRes} */
-function acr_observer__parseUniqueQueryParam(q, key) {
-  const prefix = (key + "=");
-  return acr_observer__findUniqueQueryParamLoop(q, 0n, al_len(q), key, al_len(key), prefix, al_len(prefix), null, "");
 }
 
 /** Create an empty bounded EventRing with capacity clamped to at least 1. */
@@ -1014,7 +772,7 @@ function acr_observer__jsonStrListLoop(xs, acc) {
   if ((xs === null)) {
     return ("[" + acr_observer__joinStr(reverse(acc), ",") + "]");
   } else {
-    return acr_observer__jsonStrListLoop(tail(xs), cons(acr_observer__jsonStr(head(xs)), acc));
+    return acr_observer__jsonStrListLoop(tail(xs), cons(jsonStr(head(xs)), acc));
   }
 }
 
@@ -1040,7 +798,7 @@ function acr_observer__obsJsonObject(...fields) {
 // local
 /** @param {AcrObserver__ObsSummary} s @param {string} nodeName @param {boolean} allowKill @returns {string} */
 function acr_observer__summaryToJson(s, nodeName, allowKill) {
-  return acr_observer__obsJsonObject("node"(acr_observer__jsonStr(nodeName)), "live"(al_str(acr_observer__obssummaryLive(s))), "dead"(al_str(acr_observer__obssummaryDead(s))), "crashes"(al_str(acr_observer__obssummaryCrashes(s))), "total_registered"(al_str(acr_observer__obssummaryTotalRegistered(s))), "total_messages"(al_str(acr_observer__obssummaryTotalMessages(s))), "total_events"(al_str(acr_observer__obssummaryTotalEvents(s))), "event_count"(al_str(acr_observer__obssummaryEventCount(s))), "event_cap"(al_str(acr_observer__obssummaryEventCap(s))), "uptime_ms"(al_str(acr_observer__obssummaryUptimeMs(s))), "throughput_per_sec"(al_str(acr_observer__obssummaryThroughputPerSec(s))), "supervisors"(al_str(acr_observer__obssummarySupervisors(s))), "ws_clients"(al_str(acr_observer__obssummaryWsClients(s))), "allow_kill"((al_truthy(allowKill) ? "true" : "false")));
+  return acr_observer__obsJsonObject("node"(jsonStr(nodeName)), "live"(al_str(acr_observer__obssummaryLive(s))), "dead"(al_str(acr_observer__obssummaryDead(s))), "crashes"(al_str(acr_observer__obssummaryCrashes(s))), "total_registered"(al_str(acr_observer__obssummaryTotalRegistered(s))), "total_messages"(al_str(acr_observer__obssummaryTotalMessages(s))), "total_events"(al_str(acr_observer__obssummaryTotalEvents(s))), "event_count"(al_str(acr_observer__obssummaryEventCount(s))), "event_cap"(al_str(acr_observer__obssummaryEventCap(s))), "uptime_ms"(al_str(acr_observer__obssummaryUptimeMs(s))), "throughput_per_sec"(al_str(acr_observer__obssummaryThroughputPerSec(s))), "supervisors"(al_str(acr_observer__obssummarySupervisors(s))), "ws_clients"(al_str(acr_observer__obssummaryWsClients(s))), "allow_kill"((al_truthy(allowKill) ? "true" : "false")));
 }
 
 /** Serialize one ObsProcess record into a JSON object string with live uptime calculation. */
@@ -1051,7 +809,7 @@ function acr_observer__processToJson(p, nowMs) {
   const endMs = (al_truthy(aliveP) ? nowMs : acr_observer__obsprocessExitedMs(p));
   const up0 = al_wrap((endMs - acr_observer__obsprocessRegisteredMs(p)));
   const upMs = ((up0 < 0n) ? 0n : up0);
-  return acr_observer__obsJsonObject("id"(al_str(acr_observer__obsprocessId(p))), "pid"(acr_observer__jsonStr(("pid#" + al_str(acr_observer__obsprocessId(p))))), "name"(acr_observer__jsonStr(acr_observer__obsprocessName(p))), "status"(acr_observer__jsonStr((al_truthy(aliveP) ? "alive" : "dead"))), "role"(acr_observer__jsonStr(acr_observer__obsprocessRole(p))), "tags"(acr_observer__jsonStrListLoop(acr_observer__obsprocessTags(p), null)), "msg_count"(al_str(acr_observer__obsprocessMsgCount(p))), "latency_us"(al_str(acr_observer__obsprocessLatencyUs(p))), "uptime_ms"(al_str(upMs)), "registered_ms"(al_str(acr_observer__obsprocessRegisteredMs(p))), "exited_ms"(al_str(acr_observer__obsprocessExitedMs(p))), "exit_reason"(acr_observer__jsonStr(acr_observer__obsprocessExitReason(p))));
+  return acr_observer__obsJsonObject("id"(al_str(acr_observer__obsprocessId(p))), "pid"(jsonStr(("pid#" + al_str(acr_observer__obsprocessId(p))))), "name"(jsonStr(acr_observer__obsprocessName(p))), "status"(jsonStr((al_truthy(aliveP) ? "alive" : "dead"))), "role"(jsonStr(acr_observer__obsprocessRole(p))), "tags"(acr_observer__jsonStrListLoop(acr_observer__obsprocessTags(p), null)), "msg_count"(al_str(acr_observer__obsprocessMsgCount(p))), "latency_us"(al_str(acr_observer__obsprocessLatencyUs(p))), "uptime_ms"(al_str(upMs)), "registered_ms"(al_str(acr_observer__obsprocessRegisteredMs(p))), "exited_ms"(al_str(acr_observer__obsprocessExitedMs(p))), "exit_reason"(jsonStr(acr_observer__obsprocessExitReason(p))));
 }
 
 /** Serialize a list of ObsProcess records into a JSON array string. */
@@ -1069,7 +827,7 @@ function acr_observer__processesToJsonLoop(ps, nowMs, acc) {
 // local
 /** @param {AcrObserver__ObsEvent} ev @returns {string} */
 function acr_observer__eventToJson(ev) {
-  return acr_observer__obsJsonObject("seq"(al_str(acr_observer__obseventSeq(ev))), "ts_ms"(al_str(acr_observer__obseventTsMs(ev))), "kind"(acr_observer__jsonStr(acr_observer__obseventKind(ev))), "pid_id"(al_str(acr_observer__obseventPidId(ev))), "name"(acr_observer__jsonStr(acr_observer__obseventName(ev))), "detail"(acr_observer__jsonStr(acr_observer__obseventDetail(ev))), "latency_us"(al_str(acr_observer__obseventLatencyUs(ev))));
+  return acr_observer__obsJsonObject("seq"(al_str(acr_observer__obseventSeq(ev))), "ts_ms"(al_str(acr_observer__obseventTsMs(ev))), "kind"(jsonStr(acr_observer__obseventKind(ev))), "pid_id"(al_str(acr_observer__obseventPidId(ev))), "name"(jsonStr(acr_observer__obseventName(ev))), "detail"(jsonStr(acr_observer__obseventDetail(ev))), "latency_us"(al_str(acr_observer__obseventLatencyUs(ev))));
 }
 
 /** Serialize a list of ObsEvent records into a JSON array string. */
@@ -1100,11 +858,11 @@ function acr_observer__supChildProcsJson(childIds, procs, acc) {
               "{\"id\":",
               al_str(cid),
               ",\"name\":",
-              acr_observer__jsonStr(acr_observer__obsprocessName(p)),
+              jsonStr(acr_observer__obsprocessName(p)),
               ",\"status\":",
-              acr_observer__jsonStr((al_eq(acr_observer__obsprocessStatus(p), sym("alive")) ? "alive" : "dead")),
+              jsonStr((al_eq(acr_observer__obsprocessStatus(p), sym("alive")) ? "alive" : "dead")),
               ",\"role\":",
-              acr_observer__jsonStr(acr_observer__obsprocessRole(p)),
+              jsonStr(acr_observer__obsprocessRole(p)),
               "}"
             ]
           );
@@ -1114,7 +872,7 @@ function acr_observer__supChildProcsJson(childIds, procs, acc) {
             "{\"id\":",
             al_str(cid),
             ",\"name\":",
-            acr_observer__jsonStr(("actor#" + al_str(cid))),
+            jsonStr(("actor#" + al_str(cid))),
             ",\"status\":\"unknown\",\"role\":\"actor\"}"
           ]
         )
@@ -1154,17 +912,17 @@ function acr_observer__supNodeToJson(node, allSups, procs, depth) {
       "{\"id\":",
       al_str(acr_observer__obssupnodeId(node)),
       ",\"pid\":",
-      acr_observer__jsonStr(("sup#" + al_str(acr_observer__obssupnodeId(node)))),
+      jsonStr(("sup#" + al_str(acr_observer__obssupnodeId(node)))),
       ",\"name\":",
-      acr_observer__jsonStr(acr_observer__obssupnodeName(node)),
+      jsonStr(acr_observer__obssupnodeName(node)),
       ",\"strategy\":",
-      acr_observer__jsonStr(acr_observer__obssupnodeStrategy(node)),
+      jsonStr(acr_observer__obssupnodeStrategy(node)),
       ",\"parent_id\":",
       al_str(acr_observer__obssupnodeParentId(node)),
       ",\"restarts\":",
       al_str(acr_observer__obssupnodeRestarts(node)),
       ",\"health\":",
-      acr_observer__jsonStr(acr_observer__obssupnodeHealth(node)),
+      jsonStr(acr_observer__obssupnodeHealth(node)),
       ",\"children\":",
       acr_observer__supChildProcsJson(acr_observer__obssupnodeChildren(node), procs, null),
       ",\"sub_supervisors\":",
@@ -1353,55 +1111,68 @@ function acr_observer__targetStillTrackedP(st, target) {
   );
 }
 
-/** Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0). */
+/**
+ * Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+ * target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+ * a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+ */
 // local
 /** @param {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} mon @param {AcrObserver__ObsTargetPid} target @param {bigint} myNode @caps !actors @returns {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} */
 function acr_observer__ensureMonitored(mon, target, myNode) {
   if (mon.has(target)) {
-    return mon;
+    if ((mon.get(target) < 0n)) {
+      return mapPut(mon, target, 0n);
+    } else {
+      return mon;
+    }
   } else if (al_truthy(acr_observer__isRemotePidP(target, myNode))) {
     const mref = monitor(target);
     return mapPut(mon, target, (numberp(mref) ? al_wrap((mref + 0n)) : 0n));
   } else {
-    sup.link(target);
+    monitor(target);
     return mapPut(mon, target, 0n);
   }
 }
 
-/** Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote). */
+/**
+ * Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+ * it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+ */
 // local
 /** @param {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} mon @param {AcrObserver__ObsTargetPid} target @caps !actors @returns {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} */
 function acr_observer__unwatchTarget(mon, target) {
   if ((!mon.has(target))) {
     return mon;
+  } else if ((mon.get(target) <= 0n)) {
+    return mapPut(mon, target, -1n);
   } else {
-    const mref = mon.get(target);
-    if ((mref > 0n)) {
-      acr_observer____acr_rt_demonitor(mref);
-    } else {
-      sup.unlink(target);
-    }
+    acr_observer____acr_rt_demonitor(mon.get(target));
     return mapDel(mon, target);
   }
 }
 
-/** Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices. */
+/** Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself). */
 // local
 /** @param {readonly AcrObserver__ObsTargetPid[]} ks @param {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} mon @caps !actors @returns {boolean} */
 function acr_observer__unwatchAllLoop(ks, mon) {
   if ((ks === null)) {
     return true;
   } else {
-    const k = head(ks);
-    if (mon.has(k)) {
-      const mref = mon.get(k);
-      if ((mref > 0n)) {
-        acr_observer____acr_rt_demonitor(mref);
-      } else {
-        sup.unlink(k);
-      }
+    if ((mon.has(head(ks)) && (mon.get(head(ks)) > 0n))) {
+      acr_observer____acr_rt_demonitor(mon.get(head(ks)));
     }
     return acr_observer__unwatchAllLoop(tail(ks), mon);
+  }
+}
+
+/** Count active watches (ref >= 0), excluding retained released local monitors (ref -1). */
+// local
+/** @param {readonly AcrObserver__ObsTargetPid[]} ks @param {ReadonlyMap<AcrObserver__ObsTargetPid, bigint>} mon @param {bigint} acc @returns {bigint} */
+function acr_observer__activeWatchCount(ks, mon, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return acr_observer__activeWatchCount(tail(ks), mon, ((mon.get(head(ks)) >= 0n) ? al_wrap((acc + 1n)) : acc));
   }
 }
 
@@ -1413,7 +1184,7 @@ function acr_observer__handleDownNotice(st, deadPid, reason) {
   const rstr = acr_observer__reasonToStr(reason);
   const isCrash = (al_bool((!(al_eq(reason, sym("normal"))))) && al_bool((!(al_eq(reason, sym("shutdown"))))));
   const mon0 = acr_observer__obsstateMonitored(st);
-  const mon1 = (mon0.has(deadPid) ? acr_observer__unwatchTarget(mon0, deadPid) : mon0);
+  const mon1 = (mon0.has(deadPid) ? mapDel(mon0, deadPid) : mon0);
   const subs0 = acr_observer__obsstateWsSubs(st);
   const subKey = acr_observer__asWsSubKey(deadPid);
   const subs1 = (subs0.has(subKey) ? mapDel(subs0, subKey) : subs0);
@@ -1884,7 +1655,7 @@ function acr_observer__handleKillById(st, replyTo, ref, id, origin) {
   if ((!al_truthy(acr_observer__obsoptsAllowKill(acr_observer__obsstateOpts(st))))) {
     acr_observer__trySendReply(replyTo, AcrObserver__ObsKillReply(ref, 403n, "{\"ok\":false,\"error\":\"kill_disabled\"}"));
     return st;
-  } else if ((!(al_truthy(acr_observer__allowedOriginP(origin, acr_observer__obsstateHttpPort(st)))))) {
+  } else if ((!(al_truthy(allowedOriginP(origin, acr_observer__obsstateHttpPort(st)))))) {
     acr_observer__trySendReply(replyTo, AcrObserver__ObsKillReply(ref, 403n, "{\"ok\":false,\"error\":\"forbidden_origin\"}"));
     return st;
   } else if ((!acr_observer__obsstateProcs(st).has(id))) {
@@ -1917,7 +1688,7 @@ function acr_observer__handleKillById(st, replyTo, ref, id, origin) {
       acr_observer__trySendReply(replyTo, AcrObserver__ObsKillReply(
         ref,
         200n,
-        ("{\"ok\":true,\"killed_id\":" + al_str(id) + ",\"name\":" + acr_observer__jsonStr(acr_observer__obsprocessName(p)) + "}")
+        ("{\"ok\":true,\"killed_id\":" + al_str(id) + ",\"name\":" + jsonStr(acr_observer__obsprocessName(p)) + "}")
       ));
       return nextSt;
     }
@@ -2045,7 +1816,7 @@ function acr_observer__obsEngineLoop(st) {
         acr_observer__obsstateDeadQLen(st),
         acr_observer__obsstateSupDeadCount(st),
         acr_observer__obsstateSupDeadQLen(st),
-        al_len(acr_observer__obsstateMonitored(st))
+        acr_observer__activeWatchCount(mapKeys(acr_observer__obsstateMonitored(st)), acr_observer__obsstateMonitored(st), 0n)
       )
     ));
     return acr_observer__obsEngineLoop(st);
@@ -2182,6 +1953,25 @@ function acr_observer__obsEngineLoop(st) {
     );
     return acr_observer__obsEngineLoop(acr_observer__obsstateWithMonitored(st1, mon1));
   }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsPushHttpPort")) {
+    const port = __xar_msg.port;
+    return acr_observer__obsEngineLoop(acr_observer__obsstateWithHttpPort(st, port));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsGetEngine")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    acr_observer__trySendReply(replyTo, AcrObserver__ObsEngineReply(ref, self()));
+    return acr_observer__obsEngineLoop(st);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsRouterStop")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    acr_observer__trySendReply(replyTo, AcrObserver__ObsAck(ref, null));
+    return acr_observer__obsEngineLoop(st);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsEngineUp")) {
+    return acr_observer__obsEngineLoop(st);
+  }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsShutdown")) {
     const replyTo = __xar_msg.replyTo;
     const ref = __xar_msg.ref;
@@ -2193,14 +1983,17 @@ function acr_observer__obsEngineLoop(st) {
   return null;
 }
 
-/** Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready. */
+/**
+ * Supervised entry point for the observer engine actor; traps its supervisor's exit signals and announces
+ * itself to the router on every (re)start, so only the router ever sees restart handshakes.
+ */
 // local
-/** @param {Pid<AcrObserver__ObsReadyMsg>} starter @param {bigint} startNs @param {AcrObserver__ObsOpts} opts @caps (!io !actors !try) @returns {string} */
-function acr_observer__obsEngineEntry(starter, startNs, opts) {
+/** @param {Pid<AcrObserver__ObsCmd>} router @param {bigint} startNs @param {AcrObserver__ObsOpts} opts @caps (!io !actors !try) @returns {string} */
+function acr_observer__obsEngineEntry(router, startNs, opts) {
   const _trap = sup.trapExit(true);
   const parts = acr_observer__parsePidParts(acr_observer__asTargetPid(self()));
   const myNode = ((head(parts) >= 0n) ? head(parts) : 0n);
-  send(starter, AcrObserver__ObsEngineReady(self()));
+  send(router, AcrObserver__ObsEngineUp(self()));
   return acr_observer__obsEngineLoop(acr_observer__makeObsstate(
     startNs,
     opts,
@@ -2228,6 +2021,156 @@ function acr_observer__obsEngineEntry(starter, startNs, opts) {
     0n,
     new Map()
   ));
+}
+
+/**
+ * Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
+ * engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
+ */
+// local
+/** @template M @param {Pid<AcrObserver__ObsCmd>} engine @param {M} msg @caps !actors @returns {boolean} */
+function acr_observer__routerForward(engine, msg) {
+  const erased = ((0n === 1n) ? sym("msg") : msg);
+  if (pairp(erased)) {
+    return null;
+  } else {
+    send(engine, erased);
+    return true;
+  }
+}
+
+/** Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router. */
+// local
+/** @param {Pid<sup.Supctl>} engSup @param {Pid<AcrObserver__ObsReply>} replyTo @param {bigint} ref @caps (!io !actors !try) @returns {string} */
+function acr_observer__routerStop(engSup, replyTo, ref) {
+  send(engSup, cons(sym("stop"), cons(self(), null)));
+  const ok = (() => {
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, engSup)) {
+          return true;
+        }
+      }
+      return null;
+    }
+  })();
+  acr_observer__trySendReply(replyTo, AcrObserver__ObsAck(ref, ok));
+  return sym("stopped");
+}
+
+/** Adopt a newly (re)started engine: monitor it, replay the bound HTTP port, and resume forwarding. */
+// local
+/** @param {Pid<sup.Supctl>} engSup @param {bigint} port @param {Pid<AcrObserver__ObsCmd>} engine @caps (!io !actors !try) @returns {string} */
+function acr_observer__routerAdopt(engSup, port, engine) {
+  monitor(engine);
+  if ((port > 0n)) {
+    acr_observer__trySendEngine(engine, AcrObserver__ObsPushHttpPort(port));
+  }
+  return acr_observer__routerLoop(engSup, port, engine);
+}
+
+/**
+ * No live engine (startup or restart in progress): answer stop, adopt the next engine, and drop notices,
+ * leaving every client command queued so it reaches the restarted engine instead of a dead pid.
+ */
+// local
+/** @param {Pid<sup.Supctl>} engSup @param {bigint} port @caps (!io !actors !try) @returns {string} */
+function acr_observer__routerWait(engSup, port) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsEngineUp")) {
+    const p = __xar_msg.engine;
+    return acr_observer__routerAdopt(engSup, port, p);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsRouterStop")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    return acr_observer__routerStop(engSup, replyTo, ref);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("sup-max-restarts")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
+    return sym("engine-gone");
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    return acr_observer__routerWait(engSup, port);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("sup-ready")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    return acr_observer__routerWait(engSup, port);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("child-done")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    return acr_observer__routerWait(engSup, port);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("child-restarted")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (isPair(tail(tail(tail(tail(__xar_msg))))) && true && (tail(tail(tail(tail(tail(__xar_msg))))) === null))))))) {
+    return acr_observer__routerWait(engSup, port);
+  }
+  return null;
+}
+
+/**
+ * Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
+ * engine dies, and forward every other command (replies flow straight from the engine to the caller).
+ */
+// local
+/** @param {Pid<sup.Supctl>} engSup @param {bigint} port @param {Pid<AcrObserver__ObsCmd>} engine @caps (!io !actors !try) @returns {string} */
+function acr_observer__routerLoop(engSup, port, engine) {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsEngineUp")) {
+    const p = __xar_msg.engine;
+    return acr_observer__routerAdopt(engSup, port, p);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsRouterStop")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    return acr_observer__routerStop(engSup, replyTo, ref);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsGetEngine")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    acr_observer__trySendReply(replyTo, AcrObserver__ObsEngineReply(ref, engine));
+    return acr_observer__routerLoop(engSup, port, engine);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrObserver__ObsSetHttpPort")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref = __xar_msg.ref;
+    const p = __xar_msg.port;
+    acr_observer__trySendEngine(engine, AcrObserver__ObsSetHttpPort(replyTo, ref, p));
+    return acr_observer__routerLoop(engSup, p, engine);
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+    const p = head(tail(__xar_msg));
+    if (al_equal(p, engine)) {
+      return acr_observer__routerWait(engSup, port);
+    }
+  }
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("sup-max-restarts")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
+    return sym("engine-gone");
+  }
+  const msg = __xar_msg;
+  acr_observer__routerForward(engine, msg);
+  return acr_observer__routerLoop(engSup, port, engine);
+}
+
+/**
+ * Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
+ * announcement reach only the router and never the mailbox of the actor that started the observer.
+ */
+// local
+/** @param {bigint} startNs @param {AcrObserver__ObsOpts} opts @caps (!io !actors !try) @returns {string} */
+function acr_observer__obsRouterEntry(startNs, opts) {
+  const me = self();
+  const specs = [
+    sup.acrChildSpec(
+      sym("obs-engine"),
+      (() => {
+        return acr_observer__obsEngineEntry(me, startNs, opts);
+      })
+    )
+  ];
+  const engSup = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 5n, 60n);
+  return acr_observer__routerWait(engSup, 0n);
 }
 
 /** Generate a fresh positive 61-bit fixnum correlation reference for an engine RPC. */
@@ -2318,6 +2261,13 @@ function acr_observer__awaitObsReplyOpt(ref, timeoutMs) {
         return AcrObserver__ObsKillReply(r, st, j);
       }
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsEngineReply")) {
+      const r = __xar_m.ref;
+      const e = __xar_m.engine;
+      if ((r === ref)) {
+        return AcrObserver__ObsEngineReply(r, e);
+      }
+    }
     return null;
   }
 }
@@ -2374,7 +2324,7 @@ function acr_observer__obsDashboardTable(bodyId, ...labels) {
 function acr_observer__renderDashboardHtml(opts, wsPort, killToken) {
   const safeNode = acr_observer__obsHtmlEscape(acr_observer__obsoptsNodeName(opts));
   const killFlag = (al_truthy(acr_observer__obsoptsAllowKill(opts)) ? "true" : "false");
-  const jsToken = acr_observer__jsonStr((al_truthy(acr_observer__obsoptsAllowKill(opts)) ? killToken : ""));
+  const jsToken = jsonStr((al_truthy(acr_observer__obsoptsAllowKill(opts)) ? killToken : ""));
   return bytesConcat(
     [
       "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
@@ -2529,6 +2479,21 @@ function acr_observer__reqHeader(req0, hname) {
   }
 }
 
+/** Report whether request map req0 carries header hname at all, so an empty value is told apart from absence. */
+// local
+/** @template V @param {ReadonlyMap<string, V>} req0 @param {string} hname @returns {boolean} */
+function acr_observer__reqHasHeader(req0, hname) {
+  const req = ((0n === 1n) ? sym("req") : req0);
+  return (
+    req.has(sym(":headers"))
+      ? (() => {
+        const hdrs = req.get(sym(":headers"));
+        return (mapp(hdrs) && al_bool(hdrs.has(hname)));
+      })()
+      : null
+  );
+}
+
 /** Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable. */
 // local
 /** @template W @param {Pid<AcrObserver__ObsCmd>} engine @param {bigint} ref @param {AcrObserver__ObsCmd} cmd @caps (!actors !try) @returns {ReadonlyMap<string, W>} */
@@ -2547,21 +2512,20 @@ function acr_observer__httpJsonRpcResp(engine, ref, cmd) {
 function acr_observer__handleHttpKill(engine, opts, killToken, query, origin, reqTok) {
   if ((!al_truthy(acr_observer__obsoptsAllowKill(opts)))) {
     return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"kill_disabled\"}");
-  } else if ((!al_truthy(acr_observer__originLoopbackSyntaxP(origin)))) {
+  } else if ((!al_truthy(originLoopbackSyntaxP(origin)))) {
     return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"forbidden_origin\"}");
-  } else if ((!(al_truthy(acr_observer__constTimeEqP(reqTok, killToken))))) {
+  } else if ((!(al_truthy(constTimeEqP(reqTok, killToken))))) {
     return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"invalid_token\"}");
   } else {
-    const __xar_m = acr_observer__parseUniqueQueryParam(query, "pid");
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__QpMissing")) {
+    const __xar_m = parseUniqueQueryParam(query, "pid");
+    if (false) {
       return acr_observer__httpJsonResp(400n, "{\"ok\":false,\"error\":\"missing_pid\"}");
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__QpDuplicate")) {
+    if (false) {
       return acr_observer__httpJsonResp(400n, "{\"ok\":false,\"error\":\"duplicate_pid\"}");
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__QpFound")) {
-      const rawId = __xar_m.val;
-      const id = acr_observer__parsePosI64(rawId);
+    if (false) {
+      const id = parsePosI64(rawId);
       if ((id <= 0n)) {
         return acr_observer__httpJsonResp(400n, "{\"ok\":false,\"error\":\"invalid_pid\"}");
       } else {
@@ -2598,7 +2562,9 @@ function acr_observer__obsHttpDispatch(engine, opts, killToken, htmlBody, req) {
   const method = acr_observer__reqStr(req, sym(":method"));
   const path = acr_observer__reqStr(req, sym(":path"));
   const query = acr_observer__reqStr(req, sym(":query"));
-  if ((al_equal(method, "GET") && al_equal(path, "/"))) {
+  if ((!(al_truthy(hostHeaderOkP(acr_observer__reqHasHeader(req, "host"), acr_observer__reqHeader(req, "host")))))) {
+    return acr_observer__httpJsonResp(403n, "{\"ok\":false,\"error\":\"forbidden_host\"}");
+  } else if ((al_equal(method, "GET") && al_equal(path, "/"))) {
     return acr_observer__httpHtmlResp(200n, htmlBody);
   } else if ((al_equal(method, "GET") && al_equal(path, "/api/summary"))) {
     const ref = acr_observer__nextRpcRef();
@@ -2734,20 +2700,24 @@ function acr_observer__queryEngineHttpPort(engine) {
 }
 
 /**
- * Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+ * Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
+ * so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
  * A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
  */
 // local
 /** @param {Pid<AcrObserver__ObsCmd>} engine @param {ws.Wsconn} conn @caps (!io !fs-ro !actors !try) @returns {string} */
 function acr_observer__obsWsDispatch(engine, conn) {
   const path = ws.wsconnPath(conn);
-  const origin = al_map_get_or(ws.wsconnHeaders(conn), "origin", "");
+  const hdrs = ws.wsconnHeaders(conn);
+  const origin = al_map_get_or(hdrs, "origin", "");
   const httpPort = acr_observer__queryEngineHttpPort(engine);
   if ((httpPort < 0n)) {
     ws.acrWsClose(conn, 1011n, "engine unavailable");
     return sym("unavailable");
-  } else if (((!(al_equal(path, "/ws"))) || (!(al_truthy(acr_observer__allowedOriginP(origin, httpPort)))))) {
-    ws.acrWsClose(conn, 1008n, "forbidden origin or path");
+  } else if (((!(al_equal(path, "/ws"))) ||
+    (!(al_truthy(hostHeaderOkP(al_bool(hdrs.has("host")), al_map_get_or(hdrs, "host", ""))))) ||
+    (!(al_truthy(allowedOriginP(origin, httpPort)))))) {
+    ws.acrWsClose(conn, 1008n, "forbidden host, origin or path");
     return sym("forbidden");
   } else {
     const pusher = spawn(
@@ -2807,13 +2777,54 @@ function acr_observer__observerKillToken(o) {
   return null;
 }
 
-/** Return the typed actor handle of the observer engine. */
-/** @param {AcrObserver__Observer} o @returns {Pid<AcrObserver__ObsCmd>} */
+/**
+ * Return the typed handle of the live (possibly restarted) engine as reported by the router, or the
+ * stable router handle itself when no engine answers within 2 s (both reach the current engine).
+ */
+/** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {Pid<AcrObserver__ObsCmd>} */
 function acr_observer__observerPid(o) {
-  return acr_observer__observerEngine(o);
+  const router = acr_observer__observerRouter(o);
+  const ref = acr_observer__nextRpcRef();
+  send(router, AcrObserver__ObsGetEngine(self(), ref));
+  const rep = acr_observer__awaitObsReplyOpt(ref, 2000n);
+  if ((rep === null)) {
+    return router;
+  } else {
+    const __xar_m = rep;
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsEngineReply")) {
+      const e = __xar_m.engine;
+      return e;
+    }
+    return router;
+  }
 }
 
-/** Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t. */
+/** Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms. */
+// local
+/** @param {Pid<AcrObserver__ObsCmd>} router @caps (!io !actors !try) @returns {boolean} */
+function acr_observer__stopRouter(router) {
+  const ref = acr_observer__nextRpcRef();
+  if ((!(al_truthy(acr_observer__trySendEngine(router, AcrObserver__ObsRouterStop(self(), ref)))))) {
+    return null;
+  } else {
+    const rep = acr_observer__awaitObsReplyOpt(ref, 6000n);
+    if ((rep === null)) {
+      return null;
+    } else {
+      const __xar_m = rep;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsAck")) {
+        const ok = __xar_m.ok;
+        return ok;
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+ * The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
+ */
 /** @param {bigint} port @param {AcrObserver__ObsOpts} opts @param {string} killToken @caps (!io !fs-ro !actors !try) @returns {(AcrObserver__Observer | null)} */
 function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
   if (((port < 0n) || (port > 65535n))) {
@@ -2824,53 +2835,25 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
     const activeToken = (al_truthy(acr_observer__obsoptsAllowKill(opts)) ? killToken : "");
     const startNs = sysTimeNs();
     const me = self();
-    const specs = [
-      sup.acrChildSpec(
-        sym("obs-engine"),
-        (() => {
-          return acr_observer__obsEngineEntry(me, startNs, opts);
-        })
-      )
-    ];
-    const engSup = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 5n, 60n);
-    const eng = (() => {
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrObserver__ObsEngineReady")) {
-          const p = __xar_m.engine;
-          return p;
-        }
-        return null;
-      }
-    })();
+    const router = spawn(
+      (() => {
+        return acr_observer__obsRouterEntry(startNs, opts);
+      }),
+      null
+    );
+    const eref = acr_observer__nextRpcRef();
+    const _ask = acr_observer__trySendEngine(router, AcrObserver__ObsGetEngine(me, eref));
+    const eng = acr_observer__awaitObsReplyOpt(eref, 5000n);
     if ((eng === null)) {
-      send(engSup, cons(sym("stop"), cons(me, null)));
+      acr_observer__stopRouter(router);
       return null;
     } else {
-      const _supReady = (() => {
-        const __xar_msg = recvTimeout(2000n); // recv-match
-        if (__xar_msg === null) {
-          return sym("ok");
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-ready")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-            const p = head(tail(__xar_m));
-            if (al_equal(p, engSup)) {
-              return sym("ok");
-            }
-          }
-          return null;
-        }
-      })();
       const wsSrv = (
         al_truthy(acr_observer__obsoptsWsEnabled(opts))
           ? ws.acrWsServeOpts(
             0n,
             ((conn) => {
-              return acr_observer__obsWsDispatch(eng, conn);
+              return acr_observer__obsWsDispatch(router, conn);
             }),
             ws.acrWsDefaultOpts()
           )
@@ -2881,7 +2864,7 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
       const httpSrv = http.acrHttpStart(
         port,
         ((req) => {
-          return acr_observer__obsHttpDispatch(eng, opts, activeToken, htmlBody, req);
+          return acr_observer__obsHttpDispatch(router, opts, activeToken, htmlBody, req);
         }),
         new Map([[sym(":read-timeout-ms"), acr_observer__obsoptsReadTimeoutMs(opts)]])
       );
@@ -2892,29 +2875,16 @@ function acr_observer__observerStartOptsWithToken(port, opts, killToken) {
         } else {
           ws.acrWsStop(wsSrv);
         }
-        acr_observer__trySendEngine(eng, AcrObserver__ObsShutdown(me, sref));
+        acr_observer__trySendEngine(router, AcrObserver__ObsShutdown(me, sref));
         acr_observer__awaitObsReplyOpt(sref, 1500n);
-        send(engSup, cons(sym("stop"), cons(me, null)));
-        {
-          const __xar_msg = recvTimeout(5000n); // recv-match
-          if (__xar_msg === null) {
-            sym("timeout");
-          } else {
-            const __xar_m = __xar_msg[1];
-            if (((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null))) &&
-              ((p) => al_equal(p, engSup))(head(tail(__xar_m))))) {
-              const p = head(tail(__xar_m));
-              sym("ok");
-            }
-          }
-        }
+        acr_observer__stopRouter(router);
         return null;
       } else {
         const boundPort = http.acrHttpPort(httpSrv);
         const pref = acr_observer__nextRpcRef();
-        send(eng, AcrObserver__ObsSetHttpPort(me, pref, boundPort));
+        send(router, AcrObserver__ObsSetHttpPort(me, pref, boundPort));
         acr_observer__awaitObsReplyOpt(pref, 2000n);
-        return acr_observer__makeObserver(eng, engSup, boundPort, wport, httpSrv, wsSrv, opts, activeToken);
+        return acr_observer__makeObserver(router, boundPort, wport, httpSrv, wsSrv, opts, activeToken);
       }
     }
   }
@@ -2937,12 +2907,12 @@ function acr_observer__observerStart(port) {
   return acr_observer__observerStartOpts(port, acr_observer__observerDefaultOpts());
 }
 
-/** Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor. */
+/** Cleanly stop the observer HTTP server, WebSocket server, engine actor, engine supervisor, and router. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors !try) @returns {boolean} */
 function acr_observer__observerStop(o) {
   const me = self();
   const wsSrv = acr_observer__observerWsSrv(o);
-  const engSup = acr_observer__observerEngineSup(o);
+  const router = acr_observer__observerRouter(o);
   const hs = ((0n === 1n) ? sym("hs") : acr_observer__observerHttpSrv(o));
   const sref = acr_observer__nextRpcRef();
   http.acrHttpStop(hs);
@@ -2951,22 +2921,9 @@ function acr_observer__observerStop(o) {
   } else {
     ws.acrWsStop(wsSrv);
   }
-  acr_observer__trySendEngine(acr_observer__observerEngine(o), AcrObserver__ObsShutdown(me, sref));
+  acr_observer__trySendEngine(router, AcrObserver__ObsShutdown(me, sref));
   acr_observer__awaitObsReplyOpt(sref, 1500n);
-  send(engSup, cons(sym("stop"), cons(me, null)));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return null;
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((isPair(__xar_m) && (head(__xar_m) === sym("sup-stopped")) && (isPair(tail(__xar_m)) && true && (tail(tail(__xar_m)) === null)))) {
-      const p = head(tail(__xar_m));
-      if (al_equal(p, engSup)) {
-        return true;
-      }
-    }
-    return null;
-  }
+  return acr_observer__stopRouter(router);
 }
 
 /** Send a typed observer request and extract its reply payload, with a per-call fallback. */
@@ -2991,49 +2948,49 @@ function acr_observer__obsCall(engine, command, args, reply, fallback) {
  */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @param {string} name @param {string} role @param {readonly string[]} tags @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRegister(o, target, name, role, tags) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsreg, acr_observer__asTargetPid(target)(name, role, tags), acr_observer__obsidreply, 0n);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsreg, acr_observer__asTargetPid(target)(name, role, tags), acr_observer__obsidreply, 0n);
 }
 
 /** Remove actor target from the observer registry and log an unregister event. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerUnregister(o, target) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsunreg, acr_observer__asTargetPid(target)(), acr_observer__obsack, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsunreg, acr_observer__asTargetPid(target)(), acr_observer__obsack, null);
 }
 
 /** Record message count delta and optional latency sample (microseconds) for target actor. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @param {bigint} msgDelta @param {bigint} latencyUs @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerRecordMetric(o, target, msgDelta, latencyUs) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsmetric, acr_observer__asTargetPid(target)(msgDelta, latencyUs), acr_observer__obsack, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsmetric, acr_observer__asTargetPid(target)(msgDelta, latencyUs), acr_observer__obsack, null);
 }
 
 /** Append a custom trace or latency event to the bounded ring buffer, returning its sequence number. */
 /** @param {AcrObserver__Observer} o @param {string} kind @param {bigint} pidId @param {string} name @param {string} detail @param {bigint} latencyUs @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRecordEvent(o, kind, pidId, name, detail, latencyUs) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsrecordevent, kind(pidId, name, detail, latencyUs), acr_observer__obsidreply, 0n);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsrecordevent, kind(pidId, name, detail, latencyUs), acr_observer__obsidreply, 0n);
 }
 
 /** Return all currently tracked process records ordered by registration ID. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsProcess[]} */
 function acr_observer__observerProcesses(o) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetprocesses, null, acr_observer__obsprocessesreply, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgetprocesses, null, acr_observer__obsprocessesreply, null);
 }
 
 /** Return the tracked ObsProcess record for target actor, or nil if not registered. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} target @caps (!io !actors) @returns {(AcrObserver__ObsProcess | null)} */
 function acr_observer__observerProcessInfo(o, target) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetprocessinfo, acr_observer__asTargetPid(target)(), acr_observer__obsprocinforeply, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgetprocessinfo, acr_observer__asTargetPid(target)(), acr_observer__obsprocinforeply, null);
 }
 
 /** Return aggregate live/dead/crash/throughput/ring-buffer summary metrics. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {AcrObserver__ObsSummary} */
 function acr_observer__observerSummary(o) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetsummary, null, acr_observer__obssummaryreply, acr_observer__makeObssummary(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n));
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgetsummary, null, acr_observer__obssummaryreply, acr_observer__makeObssummary(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n));
 }
 
 /** Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {AcrObserver__ObsInternals} */
 function acr_observer__observerInternals(o) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetinternals, null, acr_observer__obsinternalsreply, acr_observer__makeObsinternals(0n, 0n, 0n, 0n));
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgetinternals, null, acr_observer__obsinternalsreply, acr_observer__makeObsinternals(0n, 0n, 0n, 0n));
 }
 
 /**
@@ -3042,30 +2999,30 @@ function acr_observer__observerInternals(o) {
  */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} supPid @param {string} name @param {string} strategy @param {bigint} parentId @param {readonly bigint[]} children @param {bigint} restarts @param {string} health @caps (!io !actors) @returns {bigint} */
 function acr_observer__observerRegisterSupervisor(o, supPid, name, strategy, parentId, children, restarts, health) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsregsup, acr_observer__asTargetPid(supPid)(name, strategy, parentId, children, restarts, health), acr_observer__obsidreply, 0n);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsregsup, acr_observer__asTargetPid(supPid)(name, strategy, parentId, children, restarts, health), acr_observer__obsidreply, 0n);
 }
 
 /** Remove supervisor node sup-pid from the observer topology registry. */
 /** @template M @param {AcrObserver__Observer} o @param {Pid<M>} supPid @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerUnregisterSupervisor(o, supPid) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsunregsup, acr_observer__asTargetPid(supPid)(), acr_observer__obsack, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsunregsup, acr_observer__asTargetPid(supPid)(), acr_observer__obsack, null);
 }
 
 /** Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer. */
 /** @param {AcrObserver__Observer} o @param {bigint} supId @param {string} detail @caps (!io !actors) @returns {boolean} */
 function acr_observer__observerRecordRestart(o, supId, detail) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsrecordrestart, supId(detail), acr_observer__obsack, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsrecordrestart, supId(detail), acr_observer__obsack, null);
 }
 
 /** Return all registered supervisor nodes ordered by supervisor ID. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsSupNode[]} */
 function acr_observer__observerTree(o) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgettree, null, acr_observer__obstreereply, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgettree, null, acr_observer__obstreereply, null);
 }
 
 /** Return the latest retained events from the bounded ring buffer in chronological order. */
 /** @param {AcrObserver__Observer} o @caps (!io !actors) @returns {readonly AcrObserver__ObsEvent[]} */
 function acr_observer__observerEvents(o) {
-  return acr_observer__obsCall(acr_observer__observerEngine(o), acr_observer__obsgetevents, null, acr_observer__obseventsreply, null);
+  return acr_observer__obsCall(acr_observer__observerRouter(o), acr_observer__obsgetevents, null, acr_observer__obseventsreply, null);
 }
 

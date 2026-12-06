@@ -1764,7 +1764,9 @@ func xaAirVKnownSysP(sname any) any {
 		alEqual(sname, "prlimit64") ||
 		alEqual(sname, "seccomp") ||
 		alEqual(sname, "close_range") ||
-		alEqual(sname, "fchmod"))
+		alEqual(sname, "fchmod") ||
+		alEqual(sname, "io_uring_setup") ||
+		alEqual(sname, "io_uring_enter"))
 }
 
 // Checks whether an operand refers to static imm-data or an immutable SSA value.

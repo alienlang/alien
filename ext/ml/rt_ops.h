@@ -5666,6 +5666,23 @@ static inline void rt_qgemm_vnni_pack_w16(const int8_t *w_base, int64_t k, int64
 
 /* Vectorized 16-wide double-precision epilogue for Broadcast-A x Packed-W VNNI accumulators.
  * Bit-identical to scalar (float)((double)(raw - 128*asum) * (double)as * (double)sw[c]). */
+/* AVX-512F-only upper-256 extract/insert (vextracti64x4 / vinserti64x4). This block is guarded by
+ * __AVX512VNNI__ + __AVX512BW__ + __AVX512F__ only, so the AVX-512DQ forms (_mm512_extracti32x8_epi32,
+ * _mm512_insertf32x8, _mm512_extractf32x8_ps) break every AVX-512F+BW+VNNI build without DQ. These move the
+ * same bits, so every result is bit-identical. */
+static inline __m256i rt_qgemm_hi256_epi32(__m512i v) {
+    return _mm512_extracti64x4_epi64(v, 1);
+}
+
+static inline __m256 rt_qgemm_hi256_ps(__m512 v) {
+    return _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(v), 1));
+}
+
+static inline __m512 rt_qgemm_set256x2_ps(__m256 lo, __m256 hi) {
+    return _mm512_castsi512_ps(_mm512_inserti64x4(_mm512_castsi256_si512(_mm256_castps_si256(lo)),
+                                                  _mm256_castps_si256(hi), 1));
+}
+
 static inline void rt_qgemm_vnni_store16_full(float *dst, __m512i acc, int32_t corr,
                                               double as, __m512d sw_lo, __m512d sw_hi,
                                               uint8_t is_zero) {
@@ -5676,10 +5693,10 @@ static inline void rt_qgemm_vnni_store16_full(float *dst, __m512i acc, int32_t c
     __m512i dot = _mm512_sub_epi32(acc, _mm512_set1_epi32(corr));
     __m512d vas = _mm512_set1_pd(as);
     __m512d d0 = _mm512_cvtepi32_pd(_mm512_castsi512_si256(dot));
-    __m512d d1 = _mm512_cvtepi32_pd(_mm512_extracti32x8_epi32(dot, 1));
+    __m512d d1 = _mm512_cvtepi32_pd(rt_qgemm_hi256_epi32(dot));
     __m256 f0 = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(d0, vas), sw_lo));
     __m256 f1 = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(d1, vas), sw_hi));
-    _mm512_storeu_ps(dst, _mm512_insertf32x8(_mm512_castps256_ps512(f0), f1, 1));
+    _mm512_storeu_ps(dst, rt_qgemm_set256x2_ps(f0, f1));
 }
 
 static inline void rt_qgemm_vnni_store16_mask(float *dst, __m512i acc, int32_t corr,
@@ -5692,10 +5709,10 @@ static inline void rt_qgemm_vnni_store16_mask(float *dst, __m512i acc, int32_t c
     __m512i dot = _mm512_sub_epi32(acc, _mm512_set1_epi32(corr));
     __m512d vas = _mm512_set1_pd(as);
     __m512d d0 = _mm512_cvtepi32_pd(_mm512_castsi512_si256(dot));
-    __m512d d1 = _mm512_cvtepi32_pd(_mm512_extracti32x8_epi32(dot, 1));
+    __m512d d1 = _mm512_cvtepi32_pd(rt_qgemm_hi256_epi32(dot));
     __m256 f0 = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(d0, vas), sw_lo));
     __m256 f1 = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(d1, vas), sw_hi));
-    _mm512_mask_storeu_ps(dst, smask, _mm512_insertf32x8(_mm512_castps256_ps512(f0), f1, 1));
+    _mm512_mask_storeu_ps(dst, smask, rt_qgemm_set256x2_ps(f0, f1));
 }
 
 /* Fast single-column (N == 1) AVX-512 VNNI kernel for M rows [m0, m1) and K <= 16384.
@@ -5938,7 +5955,7 @@ static inline void rt_qgemm_vnni_panel_smallk_avx512(const RtQgemmTask *t,
         __mmask16 smask = (nc == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)nc) - 1u);
         __m512 sw_f = (nc == 16) ? _mm512_loadu_ps(t->sw + col) : _mm512_maskz_loadu_ps(smask, t->sw + col);
         const __m512d sw0_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(sw_f));
-        const __m512d sw0_hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(sw_f, 1));
+        const __m512d sw0_hi = _mm512_cvtps_pd(rt_qgemm_hi256_ps(sw_f));
         int64_t r = m0;
         for (; r + 8 <= m1; r += 8) {
             __m512i c0[8];
@@ -6033,7 +6050,7 @@ static inline void rt_qgemm_vnni_panel_kblocked_avx512(const RtQgemmTask *t,
         __mmask16 smask = (nc == 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << (unsigned)nc) - 1u);
         __m512 sw_f = (nc == 16) ? _mm512_loadu_ps(t->sw + col) : _mm512_maskz_loadu_ps(smask, t->sw + col);
         const __m512d sw0_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(sw_f));
-        const __m512d sw0_hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(sw_f, 1));
+        const __m512d sw0_hi = _mm512_cvtps_pd(rt_qgemm_hi256_ps(sw_f));
         for (int64_t rb = m0; rb < m1; rb += MB) {
             int64_t bm = (m1 - rb < MB) ? (m1 - rb) : MB;
             for (int64_t k0 = 0; k0 < k; k0 += KC) {

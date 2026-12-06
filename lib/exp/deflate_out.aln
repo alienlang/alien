@@ -1,0 +1,111 @@
+;;; Internal packed DEFLATE output page operations. Decoder limits and ring ownership stay in exp.deflate.
+(module exp.deflate_out
+  (export page-str copy-page-match copy-stored put-literal put-short)
+
+  ;; Adds one literal to the current little-endian word. The first byte of a word replaces any old contents.
+  (def put-literal ((pg !i64-vec) (o i64) (b i64)) -> !i64-vec
+    (let* ((w (fxshr o 2)) (k (fxand o 3))
+           (v (if (fx= k 0) b (fxor (i64-vec-ref pg w) (fxshl b (fxshl k 3))))))
+      (i64-vec-set pg w v)))
+
+  ;; Appends all complete words and the partial final word to one builder, without a list of word strings.
+  (def- append-words ((v i64-vec) (k i64) (i i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= k 0) (strbuf-to-str sb))
+      ((fx< k 4) (strbuf-to-str (strbuf-push-slice! sb (bytes-u32 (i64-vec-ref v i)) 0 k)))
+      (t (append-words v (fx- k 4) (fx+ i 1) (strbuf-push-str! sb (bytes-u32 (i64-vec-ref v i)))))))
+
+  ;; Snapshots only the written part of the current page as an immutable string for the output and history ring.
+  (def page-str ((v i64-vec) (k i64)) -> str
+    (append-words v k 0 (strbuf-new k)))
+
+  ;; Copies raw stored bytes into the current page, writing aligned words whenever they fit.
+  (def copy-stored ((pg !i64-vec) (src str) (d i64) (o i64) (k i64)) -> !i64-vec
+    (cond
+      ((fx<= k 0) pg)
+      ((and (fx>= k 4) (fx= (fxand o 3) 0))
+       (copy-stored (i64-vec-set pg (fxshr o 2) (bytes-u32-at src d)) src (fx+ d 4) (fx+ o 4) (fx- k 4)))
+      (t (copy-stored (put-literal pg o (byte src d)) src (fx+ d 1) (fx+ o 1) (fx- k 1)))))
+
+  ;; Writes one to four packed bytes in at most two lanes, preserving already written bytes in the first lane.
+  (def put-short ((pg !i64-vec) (o i64) (v i64) (k i64)) -> !i64-vec
+    (let* ((j (fxshr o 2)) (off (fxand o 3)) (sh (fxshl off 3))
+           (a (fxshl v sh))
+           (old (if (fx= off 0) 0 (i64-vec-ref pg j)))
+           ((p !i64-vec) (i64-vec-set pg j (fxand (fxor old a) 4294967295))))
+      (if (fx<= (fx+ off k) 4) p (i64-vec-set p (fx+ j 1) (fxshr a 32)))))
+
+  ;; Reads the low k bytes of a non-overlapping short match. In the active page use a second lane only if needed.
+  (defmacro short-value (pg ring pb q k)
+    `(let* ((__j (fxshr ,q 2)) (__off (fxand ,q 3)) (__sh (fxshl __off 3))
+            (__low (if (fx< ,q 0)
+                     (bytes-u32-at (vec-ref ,ring (fxand (fxshr (fx+ ,pb ,q) 12) 7)) (fxand ,q 4095))
+                     (fxor (fxshr (i64-vec-ref ,pg __j) __sh)
+                           (if (fx<= (fx+ __off ,k) 4) 0
+                             (fxshl (i64-vec-ref ,pg (fx+ __j 1)) (fx- 32 __sh)))))))
+       (fxand __low (fx- (fxshl 1 (fxshl ,k 3)) 1))))
+
+  ;; Reads one byte of an already written current-page word, or the corresponding immutable history page.
+  (defmacro hist-byte (pg ring ob q)
+    `(if (fx>= ,q 0)
+       (fxand (fxshr (i64-vec-ref ,pg (fxshr ,q 2)) (fxshl (fxand ,q 3) 3)) 255)
+       (byte (vec-ref ,ring (fxand (fxshr (fx+ ,ob ,q) 12) 7)) (fxand ,q 4095))))
+
+  ;; Copies an overlapping distance-1 run once its source byte is known, including the unaligned edges.
+  (def- copy-run ((pg !i64-vec) (o i64) (k i64) (b i64) (w i64)) -> !i64-vec
+    (cond
+      ((fx<= k 0) pg)
+      ((and (fx>= k 4) (fx= (fxand o 3) 0))
+       (copy-run (i64-vec-set pg (fxshr o 2) w) (fx+ o 4) (fx- k 4) b w))
+      (t (copy-run (put-literal pg o b) (fx+ o 1) (fx- k 1) b w))))
+
+  ;; Rotate a two- or three-byte pattern by one byte after emitting its low byte.
+  (def- rotate-seed ((seed i64) (sh i64)) -> i64
+    (fxor (fxshr seed 8) (fxshl (fxand seed 255) sh)))
+
+  ;; A short-distance overlap repeats a seed already in history. Two-byte seeds keep their phase across
+  ;; four bytes; three-byte seeds rotate by one. The unaligned edges write just the requested bytes.
+  (def- copy-periodic ((pg !i64-vec) (o i64) (k i64) (seed i64) (sh i64)) -> !i64-vec
+    (cond
+      ((fx<= k 0) pg)
+      ((and (fx>= k 4) (fx= (fxand o 3) 0))
+       (let ((w (if (fx= sh 8) (fxor seed (fxshl seed 16)) (fxor seed (fxshl (fxand seed 255) 24)))))
+         (copy-periodic (i64-vec-set pg (fxshr o 2) w) (fx+ o 4) (fx- k 4) (if (fx= sh 8) seed (rotate-seed seed sh)) sh)))
+      (t (copy-periodic (put-literal pg o (fxand seed 255)) (fx+ o 1) (fx- k 1) (rotate-seed seed sh) sh))))
+
+  ;; Source offsets q and o are relative to the active page's absolute base. Copy four bytes when the destination
+  ;; is aligned and the source word does not overlap unwritten output or the end of a retired page.
+  (def- copy-match ((pg !i64-vec) (ring (vec str)) (ob i64) (o i64) (q i64) (k i64) (wide bool)) -> !i64-vec
+    (cond
+      ((fx<= k 0) pg)
+      ((and (fx>= k 8) (fx>= (fx- o q) 8) (fx= (fxand o 3) 0) (or (fx>= q 0) (fx<= (fxand q 4095) 4088)))
+       (let* ((j (fxshr o 2)) (q2 (fx+ q 4))
+              (a (short-value pg ring ob q 4)) (b (short-value pg ring ob q2 4))
+              ((p !i64-vec) (i64-vec-set pg j a)))
+         (copy-match (i64-vec-set p (fx+ j 1) b) ring ob (fx+ o 8) (fx+ q 8) (fx- k 8) wide)))
+      ((and wide (fx>= k 4) (fx= (fxand o 3) 0) (or (fx>= q 0) (fx<= (fxand q 4095) 4092)))
+       (let* ((w (fxshr q 2)) (sh (fxshl (fxand q 3) 3))
+              (v (cond
+                   ((fx< q 0) (bytes-u32-at (vec-ref ring (fxand (fxshr (fx+ ob q) 12) 7)) (fxand q 4095)))
+                   ((fx= sh 0) (i64-vec-ref pg w))
+                   (t (fxand (fxor (fxshr (i64-vec-ref pg w) sh)
+                                    (fxshl (i64-vec-ref pg (fx+ w 1)) (fx- 32 sh))) 4294967295)))))
+         (copy-match (i64-vec-set pg (fxshr o 2) v) ring ob (fx+ o 4) (fx+ q 4) (fx- k 4) wide)))
+      (t (let ((b (hist-byte pg ring ob q)))
+           (copy-match (put-literal pg o b) ring ob (fx+ o 1) (fx+ q 1) (fx- k 1) wide)))))
+
+  ;; Copies a validated match, including overlap where the output of this call becomes its own history.
+  (def copy-page-match ((pg !i64-vec) (ring (vec str)) (pb i64) (out i64) (src i64) (k i64)) -> !i64-vec
+    (let ((o (fx- out pb)) (q (fx- src pb)) (d (fx- out src)))
+      (cond
+        ((fx<= k 0) pg)
+        ((fx= d 1) (let ((b (hist-byte pg ring pb q))) (copy-run pg o k b (fx* b 16843009))))
+        ((fx<= d 3)
+         (let* ((q1 (fx+ q 1)) (q2 (fx+ q 2))
+                (seed (fxor (hist-byte pg ring pb q) (fxshl (hist-byte pg ring pb q1) 8)))
+                (v (if (fx= d 2) seed (fxor seed (fxshl (hist-byte pg ring pb q2) 16)))))
+           (copy-periodic pg o k v (if (fx= d 2) 8 16))))
+        ((and (fx<= k 4) (fx>= d k) (or (fx>= q 0) (fx<= (fxand q 4095) 4092)))
+         (let ((v (short-value pg ring pb q k))) (put-short pg o v k)))
+        (t (copy-match pg ring pb o q k (fx>= d 4))))))
+  )

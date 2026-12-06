@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -334,7 +334,9 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_ffi_memset") or
         al_equal(rtn, "rt_ffi_find_json_special") or
         al_equal(rtn, "rt_ffi_skip_json_ws") or
-        al_equal(rtn, "rt_ffi_copy_at")):
+        al_equal(rtn, "rt_ffi_copy_at") or
+        al_equal(rtn, "rt_ffi_scan_copy_json_str") or
+        al_equal(rtn, "rt_ffi_parse_i64_to")):
         return "fix"
     elif (al_equal(rtn, "rt_ffi_write_i64") or
         al_equal(rtn, "rt_ffi_write_u8") or
@@ -2038,7 +2040,13 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                                     al_equal(rt_name, "rt_ffi_read_u8") or
                                     (
                                         al_equal(rt_name, "rt_ffi_write_u8") or
-                                        (al_equal(rt_name, "rt_ffi_write_i64") or al_equal(rt_name, "rt_ffi_write_f64"))
+                                        (
+                                            al_equal(rt_name, "rt_ffi_write_i64") or
+                                            (
+                                                al_equal(rt_name, "rt_ffi_write_f64") or
+                                                (al_equal(rt_name, "rt_ffi_scan_copy_json_str") or al_equal(rt_name, "rt_ffi_parse_i64_to"))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -2047,6 +2055,70 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                 )
             )
         )
+
+# True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
+# Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
+# expansion; caller-name indirect recursion is already bounded by the 360/200-inst caller growth budget and the
+# 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
+# `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
+# facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, args, attrs, facts, dsts):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        xa_air_opt_h_inline_data_ok_p(args, data_kinds)
+                                                        if (not al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, valtbl)))
+                                                        else None
+                                                    )
+                                                    if (not al_truthy(xa_air_v_has_fact_p(facts, "unique")))
+                                                    else None
+                                                )
+                                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "unique")))
+                                                else None
+                                            )
+                                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "safepoint")))
+                                            else None
+                                        )
+                                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "caps")))
+                                        else None
+                                    )
+                                    if al_truthy((
+                                        lambda ca:
+                                            (al_bool((ca is None)) or al_equal(str(tail(ca)), "ffi"))
+                                    )(xa_air_v_get_attr(attrs, "cap")))
+                                    else None
+                                )
+                                if (not al_truthy(xa_air_v_has_attr_p(attrs, "noinline")))
+                                else None
+                            )
+                            if (not al_truthy(xa_air_v_has_attr_p(attrs, "handler")))
+                            else None
+                        )
+                        if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
+                        else None
+                    )
+                    if (not al_equal(str(xa_air_v_op_arg1(head(args))), callee_name))
+                    else None
+                )
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+        if (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
+        else None
+    )
 
 # True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
 # `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
@@ -2105,7 +2177,7 @@ def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts
 # `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
 # small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
 # existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
-def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
+def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p, callee_name):
     op = xa_air_inst_op(ins)
     opstr = str(op)
     info = xa_air_op_info(op)
@@ -2119,6 +2191,8 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
         dsts = xa_air_inst_dsts(ins)
         if al_equal(opstr, "call.rt"):
             return xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts, dsts)
+        elif (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
+            return xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, args, attrs, facts, dsts)
         elif al_truthy(xa_air_v_any_call_op_p(opstr)):
             return None
         elif al_equal(opstr, "h.refine"):
@@ -2205,24 +2279,65 @@ def xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, allow_refine_p):
             return True
 
 # Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-def xa_air_opt_h_inline_insts_ok_p(insts, i, n, valtbl, data_kinds, allow_refine_p):
+def xa_air_opt_h_inline_insts_ok_p(insts, i, n, valtbl, data_kinds, allow_refine_p, callee_name):
     if (i >= n):
         return True
-    elif (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, allow_refine_p))):
+    elif (not al_truthy(xa_air_opt_h_inline_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, allow_refine_p, callee_name))):
         return None
     else:
-        return xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, allow_refine_p)
+        return xa_air_opt_h_inline_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, allow_refine_p, callee_name)
 
-# Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
-def xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, allow_ctrl_p):
+# Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
+# is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
+# (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
+# `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+def xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, allow_ctrl_p, callee_name):
     if (term is None):
         return None
     else:
         opstr = str(xa_air_term_op(term))
         targs = xa_air_term_args(term)
+        tattrs = xa_air_term_attrs(term)
         return (
             (al_bool(al_num_eq(xa_list_len(targs), nrets)) if al_equal(opstr, "ret") else (True if (al_truthy(allow_ctrl_p) and
-                (al_equal(opstr, "jump") or al_equal(opstr, "br") or al_equal(opstr, "switch"))) else None))
+                (al_equal(opstr, "jump") or al_equal(opstr, "br") or al_equal(opstr, "switch"))) else ((
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            al_bool((not al_truthy(xa_air_v_has_attr_p(tattrs, "caps")))) and
+                                            (
+                                                al_bool((not al_truthy(xa_air_v_has_attr_p(tattrs, "safepoint")))) and
+                                                al_bool((not al_truthy(xa_air_v_has_attr_p(tattrs, "unique"))))
+                                            )
+                                        )
+                                        if al_truthy((
+                                            lambda ca:
+                                                (al_bool((ca is None)) or al_equal(str(tail(ca)), "ffi"))
+                                        )(xa_air_v_get_attr(tattrs, "cap")))
+                                        else None
+                                    )
+                                    if (not al_truthy(xa_air_v_has_attr_p(tattrs, "noinline")))
+                                    else None
+                                )
+                                if (not al_truthy(xa_air_v_has_attr_p(tattrs, "handler")))
+                                else None
+                            )
+                            if (not al_truthy(xa_air_v_has_attr_p(tattrs, "ret-guard")))
+                            else None
+                        )
+                        if (not al_equal(str(xa_air_v_op_arg1(head(targs))), callee_name))
+                        else None
+                    )
+                    if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))
+                    else None
+                )
+                if pairp(targs)
+                else None
+            ) if (al_truthy(allow_ctrl_p) and (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u"))) else None)))
             if al_truthy(xa_air_opt_h_inline_data_ok_p(targs, data_kinds))
             else None
         )
@@ -2308,7 +2423,7 @@ def xa_air_opt_h_inline_acyclic_p(blocks, blkidx):
 # Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 # safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 # into a jump passing all return values to the caller's split continuation block.
-def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, data_kinds, tot_insts, ret_count, max_insts):
+def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, data_kinds, tot_insts, ret_count, max_insts, callee_name):
     if (b >= nb):
         return al_bool((ret_count >= 1))
     else:
@@ -2321,10 +2436,10 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
         if ((al_wrap((ntot + nb)) <= max_insts) and
             (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) and
             al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl)) and
-            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds, True)) and
-            al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, True)) and
+            al_truthy(xa_air_opt_h_inline_insts_ok_p(insts, 0, ni, valtbl, data_kinds, True, callee_name)) and
+            al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, True, callee_name)) and
             al_truthy(xa_air_opt_h_inline_term_refs_valid_p(xa_air_term_args(term), blkidx))):
-            return xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot, nret, max_insts)
+            return xa_air_opt_h_inline_multi_blks_ok_p(blocks, al_wrap((b + 1)), nb, nrets, valtbl, blkidx, data_kinds, ntot, nret, max_insts, callee_name)
         else:
             return None
 
@@ -2354,14 +2469,14 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                     (
                         (
                             (
-                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, data_kinds, None)
+                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, data_kinds, None, xa_air_fn_name(fn))
                                 if al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn), valtbl))
                                 else None
                             )
                             if al_num_eq(xa_list_len(xa_air_blk_params(blk0)), xa_list_len(xa_air_fn_params(fn)))
                             else None
                         )
-                        if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, None))
+                        if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, data_kinds, None, xa_air_fn_name(fn)))
                         else None
                     )
                     if (al_len(insts) <= (20 if al_truthy(pure_p) else 40))
@@ -2382,7 +2497,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
             return (
                 (
                     xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
-                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0, 0, max_insts))
+                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, data_kinds, 0, 0, max_insts, xa_air_fn_name(fn)))
                     else None
                 )
                 if al_num_eq(xa_list_len(xa_air_blk_params(blk0)), xa_list_len(xa_air_fn_params(fn)))
@@ -2410,18 +2525,61 @@ def xa_air_opt_h_inline_build_data_kinds(data_list, acc):
             else next
         ))
 
-# Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
-def xa_air_opt_h_inline_build_cands(fns, data_kinds, acc):
+# Indexes each module function name to its declared AIR return-type list.
+# local
+def xa_air_opt_h_inline_build_rets_map(fns, acc):
     if (fns is None):
         return acc
     else:
         fn = head(fns)
-        nacc = (
-            map_put(acc, xa_air_fn_name(fn), fn)
+        return xa_air_opt_h_inline_build_rets_map(tail(fns), map_put(acc, xa_air_fn_name(fn), xa_air_fn_rets(fn)))
+
+# True when every `tailcall` / `tailcall.u` terminator in `blocks` targets a known function whose return
+# signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
+# enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
+# local
+def xa_air_opt_h_inline_tc_rets_match_p(blocks, b, nb, fn_rets, rets_map):
+    if (b >= nb):
+        return True
+    else:
+        term = xa_air_blk_term(al_vec_ref(blocks, b))
+        if (term is None):
+            return None
+        else:
+            opstr = str(xa_air_term_op(term))
+            targs = xa_air_term_args(term)
+            if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
+                tgt = (
+                    str(xa_air_v_op_arg1(head(targs)))
+                    if (pairp(targs) and al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+                    else None
+                )
+                if ((not (tgt is None)) and (tgt in rets_map) and al_equal(rets_map.get(tgt), fn_rets)):
+                    return xa_air_opt_h_inline_tc_rets_match_p(blocks, al_wrap((b + 1)), nb, fn_rets, rets_map)
+                else:
+                    return None
+            else:
+                return xa_air_opt_h_inline_tc_rets_match_p(blocks, al_wrap((b + 1)), nb, fn_rets, rets_map)
+
+# Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+# local
+def xa_air_opt_h_inline_build_cands_loop(fns, data_kinds, rets_map, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        ok = (
+            xa_air_opt_h_inline_tc_rets_match_p(blks, 0, al_len(blks), xa_air_fn_rets(fn), rets_map)
             if al_truthy(xa_air_opt_h_inline_callee_ok_p(fn, data_kinds))
-            else acc
+            else None
         )
-        return xa_air_opt_h_inline_build_cands(tail(fns), data_kinds, nacc)
+        nacc = (map_put(acc, xa_air_fn_name(fn), fn) if al_truthy(ok) else acc)
+        return xa_air_opt_h_inline_build_cands_loop(tail(fns), data_kinds, rets_map, nacc)
+
+# Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
+def xa_air_opt_h_inline_build_cands(fns, data_kinds, acc):
+    return xa_air_opt_h_inline_build_cands_loop(fns, data_kinds, xa_air_opt_h_inline_build_rets_map(fns, {}), acc)
 
 # Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
 def xa_air_opt_h_inline_args_match_p(cargs, cparams, valtbl):
@@ -2668,6 +2826,65 @@ def xa_air_opt_h_inline_clone_term(term, post_bname, call_src, inl_subst, bname_
             xa_air_term_attrs(term)
         )
 
+# Allocates fresh caller-unique SSA dsts (names `_tc_r0`..`_tc_r{k-1}`) of types `frets` for a tailcall rewrite,
+# registering each in `cur-vt`. Returns (list dsts var-ops used-names cur-vt cnt) with var-ops as the `(var name)`
+# operand list the follow-on `jump` will carry as continuation-block arguments.
+def xa_air_opt_h_inline_tc_fresh_dsts(frets, i, n, used_names, cur_vt, cnt, dsts_acc, vars_acc):
+    if (i >= n):
+        return [reverse(dsts_acc), reverse(vars_acc), used_names, cur_vt, cnt]
+    else:
+        ty = head(frets)
+        fr = xa_air_opt_fresh_var("_tc_r", cnt, used_names)
+        nm = head(fr)
+        ncnt = tail(fr)
+        return xa_air_opt_h_inline_tc_fresh_dsts(tail(frets), al_wrap((i + 1)), n, map_put(used_names, nm, True), map_put(cur_vt, nm, [-1, ty, None, -1, -1, "call"]), ncnt, cons([nm, ty], dsts_acc), cons([sym("var"), nm], vars_acc))
+
+# Tailcall-aware variant of `xa-air-opt-h-inline-clone-term` used by `xa-air-opt-h-inline-clone-blks-rpo-tc`.
+# Lowers `ret` into a jump to the caller's split continuation block, and lowers a non-self direct `tailcall` /
+# `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
+# pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
+# extra-insts is nil for non-tailcall terminators.
+def xa_air_opt_h_inline_clone_term_tc(term, post_bname, call_src, inl_subst, bname_map, frets, used_names, cur_vt, cnt):
+    opstr = str(xa_air_term_op(term))
+    targs = xa_air_term_args(term)
+    tsrc = (lambda s: (call_src if (s is None) else s))(xa_air_term_src(term))
+    if al_equal(opstr, "ret"):
+        srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None)
+        return [
+            xa_air_mk_term("jump", [[sym("blk-ref"), post_bname, srets]], tsrc, None),
+            None,
+            used_names,
+            cur_vt,
+            cnt
+        ]
+    elif (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
+        nargs = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None)
+        tattrs = xa_air_term_attrs(term)
+        nrets = xa_list_len(frets)
+        fr = xa_air_opt_h_inline_tc_fresh_dsts(frets, 0, nrets, used_names, cur_vt, cnt, None, None)
+        ndsts = nth(0, fr)
+        nvars = nth(1, fr)
+        u1 = nth(2, fr)
+        vt1 = nth(3, fr)
+        cnt1 = nth(4, fr)
+        call_op = ("call.u" if al_equal(opstr, "tailcall.u") else "call")
+        call_ins = xa_air_mk_inst(ndsts, call_op, nargs, None, tsrc, tattrs)
+        jump_term = xa_air_mk_term("jump", [[sym("blk-ref"), post_bname, nvars]], tsrc, None)
+        return [jump_term, [call_ins], u1, vt1, cnt1]
+    else:
+        return [
+            xa_air_mk_term(
+                xa_air_term_op(term),
+                xa_air_opt_h_inline_rewrite_term_ops(targs, inl_subst, bname_map, None),
+                tsrc,
+                xa_air_term_attrs(term)
+            ),
+            None,
+            used_names,
+            cur_vt,
+            cnt
+        ]
+
 # Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 def xa_air_opt_h_inline_clone_blks_rpo(crpo, cblocks, bname_map, post_bname, call_src, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
     if (crpo is None):
@@ -2691,6 +2908,69 @@ def xa_air_opt_h_inline_clone_blks_rpo(crpo, cblocks, bname_map, post_bname, cal
         __th_3 = xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, __th_2)
         __th_4 = map_put(extra_blks_m, next_bid, __th_3)
         return xa_air_opt_h_inline_clone_blks_rpo(tail(crpo), cblocks, bname_map, post_bname, call_src, nth(0, cl), nth(1, cl), nth(2, cl), nth(3, cl), al_wrap((next_bid + 1)), __th_4)
+
+# True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
+# cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
+# the caller: a non-tail self-recursion that the compiler can never prove bounded. Rejecting such inlinings
+# preserves mutual tail recursion (e.g. the classic `even-p` <-> `odd-p` pair) under our fast-path cold-call
+# inlining extension.
+def xa_air_opt_h_inline_blk_tc_targets_p(blk, caller_name):
+    term = xa_air_blk_term(blk)
+    if (term is None):
+        return None
+    else:
+        opstr = str(xa_air_term_op(term))
+        targs = xa_air_term_args(term)
+        return (
+            (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")) and
+            (
+                pairp(targs) and
+                (
+                    al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) and
+                    al_equal(str(xa_air_v_op_arg1(head(targs))), caller_name)
+                )
+            )
+        )
+
+# Walks every block of a candidate callee rejecting it when any tailcall terminator targets caller-name.
+def xa_air_opt_h_inline_callee_tc_safe_p(blocks, b, nb, caller_name):
+    if (b >= nb):
+        return True
+    elif al_truthy(xa_air_opt_h_inline_blk_tc_targets_p(al_vec_ref(blocks, b), caller_name)):
+        return None
+    else:
+        return xa_air_opt_h_inline_callee_tc_safe_p(blocks, al_wrap((b + 1)), nb, caller_name)
+
+# Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
+# `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
+# so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, call_src, callee_frets, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
+    if (crpo is None):
+        return [used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m]
+    else:
+        cb = head(crpo)
+        cblk = al_vec_ref(cblocks, cb)
+        new_bn = bname_map.get(xa_air_blk_name(cblk))
+        pr = (
+            [None, used_names, cur_vt, cnt, inl_subst]
+            if al_num_eq(cb, 0)
+            else xa_air_opt_h_inline_rename_bparams(xa_air_blk_params(cblk), used_names, cur_vt, cnt, inl_subst, None)
+        )
+        nbparams = nth(0, pr)
+        cinsts = xa_air_blk_insts(cblk)
+        cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, al_len(cinsts), call_src, nth(1, pr), nth(2, pr), nth(3, pr), nth(4, pr), None)
+        tr = xa_air_opt_h_inline_clone_term_tc(xa_air_blk_term(cblk), post_bname, call_src, nth(3, cl), bname_map, callee_frets, nth(0, cl), nth(1, cl), nth(2, cl))
+        nterm = nth(0, tr)
+        tc_extra = nth(1, tr)
+        u2 = nth(2, tr)
+        vt2 = nth(3, tr)
+        cnt2 = nth(4, tr)
+        ninsts = xa_air_list_to_vec(reverse((nth(4, cl) if (tc_extra is None) else cons(head(tc_extra), nth(4, cl)))))
+        __th_1 = cblk
+        __th_2 = xa_air_blk_attrs(__th_1)
+        __th_3 = xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, __th_2)
+        __th_4 = map_put(extra_blks_m, next_bid, __th_3)
+        return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), __th_4)
 
 # Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
 def xa_air_opt_h_inline_post_params(dsts, facts, acc):
@@ -2766,7 +3046,11 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
             can_inline = (
                 (
                     (
-                        xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee))
+                        (
+                            xa_air_opt_h_inline_callee_tc_safe_p(cblocks, 0, cnb, caller_name)
+                            if al_truthy(xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(callee)))
+                            else None
+                        )
                         if al_truthy(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))
                         else None
                     )
@@ -2819,7 +3103,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, c
                 blks_m1 = (map_put(blks_m, cur_bid, pre_blk) if (cur_bid < orig_nb) else blks_m)
                 ex1 = (map_put(extra_blks_m, cur_bid, pre_blk) if (cur_bid >= orig_nb) else extra_blks_m)
                 crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)))
-                clb = xa_air_opt_h_inline_clone_blks_rpo(crpo, cblocks, bname_map, post_bn, csrc, u1, vt1, cnt1, inl_sub1, next_bid, ex1)
+                clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, csrc, xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
                 u2 = nth(0, clb)
                 vt2 = nth(1, clb)
                 cnt2 = nth(2, clb)
@@ -2937,20 +3221,70 @@ def xa_air_opt_h_inline_fns_loop(fns, orig, cand_map, acc, chg):
         nfn = xa_air_opt_h_inline_fn(fn, cand_map)
         return xa_air_opt_h_inline_fns_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
-# True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
-# a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
-# DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
-# (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
+# Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
+def xa_air_opt_h_fn_insts_have_call_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda op:
+            (al_equal(op, "call") or al_equal(op, "call.u"))
+    )(str(xa_air_inst_op(al_vec_ref(insts, i))))):
+        return True
+    else:
+        return xa_air_opt_h_fn_insts_have_call_p(insts, al_wrap((i + 1)), n)
+
+# True when one block's instruction stream or terminator contains a `call`/`call.u`/`tailcall`/`tailcall.u` site.
+def xa_air_opt_h_fn_blk_has_call_site_p(blk):
+    term = xa_air_blk_term(blk)
+    if ((not (term is None)) and
+        al_truthy((
+            lambda top:
+                (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+        )(str(xa_air_term_op(term))))):
+        return True
+    else:
+        insts = xa_air_blk_insts(blk)
+        return xa_air_opt_h_fn_insts_have_call_p(insts, 0, al_len(insts))
+
+# Tail-recursive block loop backing `xa-air-opt-h-fn-leaf-only-p`.
+def xa_air_opt_h_fn_leaf_only_blks(blocks, b, nb):
+    if (b >= nb):
+        return True
+    elif al_truthy(xa_air_opt_h_fn_blk_has_call_site_p(al_vec_ref(blocks, b))):
+        return None
+    else:
+        return xa_air_opt_h_fn_leaf_only_blks(blocks, al_wrap((b + 1)), nb)
+
+# True when a callee is a leaf: no `call`/`call.u` insts and no `tailcall`/`tailcall.u` terminators.
+# Required by `xa-air-opt-h-tc-devirt-ok-p`: rewriting a caller's `(tailcall callee ...)` into
+# `(call callee ...) + (ret result)` is only sound when callee cannot reach back into the caller
+# (preserving mutual tail recursion such as `even-p` <-> `odd-p` after the W6A fast-path / cold
+# -slow-path extension relaxed `xa-air-opt-h-inline-term-ok-p` to accept non-self tailcalls).
+def xa_air_opt_h_fn_leaf_only_p(fn):
+    return xa_air_opt_h_fn_leaf_only_blks(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)))
+
+# True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
+# devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
+# caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
+# acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
+# requires `(null attrs)` to preserve `ret-guard`.
 def xa_air_opt_h_tc_devirt_ok_p(callee):
     return (
-        al_bool((not (callee is None))) and
         (
-            al_bool((not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee)))) and
             (
-                al_equal(xa_air_fn_caps(callee), 0) and
-                al_bool(al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1))
+                (
+                    xa_air_opt_h_fn_leaf_only_p(callee)
+                    if al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1)
+                    else None
+                )
+                if al_equal(xa_air_fn_caps(callee), 0)
+                else None
             )
+            if (not al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(callee)))
+            else None
         )
+        if (not (callee is None))
+        else None
     )
 
 # Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a

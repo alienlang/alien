@@ -2952,6 +2952,10 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![3, 3, "rt_ffi_span_eq", "ffi"]
     } else if (hn == "ffi-copy-at") {
         vec![5, 5, "rt_ffi_copy_at", "ffi"]
+    } else if (hn == "ffi-scan-copy-json-str") {
+        vec![6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
+    } else if (hn == "ffi-parse-i64-to") {
+        vec![5, 5, "rt_ffi_parse_i64_to", "ffi"]
     } else if (hn == "ffi-read-f64-vec") {
         vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
     } else if (hn == "ffi-read-f64-vec-into!") {
@@ -2994,6 +2998,20 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
     } else if (hn == "fd-flock") {
         vec![2, 2, "rt_b_fd_flock", "fs-rw"]
+    } else if (hn == "fd-mmap-ro") {
+        vec![3, 3, "rt_b_fd_mmap_ro", "fs-ro"]
+    } else if (hn == "fd-munmap") {
+        vec![1, 1, "rt_b_fd_munmap", "fs-ro"]
+    } else if (hn == "fd-mmap-len") {
+        vec![1, 1, "rt_b_fd_mmap_len", "fs-ro"]
+    } else if (hn == "fd-mmap-read-u8") {
+        vec![3, 3, "rt_b_fd_mmap_read_u8", "fs-ro"]
+    } else if (hn == "fd-mmap-read-i64") {
+        vec![2, 2, "rt_b_fd_mmap_read_i64", "fs-ro"]
+    } else if (hn == "fd-mmap-read-i64-vec") {
+        vec![3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"]
+    } else if (hn == "fd-mmap-read-f64-vec") {
+        vec![3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"]
     } else if (hn == "__xa_b_f64") {
         vec![1, 1, "rt_b_f64", None]
     } else if (hn == "__xa_slice_chk") {
@@ -3110,6 +3128,12 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![1, 1, "rt_b_write_stdout", "io"]
     } else if (hn == "xa-try") {
         vec![1, 1, "rt_b_xa_try", "try"]
+    } else if (hn == "uring-probe") {
+        vec![0, 0, "rt_b_uring_probe", "fs-ro"]
+    } else if (hn == "uring-batch-pwrite-sync") {
+        vec![4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"]
+    } else if (hn == "uring-batch-pread-u8") {
+        vec![3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"]
     } else {
         None
     }

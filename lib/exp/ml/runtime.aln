@@ -262,23 +262,9 @@
   ;; Byte-string <-> u8-vec, i32-vec, i64-vec packing helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs u8-vec bytes [i, n) into reversed 4-byte/1-byte string chunks for bytes-concat.
-  (def- u8-vec->bytes-loop ((v u8-vec) (i i64) (n i64) (acc (list str))) -> str
-    (cond
-      ((fx>= i n) (bytes-concat (reverse acc)))
-      ((fx<= (fx+ i 4) n)
-       (let* ((b0 (fxand (u8-vec-ref v i) 255))
-              (b1 (fxand (u8-vec-ref v (fx+ i 1)) 255))
-              (b2 (fxand (u8-vec-ref v (fx+ i 2)) 255))
-              (b3 (fxand (u8-vec-ref v (fx+ i 3)) 255))
-              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-         (u8-vec->bytes-loop v (fx+ i 4) n (cons (bytes-u32 w) acc))))
-      (t
-       (u8-vec->bytes-loop v (fx+ i 1) n (cons (bytes-byte (fxand (u8-vec-ref v i) 255)) acc)))))
-
-  ;; Converts a u8-vec into a binary-safe Alien byte string.
+  ;; Converts a u8-vec into a binary-safe Alien byte string (one exact-size buffer, see bc/u8-vec-to-bytes).
   (def- u8-vec->bytes ((v u8-vec)) -> str
-    (u8-vec->bytes-loop v 0 (u8-vec-len v) nil))
+    (bc/u8-vec-to-bytes v))
 
   ;; Copies bytes [i, n) from string raw into affine !u8-vec out.
   (def- bytes->u8-vec-loop ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec

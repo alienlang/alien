@@ -996,6 +996,10 @@ def xa_builtin_info_ffi(name):
         return [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
     elif al_equal(name, "ffi-copy-at"):
         return [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
+    elif al_equal(name, "ffi-scan-copy-json-str"):
+        return [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
+    elif al_equal(name, "ffi-parse-i64-to"):
+        return [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
     elif al_equal(name, "ffi-read-f64-vec"):
         return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     elif al_equal(name, "ffi-read-f64-vec-into!"):
@@ -1081,6 +1085,20 @@ def xa_builtin_info_fd(name):
         return [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
     elif al_equal(name, "fd-flock"):
         return [2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    elif al_equal(name, "fd-mmap-ro"):
+        return [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"]
+    elif al_equal(name, "fd-munmap"):
+        return [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"]
+    elif al_equal(name, "fd-mmap-len"):
+        return [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"]
+    elif al_equal(name, "fd-mmap-read-u8"):
+        return [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"]
+    elif al_equal(name, "fd-mmap-read-i64"):
+        return [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"]
+    elif al_equal(name, "fd-mmap-read-i64-vec"):
+        return [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"]
+    elif al_equal(name, "fd-mmap-read-f64-vec"):
+        return [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"]
     else:
         return None
 
@@ -1200,6 +1218,8 @@ def xa_builtin_info_st(name):
         return [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"]
     elif al_equal(name, "strbuf-push-slice!"):
         return [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"]
+    elif al_equal(name, "strbuf-push-backref!"):
+        return [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"]
     elif al_equal(name, "strbuf-push-i64!"):
         return [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"]
     elif al_equal(name, "strbuf-to-str"):
@@ -1440,6 +1460,12 @@ def xa_builtin_info_u(name):
         return [3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"]
     elif al_equal(name, "unix-close"):
         return [1, "rt_b_unix_close", "rt_clo_unix_close"]
+    elif al_equal(name, "uring-probe"):
+        return [0, "rt_b_uring_probe", "rt_clo_uring_probe"]
+    elif al_equal(name, "uring-batch-pwrite-sync"):
+        return [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"]
+    elif al_equal(name, "uring-batch-pread-u8"):
+        return [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"]
     else:
         return xa_builtin_info_u8(name)
 
@@ -3161,7 +3187,9 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 1
         else:
             return 0
-    elif (al_equal(argc, 5) and al_equal(hname, "ffi-copy-at")):
+    elif (al_equal(argc, 5) and al_truthy(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to"))):
+        return 1
+    elif (al_equal(argc, 6) and al_equal(hname, "ffi-scan-copy-json-str")):
         return 1
     else:
         return 0

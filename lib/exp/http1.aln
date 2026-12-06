@@ -1038,7 +1038,34 @@
                             (cons "\r\n" (cons (sub body i (fx+ i take)) (cons "\r\n" (cons hdr parts))))
                             nb max-out)))))
 
-  ;; Encodes body as canonical RFC 9112 chunked transfer-coding with validated trailers, pre-checking 64 MiB before allocating.
+  ;; Appends the lowercase hex digits of v from bit shift sh down to 0.
+  (def- push-hex ((sb !strbuf) (v i64) (sh i64)) -> !strbuf
+    (if (fx< sh 0)
+      sb
+      (let ((d (fxand (fxshr v sh) 15)))
+        (push-hex (strbuf-push-byte! sb (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) v (fx- sh 4)))))
+
+  ;; Appends body[i .. n) as chunks of at most csz bytes, then the "0\r\n" last-chunk line.
+  (def- write-chunks ((body str) (i i64) (n i64) (csz i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-str! sb "0\r\n")
+      (let* ((take (if (fx< (fx- n i) csz) (fx- n i) csz))
+             ((hd !strbuf) (push-hex sb take (fx* 4 (fx- (hex-len take) 1)))))
+        (write-chunks body (fx+ i take) n csz
+                      (strbuf-push-str! (strbuf-push-slice! (strbuf-push-str! hd "\r\n") body i (fx+ i take)) "\r\n")))))
+
+  ;; Appends "name: value\r\n" per (already validated) trailer, then the final CRLF.
+  (def- write-trailers ((trailers (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null trailers)
+      (strbuf-push-str! sb "\r\n")
+      (write-trailers (cdr trailers)
+                      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (car (car trailers))) ": ")
+                                                          (cdr (car trailers)))
+                                        "\r\n"))))
+
+  ;; Encodes body as canonical RFC 9112 chunked transfer-coding with validated trailers, pre-checking 64 MiB before
+  ;; allocating, into one buffer of the exact size presize-chunked computes (four list pieces and a substring per
+  ;; chunk held 1.85 GB for 8 MB at chunk-size 1).
   (def http-encode-chunked-trailers ((body str) (chunk-size i64)
                                      (trailers (list (pair str str)))) -> (res/Result str str)
     (if (<= chunk-size 0)
@@ -1046,10 +1073,9 @@
       (let ((csz (if (> chunk-size (max-hard-format-bytes)) (max-hard-format-bytes) chunk-size))
             (blen (len body))
             (max-out (max-hard-format-bytes)))
-        (ok-let ((_exact (presize-chunked blen csz trailers max-out)))
-          (match (fmt-chunked-loop body 0 blen csz trailers nil 0 max-out)
-            ((FmtErr m) (res/Err m))
-            ((FmtOk parts _nb) (res/Ok (bytes-concat (reverse parts)))))))))
+        (ok-let ((exact (presize-chunked blen csz trailers max-out)))
+          (let (((chunks !strbuf) (write-chunks body 0 blen csz (strbuf-new exact))))
+            (res/Ok (strbuf-to-str (write-trailers trailers chunks))))))))
 
   ;; Encodes body as canonical RFC 9112 chunked transfer-coding without trailers under the 64 MiB cap.
   (def http-encode-chunked ((body str) (chunk-size i64)) -> (res/Result str str)

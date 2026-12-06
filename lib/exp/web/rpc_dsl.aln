@@ -7,7 +7,7 @@
   (export
     RpcKind RpcUnary RpcServerStream RpcClientStream RpcBidiStream
     RpcAuthority AuthRead AuthWrite
-    RpcErr make-rpcerr rpcerr-code rpcerr-msg rpcerr-detail
+    RpcErr make-rpcerr rpcerr-code rpcerr-msg rpcerr-detail rpcerr-wire-code
     RpcMethod make-rpcmethod rpcmethod-id rpcmethod-name rpcmethod-kind rpcmethod-authority
     rpcmethod-timeout-ms rpcmethod-idempotent rpcmethod-handler
     RpcService make-rpcservice rpcservice-pkg rpcservice-name rpcservice-id rpcservice-schema-hash
@@ -40,6 +40,11 @@
     (code i64)
     (msg str)
     (detail str))
+
+  ;; Wire status for a handler error: codes outside 1..17 (including OK=0) become INTERNAL so an Err never reads as success.
+  (def rpcerr-wire-code ((e RpcErr)) -> i64
+    (let ((c (rpcerr-code e)))
+      (if (and (fx>= c 1) (fx<= c 17)) c (wt/RPC-INTERNAL))))
 
   ;; One registered unary RPC method carrying explicit ID, authority, server-declared idempotency, and handler.
   (struct (RpcMethod !e)
@@ -142,9 +147,9 @@
               (let ((r0 (wt/resp-bytes 200 "application/x-alien-rpc" out)))
                 (wt/resp-with-header r0 "x-alien-rpc-status" "0")))
              ((res/Err e)
-              (let* ((http-st (wt/rpc-code-to-http (rpcerr-code e)))
-                     (r0 (wt/resp-text http-st (rpcerr-msg e))))
-                (wt/resp-with-header r0 "x-alien-rpc-status" (str (rpcerr-code e)))))))))))
+              (let* ((wc (rpcerr-wire-code e))
+                     (r0 (wt/resp-text (wt/rpc-code-to-http wc) (rpcerr-msg e))))
+                (wt/resp-with-header r0 "x-alien-rpc-status" (str wc))))))))))
 
   ;; Dispatch a JSON-over-HTTP unary RPC request requiring application/json (prevents simple-form CSRF).
   (def (rpc-dispatch-json-http !e) ((svc (RpcService !e)) (method-name str) (req wt/WebReq) (env wt/ReqEnv))
@@ -159,45 +164,47 @@
            (match (funcall (rpcmethod-handler m) body env)
              ((res/Ok out) (wt/resp-json 200 out))
              ((res/Err e)
-              (wt/resp-json (wt/rpc-code-to-http (rpcerr-code e))
-                (cat "{\"code\":" (str (rpcerr-code e)) ",\"message\":" (json/quote-str (rpcerr-msg e)) "}")))))))))
+              (let ((wc (rpcerr-wire-code e)))
+                (wt/resp-json (wt/rpc-code-to-http wc)
+                  (cat "{\"code\":" (str wc) ",\"message\":" (json/quote-str (rpcerr-msg e)) "}"))))))))))
 
   ;; Format a strict JSON-RPC 2.0 error envelope with integer or string/null request id.
   (def- jrpc-err-json ((code i64) (msg str) (id-json str)) -> str
     (cat "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":" (str code) ",\"message\":" (json/quote-str msg)
          "},\"id\":" id-json "}"))
 
-  ;; Dispatch a unary JSON-RPC 2.0 request via exp.json/parse-unique (requires string/number id; validates JSON result).
+  ;; Dispatch a unary JSON-RPC 2.0 request via exp.json/parse-unique (requires string/number id and structured params;
+  ;; valid non-object JSON such as an unsupported batch array is -32600, never a -32700 parse error).
   (def (rpc-dispatch-jsonrpc !e) ((svc (RpcService !e)) (raw-json str) (env wt/ReqEnv)) -> str !e
     (let ((parsed (json/parse-unique raw-json)))
-      (if (or (not (car parsed)) (not (mapp (cdr parsed))))
-        (jrpc-err-json -32700 "Parse error" "null")
-        (let* ((obj (cdr parsed))
-               (ver (json/json-get-str obj "jsonrpc" ""))
-               (mname (json/json-get-str obj "method" ""))
-               (has-id (has obj "id"))
-               (raw-id (get obj "id"))
-               (valid-id (and has-id (or (numberp raw-id) (stringp raw-id))))
-               (id-json (cond
-                          ((numberp raw-id) (str raw-id))
-                          ((stringp raw-id) (json/quote-str raw-id))
-                          (t "null"))))
-          (cond
-            ((or (not (equal ver "2.0")) (fx= (len mname) 0) (not valid-id))
-             (jrpc-err-json -32600 "Invalid Request" id-json))
-            (t
-             (let ((m (get (rpcservice-by-name svc) mname)))
-               (if (or (null m) (not (method-unary-p m)))
-                 (jrpc-err-json -32601 "Method not found" id-json)
-                 (let* ((p-val (get obj "params"))
-                        (p-str (if (null p-val) "{}" (json/stringify p-val))))
-                   (match (funcall (rpcmethod-handler m) p-str env)
-                     ((res/Ok out)
-                      (if (car (json/parse-unique out))
-                        (cat "{\"jsonrpc\":\"2.0\",\"result\":" out ",\"id\":" id-json "}")
-                        (jrpc-err-json -32603 "handler returned invalid JSON" id-json)))
-                     ((res/Err e)
-                      (jrpc-err-json -32603 (rpcerr-msg e) id-json))))))))))))
+      (cond
+        ((not (car parsed)) (jrpc-err-json -32700 "Parse error" "null"))
+        ((not (mapp (cdr parsed))) (jrpc-err-json -32600 "Invalid Request" "null"))
+        (t
+         (let* ((obj (cdr parsed))
+                (ver (json/json-get-str obj "jsonrpc" ""))
+                (mname (json/json-get-str obj "method" ""))
+                (raw-id (get obj "id"))
+                (valid-id (and (has obj "id") (or (numberp raw-id) (stringp raw-id))))
+                (id-json (cond
+                           ((numberp raw-id) (str raw-id))
+                           ((stringp raw-id) (json/quote-str raw-id))
+                           (t "null")))
+                (has-p (has obj "params"))
+                (p-val (get obj "params"))
+                (m (get (rpcservice-by-name svc) mname)))
+           (cond
+             ((or (not (equal ver "2.0")) (fx= (len mname) 0) (not valid-id))
+              (jrpc-err-json -32600 "Invalid Request" id-json))
+             ((or (null m) (not (method-unary-p m))) (jrpc-err-json -32601 "Method not found" id-json))
+             ((and has-p (not (mapp p-val)) (not (vecp p-val))) (jrpc-err-json -32602 "Invalid params" id-json))
+             (t
+              (match (funcall (rpcmethod-handler m) (if has-p (json/stringify p-val) "{}") env)
+                ((res/Ok out)
+                 (if (car (json/parse-unique out))
+                   (cat "{\"jsonrpc\":\"2.0\",\"result\":" out ",\"id\":" id-json "}")
+                   (jrpc-err-json -32603 "handler returned invalid JSON" id-json)))
+                ((res/Err e) (jrpc-err-json -32603 (rpcerr-msg e) id-json))))))))))
 
   ;; Dispatch a 5-byte length-prefixed gRPC unary frame via lib/acr_proto.aln, returning (grpc-status . framed-bytes).
   (def (rpc-dispatch-grpc-frame !e) ((svc (RpcService !e)) (method-name str) (raw-frame str) (env wt/ReqEnv))
@@ -215,7 +222,7 @@
                 (match (pb/grpc-encode-frame nil out)
                   ((res/Ok framed) (cons (wt/RPC-OK) framed))
                   ((res/Err _) (cons (wt/RPC-RESOURCE-EXHAUSTED) ""))))
-               ((res/Err e) (cons (rpcerr-code e) "")))))))))
+               ((res/Err e) (cons (rpcerr-wire-code e) "")))))))))
 
   ;; Parse, validate, and cost-analyze a GraphQL document via exp.graphql before invoking a bounded resolver.
   (def (rpc-dispatch-graphql-guarded !e)

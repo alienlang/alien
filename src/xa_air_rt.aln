@@ -561,6 +561,8 @@
     ((equal sname "ftruncate") "rt_pal_sys_enosys2")
     ((equal sname "fsync") "rt_pal_sys_enosys1")
     ((equal sname "flock") "rt_pal_sys_enosys2")
+    ((equal sname "io_uring_setup") "rt_pal_sys_enosys2")
+    ((equal sname "io_uring_enter") "rt_pal_sys_enosys6")
     (t "rt_pal_sys_enosys0")))
 
 ;; Compatibility alias mapping a Linux syscall name to its PAL bridge routine on Apple or Windows targets.

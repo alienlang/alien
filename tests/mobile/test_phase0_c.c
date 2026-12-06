@@ -150,6 +150,61 @@ static void test_lazy_and_wire(void) {
     assert(am_bc_call_fn(w) == 4095);
 }
 
+static void test_profiles_and_ui_v1(void) {
+    assert(AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2);
+    assert(AM_ERR_CANCELLED == -30 && AM_ERR_UNAVAILABLE == -31);
+    assert(AM_VIEW_NATIVE == 12 && AM_VIEW_KIND_COUNT == 12 && AM_VIEW_KIND_COUNT_UI == 13);
+    assert(AM_SHEET_TOP_MARGIN_Q4 == 864);
+    assert(AM_PROP_SCALE_Q8 == 23 && am_prop_i32_default(AM_PROP_SCALE_Q8) == 256);
+    assert(AM_PROP_SHEET_DETENT == 29 && AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109);
+    assert(AM_EV_PINCH == 15 && AM_EV_PAN == 16 && AM_EV_DOUBLE_TAP == 17 && AM_EV_NATIVE_EVENT == 18);
+    assert(AM_EFF_NATIVE == 6 && AM_CAP_NATIVE == 0x20U);
+
+    assert(am_profile_valid(0) && am_profile_valid(1) && am_profile_valid(2) && !am_profile_valid(3));
+    assert(am_profile_view_count(0) == 12 && am_profile_view_count(1) == 12 && am_profile_view_count(2) == 13);
+    assert(!am_profile_view_admitted(0, AM_VIEW_NATIVE));
+    assert(!am_profile_view_admitted(1, AM_VIEW_NATIVE));
+    assert(am_profile_view_admitted(2, AM_VIEW_NATIVE));
+
+    assert(am_profile_prop_i32_admitted(0, 17) && !am_profile_prop_i32_admitted(0, 18));
+    assert(am_profile_prop_i32_admitted(1, 22) && !am_profile_prop_i32_admitted(1, 23));
+    assert(am_profile_prop_i32_admitted(2, 29) && !am_profile_prop_i32_admitted(2, 30));
+    assert(am_profile_prop_str_admitted(0, 105) && !am_profile_prop_str_admitted(0, 106));
+    assert(am_profile_prop_str_admitted(1, 107) && !am_profile_prop_str_admitted(1, 108));
+    assert(am_profile_prop_str_admitted(2, 109) && !am_profile_prop_str_admitted(2, 110));
+
+    /* Permanent Event 10 hole rejected across ALL profiles */
+    for (uint32_t prof = 0; prof <= 2; ++prof) {
+        assert(!am_profile_event_admitted(prof, 10));
+        assert(!am_profile_event_bindable(prof, AM_VIEW_BOX, 10));
+    }
+    assert(am_profile_event_admitted(0, 9) && !am_profile_event_admitted(0, 11));
+    assert(am_profile_event_admitted(1, 14) && !am_profile_event_admitted(1, 15));
+    assert(am_profile_event_admitted(2, 18) && !am_profile_event_admitted(2, 19));
+
+    /* AM_EV_NATIVE_EVENT bindable ONLY on AM_VIEW_NATIVE under UI_V1 */
+    assert(!am_profile_event_bindable(2, AM_VIEW_BOX, AM_EV_NATIVE_EVENT));
+    assert(am_profile_event_bindable(2, AM_VIEW_NATIVE, AM_EV_NATIVE_EVENT));
+    assert(am_profile_event_bindable(2, AM_VIEW_IMAGE, AM_EV_PINCH));
+    assert(!am_profile_event_bindable(1, AM_VIEW_IMAGE, AM_EV_PINCH));
+
+    /* Effects & caps */
+    assert(!am_profile_effect_admitted(0, AM_EFF_NATIVE));
+    assert(!am_profile_effect_admitted(1, AM_EFF_NATIVE));
+    assert(am_profile_effect_admitted(2, AM_EFF_NATIVE));
+    assert(am_profile_cap_mask(0) == 0x1FU && am_profile_cap_mask(1) == 0x1FU && am_profile_cap_mask(2) == 0x3FU);
+
+    /* UI v1 scalar prop bounds */
+    assert(am_prop_i32_valid(AM_PROP_SCALE_Q8, 16) && am_prop_i32_valid(AM_PROP_SCALE_Q8, 4096));
+    assert(!am_prop_i32_valid(AM_PROP_SCALE_Q8, 15) && !am_prop_i32_valid(AM_PROP_SCALE_Q8, 4097));
+    assert(am_prop_i32_valid(AM_PROP_ROTATE_Q4, -5760) && am_prop_i32_valid(AM_PROP_ROTATE_Q4, 5760));
+    assert(!am_prop_i32_valid(AM_PROP_ROTATE_Q4, -5761) && !am_prop_i32_valid(AM_PROP_ROTATE_Q4, 5761));
+    assert(am_prop_i32_valid(AM_PROP_ANIM_DURATION_MS, 0) && am_prop_i32_valid(AM_PROP_ANIM_DURATION_MS, 10000));
+    assert(!am_prop_i32_valid(AM_PROP_ANIM_DURATION_MS, -1) && !am_prop_i32_valid(AM_PROP_ANIM_DURATION_MS, 10001));
+    assert(am_prop_i32_valid(AM_PROP_ANIM_CURVE, 3) && !am_prop_i32_valid(AM_PROP_ANIM_CURVE, 4));
+    assert(am_prop_i32_valid(AM_PROP_SHEET_DETENT, 2) && !am_prop_i32_valid(AM_PROP_SHEET_DETENT, 3));
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--dump-ids") == 0) {
         printf("AM_OK=%d\n", AM_OK);
@@ -177,6 +232,7 @@ int main(int argc, char **argv) {
     test_amval_fixnum();
     test_utf8_and_crypto();
     test_lazy_and_wire();
-    printf("[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math\n");
+    test_profiles_and_ui_v1();
+    printf("[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math, UI_V1 profiles\n");
     return 0;
 }

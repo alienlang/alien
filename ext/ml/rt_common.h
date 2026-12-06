@@ -1600,7 +1600,19 @@ static int rt_pool_default_threads(RtPool *p) {
 
 /* CR1-W3 begin */
 #if defined(RT_HAS_ASAN)
+/* A sanitizing toolchain need not ship <sanitizer/asan_interface.h> (a plain clang without the compiler-rt
+ * headers fails the whole build on it), and the two entry points this file uses are exported by the ASan
+ * runtime itself, so declare them when the header is absent. */
+#if defined(__has_include)
+#if __has_include(<sanitizer/asan_interface.h>)
 #include <sanitizer/asan_interface.h>
+#define RT_ASAN_IFACE_DECLARED 1
+#endif
+#endif
+#if !defined(RT_ASAN_IFACE_DECLARED)
+void __asan_poison_memory_region(void const volatile *addr, size_t size);
+void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
+#endif
 #define RT_ASAN_POISON(addr, size)   __asan_poison_memory_region((addr), (size))
 #define RT_ASAN_UNPOISON(addr, size) __asan_unpoison_memory_region((addr), (size))
 #define RT_ARENA_REDZONE ((size_t)64u)

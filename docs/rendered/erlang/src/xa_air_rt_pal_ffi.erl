@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 17 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_scan_routines/0]).
 
@@ -2587,6 +2587,454 @@ xa_air_rt_pal_ffi_routines() ->
     _Th13 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th12),
     xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th13).
 
+%% Scan the remaining JSON string with bounded word loads, then copy only after validation.
+% local
+xa_air_rt_pal_ffi_json_long() ->
+    [
+        [
+            routine,
+            "rt_ffi_scan_copy_json_str_long",
+            [[d, i64], [room, i64], [s, i64], [start, i64], ['end', i64], [j, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[sp, ptr, ['i64->ptr', s]]],
+                [
+                    impl,
+                    [
+                        'x86-64',
+                        [
+                            'if',
+                            ['<=', ['+', j, 16], 'end'],
+                            [
+                                'let',
+                                [
+                                    [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                    [q, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
+                                    [b, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]]
+                                ],
+                                [
+                                    while,
+                                    ['<=', ['+', j, 16], 'end'],
+                                    [
+                                        'let*',
+                                        [
+                                            [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, j]],
+                                            [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, q], [veq, w, b]]]],
+                                            [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                        ],
+                                        ['if', ['!=', hit, 0], [progn, ['set!', j, ['+', j, [ctz, hit]]], [break]]],
+                                        ['set!', j, ['+', j, 16]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        portable,
+                        [
+                            while,
+                            ['<=', ['+', j, 8], 'end'],
+                            [
+                                'let*',
+                                [
+                                    [w, i64, [load, i64, sp, j]],
+                                    [q, i64, ['xor', w, 2459565876494606882]],
+                                    [b, i64, ['xor', w, 6655295901103053916]],
+                                    [low, i64, ['or', w, ['-', w, 2314885530818453536]]],
+                                    [
+                                        m,
+                                        i64,
+                                        [
+                                            'or',
+                                            low,
+                                            [
+                                                'or',
+                                                ['and', ['-', q, 72340172838076673], ['xor', q, -1]],
+                                                ['and', ['-', b, 72340172838076673], ['xor', b, -1]]
+                                            ]
+                                        ]
+                                    ],
+                                    [hit, i64, ['and', m, -9187201950435737472]]
+                                ],
+                                ['if', ['!=', hit, 0], [progn, ['set!', j, ['+', j, [shr, [ctz, hit], 3]]], [break]]],
+                                ['set!', j, ['+', j, 8]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    while,
+                    ['<', j, 'end'],
+                    [
+                        'let',
+                        [[b, i64, [zext, i64, [load, i8, sp, j]]]],
+                        ['if', ['or', ['<', b, 32], ['>=', b, 128], ['==', b, 34], ['==', b, 92]], [break]]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ],
+                ['if', ['==', j, 'end'], [ret, ['fix-word', -16]]],
+                ['if', ['!=', [load, i8, sp, j], 34], [ret, ['fix-word', -8]]],
+                [
+                    'let',
+                    [[n, i64, ['-', j, start]]],
+                    ['if', ['>', n, room], [ret, ['fix-word', -32]]],
+                    [tailcall, "rt_ffi_json_copy_span", d, ['+', s, start], n, ['+', j, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_json_copy_span",
+            [[d, i64], [s, i64], [n, i64], [next, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['or', ['==', n, 0], ['==', d, s]], [ret, ['fix-word', [shl, next, 3]]]],
+            [
+                'let',
+                [[dp, ptr, ['i64->ptr', d]], [sp, ptr, ['i64->ptr', s]]],
+                [
+                    'if',
+                    ['or', ['u<=', ['+', s, n], d], ['u<=', ['+', d, n], s]],
+                    [memcpy, dp, sp, n],
+                    [
+                        'if',
+                        ['u>', d, s],
+                        [
+                            progn,
+                            [while, ['>=', n, 8], ['set!', n, ['-', n, 8]], [store, i64, dp, n, [load, i64, sp, n]]],
+                            [while, ['>', n, 0], ['set!', n, ['-', n, 1]], [store, i8, dp, n, [load, i8, sp, n]]]
+                        ],
+                        [
+                            'let',
+                            [[i, i64, 0]],
+                            [while, ['<=', ['+', i, 8], n], [store, i64, dp, i, [load, i64, sp, i]], ['set!', i, ['+', i, 8]]],
+                            [while, ['<', i, n], [store, i8, dp, i, [load, i8, sp, i]], ['set!', i, ['+', i, 1]]]
+                        ]
+                    ]
+                ]
+            ],
+            [ret, ['fix-word', [shl, next, 3]]]
+        ]
+    ].
+
+%% Emit the gated JSON scan-copy entry and its cold checked BigInt path.
+% local
+xa_air_rt_pal_ffi_json_entry() ->
+    [
+        [
+            routine,
+            "rt_ffi_scan_copy_json_str",
+            [[dpv, val], [dov, val], [dcv, val], [spv, val], [sov, val], [sev, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [
+                    [wd, i64, ['val->i64', dpv]],
+                    [wo, i64, ['val->i64', dov]],
+                    [wc, i64, ['val->i64', dcv]],
+                    [ws, i64, ['val->i64', spv]],
+                    [wl, i64, ['val->i64', sov]],
+                    [we, i64, ['val->i64', sev]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', ['or', ['or', ['or', wd, wo], wc], ['or', ['or', ws, wl], we]], 7], 0],
+                        ['<=', wd, 0],
+                        ['<=', ws, 0],
+                        ['u>', wo, wc],
+                        ['u>', wc, 2147483648],
+                        ['u>', wl, we],
+                        ['u>', we, 2147483648]
+                    ],
+                    [tailcall, "rt_ffi_scan_copy_json_str_slow", dpv, dov, dcv, spv, sov, sev]
+                ],
+                ['if', ['==', wl, we], [ret, ['fix-word', -16]]],
+                [
+                    'let*',
+                    [[s, i64, [shr, ws, 3]], [sp, ptr, ['i64->ptr', s]], [lo, i64, [shr, wl, 3]]],
+                    ['if', ['!=', [load, i8, sp, lo], 34], [ret, ['fix-word', -16]]],
+                    [
+                        'let',
+                        [
+                            [start, i64, ['+', lo, 1]],
+                            ['end', i64, [shr, we, 3]],
+                            [d, i64, ['+', [shr, wd, 3], [shr, wo, 3]]],
+                            [room, i64, [shr, ['-', wc, wo], 3]]
+                        ],
+                        [
+                            impl,
+                            [
+                                'x86-64',
+                                [
+                                    'if',
+                                    ['<=', ['+', start, 16], 'end'],
+                                    [
+                                        'let*',
+                                        [
+                                            [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, start]],
+                                            [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                            [q, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
+                                            [b, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]],
+                                            [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, q], [veq, w, b]]]],
+                                            [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', hit, 0],
+                                            [tailcall, "rt_ffi_scan_copy_json_str_long", d, room, s, start, 'end', ['+', start, 16]]
+                                        ],
+                                        [
+                                            'let*',
+                                            [[n, i64, [ctz, hit]], [j, i64, ['+', start, n]]],
+                                            ['if', ['!=', [load, i8, sp, j], 34], [ret, ['fix-word', -8]]],
+                                            ['if', ['>', n, room], [ret, ['fix-word', -32]]],
+                                            [
+                                                'if',
+                                                ['>', n, 0],
+                                                [
+                                                    'let',
+                                                    [[dp, ptr, ['i64->ptr', d]], [p, ptr, ['ptr+', sp, start]]],
+                                                    [
+                                                        'if',
+                                                        ['==', n, 1],
+                                                        [store, i8, dp, 0, [load, i8, p, 0]],
+                                                        [
+                                                            'if',
+                                                            ['<', n, 4],
+                                                            [
+                                                                'let',
+                                                                [[a, i16, [load, i16, p, 0]], [z, i16, [load, i16, p, ['-', n, 2]]]],
+                                                                [store, i16, dp, 0, a],
+                                                                [store, i16, dp, ['-', n, 2], z]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['<', n, 8],
+                                                                [
+                                                                    'let',
+                                                                    [[a, i32, [load, i32, p, 0]], [z, i32, [load, i32, p, ['-', n, 4]]]],
+                                                                    [store, i32, dp, 0, a],
+                                                                    [store, i32, dp, ['-', n, 4], z]
+                                                                ],
+                                                                [
+                                                                    'let',
+                                                                    [[a, i64, [load, i64, p, 0]], [z, i64, [load, i64, p, ['-', n, 8]]]],
+                                                                    [store, i64, dp, 0, a],
+                                                                    [store, i64, dp, ['-', n, 8], z]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [ret, ['fix-word', [shl, ['+', j, 1], 3]]]
+                                        ]
+                                    ]
+                                ],
+                                [tailcall, "rt_ffi_scan_copy_json_str_long", d, room, s, start, 'end', start]
+                            ],
+                            [portable, [tailcall, "rt_ffi_scan_copy_json_str_long", d, room, s, start, 'end', start]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_scan_copy_json_str_slow",
+            [[dpv, val], [dov, val], [dcv, val], [spv, val], [sov, val], [sev, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [d, i64, [call, "rt_ffi_val_to_u64", dpv]],
+                    [off, i64, [call, "rt_ffi_val_to_i64", dov]],
+                    [cap, i64, [call, "rt_ffi_val_to_i64", dcv]],
+                    [s, i64, [call, "rt_ffi_val_to_u64", spv]],
+                    [lo, i64, [call, "rt_ffi_val_to_i64", sov]],
+                    ['end', i64, [call, "rt_ffi_val_to_i64", sev]]
+                ],
+                [
+                    'if',
+                    ['or', ['==', d, 0], ['==', s, 0]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['u>', off, cap], ['u>', cap, 268435456], ['u>', lo, 'end'], ['u>', 'end', 268435456]],
+                    [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                ],
+                [call, "rt_ffi_ptr_add_raw", d, cap],
+                [call, "rt_ffi_ptr_add_raw", s, 'end'],
+                [
+                    'if',
+                    ['or', ['==', lo, 'end'], ['!=', [load, i8, ['i64->ptr', s], lo], 34]],
+                    [ret, ['fix-word', -16]]
+                ],
+                [
+                    tailcall,
+                    "rt_ffi_scan_copy_json_str_long",
+                    ['+', d, off],
+                    ['-', cap, off],
+                    s,
+                    ['+', lo, 1],
+                    'end',
+                    ['+', lo, 1]
+                ]
+            ]
+        ]
+    ].
+
+%% Share the unchecked decimal loop after both fast and cold paths have validated the spans.
+% local
+xa_air_rt_pal_ffi_parse_i64_body() ->
+    [
+        ['if', ['==', pos, 'end'], [ret, ['fix-word', -16]]],
+        [
+            'let*',
+            [
+                [sp, ptr, ['i64->ptr', s]],
+                [b, i64, [zext, i64, [load, i8, sp, pos]]],
+                [neg, i64, 0],
+                [acc, i64, 0]
+            ],
+            [
+                'if',
+                ['==', b, 45],
+                [
+                    progn,
+                    ['set!', neg, 1],
+                    ['set!', pos, ['+', pos, 1]],
+                    ['if', ['==', pos, 'end'], [ret, ['fix-word', -16]]],
+                    ['set!', b, [zext, i64, [load, i8, sp, pos]]]
+                ]
+            ],
+            ['set!', b, ['-', b, 48]],
+            ['if', ['u>', b, 9], [ret, ['fix-word', -16]]],
+            [
+                while,
+                ['u<=', b, 9],
+                ['set!', acc, ['+', ['*', acc, 10], b]],
+                ['set!', pos, ['+', pos, 1]],
+                ['if', ['==', pos, 'end'], [break]],
+                ['set!', b, ['-', [zext, i64, [load, i8, sp, pos]], 48]]
+            ],
+            ['if', ['!=', neg, 0], ['set!', acc, ['-', 0, acc]]],
+            [store, i64, ['i64->ptr', out], 0, acc],
+            [ret, ['fix-word', [shl, pos, 3]]]
+        ]
+    ].
+
+%% Emit the gated decimal parser with no calls on the fixnum path and checked pointer math otherwise.
+% local
+xa_air_rt_pal_ffi_parse_i64_routines() ->
+    [
+        xa_append_fast(
+            [
+                routine,
+                "rt_ffi_parse_i64_to",
+                [[sv, val], [pv, val], [ev, val], [ov, val], [ofv, val]],
+                '->',
+                [val],
+                [attrs, noguard],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]]
+            ],
+            [
+                xa_append_fast(
+                    [
+                        'let*',
+                        [
+                            [ws, i64, ['val->i64', sv]],
+                            [wp, i64, ['val->i64', pv]],
+                            [we, i64, ['val->i64', ev]],
+                            [wo, i64, ['val->i64', ov]],
+                            [wf, i64, ['val->i64', ofv]]
+                        ],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['!=', ['and', ['or', ['or', ws, wp], ['or', we, ['or', wo, wf]]], 7], 0],
+                                ['<=', ws, 0],
+                                ['<=', wo, 0],
+                                ['u>', wp, we],
+                                ['u>', we, 2147483648],
+                                ['<=', wf, ['-', 0, wo]]
+                            ],
+                            [tailcall, "rt_ffi_parse_i64_to_slow", sv, pv, ev, ov, ofv]
+                        ]
+                    ],
+                    [
+                        xa_append_fast(
+                            [
+                                'let*',
+                                [
+                                    [s, i64, [shr, ws, 3]],
+                                    [pos, i64, [shr, wp, 3]],
+                                    ['end', i64, [shr, we, 3]],
+                                    [out, i64, ['+', [shr, wo, 3], [sar, wf, 3]]]
+                                ]
+                            ],
+                            xa_air_rt_pal_ffi_parse_i64_body()
+                        )
+                    ]
+                )
+            ]
+        ),
+        xa_append_fast(
+            [
+                routine,
+                "rt_ffi_parse_i64_to_slow",
+                [[sv, val], [pv, val], [ev, val], [ov, val], [ofv, val]],
+                '->',
+                [val],
+                [attrs, noguard]
+            ],
+            [
+                xa_append_fast(
+                    [
+                        'let*',
+                        [
+                            [s, i64, [call, "rt_ffi_val_to_u64", sv]],
+                            [pos, i64, [call, "rt_ffi_val_to_i64", pv]],
+                            ['end', i64, [call, "rt_ffi_val_to_i64", ev]],
+                            [base, i64, [call, "rt_ffi_val_to_u64", ov]],
+                            [off, i64, [call, "rt_ffi_val_to_i64", ofv]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', s, 0], ['==', base, 0]],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_null_ptr"]], [ret, [nil]]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['u>', pos, 'end'], ['u>', 'end', 268435456]],
+                            [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_oob"]], [ret, [nil]]]
+                        ],
+                        [call, "rt_ffi_ptr_add_raw", s, 'end']
+                    ],
+                    [
+                        xa_append_fast(
+                            ['let', [[out, i64, [call, "rt_ffi_ptr_add_raw", base, off]]], [call, "rt_ffi_ptr_add_raw", out, 8]],
+                            xa_air_rt_pal_ffi_parse_i64_body()
+                        )
+                    ]
+                )
+            ]
+        )
+    ].
+
 %% Cold slow paths for the zero-copy FFI scan, span-eq, copy-at, and memcpy entrypoints.
 %% Kept out-of-line so the hot entrypoints contain zero calls and compile 100% frameless.
 % local
@@ -3046,6 +3494,11 @@ xa_air_rt_pal_ffi_scan_routines() ->
                 ]
             ]
         ],
-        xa_air_rt_pal_ffi_scan_slow_routines()
+        begin
+            _Th1 = xa_air_rt_pal_ffi_parse_i64_routines(),
+            _Th2 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _Th1),
+            _Th3 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _Th2),
+            xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _Th3)
+        end
     ).
 

@@ -1,0 +1,628 @@
+;;; lib/exp/dw/exec_scan.aln -- Vectorized 2,048-row scan, 3VL filter, dict LUT & late materialization
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Implements Section 5.3 scan/filter engine:
+;;;   - Exact 3-valued logic (TriTrue / TriFalse / TriUnknown) & ImpureError expression evaluation
+;;;   - SQL LIKE [ESCAPE] matcher + literal prefix fast path
+;;;   - Per-stripe zone-map pruning (skipping entire stripes with 0 chunk touches)
+;;;   - Tight vectorized SelVec filter loops over i64-vec, i32-vec, f64-vec, ChunkStrDict LUT,
+;;;     and ChunkStrView (u56 prefix7 + byte-slice prefix)
+;;;   - Late materialization projecting surviving SelVec rows into compact DwChunk batches
+
+(module exp.dw.exec_scan
+  (export
+    DwTri TriTrue TriFalse TriUnknown
+    dw-tri-not dw-tri-and dw-tri-or dw-tri-true-p
+    dw-like-match dw-like-literal-prefix
+    dw-eval-expr-row dw-eval-pred-row
+    dw-stripe-pruned-p dw-filter-chunk-sel dw-materialize-chunk
+    dw-scan-table-filtered dw-filter-str-dict-prefix dw-filter-str-view-prefix)
+
+  (import result :as res)
+  (import exp.dw.schema :as s)
+  (import exp.dw.column :as c)
+  (import exp.dw.plan :as p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. 3-Valued Logic (SQL / Relational 3VL)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kleene 3-valued logic result.
+  (data DwTri
+    (TriTrue)
+    (TriFalse)
+    (TriUnknown))
+
+  ;; 3VL logical NOT.
+  (def dw-tri-not ((a DwTri)) -> DwTri
+    (match a (TriTrue (TriFalse)) (TriFalse (TriTrue)) (TriUnknown (TriUnknown))))
+
+  ;; 3VL logical AND (False dominates Unknown).
+  (def dw-tri-and ((a DwTri) (b DwTri)) -> DwTri
+    (match a
+      (TriFalse (TriFalse))
+      (TriTrue b)
+      (TriUnknown (match b (TriFalse (TriFalse)) (_ (TriUnknown))))))
+
+  ;; 3VL logical OR (True dominates Unknown).
+  (def dw-tri-or ((a DwTri) (b DwTri)) -> DwTri
+    (match a
+      (TriTrue (TriTrue))
+      (TriFalse b)
+      (TriUnknown (match b (TriTrue (TriTrue)) (_ (TriUnknown))))))
+
+  ;; True iff t3 is TriTrue (Filter keeps rows strictly on TriTrue).
+  (def dw-tri-true-p ((t3 DwTri)) -> bool
+    (match t3 (TriTrue t) (_ nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. SQL LIKE Matcher & Literal Prefix Extraction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Iterative backtracking SQL LIKE matcher over s[si..sn) and pat[pi..pn) with escape byte esc (-1 = none).
+  (def- like-loop ((st str) (si i64) (sn i64) (pat str) (pi i64) (pn i64)
+                   (esc i64) (star-p i64) (star-s i64)) -> bool
+    (cond
+      ((and (fx< pi pn) (fx>= esc 0) (fx= (byte pat pi) esc) (fx< (fx+ pi 1) pn))
+       (cond
+         ((and (fx< si sn) (fx= (byte st si) (byte pat (fx+ pi 1))))
+          (like-loop st (fx+ si 1) sn pat (fx+ pi 2) pn esc star-p star-s))
+         ((fx>= star-p 0)
+          (like-loop st (fx+ star-s 1) sn pat star-p pn esc star-p (fx+ star-s 1)))
+         (t nil)))
+      ((and (fx< pi pn) (fx= (byte pat pi) 37))
+       ;; '%' wildcard: record backtrack point
+       (like-loop st si sn pat (fx+ pi 1) pn esc (fx+ pi 1) si))
+      ((and (fx< pi pn) (fx< si sn) (or (fx= (byte pat pi) 95) (fx= (byte pat pi) (byte st si))))
+       ;; '_' single-byte wildcard or exact byte match
+       (like-loop st (fx+ si 1) sn pat (fx+ pi 1) pn esc star-p star-s))
+      ((and (fx= si sn) (fx= pi pn)) t)
+      ((fx>= star-p 0)
+       (if (fx< star-s sn)
+         (like-loop st (fx+ star-s 1) sn pat star-p pn esc star-p (fx+ star-s 1))
+         nil))
+      (t nil)))
+
+  ;; Match string st against SQL LIKE pattern pat with optional escape byte esc (-1 for no escape).
+  (def dw-like-match ((st str) (pat str) (esc i64)) -> bool
+    (like-loop st 0 (len st) pat 0 (len pat) esc -1 -1))
+
+  ;; Check whether pat is a pure literal prefix pattern "<literal>%" with no wildcards in <literal>.
+  (def- like-pfx-scan ((pat str) (i i64) (n i64) (esc i64)) -> (? str)
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx= (byte pat i) 37) (fx= (fx+ i 1) n)) (sub pat 0 i))
+      ((or (fx= (byte pat i) 37) (fx= (byte pat i) 95) (and (fx>= esc 0) (fx= (byte pat i) esc))) nil)
+      (t (like-pfx-scan pat (fx+ i 1) n esc))))
+
+  ;; Extract pure literal prefix from LIKE pattern "<literal>%", or nil if general LIKE is needed.
+  (def dw-like-literal-prefix ((pat str) (esc i64)) -> (? str)
+    (like-pfx-scan pat 0 (len pat) esc))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Exact Scalar 3VL Expression & Predicate Evaluators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract numeric f64 representation from a numeric DwVal, or nil if non-numeric/NULL.
+  (def- val-as-f64 ((v s/DwVal)) -> (? f64)
+    (match v
+      ((s/DwValF64 x) x)
+      ((s/DwValF32 x) x)
+      ((s/DwValI64 x) (f64 x))
+      ((s/DwValI32 x) (f64 x))
+      (_ nil)))
+
+  ;; Evaluate binary arithmetic op on two non-NULL DwVals (BinDivChecked traps on zero).
+  (def- eval-bin-vals ((op p/DwBinOp) (a s/DwVal) (b s/DwVal)) -> (res/Result s/DwVal s/DwErr)
+    (if (or (s/dw-val-null-p a) (s/dw-val-null-p b))
+      (res/Ok (s/DwValNull))
+      (match a
+        ((s/DwValI64 x)
+         (match b
+           ((s/DwValI64 y)
+            (match op
+              (p/BinAdd (res/Ok (s/DwValI64 (fx+ x y))))
+              (p/BinSub (res/Ok (s/DwValI64 (fx- x y))))
+              (p/BinMul (res/Ok (s/DwValI64 (fx* x y))))
+              (p/BinDivSafe (if (fx= y 0) (res/Ok (s/DwValNull)) (res/Ok (s/DwValI64 (fx/ x y)))))
+              (p/BinDivChecked (if (fx= y 0) (res/Err (s/DwErrOverflow "division by zero")) (res/Ok (s/DwValI64 (fx/ x y)))))))
+           ((s/DwValI32 y) (eval-bin-vals op a (s/DwValI64 y)))
+           (_ (eval-bin-f64 op (f64 x) (val-as-f64 b)))))
+        ((s/DwValI32 x)
+         (match b
+           ((s/DwValI32 y)
+            (match op
+              (p/BinAdd (res/Ok (s/DwValI64 (fx+ x y))))
+              (p/BinSub (res/Ok (s/DwValI64 (fx- x y))))
+              (p/BinMul (res/Ok (s/DwValI64 (fx* x y))))
+              (p/BinDivSafe (if (fx= y 0) (res/Ok (s/DwValNull)) (res/Ok (s/DwValI64 (fx/ x y)))))
+              (p/BinDivChecked (if (fx= y 0) (res/Err (s/DwErrOverflow "division by zero")) (res/Ok (s/DwValI64 (fx/ x y)))))))
+           ((s/DwValI64 _) (eval-bin-vals op (s/DwValI64 x) b))
+           (_ (eval-bin-f64 op (f64 x) (val-as-f64 b)))))
+        ((s/DwValDec64 x sc)
+         (match b
+           ((s/DwValDec64 y _)
+            (match op
+              (p/BinAdd (match (s/dw-dec-add x y) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
+              (p/BinSub (match (s/dw-dec-sub x y) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
+              (p/BinMul (match (s/dw-dec-mul x y sc) ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (s/DwValDec64 r sc)))))
+              (_ (res/Err (s/DwErrUnsupported "Dec64 division not supported")))))
+           (_ (res/Err (s/DwErrTypeError "Dec64 binary operand type mismatch")))))
+        (_
+         (let ((fa (val-as-f64 a))
+               (fb (val-as-f64 b)))
+           (if (or (null fa) (null fb))
+             (res/Err (s/DwErrTypeError "non-numeric arithmetic operand"))
+             (eval-bin-f64 op fa fb)))))))
+
+  ;; Evaluate floating-point binary arithmetic.
+  (def- eval-bin-f64 ((op p/DwBinOp) (a f64) (fb (? f64))) -> (res/Result s/DwVal s/DwErr)
+    (if (null fb)
+      (res/Err (s/DwErrTypeError "non-numeric f64 operand"))
+      (match op
+        (p/BinAdd (res/Ok (s/DwValF64 (s/dw-f64-canon (f64+ a fb)))))
+        (p/BinSub (res/Ok (s/DwValF64 (s/dw-f64-canon (f64- a fb)))))
+        (p/BinMul (res/Ok (s/DwValF64 (s/dw-f64-canon (f64* a fb)))))
+        (p/BinDivSafe (if (f64= fb 0.0) (res/Ok (s/DwValNull)) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ a fb))))))
+        (p/BinDivChecked (if (f64= fb 0.0) (res/Err (s/DwErrOverflow "f64 division by zero")) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ a fb)))))))))
+
+  ;; Evaluate DwExpr against a single row (pvec DwVal).
+  (def dw-eval-expr-row ((e p/DwExpr) (row (pvec s/DwVal))) -> (res/Result s/DwVal s/DwErr)
+    (match e
+      ((p/ExprCol idx)
+       (if (or (fx< idx 0) (fx>= idx (pvec-len row)))
+         (res/Err (s/DwErrInvalidArg "column index out of bounds"))
+         (res/Ok (pvec-ref row idx))))
+      ((p/ExprLit v) (res/Ok v))
+      ((p/ExprBin op l r)
+       (match (dw-eval-expr-row l row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok lv)
+          (match (dw-eval-expr-row r row)
+            ((res/Err err) (res/Err err))
+            ((res/Ok rv) (eval-bin-vals op lv rv))))))
+      ((p/ExprNeg x)
+       (match (dw-eval-expr-row x row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok v)
+          (match v
+            (s/DwValNull (res/Ok (s/DwValNull)))
+            ((s/DwValI64 n) (res/Ok (s/DwValI64 (fx- 0 n))))
+            ((s/DwValI32 n) (res/Ok (s/DwValI64 (fx- 0 n))))
+            ((s/DwValF64 f) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64- 0.0 f)))))
+            ((s/DwValF32 f) (res/Ok (s/DwValF64 (s/dw-f64-canon (f64- 0.0 f)))))
+            (_ (res/Err (s/DwErrTypeError "negation on non-numeric value")))))))
+      ((p/ExprCastF64 x)
+       (match (dw-eval-expr-row x row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok v)
+          (if (s/dw-val-null-p v)
+            (res/Ok (s/DwValNull))
+            (let ((fv (val-as-f64 v)))
+              (if (null fv) (res/Err (s/DwErrTypeError "cannot cast to f64")) (res/Ok (s/DwValF64 (s/dw-f64-canon fv)))))))))
+      ((p/ExprCase cp te ee)
+       (match (dw-eval-pred-row cp row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok t3) (dw-eval-expr-row (if (dw-tri-true-p t3) te ee) row))))))
+
+  ;; Apply 3VL comparison op to two non-NULL DwVals (using DuckDB/PG canonical total order).
+  (def- eval-cmp-nonnull ((op p/DwCmpOp) (a s/DwVal) (b s/DwVal)) -> DwTri
+    (let* ((c-res (s/dw-val-cmp a b))
+           (ok (match op
+                 (p/CmpEq (fx= c-res 0))
+                 (p/CmpNe (not (fx= c-res 0)))
+                 (p/CmpLt (fx< c-res 0))
+                 (p/CmpLe (fx<= c-res 0))
+                 (p/CmpGt (fx> c-res 0))
+                 (p/CmpGe (fx>= c-res 0)))))
+      (if ok (TriTrue) (TriFalse))))
+
+  ;; Evaluate SQL 3VL IN list membership for val v against vals[i..n).
+  (def- eval-in-loop ((v s/DwVal) (vals (pvec s/DwVal)) (i i64) (n i64) (saw-null bool)) -> DwTri
+    (if (fx>= i n)
+      (if saw-null (TriUnknown) (TriFalse))
+      (let ((cur (pvec-ref vals i)))
+        (cond
+          ((s/dw-val-null-p cur) (eval-in-loop v vals (fx+ i 1) n t))
+          ((s/dw-val-null-p v) (eval-in-loop v vals (fx+ i 1) n t))
+          ((s/dw-val-eq v cur) (TriTrue))
+          (t (eval-in-loop v vals (fx+ i 1) n saw-null))))))
+
+  ;; Evaluate DwPred in exact 3-valued logic against a single row (pvec DwVal).
+  (def dw-eval-pred-row ((pred p/DwPred) (row (pvec s/DwVal))) -> (res/Result DwTri s/DwErr)
+    (match pred
+      (p/PredTrue (res/Ok (TriTrue)))
+      (p/PredFalse (res/Ok (TriFalse)))
+      ((p/PredCmp op l r)
+       (match (dw-eval-expr-row l row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok lv)
+          (match (dw-eval-expr-row r row)
+            ((res/Err err) (res/Err err))
+            ((res/Ok rv)
+             (if (or (s/dw-val-null-p lv) (s/dw-val-null-p rv))
+               (res/Ok (TriUnknown))
+               (res/Ok (eval-cmp-nonnull op lv rv))))))))
+      ((p/PredBetween e lo hi)
+       (match (dw-eval-pred-row (p/PredCmp (p/CmpGe) e lo) row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok t1)
+          (match (dw-eval-pred-row (p/PredCmp (p/CmpLe) e hi) row)
+            ((res/Err err) (res/Err err))
+            ((res/Ok t2) (res/Ok (dw-tri-and t1 t2)))))))
+      ((p/PredIsNull e)
+       (match (dw-eval-expr-row e row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok v) (res/Ok (if (s/dw-val-null-p v) (TriTrue) (TriFalse))))))
+      ((p/PredIsNotNull e)
+       (match (dw-eval-expr-row e row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok v) (res/Ok (if (s/dw-val-null-p v) (TriFalse) (TriTrue))))))
+      ((p/PredPrefix col pfx)
+       (let ((v (pvec-ref row col)))
+         (match v
+           (s/DwValNull (res/Ok (TriUnknown)))
+           ((s/DwValStr st) (res/Ok (if (s/dw-str-starts-with st pfx) (TriTrue) (TriFalse))))
+           ((s/DwValBytes st) (res/Ok (if (s/dw-str-starts-with st pfx) (TriTrue) (TriFalse))))
+           (_ (res/Err (s/DwErrTypeError "PREFIX on non-string column"))))))
+      ((p/PredLike col pat esc)
+       (let ((v (pvec-ref row col)))
+         (match v
+           (s/DwValNull (res/Ok (TriUnknown)))
+           ((s/DwValStr st) (res/Ok (if (dw-like-match st pat esc) (TriTrue) (TriFalse))))
+           (_ (res/Err (s/DwErrTypeError "LIKE on non-string column"))))))
+      ((p/PredIn e vals neg)
+       (match (dw-eval-expr-row e row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok v)
+          (let ((base (if (fx= (pvec-len vals) 0)
+                        (TriFalse)
+                        (eval-in-loop v vals 0 (pvec-len vals) nil))))
+            (res/Ok (if neg (dw-tri-not base) base))))))
+      ((p/PredAnd l r)
+       (match (dw-eval-pred-row l row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok t1)
+          (match (dw-eval-pred-row r row)
+            ((res/Err err) (res/Err err))
+            ((res/Ok t2) (res/Ok (dw-tri-and t1 t2)))))))
+      ((p/PredOr l r)
+       (match (dw-eval-pred-row l row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok t1)
+          (match (dw-eval-pred-row r row)
+            ((res/Err err) (res/Err err))
+            ((res/Ok t2) (res/Ok (dw-tri-or t1 t2)))))))
+      ((p/PredNot x)
+       (match (dw-eval-pred-row x row)
+         ((res/Err err) (res/Err err))
+         ((res/Ok t1) (res/Ok (dw-tri-not t1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Stripe Zone-Map Pruning & Fast Vectorized SelVec Filters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Test all extracted zone-map checks against stripe st; returns t iff stripe can be skipped.
+  (def- checks-prune-loop ((zms (pvec c/DwZoneMap)) (chks (list (tuple i64 c/DwZoneOp s/DwVal s/DwVal)))) -> bool
+    (if (null chks)
+      nil
+      (let* ((ck (car chks))
+             (cidx (vec-ref ck 0)))
+        (if (and (fx>= cidx 0) (fx< cidx (pvec-len zms))
+                 (not (c/dw-zone-may-match (pvec-ref zms cidx) (vec-ref ck 1) (vec-ref ck 2) (vec-ref ck 3))))
+          t
+          (checks-prune-loop zms (cdr chks))))))
+
+  ;; True iff stripe st is proven to contain 0 rows matching total predicate pred.
+  (def dw-stripe-pruned-p ((st c/DwStripe) (pred (? p/DwPred))) -> bool
+    (if (or (null pred) (not (p/dw-pred-total-p pred)))
+      nil
+      (checks-prune-loop (c/dwstripe-zones st) (p/dw-pred-extract-zone-checks pred))))
+
+  ;; Build boolean dictionary-code LUT u8-vec for ChunkStrDict prefix matching (Q5 fast path!).
+  (def- build-dict-pfx-lut ((dict (pvec str)) (pfx str) (out !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let ((ok (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0)))
+        (build-dict-pfx-lut dict pfx (u8-vec-set out i ok) (fx+ i 1) n))))
+
+  ;; Filter active SelVec indices through a dictionary-code boolean LUT.
+  (def- filter-dict-lut-loop ((codes i32-vec) (val (? i64-vec)) (lut u8-vec)
+                              (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (and (c/dw-valid-get val r) (fx= (u8-vec-ref lut (i32-vec-ref codes r)) 1))
+          (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-dict-lut-loop codes val lut in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Fast vectorized ChunkStrDict prefix filter using per-chunk dict LUT (Q5).
+  (def dw-filter-str-dict-prefix ((col c/DwColChunk) (pfx str) (sel c/DwSelVec)) -> c/DwSelVec
+    (match col
+      ((c/ChunkStrDict codes dict val)
+       (let* ((dlen (pvec-len dict))
+              (lut (build-dict-pfx-lut dict pfx (u8-vec-make dlen 0) 0 dlen))
+              (n (c/dwselvec-len sel)))
+         (filter-dict-lut-loop codes val lut (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+      (_ sel)))
+
+  ;; Fast vectorized ChunkStrView prefix filter using u56 prefix7 pre-filter + string-eq-at (Q10!).
+  (def- filter-str-view-pfx-loop ((offs i64-vec) (bs str) (pfx7-v i64-vec) (val (? i64-vec))
+                                  (pfx str) (plen i64) (p7-target i64) (p7-mask i64)
+                                  (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i))
+             (ok (and (c/dw-valid-get val r)
+                      (fx= (fxand (i64-vec-ref pfx7-v r) p7-mask) p7-target)
+                      (let* ((s0 (i64-vec-ref offs r))
+                             (s1 (i64-vec-ref offs (fx+ r 1))))
+                        (and (fx<= plen (fx- s1 s0))
+                             (string-eq-at bs s0 pfx))))))
+        (if ok
+          (filter-str-view-pfx-loop offs bs pfx7-v val pfx plen p7-target p7-mask
+                                    in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-str-view-pfx-loop offs bs pfx7-v val pfx plen p7-target p7-mask
+                                    in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Fast vectorized ChunkStrView literal prefix filter (Q10).
+  (def dw-filter-str-view-prefix ((col c/DwColChunk) (pfx str) (sel c/DwSelVec)) -> c/DwSelVec
+    (match col
+      ((c/ChunkStrView offs bs pfx7-v val)
+       (let* ((plen (len pfx))
+              (k (if (fx< plen 7) plen 7))
+              (shift (fx* (fx- 7 k) 8))
+              (mask (fxand (fxshl 72057594037927935 shift) 72057594037927935))
+              (target (fxand (s/dw-str-prefix7 pfx) mask))
+              (n (c/dwselvec-len sel)))
+         (filter-str-view-pfx-loop offs bs pfx7-v val pfx plen target mask
+                                   (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+      (_ sel)))
+
+  ;; Fast vectorized i64 comparison loop over active SelVec.
+  (def- filter-i64-cmp-loop ((d i64-vec) (val (? i64-vec)) (op p/DwCmpOp) (k i64)
+                             (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i))
+             (ok (and (c/dw-valid-get val r)
+                      (let ((x (i64-vec-ref d r)))
+                        (match op
+                          (p/CmpEq (= x k))
+                          (p/CmpNe (not (= x k)))
+                          (p/CmpLt (< x k))
+                          (p/CmpLe (<= x k))
+                          (p/CmpGt (> x k))
+                          (p/CmpGe (>= x k)))))))
+        (if ok
+          (filter-i64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i64-cmp-loop d val op k in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Fast vectorized i32 comparison loop over active SelVec.
+  (def- filter-i32-cmp-loop ((d i32-vec) (val (? i64-vec)) (op p/DwCmpOp) (k i64)
+                             (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i))
+             (ok (and (c/dw-valid-get val r)
+                      (let ((x (i32-vec-ref d r)))
+                        (match op
+                          (p/CmpEq (fx= x k))
+                          (p/CmpNe (not (fx= x k)))
+                          (p/CmpLt (fx< x k))
+                          (p/CmpLe (fx<= x k))
+                          (p/CmpGt (fx> x k))
+                          (p/CmpGe (fx>= x k)))))))
+        (if ok
+          (filter-i32-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i32-cmp-loop d val op k in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Fast vectorized f64 comparison loop (total-order canonical) over active SelVec.
+  (def- filter-f64-cmp-loop ((d f64-vec) (val (? i64-vec)) (op p/DwCmpOp) (k f64)
+                             (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i))
+             (ok (and (c/dw-valid-get val r)
+                      (let ((cm (s/dw-f64-cmp-total (f64-vec-ref d r) k)))
+                        (match op
+                          (p/CmpEq (fx= cm 0))
+                          (p/CmpNe (not (fx= cm 0)))
+                          (p/CmpLt (fx< cm 0))
+                          (p/CmpLe (fx<= cm 0))
+                          (p/CmpGt (fx> cm 0))
+                          (p/CmpGe (fx>= cm 0)))))))
+        (if ok
+          (filter-f64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-f64-cmp-loop d val op k in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Fast vectorized i64 BETWEEN loop over active SelVec.
+  (def- filter-i64-between-loop ((d i64-vec) (val (? i64-vec)) (lo i64) (hi i64)
+                                 (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i in-len)
+      (c/make-dwselvec out o)
+      (let* ((r (i32-vec-ref in-idx i))
+             (x (i64-vec-ref d r)))
+        (if (and (c/dw-valid-get val r) (>= x lo) (<= x hi))
+          (filter-i64-between-loop d val lo hi in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i64-between-loop d val lo hi in-idx in-len (fx+ i 1) out o)))))
+
+  ;; Extract one row as (pvec DwVal) for general fallback predicate evaluation.
+  (def- extract-chunk-row-loop ((sc s/DwSchema) (cols (pvec c/DwColChunk)) (r i64)
+                                (ci i64) (nc i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= ci nc)
+      acc
+      (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
+        (extract-chunk-row-loop sc cols r (fx+ ci 1) nc
+                                (pvec-push acc (c/dw-col-val-at ty (pvec-ref cols ci) r))))))
+
+  ;; General fallback filter loop evaluating arbitrary 3VL predicate per active row.
+  (def- filter-general-loop ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred)
+                             (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64))
+                             -> (res/Result c/DwSelVec s/DwErr)
+    (if (fx>= i in-len)
+      (res/Ok (c/make-dwselvec out o))
+      (let* ((r (i32-vec-ref in-idx i))
+             (row (extract-chunk-row-loop sc (c/dwchunk-cols ch) r 0 (s/dw-schema-col-count sc) (pvec-empty))))
+        (match (dw-eval-pred-row pred row)
+          ((res/Err e) (res/Err e))
+          ((res/Ok t3)
+           (if (dw-tri-true-p t3)
+             (filter-general-loop sc ch pred in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+             (filter-general-loop sc ch pred in-idx in-len (fx+ i 1) out o)))))))
+
+  ;; Filter active SelVec on DwChunk ch using specialized vectorized fast paths with general fallback.
+  (def dw-filter-chunk-sel ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred) (sel c/DwSelVec))
+                           -> (res/Result c/DwSelVec s/DwErr)
+    (if (fx= (c/dwselvec-len sel) 0)
+      (res/Ok sel)
+      (match pred
+        (p/PredTrue (res/Ok sel))
+        (p/PredFalse (res/Ok (c/make-dwselvec (i32-vec-make 0 0) 0)))
+        ((p/PredAnd l r)
+         (match (dw-filter-chunk-sel sc ch l sel)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sel1) (dw-filter-chunk-sel sc ch r sel1))))
+        ((p/PredPrefix col-idx pfx)
+         (let ((col (pvec-ref (c/dwchunk-cols ch) col-idx)))
+           (match col
+             ((c/ChunkStrDict _ _ _) (res/Ok (dw-filter-str-dict-prefix col pfx sel)))
+             ((c/ChunkStrView _ _ _ _) (res/Ok (dw-filter-str-view-prefix col pfx sel)))
+             (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
+                                     (i32-vec-make (c/dwselvec-len sel) 0) 0)))))
+        ((p/PredLike col-idx pat esc)
+         (let ((pfx (dw-like-literal-prefix pat esc)))
+           (if (not (null pfx))
+             (dw-filter-chunk-sel sc ch (p/PredPrefix col-idx pfx) sel)
+             (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
+                                  (i32-vec-make (c/dwselvec-len sel) 0) 0))))
+        ((p/PredBetween (p/ExprCol col-idx) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi)))
+         (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+           ((c/ChunkI64 d val)
+            (let ((n (c/dwselvec-len sel)))
+              (res/Ok (filter-i64-between-loop d val lo hi (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+           (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
+                                   (i32-vec-make (c/dwselvec-len sel) 0) 0))))
+        ((p/PredCmp op (p/ExprCol col-idx) (p/ExprLit lit))
+         (let ((col (pvec-ref (c/dwchunk-cols ch) col-idx))
+               (n (c/dwselvec-len sel)))
+           (match col
+             ((c/ChunkI64 d val)
+              (match lit
+                ((s/DwValI64 k) (res/Ok (filter-i64-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                ((s/DwValI32 k) (res/Ok (filter-i64-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+             ((c/ChunkI32 d val)
+              (match lit
+                ((s/DwValI32 k) (res/Ok (filter-i32-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                ((s/DwValI64 k) (res/Ok (filter-i32-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+             ((c/ChunkF64 d val)
+              (match lit
+                ((s/DwValF64 k) (res/Ok (filter-f64-cmp-loop d val op k (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                ((s/DwValI64 k) (res/Ok (filter-f64-cmp-loop d val op (f64 k) (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+             (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))))
+        (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
+                                (i32-vec-make (c/dwselvec-len sel) 0) 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Late Materialization of Surviving SelVec Rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Gather surviving rows from validity bitmap bm into a fresh compact bitmap.
+  (def- gather-valid-loop ((bm i64-vec) (idx i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (gather-valid-loop bm idx (fx+ i 1) n (c/dw-valid-set out i (c/dw-valid-get bm (i32-vec-ref idx i))))))
+
+  ;; Gather i64-vec lanes indexed by SelVec.
+  (def- gather-i64-loop ((d i64-vec) (idx i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (gather-i64-loop d idx (fx+ i 1) n (i64-vec-set out i (i64-vec-ref d (i32-vec-ref idx i))))))
+
+  ;; Gather i32-vec lanes indexed by SelVec.
+  (def- gather-i32-loop ((d i32-vec) (idx i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n) out (gather-i32-loop d idx (fx+ i 1) n (i32-vec-set out i (i32-vec-ref d (i32-vec-ref idx i))))))
+
+  ;; Gather f64-vec lanes indexed by SelVec into reversed list -> f64-vec.
+  (def- gather-f64-rev ((d f64-vec) (idx i32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (gather-f64-rev d idx (fx- i 1) (cons (f64-vec-ref d (i32-vec-ref idx i)) acc))))
+
+  ;; Gather f32-vec lanes indexed by SelVec.
+  (def- gather-f32-loop ((d f32-vec) (idx i32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out (gather-f32-loop d idx (fx+ i 1) n (f32-vec-set out i (f32-vec-ref d (i32-vec-ref idx i))))))
+
+  ;; Gather u8-vec lanes indexed by SelVec.
+  (def- gather-u8-loop ((d u8-vec) (idx i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (gather-u8-loop d idx (fx+ i 1) n (u8-vec-set out i (u8-vec-ref d (i32-vec-ref idx i))))))
+
+  ;; Gather strings from ChunkStrView/ChunkBytes indexed by SelVec.
+  (def- gather-strs-loop ((col c/DwColChunk) (idx i32-vec) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc (gather-strs-loop col idx (fx+ i 1) n (pvec-push acc (c/dw-col-str-at col (i32-vec-ref idx i))))))
+
+  ;; Compact one column chunk according to selection vector sel.
+  (def- materialize-col ((col c/DwColChunk) (sel c/DwSelVec)) -> c/DwColChunk
+    (let* ((n (c/dwselvec-len sel))
+           (idx (c/dwselvec-idx sel))
+           (old-bm (c/dw-col-valid col))
+           (nbm (if (null old-bm) nil (gather-valid-loop old-bm idx 0 n (i64-vec-make (c/dw-valid-words n) 0)))))
+      (match col
+        ((c/ChunkI64 d _) (c/ChunkI64 (gather-i64-loop d idx 0 n (i64-vec-make n 0)) nbm))
+        ((c/ChunkI32 d _) (c/ChunkI32 (gather-i32-loop d idx 0 n (i32-vec-make n 0)) nbm))
+        ((c/ChunkF64 d _) (c/ChunkF64 (f64-vec-from-list (gather-f64-rev d idx (fx- n 1) nil)) nbm))
+        ((c/ChunkF32 d _) (c/ChunkF32 (gather-f32-loop d idx 0 n (f32-vec-make n 0.0)) nbm))
+        ((c/ChunkBool d _) (c/ChunkBool (gather-u8-loop d idx 0 n (u8-vec-make n 0)) nbm))
+        ((c/ChunkStrDict codes dict _) (c/ChunkStrDict (gather-i32-loop codes idx 0 n (i32-vec-make n 0)) dict nbm))
+        ((c/ChunkStrView _ _ _ _) (c/dw-col-make-str-view (gather-strs-loop col idx 0 n (pvec-empty)) nbm))
+        ((c/ChunkBytes _ _ _)
+         (let ((sv (c/dw-col-make-str-view (gather-strs-loop col idx 0 n (pvec-empty)) nbm)))
+           (match sv ((c/ChunkStrView o b _ _) (c/ChunkBytes o b nbm)) (_ sv))))
+        (_ col))))
+
+  ;; Materialize only projected column indices proj-cols for rows selected by sel.
+  (def- mat-cols-loop ((ch c/DwChunk) (proj (pvec i64)) (sel c/DwSelVec)
+                       (i i64) (n i64) (acc (pvec c/DwColChunk))) -> c/DwChunk
+    (if (fx>= i n)
+      (c/make-dwchunk (c/dwselvec-len sel) acc)
+      (let ((col (pvec-ref (c/dwchunk-cols ch) (pvec-ref proj i))))
+        (mat-cols-loop ch proj sel (fx+ i 1) n (pvec-push acc (materialize-col col sel))))))
+
+  ;; Late-materialize projected columns of ch for surviving SelVec rows.
+  (def dw-materialize-chunk ((ch c/DwChunk) (proj (pvec i64)) (sel c/DwSelVec)) -> c/DwChunk
+    (mat-cols-loop ch proj sel 0 (pvec-len proj) (pvec-empty)))
+
+  ;; Scan and filter chunks [ci..nc) of one stripe, appending non-empty materialized chunks.
+  (def- scan-chunks-loop ((sc s/DwSchema) (chs (pvec c/DwChunk)) (proj (pvec i64))
+                          (pred (? p/DwPred)) (ci i64) (nc i64) (acc (pvec c/DwChunk)))
+                          -> (res/Result (pvec c/DwChunk) s/DwErr)
+    (if (fx>= ci nc)
+      (res/Ok acc)
+      (let* ((ch (pvec-ref chs ci))
+             (sel0 (c/dw-sel-all (c/dwchunk-rows ch))))
+        (if (null pred)
+          (scan-chunks-loop sc chs proj pred (fx+ ci 1) nc
+                            (pvec-push acc (dw-materialize-chunk ch proj sel0)))
+          (match (dw-filter-chunk-sel sc ch pred sel0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sel1)
+             (if (fx= (c/dwselvec-len sel1) 0)
+               (scan-chunks-loop sc chs proj pred (fx+ ci 1) nc acc)
+               (scan-chunks-loop sc chs proj pred (fx+ ci 1) nc
+                                 (pvec-push acc (dw-materialize-chunk ch proj sel1))))))))))
+
+  ;; Scan all surviving stripes of tbl applying zone-map pruning, vectorized filter & late materialization.
+  (def- scan-stripes-loop ((sc s/DwSchema) (stripes (pvec c/DwStripe)) (proj (pvec i64))
+                           (pred (? p/DwPred)) (si i64) (ns i64) (acc (pvec c/DwChunk)))
+                           -> (res/Result (pvec c/DwChunk) s/DwErr)
+    (if (fx>= si ns)
+      (res/Ok acc)
+      (let ((st (pvec-ref stripes si)))
+        (if (dw-stripe-pruned-p st pred)
+          (scan-stripes-loop sc stripes proj pred (fx+ si 1) ns acc)
+          (match (scan-chunks-loop sc (c/dwstripe-chunks st) proj pred 0 (pvec-len (c/dwstripe-chunks st)) acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc1) (scan-stripes-loop sc stripes proj pred (fx+ si 1) ns acc1)))))))
+
+  ;; Execute filtered projected table scan returning surviving materialized DwChunks.
+  (def dw-scan-table-filtered ((tbl c/DwTable) (proj (pvec i64)) (pred (? p/DwPred)))
+                              -> (res/Result (pvec c/DwChunk) s/DwErr)
+    (let ((stripes (c/dwtable-stripes tbl)))
+      (scan-stripes-loop (c/dwtable-schema tbl) stripes proj pred 0 (pvec-len stripes) (pvec-empty)))))

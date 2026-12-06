@@ -1261,6 +1261,10 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"}
 	} else if alEqual(name, "ffi-copy-at") {
 		return []any{5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"}
+	} else if alEqual(name, "ffi-scan-copy-json-str") {
+		return []any{6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"}
+	} else if alEqual(name, "ffi-parse-i64-to") {
+		return []any{5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -1355,6 +1359,20 @@ func xaBuiltinInfoFd(name any) any {
 		return []any{1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"}
 	} else if alEqual(name, "fd-flock") {
 		return []any{2, "rt_b_fd_flock", "rt_clo_fd_flock"}
+	} else if alEqual(name, "fd-mmap-ro") {
+		return []any{3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"}
+	} else if alEqual(name, "fd-munmap") {
+		return []any{1, "rt_b_fd_munmap", "rt_clo_fd_munmap"}
+	} else if alEqual(name, "fd-mmap-len") {
+		return []any{1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"}
+	} else if alEqual(name, "fd-mmap-read-u8") {
+		return []any{3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"}
+	} else if alEqual(name, "fd-mmap-read-i64") {
+		return []any{2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"}
+	} else if alEqual(name, "fd-mmap-read-i64-vec") {
+		return []any{3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"}
+	} else if alEqual(name, "fd-mmap-read-f64-vec") {
+		return []any{3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"}
 	} else {
 		return nil
 	}
@@ -1484,6 +1502,8 @@ func xaBuiltinInfoSt(name any) any {
 		return []any{2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"}
 	} else if alEqual(name, "strbuf-push-slice!") {
 		return []any{4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"}
+	} else if alEqual(name, "strbuf-push-backref!") {
+		return []any{3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"}
 	} else if alEqual(name, "strbuf-push-i64!") {
 		return []any{2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"}
 	} else if alEqual(name, "strbuf-to-str") {
@@ -1746,6 +1766,12 @@ func xaBuiltinInfoU(name any) any {
 		return []any{3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"}
 	} else if alEqual(name, "unix-close") {
 		return []any{1, "rt_b_unix_close", "rt_clo_unix_close"}
+	} else if alEqual(name, "uring-probe") {
+		return []any{0, "rt_b_uring_probe", "rt_clo_uring_probe"}
+	} else if alEqual(name, "uring-batch-pwrite-sync") {
+		return []any{4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"}
+	} else if alEqual(name, "uring-batch-pread-u8") {
+		return []any{3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"}
 	} else {
 		return xaBuiltinInfoU8(name)
 	}
@@ -4025,7 +4051,9 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 		} else {
 			return 0
 		}
-	} else if (alEqual(argc, 5) && alEqual(hname, "ffi-copy-at")) {
+	} else if (alEqual(argc, 5) && alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to"))) {
+		return 1
+	} else if (alEqual(argc, 6) && alEqual(hname, "ffi-scan-copy-json-str")) {
 		return 1
 	} else {
 		return 0

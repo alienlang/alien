@@ -650,7 +650,7 @@ function xacAppleAcrObjArgv(opts, compiler, objPath) {
   const r2a = xacPushOptKv(r2, "--gc-size", opts.get("gc-size"));
   const r2b = xacPushOptKv(r2a, "--emit-header", opts.get("emit-header"));
   const r2c = xacPushOptKv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
-  const lseF = (al_truthy(xacA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
+  const lseF = (al_truthy(xacAnyA64TargetP(opts)) ? xacA64LseFlag(opts) : null);
   const r2d = ((!(lseF === null)) ? cons(lseF, r2c) : r2c);
   const r3 = cons((al_truthy(opts.get("o2")) ? "-O2" : "-O1"), r2d);
   const r4 = xacPushOptKv(r3, "--file", opts.get("file"));

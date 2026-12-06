@@ -2600,6 +2600,10 @@ def xa_air_l_rt_builtin_lo(hn):
         return [3, 3, "rt_ffi_span_eq", "ffi"]
     elif al_equal(hn, "ffi-copy-at"):
         return [5, 5, "rt_ffi_copy_at", "ffi"]
+    elif al_equal(hn, "ffi-scan-copy-json-str"):
+        return [6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
+    elif al_equal(hn, "ffi-parse-i64-to"):
+        return [5, 5, "rt_ffi_parse_i64_to", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec"):
         return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec-into!"):
@@ -2642,6 +2646,20 @@ def xa_air_l_rt_builtin_lo(hn):
         return [1, 1, "rt_b_fd_fsync_dir", "fs-rw"]
     elif al_equal(hn, "fd-flock"):
         return [2, 2, "rt_b_fd_flock", "fs-rw"]
+    elif al_equal(hn, "fd-mmap-ro"):
+        return [3, 3, "rt_b_fd_mmap_ro", "fs-ro"]
+    elif al_equal(hn, "fd-munmap"):
+        return [1, 1, "rt_b_fd_munmap", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-len"):
+        return [1, 1, "rt_b_fd_mmap_len", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-u8"):
+        return [3, 3, "rt_b_fd_mmap_read_u8", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-i64"):
+        return [2, 2, "rt_b_fd_mmap_read_i64", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-i64-vec"):
+        return [3, 3, "rt_b_fd_mmap_read_i64_vec", "fs-ro"]
+    elif al_equal(hn, "fd-mmap-read-f64-vec"):
+        return [3, 3, "rt_b_fd_mmap_read_f64_vec", "fs-ro"]
     elif al_equal(hn, "__xa_b_f64"):
         return [1, 1, "rt_b_f64", None]
     elif al_equal(hn, "__xa_slice_chk"):
@@ -2754,6 +2772,12 @@ def xa_air_l_rt_builtin_hi(hn):
         return [1, 1, "rt_b_write_stdout", "io"]
     elif al_equal(hn, "xa-try"):
         return [1, 1, "rt_b_xa_try", "try"]
+    elif al_equal(hn, "uring-probe"):
+        return [0, 0, "rt_b_uring_probe", "fs-ro"]
+    elif al_equal(hn, "uring-batch-pwrite-sync"):
+        return [4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"]
+    elif al_equal(hn, "uring-batch-pread-u8"):
+        return [3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"]
     else:
         return None
 
