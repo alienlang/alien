@@ -571,10 +571,56 @@
         (xa-air-m4b-dedup-refs-loop (cdr xs) (xa-sb-put x t seen) (cons x acc))
         (xa-air-m4b-dedup-refs-loop (cdr xs) seen acc)))))
 
-;; Fused M4b worker inner loop: H-opt -> H2L -> L-opt -> optional `--profile` fid tag (`pctx` = `(funs . top-fn)`)
-;; -> x86-64 codegen -> peephole -> stream, collecting runtime-shaker refs, builtin-closure refs, and JIT use.
-(def xa-air-m4b-par-fused-chunk-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
-                                      jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
+;; Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
+;; collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
+(def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx acc)
+  (if (null hfuncs)
+    (list (reverse acc) jit-p bclo-seen bclo-acc rt-acc)
+    (let* ((afn1 (xa-air-opt-h-fn (car hfuncs)))
+           (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
+           (afn3 (xa-air-opt-l-fn afn2))
+           (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
+           (blks (xa-air-fn-blocks afn3))
+           (nb (xa-air-v-nblks blks))
+           (fn-refs (if jit-p nil (xa-air-rt-shake-scan-blks blks 0 nb nil)))
+           (br (if jit-p
+                 (cons bclo-seen bclo-acc)
+                 (xa-air-rt-collect-blks-bclos blks 0 nb bclo-tbl bclo-seen bclo-acc)))
+           (nb-seen (car br))
+           (nb-acc (cdr br))
+           (jit1 (or jit-p
+                     (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn3))
+                     (xa-air-m4b-any-full-runtime-ref-p fn-refs)
+                     (xa-air-m4b-any-full-runtime-ref-p nb-acc)))
+           (rr (if jit1
+                 (cons rt-seen rt-acc)
+                 (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc))))
+      (xa-air-m4b-par-fused-lower-loop (cdr hfuncs) data-kinds bclo-tbl
+        jit1 nb-seen nb-acc (car rr) (cdr rr) pctx (cons afn4 acc)))))
+
+;; Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
+(def- xa-air-m4b-par-fused-be-loop (lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)
+  (if (null lfuncs)
+    (list mod sst sdefs)
+    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car lfuncs) fn-lbl-map data-map mod nil nil target nil nogc-fns nhr-ctx)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-mod (nth 1 payload))
+               (opt0 (xa-peephole-o2 ir-list))
+               (qsl (xa-qs-new-lbls (xa-cmod-xcmquos new-mod) (xa-cmod-xcmquos mod) new-mod nil))
+               (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
+               (streamed (xa-par-stream-fn opt sst sdefs))
+               (nsst (car streamed))
+               (nsdefs (cdr streamed)))
+          (xa-air-m4b-par-fused-be-loop (cdr lfuncs) fn-lbl-map data-map
+            (xa-par-reset-code new-mod) nsst nsdefs target nogc-fns nhr-ctx))))))
+
+;; Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
+;; codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+(def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target nhr-ctx
+                                        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
   (if (null hfuncs)
     (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
     (let* ((afn1 (xa-air-opt-h-fn (car hfuncs)))
@@ -596,7 +642,7 @@
            (rr (if jit1
                  (cons rt-seen rt-acc)
                  (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
-           (res (xa-be-x64-compile-fn-with-tgt afn4 fn-lbl-map data-map mod nil nil target)))
+           (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil nil nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -608,8 +654,22 @@
                (streamed (xa-par-stream-fn opt sst sdefs))
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
-          (xa-air-m4b-par-fused-chunk-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
-            (xa-par-reset-code new-mod) nsst nsdefs target jit1 nb-seen nb-acc (car rr) (cdr rr) pctx))))))
+          (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
+            (xa-par-reset-code new-mod) nsst nsdefs target nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx))))))
+
+;; Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
+;; 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
+(def xa-air-m4b-par-fused-chunk-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+                                      jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
+  (if (fx> (xa-list-len hfuncs) 32)
+    (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+      (cons 'local (xa-air-ra-target-x64-for-nhr target)) jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
+    (let* ((lr (xa-air-m4b-par-fused-lower-loop hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx nil))
+           (lfuncs (nth 0 lr))
+           (nogc-fns (xa-be-x64-compute-nogc-fns lfuncs))
+           (nhr-ctx (xa-be-x64-mk-nhr-ctx lfuncs target))
+           (br (xa-air-m4b-par-fused-be-loop lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)))
+      (list (nth 0 br) (nth 1 br) (nth 2 br) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr)))))
 
 ;; Whether source-level instrumentation requires preserving M4b calls as written.
 (def xa-air-m4b-no-inline-p (cmod prof)
@@ -1890,7 +1950,7 @@
                  (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))))))
          (final-cmod (car picked))
          (final-fns (cdr picked)))
-    (if (fx>= (xa-list-len final-fns) 16)
+    (if (fx>= (xa-list-len final-fns) 128)
       (xa-air-m4b-finish-hmod-par final-cmod top-fn nil final-fns data chk)
       (let ((_c (xa-air-run-deferred-chk chk)))
         (xa-air-m4b-finish-hmod final-cmod top-fn nil nil t

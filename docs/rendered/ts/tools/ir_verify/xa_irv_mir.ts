@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1334,6 +1334,222 @@ export function xavAmirCsDirtyBit(r: bigint): bigint {
   }
 }
 
+/** Expected negative rbp save offset for `r12` or `r13` declared by `fpm` key 38 (`nhr-meta`), or `0` when undeclared. */
+export function xavAmirNhrExpOff(fpm: XaiFpMap, r: bigint): bigint {
+  const meta = al_map_get_or(fpm, 38n, 0n);
+  const q = ((r === 12n) ? ((meta >> 4n) & 15n) : ((r === 13n) ? (meta & 15n) : 0n));
+  if ((q === 0n)) {
+    return 0n;
+  } else {
+    return al_wrap((0n - al_wrap((q << 3n))));
+  }
+}
+
+/** True when `r12` (`r=12`) or `r13` (`r=13`) has been saved into its declared no-heap-regs frame slot. */
+export function xavAmirNhrSavedP(fpm: XaiFpMap, r: bigint): boolean {
+  return al_bool((!((al_map_get_or(fpm, 39n, 0n) & ((r === 12n) ? 1n : 2n)) === 0n)));
+}
+
+/** True when either `r12` or `r13` is currently dirty (written since save and not yet restored). */
+export function xavAmirNhrDirtyP(fpm: XaiFpMap): boolean {
+  return al_bool((!((al_map_get_or(fpm, 39n, 0n) & 12n) === 0n)));
+}
+
+/** True when `r` (`12` or `13`) is currently dirty in `fpm` key 39. */
+export function xavAmirNhrRegDirtyP(fpm: XaiFpMap, r: bigint): boolean {
+  return al_bool((!((al_map_get_or(fpm, 39n, 0n) & ((r === 12n) ? 4n : 8n)) === 0n)));
+}
+
+/** True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved. */
+export function xavAmirNhrUnsavedDeclP(fpm: XaiFpMap): boolean {
+  return (
+    al_bool(fpm.has(38n)) &&
+    (
+      (
+        al_bool((!(xavAmirNhrExpOff(fpm, 12n) === 0n))) &&
+        al_bool((!(al_truthy(xavAmirNhrSavedP(fpm, 12n)))))
+      ) ||
+      (
+        al_bool((!(xavAmirNhrExpOff(fpm, 13n) === 0n))) &&
+        al_bool((!(al_truthy(xavAmirNhrSavedP(fpm, 13n)))))
+      )
+    )
+  );
+}
+
+/** True when runtime symbol `tgt` is proven non-allocating and free of `r12`/`r13` reads/writes. */
+export function xavAmirRtNhrSafeP(tgt: string, strictNoalloc: XaiStrSet): boolean {
+  return (
+    (al_len(tgt) >= 3n)
+      ? (
+        al_truthy(stringEqAt(tgt, 0n, "rt_"))
+          ? (
+            al_bool(strictNoalloc.has(tgt)) &&
+            (
+              al_bool((!(al_equal(tgt, "rt_rem_slot")))) &&
+              (
+                al_bool((!(al_equal(tgt, "rt_w1d_in_nursery")))) &&
+                (
+                  al_bool((!(al_equal(tgt, "rt_w1d_vec_writable")))) &&
+                  al_bool((!(al_truthy(stringEqAt(tgt, 0n, "rt_arena_")))))
+                )
+              )
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Collect local label definitions `(0 lbl)` of one MIR function into a lookup map. */
+// local
+function xavAmirNhrLocalLbls(insts: readonly unknown[], m: XaiStrSet): XaiStrSet {
+  if ((insts === null)) {
+    return m;
+  } else {
+    const ins = head(insts);
+    return xavAmirNhrLocalLbls(tail(insts), ((pairp(ins) && (head(ins) === 0n)) ? mapPut(m, xavLblKey(nth(1n, ins)), true) : m));
+  }
+}
+
+/** True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag. */
+// local
+function xavAmirNhrHasHdrP(insts: readonly unknown[]): boolean {
+  if ((insts === null)) {
+    return null;
+  } else if ((pairp(head(insts)) &&
+    (head(head(insts)) === 20n) &&
+    numberp(nth(1n, head(insts))) &&
+    (xavAmirNhrHdrMeta(nth(1n, head(insts))) > 0n))) {
+    return true;
+  } else {
+    return xavAmirNhrHasHdrP(tail(insts));
+  }
+}
+
+/**
+ * Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
+ * returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+ */
+// local
+function xavAmirNhrScanInsts(insts: readonly unknown[], l2b: XaiStrSet, strictNoalloc: XaiStrSet, hasHdr: boolean, hasJtbl: boolean, deps: unknown): unknown {
+  if (((deps === null) || (insts === null))) {
+    return deps;
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const [rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
+    const d1 = (((op === 53n) || (op === 59n)) ? null : (((op === 60n) && (!al_truthy(hasJtbl))) ? null : (((op === 20n) && numberp(nth(1n, ins)) && (nth(1n, ins) > 0n) && (nth(1n, ins) < 65536n)) ? null : (((!al_truthy(hasHdr)) && (!(((rmask | wmask) & 12288n) === 0n))) ? null : ((((op === 71n) || (op === 150n)) &&
+      numberp(nth(1n, ins)) &&
+      ((nth(1n, ins) === 208n) || (nth(1n, ins) === 70016n) || (nth(1n, ins) === 70024n))) ? null : (((op === 9n) || (op === 7n) || (op === 8n) || (op === 5n) || (op === 6n)) ? (() => {
+      const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : nth(1n, ins));
+      if (((!(op === 9n)) && l2b.has(xavLblKey(tgt)))) {
+        return deps;
+      } else if ((stringp(tgt) && al_truthy(xavTrapLabelP(tgt)))) {
+        return deps;
+      } else if ((!stringp(tgt))) {
+        return null;
+      } else if (((al_len(tgt) >= 3n) && al_truthy(stringEqAt(tgt, 0n, "rt_")))) {
+        if (al_truthy(xavAmirRtNhrSafeP(tgt, strictNoalloc))) {
+          return deps;
+        } else {
+          return null;
+        }
+      } else {
+        return cons(tgt, (al_eq(deps, true) ? null : deps));
+      }
+    })() : deps))))));
+    return xavAmirNhrScanInsts(tail(insts), l2b, strictNoalloc, hasHdr, hasJtbl, d1);
+  }
+}
+
+/** Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`. */
+// local
+function xavAmirNhrInit(fents: readonly unknown[], strictNoalloc: XaiStrSet, cands: XaiStrSet, edges: readonly unknown[]): unknown {
+  if ((fents === null)) {
+    return cons(cands, edges);
+  } else {
+    const fe = head(fents);
+    const flen = (pairp(fe) ? xavListLen(fe) : -1n);
+    const nm = ((flen >= 5n) ? al_str(nth(0n, fe)) : null);
+    const ngc = ((flen >= 5n) ? nth(1n, fe) : 1n);
+    const insts = ((flen >= 5n) ? nth(4n, fe) : null);
+    const deps = (
+      ((nm === null) || (!(ngc === 0n)))
+        ? null
+        : xavAmirNhrScanInsts(insts, xavAmirNhrLocalLbls(insts, new Map()), strictNoalloc, xavAmirNhrHasHdrP(insts), al_bool((flen === 6n)), true)
+    );
+    return xavAmirNhrInit(tail(fents), strictNoalloc, (al_truthy(deps) ? mapPut(cands, nm, true) : cands), (pairp(deps) ? cons(cons(nm, deps), edges) : edges));
+  }
+}
+
+/** True when every callee label in `ds` remains in `cands`. */
+// local
+function xavAmirNhrDepsOkP(ds: readonly unknown[], cands: XaiStrSet): boolean {
+  if ((ds === null)) {
+    return true;
+  } else if ((!cands.has(head(ds)))) {
+    return null;
+  } else {
+    return xavAmirNhrDepsOkP(tail(ds), cands);
+  }
+}
+
+/** One GFP pruning sweep over MIR no-heap-regs call-graph edges. */
+// local
+function xavAmirNhrPrunePass(edges: readonly unknown[], cands: XaiStrSet, keep: readonly unknown[], chg: boolean): unknown {
+  if ((edges === null)) {
+    return [cands, keep, chg];
+  } else {
+    const e = head(edges);
+    const nm = head(e);
+    if ((!cands.has(nm))) {
+      return xavAmirNhrPrunePass(tail(edges), cands, keep, chg);
+    } else if (al_truthy(xavAmirNhrDepsOkP(tail(e), cands))) {
+      return xavAmirNhrPrunePass(tail(edges), cands, cons(e, keep), chg);
+    } else {
+      return xavAmirNhrPrunePass(tail(edges), mapDel(cands, nm), keep, true);
+    }
+  }
+}
+
+/** Iterate MIR no-heap-regs GFP pruning to convergence. */
+// local
+function xavAmirNhrFix(edges: readonly unknown[], cands: XaiStrSet): XaiStrSet {
+  const pr = xavAmirNhrPrunePass(edges, cands, null, null);
+  if (al_truthy(nth(2n, pr))) {
+    return xavAmirNhrFix(nth(1n, pr), nth(0n, pr));
+  } else {
+    return nth(0n, pr);
+  }
+}
+
+/** Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use. */
+export function xavAmirComputeNhrSet(fents: readonly unknown[], strictNoalloc: XaiStrSet): XaiStrSet {
+  const init = xavAmirNhrInit(fents, strictNoalloc, new Map(), null);
+  if ((tail(init) === null)) {
+    return head(init);
+  } else {
+    return xavAmirNhrFix(tail(init), head(init));
+  }
+}
+
+/** Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits. */
+export function xavAmirNhrTeardownFpm(fpm: XaiFpMap): XaiFpMap {
+  const f1 = (fpm.has(38n) ? mapDel(fpm, 38n) : fpm);
+  const cs = (al_map_get_or(f1, 39n, 0n) & 12n);
+  if ((cs === 0n)) {
+    if (f1.has(39n)) {
+      return mapDel(f1, 39n);
+    } else {
+      return f1;
+    }
+  } else {
+    return mapPut(f1, 39n, cs);
+  }
+}
+
 /** AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!) */
 export function xavAmirIsGcSlotP(framed: boolean, hasPushi: boolean, nslots: bigint, off: bigint): boolean {
   return (
@@ -1498,6 +1714,10 @@ export function xavAmirStMerge(old: readonly unknown[], new_: readonly unknown[]
     return [null, (fnName + " blk#" + al_str(blk) + ": MIR saved-root slot offsets mismatch at merge")];
   } else if ((!(al_equal(al_map_get_or(nth(10n, old), 35n, null), al_map_get_or(nth(10n, new_), 35n, null))))) {
     return [null, (fnName + " blk#" + al_str(blk) + ": MIR catch record nesting mismatch at merge")];
+  } else if ((!(al_map_get_or(nth(10n, old), 38n, 0n) === al_map_get_or(nth(10n, new_), 38n, 0n)))) {
+    return [null, (fnName + " blk#" + al_str(blk) + ": MIR no-heap-regs frame header mismatch at merge")];
+  } else if ((!((al_map_get_or(nth(10n, old), 39n, 0n) & 3n) === (al_map_get_or(nth(10n, new_), 39n, 0n) & 3n)))) {
+    return [null, (fnName + " blk#" + al_str(blk) + ": MIR no-heap-regs saved-reg state mismatch at merge")];
   } else {
     const structFl = (fl1 & 1087n);
     const dirtyFl = ((fl1 | fl2) & 448n);

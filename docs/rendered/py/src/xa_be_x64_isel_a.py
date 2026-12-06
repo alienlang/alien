@@ -255,15 +255,19 @@ def xa_be_x64_emit_prologue_opts(fn_lbl, aliases, noguard_p, fr, st):
         st5 = (xa_be_x64_emit([12, 4, raw_sub], st4) if (raw_sub > 0) else st4)
         return xa_be_x64_emit_prof_entry(fr, st5)
     else:
+        sraw = xa_be_x64_fr_saved_raw_offs(fr)
         st2 = (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        (lambda __th_3: xa_be_x64_emit([20, 0], __th_3))(xa_be_x64_emit([1, 5, 4], __th_2))
+                        (
+                            lambda __th_3:
+                                xa_be_x64_emit([20, xa_be_x64_nhr_hdr_tag(sraw)], __th_3)
+                        )(xa_be_x64_emit([1, 5, 4], __th_2))
                 )(xa_be_x64_emit([18, 5], __th_1))
         )(st1)
         __th_1 = (xa_be_x64_emit([12, 4, raw_sub], st2) if (raw_sub > 0) else st2)
-        __th_2 = xa_be_x64_save_raw_roots(xa_be_x64_fr_saved_raw_offs(fr), __th_1)
+        __th_2 = xa_be_x64_save_raw_roots(sraw, __th_1)
         return xa_be_x64_emit_prof_entry(fr, __th_2)
 
 # Emit the standard guarded prologue with no extra entry aliases.

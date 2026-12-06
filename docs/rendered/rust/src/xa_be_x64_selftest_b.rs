@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -602,11 +602,11 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val {
     xa_append_fast(a1, a2)
 }
 
-/// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-pub fn xa_be_x64_compile_fn_td_nogc(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val, nogc_fns: Val) -> Val {
+/// Compile one AIR-L function to x86-64 IR with explicit RA target, target descriptor td, nogc set, and no-heap-regs context.
+pub fn xa_be_x64_compile_fn_td_nhr(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val, nogc_fns: Val, nhr_ctx: Val) -> Val {
     let wide_site = xa_be_x64_wide_abi_site(fn_);
     if wide_site.is_none() {
-        xa_be_x64_compile_fn_ra_sv_td(
+        xa_be_x64_compile_fn_ra_sv_td_nhr(
             fn_,
             fn_lbl_map,
             data_map,
@@ -616,11 +616,17 @@ pub fn xa_be_x64_compile_fn_td_nogc(fn_: Val, fn_lbl_map: Val, data_map: Val, cm
             ra_tgt,
             None,
             td,
-            nogc_fns
+            nogc_fns,
+            nhr_ctx
         )
     } else {
         xa_air_err(concat("x64 SIMD: 256-bit vector crosses a function boundary as ", concat(wide_site, concat(" in ", xa_air_fn_name(fn_).to_string()))))
     }
+}
+
+/// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+pub fn xa_be_x64_compile_fn_td_nogc(fn_: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, ra_tgt: Val, td: Val, nogc_fns: Val) -> Val {
+    xa_be_x64_compile_fn_td_nhr(fn_, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, ra_tgt, td, nogc_fns, sym("local"))
 }
 
 /// Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.

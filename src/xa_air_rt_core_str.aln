@@ -1272,6 +1272,7 @@
   '(
     (routine "rt_b_error" ((argc i64) (argv ptr)) -> ()
       (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
       (let ((av i64 (ptr->i64 argv))
             (i i64 0))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))

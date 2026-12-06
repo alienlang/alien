@@ -559,8 +559,9 @@ xa_air_rt_default_sigs() ->
     M_11 = xa_sb_put("rt_b_xa_try", ["val"], M_10),
     M_12 = xa_sb_put("rt_unwind_return", nil, M_11),
     M_13 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], M_12),
-    M_14 = xa_sb_put("xa_init_program", nil, M_13),
-    M_14.
+    M_14 = xa_sb_put("rt_restore_heap_regs", nil, M_13),
+    M_15 = xa_sb_put("xa_init_program", nil, M_14),
+    M_15.
 
 %% Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 xa_air_rt_scan_mod_sigs(Forms, Sigs) ->

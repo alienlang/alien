@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1059,6 +1059,71 @@ pub fn xa_air_ra_target_x64_r15() -> Val {
 /// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
 pub fn xa_air_ra_target_win64() -> Val {
     xa_air_ra_mk_target_x64(vec!["rbx", "r14"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r12", "r13", "r15", "rbp", "rsp"])
+}
+
+/// Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`).
+pub fn xa_air_ra_target_x64_nhr() -> Val {
+    xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r15", "r12", "r13"], vec![
+        "xmm0",
+        "xmm1",
+        "xmm2",
+        "xmm3",
+        "xmm4",
+        "xmm5",
+        "xmm6",
+        "xmm7",
+        "xmm8",
+        "xmm9",
+        "xmm10",
+        "xmm11",
+        "xmm12",
+        "xmm13",
+        "xmm14",
+        "xmm15"
+    ], vec!["rbp", "rsp"])
+}
+
+/// Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`).
+pub fn xa_air_ra_target_x64_r15_nhr() -> Val {
+    xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r12", "r13"], vec![
+        "xmm0",
+        "xmm1",
+        "xmm2",
+        "xmm3",
+        "xmm4",
+        "xmm5",
+        "xmm6",
+        "xmm7",
+        "xmm8",
+        "xmm9",
+        "xmm10",
+        "xmm11",
+        "xmm12",
+        "xmm13",
+        "xmm14",
+        "xmm15"
+    ], vec!["r15", "rbp", "rsp"])
+}
+
+/// Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`).
+pub fn xa_air_ra_target_win64_nhr() -> Val {
+    xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r12", "r13"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r15", "rbp", "rsp"])
+}
+
+/// Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64.
+pub fn xa_air_ra_target_x64_for_nhr(tgt: Val) -> Val {
+    if (tgt.is_none() || (!(xa_air_ra_tgt_name(tgt) == "x86-64"))) {
+        tgt
+    } else if ((!(al_truthy(&(xa_air_ra_tgt_is_pinned_p(tgt, "r12"))))) &&
+        (!(al_truthy(&(xa_air_ra_tgt_is_pinned_p(tgt, "r13")))))) {
+        tgt
+    } else if (xa_list_len(xa_air_ra_tgt_fp(tgt)) <= 6) {
+        xa_air_ra_target_win64_nhr()
+    } else if al_truthy(&(xa_air_ra_tgt_is_pinned_p(tgt, "r15"))) {
+        xa_air_ra_target_x64_r15_nhr()
+    } else {
+        xa_air_ra_target_x64_nhr()
+    }
 }
 
 /// Select the appropriate x86-64 RA target descriptor for a canonical target descriptor (or nil for default Linux).

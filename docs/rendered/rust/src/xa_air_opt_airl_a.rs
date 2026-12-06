@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3271,32 +3271,106 @@ pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
     )
 }
 
+/// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
+/// treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
+pub fn xa_air_opt_l_sbpos_op_is_fix_p(opnd: Val, ptype: Val, fix_v: Val) -> Val {
+    (al_eq(xa_air_v_op_tag(opnd), sym("var")) && fix_v.contains_key(xa_air_v_op_arg1(opnd)))
+}
+
 /// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
-/// instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
-/// runtime routine proven to always return a tagged fixnum on normal return.
-pub fn xa_air_opt_l_sbpos_def_adds_fix_p(op: Val, ins: Val) -> Val {
+/// instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
+/// or single-dst `call.rt` to a runtime routine proven to always return a tagged fixnum on normal return.
+pub fn xa_air_opt_l_sbpos_def_adds_fix_p(op: Val, ins: Val, fix_v: Val) -> Val {
     if (op == "l.fix.word") {
         true
-    } else {
-        al_or(
-            xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix"),
-            || if (op == "call.rt") {
-                {
-                    let a0 = head(xa_air_inst_args(ins));
-                    if (!a0.is_none()) {
-                        if al_eq(xa_air_v_op_tag(a0), sym("imm-sym")) {
-                            xa_air_opt_l_sbpos_rt_fix_ret_p(xa_air_v_op_arg1(a0).to_string())
+    } else if al_truthy(&(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix"))) {
+        true
+    } else if (op == "h.const") {
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if pairp(args) {
+                    if tail(args).is_none() {
+                        if (xa_air_v_dst_type(head(dsts)).to_string() == "val") {
+                            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) {
+                                xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(args)))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
                     } else {
                         None
                     }
+                } else {
+                    None
                 }
             } else {
                 None
             }
+        } else {
+            None
+        }
+    } else if ((op == "h.refine") || (op == "h.copy") || (op == "l.copy")) {
+        let args = xa_air_inst_args(ins);
+        (
+            pairp(args) &&
+            (
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+                fix_v.contains_key(xa_air_v_op_arg1(head(args)))
+            )
         )
+    } else if (op == "l.select") {
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        if pairp(dsts) {
+            if tail(dsts).is_none() {
+                if pairp(args) {
+                    if pairp(tail(args)) {
+                        if pairp(tail(tail(args))) {
+                            {
+                                let dty = xa_air_v_dst_type(head(dsts));
+                                if (dty.to_string() == "val") {
+                                    if al_truthy(&(xa_air_opt_l_sbpos_op_is_fix_p(nth(1, args), dty, fix_v))) {
+                                        xa_air_opt_l_sbpos_op_is_fix_p(nth(2, args), dty, fix_v)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (op == "call.rt") {
+        let args = xa_air_inst_args(ins);
+        let a0 = (if pairp(args) { head(args) } else { None });
+        if (!a0.is_none()) {
+            if al_eq(xa_air_v_op_tag(a0), sym("imm-sym")) {
+                xa_air_opt_l_sbpos_rt_fix_ret_p(xa_air_v_op_arg1(a0).to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -3492,7 +3566,7 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
         let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
         let args = xa_air_inst_args(ins);
         let attrs = xa_air_inst_attrs(ins);
-        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))) {
+        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))) {
             map_put(fix_v, d0, true)
         } else {
             fix_v
@@ -3528,21 +3602,136 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
     }
 }
 
-/// Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
-pub fn xa_air_opt_l_sbpos_edge_state(out_pair: Val, term: Val, blkidx: Val, info: Val, dst_b: Val) -> Val {
-    let st = head(out_pair);
-    let sb_eq2s = tail(out_pair);
-    if (term.is_none() || (!(xa_air_term_op(term).to_string() == "br"))) {
+/// Removes all block-parameter names in `params` from `fix-v` (conservative fallback for unmatched/mismatched edges).
+pub fn xa_air_opt_l_sbpos_del_params(params: Val, fix_v: Val) -> Val {
+    if params.is_none() {
+        fix_v
+    } else {
+        let pn = xa_air_v_param_name(head(params));
+        xa_air_opt_l_sbpos_del_params(tail(params), (if fix_v.contains_key(pn) { map_del(fix_v, pn) } else { fix_v }))
+    }
+}
+
+/// Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
+/// clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
+pub fn xa_air_opt_l_sbpos_bind_params_loop(params: Val, eargs: Val, old_fix: Val, cur_fix: Val) -> Val {
+    if params.is_none() {
+        cur_fix
+    } else {
+        let p = head(params);
+        let pn = xa_air_v_param_name(p);
+        let pt = xa_air_v_param_type(p);
+        let ok = al_or(
+            xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
+            || xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
+        );
+        let nf = if al_truthy(&(ok)) {
+            map_put(cur_fix, pn, true)
+        } else {
+            (if cur_fix.contains_key(pn) { map_del(cur_fix, pn) } else { cur_fix })
+        };
+        xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
+    }
+}
+
+/// Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
+pub fn xa_air_opt_l_sbpos_with_edge_params(st: Val, bparams: Val, eargs: Val) -> Val {
+    if bparams.is_none() {
         st
     } else {
-        let targs = xa_air_term_args(term);
-        let c_op = (if pairp(targs) { nth(0, targs) } else { None });
-        let bt_op = (if (pairp(targs) && pairp(tail(targs))) { nth(1, targs) } else { None });
-        let bf_op = if (pairp(targs) && pairp(tail(targs)) && pairp(tail(tail(targs)))) {
-            nth(2, targs)
+        let old_fx = nth(4, st);
+        let new_fx = if (xa_list_len(bparams) == xa_list_len(eargs)) {
+            xa_air_opt_l_sbpos_bind_params_loop(bparams, eargs, old_fx, old_fx)
         } else {
-            None
+            xa_air_opt_l_sbpos_del_params(bparams, old_fx)
         };
+        vec![nth(0, st), nth(1, st), nth(2, st), nth(3, st), new_fx]
+    }
+}
+
+/// Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
+pub fn xa_air_opt_l_sbpos_clear_edge_params(st: Val, bparams: Val) -> Val {
+    if bparams.is_none() {
+        st
+    } else {
+        vec![
+            nth(0, st),
+            nth(1, st),
+            nth(2, st),
+            nth(3, st),
+            xa_air_opt_l_sbpos_del_params(bparams, nth(4, st))
+        ]
+    }
+}
+
+/// Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
+pub fn xa_air_opt_l_sbpos_br_arm_state(out_pair: Val, c_op: Val, is_true_p: Val, bt: Val, bf: Val, info: Val) -> Val {
+    let st = head(out_pair);
+    let sb_eq2s = tail(out_pair);
+    if ((!(al_eq(xa_air_v_op_tag(c_op), sym("var")))) || bt.is_none() || bf.is_none() || (bt == bf)) {
+        st
+    } else {
+        let cn = xa_air_v_op_arg1(c_op);
+        let sb = nth(0, st);
+        let pos_m = nth(1, st);
+        let pos_v = nth(2, st);
+        let nz_v = nth(3, st);
+        let fix_v = nth(4, st);
+        let vb_m = nth(2, info);
+        let fix_m = nth(3, info);
+        let gt0_m = nth(5, info);
+        if (!al_truthy(&(is_true_p))) {
+            if sb_eq2s.contains_key(cn) {
+                vec![true, pos_m, pos_v, nz_v, fix_v]
+            } else {
+                st
+            }
+        } else {
+            let gv = gt0_m.get(cn);
+            let gp = (if gv.is_none() { None } else { vb_m.get(gv) });
+            let pos1 = (if gv.is_none() { pos_m } else { map_put(pos_m, gv, true) });
+            let pv1 = (if gp.is_none() { pos_v } else { map_put(pos_v, gp, true) });
+            let nz1 = (if gp.is_none() { nz_v } else { map_put(nz_v, gp, true) });
+            let fp = fix_m.get(cn);
+            let fx1 = (if fp.is_none() { fix_v } else { map_put(fix_v, fp, true) });
+            vec![sb, pos1, pv1, nz1, fx1]
+        }
+    }
+}
+
+/// Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
+pub fn xa_air_opt_l_sbpos_meet_sw_edges(sargs: Val, st: Val, blkidx: Val, dst_b: Val, bparams: Val, acc: Val, hit_p: Val) -> Val {
+    if sargs.is_none() {
+        cons(acc, hit_p)
+    } else {
+        let a = head(sargs);
+        let tag = xa_air_v_op_tag(a);
+        let bref = (if al_eq(tag, sym("blk-ref")) { a } else { (if al_eq(tag, sym("sw-arm")) { xa_air_v_op_arg2(a) } else { None }) });
+        if ((!bref.is_none()) &&
+            al_eq(xa_air_v_op_tag(bref), sym("blk-ref")) &&
+            (blkidx.get(xa_air_v_op_arg1(bref)) == dst_b)) {
+            xa_air_opt_l_sbpos_meet_sw_edges(tail(sargs), st, blkidx, dst_b, bparams, xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(st, bparams, xa_air_v_op_arg2(bref))), true)
+        } else {
+            xa_air_opt_l_sbpos_meet_sw_edges(tail(sargs), st, blkidx, dst_b, bparams, acc, hit_p)
+        }
+    }
+}
+
+/// Meets every outgoing CFG edge from one predecessor `term` targeting `dst-b`, refining branch guards before
+/// binding `bparams` from each edge's argument list (handling multi-edge `br`/`switch` joins soundly).
+pub fn xa_air_opt_l_sbpos_meet_pred_edges(out_pair: Val, term: Val, blkidx: Val, info: Val, dst_b: Val, bparams: Val, acc: Val) -> Val {
+    let st = head(out_pair);
+    let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+    let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+    if ((top == "jump") &&
+        pairp(targs) &&
+        al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) &&
+        (blkidx.get(xa_air_v_op_arg1(head(targs))) == dst_b)) {
+        xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(st, bparams, xa_air_v_op_arg2(head(targs))))
+    } else if ((top == "br") && pairp(targs) && pairp(tail(targs)) && pairp(tail(tail(targs)))) {
+        let c_op = nth(0, targs);
+        let bt_op = nth(1, targs);
+        let bf_op = nth(2, targs);
         let bt = if al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) {
             blkidx.get(xa_air_v_op_arg1(bt_op))
         } else {
@@ -3553,52 +3742,46 @@ pub fn xa_air_opt_l_sbpos_edge_state(out_pair: Val, term: Val, blkidx: Val, info
         } else {
             None
         };
-        if ((!(al_eq(xa_air_v_op_tag(c_op), sym("var")))) || bt.is_none() || bf.is_none() || (bt == bf)) {
-            st
+        let hit_t = (bt == dst_b);
+        let hit_f = (bf == dst_b);
+        let acc1 = if al_truthy(&(hit_t)) {
+            xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, true, bt, bf, info), bparams, xa_air_v_op_arg2(bt_op)))
         } else {
-            let cn = xa_air_v_op_arg1(c_op);
-            let sb = nth(0, st);
-            let pos_m = nth(1, st);
-            let pos_v = nth(2, st);
-            let nz_v = nth(3, st);
-            let fix_v = nth(4, st);
-            let vb_m = nth(2, info);
-            let fix_m = nth(3, info);
-            let gt0_m = nth(5, info);
-            if (dst_b == bf) {
-                if sb_eq2s.contains_key(cn) {
-                    vec![true, pos_m, pos_v, nz_v, fix_v]
-                } else {
-                    st
-                }
-            } else if (dst_b == bt) {
-                let gv = gt0_m.get(cn);
-                let gp = (if gv.is_none() { None } else { vb_m.get(gv) });
-                let pos1 = (if gv.is_none() { pos_m } else { map_put(pos_m, gv, true) });
-                let pv1 = (if gp.is_none() { pos_v } else { map_put(pos_v, gp, true) });
-                let nz1 = (if gp.is_none() { nz_v } else { map_put(nz_v, gp, true) });
-                let fp = fix_m.get(cn);
-                let fx1 = (if fp.is_none() { fix_v } else { map_put(fix_v, fp, true) });
-                vec![sb, pos1, pv1, nz1, fx1]
-            } else {
-                st
-            }
+            acc
+        };
+        let acc2 = if al_truthy(&(hit_f)) {
+            xa_air_opt_l_sbpos_meet(acc1, xa_air_opt_l_sbpos_with_edge_params(xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, None, bt, bf, info), bparams, xa_air_v_op_arg2(bf_op)))
+        } else {
+            acc1
+        };
+        if (al_truthy(&(hit_t)) || al_truthy(&(hit_f))) {
+            acc2
+        } else {
+            xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
         }
+    } else if ((top == "switch") && pairp(targs)) {
+        let r = xa_air_opt_l_sbpos_meet_sw_edges(tail(targs), st, blkidx, dst_b, bparams, acc, None);
+        if al_truthy(&(tail(r))) {
+            head(r)
+        } else {
+            xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
+        }
+    } else {
+        xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
     }
 }
 
 /// Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
-pub fn xa_air_opt_l_sbpos_meet_preds(ps: Val, dst_b: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, acc: Val) -> Val {
+pub fn xa_air_opt_l_sbpos_meet_preds(ps: Val, dst_b: Val, bparams: Val, blocks: Val, out_m: Val, blkidx: Val, info: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
         let p = head(ps);
         let op = out_m.get(p);
         if op.is_none() {
-            xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, acc)
+            xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, bparams, blocks, out_m, blkidx, info, acc)
         } else {
-            let es = xa_air_opt_l_sbpos_edge_state(op, xa_air_blk_term(al_vec_ref(blocks, p)), blkidx, info, dst_b);
-            xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, xa_air_opt_l_sbpos_meet(acc, es))
+            xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, bparams, blocks, out_m, blkidx, info, xa_air_opt_l_sbpos_meet_pred_edges(op, xa_air_blk_term(al_vec_ref(blocks, p)), blkidx, info, dst_b, bparams, acc))
         }
     }
 }
@@ -3616,15 +3799,15 @@ pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: V
     } else {
         let b = head(rpo);
         let ps = preds.get(b);
+        let bparams = (if (b == 0) { None } else { xa_air_blk_params(al_vec_ref(blocks, b)) });
         let st_in0 = (if ((b == 0) || al_eq(ps, sym("handler")) || ps.is_none()) { init_bot } else { {
-            let m = xa_air_opt_l_sbpos_meet_preds(ps, b, blocks, out_m, blkidx, info, sym("top"));
+            let m = xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top"));
             if al_eq(m, sym("top")) {
                 init_bot
             } else {
                 m
             }
         } });
-        let bparams = (if (b == 0) { None } else { xa_air_blk_params(al_vec_ref(blocks, b)) });
         let st_in = if bparams.is_none() {
             st_in0
         } else {
@@ -3648,7 +3831,7 @@ pub fn xa_air_opt_l_sbpos_solve_rpo(rpo: Val, blocks: Val, preds: Val, blkidx: V
     }
 }
 
-/// Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+/// Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
 pub fn xa_air_opt_l_sbpos_fixpoint(iter: Val, max_iter: Val, rpo: Val, blocks: Val, preds: Val, blkidx: Val, info: Val, init_bot: Val, in_m: Val, out_m: Val) -> Val {
     if (iter >= max_iter) {
         None
@@ -3690,7 +3873,7 @@ pub fn xa_air_opt_l_sbpos_rw_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m: V
         let attrs = xa_air_inst_attrs(ins);
         let zero_m = nth(1, info);
         let vb_m = nth(2, info);
-        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))) {
+        let fix_v_2 = if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))) {
             map_put(fix_v, d0, true)
         } else {
             fix_v
@@ -3804,7 +3987,7 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
             } else {
                 let init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), HashMap::new());
                 let init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v);
-                let in_m = xa_air_opt_l_sbpos_fixpoint(0, 8, rpo, blocks, preds, blkidx, info, init_bot, HashMap::new(), HashMap::new());
+                let in_m = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, HashMap::new(), HashMap::new());
                 if in_m.is_none() {
                     cons(blocks, None)
                 } else {

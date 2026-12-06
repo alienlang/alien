@@ -733,7 +733,7 @@ export function xavFpmMergeKeys(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap, acc: X
   } else {
     const k = head(ks);
     const same = (al_bool(a.has(k)) && (al_bool(b.has(k)) && al_equal(a.get(k), b.get(k))));
-    return xavFpmMergeKeys(tail(ks), a, b, (((k === 36n) || (k === 37n)) ? (() => {
+    return xavFpmMergeKeys(tail(ks), a, b, (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
       const m = (al_map_get_or(a, k, 0n) | al_map_get_or(b, k, 0n));
       if ((m === 0n)) {
         return acc;

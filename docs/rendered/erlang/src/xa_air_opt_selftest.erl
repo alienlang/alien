@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 93 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
 
@@ -1962,6 +1962,101 @@ xa_air_opt_st_w9a_unknown_no_fold_p() ->
         false -> nil
     end.
 
+%% W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
+%% passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+% local
+xa_air_opt_st_w10b_join_diamond_p() ->
+    Src = ("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " ++ "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " ++ "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " ++ "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " ++ "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " ++ "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " ++ "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))"),
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 1) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
+%% folds the loop param's fixnum tag test to true.
+% local
+xa_air_opt_st_w10b_join_loop_p() ->
+    Src = ("(air-module w10b_lp (func f ((n i64)) -> (i64) (attrs (effects read trap)) " ++ "(block entry ((n i64)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) " ++ "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " ++ "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " ++ "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " ++ "(block step () (= (k1 i64) (l.sub k (i 1))) (= (e b1) (l.eq k1 (i 1))) " ++ "(= (p1 val) (l.fix.word (i 8))) (br e (hdr k1 p) (hdr k1 p1))) " ++ "(block done () (ret (i 1))) (block cold () (ret (i 0)))))"),
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.and") =:= 0) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
+%% (verifying stale loop-header facts from sweep 1 are cleared on non-fix backedges).
+% local
+xa_air_opt_st_w10b_bad_backedge_p() ->
+    Src = ("(air-module w10b_neg1 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) " ++ "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z))) " ++ "(block hdr ((k i64) (p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " ++ "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " ++ "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " ++ "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 u))) " ++ "(block done () (ret (i 1))) (block cold () (ret (i 0)))))"),
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 1) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check.
+% local
+xa_air_opt_st_w10b_swap_params_p() ->
+    Src = ("(air-module w10b_neg2 (func f ((n i64) (u val)) -> (i64) (attrs (effects read trap)) " ++ "(block entry ((n i64) (u val)) (= (z val) (l.fix.word (i 0))) (jump (hdr n z u))) " ++ "(block hdr ((k i64) (p0 val) (p1 val)) (= (pb i64) (l.val.bits p0)) (= (pa i64) (l.and pb (i 7))) " ++ "(= (tg b1) (l.eq pa (i 0))) (br tg body cold)) " ++ "(block body () (= (d b1) (l.le k (i 0))) (br d done step)) " ++ "(block step () (= (k1 i64) (l.sub k (i 1))) (jump (hdr k1 p1 p0))) " ++ "(block done () (ret (i 1))) (block cold () (ret (i 0)))))"),
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 1) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 % local
 xa_air_opt_st_ffi_mv_checks() ->
@@ -2035,7 +2130,11 @@ xa_air_opt_st_ffi_mv_checks() ->
         xa_air_opt_st_check(xa_air_opt_st_w9a_nz_unconditional_p(), "w9a-nz-unconditional"),
         xa_air_opt_st_check(xa_air_opt_st_w9a_fix_tag_fold_p(), "w9a-fix-tag-fold"),
         xa_air_opt_st_check(xa_air_opt_st_w9a_nfix_tag_fold_p(), "w9a-nfix-tag-fold"),
-        xa_air_opt_st_check(xa_air_opt_st_w9a_unknown_no_fold_p(), "w9a-unknown-no-fold")
+        xa_air_opt_st_check(xa_air_opt_st_w9a_unknown_no_fold_p(), "w9a-unknown-no-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_join_diamond_p(), "w10b-join-diamond-fix"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_join_loop_p(), "w10b-join-loop-fix"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_bad_backedge_p(), "w10b-bad-backedge-kept"),
+        xa_air_opt_st_check(xa_air_opt_st_w10b_swap_params_p(), "w10b-swap-params-kept")
     ].
 
 %% Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.

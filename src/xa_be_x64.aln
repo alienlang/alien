@@ -794,6 +794,38 @@
     (let ((npos (fx+ base-pos 8)))
       (xa-be-x64-map-saved-regs (cdr regs) npos (cons (cons (car regs) (fx- 0 npos)) acc)))))
 
+;; Scan uncounted `(reg-name . rbp-off)` pairs to collect qword slot indices `q12`/`q13` (`(-off)/8` in 2..6).
+(def- xa-be-x64-nhr-hdr-scan (pairs q12 q13)
+  (if (null pairs)
+    (if (and (fx= q12 0) (fx= q13 0))
+      0
+      (fxor 1515870720 (fxor (fxshl q12 4) q13)))
+    (let* ((p (car pairs))
+           (rn (car p))
+           (q (fxshr (fx- 0 (cdr p)) 3)))
+      (cond
+        ((equal rn "r12")
+         (if (and (fx>= q 2) (fx<= q 6))
+           (xa-be-x64-nhr-hdr-scan (cdr pairs) q q13)
+           (error "x64: r12 save slot out of compact no-heap-regs range")))
+        ((equal rn "r13")
+         (if (and (fx>= q 2) (fx<= q 6))
+           (xa-be-x64-nhr-hdr-scan (cdr pairs) q12 q)
+           (error "x64: r13 save slot out of compact no-heap-regs range")))
+        (t (xa-be-x64-nhr-hdr-scan (cdr pairs) q12 q13))))))
+
+;; Compute the uncounted `[rbp - 8]` header immediate: `0` normally, or `0x5A5A5A00 | (q12 << 4) | q13` when `r12`/`r13`
+;; are saved (skipped by GC since `>= 65536`; walked and cleared by `rt_restore_heap_regs` on error traps).
+(def xa-be-x64-nhr-hdr-tag (saved-raw-offs)
+  (xa-be-x64-nhr-hdr-scan saved-raw-offs 0 0))
+
+;; True when a register name list contains either nursery heap register (`r12` or `r13`).
+(def- xa-be-x64-has-heap-reg-p (regs)
+  (cond
+    ((null regs) nil)
+    ((or (equal (car regs) "r12") (equal (car regs) "r13")) t)
+    (t (xa-be-x64-has-heap-reg-p (cdr regs)))))
+
 ;; Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
 (def xa-be-x64-count-params-kinds (params (gcnt i64) (fcnt i64)) -> xa-be-x64-i64-pair
   (if (null params)
@@ -1169,6 +1201,9 @@
          (saved-roots (xa-be-x64-extract-root-regs (xa-air-ra-res-saved-roots ra-res) nil))
          (k-roots (xa-list-len saved-roots))
          (eff-counted (or ra-counted (fx> max-stage 0)))
+         (_nhr-chk (if (and eff-counted (xa-be-x64-has-heap-reg-p saved-roots))
+                     (error "x64: r12/r13 cannot be allocated in a counted GC frame")
+                     nil))
          (eff-ngc-ra (if eff-counted (if ra-counted ra-ngc k-roots) 0))
          (n-tot (if eff-counted (fx+ eff-ngc-ra max-stage) 0))
          (stage-start eff-ngc-ra)
@@ -1210,22 +1245,22 @@
          (top-used (fx* 8 (fx+ 1 n-tot)))
          (saved-raw-regs (if eff-counted nil saved-roots))
          (n-saved-raw (xa-list-len saved-raw-regs))
-         ;; Allocate 16B SIMD slots first (aligned up to 16)
+         ;; Saved roots first right below [rbp - 8] in uncounted frames (compact disp8 -16..-48, q in 2..6)
+         (saved-raw-offs (xa-be-x64-map-saved-regs saved-raw-regs top-used nil))
+         (pos-after-saved (fx+ top-used (fx* 8 n-saved-raw)))
+         ;; Allocate 16B SIMD slots next (aligned up to 16)
          (pos-after-16
            (if (fx> n16 0)
-             (let ((first16 (xa-be-x64-align-up top-used 16)))
+             (let ((first16 (xa-be-x64-align-up pos-after-saved 16)))
                (fx+ first16 (fx* 16 n16)))
-             top-used))
+             pos-after-saved))
          (rmap0
            (if (fx> n16 0)
-             (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up top-used 16) (map))
+             (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up pos-after-saved 16) (map))
              (map)))
-         ;; Saved roots in raw area when uncounted + frame
-         (saved-raw-offs (xa-be-x64-map-saved-regs saved-raw-regs pos-after-16 nil))
-         (pos-after-saved (fx+ pos-after-16 (fx* 8 n-saved-raw)))
          ;; Scalar 8B raw slots
-         (rmap1 (xa-be-x64-map-8b-slots s8 pos-after-saved rmap0))
-         (pos-after-8 (fx+ pos-after-saved (fx* 8 n8)))
+         (rmap1 (xa-be-x64-map-8b-slots s8 pos-after-16 rmap0))
+         (pos-after-8 (fx+ pos-after-16 (fx* 8 n8)))
          ;; Optional 8B profile entry timestamp slot
          (prof-off (if (null prof-fid) 0 (fx- 0 (fx+ pos-after-8 8))))
          (pos-after-prof (if (null prof-fid) pos-after-8 (fx+ pos-after-8 8)))

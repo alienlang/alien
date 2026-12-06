@@ -98,10 +98,25 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     (
                         al_bool(al_num_eq(base, 5)) and
                         (
-                            al_bool((not al_num_eq(xav_amir_cs_saved_bit(nth(3, ins)), 0))) and
                             (
-                                al_bool((not al_truthy(xav_flag_p(flags, xav_amir_cs_saved_bit(nth(3, ins)))))) and
-                                al_bool((not al_truthy(xav_flag_p(flags, xav_amir_cs_dirty_bit(nth(3, ins))))))
+                                al_bool((not al_num_eq(xav_amir_cs_saved_bit(nth(3, ins)), 0))) and
+                                (
+                                    al_bool((not al_truthy(xav_flag_p(flags, xav_amir_cs_saved_bit(nth(3, ins)))))) and
+                                    al_bool((not al_truthy(xav_flag_p(flags, xav_amir_cs_dirty_bit(nth(3, ins))))))
+                                )
+                            ) or
+                            (
+                                (al_bool(al_num_eq(nth(3, ins), 12)) or al_bool(al_num_eq(nth(3, ins), 13))) and
+                                (
+                                    al_bool(al_num_eq(disp, xav_amir_nhr_exp_off(fpm, nth(3, ins)))) and
+                                    (
+                                        al_bool((not al_num_eq(disp, 0))) and
+                                        (
+                                            al_bool((not al_truthy(xav_amir_nhr_saved_p(fpm, nth(3, ins))))) and
+                                            al_bool((not al_truthy(xav_amir_nhr_reg_dirty_p(fpm, nth(3, ins)))))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -253,9 +268,10 @@ def xav_amir_step_regs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         return (None, st, (fn_name + "@" + str(idx) + ": " + elbl_esc_err))
     elif (not al_equal(mvr_err, "")):
         return (None, st, (fn_name + "@" + str(idx) + ": " + mvr_err))
-    elif (not al_num_eq((wmask & 8192), 0)):
+    elif ((not al_num_eq((wmask & 8192), 0)) and (not al_truthy(xav_amir_nhr_saved_p(fpm, 13)))):
         return (None, st, (fn_name + "@" + str(idx) + ": forbidden write to nursery limit reg r13"))
     elif ((not al_num_eq((wmask & 4096), 0)) and
+        (not al_truthy(xav_amir_nhr_saved_p(fpm, 12))) and
         (not ((al_num_eq(op, 11) and
                 al_num_eq(nth(1, ins), 12) and
                 (nth(2, ins) > 0) and
@@ -384,11 +400,39 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
         )((xav_flag_clr(f3b, 8192) if (not al_num_eq((wmask & 2048), 0)) else f3b))))
         f4 = (
             xav_flag_set(f3c, xav_amir_cs_saved_bit(nth(3, ins)))
-            if al_truthy(is_uncounted_cs_save)
+            if (al_truthy(is_uncounted_cs_save) and (not al_num_eq(xav_amir_cs_saved_bit(nth(3, ins)), 0)))
             else f3c
         )
         soffs1 = (map_put(soffs, nth(3, ins), disp) if al_truthy(is_uncounted_cs_save) else soffs)
+        is_nhr_save_12 = (al_bool(al_num_eq(nth(3, ins), 12)) if al_truthy(is_uncounted_cs_save) else None)
+        is_nhr_save_13 = (al_bool(al_num_eq(nth(3, ins), 13)) if al_truthy(is_uncounted_cs_save) else None)
+        is_rest_12 = (
+            al_bool(al_num_eq(op, 2)) and
+            (
+                al_bool(al_num_eq(nth(1, ins), 12)) and
+                (
+                    al_bool(al_num_eq(nth(2, ins), 5)) and
+                    (al_bool((12 in soffs)) and al_bool(al_num_eq(nth(3, ins), soffs.get(12))))
+                )
+            )
+        )
+        is_rest_13 = (
+            al_bool(al_num_eq(op, 2)) and
+            (
+                al_bool(al_num_eq(nth(1, ins), 13)) and
+                (
+                    al_bool(al_num_eq(nth(2, ins), 5)) and
+                    (al_bool((13 in soffs)) and al_bool(al_num_eq(nth(3, ins), soffs.get(13))))
+                )
+            )
+        )
         w12 = al_bool((not al_num_eq((wmask & 4096), 0)))
+        w13 = al_bool((not al_num_eq((wmask & 8192), 0)))
+        nhr_cs0 = al_map_get_or(fpm, 39, 0)
+        nhr_cs1 = ((nhr_cs0 | 1) if al_truthy(is_nhr_save_12) else ((nhr_cs0 | 2) if al_truthy(is_nhr_save_13) else nhr_cs0))
+        nhr_cs2 = ((nhr_cs1 & (4 ^ -1)) if al_truthy(is_rest_12) else ((nhr_cs1 | 4) if (al_truthy(w12) and (not al_num_eq((nhr_cs1 & 1), 0))) else nhr_cs1))
+        nhr_cs3 = ((nhr_cs2 & (8 ^ -1)) if al_truthy(is_rest_13) else ((nhr_cs2 | 8) if (al_truthy(w13) and (not al_num_eq((nhr_cs2 & 2), 0))) else nhr_cs2))
+        r12_borrowed_p = al_bool((not al_num_eq((nhr_cs3 & 5), 0)))
         notw = ((wmask ^ 65535) & 65535)
         am1 = (
             lambda a0:
@@ -396,10 +440,10 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
                     (not al_num_eq((amask & xav_bit(nth(2, ins))), 0)) and
                     (nth(3, ins) >= 0) and
                     al_num_eq((nth(3, ins) & 7), 0)) else a0))
-        )(((amask & notw) | 4096))
+        )(((amask & (notw & (4096 ^ 65535))) if al_truthy(r12_borrowed_p) else ((amask & notw) | 4096)))
         b1 = (
             0
-            if al_truthy(w12)
+            if (al_truthy(w12) or al_truthy(r12_borrowed_p))
             else (
                 lambda b0:
                     ((b0 | xav_bit(nth(1, ins))) if (al_num_eq(op, 14) and
@@ -420,7 +464,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             rslots,
             fpm
         )
-        fpm1 = xav_amir_llbl_step(
+        fpm0 = xav_amir_llbl_step(
             ins,
             prev_ins,
             fpm,
@@ -440,6 +484,7 @@ def xav_amir_step_cs(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev
             wmask,
             code_lbls
         )
+        fpm1 = (map_put(fpm0, 39, nhr_cs3) if (not al_num_eq(nhr_cs3, 0)) else (map_del(fpm0, 39) if (39 in fpm0) else fpm0))
         return xav_amir_step_xfer(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, is_jtbl_last, l2b, rt_tbls, code_lbls, [f4, soffs1, am1, b1, aux1, fpm1, mv_cmov_p], wmask)
 
 # Fourth stage of xav-amir-step-inst: dispatches the opcode-specific transfer (push/pop, rsp arithmetic, calls, or
@@ -540,7 +585,11 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int
         nrsp = al_wrap((rsp - 8))
         poff = al_wrap((nrsp + 8))
         if (al_truthy(framed) and (not al_truthy(has_pushi)) and al_num_eq(rsp, -8)):
-            if (imm < 0):
+            nhr_meta = (xav_amir_nhr_hdr_meta(imm) if al_num_eq(meta_ngc, 0) else 0)
+            if (nhr_meta > 0):
+                pfl = xav_hi_set(xav_flag_set(xav_flag_set(f4, 2), 512), 0)
+                return (True, xav_amir_mk_st(nrsp, 0, pfl, am1, b1, vk, rslots, soffs1, aux1, nfx, map_put(fpm1, 38, nhr_meta)), None)
+            elif (imm < 0):
                 return (None, st, (fn_name + "@" + str(idx) + ": negative prologue nslots " + str(imm)))
             else:
                 pfl = xav_hi_set(xav_flag_set(xav_flag_set(f4, 2), 512), imm)
@@ -628,7 +677,7 @@ def xav_amir_step_push_pop(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int
                 nsoffs,
                 aux1,
                 nnfx,
-                fpm1
+                (xav_amir_nhr_teardown_fpm(fpm1) if al_num_eq(r, 5) else fpm1)
             ), None)
     else:
         return None
@@ -660,7 +709,19 @@ def xav_amir_step_rsp(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
         if (not (al_truthy(framed) and al_truthy(rbp_saved))):
             return (None, st, (fn_name + "@" + str(idx) + ": illegal mov rsp, rbp"))
         else:
-            return (True, xav_amir_mk_st(-8, nslots, xav_flag_clr(f4, 2619), am1, b1, vk, {}, {}, aux1, nfx, fpm1), None)
+            return (True, xav_amir_mk_st(
+                -8,
+                nslots,
+                xav_flag_clr(f4, 2619),
+                am1,
+                b1,
+                vk,
+                {},
+                {},
+                aux1,
+                nfx,
+                xav_amir_nhr_teardown_fpm(fpm1)
+            ), None)
     elif (al_num_eq(op, 12) and al_num_eq(nth(1, ins), 4)):
         k = nth(2, ins)
         if (al_truthy(framed) and (not al_truthy(has_pushi)) and al_num_eq(rsp, -8)):
@@ -745,6 +806,20 @@ def xav_amir_step_call(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
             al_equal(tgt, "rt_unwind_return") and
             (not al_equal(xav_amir_deliver_err(st, 1), ""))):
             return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
+        elif al_truthy(xav_amir_nhr_unsaved_decl_p(fpm)):
+            return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: call/trap " + ("<indirect>" if (tgt is None) else tgt) + " before declared r12/r13 save"))
+        elif (((38 in fpm) or al_truthy(xav_amir_nhr_dirty_p(fpm))) and
+            (not al_truthy(is_trap)) and
+            al_truthy((
+                lambda mir_nhr:
+                    (
+                        al_bool(al_num_eq(op, 59)) or
+                        al_bool((not (stringp(tgt) and
+                            (al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)) or
+                                ((not (mir_nhr is None)) and (tgt in mir_nhr))))))
+                    )
+            )((nth(5, rt_tbls) if (xav_list_len(rt_tbls) > 5) else None)))):
+            return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: heap-register-clobbering call " + ("<indirect>" if (tgt is None) else tgt) + " while r12/r13 borrowed"))
         elif al_truthy(is_trap):
             return (True, st, None)
         elif (al_truthy(is_gc_call) and (not (al_truthy(framed) and al_truthy(has_pushi)))):
@@ -860,20 +935,25 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
         (not al_equal(xav_amir_deliver_err(st, 1), ""))):
         return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
+        al_truthy(xav_trap_label_p(nth(2, ins))) and
+        al_truthy(xav_amir_nhr_unsaved_decl_p(fpm))):
+        return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: trap jump " + str(nth(2, ins)) + " before declared r12/r13 save"))
+    elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
         (not (xav_lbl_key(nth(2, ins)) in l2b)) and
         (not al_truthy(xav_trap_label_p(nth(2, ins)))) and
         ((not al_num_eq(rsp, 0)) or
             al_truthy(framed) or
             al_truthy(rbp_saved) or
             (not al_num_eq((f4 & 448), 0)) or
+            al_truthy(xav_amir_nhr_dirty_p(fpm1)) or
             pairp(al_map_get_or(fpm, 35, None)))):
-        return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: conditional tail jcc to " + str(nth(2, ins)) + ((" with rsp=" + str(rsp)) if (not al_num_eq(rsp, 0)) else (" with unpopped frame" if (al_truthy(framed) or al_truthy(rbp_saved)) else (" with dirty callee-saved reg" if (not al_num_eq((f4 & 448), 0)) else " with a catch record still installed")))))
+        return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: conditional tail jcc to " + str(nth(2, ins)) + ((" with rsp=" + str(rsp)) if (not al_num_eq(rsp, 0)) else (" with unpopped frame" if (al_truthy(framed) or al_truthy(rbp_saved)) else (" with dirty callee-saved reg" if ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))) else " with a catch record still installed")))))
     elif al_num_eq(op, 21):
         if (not al_num_eq(rsp, 0)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with non-zero rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with unpopped frame"))
-        elif (not al_num_eq((f4 & 448), 0)):
+        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with unrestored callee-saved reg"))
         elif pairp(al_map_get_or(fpm, 35, None)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: ret with a catch record still installed"))
@@ -883,6 +963,8 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
         tgt = nth(1, ins)
         if (al_equal(tgt, "rt_unwind_return") and (not al_equal(xav_amir_deliver_err(st, 1), ""))):
             return (None, st, (fn_name + "@" + str(idx) + ": " + xav_amir_deliver_err(st, 1)))
+        elif (al_truthy(xav_trap_label_p(tgt)) and al_truthy(xav_amir_nhr_unsaved_decl_p(fpm))):
+            return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: trap jump " + str(tgt) + " before declared r12/r13 save"))
         elif al_truthy(xav_amir_llbl_reg_p(fpm, xav_amir_tramp_target_reg(tgt))):
             return (None, st, (fn_name + "@" + str(idx) + ": forbidden indirect transfer through " + tgt + " to local code label in " + xav_reg_name(xav_amir_tramp_target_reg(tgt))))
         elif ((xav_lbl_key(tgt) in l2b) or al_truthy(xav_trap_label_p(tgt))):
@@ -891,7 +973,7 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with unpopped frame"))
-        elif (not al_num_eq((f4 & 448), 0)):
+        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with dirty callee-saved reg"))
         elif pairp(al_map_get_or(fpm, 35, None)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: tail jmp to " + str(tgt) + " with a catch record still installed"))
@@ -906,7 +988,7 @@ def xav_amir_step_ctl(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pre
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with rsp=" + str(rsp)))
         elif (al_truthy(framed) or al_truthy(rbp_saved)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with unpopped frame"))
-        elif (not al_num_eq((f4 & 448), 0)):
+        elif ((not al_num_eq((f4 & 448), 0)) or al_truthy(xav_amir_nhr_dirty_p(fpm1))):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with dirty callee-saved reg"))
         elif pairp(al_map_get_or(fpm, 35, None)):
             return (None, st, (fn_name + "@" + str(idx) + ": R3 violation: indirect tail jmp-r with a catch record still installed"))
@@ -2229,7 +2311,13 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     code_lbls = xav_amir_collect_code_lbls(mir_fns, {})
                     dup_err = xav_amir_dup_lbl_err(mir_fns)
-                    ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls, code_lbls, 0, 0)))
+                    mir_nhr = (
+                        {}
+                        if ((mir_fns is None) or (not (dup_err is None)))
+                        else xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls))
+                    )
+                    rt_tbls_nhr = append(rt_tbls, [mir_nhr])
+                    ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls_nhr, code_lbls, 0, 0)))
                     if (ok_m is None):
                         return (None, ("[" + str(mode) + " MIR] " + msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)
                     else:

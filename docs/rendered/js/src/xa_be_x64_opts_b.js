@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1652,10 +1652,37 @@ function xaBeX64RcsBanEntryLive(csList, entryIn, interf) {
   }
 }
 
+/** Filter `saved-raw-offs` down to entries whose save slot was not dropped by `drop-off-m`. */
+// local
+function xaBeX64RcsKeptRawOffs(pairs, dropOffM, acc) {
+  if ((pairs === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(pairs);
+    return xaBeX64RcsKeptRawOffs(tail(pairs), dropOffM, (dropOffM.has(tail(p)) ? acc : cons(p, acc)));
+  }
+}
+
+/** Replace the uncounted prologue's `(20 old-hdr)` immediately after `(18 5) (1 5 4)` with `(20 new-hdr)`. */
+// local
+function xaBeX64RcsPatchHdr(xs, oldHdr, newHdr, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((al_equal(head(xs), [18n, 5n]) &&
+    pairp(tail(xs)) &&
+    al_equal(nth(1n, xs), [1n, 5n, 4n]) &&
+    pairp(tail(tail(xs))) &&
+    al_equal(nth(2n, xs), [20n, oldHdr]))) {
+    return xaRevPrepend(cons([20n, newHdr], cons([1n, 5n, 4n], cons([18n, 5n], acc))), tail(tail(tail(xs))));
+  } else {
+    return xaBeX64RcsPatchHdr(tail(xs), oldHdr, newHdr, cons(head(xs), acc));
+  }
+}
+
 /**
  * Post-liveness callee-saved register remapper for uncounted framed functions: uses exact 17-bit interference to
- * remap callee-saved `rbx`/`r14`/`r15` into free caller-saved GPRs, drops their saves/restores, and recovers a
- * 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses are eliminated.
+ * remap callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs
+ * header tag), and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
  */
 function xaBeX64RemapCalleeSaved(ir, fr, cloSelfVids, hasFpGetP, callArityM) {
   if (((ir === null) ||
@@ -1673,7 +1700,8 @@ function xaBeX64RemapCalleeSaved(ir, fr, cloSelfVids, hasFpGetP, callArityM) {
       return ir;
     }
   } else {
-    const sb = xaBeX64RcsBuildSaved(xaBeX64FrSavedRawOffs(fr), null, new Map(), 0n);
+    const sraw = xaBeX64FrSavedRawOffs(fr);
+    const sb = xaBeX64RcsBuildSaved(sraw, null, new Map(), 0n);
     const csList = nth(0n, sb);
     const csOffM = nth(1n, sb);
     const csMask = nth(2n, sb);
@@ -1706,7 +1734,10 @@ function xaBeX64RemapCalleeSaved(ir, fr, cloSelfVids, hasFpGetP, callArityM) {
           if ((al_len(remapM) === 0n)) {
             return ir;
           } else {
-            const irRw = xaBeX64RcsRewrite(ir, remapM, dropOffM, null);
+            const irRw0 = xaBeX64RcsRewrite(ir, remapM, dropOffM, null);
+            const oldHdr = xaBeX64NhrHdrTag(sraw);
+            const newHdr = ((oldHdr === 0n) ? 0n : xaBeX64NhrHdrTag(xaBeX64RcsKeptRawOffs(sraw, dropOffM, null)));
+            const irRw = ((oldHdr === newHdr) ? irRw0 : xaBeX64RcsPatchHdr(irRw0, oldHdr, newHdr, null));
             if (((!al_truthy(hasCall)) &&
               (al_len(dropOffM) === xaListLen(csList)) &&
               al_truthy(xaBeX64RcsCanStripFrameP(irRw, null)))) {
@@ -1856,9 +1887,15 @@ function xaBeX64SwPureRw(ins, allowGsiP) {
   }
 }
 
-/** True when `r` is a callee-saved GPR (`rbx`=3, `r14`=14, `r15`=15) eligible for entry-copy sinking. */
+/** True when `r` is a callee-saved GPR (`rbx`=3, `r12`=12, `r13`=13, `r14`=14, `r15`=15) eligible for entry-copy sinking. */
 function xaBeX64SwCsRegP(r) {
-  return (al_bool((r === 3n)) || (al_bool((r === 14n)) || al_bool((r === 15n))));
+  return (
+    al_bool((r === 3n)) ||
+    (
+      al_bool((r === 12n)) ||
+      (al_bool((r === 13n)) || (al_bool((r === 14n)) || al_bool((r === 15n))))
+    )
+  );
 }
 
 /**
@@ -1881,13 +1918,19 @@ function xaBeX64SwCallerSrcP(r) {
   );
 }
 
-/** Verify every callee-saved GPR in `{3, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`. */
+/** Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`. */
 function xaBeX64SwCsReadsOkP(rmask, csCopyM) {
   return (
     (al_bool(((rmask & 8n) === 0n)) || al_bool(csCopyM.has(3n))) &&
     (
-      (al_bool(((rmask & 16384n) === 0n)) || al_bool(csCopyM.has(14n))) &&
-      (al_bool(((rmask & 32768n) === 0n)) || al_bool(csCopyM.has(15n)))
+      (al_bool(((rmask & 4096n) === 0n)) || al_bool(csCopyM.has(12n))) &&
+      (
+        (al_bool(((rmask & 8192n) === 0n)) || al_bool(csCopyM.has(13n))) &&
+        (
+          (al_bool(((rmask & 16384n) === 0n)) || al_bool(csCopyM.has(14n))) &&
+          (al_bool(((rmask & 32768n) === 0n)) || al_bool(csCopyM.has(15n)))
+        )
+      )
     )
   );
 }
@@ -1901,12 +1944,24 @@ function xaBeX64SwCsSrcsUnclobP(rmask, csCopyM, written) {
     ) &&
     (
       (
-        al_bool(((rmask & 16384n) === 0n)) ||
-        al_bool(((written & al_wrap((1n << (csCopyM.get(14n) & 63n)))) === 0n))
+        al_bool(((rmask & 4096n) === 0n)) ||
+        al_bool(((written & al_wrap((1n << (csCopyM.get(12n) & 63n)))) === 0n))
       ) &&
       (
-        al_bool(((rmask & 32768n) === 0n)) ||
-        al_bool(((written & al_wrap((1n << (csCopyM.get(15n) & 63n)))) === 0n))
+        (
+          al_bool(((rmask & 8192n) === 0n)) ||
+          al_bool(((written & al_wrap((1n << (csCopyM.get(13n) & 63n)))) === 0n))
+        ) &&
+        (
+          (
+            al_bool(((rmask & 16384n) === 0n)) ||
+            al_bool(((written & al_wrap((1n << (csCopyM.get(14n) & 63n)))) === 0n))
+          ) &&
+          (
+            al_bool(((rmask & 32768n) === 0n)) ||
+            al_bool(((written & al_wrap((1n << (csCopyM.get(15n) & 63n)))) === 0n))
+          )
+        )
       )
     )
   );
@@ -2020,10 +2075,7 @@ function xaBeX64SwSplitPro(xs, phase, preAcc, proAcc, nsp, spillM) {
         if (((op === 3n) &&
           (nth(1n, ins) === 5n) &&
           (nth(2n, ins) < -8n) &&
-          al_truthy((() => {
-            const r = nth(3n, ins);
-            return (al_bool((r === 3n)) || (al_bool((r === 14n)) || al_bool((r === 15n))));
-          })()))) {
+          al_truthy(xaBeX64SwCsRegP(nth(3n, ins))))) {
           return xaBeX64SwSplitPro(tail(xs), 4n, preAcc, cons(ins, proAcc), nsp, spillM);
         } else if (((op === 142n) && (nth(1n, ins) === 5n) && (nth(2n, ins) < -8n) && al_equal(nth(3n, ins), 7n))) {
           return xaBeX64SwSplitPro(tail(xs), 4n, preAcc, cons(ins, proAcc), nsp, spillM);
@@ -2063,18 +2115,15 @@ function xaBeX64SwSplitPro(xs, phase, preAcc, proAcc, nsp, spillM) {
   }
 }
 
-/** Parse a clean epilogue tail `[0..3 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil. */
+/** Parse a clean epilogue tail `[0..5 callee restores]; (1 4 5); (19 5); (21) | (7 ext-lbl)`, returning the terminator or nil. */
 function xaBeX64SwParseEpi(xs, nrest) {
   if ((xs === null)) {
     return null;
-  } else if (((nrest < 3n) &&
+  } else if (((nrest < 5n) &&
     (head(head(xs)) === 2n) &&
     (nth(2n, head(xs)) === 5n) &&
     (nth(3n, head(xs)) < 0n) &&
-    al_truthy((() => {
-      const r = nth(1n, head(xs));
-      return (al_bool((r === 3n)) || (al_bool((r === 14n)) || al_bool((r === 15n))));
-    })()))) {
+    al_truthy(xaBeX64SwCsRegP(nth(1n, head(xs)))))) {
     return xaBeX64SwParseEpi(tail(xs), al_wrap((nrest + 1n)));
   } else if ((al_equal(head(xs), [1n, 4n, 5n]) &&
     pairp(tail(xs)) &&

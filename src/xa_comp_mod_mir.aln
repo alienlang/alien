@@ -87,12 +87,13 @@
          (_ (write-file out-path src)))
     "OK"))
 
-;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
-(def xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
+;; Sequentially compile AIR-L functions with hoisted GC and no-heap-regs facts, peephole-optimize, and stream into `sst`.
+(def- xa-air-compile-fns-tgt-facts-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target nogc-fns nhr-ctx)
   (if (null funcs)
     (cons cmod sst)
     (let* ((afn (car funcs))
-           (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map cmod fast-ra-p (not (null (xa-cmod-sandbox-p cmod))) target)))
+           (res (xa-be-x64-compile-fn-with-facts-nhr afn fn-lbl-map data-map cmod fast-ra-p
+                  (not (null (xa-cmod-sandbox-p cmod))) target nil nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -100,18 +101,24 @@
                (new-cmod (nth 1 payload))
                (opt (xa-peephole-for-mod ir-list new-cmod))
                (nsst (xa-stream-add-fn-ir opt 4194304 sst)))
-          (xa-air-compile-fns-tgt-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target))))))
+          (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
+
+;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
+(def xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
+  (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst target
+    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target)))
 
 ;; Sequentially compile AIR-L functions using the default x86-64 RA target.
 (def xa-air-compile-fns-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst)
   (xa-air-compile-fns-tgt-loop funcs fn-lbl-map data-map cmod fast-ra-p sst (xa-air-ra-target-x64)))
 
 ;; Worker inner loop compiling one slice of AIR-L functions into a chunk-relative x86-64 byte stream and label list.
-(def xa-air-par-compile-chunk-loop (funcs fn-lbl-map data-map mod fast-ra-p sst sdefs target)
+(def xa-air-par-compile-chunk-loop (funcs fn-lbl-map data-map mod fast-ra-p sst sdefs target nogc-fns nhr-ctx)
   (if (null funcs)
     (list mod sst sdefs)
     (let* ((afn (car funcs))
-           (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map mod fast-ra-p (not (null (xa-cmod-sandbox-p mod))) target)))
+           (res (xa-be-x64-compile-fn-with-facts-nhr afn fn-lbl-map data-map mod fast-ra-p
+                  (not (null (xa-cmod-sandbox-p mod))) target nil nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -122,7 +129,7 @@
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
           (xa-air-par-compile-chunk-loop (cdr funcs) fn-lbl-map data-map
-            (xa-par-reset-code new-mod) fast-ra-p nsst nsdefs target))))))
+            (xa-par-reset-code new-mod) fast-ra-p nsst nsdefs target nogc-fns nhr-ctx))))))
 
 ;; Parallel x86-64 AIR codegen worker producing a 16-byte-aligned packed `i64-vec` chunk, relocations, and interned literals.
 (def xa-air-par-compile-chunk (task)
@@ -132,10 +139,13 @@
          (fn-lbl-map (nth 3 task))
          (data-map (nth 4 task))
          (fast-ra-p (nth 5 task))
+         (facts (nth 6 task))
+         (nogc-fns (if (pairp facts) (car facts) nil))
+         (nhr-ctx (if (pairp facts) (cdr facts) 'local))
          (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                :symord nil :strord nil :bigord nil :quos nil :data nil))
          (target (xa-air-ra-target-x64))
-         (res (xa-air-par-compile-chunk-loop chunk-funcs fn-lbl-map data-map m0 fast-ra-p (xa-stream-new 0 nil) nil target))
+         (res (xa-air-par-compile-chunk-loop chunk-funcs fn-lbl-map data-map m0 fast-ra-p (xa-stream-new 0 nil) nil target nogc-fns nhr-ctx))
          (mf (car res))
          (csst (nth 1 res))
          (sdefs (nth 2 res))
@@ -195,7 +205,9 @@
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
-             (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p nil))
+             (tgt0 (xa-air-ra-target-x64))
+             (facts (cons (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs tgt0)))
+             (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts))
              (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
              (pos0 (car sst0))
              (pad0 (xa-align16-pad pos0))

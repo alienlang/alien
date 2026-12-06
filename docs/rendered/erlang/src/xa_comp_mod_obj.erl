@@ -384,11 +384,22 @@ xa_obj_pick_entry_lbl(FnLblMap) ->
 
 %% Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
 % local
-xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Nogc, Acc) ->
+xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Nogc, NhrCtx, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Cmod, lists:reverse(Acc));
         false ->
-            Res = xa_be_x64_compile_fn_td_nogc(al_car(Funcs), FnLblMap, DataMap, Cmod, nil, nil, RaTgt, Td, Nogc),
+            Res = xa_be_x64_compile_fn_td_nhr(
+                al_car(Funcs),
+                FnLblMap,
+                DataMap,
+                Cmod,
+                nil,
+                nil,
+                RaTgt,
+                Td,
+                Nogc,
+                NhrCtx
+            ),
             case al_truthy(xa_air_err_p(Res)) of
                 true -> error(al_cdr(Res));
                 false ->
@@ -401,12 +412,13 @@ xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Nogc, 
                         RaTgt,
                         Td,
                         Nogc,
+                        NhrCtx,
                         al_cons(xa_peephole_for_mod(al_nth(0, Pl), al_nth(1, Pl)), Acc)
                     )
             end
     end.
 
-%% Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+%% Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 xa_obj_x64_compile_fns_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Acc) ->
     xa_obj_x64_compile_fns_td_loop(
         Funcs,
@@ -416,6 +428,7 @@ xa_obj_x64_compile_fns_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Acc) ->
         RaTgt,
         Td,
         xa_be_x64_compute_nogc_fns(Funcs),
+        xa_be_x64_mk_nhr_ctx(Funcs, RaTgt),
         Acc
     ).
 

@@ -704,8 +704,9 @@ func xaAirRtDefaultSigs() any {
 	m_12 := xaSbPut("rt_b_xa_try", []any{"val"}, m_11)
 	m_13 := xaSbPut("rt_unwind_return", nil, m_12)
 	m_14 := xaSbPut("rt_lib_run_init_on_tc", []any{"i64"}, m_13)
-	m_15 := xaSbPut("xa_init_program", nil, m_14)
-	return m_15
+	m_15 := xaSbPut("rt_restore_heap_regs", nil, m_14)
+	m_16 := xaSbPut("xa_init_program", nil, m_15)
+	return m_16
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

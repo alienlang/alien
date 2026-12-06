@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2939,33 +2939,105 @@ def xa_air_opt_l_sbpos_rt_fix_ret_p(rtn):
         )
     )
 
+# True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
+# treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
+def xa_air_opt_l_sbpos_op_is_fix_p(opnd, ptype, fix_v):
+    return (al_eq(xa_air_v_op_tag(opnd), sym("var")) and al_bool((xa_air_v_op_arg1(opnd) in fix_v)))
+
 # True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
-# instruction whose refinement facts already carry the "fix" bit, or single-dst `call.rt` to a
-# runtime routine proven to always return a tagged fixnum on normal return.
-def xa_air_opt_l_sbpos_def_adds_fix_p(op, ins):
-    return (
-        True
-        if al_equal(op, "l.fix.word")
-        else al_or(
-            xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix"),
-            lambda: (
+# instruction whose refinement facts already carry the "fix" bit, fixnum `h.const` / copy / refine / select,
+# or single-dst `call.rt` to a runtime routine proven to always return a tagged fixnum on normal return.
+def xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v):
+    if al_equal(op, "l.fix.word"):
+        return True
+    elif al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix")):
+        return True
+    elif al_equal(op, "h.const"):
+        dsts = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        return (
+            (
                 (
-                    lambda a0:
+                    (
                         (
                             (
-                                xa_air_opt_l_sbpos_rt_fix_ret_p(str(xa_air_v_op_arg1(a0)))
-                                if al_eq(xa_air_v_op_tag(a0), sym("imm-sym"))
+                                xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(args)))
+                                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))
                                 else None
                             )
-                            if (not (a0 is None))
+                            if al_equal(str(xa_air_v_dst_type(head(dsts))), "val")
                             else None
                         )
-                )(head(xa_air_inst_args(ins)))
-                if al_equal(op, "call.rt")
+                        if (tail(args) is None)
+                        else None
+                    )
+                    if pairp(args)
+                    else None
+                )
+                if (tail(dsts) is None)
                 else None
             )
+            if pairp(dsts)
+            else None
         )
-    )
+    elif (al_equal(op, "h.refine") or al_equal(op, "h.copy") or al_equal(op, "l.copy")):
+        args = xa_air_inst_args(ins)
+        return (
+            pairp(args) and
+            (
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                al_bool((xa_air_v_op_arg1(head(args)) in fix_v))
+            )
+        )
+    elif al_equal(op, "l.select"):
+        dsts = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                lambda dty:
+                                    (
+                                        (
+                                            xa_air_opt_l_sbpos_op_is_fix_p(nth(2, args), dty, fix_v)
+                                            if al_truthy(xa_air_opt_l_sbpos_op_is_fix_p(nth(1, args), dty, fix_v))
+                                            else None
+                                        )
+                                        if al_equal(str(dty), "val")
+                                        else None
+                                    )
+                            )(xa_air_v_dst_type(head(dsts)))
+                            if pairp(tail(tail(args)))
+                            else None
+                        )
+                        if pairp(tail(args))
+                        else None
+                    )
+                    if pairp(args)
+                    else None
+                )
+                if (tail(dsts) is None)
+                else None
+            )
+            if pairp(dsts)
+            else None
+        )
+    elif al_equal(op, "call.rt"):
+        args = xa_air_inst_args(ins)
+        a0 = (head(args) if pairp(args) else None)
+        return (
+            (
+                xa_air_opt_l_sbpos_rt_fix_ret_p(str(xa_air_v_op_arg1(a0)))
+                if al_eq(xa_air_v_op_tag(a0), sym("imm-sym"))
+                else None
+            )
+            if (not (a0 is None))
+            else None
+        )
+    else:
+        return None
 
 # Seeds the entry fix-v set from function parameters (block 0's params) that carry the "fix" refinement fact,
 # so closed-world guard-elided `i64`/fixnum params participate in the `(l.gt (l.val.bits p) 0)` fold.
@@ -3138,7 +3210,7 @@ def xa_air_opt_l_sbpos_xfer_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb
         attrs = xa_air_inst_attrs(ins)
         fix_v_2 = (
             map_put(fix_v, d0, True)
-            if ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))
+            if ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))
             else fix_v
         )
         if ((not (d0 is None)) and
@@ -3164,63 +3236,156 @@ def xa_air_opt_l_sbpos_xfer_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb
         else:
             return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v_2, {}, {}, zero_m)
 
-# Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
-def xa_air_opt_l_sbpos_edge_state(out_pair, term, blkidx, info, dst_b):
-    st = head(out_pair)
-    sb_eq2s = tail(out_pair)
-    if ((term is None) or (not al_equal(str(xa_air_term_op(term)), "br"))):
+# Removes all block-parameter names in `params` from `fix-v` (conservative fallback for unmatched/mismatched edges).
+def xa_air_opt_l_sbpos_del_params(params, fix_v):
+    if (params is None):
+        return fix_v
+    else:
+        pn = xa_air_v_param_name(head(params))
+        return xa_air_opt_l_sbpos_del_params(tail(params), (map_del(fix_v, pn) if (pn in fix_v) else fix_v))
+
+# Simultaneously binds `params` from incoming `eargs` against snapshot `old-fix`, setting proven-fix params and
+# clearing non-fix params so backedges cannot retain stale loop-header facts from prior fixpoint iterations.
+def xa_air_opt_l_sbpos_bind_params_loop(params, eargs, old_fix, cur_fix):
+    if (params is None):
+        return cur_fix
+    else:
+        p = head(params)
+        pn = xa_air_v_param_name(p)
+        pt = xa_air_v_param_type(p)
+        ok = al_or(
+            xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"),
+            lambda: xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_fix)
+        )
+        nf = (
+            map_put(cur_fix, pn, True)
+            if al_truthy(ok)
+            else (map_del(cur_fix, pn) if (pn in cur_fix) else cur_fix)
+        )
+        return xa_air_opt_l_sbpos_bind_params_loop(tail(params), tail(eargs), old_fix, nf)
+
+# Applies incoming edge argument list `eargs` to target block parameters `bparams` on state `st`.
+def xa_air_opt_l_sbpos_with_edge_params(st, bparams, eargs):
+    if (bparams is None):
         return st
     else:
-        targs = xa_air_term_args(term)
-        c_op = (nth(0, targs) if pairp(targs) else None)
-        bt_op = (nth(1, targs) if (pairp(targs) and pairp(tail(targs))) else None)
-        bf_op = (nth(2, targs) if (pairp(targs) and pairp(tail(targs)) and pairp(tail(tail(targs)))) else None)
-        bt = (blkidx.get(xa_air_v_op_arg1(bt_op)) if al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) else None)
-        bf = (blkidx.get(xa_air_v_op_arg1(bf_op)) if al_eq(xa_air_v_op_tag(bf_op), sym("blk-ref")) else None)
-        if ((not al_eq(xa_air_v_op_tag(c_op), sym("var"))) or
-            (bt is None) or
-            (bf is None) or
-            al_num_eq(bt, bf)):
-            return st
-        else:
-            cn = xa_air_v_op_arg1(c_op)
-            sb = nth(0, st)
-            pos_m = nth(1, st)
-            pos_v = nth(2, st)
-            nz_v = nth(3, st)
-            fix_v = nth(4, st)
-            vb_m = nth(2, info)
-            fix_m = nth(3, info)
-            gt0_m = nth(5, info)
-            if al_num_eq(dst_b, bf):
-                if (cn in sb_eq2s):
-                    return [True, pos_m, pos_v, nz_v, fix_v]
-                else:
-                    return st
-            elif al_num_eq(dst_b, bt):
-                gv = gt0_m.get(cn)
-                gp = (None if (gv is None) else vb_m.get(gv))
-                pos1 = (pos_m if (gv is None) else map_put(pos_m, gv, True))
-                pv1 = (pos_v if (gp is None) else map_put(pos_v, gp, True))
-                nz1 = (nz_v if (gp is None) else map_put(nz_v, gp, True))
-                fp = fix_m.get(cn)
-                fx1 = (fix_v if (fp is None) else map_put(fix_v, fp, True))
-                return [sb, pos1, pv1, nz1, fx1]
+        old_fx = nth(4, st)
+        new_fx = (
+            xa_air_opt_l_sbpos_bind_params_loop(bparams, eargs, old_fx, old_fx)
+            if al_num_eq(xa_list_len(bparams), xa_list_len(eargs))
+            else xa_air_opt_l_sbpos_del_params(bparams, old_fx)
+        )
+        return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), new_fx]
+
+# Conservatively clears all `bparams` from `st`'s `fix-v` when no matching edge-argument list is available.
+def xa_air_opt_l_sbpos_clear_edge_params(st, bparams):
+    if (bparams is None):
+        return st
+    else:
+        return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), xa_air_opt_l_sbpos_del_params(bparams, nth(4, st))]
+
+# Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`.
+def xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, is_true_p, bt, bf, info):
+    st = head(out_pair)
+    sb_eq2s = tail(out_pair)
+    if ((not al_eq(xa_air_v_op_tag(c_op), sym("var"))) or
+        (bt is None) or
+        (bf is None) or
+        al_num_eq(bt, bf)):
+        return st
+    else:
+        cn = xa_air_v_op_arg1(c_op)
+        sb = nth(0, st)
+        pos_m = nth(1, st)
+        pos_v = nth(2, st)
+        nz_v = nth(3, st)
+        fix_v = nth(4, st)
+        vb_m = nth(2, info)
+        fix_m = nth(3, info)
+        gt0_m = nth(5, info)
+        if (not al_truthy(is_true_p)):
+            if (cn in sb_eq2s):
+                return [True, pos_m, pos_v, nz_v, fix_v]
             else:
                 return st
+        else:
+            gv = gt0_m.get(cn)
+            gp = (None if (gv is None) else vb_m.get(gv))
+            pos1 = (pos_m if (gv is None) else map_put(pos_m, gv, True))
+            pv1 = (pos_v if (gp is None) else map_put(pos_v, gp, True))
+            nz1 = (nz_v if (gp is None) else map_put(nz_v, gp, True))
+            fp = fix_m.get(cn)
+            fx1 = (fix_v if (fp is None) else map_put(fix_v, fp, True))
+            return [sb, pos1, pv1, nz1, fx1]
+
+# Meets all `switch` outgoing arms targeting `dst-b` (with their edge argument lists) into `acc`, returning `(cons acc hit-p)`.
+def xa_air_opt_l_sbpos_meet_sw_edges(sargs, st, blkidx, dst_b, bparams, acc, hit_p):
+    if (sargs is None):
+        return cons(acc, hit_p)
+    else:
+        a = head(sargs)
+        tag = xa_air_v_op_tag(a)
+        bref = (a if al_eq(tag, sym("blk-ref")) else (xa_air_v_op_arg2(a) if al_eq(tag, sym("sw-arm")) else None))
+        if ((not (bref is None)) and
+            al_eq(xa_air_v_op_tag(bref), sym("blk-ref")) and
+            al_equal(blkidx.get(xa_air_v_op_arg1(bref)), dst_b)):
+            return xa_air_opt_l_sbpos_meet_sw_edges(tail(sargs), st, blkidx, dst_b, bparams, xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(st, bparams, xa_air_v_op_arg2(bref))), True)
+        else:
+            return xa_air_opt_l_sbpos_meet_sw_edges(tail(sargs), st, blkidx, dst_b, bparams, acc, hit_p)
+
+# Meets every outgoing CFG edge from one predecessor `term` targeting `dst-b`, refining branch guards before
+# binding `bparams` from each edge's argument list (handling multi-edge `br`/`switch` joins soundly).
+def xa_air_opt_l_sbpos_meet_pred_edges(out_pair, term, blkidx, info, dst_b, bparams, acc):
+    st = head(out_pair)
+    top = ("" if (term is None) else str(xa_air_term_op(term)))
+    targs = (None if (term is None) else xa_air_term_args(term))
+    if (al_equal(top, "jump") and
+        pairp(targs) and
+        al_eq(xa_air_v_op_tag(head(targs)), sym("blk-ref")) and
+        al_equal(blkidx.get(xa_air_v_op_arg1(head(targs))), dst_b)):
+        return xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(st, bparams, xa_air_v_op_arg2(head(targs))))
+    elif (al_equal(top, "br") and pairp(targs) and pairp(tail(targs)) and pairp(tail(tail(targs)))):
+        c_op = nth(0, targs)
+        bt_op = nth(1, targs)
+        bf_op = nth(2, targs)
+        bt = (blkidx.get(xa_air_v_op_arg1(bt_op)) if al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) else None)
+        bf = (blkidx.get(xa_air_v_op_arg1(bf_op)) if al_eq(xa_air_v_op_tag(bf_op), sym("blk-ref")) else None)
+        hit_t = al_equal(bt, dst_b)
+        hit_f = al_equal(bf, dst_b)
+        acc1 = (
+            xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_with_edge_params(xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, True, bt, bf, info), bparams, xa_air_v_op_arg2(bt_op)))
+            if al_truthy(hit_t)
+            else acc
+        )
+        acc2 = (
+            xa_air_opt_l_sbpos_meet(acc1, xa_air_opt_l_sbpos_with_edge_params(xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, None, bt, bf, info), bparams, xa_air_v_op_arg2(bf_op)))
+            if al_truthy(hit_f)
+            else acc1
+        )
+        if (al_truthy(hit_t) or al_truthy(hit_f)):
+            return acc2
+        else:
+            return xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
+    elif (al_equal(top, "switch") and pairp(targs)):
+        r = xa_air_opt_l_sbpos_meet_sw_edges(tail(targs), st, blkidx, dst_b, bparams, acc, None)
+        if al_truthy(tail(r)):
+            return head(r)
+        else:
+            return xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
+    else:
+        return xa_air_opt_l_sbpos_meet(acc, xa_air_opt_l_sbpos_clear_edge_params(st, bparams))
 
 # Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
-def xa_air_opt_l_sbpos_meet_preds(ps, dst_b, blocks, out_m, blkidx, info, acc):
+def xa_air_opt_l_sbpos_meet_preds(ps, dst_b, bparams, blocks, out_m, blkidx, info, acc):
     if (ps is None):
         return acc
     else:
         p = head(ps)
         op = out_m.get(p)
         if (op is None):
-            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, acc)
+            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, bparams, blocks, out_m, blkidx, info, acc)
         else:
-            es = xa_air_opt_l_sbpos_edge_state(op, xa_air_blk_term(al_vec_ref(blocks, p)), blkidx, info, dst_b)
-            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, xa_air_opt_l_sbpos_meet(acc, es))
+            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, bparams, blocks, out_m, blkidx, info, xa_air_opt_l_sbpos_meet_pred_edges(op, xa_air_blk_term(al_vec_ref(blocks, p)), blkidx, info, dst_b, bparams, acc))
 
 # Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 # immutable parameter facts hold on every reachable block including handlers.
@@ -3234,11 +3399,11 @@ def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_
     else:
         b = head(rpo)
         ps = preds.get(b)
+        bparams = (None if al_num_eq(b, 0) else xa_air_blk_params(al_vec_ref(blocks, b)))
         st_in0 = (init_bot if (al_num_eq(b, 0) or al_eq(ps, sym("handler")) or (ps is None)) else (
             lambda m:
                 (init_bot if al_eq(m, sym("top")) else m)
-        )(xa_air_opt_l_sbpos_meet_preds(ps, b, blocks, out_m, blkidx, info, sym("top"))))
-        bparams = (None if al_num_eq(b, 0) else xa_air_blk_params(al_vec_ref(blocks, b)))
+        )(xa_air_opt_l_sbpos_meet_preds(ps, b, bparams, blocks, out_m, blkidx, info, sym("top"))))
         st_in = (
             st_in0
             if (bparams is None)
@@ -3263,7 +3428,7 @@ def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_
         )
         return xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
 
-# Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+# Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns converged `in-m` or nil if non-convergent.
 def xa_air_opt_l_sbpos_fixpoint(iter, max_iter, rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m):
     if (iter >= max_iter):
         return None
@@ -3301,7 +3466,7 @@ def xa_air_opt_l_sbpos_rw_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb_l
         vb_m = nth(2, info)
         fix_v_2 = (
             map_put(fix_v, d0, True)
-            if ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins)))
+            if ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)))
             else fix_v
         )
         if ((not (d0 is None)) and
@@ -3406,7 +3571,7 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
             else:
                 init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(blocks[0]), {})
                 init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v)
-                in_m = xa_air_opt_l_sbpos_fixpoint(0, 8, rpo, blocks, preds, blkidx, info, init_bot, {}, {})
+                in_m = xa_air_opt_l_sbpos_fixpoint(0, 12, rpo, blocks, preds, blkidx, info, init_bot, {}, {})
                 if (in_m is None):
                     return cons(blocks, None)
                 else:
