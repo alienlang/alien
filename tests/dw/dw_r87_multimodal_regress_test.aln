@@ -1,6 +1,8 @@
 ;;; tests/dw/dw_r87_multimodal_regress_test.aln -- Round-87 Wave 5C multimodal regressions: causal backward ASOF joins
 ;;; over the full signed 64-bit timestamp range (nanosecond epochs, fixnum-boundary straddles, exp.tsdb int64 extremes)
 ;;; checked against a brute-force reference, hybrid-table id/ts range validation and the category rollup order.
+;;; Round 89: 64-bit tolerances (2^60, INT64_MAX, INT64_MIN) in every sweep, and dw-tsdb-asof-agg-range on unsorted
+;;; quotes holding values outside the fixnum range (never a raise; same result as an exact-only walk).
 ;;; Pure: runs with --strict-types --caps none; main returns its marker.
 (import result :as res)
 (import exp.dw.schema :as s)
@@ -40,12 +42,12 @@
   (if (fx>= j m) best (ref-last-le q (fx+ j 1) m et (if (<= (i64-vec-ref q j) et) j best))))
 
 ;; Matching quote index for event et under tol (< 0 unbounded), or -1.
-(def- ref-hit ((q i64-vec) (et int) (tol i64)) -> i64
+(def- ref-hit ((q i64-vec) (et int) (tol int)) -> i64
   (let ((j (ref-last-le q 0 (i64-vec-len q) et -1)))
-    (if (and (fx>= j 0) (or (fx< tol 0) (<= (- et (i64-vec-ref q j)) tol))) j -1)))
+    (if (and (fx>= j 0) (or (< tol 0) (<= (- et (i64-vec-ref q j)) tol))) j -1)))
 
 ;; Checks every event of an ASOF result against the reference; raises with label on the first mismatch.
-(def- check-join-rows ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (ar mm/DwAsofResult) (i i64) (cnt i64))
+(def- check-join-rows ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol int) (ar mm/DwAsofResult) (i i64) (cnt i64))
                       -> bool
   (if (fx>= i (i64-vec-len ev))
     (if (fx= cnt (mm/dwasofresult-match-cnt ar)) t (error (cat label ": match count " (str cnt))))
@@ -60,19 +62,19 @@
         (error (cat label ": event " (str i) " ts " (str (i64-vec-ref ev i)) " ref quote " (str h)))))))
 
 ;; Reference (count . sum) over events ev[i..hi), summed in event order like the library.
-(def- ref-agg ((ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (i i64) (hi i64) (cnt i64) (sum f64)) -> (pair i64 f64)
+(def- ref-agg ((ev i64-vec) (q i64-vec) (qv f64-vec) (tol int) (i i64) (hi i64) (cnt i64) (sum f64)) -> (pair i64 f64)
   (if (fx>= i hi)
     (cons cnt sum)
     (let ((h (ref-hit q (i64-vec-ref ev i) tol)))
       (ref-agg ev q qv tol (fx+ i 1) hi (if (fx>= h 0) (fx+ cnt 1) cnt) (if (fx>= h 0) (f64+ sum (f64-vec-ref qv h)) sum)))))
 
 ;; Checks dw-tsdb-asof-agg-range on slices [lo, hi) for lo in {0, n/3} and hi in {n/2, n} against the reference.
-(def- check-agg-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64)) -> bool
+(def- check-agg-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol int)) -> bool
   (let ((n (i64-vec-len ev)))
     (fold-slices label ev q qv tol (list (cons 0 n) (cons 0 (fx/ n 2)) (cons (fx/ n 3) n) (cons (fx/ n 3) (fx/ n 2))))))
 
 ;; Folds check-agg-slices over the slice list.
-(def- fold-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol i64) (sl (list (pair i64 i64)))) -> bool
+(def- fold-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (tol int) (sl (list (pair i64 i64)))) -> bool
   (if (null sl)
     t
     (let* ((lo (car (car sl))) (hi (cdr (car sl)))
@@ -85,7 +87,7 @@
            (error (cat label ": agg-range [" (str lo) "," (str hi) ") got " (str (car got)) " want " (str (car want))))))))))
 
 ;; One differential case: join-vecs rows and agg-range slices for every tolerance in tols.
-(def- check-case ((label str) (ev i64-vec) (q i64-vec) (tols (list i64))) -> bool
+(def- check-case ((label str) (ev i64-vec) (q i64-vec) (tols (list int))) -> bool
   (if (null tols)
     t
     (let* ((qv (gen-vals 0 (i64-vec-len q) nil))
@@ -97,6 +99,10 @@
          (and (check-join-rows lab ev q qv tol ar 0 0)
               (check-agg-slices lab ev q qv tol)
               (check-case label ev q (cdr tols))))))))
+
+;; xs followed by tolerances outside the 61-bit fixnum range (R89): 2^60, INT64_MAX, beyond int64, INT64_MIN (unbounded).
+(def- with-wide ((xs (list int))) -> (list int)
+  (append xs (list 1152921504606846976 9223372036854775807 18446744073709551616 -9223372036854775808)))
 
 ;; ---------------------------------------------------------------------------
 ;; Suites
@@ -120,7 +126,7 @@
            (ge (gen-ts (at gq 0) 41 (- base 5) 4 1 nil nil))
            (q (i64-vec-from-list (at gq 1)))
            (ev (i64-vec-from-list (at ge 1)))
-           (tols (list -1 0 1 3 7 1152921504606846975)))
+           (tols (with-wide (list -1 0 1 3 7 1152921504606846975))))
       (and (check-case (cat name " seed " (str seed)) ev q tols)
            (if (fx< seed 7) (asof-sweep rs (fx+ seed 3)) (asof-sweep (cdr rs) 1))))))
 
@@ -131,7 +137,7 @@
     (let* ((gq (gen-ts seed 40 -9223372036854775800 3 72057594037927936 nil nil))
            (ge (gen-ts (at gq 0) 40 -9223372036854775808 3 72057594037927936 nil nil)))
       (and (check-case (cat "wide seed " (str seed)) (i64-vec-from-list (at ge 1)) (i64-vec-from-list (at gq 1))
-             (list -1 0 72057594037927936 1152921504606846975))
+             (with-wide (list -1 0 72057594037927936 1152921504606846975)))
            (asof-wide (fx+ seed 4))))))
 
 ;; exp.tsdb holding quotes at ts; Err raises.
@@ -140,7 +146,7 @@
     ((res/Ok d) d) ((res/Err e) (error (cat "ingest: " (s/dw-err-msg e))))))
 
 ;; dw-tsdb-asof-join-backward against the reference: the range lower bound must cover quotes below -2^60.
-(def- tsdb-backward-case ((label str) (ev i64-vec) (q i64-vec) (tols (list i64))) -> bool
+(def- tsdb-backward-case ((label str) (ev i64-vec) (q i64-vec) (tols (list int))) -> bool
   (if (null tols)
     t
     (let ((db (tsdb-of q)) (ms (list (tix/matcher-eq "__name__" "q"))) (tol (car tols)))
@@ -155,14 +161,14 @@
   (if (null rs)
     (let ((old (i64-vec-from-list (list -2305843009213693952 -100))))
       (and (tsdb-backward-case "below-fixmin" (i64-vec-from-list (list -2305843009213693950 -200 -50)) old
-             (list -1 0 2 99 1152921504606846975))
+             (with-wide (list -1 0 2 99 1152921504606846975)))
            (tsdb-backward-case "ns-epoch" (i64-vec-from-list (list 1796562450000000000 1796562450000000100))
-             (i64-vec-from-list (list 1796562449999999950 1796562450000000050)) (list -1 0 60))))
+             (i64-vec-from-list (list 1796562449999999950 1796562450000000050)) (with-wide (list -1 0 60)))))
     (let* ((base (cdr (car rs)))
            (gq (gen-ts 5 23 base 3 1 t nil))
            (ge (gen-ts (at gq 0) 29 (- base 6) 4 1 nil nil)))
       (and (tsdb-backward-case (cat "tsdb " (car (car rs))) (i64-vec-from-list (at ge 1)) (i64-vec-from-list (at gq 1))
-             (list -1 0 2 1152921504606846975))
+             (with-wide (list -1 0 2 1152921504606846975)))
            (tsdb-suite (cdr rs))))))
 
 ;; Match count of an ASOF result, or -1 for an Err.
@@ -254,8 +260,112 @@
 (def- desc-cats ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (desc-cats (fx+ i 1) n (cons (fx- (fx* 3 (fx- (fx- n 1) i)) 50) acc))))
 
+;; ---------------------------------------------------------------------------
+;; R89: agg-range never scans q-ts, so unsorted quotes may hold values outside the fixnum range
+;; ---------------------------------------------------------------------------
+
+;; Exact-only model of agg-range's walk, step 1: the same midpoint binary search for the first event.
+(def- walk-bsearch ((q i64-vec) (lo i64) (hi i64) (target int) (best i64)) -> i64
+  (if (fx> lo hi)
+    best
+    (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+      (if (<= (i64-vec-ref q mid) target)
+        (walk-bsearch q (fx+ mid 1) hi target mid)
+        (walk-bsearch q lo (fx- mid 1) target best)))))
+
+;; Step 2: the cursor advances while the next quote is <= et.
+(def- walk-adv ((q i64-vec) (j i64) (et int)) -> i64
+  (if (and (fx< (fx+ j 1) (i64-vec-len q)) (<= (i64-vec-ref q (fx+ j 1)) et)) (walk-adv q (fx+ j 1) et) j))
+
+;; Step 3: (count . sum) over events ev[i..hi) from cursor j, a hit when q[j] <= et within tol (< 0 unbounded).
+(def- walk-agg ((ev i64-vec) (q i64-vec) (qv f64-vec) (tol int) (i i64) (hi i64) (j i64) (cnt i64) (sum f64))
+               -> (pair i64 f64)
+  (if (fx>= i hi)
+    (cons cnt sum)
+    (let* ((et (i64-vec-ref ev i))
+           (j2 (walk-adv q j et))
+           (hit (and (fx>= j2 0) (<= (i64-vec-ref q j2) et) (or (< tol 0) (<= (- et (i64-vec-ref q j2)) tol)))))
+      (walk-agg ev q qv tol (fx+ i 1) hi j2 (if hit (fx+ cnt 1) cnt) (if hit (f64+ sum (f64-vec-ref qv j2)) sum)))))
+
+;; Exact-only (count . sum) for slice [lo, hi) (no events or no quotes: zero).
+(def- walk-ref ((ev i64-vec) (q i64-vec) (qv f64-vec) (lo i64) (hi i64) (tol int)) -> (pair i64 f64)
+  (if (or (fx>= lo hi) (fx= (i64-vec-len q) 0))
+    (cons 0 0.0)
+    (walk-agg ev q qv tol lo hi (walk-bsearch q 0 (fx- (i64-vec-len q) 1) (i64-vec-ref ev lo) -1) 0 0.0)))
+
+;; agg-range on one unsorted case must return Ok with exactly want (and agree with the exact-only walk).
+(def- unsorted-case ((label str) (ev (list int)) (q (list int)) (lo i64) (hi i64) (tol int) (want (pair i64 f64)))
+                     -> bool
+  (let* ((evv (i64-vec-from-list ev)) (qq (i64-vec-from-list q)) (qv (gen-vals 0 (i64-vec-len qq) nil))
+         (ref (walk-ref evv qq qv lo hi tol)))
+    (match (mm/dw-tsdb-asof-agg-range evv qq qv lo hi tol)
+      ((res/Err e) (error (cat label ": Err " (s/dw-err-msg e))))
+      ((res/Ok got)
+       (if (and (fx= (car got) (car want)) (f64= (cdr got) (cdr want))
+                (fx= (car ref) (car want)) (f64= (cdr ref) (cdr want)))
+         t
+         (error (cat label ": got " (str (car got)) "/" (str (cdr got)) " want " (str (car want)) "/"
+                     (str (cdr want)))))))))
+
+;; One quote value: mostly small fixnums near the events, else fixnum extremes or values outside the fixnum range.
+(def- pick-q ((st i64)) -> int
+  (let ((k (fxmod st 17)))
+    (cond
+      ((fx< k 9) (fx- (fxmod (fx/ st 17) 220) 60))
+      ((fx= k 9) 1152921504606846975) ((fx= k 10) -1152921504606846976) ((fx= k 11) 1152921504606846976)
+      ((fx= k 12) -1152921504606846977) ((fx= k 13) 4611686018427387904) ((fx= k 14) 1796562450000000000)
+      ((fx= k 15) -9223372036854775808) (t 9223372036854775807))))
+
+;; m random quotes in index order (not sorted). Returns [final-state values].
+(def- gen-q ((st i64) (m i64) (acc (list int))) -> (tuple i64 (list int))
+  (if (fx<= m 0) (vec st (reverse acc)) (let ((st2 (lcg st))) (gen-q st2 (fx- m 1) (cons (pick-q st2) acc)))))
+
+;; agg-range vs the exact-only walk on every slice [lo, hi) of ev, for every tolerance in tols.
+(def- walk-slices ((label str) (ev i64-vec) (q i64-vec) (qv f64-vec) (lo i64) (hi i64) (tols (list int))) -> bool
+  (let ((n (i64-vec-len ev)))
+    (cond
+      ((fx> lo n) t)
+      ((fx> hi n) (walk-slices label ev q qv (fx+ lo 1) (fx+ lo 1) tols))
+      ((null tols) (walk-slices label ev q qv lo (fx+ hi 1) (wide-walk-tols)))
+      (t
+       (let ((want (walk-ref ev q qv lo hi (car tols))))
+         (match (mm/dw-tsdb-asof-agg-range ev q qv lo hi (car tols))
+           ((res/Err e) (error (cat label ": Err " (s/dw-err-msg e))))
+           ((res/Ok got)
+            (if (and (fx= (car got) (car want)) (f64= (cdr got) (cdr want)))
+              (walk-slices label ev q qv lo hi (cdr tols))
+              (error (cat label ": [" (str lo) "," (str hi) ") tol " (str (car tols)) " got " (str (car got))
+                          " want " (str (car want))))))))))))
+
+;; Tolerances of the unsorted differential: unbounded, small, fixnum maximum, and three beyond the fixnum range.
+(def- wide-walk-tols () -> (list int)
+  (list -1 0 3 50 1152921504606846975 1152921504606846976 9223372036854775807 -9223372036854775808))
+
+;; Random unsorted-quote differential: sorted fixnum events (the fast path), quotes mixing small values with values
+;; beyond the fixnum range, every slice and tolerance; Ok and equal to the exact-only walk, never a raise.
+(def- unsorted-sweep ((seed i64)) -> bool
+  (if (fx> seed 120)
+    t
+    (let* ((gq (gen-q (fx+ 1 (fx* seed 7919)) (fx+ 1 (fxmod seed 23)) nil))
+           (ge (gen-ts (at gq 0) (fx+ 1 (fxmod seed 11)) (- (fxmod seed 40) 50) 24 1 nil nil))
+           (q (i64-vec-from-list (at gq 1))))
+      (and (walk-slices (cat "unsorted seed " (str seed)) (i64-vec-from-list (at ge 1)) q
+                        (gen-vals 0 (i64-vec-len q) nil) 0 0 (wide-walk-tols))
+           (unsorted-sweep (fx+ seed 1))))))
+
+;; The R88 counterexamples (each raised before R89) plus a fallback in the middle of a slice and quotes outside the
+;; fixnum range that the walk never reaches (quote values are 0.5 * (index + 1)); then the random differential.
+(def- unsorted-suite () -> bool
+  (and (unsorted-case "ns epoch quote" (list 0 50) (list 0 1796562450000000000 100) 0 2 100 (cons 2 1.0))
+       (unsorted-case "INT64_MIN start quote" (list 50) (list 0 -9223372036854775808 100) 0 1 100 (cons 0 0.0))
+       (unsorted-case "2^60 quote unbounded" (list 0 50) (list 0 1152921504606846976 100) 0 2 -1 (cons 2 1.0))
+       (unsorted-case "fallback mid-slice" (list 0 5 10 20) (list 0 4 9 4611686018427387904 15) 0 4 3 (cons 3 3.0))
+       (unsorted-case "never visited" (list 0 5) (list 0 4 9 4611686018427387904) 0 2 3 (cons 2 1.5))
+       (unsorted-case "INT64_MAX tol" (list 0 50) (list 0 4611686018427387904 10) 0 2 9223372036854775807 (cons 2 1.0))
+       (unsorted-sweep 1)))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
-  (if (and (asof-sweep (regimes) 1) (asof-wide 1) (tsdb-suite (regimes)) (empty-suite) (hybrid-suite))
+  (if (and (asof-sweep (regimes) 1) (asof-wide 1) (tsdb-suite (regimes)) (empty-suite) (hybrid-suite) (unsorted-suite))
     "DW_R87_OK ALL_TESTS_PASSED"
     "FAIL dw r87"))
