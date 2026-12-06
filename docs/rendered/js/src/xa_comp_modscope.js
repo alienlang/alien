@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -229,7 +229,7 @@ function xaModUsesLoop(stk, acc) {
     } else if (al_truthy(xaStrIn(hn, "quote", "__xa_vec_lit"))) {
       return xaModUsesLoop(rem, acc);
     } else if (al_equal(hn, "quasiquote")) {
-      return xaModUsesLoop(xaModUsesUnquotes([x], bnd, rem), acc);
+      return xaModUsesLoop(xaModUsesPush(xaChkPushQqUnqRaw([cons(xaListNthSafe(x, 1n), 0n)], null), bnd, rem), acc);
     } else if (al_truthy(xaStrIn(hn, "let", "let*", "par-let"))) {
       return xaModUsesLoop(xaModUsesLet(x, hn, bnd, rem), acc);
     } else if (al_truthy(xaStrIn(hn, "lambda", "bind", "mv-let"))) {
@@ -267,24 +267,6 @@ function xaModUsesLetInits(bs, seq, bnd, stk) {
     return stk;
   } else {
     return xaModUsesLetInits(tail(bs), seq, (al_truthy(seq) ? xaModUsesBindOne(xaModUsesBindName(head(bs)), bnd) : bnd), xaModUsesPush(xaListTailSafe(head(bs), 1n), bnd, stk));
-  }
-}
-
-/** Pushes the unquoted expressions of a quasiquote template: only they become code. */
-function xaModUsesUnquotes(stk, bnd, acc) {
-  if ((stk === null)) {
-    return acc;
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    const hn = (pairp(x) ? xaMpmHead(x) : "");
-    if ((pairp(x) === null)) {
-      return xaModUsesUnquotes(rem, bnd, acc);
-    } else if (al_truthy(xaStrIn(hn, "unquote", "unquote-splicing"))) {
-      return xaModUsesUnquotes(rem, bnd, xaModUsesPush(xaListTailSafe(x, 1n), bnd, acc));
-    } else {
-      return xaModUsesUnquotes(cons(head(x), cons(tail(x), rem)), bnd, acc);
-    }
   }
 }
 

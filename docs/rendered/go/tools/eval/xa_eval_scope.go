@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -252,7 +252,7 @@ func xaeUsesLoop(stk []any, acc XaeStrSet) XaeStrSet {
 		} else if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return xaeUsesLoop(rem, acc)
 		} else if alEqual(hn, "quasiquote") {
-			return xaeUsesLoop(xaeUsesUnquotes([]any{x}, bnd, rem), acc)
+			return xaeUsesLoop(xaeUsesUnquotes([]any{alCons(xaeListNth(x, 1), 0)}, bnd, rem), acc)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
 			return xaeUsesLoop(xaeUsesLet(x, hn, bnd, rem), acc)
 		} else if (alEqual(hn, "lambda") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
@@ -312,22 +312,47 @@ func xaeUsesLetInits(bs any, seq bool, bnd XaeStrSet, stk []any) []any {
 	}
 }
 
-// Pushes the unquoted expressions of a quasiquote template: only they become code.
+// Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+func xaeUsesQqElems(xs any, depth int64, stk []any) []any {
+	if (xs == nil) {
+		return stk
+	} else if pairp(xs) {
+		return xaeUsesQqElems(alTail(xs), depth, alCons(alCons(alHead(xs), depth), stk))
+	} else {
+		return alCons(alCons(xs, depth), stk)
+	}
+}
+
+// Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 func xaeUsesUnquotes(stk []any, bnd XaeStrSet, acc []any) []any {
 	if (stk == nil) {
 		return acc
 	} else {
-		x := alHead(stk)
+		it := alHead(stk)
+		x := alHead(it)
+		depth := alTail(it)
 		rem := alTail(stk)
-		hn := func() any { if pairp(x) { return xaeTopHead(x) }; return "" }()
 		if vecp(x) {
-			return xaeUsesUnquotes(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), bnd, acc)
+			return xaeUsesUnquotes(xaeMflPushVec(x, alWrap((alLen(x) - 1)), depth, rem), bnd, acc)
 		} else if (!pairp(x)) {
 			return xaeUsesUnquotes(rem, bnd, acc)
-		} else if (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing")) {
-			return xaeUsesUnquotes(rem, bnd, xaeUsesPush(xaeListTail(x, 1), bnd, acc))
 		} else {
-			return xaeUsesUnquotes(alCons(alHead(x), alCons(alTail(x), rem)), bnd, acc)
+			hn := xaeTopHead(x)
+			args := alTail(x)
+			unary := (pairp(args) && (alTail(args) == nil))
+			if alEqual(hn, "__xa_vec_lit") {
+				return xaeUsesUnquotes(xaeUsesQqElems(args, depth, rem), bnd, acc)
+			} else if (alTruthy(unary) && alEqual(hn, "quasiquote")) {
+				return xaeUsesUnquotes(alCons(alCons(alHead(args), alWrap((depth + 1))), rem), bnd, acc)
+			} else if (alTruthy(unary) && (alEqual(hn, "unquote") || alEqual(hn, "unquote-splicing"))) {
+				if (depth == 0) {
+					return xaeUsesUnquotes(rem, bnd, alCons(alCons(alHead(args), bnd), acc))
+				} else {
+					return xaeUsesUnquotes(alCons(alCons(alHead(args), alWrap((depth - 1))), rem), bnd, acc)
+				}
+			} else {
+				return xaeUsesUnquotes(alCons(alCons(alHead(x), depth), alCons(alCons(args, depth), rem)), bnd, acc)
+			}
 		}
 	}
 }
