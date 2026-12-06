@@ -83,11 +83,15 @@ typedef struct {
 typedef struct AmIosHost AmIosHost;
 
 AmIosHost *am_ios_host_create(uint32_t host_policy_mask, const AMUIKitOps *ops, void *ops_ctx);
-/* feat-compact-slab: create a host with an explicit slab tier (COMPACT /
- * FEED / MAX) instead of the historical ~114 MiB worst-case default.
+/* feat-compact-slab: create a host with an explicit slab tier (WIDGET /
+ * COMPACT / FEED / MAX) instead of the historical ~114 MiB worst-case default.
  * Returns NULL when ops is incomplete or cfg fails am_slab_config_valid(). */
 AmIosHost *am_ios_host_create_with_config(uint32_t host_policy_mask, const AMUIKitOps *ops,
                                            void *ops_ctx, const AmSlabConfig *cfg);
+AmIosHost *am_ios_host_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
+                                                   const AMUIKitOps *ops, void *ops_ctx,
+                                                   const AmSlabConfig *cfg);
+uint32_t am_ios_host_profile(const AmIosHost *host);
 void am_ios_host_destroy(AmIosHost *host);
 int am_ios_host_load_bytecode(AmIosHost *host, const uint8_t *ambc, size_t len);
 int am_ios_host_register_aot(AmIosHost *host, const AmAotVTable *vtable);
@@ -140,6 +144,26 @@ int am_ios_host_send_toggle(AmIosHost *host, uint32_t node_id, uint32_t handler_
 /* AMEV v1 names modal dismissal EV_NAV_POP. */
 int am_ios_host_send_dismiss_modal(AmIosHost *host, uint32_t origin_view_epoch,
                                    uint32_t resulting_depth, uint32_t timestamp_ms);
+/* AM_PROFILE_UI_V1 gestures, native events, and effect completions. */
+int am_ios_host_send_pinch(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                           uint32_t origin_view_epoch, int32_t scale_q8,
+                           int32_t focal_x_q4, int32_t focal_y_q4,
+                           uint32_t phase, uint32_t timestamp_ms);
+int am_ios_host_send_pan(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                         uint32_t origin_view_epoch, int32_t dx_q4, int32_t dy_q4,
+                         int16_t vx_pt_s, int16_t vy_pt_s,
+                         uint32_t phase, uint32_t timestamp_ms);
+int am_ios_host_send_double_tap(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                                uint32_t origin_view_epoch, int32_t x_q4, int32_t y_q4,
+                                uint32_t timestamp_ms);
+int am_ios_host_send_native_event(AmIosHost *host, uint32_t node_id, uint32_t handler_id,
+                                  uint32_t origin_view_epoch, int32_t event_code,
+                                  uint32_t arg1_u, int32_t arg2,
+                                  const uint8_t *utf8, uint16_t len, uint32_t timestamp_ms);
+int am_ios_host_send_effect_result(AmIosHost *host, uint32_t effect_id, int32_t status,
+                                   uint32_t origin_code_epoch,
+                                   const uint8_t *detail_utf8, uint16_t detail_len,
+                                   uint32_t timestamp_ms);
 
 int am_ios_host_step_raw(AmIosHost *host, const uint8_t *amev, size_t amev_len);
 int am_ios_host_apply_patch(AmIosHost *host, const AmPatchEnvelope *env,
