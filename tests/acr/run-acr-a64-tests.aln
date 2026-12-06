@@ -761,10 +761,17 @@
                       (run-a64-lib-case t121 acr-comp alien-cli qemu "t_r48_acr_pfold_tree_spawn_args" "1" 180 verbose)
                       (record-skip t121 "t_r48_acr_pfold_tree_spawn_args W=1 [aarch64]: build/alien CLI not found")))
               ;; --acr -g DWARF 4 / CFI / .symtab, the --caps matrix and --check-contracts under qemu-aarch64.
-              (t123 (run-a64-dwarf-caps t122 acr-comp alien-cli qemu)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t123 0))
-                     " FAIL=" (str (at t123 1)) " SKIP=" (str (at t123 2)) " ==="))
-         (if (fx= (at t123 1) 0) 0 1))))))
+              (t123 (run-a64-dwarf-caps t122 acr-comp alien-cli qemu))
+              ;; exp.dw.lakehouse: S3 reply framing, and Raft catalog commits whose CAS reply is lost settle to the outcome.
+              (t124 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t123 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "4" 240 verbose)
+                      (record-skip t123 "t_r105_dw_lakehouse_cas_http [aarch64]: build/alien CLI not found")))
+              (t125 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case t124 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "1" 240 verbose)
+                      (record-skip t124 "t_r105_dw_lakehouse_cas_http W=1 [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t125 0))
+                     " FAIL=" (str (at t125 1)) " SKIP=" (str (at t125 2)) " ==="))
+         (if (fx= (at t125 1) 0) 0 1))))))
 
 ;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
 ;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.
