@@ -116,6 +116,9 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_comp_caps.aln",
         "xa_comp_caps_check.aln",
         "xa_comp_effclaim.aln",
+        "xa_comp_sym.aln",
+        "xa_comp_vecn.aln",
+        "xa_comp_refine.aln",
         "xa_comp_mod.aln",
         "xa_comp_modscope.aln",
         "xa_acr_driver.aln",
@@ -1203,8 +1206,10 @@ pub fn xa_cli_main() -> i64 {
                     xac_err(e)
                 }
             ),
-            (opts0(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts0.get("args")))),
+            (opts00(xac_host_darwin_result(xac_parse_args_loop(args, xac_default_opts()))))(_args(xac_validate_args(opts00.get("args")))),
             {
+                let lse_env = (if opts00.get("a64-lse").is_none() { xac_getenv("ALIEN_A64_LSE") } else { None });
+                let opts0 = (if (lse_env == "1") { map_put(opts00, "a64-lse", "on") } else { (if (lse_env == "0") { map_put(opts00, "a64-lse", "off") } else { opts00 }) });
                 let source_output_err = xac_source_output_conflict_err(opts0);
                 let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if (al_truthy(&(opts0.get("native"))) &&
                     opts0.get("verify").is_none() &&

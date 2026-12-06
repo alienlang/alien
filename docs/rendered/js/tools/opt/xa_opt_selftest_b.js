@@ -5782,6 +5782,7 @@ function xaoRunSelfTestIn(tmpDir) {
       print(("  [" + ((badVer === null) ? "PASS" : "FAIL") + "] thread-last-verify-reject"));
       return al_bool((badVer === null));
     })(),
+    xaoStTestT12(laws, tmpDir),
     xaoStFinishLeanChain(chain, certs)
   );
   const ms = xaoFormatMs((sysTimeNs() - t0));

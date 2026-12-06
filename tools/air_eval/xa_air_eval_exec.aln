@@ -720,6 +720,13 @@
                      (b (xaire-req-f64 (nth 1 args) op))
                      (c (xaire-req-f64 (nth 2 args) op)))
            (values t (xaire-mk-f64 (if is-f32 (xaire-f32-fma a b c) (xaire-f64-fma a b c)))))))
+      ("l.fmsub"
+       (xaire-req-min-arity 3 "l.fmsub" args
+         (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op))
+                     (b (xaire-req-f64 (nth 1 args) op))
+                     (c (xaire-req-f64 (nth 2 args) op)))
+           (let ((nb (xaire-f64-neg-bits b)))
+             (values t (xaire-mk-f64 (if is-f32 (xaire-f32-fma a nb c) (xaire-f64-fma a nb c))))))))
       ("l.cvt.i64.f64"
        (xaire-req-min-arity 1 "l.cvt.i64.f64" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))

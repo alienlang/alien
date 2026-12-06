@@ -1276,6 +1276,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_emit1("sl_", tail(nth(1, vals)), "l.select", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("fma")):
         return xa_air_rt_emit1("fm_", extra, "l.fma", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    elif al_equal(kind, sym("fmsub")):
+        return xa_air_rt_emit1("fms_", extra, "l.fmsub", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("s-byte-at")):
         return xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-load-u64")):
@@ -2018,6 +2020,10 @@ def xa_air_rt_step_expr_alu(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("fma"), "f64", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     elif al_equal(hd, "f32-fma"):
         return xa_air_rt_eval_args(sym("fma"), "f32", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "fmsub"):
+        return xa_air_rt_eval_args(sym("fmsub"), "f64", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "f32-fmsub"):
+        return xa_air_rt_eval_args(sym("fmsub"), "f32", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     else:
         return xa_air_rt_step_expr_mem(hd, form, kstk, st)
 
@@ -2097,12 +2103,8 @@ def xa_air_rt_step_expr_mem(hd, form, kstk, st):
 def xa_air_rt_step_expr_simd(hd, form, kstk, st):
     if al_equal(hd, "vload"):
         return xa_air_rt_eval_args(sym("vload"), xa_air_rt_parse_ty(nth(1, form)), [nth(2, form), nth(3, form)], None, kstk, st)
-    elif (al_equal(hd, "vadd") or
-        al_equal(hd, "vmul") or
-        al_equal(hd, "veq") or
-        al_equal(hd, "vgt") or
-        al_equal(hd, "vor")):
-        return xa_air_rt_eval_args(sym("vbin"), ("v.add" if al_equal(hd, "vadd") else ("v.mul" if al_equal(hd, "vmul") else ("v.or" if al_equal(hd, "vor") else ("v.cmpgt" if al_equal(hd, "vgt") else "v.cmpeq")))), [nth(1, form), nth(2, form)], None, kstk, st)
+    elif (al_equal(hd, "vadd") or al_equal(hd, "vmul") or al_equal(hd, "veq") or al_equal(hd, "vor")):
+        return xa_air_rt_eval_args(sym("vbin"), ("v.add" if al_equal(hd, "vadd") else ("v.mul" if al_equal(hd, "vmul") else ("v.or" if al_equal(hd, "vor") else "v.cmpeq"))), [nth(1, form), nth(2, form)], None, kstk, st)
     elif al_equal(hd, "vfma"):
         return xa_air_rt_eval_args(sym("vfma"), None, [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     elif al_equal(hd, "vbcast"):

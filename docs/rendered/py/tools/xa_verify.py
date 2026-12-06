@@ -23,10 +23,11 @@ def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
 
-# Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+# Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 # or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 # fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
-# T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
+# T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
+# T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
 # !caps: (!io !try)
 def xan_run_self_test():
     t0 = sys_time_ns()
@@ -56,6 +57,7 @@ def xan_run_self_test():
     p24 = xan_st_t9b_eff_data_and_len_vecs()
     p25 = xan_st_t9c_traits_constrained_generics()
     p26 = xan_st_t11_int_num_modtraits_v2()
+    p27 = xan_st_t12_sym_polyvec_refine()
     ok = (
         (
             (
@@ -78,7 +80,11 @@ def xan_run_self_test():
                                                                                 (
                                                                                     (
                                                                                         (
-                                                                                            (((p26 if al_truthy(p25) else None) if al_truthy(p24) else None) if al_truthy(p23) else None)
+                                                                                            (
+                                                                                                (((p27 if al_truthy(p26) else None) if al_truthy(p25) else None) if al_truthy(p24) else None)
+                                                                                                if al_truthy(p23)
+                                                                                                else None
+                                                                                            )
                                                                                             if al_truthy(p22)
                                                                                             else None
                                                                                         )

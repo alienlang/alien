@@ -1469,6 +1469,7 @@ export function xavAirOpRows(): readonly unknown[] {
     ["l.fdiv", 2n, 2n, null],
     ["l.fsqrt", 1n, 1n, null],
     ["l.fma", 3n, 3n, null],
+    ["l.fmsub", 3n, 3n, null],
     ["l.fcmp", 2n, 3n, null],
     ["l.fence", 0n, 1n, null],
     ["l.fp.get", 0n, 0n, true],
@@ -1545,7 +1546,6 @@ export function xavAirOpRows(): readonly unknown[] {
     ["v.fma", 3n, 3n, null],
     ["v.broadcast", 1n, 2n, null],
     ["v.cmpeq", 2n, 2n, null],
-    ["v.cmpgt", 2n, 2n, null],
     ["v.movemask", 1n, 2n, null],
     ["v.reduce", 1n, 3n, null],
     ["v.widen", 1n, 2n, null],
@@ -1761,7 +1761,6 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "ffi-free-buf",
     "ffi-memcpy",
     "ffi-memset",
-    "ffi-parse-f64-to",
     "ffi-parse-i64-to",
     "ffi-scan-copy-json-str",
     "ffi-skip-json-ws",
@@ -2837,7 +2836,8 @@ export function xavAirLMiscTypingErr(dsts: XaiStrPairList, op: string, args: unk
     al_equal(op, "l.fmul") ||
     al_equal(op, "l.fdiv") ||
     al_equal(op, "l.fsqrt") ||
-    al_equal(op, "l.fma"))) {
+    al_equal(op, "l.fma") ||
+    al_equal(op, "l.fmsub"))) {
     return al_or(xavAirDst1Err(dsts, "float", op), () => xavAirOpndsInErr(args, d0, valTy, op, 0n));
   } else if (al_equal(op, "l.cvt.i64.f64")) {
     return al_or(xavAirDst1Err(dsts, "i64", op), () => xavAirOpndsInErr(args, "f64", valTy, op, 0n));
@@ -3092,7 +3092,6 @@ export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown
     al_equal(op, "v.mul") ||
     al_equal(op, "v.fma") ||
     al_equal(op, "v.cmpeq") ||
-    al_equal(op, "v.cmpgt") ||
     al_equal(op, "v.or"))) {
     return al_or(xavAirDst1Err(dsts, "vec", op), () => xavAirOpndsInErr(args, "vec", valTy, op, 0n));
   } else if (al_equal(op, "v.broadcast")) {

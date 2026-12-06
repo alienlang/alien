@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -808,7 +808,7 @@ function xaoOptRecLambda(expr, laws, maxIters, nodeCap, impureFns, shadow, intVa
     return [expr, null, true, null, null];
   } else {
     const psh = xaoShadowAddParams(params, shadow);
-    const piv0 = xaoIntvarsUpdateBinderParams(params, intVars);
+    const piv0 = xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxAliases(epset));
     const piv = xaoDropSetqIvList(body, hasSetq, piv0);
     const [obody0, ok, chg0, certs0] = xaoOptExprList(body, laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, epset, null, null, true, null);
     const hijack = (
@@ -922,6 +922,54 @@ function xaoShadowStructFields(sn, fields, acc) {
       const m1 = xaoPutSymBoth(acc, stringToSymbol((sn + "-" + fstr)));
       const m2 = xaoPutSymBoth(m1, stringToSymbol((sn + "-with-" + fstr)));
       return xaoShadowStructFields(sn, tail(fields), m2);
+    }
+  }
+}
+
+/**
+ * A one-field struct body `(S (a b))` is ambiguous when `b` is a bare symbol that names no recognized field type
+ * and no type parameter: it reads either as one typed field `a : b` or as two untyped fields `a` and `b`. Returns
+ * the second reading's extra field specs, whose generated names may not exist at runtime, or nil when the parse is
+ * unambiguous.
+ */
+// local
+/** @param {XaoStrSet} tpset */
+function xaoStructAmbiguousExtra(r2, tpset) {
+  if ((pairp(r2) && (tail(r2) === null) && pairp(head(r2)) && (!pairp(head(head(r2)))))) {
+    const f0 = head(r2);
+    if ((al_truthy(xaoListLenEq(f0, 2n)) &&
+      al_truthy(xaoNonNilSymP(head(tail(f0)))) &&
+      (!al_truthy(xaoKnownFieldTypeP(head(tail(f0))))) &&
+      (!tpset.has(stringDowncase(al_str(head(tail(f0)))))))) {
+      return tail(f0);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Register the accessor and updater names of an AMBIGUOUS struct field reading as shadow-only (`'type`) entries:
+ * they still block a same-named builtin rewrite, but they never assert that the name is a defined total value, so
+ * a reference to one is not treated as non-trapping and cannot be dropped by an `if-same` style rewrite.
+ */
+// local
+/** @param {string} sn @param {readonly unknown[]} fields @param {XaoUniqShadowSet} acc @returns {XaoUniqShadowSet} */
+function xaoShadowStructFieldsUncertain(sn, fields, acc) {
+  if ((fields === null)) {
+    return acc;
+  } else {
+    const fld = head(fields);
+    const fsym = (pairp(fld) ? head(fld) : fld);
+    if ((!symbolp(fsym))) {
+      return xaoShadowStructFieldsUncertain(sn, tail(fields), acc);
+    } else {
+      const fstr = al_str(fsym);
+      const m1 = xaoPutSymType(acc, stringToSymbol((sn + "-" + fstr)));
+      const m2 = xaoPutSymType(m1, stringToSymbol((sn + "-with-" + fstr)));
+      return xaoShadowStructFieldsUncertain(sn, tail(fields), m2);
     }
   }
 }
@@ -1146,6 +1194,27 @@ function xaoDeclResultTaintKind(ty) {
 }
 
 /**
+ * Alias-aware result taint: a declared `(type ...)` alias of `int` or `num`, plain, refined or generic, taints the
+ * result exactly like the builtin spelling, so a call or field read through an alias can never reach a fixnum-only
+ * or trusted custom rewrite as an untyped value.
+ */
+function xaoDeclResultTaintKindAl(ty, aliases) {
+  const k = xaoDeclResultTaintKind(ty);
+  if ((!(k === null))) {
+    return k;
+  } else {
+    const rk = xaoDeclaredTypeKindAl(ty, aliases);
+    if (al_eq(rk, sym("exact-int"))) {
+      return sym("ret-exact-int");
+    } else if (al_eq(rk, sym("num"))) {
+      return sym("ret-num");
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
  * Record a taint kind under both the exact and the lowercased spelling of a name, matching how shadow entries are
  * keyed, so a call site spelled either way is covered.
  */
@@ -1180,15 +1249,15 @@ function xaoDefunDeclRetType(f) {
  */
 // local
 /** @param {string} pfx @param {readonly unknown[]} fields @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoTaintsFields(pfx, fields, acc) {
+function xaoTaintsFields(pfx, fields, acc, aliases) {
   if ((fields === null)) {
     return acc;
   } else {
     const fld = head(fields);
     if ((!(pairp(fld) && symbolp(head(fld)) && pairp(tail(fld))))) {
-      return xaoTaintsFields(pfx, tail(fields), acc);
+      return xaoTaintsFields(pfx, tail(fields), acc, aliases);
     } else {
-      return xaoTaintsFields(pfx, tail(fields), xaoTaintsPutSym(acc, stringToSymbol((pfx + "-" + al_str(head(fld)))), xaoDeclResultTaintKind(head(tail(fld)))));
+      return xaoTaintsFields(pfx, tail(fields), xaoTaintsPutSym(acc, stringToSymbol((pfx + "-" + al_str(head(fld)))), xaoDeclResultTaintKindAl(head(tail(fld)), aliases)), aliases);
     }
   }
 }
@@ -1196,15 +1265,15 @@ function xaoTaintsFields(pfx, fields, acc) {
 /** Record the field taints of every variant of an ADT declaration. */
 // local
 /** @param {readonly unknown[]} vs @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoTaintsDataVariants(vs, acc) {
+function xaoTaintsDataVariants(vs, acc, aliases) {
   if ((vs === null)) {
     return acc;
   } else {
     const v = head(vs);
     if ((pairp(v) && symbolp(head(v)) && al_truthy(xaoProperListP(tail(v))))) {
-      return xaoTaintsDataVariants(tail(vs), xaoTaintsFields(al_str(head(v)), tail(v), acc));
+      return xaoTaintsDataVariants(tail(vs), xaoTaintsFields(al_str(head(v)), tail(v), acc, aliases), aliases);
     } else {
-      return xaoTaintsDataVariants(tail(vs), acc);
+      return xaoTaintsDataVariants(tail(vs), acc, aliases);
     }
   }
 }
@@ -1215,12 +1284,12 @@ function xaoTaintsDataVariants(vs, acc) {
  */
 // local
 /** @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoTaintsTraitMember(m, acc) {
+function xaoTaintsTraitMember(m, acc, aliases) {
   if ((!(pairp(m) && al_truthy(xaoProperListP(m)) && pairp(tail(m))))) {
     return acc;
   } else if (al_truthy(xaoDefunHeadP(head(m)))) {
     if ((xaoProperListLen(m) >= 4n)) {
-      return xaoTaintsPutSym(acc, xaoFnHdrName(head(tail(m))), xaoDeclResultTaintKind(xaoDefunDeclRetType(m)));
+      return xaoTaintsPutSym(acc, xaoFnHdrName(head(tail(m))), xaoDeclResultTaintKindAl(xaoDefunDeclRetType(m), aliases));
     } else {
       return acc;
     }
@@ -1231,7 +1300,7 @@ function xaoTaintsTraitMember(m, acc) {
       (!(head(rest) === null)) &&
       al_equal(stringDowncase(al_str(head(rest))), "->") &&
       pairp(tail(rest)))) {
-      return xaoTaintsPutSym(acc, head(m), xaoDeclResultTaintKind(head(tail(rest))));
+      return xaoTaintsPutSym(acc, head(m), xaoDeclResultTaintKindAl(head(tail(rest)), aliases));
     } else {
       return acc;
     }
@@ -1243,11 +1312,11 @@ function xaoTaintsTraitMember(m, acc) {
 /** Record the return taints of every member of a trait or impl block. */
 // local
 /** @param {readonly unknown[]} ms @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoTaintsMembers(ms, acc) {
+function xaoTaintsMembers(ms, acc, aliases) {
   if ((ms === null)) {
     return acc;
   } else {
-    return xaoTaintsMembers(tail(ms), xaoTaintsTraitMember(head(ms), acc));
+    return xaoTaintsMembers(tail(ms), xaoTaintsTraitMember(head(ms), acc, aliases), aliases);
   }
 }
 
@@ -1270,48 +1339,76 @@ function xaoTaintsPrefixAll(ks, sub, mpfx, acc) {
  * rewrite as an untyped value; with it, every such operand fails closed exactly like an `int` parameter.
  */
 /** @param {readonly unknown[]} forms @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoCollectTaintDecls(forms, acc) {
+function xaoCollectTaintDeclsAl(forms, acc, aliases) {
   if ((forms === null)) {
     return acc;
   } else {
     const f = head(forms);
     if ((!(pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(xaoProperListP(f))))) {
-      return xaoCollectTaintDecls(tail(forms), acc);
+      return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
     } else {
       const hd = head(f);
       if ((al_truthy(xaoDefunHeadP(hd)) &&
         (xaoProperListLen(f) >= 4n) &&
         al_truthy(xaoFnHdrValidP(head(tail(f)))))) {
-        return xaoCollectTaintDecls(tail(forms), xaoTaintsPutSym(acc, xaoFnHdrName(head(tail(f))), xaoDeclResultTaintKind(xaoDefunDeclRetType(f))));
+        return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsPutSym(acc, xaoFnHdrName(head(tail(f))), xaoDeclResultTaintKindAl(xaoDefunDeclRetType(f), aliases)), aliases);
       } else if ((al_eq(hd, sym("struct")) || al_eq(hd, sym("defstruct")))) {
         const snSym = xaoTypeHdrName(head(tail(f)));
         if ((snSym === null)) {
-          return xaoCollectTaintDecls(tail(forms), acc);
+          return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
         } else {
           const tpset = xaoTparamsSet(xaoTypeHdrTparams(head(tail(f))), new Map());
-          return xaoCollectTaintDecls(tail(forms), xaoTaintsFields(al_str(snSym), xaoExtractStructFieldsWith(tail(tail(f)), tpset), acc));
+          const fields = xaoExtractStructFieldsWith(tail(tail(f)), tpset);
+          const acc1 = (
+            (xaoStructAmbiguousExtra(tail(tail(f)), tpset) === null)
+              ? acc
+              : xaoTaintsFields(al_str(snSym), tail(tail(f)), acc, aliases)
+          );
+          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsFields(al_str(snSym), fields, acc1, aliases), aliases);
         }
       } else if (al_eq(hd, sym("data"))) {
         if (al_truthy(xaoProperListP(tail(tail(f))))) {
-          return xaoCollectTaintDecls(tail(forms), xaoTaintsDataVariants(tail(tail(f)), acc));
+          return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsDataVariants(tail(tail(f)), acc, aliases), aliases);
         } else {
-          return xaoCollectTaintDecls(tail(forms), acc);
+          return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
         }
       } else if ((al_eq(hd, sym("module")) && symbolp(head(tail(f))))) {
         const mpfx = stringDowncase(al_str(head(tail(f))));
-        const sub = xaoCollectTaintDecls(tail(tail(f)), new Map());
-        return xaoCollectTaintDecls(tail(forms), xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, acc));
+        const mal = xaoTaintModuleAliases(tail(tail(f)), aliases);
+        const sub = xaoCollectTaintDeclsAl(tail(tail(f)), new Map(), mal);
+        return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, acc), aliases);
       } else if (al_truthy(xaoOptTraitFormP(f))) {
-        return xaoCollectTaintDecls(tail(forms), xaoTaintsMembers(tail(tail(f)), acc));
+        return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsMembers(tail(tail(f)), acc, aliases), aliases);
       } else if (al_truthy(xaoOptImplFormP(f))) {
-        return xaoCollectTaintDecls(tail(forms), xaoTaintsMembers(tail(tail(f)), acc));
+        return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsMembers(tail(tail(f)), acc, aliases), aliases);
       } else if (al_truthy(xaoOptParamImplFormP(f))) {
-        return xaoCollectTaintDecls(tail(forms), xaoTaintsMembers(tail(tail(tail(f))), acc));
+        return xaoCollectTaintDeclsAl(tail(forms), xaoTaintsMembers(tail(tail(tail(f))), acc, aliases), aliases);
       } else {
-        return xaoCollectTaintDecls(tail(forms), acc);
+        return xaoCollectTaintDeclsAl(tail(forms), acc, aliases);
       }
     }
   }
+}
+
+/**
+ * A module body's own `(type ...)` declarations are in scope for its taints, so collect them over the enclosing
+ * scope; a malformed declaration set falls back to the enclosing aliases rather than dropping the scope.
+ */
+// local
+/** @param {readonly unknown[]} body */
+function xaoTaintModuleAliases(body, aliases) {
+  const r = xaoCollectTypeAliasesLoop(body, ((aliases === null) ? new Map() : aliases));
+  if (al_truthy(head(r))) {
+    return tail(r);
+  } else {
+    return aliases;
+  }
+}
+
+/** Index declared `int`/`num` result positions with no alias scope. */
+/** @param {readonly unknown[]} forms @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
+function xaoCollectTaintDecls(forms, acc) {
+  return xaoCollectTaintDeclsAl(forms, acc, null);
 }
 
 /**
@@ -1319,9 +1416,15 @@ function xaoCollectTaintDecls(forms, acc) {
  * spellings, so a call inside the module and a qualified call outside it fail closed alike.
  */
 /** @param {readonly unknown[]} body @param {string} mpfx @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
-function xaoCollectModuleTaints(body, mpfx, acc) {
-  const sub = xaoCollectTaintDecls(body, new Map());
+function xaoCollectModuleTaintsAl(body, mpfx, acc, aliases) {
+  const sub = xaoCollectTaintDeclsAl(body, new Map(), aliases);
   return xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, xaoTaintsMerge(mapKeys(sub), sub, acc));
+}
+
+/** Index a module body's declared result positions with no alias scope. */
+/** @param {readonly unknown[]} body @param {string} mpfx @param {XaoSymAnyMap} acc @returns {XaoSymAnyMap} */
+function xaoCollectModuleTaints(body, mpfx, acc) {
+  return xaoCollectModuleTaintsAl(body, mpfx, acc, null);
 }
 
 /** Merge one taint map into another, keeping every entry of both. */
@@ -1381,10 +1484,15 @@ function xaoCollectTopShadow(forms, acc) {
           const sn = al_str(snSym);
           const tpset = xaoTparamsSet(xaoTypeHdrTparams(head(tail(f))), new Map());
           const fields = xaoExtractStructFieldsWith(tail(tail(f)), tpset);
+          const extra = xaoStructAmbiguousExtra(tail(tail(f)), tpset);
           const m1 = xaoPutSymType(acc, snSym);
           const m2 = xaoPutSymBoth(m1, stringToSymbol(("make-" + sn)));
           const m3 = xaoPutSymBoth(m2, stringToSymbol((sn + "-p")));
-          const m4 = xaoShadowStructFields(sn, fields, m3);
+          const m4 = (
+            (extra === null)
+              ? xaoShadowStructFields(sn, fields, m3)
+              : xaoShadowStructFieldsUncertain(sn, extra, xaoShadowStructFields(sn, [head(fields)], m3))
+          );
           return xaoCollectTopShadow(tail(forms), m4);
         }
       } else if (al_eq(hd, sym("data"))) {
@@ -2049,12 +2157,24 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
     const [prefix, body] = xaoSplitDefPartsWith(rest, epset);
     const rawret = xaoPrefixRetType(prefix);
     const rbase = ((rawret === null) ? null : head(xaoSplitRetRefinementWithCtx(rawret, tpset, tctx, topShadow)));
-    const rok = ((rawret === null) ? true : xaoTypeExprPWithEff(rbase, tpset, tctx, true));
+    const rok = (
+      al_truthy((
+        (rawret === null)
+          ? true
+          : (
+            (!(al_truthy(xaoInlineRefineTypeP(rawret, tpset, tctx))))
+              ? xaoTypeExprPWithEff(rbase, tpset, tctx, true)
+              : null
+          )
+      ))
+        ? al_bool((!(al_truthy(xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases))))))
+        : null
+    );
     if ((rok === null)) {
       return [f, 1n, 0n, 0n, null];
     } else {
       const allowBig = xaoUserStructBaseWithP(rbase, tpset);
-      const [psh, piv0] = xaoSplitParamInfo(params, topShadow, xaoEnvTaints(aliases), allowBig);
+      const [psh, piv0] = xaoSplitParamInfoAl(params, topShadow, xaoEnvTaints(aliases), allowBig, xaoEnvAl(aliases));
       const setqVars = xaoCollectSetqVarsList(body, null);
       const hasSetq = al_bool((!(setqVars === null)));
       const piv = (al_truthy(hasSetq) ? xaoIntvarsDelMutSyms(setqVars, piv0) : piv0);
@@ -2136,7 +2256,7 @@ function xaoOptOneTopFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, mod
       const [mobody, mcnts, mcrecs] = xaoOptProgramLoopExA(tail(tail(f)), laws, maxIters, nodeCap, impureFns, modShadow, modExps, requireLeanCert, bmap, allowPar, xaoPackTdecls(
   al_at(mar, 1n),
   al_at(mar, 2n),
-  xaoCollectModuleTaints(tail(tail(f)), stringDowncase(al_str(head(tail(f)))), xaoEnvTaints(aliases))
+  xaoCollectModuleTaintsAl(tail(tail(f)), stringDowncase(al_str(head(tail(f)))), xaoEnvTaints(aliases), al_at(mar, 1n))
 ));
       return [cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0n), al_at(mcnts, 1n), al_at(mcnts, 2n), mcrecs];
     }
@@ -2194,7 +2314,7 @@ function xaoOptProgramSeqLoop(forms, laws, maxIters, nodeCap, impureFns, topShad
   if ((al_at(ar, 0n) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n], null];
   } else {
-    return xaoOptProgramSeqLoopMA(forms, xaoEnsureLawIndex(laws), maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, allowPar, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDecls(forms, new Map())), acc, crecs, dcnt, rcnt, vcnt);
+    return xaoOptProgramSeqLoopMA(forms, xaoEnsureLawIndex(laws), maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, allowPar, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDeclsAl(forms, new Map(), al_at(ar, 1n))), acc, crecs, dcnt, rcnt, vcnt);
   }
 }
 
@@ -2415,7 +2535,7 @@ function xaoOptProgramLoop(forms, laws, maxIters, nodeCap, impureFns, topShadow,
   if ((al_at(ar, 0n) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n], null];
   } else {
-    return xaoOptProgramLoopExA(forms, laws, maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, true, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDecls(forms, new Map())));
+    return xaoOptProgramLoopExA(forms, laws, maxIters, nodeCap, impureFns, topShadow, xaoCollectModExports(forms, new Map()), requireLeanCert, bmap, true, xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDeclsAl(forms, new Map(), al_at(ar, 1n))));
   }
 }
 
@@ -2428,7 +2548,7 @@ function xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, req
   if ((al_at(ar, 0n) === null)) {
     return [forms, [xaoCountDefuns(forms, 0n), 0n, 0n, origNodes, origNodes, 0n], null];
   } else {
-    const aliases = xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDecls(forms, new Map()));
+    const aliases = xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDeclsAl(forms, new Map(), al_at(ar, 1n)));
     const impureFns = xaoFindImpureDefunsWith(forms, aliases);
     const lawIdx = xaoEnsureLawIndex(laws);
     const bmap = xaoBuiltinLawNamesMap();

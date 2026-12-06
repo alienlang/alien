@@ -2252,14 +2252,17 @@ export function xaAirVTypingCmpOpP(opstr: unknown): boolean {
                                     (
                                       al_equal(opstr, "l.fma") ||
                                       (
-                                        al_equal(opstr, "l.cvt.i64.f64") ||
+                                        al_equal(opstr, "l.fmsub") ||
                                         (
-                                          al_equal(opstr, "l.cvt.f64.i64") ||
+                                          al_equal(opstr, "l.cvt.i64.f64") ||
                                           (
-                                            al_equal(opstr, "l.cvt.f32.f64") ||
+                                            al_equal(opstr, "l.cvt.f64.i64") ||
                                             (
-                                              al_equal(opstr, "l.cvt.f64.f32") ||
-                                              (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                                              al_equal(opstr, "l.cvt.f32.f64") ||
+                                              (
+                                                al_equal(opstr, "l.cvt.f64.f32") ||
+                                                (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                                              )
                                             )
                                           )
                                         )
@@ -2348,7 +2351,8 @@ export function xaAirVCheckInstTypingCmp(inst: unknown, valtbl: unknown, blocks:
     al_equal(opstr, "l.fmul") ||
     al_equal(opstr, "l.fdiv") ||
     al_equal(opstr, "l.fsqrt") ||
-    al_equal(opstr, "l.fma"))) {
+    al_equal(opstr, "l.fma") ||
+    al_equal(opstr, "l.fmsub"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVFloatTypeP(d0ty)))
         ? errs
@@ -2782,10 +2786,7 @@ export function xaAirVTypingVecAOpP(opstr: unknown): boolean {
             al_equal(opstr, "v.fma") ||
             (
               al_equal(opstr, "v.cmpeq") ||
-              (
-                al_equal(opstr, "v.cmpgt") ||
-                (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
-              )
+              (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
             )
           )
         )
@@ -2857,7 +2858,6 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.fma") ||
     al_equal(opstr, "v.cmpeq") ||
-    al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))

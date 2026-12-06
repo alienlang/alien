@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -125,7 +125,7 @@ def xae_uses_loop(stk: list[Any], acc: XaeStrSet) -> XaeStrSet:
         elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return xae_uses_loop(rem, acc)
         elif al_equal(hn, "quasiquote"):
-            return xae_uses_loop(xae_uses_unquotes([x], bnd, rem), acc)
+            return xae_uses_loop(xae_uses_unquotes([cons(xae_list_nth(x, 1), 0)], bnd, rem), acc)
         elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
             return xae_uses_loop(xae_uses_let(x, hn, bnd, rem), acc)
         elif (al_equal(hn, "lambda") or al_equal(hn, "bind") or al_equal(hn, "mv-let")):
@@ -158,22 +158,43 @@ def xae_uses_let_inits(bs, seq: bool, bnd: XaeStrSet, stk: list[Any]) -> list[An
     else:
         return xae_uses_let_inits(tail(bs), seq, (xae_bind_one(xae_bind_name(head(bs)), bnd) if al_truthy(seq) else bnd), xae_uses_push(xae_list_tail(head(bs), 1), bnd, stk))
 
-# Pushes the unquoted expressions of a quasiquote template: only they become code.
+# Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+def xae_uses_qq_elems(xs, depth: int, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xae_uses_qq_elems(tail(xs), depth, cons(cons(head(xs), depth), stk))
+    else:
+        return cons(cons(xs, depth), stk)
+
+# Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 def xae_uses_unquotes(stk: list[Any], bnd: XaeStrSet, acc: list[Any]) -> list[Any]:
     if (stk is None):
         return acc
     else:
-        x = head(stk)
+        it = head(stk)
+        x = head(it)
+        depth = tail(it)
         rem = tail(stk)
-        hn = (xae_top_head(x) if pairp(x) else "")
         if vecp(x):
-            return xae_uses_unquotes(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), bnd, acc)
+            return xae_uses_unquotes(xae_mfl_push_vec(x, al_wrap((al_len(x) - 1)), depth, rem), bnd, acc)
         elif (not pairp(x)):
             return xae_uses_unquotes(rem, bnd, acc)
-        elif (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing")):
-            return xae_uses_unquotes(rem, bnd, xae_uses_push(xae_list_tail(x, 1), bnd, acc))
         else:
-            return xae_uses_unquotes(cons(head(x), cons(tail(x), rem)), bnd, acc)
+            hn = xae_top_head(x)
+            args = tail(x)
+            unary = (pairp(args) and al_bool((tail(args) is None)))
+            if al_equal(hn, "__xa_vec_lit"):
+                return xae_uses_unquotes(xae_uses_qq_elems(args, depth, rem), bnd, acc)
+            elif (al_truthy(unary) and al_equal(hn, "quasiquote")):
+                return xae_uses_unquotes(cons(cons(head(args), al_wrap((depth + 1))), rem), bnd, acc)
+            elif (al_truthy(unary) and (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing"))):
+                if al_num_eq(depth, 0):
+                    return xae_uses_unquotes(rem, bnd, cons(cons(head(args), bnd), acc))
+                else:
+                    return xae_uses_unquotes(cons(cons(head(args), al_wrap((depth - 1))), rem), bnd, acc)
+            else:
+                return xae_uses_unquotes(cons(cons(head(x), depth), cons(cons(args, depth), rem)), bnd, acc)
 
 # Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 def xae_uses_steps(xs, bnd: XaeStrSet, stk: list[Any]) -> list[Any]:

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/6, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/6, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_int_k_p/1, xan_num_k_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/1, xan_tylen_free_loop/1, xan_tylen_unmodelled_p/1, xan_tylen_unmodelled_loop/1, xan_tylen_modelled_ok_p/1, xan_tylen_pos_ok_p/2, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3]).
+-export([xan_valid_bang_type_p/1, xan_type_is_unique_p/1, xan_collapse_opt_type/1, xan_canon_prim_sym/1, xan_canon_prim_type_list/2, xan_canon_prim_type_expr/1, xan_type_member_p/2, xan_flatten_or_types/3, xan_normalize_or_type/1, xan_or_type_args_p/6, xan_type_list_mentions_future_p/4, xan_fields_mention_future_p/4, xan_variants_mention_future_p/4, xan_type_mentions_future_p/4, xan_type_expr_list_p/7, xan_type_expr_p_in/7, xan_type_args_p/6, xan_type_expr_p/5, xan_type_expr_expanded_p/5, xan_type_kind_list_in/6, xan_flatten_union_kinds/3, xan_make_union_kind/1, xan_or_member_kinds_in/5, xan_type_kind_in/5, xan_type_kind_args_in/6, xan_packed_vec_kind/1, xan_norm_fn_eff_tok/3, xan_norm_fn_eff_bound_list/3, xan_norm_fn_eff_bound/2, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_opt_kind_p/1, xan_pid_kind_p/1, xan_union_kind_p/1, xan_kind_list_has_bool_p/1, xan_int_k_p/1, xan_num_k_p/1, xan_kind_list_has_int_p/1, xan_kind_opt_or_union_has_int_p/1, xan_tuple_kind_p/1, xan_values_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_list_compat_p/2, xan_kind_all_compat_p/2, xan_kind_any_compat_p/2, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_bool_or_opt_bool_p/1, xan_unwrap_single_val/1, xan_multi_values_kind_p/1, xan_kind_guard_list_compat_p/3, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_eff_list/3, xan_subst_eff/2, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_tylen_indexed_p/2, xan_tylen_free_loop/2, xan_tylen_unmodelled_p/2, xan_tylen_unmodelled_loop/2, xan_tylen_modelled_ok_p/2, xan_tylen_pos_ok_p/3, xan_resolve_type_expr_in/7, xan_resolve_type_expr/6, xan_resolve_param_type_expr/6, xan_resolve_ret_type_expr_in/7, xan_resolve_ret_type_expr/6, xan_resolve_def_ret_type_expr/6, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_rest_param/11, xan_parse_params/11, xan_norm_let_binds/7, xan_norm_let_list/7, xan_norm_let_cond/7, xan_norm_let_case/7, xan_norm_let_match/7, xan_norm_let_expr/6, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/4, xan_tylen_fact/2, xan_tylen_param_facts/3, xan_tylen_ret_ens/1, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_typed_specs/4, xan_audit_rest_spec/4, xan_audit_eff_let_binds/5, xan_audit_eff_match/4, xan_audit_eff_case/4, xan_audit_eff_cond/4, xan_audit_eff_expr_list/4, xan_audit_eff_expr/4, xan_audit_let_binds/11, xan_audit_expr_list/9, xan_audit_cond_clauses/9, xan_audit_case_clauses/9, xan_audit_match_clauses/9, xan_audit_expr/9, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3]).
 
 %% Reject invalid uniqueness prefixes like !i64 (only vec/map/typed-vecs allowed)
 xan_valid_bang_type_p(Sym) ->
@@ -88,18 +88,21 @@ xan_canon_prim_type_expr(Ty) ->
                 true -> Hd = al_car(Ty),
                 Hs = string:lowercase(al_str(Hd)),
                 N = xan_proper_list_len(Ty),
-                case ((Hd =:= '__xan_nom') orelse (Hs =:= "struct")) of
+                case (Hd =:= quote) of
                     true -> Ty;
-                    false -> case ((Hs =:= "fn") andalso
-                        ((N =:= 3) orelse (N =:= 4)) andalso
-                        al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
-                        true -> Ps = xan_canon_prim_type_list(al_car(al_cdr(Ty)), nil),
-                        Rt = xan_canon_prim_type_expr(al_nth(2, Ty)),
-                        case (N =:= 4) of
-                            true -> [fn, Ps, Rt, al_nth(3, Ty)];
-                            false -> [fn, Ps, Rt]
-                        end;
-                        false -> al_cons(xan_canon_prim_sym(Hd), xan_canon_prim_type_list(al_cdr(Ty), nil))
+                    false -> case ((Hd =:= '__xan_nom') orelse (Hs =:= "struct")) of
+                        true -> Ty;
+                        false -> case ((Hs =:= "fn") andalso
+                            ((N =:= 3) orelse (N =:= 4)) andalso
+                            al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
+                            true -> Ps = xan_canon_prim_type_list(al_car(al_cdr(Ty)), nil),
+                            Rt = xan_canon_prim_type_expr(al_nth(2, Ty)),
+                            case (N =:= 4) of
+                                true -> [fn, Ps, Rt, al_nth(3, Ty)];
+                                false -> [fn, Ps, Rt]
+                            end;
+                            false -> al_cons(xan_canon_prim_sym(Hd), xan_canon_prim_type_list(al_cdr(Ty), nil))
+                        end
                     end
                 end;
                 false -> Ty
@@ -354,112 +357,139 @@ xan_type_expr_p_in(Expr, Tmap, Tparams, EpSet, Intarg, AllowNom, AllowVal) ->
             S = string:lowercase(al_str(Hd)),
             Bs = xan_unbang_type_str(Hd),
             N = xan_proper_list_len(Args),
-            case (al_truthy(AllowNom) andalso (Hd =:= '__xan_nom')) of
-                true -> case (N =:= 1) of
-                    true ->
-                        case al_truthy(xan_name_sym_p(al_car(Args))) of
+            case ((Hd =:= quote) andalso (N =:= 1)) of
+                true -> case (Intarg =:= nil orelse Intarg =:= []) of true -> xan_t12_symlit_p(Expr); false -> nil end;
+                false -> case (Hd =:= '__xan_ref') of
+                    true -> case al_truthy(AllowNom) of
+                        true ->
+                            case (N >= 3) of
+                                true ->
+                                    xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, Intarg, AllowNom, nil);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> case (al_truthy(AllowNom) andalso (Hd =:= '__xan_nom')) of
+                        true -> case (N =:= 1) of
                             true ->
-                                ((not (Tmap =:= nil orelse Tmap =:= [])) andalso
-                                    maps:is_key(al_car(Args), Tmap) andalso
-                                    (xan_tmap_arity(Tmap, al_car(Args)) =:= 0));
+                                case al_truthy(xan_name_sym_p(al_car(Args))) of
+                                    true ->
+                                        ((not (Tmap =:= nil orelse Tmap =:= [])) andalso
+                                            maps:is_key(al_car(Args), Tmap) andalso
+                                            (xan_tmap_arity(Tmap, al_car(Args)) =:= 0));
+                                    false -> nil
+                                end;
                             false -> nil
                         end;
-                    false -> nil
-                end;
-                false -> case al_truthy(xan_sym_bang_p(Hd)) of
-                    true -> case (not (Intarg =:= nil orelse Intarg =:= [])) of
-                        true -> nil;
-                        false -> case (S =:= "!vec") of
-                            true -> case ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_tylen_lit_p(al_car(al_cdr(Args)))))) of
-                                true ->
-                                    xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                false -> nil
-                            end;
-                            false -> case (S =:= "!map") of
-                                true -> case (N =:= 2) of
-                                    true ->
-                                        xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                    false -> nil
-                                end;
-                                false -> case al_truthy(xan_packed_vec_base_p(Bs)) of
-                                    true -> case (N =:= 1) of true -> xan_tylen_lit_p(al_car(Args)); false -> nil end;
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end;
-                    false -> case al_truthy(xan_packed_vec_base_p(S)) of
-                        true -> case (N =:= 1) of true -> xan_tylen_lit_p(al_car(Args)); false -> nil end;
-                        false -> case (S =:= "vec") of
-                            true -> case ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_tylen_lit_p(al_car(al_cdr(Args)))))) of
-                                true ->
-                                    xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                false -> nil
-                            end;
-                            false -> case ((S =:= "list") orelse
-                                (S =:= "pvec") orelse
-                                (S =:= "?") orelse
-                                (S =:= "future") orelse
-                                (S =:= "pid")) of
-                                true -> case (N =:= 1) of
-                                    true ->
-                                        xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                    false -> nil
-                                end;
-                                false -> case (S =:= "or") of
-                                    true -> case (N >= 2) of
+                        false -> case al_truthy(xan_sym_bang_p(Hd)) of
+                            true -> case (not (Intarg =:= nil orelse Intarg =:= [])) of
+                                true -> nil;
+                                false -> case (S =:= "!vec") of
+                                    true -> case ((N =:= 1) orelse
+                                        ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_p(al_car(al_cdr(Args)), Tparams)))) of
                                         true ->
-                                            xan_or_type_args_p(Args, Tmap, Tparams, EpSet, AllowNom, nil);
+                                            xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
                                         false -> nil
                                     end;
-                                    false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                    false -> case (S =:= "!map") of
                                         true -> case (N =:= 2) of
                                             true ->
                                                 xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
                                             false -> nil
                                         end;
-                                        false -> case (S =:= "tuple") of
-                                            true -> case (N >= 1) of
+                                        false -> case al_truthy(xan_packed_vec_base_p(Bs)) of
+                                            true -> case (N =:= 1) of true -> xan_t12_tylen_slot_p(al_car(Args), Tparams); false -> nil end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end;
+                            false -> case al_truthy(xan_packed_vec_base_p(S)) of
+                                true -> case (N =:= 1) of true -> xan_t12_tylen_slot_p(al_car(Args), Tparams); false -> nil end;
+                                false -> case (S =:= "vec") of
+                                    true -> case ((N =:= 1) orelse
+                                        ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_p(al_car(al_cdr(Args)), Tparams)))) of
+                                        true ->
+                                            xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
+                                        false -> nil
+                                    end;
+                                    false -> case ((S =:= "list") orelse
+                                        (S =:= "pvec") orelse
+                                        (S =:= "?") orelse
+                                        (S =:= "future") orelse
+                                        (S =:= "pid")) of
+                                        true -> case (N =:= 1) of
+                                            true ->
+                                                xan_type_expr_p_in(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil);
+                                            false -> nil
+                                        end;
+                                        false -> case (S =:= "or") of
+                                            true -> case (N >= 2) of
                                                 true ->
-                                                    xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                                false -> nil
-                                            end;
-                                            false -> case (S =:= "values") of
-                                                true -> case al_truthy(AllowVal) of
-                                                    true ->
-                                                        case (N >= 1) of
-                                                            true ->
-                                                                xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
-                                                            false -> nil
-                                                        end;
-                                                    false -> nil
-                                                end;
-                                                false -> case (S =:= "struct") of
-                                                    true -> case (N =:= 1) of
+                                                    case al_truthy(xan_t12_or_symlits_ok_p(Args, (Intarg =:= nil orelse Intarg =:= []))) of
                                                         true ->
-                                                            case al_truthy(xan_name_sym_p(al_car(Args))) of
-                                                                true ->
-                                                                    ((not al_truthy(xan_sym_bang_p(al_car(Args)))) andalso
-                                                                        (not (Tmap =:= nil orelse Tmap =:= [])) andalso
-                                                                        maps:is_key(al_car(Args), Tmap) andalso
-                                                                        (xan_tmap_arity(Tmap, al_car(Args)) =:= 0));
-                                                                false -> nil
-                                                            end;
+                                                            xan_or_type_args_p(
+                                                                xan_t12_drop_quoted(Args, nil),
+                                                                Tmap,
+                                                                Tparams,
+                                                                EpSet,
+                                                                AllowNom,
+                                                                xan_t12_any_quoted_p(Args)
+                                                            );
                                                         false -> nil
                                                     end;
-                                                    false -> case (S =:= "fn") of
-                                                        true -> case ((N =:= 2) orelse (N =:= 3)) of
+                                                false -> nil
+                                            end;
+                                            false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                                true -> case (N =:= 2) of
+                                                    true ->
+                                                        xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
+                                                    false -> nil
+                                                end;
+                                                false -> case (S =:= "tuple") of
+                                                    true -> case (N >= 1) of
+                                                        true ->
+                                                            xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
+                                                        false -> nil
+                                                    end;
+                                                    false -> case (S =:= "values") of
+                                                        true -> case al_truthy(AllowVal) of
                                                             true ->
-                                                                case al_truthy(xan_proper_list_p(al_car(Args))) of
+                                                                case (N >= 1) of
                                                                     true ->
-                                                                        case al_truthy(xan_type_expr_list_p(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil)) of
+                                                                        xan_type_expr_list_p(Args, Tmap, Tparams, EpSet, true, AllowNom, nil);
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                        false -> case (S =:= "struct") of
+                                                            true -> case (N =:= 1) of
+                                                                true ->
+                                                                    case al_truthy(xan_name_sym_p(al_car(Args))) of
+                                                                        true ->
+                                                                            ((not al_truthy(xan_sym_bang_p(al_car(Args)))) andalso
+                                                                                (not (Tmap =:= nil orelse Tmap =:= [])) andalso
+                                                                                maps:is_key(al_car(Args), Tmap) andalso
+                                                                                (xan_tmap_arity(Tmap, al_car(Args)) =:= 0));
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                            false -> case (S =:= "fn") of
+                                                                true -> case ((N =:= 2) orelse (N =:= 3)) of
+                                                                    true ->
+                                                                        case al_truthy(xan_proper_list_p(al_car(Args))) of
                                                                             true ->
-                                                                                case al_truthy(xan_type_expr_p_in(al_car(al_cdr(Args)), Tmap, Tparams, EpSet, true, AllowNom, true)) of
+                                                                                case al_truthy(xan_type_expr_list_p(al_car(Args), Tmap, Tparams, EpSet, true, AllowNom, nil)) of
                                                                                     true ->
-                                                                                        case (N =:= 2) of
-                                                                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                                                                            _ ->
-                                                                                                xan_valid_fn_eff_p(al_nth(2, Args), EpSet)
+                                                                                        case al_truthy(xan_type_expr_p_in(al_car(al_cdr(Args)), Tmap, Tparams, EpSet, true, AllowNom, true)) of
+                                                                                            true ->
+                                                                                                case (N =:= 2) of
+                                                                                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                                                                                    _ ->
+                                                                                                        xan_valid_fn_eff_p(al_nth(2, Args), EpSet)
+                                                                                                end;
+                                                                                            false -> nil
                                                                                         end;
                                                                                     false -> nil
                                                                                 end;
@@ -467,17 +497,17 @@ xan_type_expr_p_in(Expr, Tmap, Tparams, EpSet, Intarg, AllowNom, AllowVal) ->
                                                                         end;
                                                                     false -> nil
                                                                 end;
-                                                            false -> nil
-                                                        end;
-                                                        false -> case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso
-                                                            maps:is_key(Hd, Tmap) andalso
-                                                            (xan_tmap_arity(Tmap, Hd) > 0)) of
-                                                            true -> case (N =:= xan_tmap_arity(Tmap, Hd)) of
-                                                                true ->
-                                                                    xan_type_args_p(Args, xan_tmap_epflags(Tmap, Hd), Tmap, Tparams, EpSet, AllowNom);
-                                                                false -> nil
-                                                            end;
-                                                            false -> nil
+                                                                false -> case ((not (Tmap =:= nil orelse Tmap =:= [])) andalso
+                                                                    maps:is_key(Hd, Tmap) andalso
+                                                                    (xan_tmap_arity(Tmap, Hd) > 0)) of
+                                                                    true -> case (N =:= xan_tmap_arity(Tmap, Hd)) of
+                                                                        true ->
+                                                                            xan_type_args_p(Args, xan_tmap_epflags(Tmap, Hd), Tmap, Tparams, EpSet, AllowNom);
+                                                                        false -> nil
+                                                                    end;
+                                                                    false -> nil
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -579,7 +609,7 @@ xan_flatten_union_kinds(Ks, HasNil, Acc) ->
 xan_make_union_kind(Ks) ->
     Fr = xan_flatten_union_kinds(Ks, nil, nil),
     HasNil = al_car(Fr),
-    Ms = al_cdr(Fr),
+    Ms = xan_t12_merge_symsets(al_cdr(Fr)),
     case (Ms =:= nil orelse Ms =:= []) of
         true -> case al_truthy(HasNil) of
             true -> null;
@@ -606,103 +636,91 @@ xan_or_member_kinds_in(Xs, Smap, Dmap, TpBind, Acc) ->
             X = al_car(Xs),
             case (X =:= nil orelse X =:= []) of
                 true -> xan_or_member_kinds_in(al_cdr(Xs), Smap, Dmap, TpBind, al_cons(null, Acc));
-                false ->
-                    K = xan_type_kind_in(X, Smap, Dmap, TpBind, true),
+                false -> case al_truthy(xan_t12_symlit_p(X)) of
+                    true -> xan_or_member_kinds_in(
+                        al_cdr(Xs),
+                        Smap,
+                        Dmap,
+                        TpBind,
+                        al_cons([symset | [xan_t12_symlit_name(X)]], Acc)
+                    );
+                    false -> K = xan_type_kind_in(X, Smap, Dmap, TpBind, true),
                     case (K =:= nil orelse K =:= []) of
                         true -> [nil];
                         false -> xan_or_member_kinds_in(al_cdr(Xs), Smap, Dmap, TpBind, al_cons(K, Acc))
                     end
+                end
             end
     end.
 
-%% Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'.
-xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> nil;
-        false -> case is_atom(Expr) of
-            true -> case ((not (TpBind =:= nil orelse TpBind =:= [])) andalso maps:is_key(Expr, TpBind)) of
-                true -> maps:get(Expr, TpBind, nil);
-                false -> case al_truthy(xan_sym_bang_p(Expr)) of
-                    true -> case (al_truthy(Intarg) orelse (not al_truthy(xan_valid_bang_type_p(Expr)))) of
-                        true -> nil;
-                        false ->
-                            S = xan_unbang_type_str(Expr),
-                            case (S =:= "vec") of
-                                true -> vec;
-                                false -> case (S =:= "map") of
-                                    true -> map;
-                                    false -> xan_packed_vec_kind(S)
-                                end
-                            end
-                    end;
-                    false -> S_1 = string:lowercase(al_str(Expr)),
-                    case (((S_1 =:= "num") orelse (S_1 =:= "number")) andalso
-                        (not (Smap =:= nil orelse Smap =:= [])) andalso
-                        maps:is_key(Expr, Smap) andalso
-                        (xan_proper_list_len(al_at(maps:get(Expr, Smap, nil), 0)) =:= 0)) of
-                        true -> [struct | [Expr]];
-                        false -> case (((S_1 =:= "num") orelse (S_1 =:= "number")) andalso
-                            (not (Dmap =:= nil orelse Dmap =:= [])) andalso
-                            maps:is_key(Expr, Dmap) andalso
-                            (xan_proper_list_len(al_at(maps:get(Expr, Dmap, nil), 0)) =:= 0)) of
-                            true -> [data | [Expr]];
-                            false -> case ((S_1 =:= "i64") orelse (S_1 =:= "fixnum")) of
-                                true -> int;
-                                false -> case ((S_1 =:= "int") orelse (S_1 =:= "integer")) of
-                                    true -> exint;
-                                    false -> case ((S_1 =:= "num") orelse (S_1 =:= "number")) of
-                                        true -> num;
-                                        false -> case ((S_1 =:= "f64") orelse (S_1 =:= "float")) of
-                                            true -> float;
-                                            false -> case ((S_1 =:= "bool") orelse (S_1 =:= "boolean")) of
-                                                true -> bool;
-                                                false -> case ((S_1 =:= "str") orelse (S_1 =:= "string")) of
-                                                    true -> str;
-                                                    false -> case ((S_1 =:= "sym") orelse (S_1 =:= "symbol")) of
-                                                        true -> sym;
-                                                        false -> case (S_1 =:= "slice") of
-                                                            true -> slice;
-                                                            false -> case (S_1 =:= "pid") of
-                                                                true -> pid;
-                                                                false -> case (S_1 =:= "i64-vec") of
-                                                                    true -> i64vec;
-                                                                    false -> case (S_1 =:= "i32-vec") of
-                                                                        true -> i32vec;
-                                                                        false -> case (S_1 =:= "u8-vec") of
-                                                                            true -> u8vec;
-                                                                            false -> case (S_1 =:= "f32-vec") of
-                                                                                true -> f32vec;
-                                                                                false -> case (S_1 =:= "f64-vec") of
-                                                                                    true -> f64vec;
-                                                                                    false -> case ((S_1 =:= "vec") orelse (S_1 =:= "vector")) of
-                                                                                        true -> vec;
-                                                                                        false -> case (S_1 =:= "pvec") of
-                                                                                            true -> pvec;
-                                                                                            false -> case (S_1 =:= "map") of
-                                                                                                true -> map;
-                                                                                                false -> case (S_1 =:= "list") of
-                                                                                                    true -> list;
-                                                                                                    false -> case (S_1 =:= "pair") of
-                                                                                                        true -> pair;
-                                                                                                        false -> case ((S_1 =:= "fn") orelse (S_1 =:= "function")) of
-                                                                                                            true -> fn;
-                                                                                                            false -> case ((S_1 =:= "any") orelse (S_1 =:= "val")) of
-                                                                                                                true -> any;
-                                                                                                                false -> case (S_1 =:= "future") of
-                                                                                                                    true -> nil;
-                                                                                                                    false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso
-                                                                                                                        maps:is_key(Expr, Smap) andalso
-                                                                                                                        (xan_proper_list_len(al_at(maps:get(Expr, Smap, nil), 0)) =:= 0)) of
-                                                                                                                        true -> [struct | [Expr]];
-                                                                                                                        false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
-                                                                                                                            maps:is_key(Expr, Dmap) andalso
-                                                                                                                            (xan_proper_list_len(al_at(maps:get(Expr, Dmap, nil), 0)) =:= 0)) of
-                                                                                                                            true -> [data | [Expr]];
-                                                                                                                            false -> nil
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
+%% Canonicalize a bare type NAME: a bound type parameter, a '!'-unique container, a builtin scalar or container,
+%% or a 0-arity declared struct or data type. A user declaration of `num`/`number` shadows the numeric builtin.
+% local
+xan_type_kind_name(Expr, Smap, Dmap) ->
+    S = string:lowercase(al_str(Expr)),
+    case (((S =:= "num") orelse (S =:= "number")) andalso
+        (not (Smap =:= nil orelse Smap =:= [])) andalso
+        maps:is_key(Expr, Smap) andalso
+        (xan_proper_list_len(al_at(maps:get(Expr, Smap, nil), 0)) =:= 0)) of
+        true -> [struct | [Expr]];
+        false -> case (((S =:= "num") orelse (S =:= "number")) andalso
+            (not (Dmap =:= nil orelse Dmap =:= [])) andalso
+            maps:is_key(Expr, Dmap) andalso
+            (xan_proper_list_len(al_at(maps:get(Expr, Dmap, nil), 0)) =:= 0)) of
+            true -> [data | [Expr]];
+            false -> case ((S =:= "i64") orelse (S =:= "fixnum")) of
+                true -> int;
+                false -> case ((S =:= "int") orelse (S =:= "integer")) of
+                    true -> exint;
+                    false -> case ((S =:= "num") orelse (S =:= "number")) of
+                        true -> num;
+                        false -> case ((S =:= "f64") orelse (S =:= "float")) of
+                            true -> float;
+                            false -> case ((S =:= "bool") orelse (S =:= "boolean")) of
+                                true -> bool;
+                                false -> case ((S =:= "str") orelse (S =:= "string")) of
+                                    true -> str;
+                                    false -> case ((S =:= "sym") orelse (S =:= "symbol")) of
+                                        true -> sym;
+                                        false -> case (S =:= "slice") of
+                                            true -> slice;
+                                            false -> case (S =:= "pid") of
+                                                true -> pid;
+                                                false -> case (S =:= "i64-vec") of
+                                                    true -> i64vec;
+                                                    false -> case (S =:= "i32-vec") of
+                                                        true -> i32vec;
+                                                        false -> case (S =:= "u8-vec") of
+                                                            true -> u8vec;
+                                                            false -> case (S =:= "f32-vec") of
+                                                                true -> f32vec;
+                                                                false -> case (S =:= "f64-vec") of
+                                                                    true -> f64vec;
+                                                                    false -> case ((S =:= "vec") orelse (S =:= "vector")) of
+                                                                        true -> vec;
+                                                                        false -> case (S =:= "pvec") of
+                                                                            true -> pvec;
+                                                                            false -> case (S =:= "map") of
+                                                                                true -> map;
+                                                                                false -> case (S =:= "list") of
+                                                                                    true -> list;
+                                                                                    false -> case (S =:= "pair") of
+                                                                                        true -> pair;
+                                                                                        false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                                                            true -> fn;
+                                                                                            false -> case ((S =:= "any") orelse (S =:= "val")) of
+                                                                                                true -> any;
+                                                                                                false -> case (S =:= "future") of
+                                                                                                    true -> nil;
+                                                                                                    false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso
+                                                                                                        maps:is_key(Expr, Smap) andalso
+                                                                                                        (xan_proper_list_len(al_at(maps:get(Expr, Smap, nil), 0)) =:= 0)) of
+                                                                                                        true -> [struct | [Expr]];
+                                                                                                        false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
+                                                                                                            maps:is_key(Expr, Dmap) andalso
+                                                                                                            (xan_proper_list_len(al_at(maps:get(Expr, Dmap, nil), 0)) =:= 0)) of
+                                                                                                            true -> [data | [Expr]];
+                                                                                                            false -> nil
                                                                                                         end
                                                                                                     end
                                                                                                 end
@@ -726,188 +744,229 @@ xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
                         end
                     end
                 end
+            end
+        end
+    end.
+
+%% Canonicalize a symbolic type expression, resolving a bound type parameter and the top-level-only '!' sigil
+%% before falling back to the ordinary type-name table.
+% local
+xan_type_kind_sym(Expr, Smap, Dmap, TpBind, Intarg) ->
+    case ((not (TpBind =:= nil orelse TpBind =:= [])) andalso maps:is_key(Expr, TpBind)) of
+        true -> maps:get(Expr, TpBind, nil);
+        false -> case al_truthy(xan_sym_bang_p(Expr)) of
+            true -> case (al_truthy(Intarg) orelse (not al_truthy(xan_valid_bang_type_p(Expr)))) of
+                true -> nil;
+                false ->
+                    S = xan_unbang_type_str(Expr),
+                    case (S =:= "vec") of
+                        true -> vec;
+                        false -> case (S =:= "map") of
+                            true -> map;
+                            false -> xan_packed_vec_kind(S)
+                        end
+                    end
             end;
+            false -> xan_type_kind_name(Expr, Smap, Dmap)
+        end
+    end.
+
+%% Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'.
+xan_type_kind_in(Expr, Smap, Dmap, TpBind, Intarg) ->
+    case (Expr =:= nil orelse Expr =:= []) of
+        true -> nil;
+        false -> case is_atom(Expr) of
+            true -> xan_type_kind_sym(Expr, Smap, Dmap, TpBind, Intarg);
             false -> case ((is_list(Expr) andalso Expr =/= []) andalso
                 al_truthy(xan_proper_list_p(Expr)) andalso
                 is_atom(al_car(Expr))) of
                 true -> Hd = al_car(Expr),
                 Args = al_cdr(Expr),
-                S_2 = string:lowercase(al_str(Hd)),
+                S = string:lowercase(al_str(Hd)),
                 N = xan_proper_list_len(Args),
-                case ((Hd =:= '__xan_nom') andalso (N =:= 1) andalso is_atom(al_car(Args))) of
-                    true -> Nm = al_car(Args),
-                    case ((not (Smap =:= nil orelse Smap =:= [])) andalso
-                        maps:is_key(Nm, Smap) andalso
-                        (xan_proper_list_len(al_at(maps:get(Nm, Smap, nil), 0)) =:= 0)) of
-                        true -> [struct | [Nm]];
-                        false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
-                            maps:is_key(Nm, Dmap) andalso
-                            (xan_proper_list_len(al_at(maps:get(Nm, Dmap, nil), 0)) =:= 0)) of
-                            true -> [data | [Nm]];
-                            false -> nil
-                        end
-                    end;
-                    false -> case al_truthy(xan_sym_bang_p(Hd)) of
-                        true -> case (not (Intarg =:= nil orelse Intarg =:= [])) of
-                            true -> nil;
-                            false -> case ((S_2 =:= "!vec") andalso
-                                ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_tylen_lit_p(al_car(al_cdr(Args))))))) of
-                                true -> Ek = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                case (Ek =:= nil orelse Ek =:= []) of
-                                    true -> nil;
-                                    false -> al_cons(vec, Ek)
-                                end;
-                                false -> case ((S_2 =:= "!map") andalso (N =:= 2)) of
-                                    true -> Kk = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
-                                    Vk = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
-                                    case ((Kk =:= nil orelse Kk =:= []) orelse (Vk =:= nil orelse Vk =:= [])) of
-                                        true -> nil;
-                                        false -> [map | al_cons(Kk, Vk)]
-                                    end;
-                                    false -> case (al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(Hd))) andalso
-                                        (N =:= 1) andalso
-                                        al_truthy(xan_tylen_lit_p(al_car(Args)))) of
-                                        true -> xan_packed_vec_kind(xan_unbang_type_str(Hd));
-                                        false -> nil
-                                    end
+                case ((Hd =:= quote) andalso
+                    (N =:= 1) andalso
+                    (Intarg =:= nil orelse Intarg =:= []) andalso
+                    al_truthy(xan_t12_symlit_p(Expr))) of
+                    true -> [symset | [xan_t12_symlit_name(Expr)]];
+                    false -> case ((Hd =:= '__xan_ref') andalso (N >= 3)) of
+                        true -> xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, Intarg);
+                        false -> case ((Hd =:= '__xan_nom') andalso (N =:= 1) andalso is_atom(al_car(Args))) of
+                            true -> Nm = al_car(Args),
+                            case ((not (Smap =:= nil orelse Smap =:= [])) andalso
+                                maps:is_key(Nm, Smap) andalso
+                                (xan_proper_list_len(al_at(maps:get(Nm, Smap, nil), 0)) =:= 0)) of
+                                true -> [struct | [Nm]];
+                                false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
+                                    maps:is_key(Nm, Dmap) andalso
+                                    (xan_proper_list_len(al_at(maps:get(Nm, Dmap, nil), 0)) =:= 0)) of
+                                    true -> [data | [Nm]];
+                                    false -> nil
                                 end
-                            end
-                        end;
-                        false -> case (al_truthy(xan_packed_vec_base_p(S_2)) andalso
-                            (N =:= 1) andalso
-                            al_truthy(xan_tylen_lit_p(al_car(Args)))) of
-                            true -> xan_packed_vec_kind(S_2);
-                            false -> case ((S_2 =:= "?") andalso (N =:= 1)) of
-                                true -> Ik = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                case (Ik =:= nil orelse Ik =:= []) of
+                            end;
+                            false -> case al_truthy(xan_sym_bang_p(Hd)) of
+                                true -> case (not (Intarg =:= nil orelse Intarg =:= [])) of
                                     true -> nil;
-                                    false -> case ((is_list(Ik) andalso Ik =/= []) andalso (al_car(Ik) =:= opt)) of
-                                        true -> Ik;
-                                        false -> al_cons(opt, Ik)
+                                    false -> case ((S =:= "!vec") andalso
+                                        ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_k_p(al_car(al_cdr(Args))))))) of
+                                        true -> Ek = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                        case (Ek =:= nil orelse Ek =:= []) of
+                                            true -> nil;
+                                            false -> al_cons(vec, Ek)
+                                        end;
+                                        false -> case ((S =:= "!map") andalso (N =:= 2)) of
+                                            true -> Kk = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
+                                            Vk = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
+                                            case ((Kk =:= nil orelse Kk =:= []) orelse (Vk =:= nil orelse Vk =:= [])) of
+                                                true -> nil;
+                                                false -> [map | al_cons(Kk, Vk)]
+                                            end;
+                                            false -> case (al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(Hd))) andalso
+                                                (N =:= 1) andalso
+                                                al_truthy(xan_t12_tylen_slot_k_p(al_car(Args)))) of
+                                                true -> xan_packed_vec_kind(xan_unbang_type_str(Hd));
+                                                false -> nil
+                                            end
+                                        end
                                     end
                                 end;
-                                false -> case ((S_2 =:= "or") andalso (N >= 2)) of
-                                    true -> Kr = xan_or_member_kinds_in(Args, Smap, Dmap, TpBind, nil),
-                                    case al_null(al_car(Kr)) of
-                                        true -> nil;
-                                        false ->
-                                            Uk = xan_make_union_kind(al_cdr(Kr)),
-                                            case (Uk =:= null) of
-                                                true -> nil;
-                                                false -> Uk
-                                            end
-                                    end;
-                                    false -> case ((S_2 =:= "pid") andalso (N =:= 1)) of
-                                        true -> Mk = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                        case (Mk =:= nil orelse Mk =:= []) of
+                                false -> case (al_truthy(xan_packed_vec_base_p(S)) andalso
+                                    (N =:= 1) andalso
+                                    al_truthy(xan_t12_tylen_slot_k_p(al_car(Args)))) of
+                                    true -> xan_packed_vec_kind(S);
+                                    false -> case ((S =:= "?") andalso (N =:= 1)) of
+                                        true -> Ik = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                        case (Ik =:= nil orelse Ik =:= []) of
                                             true -> nil;
-                                            false -> al_cons(pid, Mk)
+                                            false -> case ((is_list(Ik) andalso Ik =/= []) andalso (al_car(Ik) =:= opt)) of
+                                                true -> Ik;
+                                                false -> al_cons(opt, Ik)
+                                            end
                                         end;
-                                        false -> case ((S_2 =:= "tuple") andalso (N >= 1)) of
-                                            true -> Kr_1 = xan_type_kind_list_in(Args, Smap, Dmap, TpBind, true, nil),
-                                            case al_null(al_car(Kr_1)) of
+                                        false -> case ((S =:= "or") andalso (N >= 2)) of
+                                            true -> Kr = xan_or_member_kinds_in(Args, Smap, Dmap, TpBind, nil),
+                                            case al_null(al_car(Kr)) of
                                                 true -> nil;
-                                                false -> al_cons(tuple, al_cdr(Kr_1))
+                                                false ->
+                                                    Uk = xan_make_union_kind(al_cdr(Kr)),
+                                                    case (Uk =:= null) of
+                                                        true -> nil;
+                                                        false -> Uk
+                                                    end
                                             end;
-                                            false -> case ((S_2 =:= "values") andalso (N >= 1)) of
-                                                true -> Kr_2 = xan_type_kind_list_in(Args, Smap, Dmap, TpBind, true, nil),
-                                                case al_null(al_car(Kr_2)) of
+                                            false -> case ((S =:= "pid") andalso (N =:= 1)) of
+                                                true -> Mk = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                case (Mk =:= nil orelse Mk =:= []) of
                                                     true -> nil;
-                                                    false -> al_cons(values, al_cdr(Kr_2))
+                                                    false -> al_cons(pid, Mk)
                                                 end;
-                                                false -> case (S_2 =:= "future") of
-                                                    true -> nil;
-                                                    false -> case ((S_2 =:= "list") andalso (N =:= 1)) of
-                                                        true -> Ek_1 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                                        case (Ek_1 =:= nil orelse Ek_1 =:= []) of
+                                                false -> case ((S =:= "tuple") andalso (N >= 1)) of
+                                                    true -> Kr_1 = xan_type_kind_list_in(Args, Smap, Dmap, TpBind, true, nil),
+                                                    case al_null(al_car(Kr_1)) of
+                                                        true -> nil;
+                                                        false -> al_cons(tuple, al_cdr(Kr_1))
+                                                    end;
+                                                    false -> case ((S =:= "values") andalso (N >= 1)) of
+                                                        true -> Kr_2 = xan_type_kind_list_in(Args, Smap, Dmap, TpBind, true, nil),
+                                                        case al_null(al_car(Kr_2)) of
                                                             true -> nil;
-                                                            false -> al_cons(list, Ek_1)
+                                                            false -> al_cons(values, al_cdr(Kr_2))
                                                         end;
-                                                        false -> case ((S_2 =:= "vec") andalso
-                                                            ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_tylen_lit_p(al_car(al_cdr(Args))))))) of
-                                                            true -> Ek_2 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                                            case (Ek_2 =:= nil orelse Ek_2 =:= []) of
-                                                                true -> nil;
-                                                                false -> al_cons(vec, Ek_2)
-                                                            end;
-                                                            false -> case ((S_2 =:= "pvec") andalso (N =:= 1)) of
-                                                                true -> Ek_3 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
-                                                                case (Ek_3 =:= nil orelse Ek_3 =:= []) of
+                                                        false -> case (S =:= "future") of
+                                                            true -> nil;
+                                                            false -> case ((S =:= "list") andalso (N =:= 1)) of
+                                                                true -> Ek_1 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                case (Ek_1 =:= nil orelse Ek_1 =:= []) of
                                                                     true -> nil;
-                                                                    false -> al_cons(pvec, Ek_3)
+                                                                    false -> al_cons(list, Ek_1)
                                                                 end;
-                                                                false -> case ((S_2 =:= "map") andalso (N =:= 2)) of
-                                                                    true -> Kk_1 = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
-                                                                    Vk_1 = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
-                                                                    case ((Kk_1 =:= nil orelse Kk_1 =:= []) orelse (Vk_1 =:= nil orelse Vk_1 =:= [])) of
+                                                                false -> case ((S =:= "vec") andalso
+                                                                    ((N =:= 1) orelse ((N =:= 2) andalso al_truthy(xan_t12_tylen_slot_k_p(al_car(al_cdr(Args))))))) of
+                                                                    true -> Ek_2 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                    case (Ek_2 =:= nil orelse Ek_2 =:= []) of
                                                                         true -> nil;
-                                                                        false -> [map | al_cons(Kk_1, Vk_1)]
+                                                                        false -> al_cons(vec, Ek_2)
                                                                     end;
-                                                                    false -> case ((S_2 =:= "pair") andalso (N =:= 2)) of
-                                                                        true -> Ak = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
-                                                                        Bk = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
-                                                                        case ((Ak =:= nil orelse Ak =:= []) orelse (Bk =:= nil orelse Bk =:= [])) of
+                                                                    false -> case ((S =:= "pvec") andalso (N =:= 1)) of
+                                                                        true -> Ek_3 = xan_type_kind_in(al_car(Args), Smap, Dmap, TpBind, true),
+                                                                        case (Ek_3 =:= nil orelse Ek_3 =:= []) of
                                                                             true -> nil;
-                                                                            false -> [pair | al_cons(Ak, Bk)]
+                                                                            false -> al_cons(pvec, Ek_3)
                                                                         end;
-                                                                        false -> case ((S_2 =:= "fn") andalso
-                                                                            ((N =:= 2) orelse (N =:= 3)) andalso
-                                                                            al_truthy(xan_proper_list_p(al_car(Args)))) of
-                                                                            true -> Akr = xan_type_kind_list_in(al_car(Args), Smap, Dmap, TpBind, true, nil),
-                                                                            Rk = xan_type_kind_in(al_car(al_cdr(Args)), Smap, Dmap, TpBind, true),
-                                                                            Er = case (N =:= 3) of
-                                                                                true -> xan_norm_fn_eff_bound(al_nth(2, Args), TpBind);
-                                                                                false -> [true]
-                                                                            end,
-                                                                            case (al_null(al_car(Akr)) orelse (Rk =:= nil orelse Rk =:= []) orelse al_null(al_car(Er))) of
+                                                                        false -> case ((S =:= "map") andalso (N =:= 2)) of
+                                                                            true -> Kk_1 = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
+                                                                            Vk_1 = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
+                                                                            case ((Kk_1 =:= nil orelse Kk_1 =:= []) orelse (Vk_1 =:= nil orelse Vk_1 =:= [])) of
                                                                                 true -> nil;
-                                                                                false ->
-                                                                                    Enorm = al_cdr(Er),
-                                                                                    case (Enorm =:= nil orelse Enorm =:= []) of
-                                                                                        true -> [fn | al_cons(al_cdr(Akr), Rk)];
-                                                                                        false -> ['fn-eff' | [Enorm | al_cons(al_cdr(Akr), Rk)]]
-                                                                                    end
+                                                                                false -> [map | al_cons(Kk_1, Vk_1)]
                                                                             end;
-                                                                            false -> case ((S_2 =:= "struct") andalso
-                                                                                (N =:= 1) andalso
-                                                                                is_atom(al_car(Args)) andalso
-                                                                                (not (Smap =:= nil orelse Smap =:= [])) andalso
-                                                                                maps:is_key(al_car(Args), Smap) andalso
-                                                                                (xan_proper_list_len(al_at(maps:get(al_car(Args), Smap, nil), 0)) =:= 0)) of
-                                                                                true -> [struct | [al_car(Args)]];
-                                                                                false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso
-                                                                                    maps:is_key(Hd, Smap) andalso
-                                                                                    (N > 0) andalso
-                                                                                    (N =:= xan_proper_list_len(al_at(maps:get(Hd, Smap, nil), 0)))) of
-                                                                                    true -> Kr_3 = xan_type_kind_args_in(
-                                                                                        Args,
-                                                                                        xan_tparam_epflags(al_at(maps:get(Hd, Smap, nil), 0)),
-                                                                                        Smap,
-                                                                                        Dmap,
-                                                                                        TpBind,
-                                                                                        nil
-                                                                                    ),
-                                                                                    case al_null(al_car(Kr_3)) of
+                                                                            false -> case ((S =:= "pair") andalso (N =:= 2)) of
+                                                                                true -> Ak = xan_type_kind_in(al_nth(0, Args), Smap, Dmap, TpBind, true),
+                                                                                Bk = xan_type_kind_in(al_nth(1, Args), Smap, Dmap, TpBind, true),
+                                                                                case ((Ak =:= nil orelse Ak =:= []) orelse (Bk =:= nil orelse Bk =:= [])) of
+                                                                                    true -> nil;
+                                                                                    false -> [pair | al_cons(Ak, Bk)]
+                                                                                end;
+                                                                                false -> case ((S =:= "fn") andalso
+                                                                                    ((N =:= 2) orelse (N =:= 3)) andalso
+                                                                                    al_truthy(xan_proper_list_p(al_car(Args)))) of
+                                                                                    true -> Akr = xan_type_kind_list_in(al_car(Args), Smap, Dmap, TpBind, true, nil),
+                                                                                    Rk = xan_type_kind_in(al_car(al_cdr(Args)), Smap, Dmap, TpBind, true),
+                                                                                    Er = case (N =:= 3) of
+                                                                                        true -> xan_norm_fn_eff_bound(al_nth(2, Args), TpBind);
+                                                                                        false -> [true]
+                                                                                    end,
+                                                                                    case (al_null(al_car(Akr)) orelse (Rk =:= nil orelse Rk =:= []) orelse al_null(al_car(Er))) of
                                                                                         true -> nil;
-                                                                                        false -> [struct | al_cons(Hd, al_cdr(Kr_3))]
+                                                                                        false ->
+                                                                                            Enorm = al_cdr(Er),
+                                                                                            case (Enorm =:= nil orelse Enorm =:= []) of
+                                                                                                true -> [fn | al_cons(al_cdr(Akr), Rk)];
+                                                                                                false -> ['fn-eff' | [Enorm | al_cons(al_cdr(Akr), Rk)]]
+                                                                                            end
                                                                                     end;
-                                                                                    false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
-                                                                                        maps:is_key(Hd, Dmap) andalso
-                                                                                        (N > 0) andalso
-                                                                                        (N =:= xan_proper_list_len(al_at(maps:get(Hd, Dmap, nil), 0)))) of
-                                                                                        true -> Kr_4 = xan_type_kind_args_in(
-                                                                                            Args,
-                                                                                            xan_tparam_epflags(al_at(maps:get(Hd, Dmap, nil), 0)),
-                                                                                            Smap,
-                                                                                            Dmap,
-                                                                                            TpBind,
-                                                                                            nil
-                                                                                        ),
-                                                                                        case al_null(al_car(Kr_4)) of
-                                                                                            true -> nil;
-                                                                                            false -> [data | al_cons(Hd, al_cdr(Kr_4))]
-                                                                                        end;
-                                                                                        false -> nil
+                                                                                    false -> case ((S =:= "struct") andalso
+                                                                                        (N =:= 1) andalso
+                                                                                        is_atom(al_car(Args)) andalso
+                                                                                        (not (Smap =:= nil orelse Smap =:= [])) andalso
+                                                                                        maps:is_key(al_car(Args), Smap) andalso
+                                                                                        (xan_proper_list_len(al_at(maps:get(al_car(Args), Smap, nil), 0)) =:= 0)) of
+                                                                                        true -> [struct | [al_car(Args)]];
+                                                                                        false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso
+                                                                                            maps:is_key(Hd, Smap) andalso
+                                                                                            (N > 0) andalso
+                                                                                            (N =:= xan_proper_list_len(al_at(maps:get(Hd, Smap, nil), 0)))) of
+                                                                                            true -> Kr_3 = xan_type_kind_args_in(
+                                                                                                Args,
+                                                                                                xan_tparam_epflags(al_at(maps:get(Hd, Smap, nil), 0)),
+                                                                                                Smap,
+                                                                                                Dmap,
+                                                                                                TpBind,
+                                                                                                nil
+                                                                                            ),
+                                                                                            case al_null(al_car(Kr_3)) of
+                                                                                                true -> nil;
+                                                                                                false -> [struct | al_cons(Hd, al_cdr(Kr_3))]
+                                                                                            end;
+                                                                                            false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso
+                                                                                                maps:is_key(Hd, Dmap) andalso
+                                                                                                (N > 0) andalso
+                                                                                                (N =:= xan_proper_list_len(al_at(maps:get(Hd, Dmap, nil), 0)))) of
+                                                                                                true -> Kr_4 = xan_type_kind_args_in(
+                                                                                                    Args,
+                                                                                                    xan_tparam_epflags(al_at(maps:get(Hd, Dmap, nil), 0)),
+                                                                                                    Smap,
+                                                                                                    Dmap,
+                                                                                                    TpBind,
+                                                                                                    nil
+                                                                                                ),
+                                                                                                case al_null(al_car(Kr_4)) of
+                                                                                                    true -> nil;
+                                                                                                    false -> [data | al_cons(Hd, al_cdr(Kr_4))]
+                                                                                                end;
+                                                                                                false -> nil
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -1207,50 +1266,56 @@ xan_kind_compat_p(Actual, Expected) ->
                 true -> true;
                 false -> case ((Expected =:= num) andalso (al_truthy(xan_int_k_p(Actual)) orelse (Actual =:= float))) of
                     true -> true;
-                    false -> case al_truthy(xan_union_kind_p(Actual)) of
-                        true -> xan_kind_all_compat_p(al_cdr(Actual), Expected);
-                        false -> case (al_truthy(xan_opt_kind_p(Actual)) andalso al_truthy(xan_union_kind_p(Expected))) of
-                            true -> case al_truthy(xan_kind_compat_p(al_cdr(Actual), Expected)) of
-                                true ->
-                                    xan_kind_compat_p(null, Expected);
-                                false -> nil
-                            end;
-                            false -> case al_truthy(xan_union_kind_p(Expected)) of
-                                true -> xan_kind_any_compat_p(Actual, al_cdr(Expected));
-                                false -> case ((is_list(Actual) andalso Actual =/= []) andalso
-                                    (al_car(Actual) =:= pid) andalso
-                                    (is_list(Expected) andalso Expected =/= []) andalso
-                                    (al_car(Expected) =:= pid)) of
-                                    true -> case al_truthy(xan_kind_compat_p(al_cdr(Actual), al_cdr(Expected))) of
+                    false -> case (al_truthy(xan_t12_symset_k_p(Actual)) andalso (Expected =:= sym)) of
+                        true -> true;
+                        false -> case (al_truthy(xan_t12_symset_k_p(Actual)) andalso al_truthy(xan_t12_symset_k_p(Expected))) of
+                            true -> xan_t12_names_subset_p(al_cdr(Actual), al_cdr(Expected));
+                            false -> case al_truthy(xan_union_kind_p(Actual)) of
+                                true -> xan_kind_all_compat_p(al_cdr(Actual), Expected);
+                                false -> case (al_truthy(xan_opt_kind_p(Actual)) andalso al_truthy(xan_union_kind_p(Expected))) of
+                                    true -> case al_truthy(xan_kind_compat_p(al_cdr(Actual), Expected)) of
                                         true ->
-                                            xan_kind_compat_p(al_cdr(Expected), al_cdr(Actual));
+                                            xan_kind_compat_p(null, Expected);
                                         false -> nil
                                     end;
-                                    false -> case ((Actual =:= 'empty-list') andalso al_truthy(xan_list_kind_p(Expected))) of
-                                        true -> true;
-                                        false -> case ((Actual =:= null) andalso
-                                            ((Expected =:= bool) orelse
-                                                al_truthy(xan_list_kind_p(Expected)) orelse
-                                                al_truthy(xan_opt_kind_p(Expected)))) of
-                                            true -> true;
-                                            false -> case (al_truthy(xan_opt_kind_p(Expected)) andalso al_truthy(xan_opt_kind_p(Actual))) of
-                                                true -> xan_kind_compat_p(al_cdr(Actual), al_cdr(Expected));
-                                                false -> case (al_truthy(xan_opt_kind_p(Expected)) andalso (not al_truthy(xan_opt_kind_p(Actual)))) of
-                                                    true -> xan_kind_compat_p(Actual, al_cdr(Expected));
-                                                    false -> case (al_truthy(xan_tuple_kind_p(Actual)) andalso al_truthy(xan_tuple_kind_p(Expected))) of
-                                                        true -> xan_kind_list_compat_p(al_cdr(Actual), al_cdr(Expected));
-                                                        false -> case (al_truthy(xan_values_kind_p(Actual)) andalso al_truthy(xan_values_kind_p(Expected))) of
-                                                            true -> xan_kind_list_compat_p(al_cdr(Actual), al_cdr(Expected));
-                                                            false -> case (al_truthy(xan_values_kind_p(Actual)) andalso (xan_proper_list_len(al_cdr(Actual)) =:= 1)) of
-                                                                true -> xan_kind_compat_p(al_car(al_cdr(Actual)), Expected);
-                                                                false -> case (al_truthy(xan_values_kind_p(Expected)) andalso (xan_proper_list_len(al_cdr(Expected)) =:= 1)) of
-                                                                    true -> xan_kind_compat_p(Actual, al_car(al_cdr(Expected)));
-                                                                    false -> case ((is_list(Actual) andalso Actual =/= []) andalso
-                                                                        (al_car(Actual) =:= fn) andalso
-                                                                        (is_list(Expected) andalso Expected =/= []) andalso
-                                                                        (al_car(Expected) =:= 'fn-eff')) of
-                                                                        true -> (al_cdr(Actual) =:= al_cdr(al_cdr(Expected)));
-                                                                        false -> nil
+                                    false -> case al_truthy(xan_union_kind_p(Expected)) of
+                                        true -> xan_kind_any_compat_p(Actual, al_cdr(Expected));
+                                        false -> case ((is_list(Actual) andalso Actual =/= []) andalso
+                                            (al_car(Actual) =:= pid) andalso
+                                            (is_list(Expected) andalso Expected =/= []) andalso
+                                            (al_car(Expected) =:= pid)) of
+                                            true -> case al_truthy(xan_kind_compat_p(al_cdr(Actual), al_cdr(Expected))) of
+                                                true ->
+                                                    xan_kind_compat_p(al_cdr(Expected), al_cdr(Actual));
+                                                false -> nil
+                                            end;
+                                            false -> case ((Actual =:= 'empty-list') andalso al_truthy(xan_list_kind_p(Expected))) of
+                                                true -> true;
+                                                false -> case ((Actual =:= null) andalso
+                                                    ((Expected =:= bool) orelse
+                                                        al_truthy(xan_list_kind_p(Expected)) orelse
+                                                        al_truthy(xan_opt_kind_p(Expected)))) of
+                                                    true -> true;
+                                                    false -> case (al_truthy(xan_opt_kind_p(Expected)) andalso al_truthy(xan_opt_kind_p(Actual))) of
+                                                        true -> xan_kind_compat_p(al_cdr(Actual), al_cdr(Expected));
+                                                        false -> case (al_truthy(xan_opt_kind_p(Expected)) andalso (not al_truthy(xan_opt_kind_p(Actual)))) of
+                                                            true -> xan_kind_compat_p(Actual, al_cdr(Expected));
+                                                            false -> case (al_truthy(xan_tuple_kind_p(Actual)) andalso al_truthy(xan_tuple_kind_p(Expected))) of
+                                                                true -> xan_kind_list_compat_p(al_cdr(Actual), al_cdr(Expected));
+                                                                false -> case (al_truthy(xan_values_kind_p(Actual)) andalso al_truthy(xan_values_kind_p(Expected))) of
+                                                                    true -> xan_kind_list_compat_p(al_cdr(Actual), al_cdr(Expected));
+                                                                    false -> case (al_truthy(xan_values_kind_p(Actual)) andalso (xan_proper_list_len(al_cdr(Actual)) =:= 1)) of
+                                                                        true -> xan_kind_compat_p(al_car(al_cdr(Actual)), Expected);
+                                                                        false -> case (al_truthy(xan_values_kind_p(Expected)) andalso (xan_proper_list_len(al_cdr(Expected)) =:= 1)) of
+                                                                            true -> xan_kind_compat_p(Actual, al_car(al_cdr(Expected)));
+                                                                            false -> case ((is_list(Actual) andalso Actual =/= []) andalso
+                                                                                (al_car(Actual) =:= fn) andalso
+                                                                                (is_list(Expected) andalso Expected =/= []) andalso
+                                                                                (al_car(Expected) =:= 'fn-eff')) of
+                                                                                true -> (al_cdr(Actual) =:= al_cdr(al_cdr(Expected)));
+                                                                                false -> nil
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1555,32 +1620,35 @@ xan_subst_type(Ty, Subst) ->
             true -> Hd = al_car(Ty),
             Hs = string:lowercase(al_str(Hd)),
             N = xan_proper_list_len(Ty),
-            case ((Hd =:= '__xan_nom') orelse (Hs =:= "struct")) of
+            case (Hd =:= quote) of
                 true -> Ty;
-                false -> case (al_truthy(xan_sym_bang_p(Hd)) andalso
-                    (not (Hs =:= "!vec")) andalso
-                    (not (Hs =:= "!map")) andalso
-                    (not al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(Hd))))) of
-                    true -> xan_subst_eff(Ty, Subst);
-                    false -> case ((Hs =:= "?") andalso (N =:= 2)) of
-                        true -> xan_collapse_opt_type(xan_subst_type(al_car(al_cdr(Ty)), Subst));
-                        false -> case ((Hs =:= "or") andalso (N >= 3)) of
-                            true -> Sargs = xan_subst_type_list(al_cdr(Ty), Subst, nil),
-                            Nr = xan_normalize_or_type(Sargs),
-                            case al_truthy(al_car(Nr)) of
-                                true -> al_cdr(Nr);
-                                false -> al_cons('or', Sargs)
-                            end;
-                            false -> case ((Hs =:= "fn") andalso
-                                ((N =:= 3) orelse (N =:= 4)) andalso
-                                al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
-                                true -> Ps = xan_subst_type_list(al_car(al_cdr(Ty)), Subst, nil),
-                                Rt = xan_subst_type(al_nth(2, Ty), Subst),
-                                case (N =:= 4) of
-                                    true -> [fn, Ps, Rt, xan_subst_eff(al_nth(3, Ty), Subst)];
-                                    false -> [fn, Ps, Rt]
+                false -> case ((Hd =:= '__xan_nom') orelse (Hs =:= "struct")) of
+                    true -> Ty;
+                    false -> case (al_truthy(xan_sym_bang_p(Hd)) andalso
+                        (not (Hs =:= "!vec")) andalso
+                        (not (Hs =:= "!map")) andalso
+                        (not al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(Hd))))) of
+                        true -> xan_subst_eff(Ty, Subst);
+                        false -> case ((Hs =:= "?") andalso (N =:= 2)) of
+                            true -> xan_collapse_opt_type(xan_subst_type(al_car(al_cdr(Ty)), Subst));
+                            false -> case ((Hs =:= "or") andalso (N >= 3)) of
+                                true -> Sargs = xan_subst_type_list(al_cdr(Ty), Subst, nil),
+                                Nr = xan_normalize_or_type(Sargs),
+                                case al_truthy(al_car(Nr)) of
+                                    true -> al_cdr(Nr);
+                                    false -> al_cons('or', Sargs)
                                 end;
-                                false -> al_cons(Hd, xan_subst_type_list(al_cdr(Ty), Subst, nil))
+                                false -> case ((Hs =:= "fn") andalso
+                                    ((N =:= 3) orelse (N =:= 4)) andalso
+                                    al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
+                                    true -> Ps = xan_subst_type_list(al_car(al_cdr(Ty)), Subst, nil),
+                                    Rt = xan_subst_type(al_nth(2, Ty), Subst),
+                                    case (N =:= 4) of
+                                        true -> [fn, Ps, Rt, xan_subst_eff(al_nth(3, Ty), Subst)];
+                                        false -> [fn, Ps, Rt]
+                                    end;
+                                    false -> al_cons(Hd, xan_subst_type_list(al_cdr(Ty), Subst, nil))
+                                end
                             end
                         end
                     end
@@ -1660,40 +1728,43 @@ xan_norm_type_expr(Ty, Tmap, Amap, TpSet, Visiting, NormMap) ->
             Hs = string:lowercase(al_str(Hd)),
             Args = al_cdr(Ty),
             N = xan_proper_list_len(Ty),
-            case ((Hs =:= "?") andalso (N =:= 2)) of
-                true -> xan_let_ok(
-                    (ir(xan_norm_type_expr(al_car(Args), Tmap, Amap, TpSet, Visiting, NormMap)))(),
-                    [true | al_cons(xan_collapse_opt_type(al_car(ir)), al_cdr(ir))]
-                );
-                false -> case ((Hs =:= "or") andalso (N >= 3)) of
+            case (Hd =:= quote) of
+                true -> [true | al_cons(Ty, NormMap)];
+                false -> case ((Hs =:= "?") andalso (N =:= 2)) of
                     true -> xan_let_ok(
-                        (ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, NormMap, nil)))(nr(xan_normalize_or_type(al_car(ar)))),
-                        [true | al_cons(nr, al_cdr(ar))]
+                        (ir(xan_norm_type_expr(al_car(Args), Tmap, Amap, TpSet, Visiting, NormMap)))(),
+                        [true | al_cons(xan_collapse_opt_type(al_car(ir)), al_cdr(ir))]
                     );
-                    false -> case ((Hs =:= "fn") andalso
-                        ((N =:= 3) orelse (N =:= 4)) andalso
-                        al_truthy(xan_proper_list_p(al_car(Args)))) of
+                    false -> case ((Hs =:= "or") andalso (N >= 3)) of
                         true -> xan_let_ok(
-                            (pr(xan_norm_type_expr_list(al_car(Args), Tmap, Amap, TpSet, Visiting, NormMap, nil)))(rr(xan_norm_type_expr(al_car(al_cdr(Args)), Tmap, Amap, TpSet, Visiting, al_cdr(pr)))),
-                            [true | al_cons(case (N =:= 4) of
-                                true -> [fn, al_car(pr), al_car(rr), al_nth(3, Ty)];
-                                false -> [fn, al_car(pr), al_car(rr)]
-                            end, al_cdr(rr))]
+                            (ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, NormMap, nil)))(nr(xan_normalize_or_type(al_car(ar)))),
+                            [true | al_cons(nr, al_cdr(ar))]
                         );
-                        false -> case ((Hs =:= "struct") andalso (N =:= 2) andalso is_atom(al_car(Args))) of
+                        false -> case ((Hs =:= "fn") andalso
+                            ((N =:= 3) orelse (N =:= 4)) andalso
+                            al_truthy(xan_proper_list_p(al_car(Args)))) of
                             true -> xan_let_ok(
-                                (sr(xan_norm_type_expr(al_car(Args), Tmap, Amap, nil, Visiting, NormMap)))(),
-                                [true | al_cons([struct, xan_strip_nom(al_car(sr))], al_cdr(sr))]
+                                (pr(xan_norm_type_expr_list(al_car(Args), Tmap, Amap, TpSet, Visiting, NormMap, nil)))(rr(xan_norm_type_expr(al_car(al_cdr(Args)), Tmap, Amap, TpSet, Visiting, al_cdr(pr)))),
+                                [true | al_cons(case (N =:= 4) of
+                                    true -> [fn, al_car(pr), al_car(rr), al_nth(3, Ty)];
+                                    false -> [fn, al_car(pr), al_car(rr)]
+                                end, al_cdr(rr))]
                             );
-                            false -> case maps:is_key(Hd, Amap) of
+                            false -> case ((Hs =:= "struct") andalso (N =:= 2) andalso is_atom(al_car(Args))) of
                                 true -> xan_let_ok(
-                                    (nm1(xan_norm_one_alias(Hd, Tmap, Amap, Visiting, NormMap)))(ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, nm1, nil)), inst(xan_alias_instantiate(Hd, maps:get(Hd, al_cdr(ar), nil), al_car(ar)))),
-                                    [true | al_cons(inst, al_cdr(ar))]
+                                    (sr(xan_norm_type_expr(al_car(Args), Tmap, Amap, nil, Visiting, NormMap)))(),
+                                    [true | al_cons([struct, xan_strip_nom(al_car(sr))], al_cdr(sr))]
                                 );
-                                false -> xan_let_ok(
-                                    (ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, NormMap, nil)))(),
-                                    [true | al_cons(al_cons(Hd, al_car(ar)), al_cdr(ar))]
-                                )
+                                false -> case maps:is_key(Hd, Amap) of
+                                    true -> xan_let_ok(
+                                        (nm1(xan_norm_one_alias(Hd, Tmap, Amap, Visiting, NormMap)))(ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, nm1, nil)), inst(xan_alias_instantiate(Hd, maps:get(Hd, al_cdr(ar), nil), al_car(ar)))),
+                                        [true | al_cons(inst, al_cdr(ar))]
+                                    );
+                                    false -> xan_let_ok(
+                                        (ar(xan_norm_type_expr_list(Args, Tmap, Amap, TpSet, Visiting, NormMap, nil)))(),
+                                        [true | al_cons(al_cons(Hd, al_car(ar)), al_cdr(ar))]
+                                    )
+                                end
                             end
                         end
                     end
@@ -1798,40 +1869,43 @@ xan_expand_type(Ty, NormAmap, TpSet) ->
             N = xan_proper_list_len(Ty),
             case (Hd =:= '__xan_nom') of
                 true -> al_cons(true, Ty);
-                false -> case ((Hs =:= "?") andalso (N =:= 2)) of
-                    true -> xan_let_ok(
-                        (ir(xan_expand_type(al_car(Args), NormAmap, TpSet)))(),
-                        al_cons(true, xan_collapse_opt_type(ir))
-                    );
-                    false -> case ((Hs =:= "or") andalso (N >= 3)) of
+                false -> case (Hd =:= quote) of
+                    true -> al_cons(true, Ty);
+                    false -> case ((Hs =:= "?") andalso (N =:= 2)) of
                         true -> xan_let_ok(
-                            (eargs(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(nr(xan_normalize_or_type(eargs))),
-                            al_cons(true, nr)
+                            (ir(xan_expand_type(al_car(Args), NormAmap, TpSet)))(),
+                            al_cons(true, xan_collapse_opt_type(ir))
                         );
-                        false -> case ((Hs =:= "fn") andalso
-                            ((N =:= 3) orelse (N =:= 4)) andalso
-                            al_truthy(xan_proper_list_p(al_car(Args)))) of
+                        false -> case ((Hs =:= "or") andalso (N >= 3)) of
                             true -> xan_let_ok(
-                                (pr(xan_expand_type_list(al_car(Args), NormAmap, TpSet, nil)))(rr(xan_expand_type(al_car(al_cdr(Args)), NormAmap, TpSet))),
-                                al_cons(true, case (N =:= 4) of
-                                    true -> [fn, pr, rr, al_nth(3, Ty)];
-                                    false -> [fn, pr, rr]
-                                end)
+                                (eargs(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(nr(xan_normalize_or_type(eargs))),
+                                al_cons(true, nr)
                             );
-                            false -> case ((Hs =:= "struct") andalso (N =:= 2) andalso is_atom(al_car(Args))) of
+                            false -> case ((Hs =:= "fn") andalso
+                                ((N =:= 3) orelse (N =:= 4)) andalso
+                                al_truthy(xan_proper_list_p(al_car(Args)))) of
                                 true -> xan_let_ok(
-                                    (sr(xan_expand_type(al_car(Args), NormAmap, nil)))(),
-                                    [true | [struct, xan_strip_nom(sr)]]
+                                    (pr(xan_expand_type_list(al_car(Args), NormAmap, TpSet, nil)))(rr(xan_expand_type(al_car(al_cdr(Args)), NormAmap, TpSet))),
+                                    al_cons(true, case (N =:= 4) of
+                                        true -> [fn, pr, rr, al_nth(3, Ty)];
+                                        false -> [fn, pr, rr]
+                                    end)
                                 );
-                                false -> case maps:is_key(Hd, NormAmap) of
+                                false -> case ((Hs =:= "struct") andalso (N =:= 2) andalso is_atom(al_car(Args))) of
                                     true -> xan_let_ok(
-                                        (exp_args(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(),
-                                        xan_alias_instantiate(Hd, maps:get(Hd, NormAmap, nil), 'exp-args')
+                                        (sr(xan_expand_type(al_car(Args), NormAmap, nil)))(),
+                                        [true | [struct, xan_strip_nom(sr)]]
                                     );
-                                    false -> xan_let_ok(
-                                        (exp_args(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(),
-                                        [true | al_cons(Hd, 'exp-args')]
-                                    )
+                                    false -> case maps:is_key(Hd, NormAmap) of
+                                        true -> xan_let_ok(
+                                            (exp_args(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(),
+                                            xan_alias_instantiate(Hd, maps:get(Hd, NormAmap, nil), 'exp-args')
+                                        );
+                                        false -> xan_let_ok(
+                                            (exp_args(xan_expand_type_list(Args, NormAmap, TpSet, nil)))(),
+                                            [true | al_cons(Hd, 'exp-args')]
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -1843,7 +1917,8 @@ xan_expand_type(Ty, NormAmap, TpSet) ->
     end.
 
 %% Return true if a type expression is a length-indexed vector form such as (i64-vec N), (!u8-vec N) or (vec T N).
-xan_tylen_indexed_p(Ty) ->
+%% The index is today's literal or, since Wave-T12, a length VARIABLE bound by the enclosing generic header.
+xan_tylen_indexed_p(Ty, TpSet) ->
     case (is_list(Ty) andalso Ty =/= []) of
         true ->
             case al_truthy(xan_proper_list_p(Ty)) of
@@ -1855,14 +1930,14 @@ xan_tylen_indexed_p(Ty) ->
                                 N = xan_proper_list_len(al_cdr(Ty)),
                                 case case (Bs =:= "vec") of
                                     true ->
-                                        case (N =:= 2) of true -> xan_tylen_lit_p(al_nth(2, Ty)); false -> nil end;
+                                        case (N =:= 2) of true -> xan_t12_tylen_slot_p(al_nth(2, Ty), TpSet); false -> nil end;
                                     false -> nil
                                 end of
                                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                     _ ->
                                         case al_truthy(xan_packed_vec_base_p(Bs)) of
                                             true ->
-                                                case (N =:= 1) of true -> xan_tylen_lit_p(al_car(al_cdr(Ty))); false -> nil end;
+                                                case (N =:= 1) of true -> xan_t12_tylen_slot_p(al_car(al_cdr(Ty)), TpSet); false -> nil end;
                                             false -> nil
                                         end
                                 end
@@ -1875,17 +1950,17 @@ xan_tylen_indexed_p(Ty) ->
     end.
 
 %% Walk every cons cell of a type expression looking for a length index the verifier would not discharge.
-xan_tylen_free_loop(Stk) ->
+xan_tylen_free_loop(Stk, TpSet) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
         false ->
             E = al_car(Stk),
             Rem = al_cdr(Stk),
             case (not (is_list(E) andalso E =/= [])) of
-                true -> xan_tylen_free_loop(Rem);
-                false -> case al_truthy(xan_tylen_indexed_p(E)) of
+                true -> xan_tylen_free_loop(Rem, TpSet);
+                false -> case al_truthy(xan_tylen_indexed_p(E, TpSet)) of
                     true -> nil;
-                    false -> xan_tylen_free_loop([al_car(E) | al_cons(al_cdr(E), Rem)])
+                    false -> xan_tylen_free_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
                 end
             end
     end.
@@ -1893,53 +1968,59 @@ xan_tylen_free_loop(Stk) ->
 %% Recognize a length index whose base carries no modelled length builtin, which today is exactly the float-lane
 %% packed vectors (`(f64-vec N)`, `(f32-vec N)`, and their `!`-unique spellings). The verifier models no float lanes,
 %% so such an index can never become a checked obligation and must fail closed instead of passing vacuously.
-xan_tylen_unmodelled_p(Ty) ->
-    case al_truthy(xan_tylen_indexed_p(Ty)) of
+%% A SYMBOLIC index on a float lane is a well-formed annotation that simply contributes nothing (Wave-T12 #5),
+%% so only a LITERAL index on an unmodelled lane keeps today's hard rejection and its exact message.
+xan_tylen_unmodelled_p(Ty, TpSet) ->
+    case al_truthy(xan_tylen_indexed_p(Ty, TpSet)) of
         true ->
-            al_null(xan_tylen_len_op(xan_unbang_type_str(al_car(Ty))));
+            case al_truthy(xan_t12_tylen_literal_index_p(Ty)) of
+                true ->
+                    al_null(xan_tylen_len_op(xan_unbang_type_str(al_car(Ty))));
+                false -> nil
+            end;
         false -> nil
     end.
 
 %% Walk every cons cell of a type expression looking for a length index on unmodelled float lanes, so the rejection
 %% names its real cause instead of the generic unchecked-index message.
-xan_tylen_unmodelled_loop(Stk) ->
+xan_tylen_unmodelled_loop(Stk, TpSet) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
             E = al_car(Stk),
             Rem = al_cdr(Stk),
             case (not (is_list(E) andalso E =/= [])) of
-                true -> xan_tylen_unmodelled_loop(Rem);
-                false -> case al_truthy(xan_tylen_unmodelled_p(E)) of
+                true -> xan_tylen_unmodelled_loop(Rem, TpSet);
+                false -> case al_truthy(xan_tylen_unmodelled_p(E, TpSet)) of
                     true -> true;
-                    false -> xan_tylen_unmodelled_loop([al_car(E) | al_cons(al_cdr(E), Rem)])
+                    false -> xan_tylen_unmodelled_loop([al_car(E) | al_cons(al_cdr(E), Rem)], TpSet)
                 end
             end
     end.
 
 %% True when a type expression nowhere carries a length index the verifier cannot model.
-xan_tylen_modelled_ok_p(Ty) ->
-    al_null(xan_tylen_unmodelled_loop([Ty])).
+xan_tylen_modelled_ok_p(Ty, TpSet) ->
+    al_null(xan_tylen_unmodelled_loop([Ty], TpSet)).
 
 %% Enforce that a length index appears only where the verifier turns it into a checked obligation: the top level of
 %% a parameter type (implicit requires) or of a def return type (implicit ensures), and only on a base whose length
 %% the verifier models. Everywhere else it fails closed, so no field, variant, binder, nested annotation or
 %% unmodelled float lane can assert a length nothing proves. In an effectful signature the index is inert:
 %% effectful bodies raise no VCs and pure code cannot call them, so nothing assumes it.
-xan_tylen_pos_ok_p(Ty, AllowTop) ->
+xan_tylen_pos_ok_p(Ty, AllowTop, TpSet) ->
     case (al_truthy(AllowTop) andalso
-        al_truthy(xan_tylen_indexed_p(Ty)) andalso
-        (not al_truthy(xan_tylen_unmodelled_p(Ty)))) of
-        true -> xan_tylen_free_loop([al_cdr(Ty)]);
-        false -> xan_tylen_free_loop([Ty])
+        al_truthy(xan_tylen_indexed_p(Ty, TpSet)) andalso
+        (not al_truthy(xan_tylen_unmodelled_p(Ty, TpSet)))) of
+        true -> xan_tylen_free_loop([al_cdr(Ty)], TpSet);
+        false -> xan_tylen_free_loop([Ty], TpSet)
     end.
 
 %% Admit an expanded type only if every length index is on a modelled base and sits where the caller discharges it.
 % local
-xan_check_tylen_exp(Exp, Ctx, AllowLen) ->
-    case (not al_truthy(xan_tylen_modelled_ok_p(Exp))) of
+xan_check_tylen_exp(Exp, Ctx, AllowLen, TpSet) ->
+    case (not al_truthy(xan_tylen_modelled_ok_p(Exp, TpSet))) of
         true -> al_cons(nil, ("Unmodelled float-lane length index in " ++ Ctx ++ ": " ++ al_str(Exp)));
-        false -> case (not al_truthy(xan_tylen_pos_ok_p(Exp, AllowLen))) of
+        false -> case (not al_truthy(xan_tylen_pos_ok_p(Exp, AllowLen, TpSet))) of
             true -> al_cons(nil, ("Unchecked vector length index in " ++ Ctx ++ ": " ++ al_str(Exp)));
             false -> al_cons(true, Exp)
         end
@@ -1952,10 +2033,10 @@ xan_resolve_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
         true -> al_cons(nil, ("Invalid type in " ++ Ctx ++ ": " ++ al_str(Ty)));
         false ->
             xan_let_ok(
-                (exp(xan_expand_type(Ty, NormAmap, TpSet)))(),
+                (a__rf(xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowLen)))(exp(xan_expand_type(Ty, NormAmap, TpSet))),
                 case (not al_truthy(xan_type_expr_expanded_p(exp, Tmap, TpSet, EpSet, nil))) of
                     true -> al_cons(nil, ("Invalid expanded type in " ++ Ctx ++ ": " ++ al_str(exp)));
-                    false -> xan_check_tylen_exp(exp, Ctx, AllowLen)
+                    false -> xan_check_tylen_exp(exp, Ctx, AllowLen, TpSet)
                 end
             )
     end.
@@ -1975,10 +2056,10 @@ xan_resolve_ret_type_expr_in(Ty, Tmap, NormAmap, TpSet, EpSet, Ctx, AllowLen) ->
         true -> al_cons(nil, ("Invalid return type in " ++ Ctx ++ ": " ++ al_str(Ty)));
         false ->
             xan_let_ok(
-                (exp(xan_expand_type(Ty, NormAmap, TpSet)))(),
+                (a__rf(xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowLen)))(exp(xan_expand_type(Ty, NormAmap, TpSet))),
                 case (not al_truthy(xan_type_expr_expanded_p(exp, Tmap, TpSet, EpSet, true))) of
                     true -> al_cons(nil, ("Invalid expanded return type in " ++ Ctx ++ ": " ++ al_str(exp)));
-                    false -> xan_check_tylen_exp(exp, Ctx, AllowLen)
+                    false -> xan_check_tylen_exp(exp, Ctx, AllowLen, TpSet)
                 end
             )
     end.
@@ -2023,7 +2104,7 @@ xan_parse_field_specs(Fs, Tmap, NormAmap, TpSet, Ctx, Seen, Acc) ->
                         true -> al_cons(nil, ("Duplicate field '" ++ al_str(Fnm) ++ "' in " ++ Ctx));
                         false ->
                             xan_let_ok(
-                                (ef(xan_resolve_type_expr(Fty, Tmap, NormAmap, TpSet, TpSet, Ctx)))(),
+                                (ef(xan_t12_resolve_field_type(Fty, Tmap, NormAmap, TpSet, Ctx)))(),
                                 xan_parse_field_specs(
                                     al_cdr(Fs),
                                     Tmap,
@@ -2103,23 +2184,26 @@ xan_type_struct_refs(Ty, Smap, TpSet, Acc) ->
         end;
         false -> case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xan_proper_list_p(Ty))) of
             true -> Hd = al_car(Ty),
-            case (is_atom(Hd) andalso ((Hd =:= '__xan_nom') orelse (string:lowercase(al_str(Hd)) =:= "struct"))) of
-                true -> xan_type_struct_refs_list(al_cdr(Ty), Smap, nil, Acc);
-                false -> case (is_atom(Hd) andalso
-                    (string:lowercase(al_str(Hd)) =:= "fn") andalso
-                    ((xan_proper_list_len(Ty) =:= 3) orelse (xan_proper_list_len(Ty) =:= 4)) andalso
-                    al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
-                    true -> xan_type_struct_refs(
-                        al_nth(2, Ty),
-                        Smap,
-                        TpSet,
-                        xan_type_struct_refs_list(al_car(al_cdr(Ty)), Smap, TpSet, Acc)
-                    );
-                    false -> Acc1 = case (is_atom(Hd) andalso maps:is_key(Hd, Smap)) of
-                        true -> al_cons(Hd, Acc);
-                        false -> Acc
-                    end,
-                    xan_type_struct_refs_list(al_cdr(Ty), Smap, TpSet, Acc1)
+            case (Hd =:= '__xan_ref') of
+                true -> xan_type_struct_refs(xan_t12_fty_base(Ty), Smap, TpSet, Acc);
+                false -> case (is_atom(Hd) andalso ((Hd =:= '__xan_nom') orelse (string:lowercase(al_str(Hd)) =:= "struct"))) of
+                    true -> xan_type_struct_refs_list(al_cdr(Ty), Smap, nil, Acc);
+                    false -> case (is_atom(Hd) andalso
+                        (string:lowercase(al_str(Hd)) =:= "fn") andalso
+                        ((xan_proper_list_len(Ty) =:= 3) orelse (xan_proper_list_len(Ty) =:= 4)) andalso
+                        al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
+                        true -> xan_type_struct_refs(
+                            al_nth(2, Ty),
+                            Smap,
+                            TpSet,
+                            xan_type_struct_refs_list(al_car(al_cdr(Ty)), Smap, TpSet, Acc)
+                        );
+                        false -> Acc1 = case (is_atom(Hd) andalso maps:is_key(Hd, Smap)) of
+                            true -> al_cons(Hd, Acc);
+                            false -> Acc
+                        end,
+                        xan_type_struct_refs_list(al_cdr(Ty), Smap, TpSet, Acc1)
+                    end
                 end
             end;
             false -> Acc
@@ -2788,51 +2872,59 @@ xan_parse_defun(F, Tmap, NormAmap) ->
                                                 case (not al_null(al_at(Cinfo, 1))) of
                                                     true -> al_cons(nil, al_at(Cinfo, 1));
                                                     false ->
-                                                        Rest2 = case al_truthy(HasCap) of
-                                                            true -> al_cdr(Rest1);
-                                                            false -> Rest1
-                                                        end,
-                                                        PureP = (al_at(Cinfo, 0) =:= pure),
-                                                        Lreqs = case al_truthy(PureP) of
-                                                            true -> xan_tylen_param_facts(Pnames, Ptypes, nil);
-                                                            false -> nil
-                                                        end,
-                                                        Lens = case al_truthy(PureP) of
-                                                            true -> xan_tylen_ret_ens('ret-ty');
-                                                            false -> nil
-                                                        end,
-                                                        Clv = xan_parse_clauses(
-                                                            Rest2,
-                                                            lists:reverse(xan_append_fast(Lreqs, Ireqs)),
-                                                            lists:reverse(xan_append_fast(Iens, Lens)),
-                                                            nil
-                                                        ),
-                                                        Reqs = al_at(Clv, 0),
-                                                        Ens = al_at(Clv, 1),
-                                                        Decs = al_at(Clv, 2),
-                                                        Body = al_at(Clv, 3),
-                                                        case (Body =:= nil orelse Body =:= []) of
-                                                            true -> al_cons(nil, ("Empty function body in " ++ al_str(Nm)));
-                                                            false ->
-                                                                xan_let_ok(
-                                                                    (reqs1(xan_norm_let_list(Reqs, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)))(ens1(xan_norm_let_list(Ens, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)), decs1(xan_norm_let_list(Decs, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)), body1(xan_norm_let_list(Body, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil))),
-                                                                    al_cons(true, al_vec([
-                                                                        Nm,
-                                                                        Pnames,
-                                                                        Ptypes,
-                                                                        'ret-ty',
-                                                                        al_at(Cinfo, 0),
-                                                                        al_at(Cinfo, 2),
-                                                                        reqs1,
-                                                                        ens1,
-                                                                        decs1,
-                                                                        body1,
-                                                                        Tps,
-                                                                        Eps,
-                                                                        HasRest
-                                                                    ]))
-                                                                )
-                                                        end
+                                                        xan_let_ok(
+                                                            (vlr(xan_t12_vlen_sig_facts(Pnames, Ptypes, 'ret-ty', Tps, al_str(Nm))))(rfp(xan_t12_refine_param_facts(Ps, NormAmap, al_str(Nm), nil)), rfr(xan_t12_refine_ret_ens(RawRetTy, NormAmap, al_str(Nm)))),
+                                                            begin
+                                                                Rest2 = case al_truthy(HasCap) of
+                                                                    true -> al_cdr(Rest1);
+                                                                    false -> Rest1
+                                                                end,
+                                                                PureP = (al_at(Cinfo, 0) =:= pure),
+                                                                Lreqs = case al_truthy(PureP) of
+                                                                    true -> xan_append_fast(xan_t12_implicit_param_facts(Pnames, Ptypes), xan_append_fast(al_car(vlr), rfp));
+                                                                    false -> nil
+                                                                end,
+                                                                Lens = xan_append_fast(
+                                                                    case al_truthy(PureP) of
+                                                                        true -> xan_append_fast(xan_t12_implicit_ret_ens('ret-ty'), al_cdr(vlr));
+                                                                        false -> nil
+                                                                    end,
+                                                                    rfr
+                                                                ),
+                                                                Clv = xan_parse_clauses(
+                                                                    Rest2,
+                                                                    lists:reverse(xan_append_fast(Lreqs, Ireqs)),
+                                                                    lists:reverse(xan_append_fast(Iens, Lens)),
+                                                                    nil
+                                                                ),
+                                                                Reqs = al_at(Clv, 0),
+                                                                Ens = al_at(Clv, 1),
+                                                                Decs = al_at(Clv, 2),
+                                                                Body = al_at(Clv, 3),
+                                                                case (Body =:= nil orelse Body =:= []) of
+                                                                    true -> al_cons(nil, ("Empty function body in " ++ al_str(Nm)));
+                                                                    false ->
+                                                                        xan_let_ok(
+                                                                            (reqs1(xan_norm_let_list(Reqs, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)))(ens1(xan_norm_let_list(Ens, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)), decs1(xan_norm_let_list(Decs, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil)), body1(xan_norm_let_list(Body, Tmap, NormAmap, TpSet, EpSet, al_str(Nm), nil))),
+                                                                            al_cons(true, al_vec([
+                                                                                Nm,
+                                                                                Pnames,
+                                                                                Ptypes,
+                                                                                'ret-ty',
+                                                                                al_at(Cinfo, 0),
+                                                                                al_at(Cinfo, 2),
+                                                                                reqs1,
+                                                                                ens1,
+                                                                                decs1,
+                                                                                body1,
+                                                                                Tps,
+                                                                                Eps,
+                                                                                HasRest
+                                                                            ]))
+                                                                        )
+                                                                end
+                                                            end
+                                                        )
                                                 end
                                             end
                                         )

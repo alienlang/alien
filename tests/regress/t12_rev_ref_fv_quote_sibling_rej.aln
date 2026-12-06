@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 merge review Core-H4: the free-variable scan of an alias predicate returned `t` on an opaque
+;; head (`quote` among them) and ABANDONED the rest of its worklist, so every sibling sub-expression went
+;; unchecked. A quoted datum beside a capturing comparison waved the capture through; now only the quoted
+;; datum itself is skipped and `(= p y)` is still rejected.
+(type EqY (i64 p (and (= p y) 'ok)))
+(def f ((x EqY) (y i64)) -> i64 (+ x y))
+(def main () -> i64 (f 3 3))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -413,6 +413,27 @@ export function xalVecFromListSafeP(kind: unknown, lexpr: unknown, maxcap: unkno
   );
 }
 
+/**
+ * Is `isym < len(w)` known for some vector `w` proven to have the same length as `vexpr`?  This is
+ * what discharges a symbolic length index: the entry precondition `(= (len b) (len a))` puts `a`
+ * and `b` in the equal-length graph, so a bound proved against `a` also bounds `b`.
+ */
+// local
+function xalVtLtVlenViaEqP(vt: unknown, isym: unknown, vexpr: unknown): unknown {
+  return xalT12LtVlenPeerP(xalVtGetListK(vt, 5n), vt, isym, vexpr);
+}
+
+/** Scans the recorded `< length` facts for one whose vector shares a proven length with `vexpr`. */
+export function xalT12LtVlenPeerP(pairs: unknown, vt: unknown, isym: unknown, vexpr: unknown): unknown {
+  if ((pairs === null)) {
+    return null;
+  } else if ((al_eq(head(head(pairs)), isym) && al_truthy(xalVecSameLenP(tail(head(pairs)), vexpr, vt)))) {
+    return true;
+  } else {
+    return xalT12LtVlenPeerP(tail(pairs), vt, isym, vexpr);
+  }
+}
+
 /** Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts. */
 export function xalVecIdxSafeP(vexpr: unknown, iexpr: unknown, vt: unknown): unknown {
   const ib = xalExprIbound(iexpr, vt);
@@ -429,7 +450,10 @@ export function xalVecIdxSafeP(vexpr: unknown, iexpr: unknown, vt: unknown): unk
           (head(ib) >= 0n)
             ? al_or(
               ((!(vsym === null)) ? xalVtIsLtVlenP(vt, iexpr, vsym) : null),
-              () => ((!(lsym === null)) ? xalVtIsLtVlenP(vt, iexpr, lsym) : null)
+              () => al_or(
+                ((!(lsym === null)) ? xalVtIsLtVlenP(vt, iexpr, lsym) : null),
+                () => ((!(vsym === null)) ? xalVtLtVlenViaEqP(vt, iexpr, vsym) : null)
+              )
             )
             : null
         )
@@ -831,7 +855,8 @@ export function xalUtdIntP(k: unknown): unknown {
 
 /**
  * May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
- * unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+ * unvalidated value of the expected (non-bool) kind, a truthiness-only bool where the receiver re-taints it, or a
+ * closed symbol union into a closed symbol union, whose membership the receiver proves (xal-t12-symset-flow-ok-p).
  */
 export function xalKindBoundaryOkP(actual: unknown, expected: unknown, allowTbool: unknown): unknown {
   return (
@@ -843,12 +868,18 @@ export function xalKindBoundaryOkP(actual: unknown, expected: unknown, allowTboo
             ? (al_equal(tail(actual), expected) && al_bool((!(al_eq(expected, sym("bool"))))))
             : null
         ),
-        () => (al_truthy(allowTbool) ? (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool"))) : null)
+        () => al_or(
+          (al_truthy(allowTbool) ? (al_eq(actual, sym("tbool")) && al_eq(expected, sym("bool"))) : null),
+          () => xalT12SymsetFlowOkP(xalStripUtd(actual), expected)
+        )
       )
   );
 }
 
-/** Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise. */
+/**
+ * Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
+ * closed symbol unions; nil otherwise.
+ */
 export function xalKindJoin(a: unknown, b: unknown): unknown {
   if (al_equal(a, b)) {
     return a;
@@ -856,6 +887,8 @@ export function xalKindJoin(a: unknown, b: unknown): unknown {
     return a;
   } else if ((al_truthy(xalUtdP(b)) && al_equal(tail(b), a))) {
     return b;
+  } else if ((al_truthy(xalT12SymsetKindP(a)) && al_truthy(xalT12SymsetKindP(b)))) {
+    return xalT12SymsetJoin(a, b);
   } else {
     return null;
   }
@@ -1547,7 +1580,9 @@ export function xalTypedCond(clauses: unknown, vt: unknown, tsigs: unknown, tenv
 
 /** Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`). */
 export function xalTypedCaseOneKey(k: unknown, svar: unknown, sk: unknown): unknown {
-  if ((al_eq(sk, sym("int")) && numberp(k) && al_truthy(xalSafeConstForCmp(k, null)))) {
+  if ((al_truthy(xalT12SymishP(sk)) && al_truthy(xalT12SymOkP(k)))) {
+    return ("(" + svar + " = (AVal.sym " + xalLeanStr(al_str(k)) + "))");
+  } else if ((al_eq(sk, sym("int")) && numberp(k) && al_truthy(xalSafeConstForCmp(k, null)))) {
     return ("(" + svar + " = " + ((k < 0n) ? ("(" + al_str(k) + " : Int)") : ("(" + al_str(k) + " : Int)")) + ")");
   } else if ((al_eq(sk, sym("str")) && stringp(k))) {
     return ("(" + svar + " = " + xalLeanStr(k) + ")");
@@ -1642,13 +1677,17 @@ export function xalTypedCase(scrut: unknown, clauses: unknown, vt: unknown, tsig
       return null;
     } else {
       const sk = head(rs);
-      if ((!(al_eq(sk, sym("int")) || al_eq(sk, sym("str")) || al_eq(sk, sym("bool"))))) {
+      if ((!(al_eq(sk, sym("int")) ||
+        al_eq(sk, sym("str")) ||
+        al_eq(sk, sym("bool")) ||
+        al_truthy(xalT12SymishP(sk))))) {
         return null;
       } else {
         const useLet = al_bool((!(symbolp(scrut) && vt.has(scrut))));
         const svar = (al_truthy(useLet) ? "__xal_tc" : tail(rs));
         const sref = (al_truthy(useLet) ? null : scrut);
-        const res = xalTypedCaseClauses(clauses, svar, sref, sk, vt, tsigs, tenv, expectedK);
+        const cls2 = (symbolp(scrut) ? xalT12CaseExhaustiveElse(clauses, sk) : clauses);
+        const res = xalTypedCaseClauses(cls2, svar, sref, sk, vt, tsigs, tenv, expectedK);
         if ((res === null)) {
           return null;
         } else if (al_truthy(useLet)) {
@@ -3739,6 +3778,8 @@ export function xalTypedExprCore(expr: unknown, vt: unknown, tsigs: unknown, ten
     return cons(sym("bool"), "false");
   } else if (stringp(expr)) {
     return cons(sym("str"), xalLeanStr(expr));
+  } else if ((!(xalT12SymlitName(expr) === null))) {
+    return cons(xalT12SymsetKind(expr), ("(AVal.sym " + xalLeanStr(xalT12SymlitName(expr)) + ")"));
   } else if (symbolp(expr)) {
     const k = vt.get(expr);
     if ((!(k === null))) {

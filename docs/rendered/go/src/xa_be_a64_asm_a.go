@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1254,8 +1254,9 @@ func xaBeA64PeepNotReadsGprP(ins any, d any) any {
 	}
 }
 
-// Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching tailcall/bl/ret).
+// Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or caller-saved temp x12..x17 reaching bl/ret/tail-b).
 func xaBeA64PeepGprDeadInP(xs any, d any, fuel any) any {
+	tmpP := ((d >= 12) && (d <= 17))
 	if (xs == nil) {
 		return ((d == 16) || (d == 17))
 	} else if (fuel <= 0) {
@@ -1265,7 +1266,7 @@ func xaBeA64PeepGprDeadInP(xs any, d any, fuel any) any {
 		op := alHead(ins)
 		if alTruthy(xaBeA64PeepKillsGprP(ins, d)) {
 			return true
-		} else if (((d == 16) || (d == 17)) &&
+		} else if (alTruthy(tmpP) &&
 			(alEq(op, alSym("bl")) ||
 				alEq(op, alSym("ret")) ||
 				(alEq(op, alSym("b")) && (!(alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))))))) {
@@ -1455,8 +1456,38 @@ func xaBeA64PeepShOp(op1 any, sk any) any {
 	}
 }
 
-// Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
-func xaBeA64PeepFoldShiftAlu(ins any, ins1 any) any {
+// Map unshifted 2-reg compare/test op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic.
+func xaBeA64PeepShCmpOp(op1 any, sk any) any {
+	__xar_case_k := op1
+	switch __xar_case_k {
+	case alSym("cmp-r"):
+		__xar_case_k_2 := sk
+		switch __xar_case_k_2 {
+		case alSym("lsl"):
+			return alSym("cmp-r-lsl")
+		case alSym("lsr"):
+			return alSym("cmp-r-lsr")
+		default:
+			return alSym("cmp-r-asr")
+		}
+	case alSym("tst-r"):
+		__xar_case_k_2 := sk
+		switch __xar_case_k_2 {
+		case alSym("lsl"):
+			return alSym("tst-r-lsl")
+		case alSym("lsr"):
+			return alSym("tst-r-lsr")
+		default:
+			return alSym("tst-r-asr")
+		}
+	default:
+		return nil
+	}
+}
+
+// Fold constant shift (`ubfm`/`sbfm`) + 3-reg ALU/logical or `cmp-r`/`tst-r` into one shifted-register instruction
+// when the shifted temp `d` is overwritten by `ins1` or proven dead in `rest`, respecting SP/XZR operand rules.
+func xaBeA64PeepFoldShiftAluEx(ins any, ins1 any, rest any) any {
 	op0 := alHead(ins)
 	d := nth(1, ins)
 	rn := nth(2, ins)
@@ -1474,24 +1505,47 @@ func xaBeA64PeepFoldShiftAlu(ins any, ins1 any) any {
 			return nil
 		}
 	}()
-	if ((shInfo == nil) || (!(d < 31)) || (d == 29) || (!(rn < 31)) || (!(alEqual(nth(1, ins1), d)))) {
+	if ((shInfo == nil) || (!(d < 31)) || (d == 29) || (!(rn < 31))) {
 		return nil
 	} else {
 		mop := xaBeA64PeepShOp(op1, alHead(shInfo))
-		if (mop == nil) {
-			return nil
-		} else {
+		if (!(mop == nil)) {
+			xd := nth(1, ins1)
 			a := nth(2, ins1)
 			b := nth(3, ins1)
-			if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
-				return []any{mop, d, a, rn, alTail(shInfo)}
-			} else if ((!(alEq(op1, alSym("sub-r")))) && alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
-				return []any{mop, d, b, rn, alTail(shInfo)}
+			if ((xd < 31) && (!(xd == 29)) && (alEqual(xd, d) || alTruthy(xaBeA64PeepGprDeadInP(rest, d, 16)))) {
+				if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+					return []any{mop, xd, a, rn, alTail(shInfo)}
+				} else if ((!(alEq(op1, alSym("sub-r")))) && alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
+					return []any{mop, xd, b, rn, alTail(shInfo)}
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else {
+			cop := xaBeA64PeepShCmpOp(op1, alHead(shInfo))
+			if ((!(cop == nil)) && alTruthy(xaBeA64PeepGprDeadInP(rest, d, 16))) {
+				a := nth(1, ins1)
+				b := nth(2, ins1)
+				if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+					return []any{cop, a, rn, alTail(shInfo)}
+				} else if (alEq(op1, alSym("tst-r")) && alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
+					return []any{cop, b, rn, alTail(shInfo)}
+				} else {
+					return nil
+				}
 			} else {
 				return nil
 			}
 		}
 	}
+}
+
+// Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction.
+func xaBeA64PeepFoldShiftAlu(ins any, ins1 any) any {
+	return xaBeA64PeepFoldShiftAluEx(ins, ins1, nil)
 }
 
 // Read-only presence check for register `r` in extension-knowledge alist.
@@ -2421,8 +2475,10 @@ func xaBeA64PeepFpdStep(ins any, fpd any, env any, ssm any) any {
 		return xaBeA64PeepFpdSet(nth(1, ins), nil, fpd)
 	case alSym("adr-str-x"):
 		return xaBeA64PeepFpdSet(nth(2, ins), nil, fpd)
-	case alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("adr-ldr-x"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
+	case alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("adr-ldr-x"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
 		return xaBeA64PeepFpdSet(nth(1, ins), esc, fpd)
+	case alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+		return xaBeA64PeepFpdSet(nth(2, ins), esc, fpd)
 	case alSym("ldp-off"), alSym("ldp-post"):
 		return xaBeA64PeepFpdSet(nth(2, ins), esc, xaBeA64PeepFpdSet(nth(1, ins), esc, fpd))
 	case alSym("bl"), alSym("blr"):
@@ -2433,7 +2489,7 @@ func xaBeA64PeepFpdStep(ins any, fpd any, env any, ssm any) any {
 		}
 	case alSym("svc"):
 		return xaBeA64PeepFpdSet(0, esc, fpd)
-	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("msr-tpidr"), alSym("cmp-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-r-asr63"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("cmp-sp"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fcmp-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("align8"), alSym("align16"), alSym("zeros"), alSym("bytes"), alSym("u64"), alSym("u64-lbl"), alSym("addr"):
+	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("msr-tpidr"), alSym("cmp-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-r-asr63"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("cmp-sp"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("align8"), alSym("align16"), alSym("zeros"), alSym("bytes"), alSym("u64"), alSym("u64-lbl"), alSym("addr"):
 		return fpd
 	default:
 		return 536870911
@@ -2448,7 +2504,7 @@ func xaBeA64PeepFpdStoreHitP(ins any, fpd any) any {
 		return (!((fpd & xaBeA64PeepGbit(nth(2, ins))) == 0))
 	case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
 		return (!((fpd & (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))) == 0))
-	case alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+	case alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"), alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
 		return (!((fpd & xaBeA64PeepGbit(nth(3, ins))) == 0))
 	default:
 		return nil
@@ -2474,8 +2530,10 @@ func xaBeA64PeepFpdEscapeP(ins any, fpd any) any {
 	switch __xar_case_k {
 	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"):
 		return xaBeA64PeepFpdEscDataP(nth(1, ins), nth(2, ins), fpd)
-	case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+	case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"):
 		return xaBeA64PeepFpdEscDataP(nth(2, ins), nth(3, ins), fpd)
+	case alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+		return xaBeA64PeepFpdEscDataP(nth(1, ins), nth(3, ins), fpd)
 	case alSym("stp-off"), alSym("stp-pre"):
 		return alAnd(
 			(!((nth(1, ins) == 29) && (nth(2, ins) == 30) && (nth(3, ins) == 31))),
@@ -2618,7 +2676,7 @@ func xaBeA64PeepFpdMayDeriveP(xs any, ssm any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("br"), alSym("ret"), alSym("brk"), alSym("movz"), alSym("movn"), alSym("movk"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("cset"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("adr-ldr-x"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("ldp-off"), alSym("ldp-post"), alSym("bl"), alSym("blr"), alSym("svc"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("cmp-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-r-asr63"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("cmp-sp"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fcmp-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("align8"), alSym("align16"), alSym("zeros"), alSym("bytes"), alSym("u64"), alSym("u64-lbl"), alSym("addr"):
+		case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("br"), alSym("ret"), alSym("brk"), alSym("movz"), alSym("movn"), alSym("movk"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("cset"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("adr-ldr-x"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("ldp-off"), alSym("ldp-post"), alSym("bl"), alSym("blr"), alSym("svc"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("cmp-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-r-asr63"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("cmp-sp"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fmov-dd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("align8"), alSym("align16"), alSym("zeros"), alSym("bytes"), alSym("u64"), alSym("u64-lbl"), alSym("addr"):
 			return xaBeA64PeepFpdMayDeriveP(alTail(xs), ssm)
 		case alSym("mov-rr"), alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"):
 			if ((nth(2, ins) == 29) &&
@@ -2647,8 +2705,14 @@ func xaBeA64PeepFpdMayDeriveP(xs any, ssm any) any {
 			} else {
 				return xaBeA64PeepFpdMayDeriveP(alTail(xs), ssm)
 			}
-		case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+		case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"), alSym("casal-x"), alSym("casal-w"), alSym("casal-h"), alSym("casal-b"):
 			if ((nth(2, ins) == 29) && ((nth(3, ins) == 29) || (nth(3, ins) == 31))) {
+				return true
+			} else {
+				return xaBeA64PeepFpdMayDeriveP(alTail(xs), ssm)
+			}
+		case alSym("ldaddal-x"), alSym("ldaddal-w"), alSym("ldaddal-h"), alSym("ldaddal-b"), alSym("swpal-x"), alSym("swpal-w"), alSym("swpal-h"), alSym("swpal-b"), alSym("ldsetal-x"), alSym("ldsetal-w"), alSym("ldclral-x"), alSym("ldclral-w"):
+			if ((nth(1, ins) == 29) && ((nth(3, ins) == 29) || (nth(3, ins) == 31))) {
 				return true
 			} else {
 				return xaBeA64PeepFpdMayDeriveP(alTail(xs), ssm)

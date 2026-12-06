@@ -36,7 +36,7 @@ static int create(void *c, uint32_t id, AmViewKind k) {
   int rc = bump(m);
   if (rc)
     return rc;
-  if (!id || k >= AM_VIEW_KIND_COUNT || find_slot(m, id))
+  if (!id || (uint32_t)k >= (uint32_t)AM_VIEW_KIND_COUNT_UI || find_slot(m, id))
     return AM_ERR_INVALID;
   if (m->live_count == AM_MOCK_MAX_VIEWS)
     return AM_ERR_OOM;
@@ -46,7 +46,7 @@ static int create(void *c, uint32_t id, AmViewKind k) {
   v->alive = true;
   v->node_id = id;
   v->kind = k;
-  for (uint32_t p = 1; p <= AM_PROP_SCROLL_CONTENT_H; p++)
+  for (uint32_t p = 1; p <= AM_PROP_SHEET_DETENT; p++)
     v->props[p] = am_prop_i32_default((uint16_t)p);
   v->bg_rgba = v->props[AM_PROP_BG_RGBA];
   v->fg_rgba = v->props[AM_PROP_FG_RGBA];
@@ -167,7 +167,7 @@ static int i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v || !am_prop_is_i32(p))
+  if (!v || !am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p))
     return AM_ERR_INVALID;
   v->props[p] = x;
   if (p == AM_PROP_BG_RGBA)
@@ -190,16 +190,26 @@ static int str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t n) {
     return AM_ERR_INVALID;
   uint8_t *d = NULL;
   uint16_t *ln = NULL;
+  uint16_t cap = (uint16_t)AM_MOCK_MAX_TEXT;
   if (p == AM_PROP_TEXT) {
     d = v->text;
     ln = &v->text_len;
   } else if (p == AM_PROP_PLACEHOLDER) {
     d = v->placeholder;
     ln = &v->placeholder_len;
+  } else if (p == AM_PROP_NATIVE_KIND) {
+    d = v->native_kind;
+    ln = &v->native_kind_len;
+    cap = (uint16_t)AM_NATIVE_KIND_MAX_BYTES;
+  } else if (p == AM_PROP_NATIVE_CONFIG) {
+    d = v->native_config;
+    ln = &v->native_config_len;
+    cap = (uint16_t)sizeof(v->native_config);
   }
   if (d) {
-    uint16_t z = n < AM_MOCK_MAX_TEXT ? n : (uint16_t)AM_MOCK_MAX_TEXT;
-    am_memcpy(d, s, z);
+    uint16_t z = n < cap ? n : cap;
+    if (z > 0)
+      am_memcpy(d, s, z);
     *ln = z;
   }
   return AM_OK;
@@ -216,7 +226,9 @@ static int unset(void *c, uint32_t id, uint16_t p) {
     v->text_len = 0;
   else if (p == AM_PROP_PLACEHOLDER)
     v->placeholder_len = 0;
-  else if (am_prop_is_i32(p)) {
+  else if (p == AM_PROP_NATIVE_CONFIG)
+    v->native_config_len = 0;
+  else if (am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p)) {
     v->props[p] = am_prop_i32_default(p);
     if (p == AM_PROP_BG_RGBA)
       v->bg_rgba = v->props[p];
@@ -226,7 +238,7 @@ static int unset(void *c, uint32_t id, uint16_t p) {
       v->font_size_q4 = v->props[p];
     else if (p == AM_PROP_ENABLED)
       v->enabled = v->props[p];
-  } else if (!am_prop_is_str(p))
+  } else if (!am_profile_prop_str_admitted(AM_PROFILE_UI_V1, p))
     return AM_ERR_INVALID;
   return AM_OK;
 }
@@ -238,7 +250,7 @@ static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd,
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v || ev == 0 || ev > AM_EV_KIND_MAX)
+  if (!v || !am_profile_event_admitted(AM_PROFILE_UI_V1, ev))
     return AM_ERR_INVALID;
   v->handlers[ev] = hd;
   v->handler_epoch[ev] = ep;

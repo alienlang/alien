@@ -1575,14 +1575,19 @@
   (xal-type-expr-list-eff-p xs tmap nil allow-bang))
 
 ;; Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types.
-(def xal-or-member-list-eff-p (xs tmap epset has-non-nil)
+(def xal-or-member-list-eff-p (xs tmap epset has-non-nil in-arg)
   (cond
     ((null xs) has-non-nil)
     ((not (pairp xs)) nil)
     ((null (car xs))
-     (xal-or-member-list-eff-p (cdr xs) tmap epset has-non-nil))
+     (xal-or-member-list-eff-p (cdr xs) tmap epset has-non-nil in-arg))
+    ;; Wave-T12 #4: a union arm may be a singleton symbol literal; a mixed union is legal and its
+    ;; fact is the disjunction of each member's own fact.  The arm inherits the UNION's position,
+    ;; so a union nested in a container carries no discharge-able symbol literal and is rejected.
+    ((not (null (xal-t12-symlit-name (car xs))))
+     (and (null in-arg) (xal-or-member-list-eff-p (cdr xs) tmap epset t in-arg)))
     ((xal-type-expr-p-with-eff (car xs) tmap epset nil t)
-     (xal-or-member-list-eff-p (cdr xs) tmap epset t))
+     (xal-or-member-list-eff-p (cdr xs) tmap epset t in-arg))
     (t nil)))
 
 ;; Converts a header's ordered parameter list into a `tmap` entry (`0` for arity-0, else `'type`/`'eff` kind list).
@@ -1664,6 +1669,9 @@
             (s (xal-unbang-type-str hd))
             (n (xal-proper-list-len args)))
        (cond
+         ;; Wave-T12 #4: a singleton symbol literal type is valid only where its membership fact can
+         ;; be discharged (parameter, return, field, alias target), never nested in a container.
+         ((eq hd 'quote) (and (null in-arg) (not (null (xal-t12-symlit-name expr)))))
          (has-bang
           (and allow-bang
                (cond
@@ -1672,10 +1680,10 @@
                     ((fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t))
                     ((fx= n 2)
                      (and (xal-type-expr-p-with-eff (car args) tmap epset nil t)
-                          (xal-vec-len-lit-p (cadr args))))
+                          (xal-t12-vlen-slot-ok-p (cadr args) tmap)))
                     (t nil)))
                  ((xal-packed-vec-base-p s)
-                  (and (fx= n 1) (xal-vec-len-lit-p (car args))))
+                  (and (fx= n 1) (xal-t12-vlen-slot-ok-p (car args) tmap)))
                  ((equal s "map")
                   (and (fx= n 2) (xal-type-expr-list-eff-p args tmap epset nil)))
                  (t nil))))
@@ -1684,14 +1692,14 @@
             ((fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t))
             ((fx= n 2)
              (and (xal-type-expr-p-with-eff (car args) tmap epset nil t)
-                  (xal-vec-len-lit-p (cadr args))))
+                  (xal-t12-vlen-slot-ok-p (cadr args) tmap)))
             (t nil)))
          ((xal-packed-vec-base-p s)
-          (and (fx= n 1) (xal-vec-len-lit-p (car args))))
+          (and (fx= n 1) (xal-t12-vlen-slot-ok-p (car args) tmap)))
          ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future") (equal s "pid"))
           (and (fx= n 1) (xal-type-expr-p-with-eff (car args) tmap epset nil t)))
          ((equal s "or")
-          (and (fx>= n 2) (xal-or-member-list-eff-p args tmap epset nil)))
+          (and (fx>= n 2) (xal-or-member-list-eff-p args tmap epset nil in-arg)))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xal-type-expr-list-eff-p args tmap epset nil)))
          ((equal s "tuple")

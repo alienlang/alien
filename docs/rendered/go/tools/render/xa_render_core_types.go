@@ -1213,7 +1213,11 @@ func xarIsTypeExprListCtxP(xs any, stbl any, tpset any, modCtx any) any {
 // Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 // compound, or user type).
 func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
-	if symbolp(ty) {
+	if alTruthy(xarT12SymLitP(ty)) {
+		return true
+	} else if alTruthy(xarT12RefineP(ty, stbl, modCtx)) {
+		return true
+	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		if alTruthy(isb) {
 			return alOr(
@@ -1245,7 +1249,22 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 		n := xarProperListLen(args)
 		if (alTruthy(isb) && alEqual(hn, "vec")) {
 			return alAnd(
-				((n == 1) || ((n == 2) && (xarVecTailLen(args) >= 0))),
+				alOr(
+					(n == 1),
+					func() any {
+						return alAnd(
+							(n == 2),
+							func() any {
+								return alOr(
+									(xarVecTailLen(args) >= 0),
+									func() any {
+										return xarT12LenVarP(alHead(alTail(args)), stbl, tpset)
+									},
+								)
+							},
+						)
+					},
+				),
 				func() any {
 					return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx)
 				},
@@ -1253,12 +1272,32 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 		} else if (alTruthy(isb) && alEqual(hn, "map")) {
 			return alAnd((n == 2), func() any { return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) })
 		} else if alTruthy(xarPrimVecHeadP(hn)) {
-			return ((n == 1) && (xarPrimVecLen(args) >= 0))
+			return alAnd(
+				(n == 1),
+				func() any {
+					return alOr((xarPrimVecLen(args) >= 0), func() any { return xarT12LenVarP(alHead(args), stbl, tpset) })
+				},
+			)
 		} else if alTruthy(isb) {
 			return nil
 		} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			return alAnd(
-				((n == 1) || ((n == 2) && (xarVecTailLen(args) >= 0))),
+				alOr(
+					(n == 1),
+					func() any {
+						return alAnd(
+							(n == 2),
+							func() any {
+								return alOr(
+									(xarVecTailLen(args) >= 0),
+									func() any {
+										return xarT12LenVarP(alHead(alTail(args)), stbl, tpset)
+									},
+								)
+							},
+						)
+					},
+				),
 				func() any {
 					return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx)
 				},
@@ -1721,6 +1760,10 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 	} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 		elem := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
 		vlen := func() any { if alEqual(hn, "list") { return -1 }; return xarVecTailLen(args) }()
+		slen := xarT12LenIdent(
+			func() any { if alEqual(hn, "list") { return "" }; return xarT12VecTailLenSym(args, stbl, xarEffTpset(nil, stbl)) }(),
+			kw,
+		)
 		tsArr := func() any {
 			if ((alTruthy(xarStrContainsP(elem, "=>")) ||
 					alTruthy(xarStrContainsP(elem, " | ")) ||
@@ -1732,7 +1775,9 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 				return alCat("readonly ", elem, "[]")
 			}
 		}()
-		if (vlen < 0) {
+		if (alLen(slen) > 0) {
+			return xarT12SymLenStr("", elem, tsArr, slen, lang, nil)
+		} else if (vlen < 0) {
 			return xarLangCase(lang, alCat("list[", elem, "]"), tsArr, alCat("Vec<", elem, ">"))
 		} else if alEqual(lang, "py") {
 			return alCat("Annotated[list[", elem, "], ", alStr(vlen), "]")
@@ -1745,8 +1790,11 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 		}
 	} else if alTruthy(xarPrimVecHeadP(hn)) {
 		vlen := xarPrimVecLen(args)
+		slen := xarT12LenIdent(xarT12PrimVecLenSym(args, stbl, xarEffTpset(nil, stbl)), kw)
 		base := xarRenderTypeIn(alHead(ty), lang, kw, env, stbl)
-		if (vlen < 0) {
+		if (alLen(slen) > 0) {
+			return xarT12SymLenStr(base, "", "", slen, lang, true)
+		} else if (vlen < 0) {
 			return base
 		} else if alEqual(lang, "py") {
 			return alCat("Annotated[", base, ", ", alStr(vlen), "]")
@@ -1816,20 +1864,7 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 			return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl)
 		}
 	} else if alEqual(hn, "or") {
-		ts := xarDedupStrs(xarRenderTypeListIn(xarFlattenOrArgs(args), lang, kw, env, stblSub, nil))
-		if (ts == nil) {
-			return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub)
-		} else if (alTail(ts) == nil) {
-			return alHead(ts)
-		} else if alEqual(lang, "py") {
-			return stringJoin(ts, " | ")
-		} else if alEqual(lang, "js") {
-			return alCat("(", stringJoin(ts, " | "), ")")
-		} else if alEqual(lang, "ts") {
-			return stringJoin(ts, " | ")
-		} else {
-			return alCat("AlienVal<(", stringJoin(ts, ", "), ")>")
-		}
+		return xarT12OrStr(args, lang, kw, env, stblSub)
 	} else if alEqual(hn, "pid") {
 		if pairp(args) {
 			m := xarRenderTypeIn(alHead(args), lang, kw, env, stblSub)
@@ -1857,7 +1892,15 @@ func xarRenderTypeApplication(ty any, lang string, kw any, env any, stbl any) st
 // Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 func xarRenderTypeIn(ty0 any, lang any, kw any, env any, stbl any) any {
 	ty := xarCanonOrNilTy(ty0)
-	if symbolp(ty) {
+	if alTruthy(xarT12SymLitP(ty)) {
+		return xarT12SymUnionStr([]any{xarT12SymLitName(ty)}, lang)
+	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
+		return xarT12RefineDecorate(
+			xarRenderTypeIn(xarT12RefineBase(ty), lang, kw, env, stbl),
+			xarT12RefineNote(ty),
+			lang,
+		)
+	} else if symbolp(ty) {
 		return xarRenderTypeSymbol(ty, lang, kw, env, stbl)
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		return xarRenderTypeApplication(ty, lang, kw, env, stbl)
@@ -4236,10 +4279,10 @@ func xarSizedVecFormP(f any, stbl any, tpset any) any {
 												_isb, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
 												args := alTail(f)
 												if alTruthy(xarPrimVecHeadP(hn)) {
-													return (xarPrimVecLen(args) >= 0)
+													return ((xarPrimVecLen(args) >= 0) || (alLen(xarT12PrimVecLenSym(args, stbl, tpset)) > 0))
 												} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 													return alAnd(
-														(xarVecTailLen(args) >= 0),
+														((xarVecTailLen(args) >= 0) || (alLen(xarT12VecTailLenSym(args, stbl, tpset)) > 0)),
 														func() any {
 															return xarIsTypeExprCtxP(
 																alHead(args),
@@ -4294,7 +4337,8 @@ func xarPrescanTopLoop(forms any, df any, st any, ef any, sx any, jt any, sp any
 	s3 := xarPrescanVarfnsLoop(forms, s2, nil)
 	s4 := xarPrescanLamvarsLoop(forms, s3)
 	s5 := xarPrescanSizedVecLoop([]any{alCons(forms, nil)}, s4)
-	return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, map[any]any{}, nil)
+	s6 := xarT12PrescanFlags(forms, s5)
+	return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s6, cases, map[any]any{}, nil)
 }
 
 // Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
@@ -4361,8 +4405,17 @@ func xarRenderBanner(stats any, lang any) any {
 			return ""
 		}
 	}()
-	pyAnn := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_sized_vec")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Annotated\n") }; return "" }()
-	pyTr := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_trait_decl")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Protocol\n") }; return "" }()
-	return alCat(head, effLine, intLine, pyDc, pyGen, pyAnn, pyTr)
+	pyAnn := func() any {
+		if (alEqual(lang, "py") &&
+			(!(stbl == nil)) &&
+			(alHas(stbl, "__has_sized_vec") || alHas(stbl, "__has_refine"))) {
+			return alCat(func() any { if ((st > 0) || alTruthy(hasGen)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Annotated\n")
+		} else {
+			return ""
+		}
+	}()
+	pyLit := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_sym_lit")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Literal\n") }; return "" }()
+	pyTr := func() any { if (alEqual(lang, "py") && (!(stbl == nil)) && alHas(stbl, "__has_trait_decl")) { return alCat(func() any { if ((st > 0) || alTruthy(hasGen) || (alLen(pyAnn) > 0) || (alLen(pyLit) > 0)) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Protocol\n") }; return "" }()
+	return alCat(head, effLine, intLine, pyDc, pyGen, pyAnn, pyLit, pyTr)
 }
 

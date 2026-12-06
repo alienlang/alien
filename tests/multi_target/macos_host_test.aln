@@ -154,14 +154,25 @@
 (def mh-tool-entry-names () -> (list str) (!fs-ro !exec)
   (mh-compiler-defs (mh-scan-tools (mh-tool-files) nil) (read-file "src/xa_compiler_all.aln") nil))
 
+;; The evaluator shards in EVAL_MODULES concatenation order, so a Make-free run assembles the same unit.
+(def mh-eval-shards () -> (list str)
+  (list "tools/eval/xa_eval_scope.aln" "tools/xa_eval_ext.aln" "tools/eval/xa_eval_t12.aln"
+        "tools/eval/xa_eval_t11_tests.aln" "tools/eval/xa_eval_t12_tests.aln"))
+
+;; Concatenates the evaluator shards in EVAL_MODULES order, one newline apart, exactly as the Makefile does.
+(def mh-eval-cat ((paths (list str)) (acc str)) -> str (!io !fs-ro)
+  (if (null paths)
+    acc
+    (mh-eval-cat (cdr paths) (cat acc (cat (read-file (car paths)) "\n")))))
+
 ;; Path of the evaluator's single compilation unit: `make` concatenates its shards into `build/xa_eval_all.aln`, so
-;; this falls back to building that file in `dir` when the build tree does not have it.
+;; this falls back to assembling that file in `dir` when the build tree does not have it.
 (def mh-eval-unit ((dir str)) -> str (!io !fs !fs-ro)
   (let ((built "build/xa_eval_all.aln"))
     (if (sh/file-p built)
       built
       (let ((out (cat dir "/xa_eval_all.aln")))
-        (write-file out (cat (read-file "tools/eval/xa_eval_scope.aln") (cat "\n" (read-file "tools/xa_eval_ext.aln"))))
+        (write-file out (mh-eval-cat (mh-eval-shards) ""))
         out))))
 
 ;; Names in `names` missing from the dispatcher source (each must appear as a quoted table entry).
@@ -224,7 +235,7 @@
                      "--file" eval-src))
          (r-eh (mh-run (append base (list "--eval-host" "--out-obj" eobj))))
          (r-en (mh-run (append base (list "--out-obj" eobj2))))
-         (st2 (mh-check st1 "xa-compile-air-obj-cli --eval-host builds tools/xa_eval_ext.aln (actor stash ops) as Mach-O"
+         (st2 (mh-check st1 "xa-compile-air-obj-cli --eval-host builds the alien-eval unit (actor stash ops) as Mach-O"
                 (and (fx= (nth 0 r-eh) 0) (mh-nonempty-p eobj) (equal (mh-magic eobj) "cffaedfe"))))
          (st3 (mh-check st2 "xa-compile-air-obj-cli without --eval-host still rejects the stash ops"
                 (not (fx= (nth 0 r-en) 0))))

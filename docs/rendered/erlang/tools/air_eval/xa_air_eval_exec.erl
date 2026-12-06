@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 48 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
+-export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2]).
 
 %% Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 %% `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -1381,6 +1381,23 @@ xaire_eval_l_float(Op, Args, D0ty) ->
                 )}
             )
         );
+        "l.fmsub" -> xaire_req_min_arity(
+            3,
+            "l.fmsub",
+            Args,
+            xaire_ok_star_(
+                (a(xaire_req_f64(al_nth(0, Args), Op)))(b(xaire_req_f64(al_nth(1, Args), Op)), c(xaire_req_f64(al_nth(2, Args), Op))),
+                begin
+                    Nb = xaire_f64_neg_bits(b),
+                    {values, true, xaire_mk_f64(
+                    case al_truthy(IsF32) of
+                        true -> xaire_f32_fma(a, Nb, c);
+                        false -> xaire_f64_fma(a, Nb, c)
+                    end
+                )}
+                end
+            )
+        );
         "l.cvt.i64.f64" -> xaire_req_min_arity(
             1,
             "l.cvt.i64.f64",
@@ -1513,28 +1530,7 @@ xaire_simd_lane_cmpeq(Ety, A, B) ->
         end
     end.
 
-%% Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise).
-% -spec xaire_simd_lane_cmpgt(string(), any(), any()) -> any().
-xaire_simd_lane_cmpgt(Ety, A, B) ->
-    case ((Ety =:= "f64") orelse (Ety =:= "f32")) of
-        true -> Fa = xaire_simd_lane_to_f64(Ety, A),
-        Fb = xaire_simd_lane_to_f64(Ety, B),
-        Gtp = ((Fa == Fa) andalso (Fb == Fb) andalso (Fa > Fb)),
-        case al_truthy(Gtp) of
-            true ->
-                case (Ety =:= "f32") of
-                    true -> 4294967295;
-                    false -> 18446744073709551615
-                end;
-            false -> 0
-        end;
-        false -> case (A > B) of
-            true -> -1;
-            false -> 0
-        end
-    end.
-
-%% Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
+%% Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
 % -spec xaire_simd_map2(string(), string(), xaae_any_list(), xaae_any_list(), xaae_any_list()) -> xaae_any_list().
 xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse (Ys =:= nil orelse Ys =:= [])) of
@@ -1546,10 +1542,7 @@ xaire_simd_map2(Op, Ety, Xs, Ys, Acc) ->
                 true -> xaire_simd_lane_add(Ety, A, B);
                 false -> case (Op =:= "v.mul") of
                     true -> xaire_simd_lane_mul(Ety, A, B);
-                    false -> case (Op =:= "v.cmpgt") of
-                        true -> xaire_simd_lane_cmpgt(Ety, A, B);
-                        false -> xaire_simd_lane_cmpeq(Ety, A, B)
-                    end
+                    false -> xaire_simd_lane_cmpeq(Ety, A, B)
                 end
             end,
             xaire_simd_map2(Op, Ety, al_cdr(Xs), al_cdr(Ys), al_cons(R, Acc))
@@ -2408,7 +2401,7 @@ xaire_eval_simd(Inst, St) ->
                         xaire_finish1(St, dsts, xaire_mk_vec(Ety_2, xaire_simd_bcast_loop(Lanes_1, sv, nil)), facts)
                     )
             end;
-            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.cmpgt"; AlCase_1 =:= "v.or" -> case (xaire_list_len(args) < 2) of
+            AlCase_1 when AlCase_1 =:= "v.add"; AlCase_1 =:= "v.mul"; AlCase_1 =:= "v.cmpeq"; AlCase_1 =:= "v.or" -> case (xaire_list_len(args) < 2) of
                 true -> xaire_trap("arity", (op ++ " expects 2 vectors"));
                 false ->
                     xaire_ok_star_(

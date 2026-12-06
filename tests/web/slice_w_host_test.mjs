@@ -155,8 +155,8 @@ class FakeCore {
   stage(spec) {
     if (spec.rc !== undefined && !spec.patch && !spec.measure) { this.setOut({}); return spec.rc; }
     this.tok += 1n;
-    if (spec.measure) { this.st = 3; this.pendingThen = spec.then; this.setOut({ flags: 2, token: this.tok, ...this.data(spec.measure), meta0: spec.envGen ?? 1 }); return 1; }
-    this.st = 4; this.staged = spec; this.setOut({ flags: 1, token: this.tok, ...this.data(spec.patch) }); return 2;
+    if (spec.measure) { this.st = 3; this.pendingThen = spec.then; this.setOut({ status: spec.outStatus ?? 1, flags: 2, token: this.tok, ...this.data(spec.measure), meta0: spec.envGen ?? 1 }); return 1; }
+    this.st = 4; this.staged = spec; this.setOut({ status: spec.outStatus ?? 2, flags: 1, token: this.tok, ...this.data(spec.patch) }); return 2;
   }
   respond(evs) { let r = this.responses.shift(); if (typeof r === "function") r = r(evs); return r || { rc: 0 }; }
   init(p, pol, tier) { if (this.st) return -21; if (p > 2 || tier > 2) return -1; this.st = 1; this.prof = [p, pol, tier]; this.setOut({}); return 0; }
@@ -501,6 +501,16 @@ test("host: Phase 2 initial read error -> FAULTED, no dispatch, no recovery", as
   r.host.start(new Uint8Array(4)); await tick();
   eq(r.host.state, "FAULTED"); eq(r.core.count("am_wasm_emit_recovery_reset"), 0); eq(r.core.count("am_wasm_ack_effects"), 0);
   ok(!r.host.rec.els.size, "nothing published");
+});
+test("host: AmWasmOut.status must match rc (1=measure, 2=patch) per Contract v1.0", async () => {
+  const r1 = rig();
+  r1.core.responses.push(() => ({ patch: baseTree(1), outStatus: 0 }));
+  r1.host.start(new Uint8Array(4)); await tick();
+  eq(r1.host.state, "FAULTED");
+  const r2 = rig();
+  r2.core.responses.push(() => ({ measure: ammq(1, [1]), then: { patch: baseTree(1) }, outStatus: 0 }));
+  r2.host.start(new Uint8Array(4)); await tick();
+  eq(r2.host.state, "FAULTED");
 });
 test("host: Phase 2 invalid AmWasmOut bounds -> FAULTED", async () => {
   const r = rig();

@@ -4,7 +4,6 @@
   (files
     ("lib/acr_http.aln" 2944)
     ("lib/acr_quic.aln" 2830)
-    ("lib/exp/ml/exec_rt.aln" 3221)
     ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_air_lower.aln" 15332)
     ("src/xa_comp_mac.aln" 12596)
@@ -13,9 +12,6 @@
     ("src/xa_comp_types.aln" 13137)
     ("tools/xa_eval_ext.aln" 22615))
   (funcs
-    ("lib/exp/ml/exec_rt.aln" (mod "exp.ml.exec_rt") "lower-new-node!" 179)
-    ("lib/exp/ml/exec_rt.aln" (mod "exp.ml.exec_rt") "lower-op-node" 354)
-    ("lib/exp/ml/exec_rt.aln" (mod "exp.ml.exec_rt") "lower-op-node-cuda!" 397)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-apple-routines" 226)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-core-routines" 1350)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-expected-sigs" 181)

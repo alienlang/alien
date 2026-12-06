@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 871 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1265,8 +1265,6 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"}
 	} else if alEqual(name, "ffi-parse-i64-to") {
 		return []any{5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"}
-	} else if alEqual(name, "ffi-parse-f64-to") {
-		return []any{5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -1999,120 +1997,6 @@ func xaTypeFbipBaseP(s any) any {
 		alEqual(s, "u8-vec"))
 }
 
-// Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
-// itself so `(f64-vec N)` takes only the compile-time length.
-func xaVecnPackedKindP(s any) any {
-	return (alEqual(s, "f64-vec") ||
-		alEqual(s, "i64-vec") ||
-		alEqual(s, "f32-vec") ||
-		alEqual(s, "i32-vec") ||
-		alEqual(s, "u8-vec"))
-}
-
-// Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
-// every static length computation (index bounds, descriptor strings) assumes.
-func xaVecnMaxLen() any {
-	return 1048576
-}
-
-// Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
-func xaVecnLenOkP(n any) any {
-	return (numberp(n) && (f64p(n) == nil) && (n >= 0) && (n <= xaVecnMaxLen()))
-}
-
-// Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes).
-func xaVecnPackedElem(kind any) any {
-	if (alEqual(kind, "f64-vec") || alEqual(kind, "f32-vec")) {
-		return "f64"
-	} else {
-		return "i64"
-	}
-}
-
-// Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
-// the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
-func xaVecnDescPfx(kind any) any {
-	if alEqual(kind, "vec") {
-		return "vecn:"
-	} else if alEqual(kind, "f64-vec") {
-		return "f64vn:"
-	} else if alEqual(kind, "i64-vec") {
-		return "i64vn:"
-	} else if alEqual(kind, "f32-vec") {
-		return "f32vn:"
-	} else if alEqual(kind, "i32-vec") {
-		return "i32vn:"
-	} else {
-		return "u8vn:"
-	}
-}
-
-// Builds the runtime descriptor string of a length-indexed vector type.
-func xaVecnDesc(kind any, n any) any {
-	return alCat(xaVecnDescPfx(kind), alStr(n))
-}
-
-// Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code.
-func xaTypVecnKind(tp any) any {
-	if ((stringp(tp) == nil) || (alLen(tp) < 6)) {
-		return nil
-	} else if alEqual(alSub(tp, 0, 5), "vecn:") {
-		return "vec"
-	} else if alEqual(alSub(tp, 0, 6), "f64vn:") {
-		return "f64-vec"
-	} else if alEqual(alSub(tp, 0, 6), "i64vn:") {
-		return "i64-vec"
-	} else if alEqual(alSub(tp, 0, 6), "f32vn:") {
-		return "f32-vec"
-	} else if alEqual(alSub(tp, 0, 6), "i32vn:") {
-		return "i32-vec"
-	} else if alEqual(alSub(tp, 0, 5), "u8vn:") {
-		return "u8-vec"
-	} else {
-		return nil
-	}
-}
-
-// Tests whether a runtime descriptor string is length-indexed.
-func xaTypIsVecnP(tp any) any {
-	return (!(xaTypVecnKind(tp) == nil))
-}
-
-// Parses the declared length out of a length-indexed runtime descriptor string.
-func xaTypVecnLen(tp any) any {
-	k := xaTypVecnKind(tp)
-	if (k == nil) {
-		return nil
-	} else {
-		return xaParseUintStr(alSub(tp, alLen(xaVecnDescPfx(k)), alLen(tp)), 0, 0)
-	}
-}
-
-// Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`.
-func xaGtypVnP(tp any) any {
-	return (pairp(tp) && alEqual(alHead(tp), "vn"))
-}
-
-// Constructs the generic-unifier term of a length-indexed vector type.
-func xaGtypMkVn(kind any, elem any, n any) any {
-	return []any{"vn", kind, elem, n}
-}
-
-// Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
-// call), which constant-index bounds rejection must not treat as a programmer-declared length.
-func xaGtypMkVnK(kind any, elem any, n any, inf any) any {
-	if (inf == nil) {
-		return []any{"vn", kind, elem, n}
-	} else {
-		return []any{"vn", kind, elem, n, inf}
-	}
-}
-
-// Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
-func xaGtypVnInferredP(tp any) any {
-	return (!(xaNthSafe(4, tp) == nil))
-}
-
 // Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 func xaTypeIsUniqueP(typ any) any {
 	if (symbolp(typ) || stringp(typ)) {
@@ -2123,43 +2007,6 @@ func xaTypeIsUniqueP(typ any) any {
 		return ((alLen(s) > 0) && alEqual(alAt(s, 0), 33))
 	} else {
 		return nil
-	}
-}
-
-// Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
-// returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`.
-func xaVecnParse(typ any) any {
-	if ((pairp(typ) == nil) || (symbolp(alHead(typ)) == nil) || (xaProperListP(typ) == nil)) {
-		return nil
-	} else {
-		raw := stringDowncase(alStr(alHead(typ)))
-		kind := func() any { if ((alLen(raw) > 1) && alEqual(alAt(raw, 0), 33)) { return alSub(raw, 1, alLen(raw)) }; return raw }()
-		args := alTail(typ)
-		argc := xaListLen(args)
-		if (alEqual(kind, "vec") && alEqual(argc, 2) && alTruthy(xaVecnIntLitP(nth(1, args)))) {
-			return []any{kind, nth(0, args), nth(1, args)}
-		} else if (alTruthy(xaVecnPackedKindP(kind)) && alEqual(argc, 1) && alTruthy(xaVecnIntLitP(nth(0, args)))) {
-			return []any{kind, nil, nth(0, args)}
-		} else {
-			return nil
-		}
-	}
-}
-
-// Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
-// length-indexed vector instead of the historical wrong-arity diagnostic.
-func xaVecnIntLitP(n any) any {
-	return (numberp(n) && (f64p(n) == nil))
-}
-
-// Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
-// negative or over-budget `N`.
-func xaVecnCheckLen(pr any, typ any) any {
-	n := nth(2, pr)
-	if alTruthy(xaVecnLenOkP(n)) {
-		return n
-	} else {
-		panic(alCat("Type error: ", alCat(nth(0, pr), alCat(" length must be a non-negative integer literal <= 1048576, got ", alStr(nth(2, pr))))))
 	}
 }
 
@@ -2917,7 +2764,13 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 			args := alTail(expr)
 			argc := xaListLen(args)
 			td := xaLookupTdeclInfo(s, stbl, isstypes)
-			if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
+			if alTruthy(xaSymTypeQuoteP(expr)) {
+				if (xaSymQuoteExprName(expr) == nil) {
+					return nil
+				} else {
+					return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
+				}
+			} else if ((!(intarg == nil)) && alTruthy(xaEffListTargP(expr))) {
 				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
 			} else if ((!(td == nil)) && (nth(1, td) > 0)) {
 				if alEqual(nth(1, td), argc) {
@@ -2934,7 +2787,7 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 				}
 			} else if (!(xaVecnParse(expr) == nil)) {
 				pr := xaVecnParse(expr)
-				if (xaVecnLenOkP(nth(2, pr)) == nil) {
+				if (xaVecnLenArgOkP(nth(2, pr), stbl, isstypes, tpset, allow_alltp) == nil) {
 					return nil
 				} else if (alEqual(alAt(s, 0), 33) && (!(intarg == nil))) {
 					return nil
@@ -3154,9 +3007,12 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 			args := alTail(expr)
 			td := xaLookupTdeclInfo(hs, stbl, isstypes)
 			got := xaListLen(args)
-			if (!(xaVecnParse(expr) == nil)) {
+			if alTruthy(xaSymTypeQuoteP(expr)) {
+				_qn := xaSymTypeQuoteName(expr)
+				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+			} else if (!(xaVecnParse(expr) == nil)) {
 				pr := xaVecnParse(expr)
-				_n := xaVecnCheckLen(pr, expr)
+				_n := xaVecnNormLen(pr, expr, stbl, isstypes, tpset, allow_alltp)
 				if (alEqual(alAt(hs, 0), 33) && (!(intarg == nil))) {
 					panic("Type error: uniqueness annotation ! is only allowed at top level")
 				} else if alEqual(nth(0, pr), "vec") {
@@ -3468,8 +3324,10 @@ func xaNormOrMembers(ms any, stbl any, isstypes any, tpset any, allow_alltp any,
 	}
 }
 
-// Normalizes a closed union type expression's member list to one runtime descriptor.
+// Normalizes a closed union type expression's member list to one runtime descriptor, rejecting a repeated
+// singleton symbol member first so an unreachable arm never reaches `case` exhaustiveness.
 func xaNormOrTypeIn(ms any, stbl any, isstypes any, tpset any, allow_alltp any) any {
+	_d := xaSymChkUnionDups(ms)
 	return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, alCons(nil, nil))
 }
 
@@ -3487,7 +3345,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		return typ
 	} else if (!(xaVecnParse(typ) == nil)) {
 		pr := xaVecnParse(typ)
-		return xaVecnDesc(nth(0, pr), xaVecnCheckLen(pr, typ))
+		return xaVecnDesc(nth(0, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp))
 	} else if alTruthy(xaTypeIsUniqueP(typ)) {
 		return xaTypeUniqueBase(typ)
 	} else if stringp(typ) {
@@ -3516,7 +3374,9 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 	} else if (pairp(typ) && symbolp(alHead(typ))) {
 		hs := stringDowncase(alStr(alHead(typ)))
 		td := xaLookupTdeclInfo(hs, stbl, isstypes)
-		if ((!(td == nil)) && (nth(1, td) > 0)) {
+		if alTruthy(xaSymTypeQuoteP(typ)) {
+			return xaSymTypeQuoteNorm(typ)
+		} else if ((!(td == nil)) && (nth(1, td) > 0)) {
 			return alCat("struct:", hs)
 		} else if alEqual(hs, "vec") {
 			return "vec"
@@ -3608,7 +3468,11 @@ func xaTypName(typ any) any {
 	} else if alEqual(typ, 1) {
 		return "i64"
 	} else if stringp(typ) {
-		return typ
+		if alTruthy(xaSymLitP(typ)) {
+			return xaSymDisp(typ)
+		} else {
+			return typ
+		}
 	} else if pairp(typ) {
 		return xaTypDescName(typ)
 	} else {
@@ -3661,41 +3525,6 @@ func xaTypIsTupP(tp any) any {
 	return (stringp(tp) && (alLen(tp) >= 4) && alEqual(alSub(tp, 0, 4), "tup:"))
 }
 
-// Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
-// length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
-// precise length agreement is enforced by the generic checker.
-func xaTypVecnCompatP(t1 any, t2 any) any {
-	k1 := xaTypVecnKind(t1)
-	k2 := xaTypVecnKind(t2)
-	if ((!(k1 == nil)) && (!(k2 == nil))) {
-		return alEqual(k1, k2)
-	} else if (!(k1 == nil)) {
-		return alOr(
-			alEqual(t2, k1),
-			func() any {
-				return alAnd(
-					alEqual(k1, "vec"),
-					func() any {
-						return alOr(xaTypIsTupP(t2), func() any { return xaTypIsStructP(t2) })
-					},
-				)
-			},
-		)
-	} else {
-		return alOr(
-			alEqual(t1, k2),
-			func() any {
-				return alAnd(
-					alEqual(k2, "vec"),
-					func() any {
-						return alOr(xaTypIsTupP(t1), func() any { return xaTypIsStructP(t1) })
-					},
-				)
-			},
-		)
-	}
-}
-
 // Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 // hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
 // predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
@@ -3717,6 +3546,8 @@ func xaTypCompatCoreP(t1 any, t2 any) any {
 		return true
 	} else if alTruthy(xaTypNumWidenOkP(t1, t2)) {
 		return true
+	} else if alTruthy(xaSymWidenOkP(t1, t2)) {
+		return true
 	} else if (alTruthy(xaTypIsVecnP(t1)) || alTruthy(xaTypIsVecnP(t2))) {
 		return xaTypVecnCompatP(t1, t2)
 	} else if (alTruthy(xaTypIsStructP(t1)) && alEqual(t2, "vec")) {
@@ -3727,22 +3558,6 @@ func xaTypCompatCoreP(t1 any, t2 any) any {
 		return true
 	} else {
 		return ((alEqual(t1, "list") && alEqual(t2, "pair")) || (alEqual(t1, "pair") && alEqual(t2, "list")))
-	}
-}
-
-// Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
-// nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
-func xaTypNilOkSomeP(ms any) any {
-	if (ms == nil) {
-		return nil
-	} else if (alEqual(alHead(ms), "nil") ||
-		alEqual(alHead(ms), "bool") ||
-		alEqual(alHead(ms), "list") ||
-		alTruthy(xaTypIsOptP(alHead(ms))) ||
-		(pairp(alHead(ms)) && alEq(alHead(alHead(ms)), alSym("opt")))) {
-		return true
-	} else {
-		return xaTypNilOkSomeP(alTail(ms))
 	}
 }
 
@@ -3785,29 +3600,6 @@ func xaTypCompatP(t1 any, t2 any) any {
 		)
 	} else {
 		return xaTypCompatCoreP(t1, t2)
-	}
-}
-
-// Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
-// keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
-func xaTypCompatIntoSomeP(ms any, ta any) any {
-	if (ms == nil) {
-		return nil
-	} else if alTruthy(xaTypCompatP(ta, alHead(ms))) {
-		return true
-	} else {
-		return xaTypCompatIntoSomeP(alTail(ms), ta)
-	}
-}
-
-// Tests whether any member of a union descriptor is mono-compatible with `tk`.
-func xaTypCompatSomeP(ms any, tk any) any {
-	if (ms == nil) {
-		return nil
-	} else if alTruthy(xaTypCompatP(alHead(ms), tk)) {
-		return true
-	} else {
-		return xaTypCompatSomeP(alTail(ms), tk)
 	}
 }
 
@@ -4053,8 +3845,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 		} else {
 			return 0
 		}
-	} else if (alEqual(argc, 5) &&
-		alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to"))) {
+	} else if (alEqual(argc, 5) && alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to"))) {
 		return 1
 	} else if (alEqual(argc, 6) && alEqual(hname, "ffi-scan-copy-json-str")) {
 		return 1
@@ -4721,8 +4512,9 @@ func xaRetOrUnionShapeP(p0 any) any {
 }
 
 // Explicit-stack check that every pending `(or ...)` argument reads as a type rather than as a predicate call: a bare
-// symbol (`i64`), the nullable `nil` member, a builtin container application, an application of a user type declared
-// in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own arguments are pushed in turn.
+// symbol (`i64`), a quoted symbol literal (`'get`), the nullable `nil` member, a builtin container application, an
+// application of a user type declared in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own
+// arguments are pushed in turn.
 func xaRetOrTypeArgsLoop(stk any, ctx any) any {
 	if (stk == nil) {
 		return true
@@ -4737,6 +4529,8 @@ func xaRetOrTypeArgsLoop(stk any, ctx any) any {
 			return nil
 		} else if alTruthy(xaRetOrUnionShapeP(a)) {
 			return xaRetOrTypeArgsLoop(xaRevPrependSafe(alTail(a), rem), ctx)
+		} else if alTruthy(xaSymTypeQuoteP(a)) {
+			return xaRetOrTypeArgsLoop(rem, ctx)
 		} else if alTruthy(xaRetPredHeadSymP(alHead(a))) {
 			return nil
 		} else if (alTruthy(xaRetUserTypeHeadP(alHead(a), ctx)) ||
@@ -5690,6 +5484,8 @@ func xaMacTopNeedsP(forms any) any {
 				}
 			} else if alTruthy(xaMacHasMatchLoop([]any{f})) {
 				return true
+			} else if alTruthy(xaRefNeedsP([]any{f})) {
+				return true
 			} else {
 				return xaMacTopNeedsP(alTail(forms))
 			}
@@ -5765,7 +5561,7 @@ func xaMacStructFieldsInWith(form any, stbl any, tpset any) any {
 			} else if pairp(f0) {
 				if (symbolp(alHead(f0)) &&
 					pairp(alTail(f0)) &&
-					(alTail(alTail(f0)) == nil) &&
+					alTruthy(xaRefFieldTailOkP(alTail(alTail(f0)))) &&
 					alTruthy(xaMacFieldTexprPIn(nth(1, f0), stbl, tpset))) {
 					return r2
 				} else {
@@ -5856,7 +5652,10 @@ func xaMacValidateFields(fields any, pfx any, ctx any, seen any) any {
 	} else {
 		sp := alHead(fields)
 		if (!(symbolp(sp) ||
-			(pairp(sp) && symbolp(alHead(sp)) && pairp(alTail(sp)) && (alTail(alTail(sp)) == nil)))) {
+			(pairp(sp) &&
+				symbolp(alHead(sp)) &&
+				pairp(alTail(sp)) &&
+				alTruthy(xaRefFieldTailOkP(alTail(alTail(sp))))))) {
 			panic(alCat(pfx, alCat(": invalid field specification in ", ctx)))
 		} else {
 			fnm := stringDowncase(alStr(func() any { if pairp(sp) { return alHead(sp) }; return sp }()))
@@ -6171,21 +5970,23 @@ func xaMacStructMkParams(fields any, acc any) any {
 		return reverse(acc)
 	} else {
 		sp := alHead(fields)
-		item := func() any { if (pairp(sp) && pairp(alTail(sp))) { return []any{alHead(sp), nth(1, sp)} }; return xaMacFieldName(sp) }()
+		item := xaRefMkParam(sp)
 		return xaMacStructMkParams(alTail(fields), alCons(item, acc))
 	}
 }
 
-// Rebuilds a raw-i64 struct around one replacement so updaters use the constructor's signed-range checks.
-func xaMacRawI64UpdateFields(i any, count any, updated any, acc any) any {
+// Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
+// which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
+func xaMacStructUpdateFields(i any, count any, updated any, refop any, acc any) any {
 	if (i > count) {
 		return reverse(acc)
 	} else {
-		return xaMacRawI64UpdateFields(
+		return xaMacStructUpdateFields(
 			(i + 1),
 			count,
 			updated,
-			alCons(func() any { if alEqual(i, updated) { return alSym("nv") }; return []any{alSym("__xa_raw_i64_ref"), alSym("v"), i} }(), acc),
+			refop,
+			alCons(func() any { if alEqual(i, updated) { return alSym("__xa_snv") }; return []any{refop, alSym("__xa_sv"), i} }(), acc),
 		)
 	}
 }
@@ -6245,8 +6046,9 @@ func xaMacGenDefunPure(sym0 any, tpsyms any, params any, rett any, body any) any
 	return []any{alSym("defun"), xaMacGenHdr(sym0, tpsyms), params, alSym("->"), rett, body}
 }
 
-// Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, accop any, setop any, tag any, nf any, acc any) any {
+// Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
+// ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
+func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, accop any, mkop any, tag any, nf any, acc any) any {
 	if (fields == nil) {
 		return acc
 	} else {
@@ -6260,26 +6062,26 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 				return xaMacGenDefunPure(
 					accsym,
 					tpsyms,
-					[]any{[]any{alSym("v"), ptsym}},
-					nth(1, sp),
-					[]any{accop, alSym("v"), idx},
+					[]any{[]any{alSym("__xa_sv"), ptsym}},
+					xaRefAccRet(sp),
+					[]any{accop, alSym("__xa_sv"), idx},
 				)
 			} else {
 				return []any{
 					alSym("defun"),
 					xaMacGenHdr(accsym, tpsyms),
-					[]any{[]any{alSym("v"), ptsym}},
-					[]any{accop, alSym("v"), idx},
+					[]any{[]any{alSym("__xa_sv"), ptsym}},
+					[]any{accop, alSym("__xa_sv"), idx},
 				}
 			}
 		}()
-		updBody := func() any { if alEq(accop, alSym("__xa_raw_i64_ref")) { return alCons(alSym("__xa_raw_i64_struct"), alCons([]any{alSym("quote"), tag}, xaMacRawI64UpdateFields(1, nf, idx, nil))) }; return []any{setop, alSym("v"), idx, alSym("nv")} }()
+		updBody := alCons(mkop, alCons([]any{alSym("quote"), tag}, xaMacStructUpdateFields(1, nf, idx, accop, nil)))
 		updfn := func() any {
 			if alTruthy(hastyp) {
 				return xaMacGenDefun(
 					updsym,
 					tpsyms,
-					[]any{[]any{alSym("v"), ptsym}, []any{alSym("nv"), nth(1, sp)}},
+					[]any{[]any{alSym("__xa_sv"), ptsym}, xaRefUpdParam(sp, alSym("__xa_snv"))},
 					ptsym,
 					updBody,
 				)
@@ -6287,7 +6089,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 				return []any{
 					alSym("defun"),
 					xaMacGenHdr(updsym, tpsyms),
-					[]any{[]any{alSym("v"), ptsym}, alSym("nv")},
+					[]any{[]any{alSym("__xa_sv"), ptsym}, alSym("__xa_snv")},
 					alSym("->"),
 					ptsym,
 					updBody,
@@ -6301,7 +6103,7 @@ func xaMacStructFieldFns(nstr any, ptsym any, tpsyms any, fields any, idx any, a
 			alTail(fields),
 			(idx + 1),
 			accop,
-			setop,
+			mkop,
 			tag,
 			nf,
 			alCons(updfn, alCons(accfn, acc)),
@@ -6329,7 +6131,6 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 	isf64raw := alAnd(alEqual(ntparams, 0), func() any { return xaTypAllF64FieldsP(ftypes) })
 	isi64raw := func() any { if alTruthy(isf64raw) { return nil }; return alAnd(alEqual(ntparams, 0), func() any { return xaTypAllI64FieldsP(ftypes) }) }()
 	vrefop := xaMacBiSym("vec-ref", stbl)
-	vsetop := xaMacBiSym("vec-set", stbl)
 	accop := func() any {
 		if alTruthy(isf64raw) {
 			return alSym("__xa_raw_f64_ref")
@@ -6380,7 +6181,7 @@ func xaMacExpandDefstruct(form any, stbl any, acc any) any {
 		fields,
 		1,
 		accop,
-		vsetop,
+		mkop,
 		tag,
 		nf,
 		alCons(predfn, alCons(mkfn, alCons(metafn, acc))),
@@ -6414,20 +6215,20 @@ func xaMacDataFieldFns(vname any, tsym any, tpsyms any, tagk any, nf any, fspecs
 			alSym("if"),
 			[]any{
 				alSym("and"),
-				[]any{xaMacBiSym("vecp", stbl), alSym("x")},
+				[]any{xaMacBiSym("vecp", stbl), alSym("__xa_sx")},
 				[]any{
 					alSym("and"),
-					[]any{xaMacBiSym("fx=", stbl), []any{xaMacBiSym("vec-len", stbl), alSym("x")}, (nf + 1)},
-					[]any{xaMacBiSym("eq", stbl), []any{vrefop, alSym("x"), 0}, tagk},
+					[]any{xaMacBiSym("fx=", stbl), []any{xaMacBiSym("vec-len", stbl), alSym("__xa_sx")}, (nf + 1)},
+					[]any{xaMacBiSym("eq", stbl), []any{vrefop, alSym("__xa_sx"), 0}, tagk},
 				},
 			},
-			[]any{vrefop, alSym("x"), idx},
+			[]any{vrefop, alSym("__xa_sx"), idx},
 			[]any{
 				alSym("__xa_b_error"),
 				alCat("ADT accessor tag mismatch: ", alCat(vname, alCat("-", fstr))),
 			},
 		}
-		accfn := func() any { if alTruthy(hastyp) { return xaMacGenDefunPure(accsym, tpsyms, []any{[]any{alSym("x"), tsym}}, rawt, chk) }; return []any{alSym("defun"), xaMacGenHdr(accsym, tpsyms), []any{[]any{alSym("x"), tsym}}, chk} }()
+		accfn := func() any { if alTruthy(hastyp) { return xaMacGenDefunPure(accsym, tpsyms, []any{[]any{alSym("__xa_sx"), tsym}}, xaRefAccRet(sp), chk) }; return []any{alSym("defun"), xaMacGenHdr(accsym, tpsyms), []any{[]any{alSym("__xa_sx"), tsym}}, chk} }()
 		return xaMacDataFieldFns(
 			vname,
 			tsym,
@@ -10810,6 +10611,8 @@ func xaChkDeclLoop(dstk any) any {
 			} else {
 				return xaChkDeclLoop(rem)
 			}
+		} else if alTruthy(xaSymTypeQuoteP(d)) {
+			return xaChkDeclLoop(rem)
 		} else if pairp(d) {
 			return xaChkDeclLoop(xaChkPushList(d, rem))
 		} else {
@@ -11475,7 +11278,8 @@ func xaChkShapeFormB(hn any, args any, n any) any {
 			alTruthy(xaProperListP(alHead(args))) &&
 			symbolp(alHead(alHead(args))) &&
 			((alHead(alHead(args)) == nil) == nil)) {
-			_hi := xaParseFnHdr(alHead(args), "Function error")
+			hi := xaParseFnHdr(alHead(args), "Function error")
+			_rl := xaVecnChkSigRoles(hi, args)
 			return xaChkShapeParams(nth(1, args))
 		} else {
 			panic("defun requires name, params, and body")
@@ -18885,7 +18689,9 @@ func xaTaValidTparamsP(tps any, seen any) any {
 	}
 }
 
-// Validates the shape and invariants of an `(__xa_type_meta name arity tparams target)` XIF record.
+// Validates the shape and invariants of an `(__xa_type_meta name arity tparams target [refined])` XIF record.
+// The optional 6th slot is the Wave-T12 refined-alias marker and may only be `t`: XIF1 carries an alias
+// TARGET but not its refinement predicate, so the marker is what lets an importing unit fail closed.
 func xaTaValidMetaP(m any) any {
 	return alAnd(
 		pairp(m),
@@ -18894,7 +18700,7 @@ func xaTaValidMetaP(m any) any {
 				xaProperListP(m),
 				func() any {
 					return alAnd(
-						alEqual(xaListLen(m), 5),
+						(alEqual(xaListLen(m), 5) || (alEqual(xaListLen(m), 6) && alEq(nth(5, m), true))),
 						func() any {
 							return alAnd(
 								symbolp(alHead(m)),
@@ -18967,7 +18773,7 @@ func xaTaSeedMetas(ifm any, sdmap any, tamap any) any {
 				panic("Type error: malformed __xa_type_meta record")
 			} else {
 				nm := stringDowncase(nth(1, m))
-				ent := []any{nth(2, m), nth(3, m), nth(4, m)}
+				ent := func() any { if alEqual(xaListLen(m), 6) { return []any{nth(2, m), nth(3, m), nth(4, m), true} }; return []any{nth(2, m), nth(3, m), nth(4, m)} }()
 				prev := xaAvlGet(nm, tamap)
 				if (!(xaSbHasP(nm, sdmap) == nil)) {
 					panic(alCat("Type error: type alias ", alCat(nm, " conflicts with struct/data definition")))
@@ -19040,70 +18846,6 @@ func xaTaBindSubmap(tps any, vals any, acc any) any {
 	}
 }
 
-// Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
-// instantiation bound to it, or the token unchanged when the alias does not parameterize it.
-func xaTaSubEffTok(x any, submap any) any {
-	if (symbolp(x) == nil) {
-		return x
-	} else {
-		hit := xaAvlGet(stringDowncase(alStr(x)), submap)
-		if (hit == nil) {
-			return x
-		} else {
-			return alTail(hit)
-		}
-	}
-}
-
-// Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
-// argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
-func xaTaSubEffList(xs any, submap any, acc any) any {
-	if (pairp(xs) == nil) {
-		return reverse(acc)
-	} else {
-		v := xaTaSubEffTok(alHead(xs), submap)
-		if (v == nil) {
-			return xaTaSubEffList(alTail(xs), submap, acc)
-		} else if (symbolp(v) && alEqual(stringDowncase(alStr(v)), "!pure")) {
-			return xaTaSubEffList(alTail(xs), submap, acc)
-		} else if (pairp(v) && alTruthy(xaProperListP(v))) {
-			return xaTaSubEffList(alTail(xs), submap, xaRevPrepend(v, acc))
-		} else {
-			return xaTaSubEffList(alTail(xs), submap, alCons(v, acc))
-		}
-	}
-}
-
-// Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
-// alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
-// and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
-// which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
-func xaTaSubEff(eff any, submap any) any {
-	if (submap == nil) {
-		return eff
-	} else {
-		r := func() any {
-			if symbolp(eff) {
-				return xaTaSubEffTok(eff, submap)
-			} else if (pairp(eff) && alTruthy(xaProperListP(eff))) {
-				l := xaTaSubEffList(eff, submap, nil)
-				if (l == nil) {
-					return alSym("!pure")
-				} else {
-					return l
-				}
-			} else {
-				return eff
-			}
-		}()
-		if alTruthy(xaFnEffSyntaxP(r)) {
-			return r
-		} else {
-			panic("Type error: a type alias effect parameter needs an effect argument")
-		}
-	}
-}
-
 // Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
 // struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 // minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
@@ -19131,6 +18873,7 @@ func xaTaExpEvalAt(texpr any, submap any, vis any, sdmap any, tamap any, kstk an
 					return xaTaExpCont(texpr, sdmap, tamap, kstk, steps)
 				}
 			} else {
+				_fr := xaTaChkForeignRefined(low, ent)
 				ar := alHead(ent)
 				tgt := nth(2, ent)
 				if (ar > 0) {
@@ -19182,6 +18925,7 @@ func xaTaExpEvalAt(texpr any, submap any, vis any, sdmap any, tamap any, kstk an
 		} else {
 			ent := xaSbGetVal(hs, tamap)
 			if alTruthy(ent) {
+				_fr := xaTaChkForeignRefined(hs, ent)
 				ar := alHead(ent)
 				tps := nth(1, ent)
 				tgt := nth(2, ent)
@@ -20050,8 +19794,14 @@ func xaExpandTypeAliasesIf(forms any, ifm any) any {
 	return xaExpandTypeAliasesLim(forms, ifm, 0)
 }
 
-// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds).
+// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
+// after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 func xaExpandTypeAliasesLim(forms any, ifm any, nodelim any) any {
+	return xaTaExpandLimD(xaRefDesugar(forms), ifm, nodelim)
+}
+
+// Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
+func xaTaExpandLimD(forms any, ifm any, nodelim any) any {
 	if (xaTaHasAliasP(forms, ifm) == nil) {
 		return forms
 	} else {
@@ -20068,9 +19818,57 @@ func xaExpandTypeAliasesLim(forms any, ifm any, nodelim any) any {
 	}
 }
 
+// Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
+// serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
+// expanding the name here would hand this unit the bare base type and silently drop the contract the
+// declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
+// named at the use site instead of compiling into an unchecked value.
+func xaTaChkForeignRefined(low any, ent any) any {
+	if (pairp(ent) && alEqual(xaListLen(ent), 4) && (!(nth(3, ent) == nil))) {
+		panic(alCat("Type error: refined type alias ", alCat(low, " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")))
+	} else {
+		return true
+	}
+}
+
+// Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
+// sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
+// bare base type.
+func xaTaMarkRefinedMetas(metas any, names any, acc any) any {
+	if (metas == nil) {
+		return reverse(acc)
+	} else {
+		m := alHead(metas)
+		return xaTaMarkRefinedMetas(
+			alTail(metas),
+			names,
+			alCons(func() any {
+				if (pairp(m) &&
+					alTruthy(xaProperListP(m)) &&
+					alEqual(xaListLen(m), 5) &&
+					stringp(nth(1, m)) &&
+					(!(xaSbHasP(stringDowncase(nth(1, m)), names) == nil))) {
+					return xaAppendFast(m, []any{true})
+				} else {
+					return m
+				}
+			}(), acc),
+		)
+	}
+}
+
 // The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 // or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
-func xaTaOwnMetas(forms any, ifm any) any {
+func xaTaOwnMetas(forms0 any, ifm any) any {
+	return xaTaMarkRefinedMetas(
+		xaTaOwnMetasD(xaRefDesugar(forms0), ifm),
+		xaStrListToAvl(xaRefRefinedNames(forms0), nil),
+		nil,
+	)
+}
+
+// Desugared worker of `xa-ta-own-metas`.
+func xaTaOwnMetasD(forms any, ifm any) any {
 	if (xaTaHasAliasP(forms, nil) == nil) {
 		return nil
 	} else {
@@ -20083,8 +19881,15 @@ func xaTaOwnMetas(forms any, ifm any) any {
 }
 
 // `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
-// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
-func xaTaXifExpandIf(forms any, ifm any) any {
+// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
+// each refined one carrying the marker that makes a sibling's use of it fail closed.
+func xaTaXifExpandIf(forms0 any, ifm any) any {
+	r := xaTaXifExpandD(xaRefDesugar(forms0), ifm)
+	return alCons(alHead(r), xaTaMarkRefinedMetas(alTail(r), xaStrListToAvl(xaRefRefinedNames(forms0), nil), nil))
+}
+
+// Desugared worker of `xa-ta-xif-expand-if`.
+func xaTaXifExpandD(forms any, ifm any) any {
 	if (xaTaHasAliasP(forms, ifm) == nil) {
 		return alCons(forms, nil)
 	} else {
@@ -20102,7 +19907,8 @@ func xaTaXifExpandIf(forms any, ifm any) any {
 
 // Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 // enforces privacy.
-func xaExpandMacrosBody(forms0 any, nodelim any) any {
+func xaExpandMacrosBody(forms00 any, nodelim any) any {
+	forms0 := xaRefDesugar(forms00)
 	_pre := xaModChkPrivsPre(forms0)
 	need := xaTrNeedsP(forms0)
 	pa := func() any { if alTruthy(need) { return xaTrPassA(forms0, nil) }; return nil }()

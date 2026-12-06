@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a generic length parameter `N` shared by two `(f64-vec N)` parameters unifies to the
+;; call site length and the body sees two provably equal-length vectors.
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+(def main () -> f64 (dot (f64-vec-from-list (list 1.0 2.0 3.0 4.0))
+                         (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))

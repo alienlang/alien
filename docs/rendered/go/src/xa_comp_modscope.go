@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -325,7 +325,10 @@ func xaModUsesLoop(stk any, acc any) any {
 		} else if alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit")) {
 			return xaModUsesLoop(rem, acc)
 		} else if alEqual(hn, "quasiquote") {
-			return xaModUsesLoop(xaModUsesUnquotes([]any{x}, bnd, rem), acc)
+			return xaModUsesLoop(
+				xaModUsesPush(xaChkPushQqUnqRaw([]any{alCons(xaListNthSafe(x, 1), 0)}, nil), bnd, rem),
+				acc,
+			)
 		} else if alTruthy(xaStrIn(hn, "let", "let*", "par-let")) {
 			return xaModUsesLoop(xaModUsesLet(x, hn, bnd, rem), acc)
 		} else if alTruthy(xaStrIn(hn, "lambda", "bind", "mv-let")) {
@@ -392,24 +395,6 @@ func xaModUsesLetInits(bs any, seq any, bnd any, stk any) any {
 			func() any { if alTruthy(seq) { return xaModUsesBindOne(xaModUsesBindName(alHead(bs)), bnd) }; return bnd }(),
 			xaModUsesPush(xaListTailSafe(alHead(bs), 1), bnd, stk),
 		)
-	}
-}
-
-// Pushes the unquoted expressions of a quasiquote template: only they become code.
-func xaModUsesUnquotes(stk any, bnd any, acc any) any {
-	if (stk == nil) {
-		return acc
-	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		hn := func() any { if pairp(x) { return xaMpmHead(x) }; return "" }()
-		if (pairp(x) == nil) {
-			return xaModUsesUnquotes(rem, bnd, acc)
-		} else if alTruthy(xaStrIn(hn, "unquote", "unquote-splicing")) {
-			return xaModUsesUnquotes(rem, bnd, xaModUsesPush(xaListTailSafe(x, 1), bnd, acc))
-		} else {
-			return xaModUsesUnquotes(alCons(alHead(x), alCons(alTail(x), rem)), bnd, acc)
-		}
 	}
 }
 
