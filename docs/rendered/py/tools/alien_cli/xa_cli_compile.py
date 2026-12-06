@@ -326,16 +326,16 @@ def xac_debug_info_mode_err(opts: XacOpts) -> Any:
     else:
         return None
 
-# `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
-# absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
-# `.` and `..` segments when it matches).
-def xac_debug_maps(cwd: str, rev: Any, acc: Any) -> Any:
+# `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values in command-line order, OLD kept as given: the
+# compiler resolves it against the compilation directory, while an OLD made absolute here could gain an `=` from
+# that directory and match nothing once the object path re-splits `--debug-map OLD=NEW` at its first `=`.
+def xac_debug_maps(rev: Any, acc: Any) -> Any:
     if (rev is None):
         return acc
     else:
         v = head(rev)
         e = string_find(v, "=", 0)
-        return xac_debug_maps(cwd, tail(rev), cons(cons(xac_caller_path(cwd, al_sub(v, 0, e)), al_sub(v, al_wrap((e + 1)), al_len(v))), acc))
+        return xac_debug_maps(tail(rev), cons(cons(al_sub(v, 0, e), al_sub(v, al_wrap((e + 1)), al_len(v))), acc))
 
 # Absolute forms of `paths` against `cwd`.
 def xac_abs_paths(cwd: str, paths: XacStrlist, acc: XacStrlist) -> XacStrlist:
@@ -384,7 +384,8 @@ def xac_str_lt_p(a: str, b: str, i: int) -> bool:
         return xac_str_lt_p(a, b, al_wrap((i + 1)))
 
 # Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-# shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
+# shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
+# and `xa_stdlib_embed.aln` (the embedded standard library functions).
 def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
     if (names is None):
         return acc
@@ -396,6 +397,7 @@ def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
                 al_truthy(xac_str_ends_with_p(n, ".aln")) and
                 (al_equal(n, "xa_comp_mod.aln") or
                     al_truthy(xac_starts_with_p(n, "xa_comp_mod_")) or
+                    al_equal(n, "xa_stdlib_embed.aln") or
                     (al_truthy(xac_starts_with_p(n, "xa_air_rt")) and (string_find(n, "_tmpl", 0) < 0))))
             else acc
         ))
@@ -433,7 +435,7 @@ def xac_debug_parts(opts: XacOpts, compiler: str) -> list[Any]:
         else cons(entry, xac_debug_import_paths(opts, cwd, entry))
     )
     rt = xac_debug_rt_sources(cwd, compiler)
-    return [cwd, prog, tail(rt), xac_debug_maps(cwd, opts.get("debug-prefix-map-rev"), None), head(rt)]
+    return [cwd, prog, tail(rt), xac_debug_maps(opts.get("debug-prefix-map-rev"), None), head(rt)]
 
 # Alien list literal of `(old . new)` string pairs.
 def xac_lisp_pair_list(ps: Any, acc: XacStrlist) -> str:
