@@ -3856,8 +3856,12 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function httpsConnActor<V, W>(cfd: bigint, certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpsReaperMsg>): string {
-    const conn = tls.acrTlsAcceptFd(cfd, certDer, privSeed, cfg.get(sym(":handshake-timeout-ms")));
+  function httpsConnActor<V, W>(cfd: bigint, tcfg: tls.Tlsservercfg | null, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaper: Pid<HttpsReaperMsg>): string {
+    const conn = (
+      (tcfg === null)
+        ? null
+        : tls.acrTlsAcceptFdOpts(cfd, tcfg, cfg.get(sym(":handshake-timeout-ms")))
+    );
     if ((conn === null)) {
       net.acrTcpClose(cfd);
       send(reaper, cons(sym("closed"), cons(self(), null)));
@@ -3910,22 +3914,22 @@ export namespace acr_http {
    */
   // local
   /** @caps (!io !fs-ro !actors !e) */
-  function httpsReaperLoop<V, W>(certDer: string, privSeed: string, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpsReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
+  function httpsReaperLoop<V, W>(tcfg: tls.Tlsservercfg | null, handler: ((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>), cfg: ReadonlyMap<string, bigint>, reaperSelf: Pid<HttpsReaperMsg>, active: ReadonlyMap<Pid<HttpConnMsg>, bigint>): string {
     const msg = recv();
     if ((pairp(msg) && al_eq(head(msg), sym("accept-fd")))) {
       const cfd = nth(1n, msg);
       const cpid = spawn(
         (() => {
-          return httpsConnActor(cfd, certDer, privSeed, handler, cfg, reaperSelf);
+          return httpsConnActor(cfd, tcfg, handler, cfg, reaperSelf);
         }),
         null
       );
       monitor(cpid);
-      return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
+      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, mapPut(active, cpid, cfd));
     } else if ((pairp(msg) && al_eq(head(msg), sym("closed")))) {
       const cpid = nth(1n, msg);
       const nextActive = (active.has(cpid) ? mapDel(active, cpid) : active);
-      return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, nextActive);
+      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive);
     } else if ((pairp(msg) && al_eq(head(msg), sym("down")))) {
       const cpid = nth(1n, msg);
       const reason = nth(2n, msg);
@@ -3933,21 +3937,21 @@ export namespace acr_http {
         if ((!(al_eq(reason, sym("normal"))))) {
           net.acrTcpClose(active.get(cpid));
         }
-        return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, mapDel(active, cpid));
+        return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, mapDel(active, cpid));
       } else {
-        return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active);
+        return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active);
       }
     } else if ((pairp(msg) && al_eq(head(msg), sym("drain")))) {
       const nextActive = reaperDrain(active, nth(1n, msg), null, (sysTimeNs() + 3000000000n), null);
       send(nth(2n, msg), [sym("reaper-drained"), reaperSelf]);
-      return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, nextActive);
+      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, nextActive);
     } else if ((pairp(msg) && al_eq(head(msg), sym("stop")))) {
       reaperKillAll(active, mapKeys(active));
       httpsReaperAwaitDowns(active, (sysTimeNs() + 2000000000n));
       send(nth(1n, msg), [sym("reaper-stopped"), reaperSelf]);
       return sym("stopped");
     } else {
-      return httpsReaperLoop(certDer, privSeed, handler, cfg, reaperSelf, active);
+      return httpsReaperLoop(tcfg, handler, cfg, reaperSelf, active);
     }
   }
 
@@ -3991,9 +3995,10 @@ export namespace acr_http {
         [sym(":handshake-timeout-ms"), optI64(opts, sym(":handshake-timeout-ms"), rdTmo)]
       ]);
       const pollMs = optI64(opts, sym(":accept-poll-ms"), 200n);
+      const tcfg = tls.acrTlsServerCfgOpts(certDer, privSeed, new Map());
       const reaper = spawn(
         (() => {
-          return httpsReaperLoop(certDer, privSeed, handler, cfg, self(), new Map());
+          return httpsReaperLoop(tcfg, handler, cfg, self(), new Map());
         }),
         null
       );

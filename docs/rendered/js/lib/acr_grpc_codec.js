@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 58 fns, 1 structs | 0 effectful]
+// [Alien pure view (js) | 65 fns, 1 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
 
@@ -913,5 +913,110 @@ function acr_grpc_codec__chunksLen(xs, acc) {
   } else {
     return acr_grpc_codec__chunksLen(tail(xs), al_wrap((acc + al_len(head(xs)))));
   }
+}
+
+/** Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame. */
+/** @param {bigint} sid @param {string} block @param {bigint} off @param {bigint} maxFrame @param {boolean} es @param {boolean} first @param {readonly string[]} acc @returns {string} */
+function acr_grpc_codec__headerFrames(sid, block, off, maxFrame, es, first, acc) {
+  const n = al_len(block);
+  const take = acr_grpc_codec__imin(al_wrap((n - off)), maxFrame);
+  const last = al_bool((al_wrap((off + take)) >= n));
+  const flags = (((al_truthy(first) && al_truthy(es)) ? 1n : 0n) | (al_truthy(last) ? 4n : 0n));
+  const frame = h2.acrH2EncodeFrame(
+    (al_truthy(first) ? 1n : 9n),
+    flags,
+    sid,
+    al_sub(block, off, al_wrap((off + take)))
+  );
+  const acc1 = cons(frame, acc);
+  if (al_truthy(last)) {
+    return bytesConcat(reverse(acc1));
+  } else {
+    return acr_grpc_codec__headerFrames(sid, block, al_wrap((off + take)), maxFrame, es, null, acc1);
+  }
+}
+
+/**
+ * Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and validated custom
+ * metadata (the same rules as client metadata).
+ */
+/** @param {bigint} status @param {string} message @param {ReadonlyMap<string, string>} md @returns {readonly [string, string][]} */
+function acr_grpc_codec__statusPairs(status, message, md) {
+  const base = (
+    (al_len(message) === 0n)
+      ? [cons("grpc-status", al_str(status))]
+      : [cons("grpc-status", al_str(status)), cons("grpc-message", acr_grpc_codec__grpcPctEncode(message))]
+  );
+  return append(base, acr_grpc_codec__mdToWire(md, mapKeys(md), null));
+}
+
+/** Initial response header pairs for a gRPC response. */
+/** @returns {readonly [string, string][]} */
+function acr_grpc_codec__respPairs() {
+  return [
+    cons(":status", "200"),
+    cons("content-type", "application/grpc"),
+    cons("grpc-accept-encoding", "identity")
+  ];
+}
+
+/**
+ * Request headers for a call: gRPC content-type, te: trailers, optional grpc-timeout, user agent,
+ * and validated custom metadata.
+ */
+/** @param {ReadonlyMap<string, string>} md @param {bigint} timeoutMs @returns {ReadonlyMap<string, string>} */
+function acr_grpc_codec__callHeaders(md, timeoutMs) {
+  const base = new Map([
+    ["content-type", "application/grpc"],
+    ["te", "trailers"],
+    ["user-agent", "alien-grpc/1.0"]
+  ]);
+  const b1 = (
+    (timeoutMs > 0n)
+      ? mapPut(base, "grpc-timeout", acr_grpc_codec__grpcFormatTimeout(timeoutMs))
+      : base
+  );
+  return acr_grpc_codec__pairsToMap(acr_grpc_codec__mdToWire(md, mapKeys(md), null), b1);
+}
+
+/** Parse a grpc-status value: a decimal code, or -1 when malformed. */
+/** @param {string} s @returns {bigint} */
+function acr_grpc_codec__parseStatus(s) {
+  if (((al_len(s) === 0n) || (al_len(s) > 2n))) {
+    return -1n;
+  } else {
+    const v = acr_grpc_codec__parseDigits(s, 0n, al_len(s), 0n);
+    if ((v > 16n)) {
+      return -1n;
+    } else {
+      return v;
+    }
+  }
+}
+
+/** Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_grpc_codec__pathOkLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return (al_bool((c >= 33n)) && al_bool((c <= 126n)));
+  })())) {
+    return acr_grpc_codec__pathOkLoop(s, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes. */
+/** @param {string} path @returns {boolean} */
+function acr_grpc_codec__grpcPathOk(path) {
+  return (
+    (al_len(path) > 0n)
+      ? ((al_at(path, 0n) === 47n) ? acr_grpc_codec__pathOkLoop(path, 0n, al_len(path)) : null)
+      : null
+  );
 }
 

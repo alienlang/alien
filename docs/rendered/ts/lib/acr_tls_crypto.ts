@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 107 fns, 2 structs | 2 effectful]
+// [Alien pure view (ts) | 112 fns, 2 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -215,59 +215,115 @@ export namespace acr_tls_crypto {
     return zeroBytesRun(n);
   }
 
-  /** Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p. */
-  export type Field = bigint[] /* len=15 */;
+  /**
+   * Ten limbs in radix 2^25.5 (26 bits for even limbs, 25 for odd) span exactly 255 bits; 2^255 folds to 19
+   * modulo p. Limbs are kept nonnegative.
+   */
+  export type Field = bigint[] /* len=10 */;
 
   /** Build the public field constants smaller than one limb. */
   export function fpSmall(x: bigint): Field {
-    return mapPut(new Array(al_idx(15n)).fill(0n), 0n, x);
+    return mapPut(new Array(al_idx(10n)).fill(0n), 0n, x);
   }
 
-  /** Load successive 17-bit little-endian digits, ignoring bit 255. */
-  export function fpLoad(s: string, i: bigint, v: bigint[] /* len=15 */): Field {
-    if ((i === 15n)) {
+  /** Bit width of limb i. */
+  // local
+  function fpWidth(i: bigint): bigint {
+    if (((i & 1n) === 0n)) {
+      return 26n;
+    } else {
+      return 25n;
+    }
+  }
+
+  /** Load little-endian bytes into limbs i.. through a bit accumulator (always under 34 bits), ignoring bit 255. */
+  // local
+  function fpLoadBits(s: string, b: bigint, acc: bigint, nbits: bigint, i: bigint, v: bigint[] /* len=10 */): Field {
+    if ((i === 10n)) {
+      return v;
+    } else if ((nbits >= fpWidth(i))) {
+      const v_2: bigint[] /* len=10 */ = mapPut(v, i, (acc & al_wrap((al_wrap((1n << (fpWidth(i) & 63n))) - 1n))));
+      return fpLoadBits(s, b, (acc >> (fpWidth(i) & 63n)), al_wrap((nbits - fpWidth(i))), al_wrap((i + 1n)), v_2);
+    } else {
+      return fpLoadBits(s, al_wrap((b + 1n)), (acc | al_wrap((al_at(s, b) << (nbits & 63n)))), al_wrap((nbits + 8n)), i, v);
+    }
+  }
+
+  /** Load a 32-byte little-endian field element, ignoring bit 255. */
+  export function fpLoad(s: string): Field {
+    return fpLoadBits(s, 0n, 0n, 0n, 0n, new Array(al_idx(10n)).fill(0n));
+  }
+
+  /** Copy limbs i.. of a into the unique vector v. */
+  // local
+  function fpCopy(a: Field, v: bigint[] /* len=10 */, i: bigint): bigint[] /* len=10 */ {
+    if ((i === 10n)) {
       return v;
     } else {
-      const bit = al_wrap((i * 17n));
-      const off = (bit >> 3n);
-      const x = (al_at(s, off) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 8n)) | al_wrap((al_at(s, al_wrap((off + 2n))) << 16n))));
-      const v_2: bigint[] /* len=15 */ = mapPut(v, i, ((x >> ((bit & 7n) & 63n)) & 131071n));
-      return fpLoad(s, al_wrap((i + 1n)), v_2);
+      const v_2: bigint[] /* len=10 */ = mapPut(v, i, al_vec_ref(a, i));
+      return fpCopy(a, v_2, al_wrap((i + 1n)));
     }
   }
 
-  /** Evaluate whether every limb above limb zero is all ones, without early exits. */
+  /**
+   * One carry pass from limb i with incoming carry c, masking each limb to its width; the carry out of limb 9 is
+   * added back to limb 0 times fold (19, or 0 to drop bit 255).
+   */
   // local
-  function fpHighDifference(v: Field, i: bigint, d: bigint): bigint {
-    if ((i === 15n)) {
-      return d;
+  function fpNormPass(v: bigint[] /* len=10 */, i: bigint, c: bigint, fold: bigint): bigint[] /* len=10 */ {
+    if ((i === 10n)) {
+      const x = al_wrap((al_vec_ref(v, 0n) + al_wrap((c * fold))));
+      const v_2: bigint[] /* len=10 */ = mapPut(v, 0n, x);
+      return v_2;
     } else {
-      return fpHighDifference(v, al_wrap((i + 1n)), (d | (al_vec_ref(v, i) ^ 131071n)));
+      const x = al_wrap((al_vec_ref(v, i) + c));
+      const v_2: bigint[] /* len=10 */ = mapPut(v, i, (x & al_wrap((al_wrap((1n << (fpWidth(i) & 63n))) - 1n))));
+      return fpNormPass(v_2, al_wrap((i + 1n)), (x >> (fpWidth(i) & 63n)), fold);
     }
   }
 
-  /** Serialize the field value one byte at a time; the subtraction mask selects v or v-p. */
+  /**
+   * Two carry passes bring a reduced element (every limb within its width except limb 1, below 2^25 + 2^13) into
+   * [0, 2^255) with every limb within its width.
+   */
   // local
-  function fpStore(v: Field, low: bigint, highMask: bigint, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
+  function fpNormalize(a: Field): Field {
+    const v: bigint[] /* len=10 */ = fpNormPass(fpCopy(a, new Array(al_idx(10n)).fill(0n), 0n), 0n, 0n, 19n);
+    return fpNormPass(v, 0n, 0n, 19n);
+  }
+
+  /** Carry out of limb 9 when 19 is added to normalized limbs: 1 exactly when the value is at least p. */
+  // local
+  function fpGeP(v: Field, i: bigint, c: bigint): bigint {
+    if ((i === 10n)) {
+      return c;
     } else {
-      const bit = al_wrap((i * 8n));
-      const j = al_wrap(al_div(bit, 17n));
-      const shift = al_mod(bit, 17n);
-      const a = ((j === 0n) ? low : (highMask & al_vec_ref(v, j)));
-      const b = ((j === 14n) ? 0n : (highMask & al_vec_ref(v, al_wrap((j + 1n)))));
-      const x = (a | al_wrap((b << 17n)));
-      return fpStore(v, low, highMask, al_wrap((i - 1n)), cons(bytesByte((x >> (shift & 63n))), acc));
+      return fpGeP(v, al_wrap((i + 1n)), (al_wrap((al_vec_ref(v, i) + c)) >> (fpWidth(i) & 63n)));
     }
   }
 
-  /** Canonicalize [0, 2^255) by subtracting p precisely when all high limbs are full and low >= p mod 2^17. */
-  export function fpToBytes(v: Field): string {
-    const lo = al_vec_ref(v, 0n);
-    const subMask = ((al_wrap((fpHighDifference(v, 1n, 0n) - 1n)) >> 17n) & al_wrap((-(al_wrap((lo + 19n)) >> 17n))));
-    const low = al_wrap((lo - (subMask & 131053n)));
-    return fpStore(v, low, (subMask ^ -1n), 31n, null);
+  /** Pack normalized limbs i.. into little-endian bytes through a bit accumulator (always under 34 bits). */
+  // local
+  function fpPack(v: Field, i: bigint, acc: bigint, nbits: bigint, out: readonly string[]): string {
+    if ((nbits >= 8n)) {
+      return fpPack(v, i, (acc >> 8n), al_wrap((nbits - 8n)), cons(bytesByte((acc & 255n)), out));
+    } else if ((i === 10n)) {
+      return bytesConcat(reverse(cons(bytesByte(acc), out)));
+    } else {
+      return fpPack(v, al_wrap((i + 1n)), (acc | al_wrap((al_vec_ref(v, i) << (nbits & 63n)))), al_wrap((nbits + fpWidth(i))), out);
+    }
+  }
+
+  /**
+   * Canonical 32-byte encoding without data-dependent branches: after normalizing into [0, 2^255), p is subtracted
+   * (add 19, drop bit 255) exactly when the value is at least p.
+   */
+  export function fpToBytes(a: Field): string {
+    const n = fpNormalize(a);
+    const x0 = al_wrap((al_vec_ref(n, 0n) + al_wrap((19n * fpGeP(n, 0n, 19n)))));
+    const v: bigint[] /* len=10 */ = fpCopy(n, new Array(al_idx(10n)).fill(0n), 0n);
+    const v_2: bigint[] /* len=10 */ = mapPut(v, 0n, x0);
+    return fpPack(fpNormPass(v_2, 0n, 0n, 0n), 0n, 0n, 0n, null);
   }
 
   /** Public curve-point validation compares canonical field encodings. */
@@ -751,105 +807,80 @@ export namespace acr_tls_crypto {
   /** Twice the Edwards constant, used in the extended-coordinate addition formula. */
   export function edD2(): Field {
     return [...[
-      61785n,
-      4953n,
-      108261n,
-      56698n,
-      15125n,
-      54292n,
-      98386n,
-      24577n,
-      62417n,
-      31095n,
-      25504n,
-      105699n,
-      93695n,
-      52962n,
-      36891n
+      45281625n,
+      27714825n,
+      36363642n,
+      13898781n,
+      229458n,
+      15978800n,
+      54557047n,
+      27058993n,
+      29715967n,
+      9444199n
     ]];
   }
 
   /** Ed25519 curve constant d = -121665 / 121666 mod p. */
   export function edD(): Field {
     return [...[
-      96419n,
-      68012n,
-      54130n,
-      93885n,
-      7562n,
-      27146n,
+      56195235n,
+      13857412n,
+      51736253n,
+      6949390n,
       114729n,
-      77824n,
-      96744n,
-      15547n,
-      78288n,
-      118385n,
-      46847n,
-      92017n,
-      83981n
+      24766616n,
+      60832955n,
+      30306712n,
+      48412415n,
+      21499315n
     ]];
   }
 
   /** Ed25519 base point y coordinate (4/5 mod p). */
   export function edBy(): Field {
     return [...[
-      26200n,
-      78643n,
-      104857n,
-      52428n,
-      26214n,
-      78643n,
-      104857n,
-      52428n,
-      26214n,
-      78643n,
-      104857n,
-      52428n,
-      26214n,
-      78643n,
-      104857n
+      40265304n,
+      26843545n,
+      13421772n,
+      20132659n,
+      26843545n,
+      6710886n,
+      53687091n,
+      13421772n,
+      40265318n,
+      26843545n
     ]];
   }
 
   /** RFC 8032 square root of -1, used when the first root candidate has the opposite square. */
   export function edSqrtMinusOne(): Field {
     return [...[
-      41136n,
-      107783n,
-      100041n,
-      71837n,
-      65095n,
-      13673n,
-      68704n,
-      85598n,
-      130007n,
-      19614n,
-      54080n,
-      123237n,
-      64541n,
-      74754n,
-      44556n
+      34513072n,
+      25610706n,
+      9377949n,
+      3500415n,
+      12389472n,
+      33281959n,
+      41962654n,
+      31548777n,
+      326685n,
+      11406482n
     ]];
   }
 
   /** Ed25519 base point x coordinate. */
   export function edBx(): Field {
     return [...[
-      120090n,
-      18322n,
-      101208n,
-      22826n,
-      23163n,
-      66729n,
-      45853n,
-      47314n,
-      120540n,
-      71934n,
-      10552n,
-      32728n,
-      55013n,
-      112286n,
-      34212n
+      52811034n,
+      25909283n,
+      16144682n,
+      17082669n,
+      27570973n,
+      30858332n,
+      40966398n,
+      8378388n,
+      20764389n,
+      8758491n
     ]];
   }
 
@@ -858,12 +889,12 @@ export namespace acr_tls_crypto {
     return [fpSmall(0n), fpSmall(1n), fpSmall(1n), fpSmall(0n)];
   }
 
-  /** Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table. */
-  export function edTableStore(tbl: bigint[] /* len=960 */, pt: readonly Field[], base: bigint, i: bigint): bigint[] /* len=960 */ {
-    if ((i === 60n)) {
+  /** Copy the four 10-limb coordinates of one point into its 40-limb slot of a flat table. */
+  export function edTableStore(tbl: bigint[] /* len=640 */, pt: readonly Field[], base: bigint, i: bigint): bigint[] /* len=640 */ {
+    if ((i === 40n)) {
       return tbl;
     } else {
-      const tbl_2: bigint[] /* len=960 */ = mapPut(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 15n)), pt), al_mod(i, 15n)));
+      const tbl_2: bigint[] /* len=640 */ = mapPut(tbl, al_wrap((base + i)), al_vec_ref(nth(al_wrap(al_div(i, 10n)), pt), al_mod(i, 10n)));
       return edTableStore(tbl_2, pt, base, al_wrap((i + 1n)));
     }
   }
@@ -881,39 +912,39 @@ export namespace acr_tls_crypto {
 
   /** OR one limb of every table entry under its mask; all sixteen entries are read for every digit. */
   // local
-  function edTableLimb(tbl: bigint[] /* len=960 */, masks: bigint[] /* len=16 */, off: bigint, j: bigint, acc: bigint): bigint {
+  function edTableLimb(tbl: bigint[] /* len=640 */, masks: bigint[] /* len=16 */, off: bigint, j: bigint, acc: bigint): bigint {
     if ((j === 16n)) {
       return acc;
     } else {
-      return edTableLimb(tbl, masks, al_wrap((off + 60n)), al_wrap((j + 1n)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))));
+      return edTableLimb(tbl, masks, al_wrap((off + 40n)), al_wrap((j + 1n)), (acc | (al_vec_ref(masks, j) & al_vec_ref(tbl, off))));
     }
   }
 
   /** Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index. */
   // local
-  function edTableCoord(tbl: bigint[] /* len=960 */, masks: bigint[] /* len=16 */ | null, digit: bigint, c: bigint, v: bigint[] /* len=15 */, i: bigint): Field {
-    if ((i === 15n)) {
+  function edTableCoord(tbl: bigint[] /* len=640 */, masks: bigint[] /* len=16 */ | null, digit: bigint, c: bigint, v: bigint[] /* len=10 */, i: bigint): Field {
+    if ((i === 10n)) {
       return v;
     } else {
-      const off = al_wrap((al_wrap((c * 15n)) + i));
+      const off = al_wrap((al_wrap((c * 10n)) + i));
       const x = (
         (masks === null)
-          ? al_vec_ref(tbl, al_wrap((al_wrap((digit * 60n)) + off)))
+          ? al_vec_ref(tbl, al_wrap((al_wrap((digit * 40n)) + off)))
           : edTableLimb(tbl, masks, off, 0n, 0n)
       );
-      const v_2: bigint[] /* len=15 */ = mapPut(v, i, x);
+      const v_2: bigint[] /* len=10 */ = mapPut(v, i, x);
       return edTableCoord(tbl, masks, digit, c, v_2, al_wrap((i + 1n)));
     }
   }
 
   /** Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index. */
-  export function edTableEntry(tbl: bigint[] /* len=960 */, digit: bigint, secret: boolean): readonly Field[] {
+  export function edTableEntry(tbl: bigint[] /* len=640 */, digit: bigint, secret: boolean): readonly Field[] {
     const masks = (al_truthy(secret) ? edDigitMasks(digit, new Array(al_idx(16n)).fill(0n), 0n) : null);
     return [
-      edTableCoord(tbl, masks, digit, 0n, new Array(al_idx(15n)).fill(0n), 0n),
-      edTableCoord(tbl, masks, digit, 1n, new Array(al_idx(15n)).fill(0n), 0n),
-      edTableCoord(tbl, masks, digit, 2n, new Array(al_idx(15n)).fill(0n), 0n),
-      edTableCoord(tbl, masks, digit, 3n, new Array(al_idx(15n)).fill(0n), 0n)
+      edTableCoord(tbl, masks, digit, 0n, new Array(al_idx(10n)).fill(0n), 0n),
+      edTableCoord(tbl, masks, digit, 1n, new Array(al_idx(10n)).fill(0n), 0n),
+      edTableCoord(tbl, masks, digit, 2n, new Array(al_idx(10n)).fill(0n), 0n),
+      edTableCoord(tbl, masks, digit, 3n, new Array(al_idx(10n)).fill(0n), 0n)
     ];
   }
 

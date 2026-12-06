@@ -3750,8 +3750,12 @@ pub mod acr_http {
     /// keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_conn_actor<V, W>(cfd: i64, cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
-        let conn = tls::acr_tls_accept_fd(cfd, cert_der, priv_seed, cfg.get(sym(":handshake-timeout-ms")));
+    fn https_conn_actor<V, W>(cfd: i64, tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper: Pid<HttpsReaperMsg>) -> Symbol {
+        let conn = if tcfg.is_none() {
+            None
+        } else {
+            tls::acr_tls_accept_fd_opts(cfd, tcfg, cfg.get(sym(":handshake-timeout-ms")))
+        };
         if conn.is_none() {
             net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
@@ -3806,22 +3810,22 @@ pub mod acr_http {
     /// so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
     // local
     // !caps: (!io !fs-ro !actors !e)
-    fn https_reaper_loop<V, W>(cert_der: String, priv_seed: String, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
+    fn https_reaper_loop<V, W>(tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HashMap<Symbol, V>) -> HashMap<Symbol, W>, cfg: HashMap<Symbol, i64>, reaper_self: Pid<HttpsReaperMsg>, active: HashMap<Pid<HttpConnMsg>, i64>) -> Symbol {
         let msg = recv();
         if (pairp(msg) && al_eq(head(msg), sym("accept-fd"))) {
             let cfd = nth(1, msg);
             let cpid = spawn(
                 (|| {
-                    https_conn_actor(cfd, cert_der, priv_seed, handler, cfg, reaper_self)
+                    https_conn_actor(cfd, tcfg, handler, cfg, reaper_self)
                 }),
                 None
             );
             monitor(cpid);
-            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_put(active, cpid, cfd))
+            https_reaper_loop(tcfg, handler, cfg, reaper_self, map_put(active, cpid, cfd))
         } else if (pairp(msg) && al_eq(head(msg), sym("closed"))) {
             let cpid = nth(1, msg);
             let next_active = (if active.contains_key(cpid) { map_del(active, cpid) } else { active });
-            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("down"))) {
             let cpid = nth(1, msg);
             let reason = nth(2, msg);
@@ -3829,21 +3833,21 @@ pub mod acr_http {
                 if (!(al_eq(reason, sym("normal")))) {
                     net::acr_tcp_close(active.get(cpid));
                 }
-                https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, map_del(active, cpid))
+                https_reaper_loop(tcfg, handler, cfg, reaper_self, map_del(active, cpid))
             } else {
-                https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
+                https_reaper_loop(tcfg, handler, cfg, reaper_self, active)
             }
         } else if (pairp(msg) && al_eq(head(msg), sym("drain"))) {
             let next_active = reaper_drain(active, nth(1, msg), None, (sys_time_ns() + 3000000000), None);
             send(nth(2, msg), vec![sym("reaper-drained"), reaper_self]);
-            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, next_active)
+            https_reaper_loop(tcfg, handler, cfg, reaper_self, next_active)
         } else if (pairp(msg) && al_eq(head(msg), sym("stop"))) {
             reaper_kill_all(active, map_keys(active));
             https_reaper_await_downs(active, (sys_time_ns() + 2000000000));
             send(nth(1, msg), vec![sym("reaper-stopped"), reaper_self]);
             sym("stopped")
         } else {
-            https_reaper_loop(cert_der, priv_seed, handler, cfg, reaper_self, active)
+            https_reaper_loop(tcfg, handler, cfg, reaper_self, active)
         }
     }
 
@@ -3885,9 +3889,10 @@ pub mod acr_http {
                 (sym(":handshake-timeout-ms"), opt_i64(opts, sym(":handshake-timeout-ms"), rd_tmo))
             ]);
             let poll_ms = opt_i64(opts, sym(":accept-poll-ms"), 200);
+            let tcfg = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, HashMap::new());
             let reaper = spawn(
                 (|| {
-                    https_reaper_loop(cert_der, priv_seed, handler, cfg, self_(), HashMap::new())
+                    https_reaper_loop(tcfg, handler, cfg, self_(), HashMap::new())
                 }),
                 None
             );
