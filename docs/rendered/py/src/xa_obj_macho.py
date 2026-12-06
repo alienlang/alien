@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -397,32 +397,61 @@ def xa_macho_a64_term_p(w):
         )
     )
 
-# Apply ascending 4-byte instruction word patches (off . u32) to a flat .text payload.
-# local
-def xa_macho_patch_text_str(s, pos, pats, acc):
-    if (pats is None):
-        if (acc is None):
-            return s
+# Binary search loop for exact integer x in strictly ascending i64-vec v over inclusive [lo, hi].
+def xa_macho_i64v_has_loop(v, x, lo, hi):
+    if (lo > hi):
+        return None
+    else:
+        mid = (al_wrap((lo + hi)) >> 1)
+        mv = al_vec_ref(v, mid)
+        if al_num_eq(mv, x):
+            return True
+        elif (mv < x):
+            return xa_macho_i64v_has_loop(v, x, al_wrap((mid + 1)), hi)
         else:
-            return bytes_concat(reverse(cons(al_sub(s, pos, al_len(s)), acc)))
-    else:
-        p = head(pats)
-        off = head(p)
-        return xa_macho_patch_text_str(s, al_wrap((off + 4)), tail(pats), cons(bytes_u32(tail(p)), cons(al_sub(s, pos, off), acc)))
+            return xa_macho_i64v_has_loop(v, x, lo, al_wrap((mid - 1)))
 
-# Build an off -> t lookup map for all explicit .text relocation offsets.
-def xa_macho_treloc_pos_set(trelocs, m):
+# Return true if strictly ascending i64-vec v contains integer x.
+def xa_macho_i64v_has_p(v, x):
+    n = al_len(v)
+    if (n <= 0):
+        return None
+    else:
+        return xa_macho_i64v_has_loop(v, x, 0, al_wrap((n - 1)))
+
+# Binary search loop for the largest element <= x in strictly ascending i64-vec v, or best if none.
+def xa_macho_i64v_floor_loop(v, x, lo, hi, best):
+    if (lo > hi):
+        return best
+    else:
+        mid = (al_wrap((lo + hi)) >> 1)
+        mv = al_vec_ref(v, mid)
+        if (mv <= x):
+            return xa_macho_i64v_floor_loop(v, x, al_wrap((mid + 1)), hi, mv)
+        else:
+            return xa_macho_i64v_floor_loop(v, x, lo, al_wrap((mid - 1)), best)
+
+# Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
+def xa_macho_i64v_floor(v, x):
+    n = al_len(v)
+    if (n <= 0):
+        return -1
+    else:
+        return xa_macho_i64v_floor_loop(v, x, 0, al_wrap((n - 1)), -1)
+
+# Collect all explicit .text relocation byte offsets into a list.
+def xa_macho_collect_trel_offs(trelocs, acc):
     if (trelocs is None):
-        return m
+        return acc
     else:
-        return xa_macho_treloc_pos_set(tail(trelocs), map_put(m, xa_obj_tr_off(head(trelocs)), True))
+        return xa_macho_collect_trel_offs(tail(trelocs), cons(xa_obj_tr_off(head(trelocs)), acc))
 
-# Build an x -> t membership map from a list of integers.
-def xa_macho_make_int_set(xs, m):
-    if (xs is None):
-        return m
+# Advance sorted ascending integer list xs past any elements strictly less than pos.
+def xa_macho_adv_ints(xs, pos):
+    if (pairp(xs) and (head(xs) < pos)):
+        return xa_macho_adv_ints(tail(xs), pos)
     else:
-        return xa_macho_make_int_set(tail(xs), map_put(m, head(xs), True))
+        return xs
 
 # Collect offsets in [0, text-sz) for all text-section symbols in defs.
 def xa_macho_collect_text_cands(defs, text_sz, acc):
@@ -442,32 +471,50 @@ def xa_macho_add_span(pos, tgt, cur_start, cur_next, spans):
     lo = (pos if (pos < tgt) else tgt)
     hi = (pos if (pos > tgt) else tgt)
     if ((lo < hi) and ((lo < cur_start) or (hi >= cur_next))):
-        return cons(cons(lo, hi), spans)
+        if (pairp(spans) and (head(head(spans)) <= lo) and (hi <= tail(head(spans)))):
+            return spans
+        else:
+            return cons(cons(lo, hi), spans)
     else:
         return spans
 
-# Decode an AArch64 PC-relative instruction at pos and classify it as B/BL (pair of tgt . is-bl) or non-B26 tgt.
-def xa_macho_decode_pcrel(w, pos):
+# Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
+def xa_macho_scan_word_span(w, pos, end, cur_start, cur_next, cands_vec, spans):
     op6 = (w & 4227858432)
     if (al_num_eq(op6, 335544320) or al_num_eq(op6, 2483027968)):
         tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))))
-        return cons(sym("b26"), cons(tgt, al_bool(al_num_eq(op6, 2483027968))))
+        if ((tgt >= 0) and (tgt < end) and (not al_truthy(xa_macho_i64v_has_p(cands_vec, tgt)))):
+            return xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        else:
+            return spans
     elif (al_num_eq((w & 4278190080), 1409286144) or
         al_num_eq((w & 2113929216), 872415232) or
         al_num_eq((w & 989855744), 402653184)):
-        return cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4)))))
+        tgt = al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 524287), 262144, 524288) * 4))))
+        if ((tgt >= 0) and (tgt < end)):
+            return xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        else:
+            return spans
     elif al_num_eq((w & 2113929216), 905969664):
-        return cons(sym("fix"), al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 16383), 8192, 16384) * 4)))))
+        tgt = al_wrap((pos + al_wrap((xa_macho_sext(((w >> 5) & 16383), 8192, 16384) * 4))))
+        if ((tgt >= 0) and (tgt < end)):
+            return xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        else:
+            return spans
     elif al_num_eq((w & 2667577344), 268435456):
         imm21 = (al_wrap((((w >> 5) & 524287) << 2)) | ((w >> 29) & 3))
-        return cons(sym("fix"), al_wrap((pos + xa_macho_sext(imm21, 1048576, 2097152))))
+        tgt = al_wrap((pos + xa_macho_sext(imm21, 1048576, 2097152)))
+        if ((tgt >= 0) and (tgt < end)):
+            return xa_macho_add_span(pos, tgt, cur_start, cur_next, spans)
+        else:
+            return spans
     else:
-        return None
+        return spans
 
-# Scan __TEXT,__text once to collect fall-through/non-relocatable spans and B/BL candidates to known symbols.
-def xa_macho_scan_text(s, pos, end, rem_cands, cur_start, cur_next, trel_set, cand_set, prev_w, spans, b26s):
+# Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
+def xa_macho_scan_spans(s, pos, end, rem_cands, cur_start, cur_next, rem_trels, cands_vec, prev_w, spans):
     if (al_wrap((pos + 4)) > end):
-        return cons(spans, reverse(b26s))
+        return spans
     else:
         hit_cand = (pairp(rem_cands) and al_bool(al_num_eq(pos, head(rem_cands))))
         spans0 = (
@@ -478,29 +525,16 @@ def xa_macho_scan_text(s, pos, end, rem_cands, cur_start, cur_next, trel_set, ca
         cur_start1 = (head(rem_cands) if al_truthy(hit_cand) else cur_start)
         rem1 = (tail(rem_cands) if al_truthy(hit_cand) else rem_cands)
         cur_next1 = ((head(rem1) if pairp(rem1) else end) if al_truthy(hit_cand) else cur_next)
+        rem_tr1 = xa_macho_adv_ints(rem_trels, pos)
+        has_trel = (pairp(rem_tr1) and al_bool(al_num_eq(head(rem_tr1), pos)))
+        rem_tr2 = (tail(rem_tr1) if al_truthy(has_trel) else rem_tr1)
         w = xa_macho_u32_at(s, pos)
-        if (pos in trel_set):
-            return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-        else:
-            dec = xa_macho_decode_pcrel(w, pos)
-            if (dec is None):
-                return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-            elif al_eq(head(dec), sym("b26")):
-                info = tail(dec)
-                tgt = head(info)
-                is_bl = tail(info)
-                if ((tgt < 0) or (tgt >= end)):
-                    return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
-                elif (tgt in cand_set):
-                    return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, cons([pos, tgt, is_bl], b26s))
-                else:
-                    return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, xa_macho_add_span(pos, tgt, cur_start1, cur_next1, spans0), b26s)
-            else:
-                tgt = tail(dec)
-                if ((tgt >= 0) and (tgt < end)):
-                    return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, xa_macho_add_span(pos, tgt, cur_start1, cur_next1, spans0), b26s)
-                else:
-                    return xa_macho_scan_text(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, trel_set, cand_set, w, spans0, b26s)
+        spans1 = (
+            spans0
+            if al_truthy(has_trel)
+            else xa_macho_scan_word_span(w, pos, end, cur_start1, cur_next1, cands_vec, spans0)
+        )
+        return xa_macho_scan_spans(s, al_wrap((pos + 4)), end, rem1, cur_start1, cur_next1, rem_tr2, cands_vec, w, spans1)
 
 # Advance sorted spans whose lo < c and return (remaining-spans . updated-max-hi).
 def xa_macho_adv_spans(spans, c, max_hi):
@@ -510,45 +544,98 @@ def xa_macho_adv_spans(spans, c, max_hi):
     else:
         return cons(spans, max_hi)
 
-# Sweep sorted candidate offsets against sorted merge spans to produce (roots root-set cand-to-root).
-def xa_macho_sweep_roots(cands, spans, max_hi, cur_root, roots_acc, root_set, c2r):
+# Sweep sorted candidate offsets against sorted merge spans to produce ascending atom root offsets.
+def xa_macho_sweep_roots(cands, spans, max_hi, roots_acc):
     if (cands is None):
-        return [reverse(roots_acc), root_set, c2r]
+        return reverse(roots_acc)
     else:
         c = head(cands)
         adv = xa_macho_adv_spans(spans, c, max_hi)
         sp1 = head(adv)
         mh1 = tail(adv)
         if (al_num_eq(c, 0) or (c > mh1)):
-            return xa_macho_sweep_roots(tail(cands), sp1, mh1, c, cons(c, roots_acc), map_put(root_set, c, True), map_put(c2r, c, c))
+            return xa_macho_sweep_roots(tail(cands), sp1, mh1, cons(c, roots_acc))
         else:
-            return xa_macho_sweep_roots(tail(cands), sp1, mh1, cur_root, roots_acc, root_set, map_put(c2r, c, cur_root))
+            return xa_macho_sweep_roots(tail(cands), sp1, mh1, roots_acc)
 
-# Advance ascending atom roots so (car roots) is the owning root for pos.
-def xa_macho_adv_roots(roots, pos):
-    if (pairp(roots) and pairp(tail(roots)) and (head(tail(roots)) <= pos)):
-        return xa_macho_adv_roots(tail(roots), pos)
+# Decrement root index idx in strictly ascending roots-vec so roots-vec[idx] is the owning root for pos.
+def xa_macho_dec_root_idx(roots_vec, idx, pos):
+    if ((idx > 0) and (al_vec_ref(roots_vec, idx) > pos)):
+        return xa_macho_dec_root_idx(roots_vec, al_wrap((idx - 1)), pos)
     else:
-        return roots
+        return idx
 
-# Convert cross-atom B/BL candidates into (ascending-text-patches . extra-BRANCH26-relocs).
-def xa_macho_resolve_b26(b26s, roots, c2r, off_sym, patches_acc, rels_acc):
-    if (b26s is None):
-        return cons(reverse(patches_acc), reverse(rels_acc))
+# Emit all descending relocations in rem-tr with r_address >= pos into bounded 512-entry string blocks.
+def xa_macho_drain_trels_ge(rem_tr, pos, has_eq, n_trel, rblk, rnblk, rdone):
+    if ((rem_tr is None) or (head(head(rem_tr)) < pos)):
+        return [rem_tr, has_eq, n_trel, rblk, rnblk, rdone]
+    elif (rnblk >= 512):
+        return xa_macho_drain_trels_ge(rem_tr, pos, has_eq, n_trel, None, 0, xa_macho_close_blk(rblk, rdone))
     else:
-        e = head(b26s)
-        pos = nth(0, e)
-        tgt = nth(1, e)
-        is_bl = nth(2, e)
-        r1 = xa_macho_adv_roots(roots, pos)
-        src_root = head(r1)
-        dst_root = c2r.get(tgt)
-        if ((dst_root is None) or al_num_eq(src_root, dst_root)):
-            return xa_macho_resolve_b26(tail(b26s), r1, c2r, off_sym, patches_acc, rels_acc)
+        r = head(rem_tr)
+        ra = head(r)
+        rblk1 = cons(bytes_u32((tail(r) & 4294967295)), cons(bytes_u32((ra & 4294967295)), rblk))
+        return xa_macho_drain_trels_ge(tail(rem_tr), pos, (has_eq if al_truthy(has_eq) else al_bool(al_num_eq(ra, pos))), al_wrap((n_trel + 1)), rblk1, al_wrap((rnblk + 1)), rdone)
+
+# Flush an ascending-order text patch block onto the ascending-order done list when non-empty.
+# local
+def xa_macho_close_tblk(tblk, tdone):
+    if (tblk is None):
+        return tdone
+    else:
+        return cons(bytes_concat(tblk), tdone)
+
+# Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
+# BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
+def xa_macho_stream_b26_back(s, pos, end, rem_tr, roots_vec, ridx, cands_vec, off_sym, next_end, tblk, tnblk, tdone, n_trel, rblk, rnblk, rdone):
+    if (pos < 0):
+        dr = xa_macho_drain_trels_ge(rem_tr, -1, None, n_trel, rblk, rnblk, rdone)
+        nt1 = nth(2, dr)
+        trel_str = xa_macho_join_done(xa_macho_close_blk(nth(3, dr), nth(5, dr)))
+        text_str2 = (
+            s
+            if al_num_eq(next_end, end)
+            else bytes_concat(xa_macho_close_tblk(cons(al_sub(s, 0, next_end), tblk), tdone))
+        )
+        return [text_str2, nt1, trel_str]
+    else:
+        dr = xa_macho_drain_trels_ge(rem_tr, pos, None, n_trel, rblk, rnblk, rdone)
+        rem_tr1 = nth(0, dr)
+        has_trel = nth(1, dr)
+        nt1 = nth(2, dr)
+        rblk1 = nth(3, dr)
+        rnblk1 = nth(4, dr)
+        rdone1 = nth(5, dr)
+        ridx1 = xa_macho_dec_root_idx(roots_vec, ridx, pos)
+        if al_truthy(has_trel):
+            return xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
         else:
-            sidx = off_sym.get(tgt)
-            w0 = (2483027968 if al_truthy(is_bl) else 335544320)
-            return xa_macho_resolve_b26(tail(b26s), r1, c2r, off_sym, cons(cons(pos, w0), patches_acc), cons(cons(pos, xa_macho_reloc_word1(sidx, 1, 2, 1, 2)), rels_acc))
+            w = xa_macho_u32_at(s, pos)
+            op6 = (w & 4227858432)
+            if (al_num_eq(op6, 335544320) or al_num_eq(op6, 2483027968)):
+                tgt = al_wrap((pos + al_wrap((xa_macho_sext((w & 67108863), 33554432, 67108864) * 4))))
+                if ((tgt >= 0) and (tgt < end) and al_truthy(xa_macho_i64v_has_p(cands_vec, tgt))):
+                    src_root = al_vec_ref(roots_vec, ridx1)
+                    dst_root = xa_macho_i64v_floor(roots_vec, tgt)
+                    if ((dst_root < 0) or al_num_eq(src_root, dst_root)):
+                        return xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+                    else:
+                        sidx = off_sym.get(tgt)
+                        w0 = (2483027968 if al_num_eq(op6, 2483027968) else 335544320)
+                        w1 = xa_macho_reloc_word1(sidx, 1, 2, 1, 2)
+                        tdone1 = (xa_macho_close_tblk(tblk, tdone) if (tnblk >= 1024) else tdone)
+                        tblk0 = (None if (tnblk >= 1024) else tblk)
+                        tnblk0 = (0 if (tnblk >= 1024) else tnblk)
+                        tblk1 = cons(bytes_u32(w0), cons(al_sub(s, al_wrap((pos + 4)), next_end), tblk0))
+                        rdone2 = (xa_macho_close_blk(rblk1, rdone1) if (rnblk1 >= 512) else rdone1)
+                        rblk0 = (None if (rnblk1 >= 512) else rblk1)
+                        rnblk0 = (0 if (rnblk1 >= 512) else rnblk1)
+                        rblk2 = cons(bytes_u32((w1 & 4294967295)), cons(bytes_u32((pos & 4294967295)), rblk0))
+                        return xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, pos, tblk1, al_wrap((tnblk0 + 1)), tdone1, al_wrap((nt1 + 1)), rblk2, al_wrap((rnblk0 + 1)), rdone2)
+                else:
+                    return xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
+            else:
+                return xa_macho_stream_b26_back(s, al_wrap((pos - 4)), end, rem_tr1, roots_vec, ridx1, cands_vec, off_sym, next_end, tblk, tnblk, tdone, nt1, rblk1, rnblk1, rdone1)
 
 # Return true if any text-section symbol definition has a non-4-byte-aligned offset.
 def xa_macho_has_unaligned_text_p(defs):
@@ -560,26 +647,25 @@ def xa_macho_has_unaligned_text_p(defs):
     else:
         return xa_macho_has_unaligned_text_p(tail(defs))
 
-# Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots and cross-atom B/BL candidates.
+# Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
 # Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
 def xa_macho_analyze_text(text_str, text_sz, locals, globals, trelocs):
     if (text_sz <= 0):
-        return [None, {}, {}, None]
+        return cons(list(None), list(None))
     elif ((not al_num_eq((text_sz & 3), 0)) or
         al_truthy(xa_macho_has_unaligned_text_p(locals)) or
         al_truthy(xa_macho_has_unaligned_text_p(globals))):
-        return [[0], map_put({}, 0, True), {}, None]
+        return cons(list([0]), list(None))
     else:
         c0 = xa_macho_collect_text_cands(locals, text_sz, xa_macho_collect_text_cands(globals, text_sz, [0]))
         cands = xa_macho_sort_ints_asc(c0)
-        cand_set = xa_macho_make_int_set(cands, {})
-        trel_set = xa_macho_treloc_pos_set(trelocs, {})
+        cands_vec = list(cands)
+        trel_offs = xa_macho_sort_ints_asc(xa_macho_collect_trel_offs(trelocs, None))
         c_next = (head(tail(cands)) if pairp(tail(cands)) else text_sz)
-        scan = xa_macho_scan_text(text_str, 0, text_sz, tail(cands), 0, c_next, trel_set, cand_set, 0, None, None)
-        spans = xa_macho_sort_spans_asc(head(scan))
-        b26s = tail(scan)
-        sw = xa_macho_sweep_roots(cands, spans, -1, 0, None, {}, {})
-        return [nth(0, sw), nth(1, sw), nth(2, sw), b26s]
+        spans0 = xa_macho_scan_spans(text_str, 0, text_sz, tail(cands), 0, c_next, trel_offs, cands_vec, 0, None)
+        spans = xa_macho_sort_spans_asc(spans0)
+        roots = xa_macho_sweep_roots(cands, spans, -1, None)
+        return cons(list(roots), cands_vec)
 
 # Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key.
 def xa_macho_pos_key(ord, off):
@@ -599,17 +685,17 @@ def xa_macho_scan_sym_defs(defs, is_glob, gpos, has_sym, has_zero):
         return xa_macho_scan_sym_defs(tail(defs), is_glob, gpos1, hs1, hz1)
 
 # Return true if (ord, off) is an independent atom start under MH_SUBSECTIONS_VIA_SYMBOLS.
-def xa_macho_atom_root_p(ord, off, root_set, text_sz):
+def xa_macho_atom_root_p(ord, off, roots_vec, text_sz):
     if al_num_eq(ord, 1):
         if al_num_eq(text_sz, 0):
             return al_bool(al_num_eq(off, 0))
         else:
-            return al_bool((off in root_set))
+            return xa_macho_i64v_has_p(roots_vec, off)
     else:
         return al_bool(al_num_eq(off, 0))
 
 # Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-def xa_macho_add_anchors(ord, idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, prim_used, off_sym, syms_acc):
+def xa_macho_add_anchors(ord, idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, prim_used, off_sym, syms_acc):
     if (ord > 3):
         return [idx, prim_used, off_sym, syms_acc]
     else:
@@ -618,10 +704,10 @@ def xa_macho_add_anchors(ord, idx, data_addr, bss_addr, sec_szs, has_sym, has_ze
             val = xa_macho_sec_base(ord, data_addr, bss_addr)
             mname = ("l_xa_" + str(idx))
             pk = xa_macho_pos_key(ord, 0)
-            os1 = (map_put(off_sym, 0, idx) if al_num_eq(ord, 1) else off_sym)
-            return xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, has_sym, has_zero, map_put(prim_used, pk, True), os1, cons([mname, 14, ord, 0, val], syms_acc))
+            os1 = (map_put(off_sym, 0, idx) if (al_truthy(need_b26) and al_num_eq(ord, 1)) else off_sym)
+            return xa_macho_add_anchors(al_wrap((ord + 1)), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, map_put(prim_used, pk, True), os1, cons([mname, 14, ord, 0, val], syms_acc))
         else:
-            return xa_macho_add_anchors(al_wrap((ord + 1)), idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, prim_used, off_sym, syms_acc)
+            return xa_macho_add_anchors(al_wrap((ord + 1)), idx, data_addr, bss_addr, sec_szs, has_sym, has_zero, need_b26, prim_used, off_sym, syms_acc)
 
 # Return the byte size of the Mach-O section identified by ordinal (1=.text, 2=.data, 3=.bss).
 def xa_macho_sec_size(ord, sec_szs):
@@ -634,7 +720,7 @@ def xa_macho_sec_size(ord, sec_szs):
 
 # Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 # marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-def xa_macho_build_locals(locals, idx, data_addr, bss_addr, sec_szs, root_set, gpos, prim_used, off_sym, loc_map, syms_acc):
+def xa_macho_build_locals(locals, idx, data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, prim_used, off_sym, loc_map, syms_acc):
     if (locals is None):
         return [idx, loc_map, prim_used, off_sym, reverse(syms_acc)]
     else:
@@ -649,22 +735,26 @@ def xa_macho_build_locals(locals, idx, data_addr, bss_addr, sec_szs, root_set, g
         pk = xa_macho_pos_key(ord, off)
         is_prim = (
             (al_bool((not (pk in gpos))) and al_bool((not (pk in prim_used))))
-            if al_truthy(xa_macho_atom_root_p(ord, off, root_set, nth(0, sec_szs)))
+            if al_truthy(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))
             else None
         )
         ndesc = (0 if al_truthy(is_prim) else 512)
         pu1 = (map_put(prim_used, pk, True) if al_truthy(is_prim) else prim_used)
-        os1 = (map_put(off_sym, off, idx) if (al_num_eq(ord, 1) and (not (off in off_sym))) else off_sym)
+        os1 = (
+            map_put(off_sym, off, idx)
+            if (al_truthy(need_b26) and al_num_eq(ord, 1) and (not (off in off_sym)))
+            else off_sym
+        )
         if ((off < 0) or (off > sec_sz)):
             raise RuntimeError(("xa-obj-macho-emit: local symbol offset out of bounds: " + str(nm)))
         elif (nm in loc_map):
             raise RuntimeError(("xa-obj-macho-emit: duplicate local symbol: " + str(nm)))
         else:
-            return xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, root_set, gpos, pu1, os1, map_put(loc_map, nm, [idx, ord, off]), cons([mname, 14, ord, ndesc, val], syms_acc))
+            return xa_macho_build_locals(tail(locals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, pu1, os1, map_put(loc_map, nm, [idx, ord, off]), cons([mname, 14, ord, ndesc, val], syms_acc))
 
 # Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 # marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
-def xa_macho_build_globals(globals, idx, data_addr, bss_addr, sec_szs, root_set, prim_used, off_sym, glob_seen, syms_acc):
+def xa_macho_build_globals(globals, idx, data_addr, bss_addr, sec_szs, roots_vec, need_b26, prim_used, off_sym, glob_seen, syms_acc):
     if (globals is None):
         return [idx, glob_seen, off_sym, reverse(syms_acc)]
     else:
@@ -679,14 +769,14 @@ def xa_macho_build_globals(globals, idx, data_addr, bss_addr, sec_szs, root_set,
         pk = xa_macho_pos_key(ord, off)
         is_prim = (
             al_bool((not (pk in prim_used)))
-            if al_truthy(xa_macho_atom_root_p(ord, off, root_set, nth(0, sec_szs)))
+            if al_truthy(xa_macho_atom_root_p(ord, off, roots_vec, nth(0, sec_szs)))
             else None
         )
         ndesc = (0 if al_truthy(is_prim) else 512)
         pu1 = (map_put(prim_used, pk, True) if al_truthy(is_prim) else prim_used)
         os1 = (
             map_put(off_sym, off, idx)
-            if (al_num_eq(ord, 1) and (al_truthy(is_prim) or (not (off in off_sym))))
+            if (al_truthy(need_b26) and al_num_eq(ord, 1) and (al_truthy(is_prim) or (not (off in off_sym))))
             else off_sym
         )
         if ((off < 0) or (off > sec_sz)):
@@ -694,7 +784,7 @@ def xa_macho_build_globals(globals, idx, data_addr, bss_addr, sec_szs, root_set,
         elif (nm in glob_seen):
             raise RuntimeError(("xa-obj-macho-emit: duplicate global symbol: " + str(nm)))
         else:
-            return xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, root_set, pu1, os1, map_put(glob_seen, nm, idx), cons([mname, 15, ord, ndesc, val], syms_acc))
+            return xa_macho_build_globals(tail(globals), al_wrap((idx + 1)), data_addr, bss_addr, sec_szs, roots_vec, need_b26, pu1, os1, map_put(glob_seen, nm, idx), cons([mname, 15, ord, ndesc, val], syms_acc))
 
 # Build undefined external N_UNDF|N_EXT symbol entries (with leading '_') and name -> sym-idx map.
 def xa_macho_build_exts(exts, idx, glob_seen, ext_map, syms_acc):
@@ -1049,19 +1139,19 @@ def xa_obj_macho_emit(bundle):
     trelocs_in = xa_obj_b_trelocs(bundle)
     sec_szs = [text_sz, data_sz, bss_sz]
     t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in)
-    t_roots = nth(0, t_ana)
-    root_set = nth(1, t_ana)
-    c2r = nth(2, t_ana)
-    b26s = nth(3, t_ana)
+    roots_vec = head(t_ana)
+    cands_vec = tail(t_ana)
+    rlen = al_len(roots_vec)
+    need_b26 = al_bool((rlen > 1))
     si0 = xa_macho_scan_sym_defs(globals_in, True, {}, {}, {})
     si1 = xa_macho_scan_sym_defs(locals_in, None, nth(0, si0), nth(1, si0), nth(2, si0))
     gpos = nth(0, si1)
-    anc_res = xa_macho_add_anchors(1, 0, data_addr, bss_addr, sec_szs, nth(1, si1), nth(2, si1), {}, {}, None)
-    loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), data_addr, bss_addr, sec_szs, root_set, gpos, nth(1, anc_res), nth(2, anc_res), {}, nth(3, anc_res))
+    anc_res = xa_macho_add_anchors(1, 0, data_addr, bss_addr, sec_szs, nth(1, si1), nth(2, si1), need_b26, {}, {}, None)
+    loc_res = xa_macho_build_locals(locals_in, nth(0, anc_res), data_addr, bss_addr, sec_szs, roots_vec, need_b26, gpos, nth(1, anc_res), nth(2, anc_res), {}, nth(3, anc_res))
     n_loc = nth(0, loc_res)
     loc_map = nth(1, loc_res)
     loc_syms = nth(4, loc_res)
-    glob_res = xa_macho_build_globals(globals_in, n_loc, data_addr, bss_addr, sec_szs, root_set, nth(2, loc_res), nth(3, loc_res), {}, None)
+    glob_res = xa_macho_build_globals(globals_in, n_loc, data_addr, bss_addr, sec_szs, roots_vec, need_b26, nth(2, loc_res), nth(3, loc_res), {}, None)
     after_glob = nth(0, glob_res)
     glob_seen = nth(1, glob_res)
     off_sym = nth(2, glob_res)
@@ -1074,18 +1164,18 @@ def xa_obj_macho_emit(bundle):
     ext_syms = nth(2, ext_res)
     n_undef = al_wrap((nsyms - after_glob))
     all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms))
-    b26_res = xa_macho_resolve_b26(b26s, t_roots, c2r, off_sym, None, None)
-    text_str2 = xa_macho_patch_text_str(text_str, 0, head(b26_res), None)
     trel_base = xa_macho_encode_trelocs(trelocs_in, text_sz, loc_map, ext_map, None)
-    trel_enc = (
-        trel_base
-        if (tail(b26_res) is None)
-        else xa_macho_sort_relocs_desc(xa_append_fast(trel_base, tail(b26_res)))
+    trel_res = (
+        xa_macho_stream_b26_back(text_str, al_wrap((text_sz - 4)), text_sz, trel_base, roots_vec, al_wrap((rlen - 1)), cands_vec, off_sym, text_sz, None, 0, None, 0, None, 0, None)
+        if al_truthy(need_b26)
+        else [text_str, xa_list_len(trel_base), xa_macho_relocs_str_loop(trel_base, None, 0, None)]
     )
+    text_str2 = nth(0, trel_res)
+    n_trel = nth(1, trel_res)
+    trel_str = nth(2, trel_res)
     drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, None, None)
     data_pats = head(drel_res)
     drel_enc = tail(drel_res)
-    n_trel = xa_list_len(trel_enc)
     n_drel = xa_list_len(drel_enc)
     after_data = al_wrap((data_off + data_sz))
     rel_base = xa_macho_align_up(after_data, 8)
@@ -1107,7 +1197,7 @@ def xa_obj_macho_emit(bundle):
             xa_macho_zeros_str(text_pad),
             xa_macho_patch_data_str(data_str, 0, data_pats, None),
             xa_macho_zeros_str(rel_pad),
-            xa_macho_relocs_str_loop(trel_enc, None, 0, None),
+            trel_str,
             xa_macho_relocs_str_loop(drel_enc, None, 0, None),
             xa_macho_nlists_str_loop(nlists, None, 0, None),
             str_bytes
