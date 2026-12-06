@@ -14,7 +14,9 @@
           plan-info-kv plan-info-int
           qgemm-plan-line gemm-epi-plan-line
           layernorm-fwd-plan-line layernorm-bwd-plan-line ew-chain-plan-line
+          alloc-plan-line topk-f32-plan-line
           rt-gemm-epi! rt-layernorm-fwd! rt-layernorm-bwd! rt-ew-chain!
+          rt-topk-f32! rt-topk-plan-create!
           rt-qgemm-plan-create!)
 
   ;; ---------------------------------------------------------------------------
@@ -98,6 +100,14 @@
   (def ew-chain-plan-line ((x-ref str) (step-toks (list str))) -> str
     (string-join (cons "EW_CHAIN" (cons x-ref (cons (str (length step-toks)) step-toks))) " "))
 
+  ;; Formats a POP_ALLOC op line for PLAN_CREATE (zero-filled plan register).
+  (def alloc-plan-line ((dt sym) (numel i64)) -> str
+    (string-join (list "ALLOC" (symbol-to-string dt) (str numel)) " "))
+
+  ;; Formats a POP_TOPK_F32 op line for PLAN_CREATE (values in own register, indices in idx-ref).
+  (def topk-f32-plan-line ((scores-ref str) (b i64) (n i64) (k i64) (idx-ref str)) -> str
+    (string-join (list "TOPK_F32" scores-ref (str b) (str n) (str k) idx-ref) " "))
+
   ;; ---------------------------------------------------------------------------
   ;; Direct RPC wrappers built on rt/rt-raw-rpc
   ;; ---------------------------------------------------------------------------
@@ -148,6 +158,18 @@
   ;; Executes a fused single-pass f32 elementwise chain (1..16 unary/binary-scalar ops).
   (def rt-ew-chain! ((sess rt/RtSession) (x-h i64) (step-toks (list str))) -> (pair sym any) (!io !net !try)
     (rpc-handle! sess (ew-chain-plan-line (str x-h) step-toks)))
+
+  ;; Executes TOPK_F32 over f32 scores [B, N], returning values handle f32[B*K] and writing indices into idx-h.
+  (def rt-topk-f32! ((sess rt/RtSession) (scores-h i64) (b i64) (n i64) (k i64)
+                     (idx-h i64)) -> (pair sym any) (!io !net !try)
+    (rpc-handle! sess (topk-f32-plan-line (str scores-h) b n k (str idx-h))))
+
+  ;; Builds a CUDA-Graph-capturable compiled daemon plan for TOPK_F32 over p:0 (scores f32[B*N]).
+  ;; Returns (ok plan-id) whose PLAN_RUN outputs (values-h indices-h).
+  (def rt-topk-plan-create! ((sess rt/RtSession) (b i64) (n i64) (k i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-plan-create sess 1 '(1 0)
+                       (list (alloc-plan-line 'i64 (fx* b k))
+                             (topk-f32-plan-line "p:0" b n k "r:0"))))
 
   ;; Builds a compiled daemon plan for one quantized linear layer:
   ;;   inputs: (p:0 = x [m, k], p:1 = qw.w-handle, p:2 = qw.s-handle [, p:3 = bias [n]])
