@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 13 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -63,6 +63,11 @@ export function xavPrintHelp(): unknown {
   print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
+  print("  --ct-check <fn>:<i,j,...>");
+  print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
+  print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file");
+  print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
+  print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
   print(xavSelfTestUsage());
   print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
@@ -143,7 +148,10 @@ export function xavDefaultCfg(): XaiCfgMap {
   const m_7 = mapPut(m_6, "jobs", 8n);
   const m_8 = mapPut(m_7, "verbose", null);
   const m_9 = mapPut(m_8, "help", null);
-  return m_9;
+  const m_10 = mapPut(m_9, "ct-specs", null);
+  const m_11 = mapPut(m_10, "ct-declass", null);
+  const m_12 = mapPut(m_11, "ct-level", "both");
+  return m_12;
 }
 
 /** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
@@ -199,6 +207,25 @@ export function xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): [boolean, un
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "air-file", head(rem)));
       }
+    } else if (al_equal(a, "--ct-check")) {
+      if ((rem === null)) {
+        return cons(null, "missing value for --ct-check");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-specs", xavAppendFast(cfg.get("ct-specs"), [head(rem)])));
+      }
+    } else if (al_equal(a, "--ct-declassify")) {
+      if ((rem === null)) {
+        return cons(null, "missing value for --ct-declassify");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-declass", cons(head(rem), cfg.get("ct-declass"))));
+      }
+    } else if (al_equal(a, "--ct-level")) {
+      if (((rem === null) ||
+        (!(al_equal(head(rem), "a") || al_equal(head(rem), "b") || al_equal(head(rem), "both"))))) {
+        return cons(null, "invalid --ct-level value (expected a, b or both)");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "ct-level", head(rem)));
+      }
     } else if (al_equal(a, "--compiler")) {
       if ((rem === null)) {
         return cons(null, "missing value for --compiler");
@@ -253,6 +280,43 @@ export function xavRunFileMode(cfg: XaiCfgMap, td: string, t0: unknown): bigint 
   }
 }
 
+/**
+ * Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
+ * --file produced by the compiler; returns exit code 0 only when every check passes.
+ */
+/** @caps (!io !fs-ro !exec !try) */
+export function xavRunCtMode(cfg: XaiCfgMap, t0: unknown): bigint {
+  const specs = cfg.get("ct-specs");
+  const lvl = cfg.get("ct-level");
+  const dc = cfg.get("ct-declass");
+  if ((!(cfg.get("air-file") === null))) {
+    if (al_truthy(xcbRunDump(cfg.get("air-file"), specs, "dump", lvl, dc, xavMakeRtTables()))) {
+      return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((cfg.get("file") === null)) {
+    return xavErr("--ct-check requires --file <aln> or --air-file <dump>");
+  } else if ((!al_truthy(xavFileExistsP(cfg.get("file"))))) {
+    return xavErr(("source file not found: " + cfg.get("file")));
+  } else if ((!al_truthy(xavFileExistsP(cfg.get("compiler"))))) {
+    return xavErr(("compiler not found: " + cfg.get("compiler")));
+  } else {
+    const tdRes = xavMktempDir();
+    if ((head(tdRes) === null)) {
+      return xavErr(tail(tdRes));
+    } else {
+      const ok = xcbRunFile(cfg.get("compiler"), cfg.get("file"), tail(tdRes), specs, lvl, dc);
+      xavRmRf(tail(tdRes));
+      if (al_truthy(ok)) {
+        return 0n;
+      } else {
+        return 1n;
+      }
+    }
+  }
+}
+
 /** Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xaCliMain(): unknown {
@@ -264,6 +328,8 @@ export function xaCliMain(): unknown {
     const cfg = xavFillDefaults(tail(pres));
     if (al_truthy(cfg.get("help"))) {
       return xavPrintHelp();
+    } else if ((!(cfg.get("ct-specs") === null))) {
+      return xavRunCtMode(cfg, t0);
     } else if ((!(cfg.get("air-file") === null))) {
       const ap = cfg.get("air-file");
       const [ok, msg, af, mf, mi] = xavVerifyAirFile(ap);

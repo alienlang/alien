@@ -206,3 +206,48 @@ Compile and run with strict types and zero capabilities:
 # 4. Full formal verification suite (Lean 4 kernel checks, 0 sorry)
 make verify
 ```
+
+### Constant-Time Taint Verification (`--ct-check`)
+
+`alien-ir-verify --ct-check <fn>:<i,j,...>` checks that the named function never lets a secret parameter reach a
+timing sink. It runs two analyses over the compiler's own output and fails closed on anything it does not model:
+
+- **Level A** ([`tools/ir_verify/xa_irv_ct_air.aln`](../tools/ir_verify/xa_irv_ct_air.aln)) works on target-independent
+  AIR-L. It tracks a `(value-taint, region-set)` lattice with known bits, a conservative region store for heap
+  content and interprocedural call contexts.
+- **Level B** ([`tools/ir_verify/xa_irv_ct.aln`](../tools/ir_verify/xa_irv_ct.aln)) works on the final post-RA x86-64
+  MIR. It tracks physical registers, `RFLAGS`, exact stack spill slots and the same region store.
+
+Both levels reject the following:
+
+- Secret branch conditions (`br`/`jcc` on secret `RFLAGS`, including `cmp`, `setcc`, `jcc` chains), secret `switch`
+  indices and indirect jumps or calls.
+- Secret base or index registers in memory operands (table lookups).
+- Secret `div`/`idiv`/`sdiv`/`srem` operands and secret variable shift counts (`cl`).
+- Secret allocation lengths and secret floating-point operands.
+- Runtime helpers without an audited CT summary. Level B rejects them unconditionally, with no blind whitelist.
+- Unmodeled opcodes.
+
+`cmovcc`, `setcc`, `adc` and `sbb` are allowed, and their results carry the flags' taint.
+
+Write the specification as follows:
+
+- Each secret index may carry a type precondition: `s` for a string with secret bytes, `v` for an i64-vec with secret
+  elements, or `x` for a secret fixnum. Without a suffix, the AIR-L parameter facts decide. An unknown kind is
+  treated as a secret value with secret content.
+- `--ct-declassify <fn>` allows secret branches in `<fn>` only when both targets do nothing but select and return
+  constants, for example the 1-bit result of `bytes-ct-eq` after the full scan.
+
+```bash
+build/alien-ir-verify --file prog.aln --ct-check ed-reduce64-ct:0s --ct-check ct-select-bytes:0x,1s,2s
+build/alien-ir-verify --file prog.aln --ct-check bytes-ct-eq:0s,1s --ct-declassify bytes-ct-eq-loop
+build/alien-run tests/crypto/ct_taint_test.aln   # real CT functions at -O1/-O2 plus negative cases
+```
+
+The analysis assumes the following:
+
+- Memory accesses stay in bounds.
+- Object header and length words are below `2^60`.
+- Indices are non-negative only where a dominating unsigned bounds check against a non-negative length proves it.
+- Arguments are passed in registers. Secret parameters at index 6 or above are not modeled at Level B.
+- AArch64 and `wasm32` post-RA code is not assessed.
