@@ -75,7 +75,7 @@ func urlLines(input []byte) []byte {
 
 func deflateRoundtrip(input []byte) ([]byte, int) {
 	var packed bytes.Buffer
-	writer, err := flate.NewWriter(&packed, flate.BestSpeed)
+	writer, err := flate.NewWriter(&packed, flate.DefaultCompression)
 	need(err)
 	_, err = writer.Write(input)
 	need(err)

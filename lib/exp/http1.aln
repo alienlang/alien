@@ -77,7 +77,7 @@
 
   (import result :as res)
   (import exp.http1_lex :only (digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop
-    all-vchar-loop all-field-bytes-loop ascii-ieq? span-ieq-lower? skip-ows rskip-ows scan-tchars
+    all-vchar-loop all-field-bytes-loop skip-printable-ascii ascii-ieq? span-ieq-lower? skip-ows rskip-ows scan-tchars
     sub-ascii-lower find-byte-in valid-host-value? parse-uint-bounded-loop parse-cl-item parse-te-field-loop
     scan-connection-loop valid-http-version? parse-status-code))
 
@@ -318,32 +318,33 @@
     (LineErr (msg str)))
 
   ;; Single-pass strict CRLF scanner over raw[p .. scan-hi), rejecting bare LF, bare CR, and forbidden CTL/NUL bytes.
-  (def- scan-line-loop ((raw str) (p i64) (scan-hi i64) (n i64) (i i64)
+  (def- scan-line-loop ((raw str) (start i64) (scan-hi i64) (n i64) (i i64)
                         (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> LineScan
-    (if (fx>= p scan-hi)
-      (cond
-        ((fx< scan-hi n)
-         (let ((nb (byte raw scan-hi)))
-           (cond
-             ((fx= nb 10) (LineErr "http1: bare LF not allowed"))
-             ((and (not (fx= nb 13)) (not (field-byte? nb)))
-              (LineErr "http1: invalid control character"))
-             (t (LineErr (if line-le-hdr
-                           "http1: line exceeds max-line-bytes"
-                           "http1: headers exceed max-header-bytes"))))))
-        ((fx> (fx- n i) max-line) (LineErr "http1: line exceeds max-line-bytes"))
-        ((fx> (fx+ n 2) hdr-limit) (LineErr "http1: headers exceed max-header-bytes"))
-        (t (LineIncomplete)))
-      (let ((b (byte raw p)))
+    (let ((p (skip-printable-ascii raw start scan-hi)))
+      (if (fx>= p scan-hi)
         (cond
-          ((fx= b 10) (LineErr "http1: bare LF not allowed"))
-          ((fx= b 13)
-           (cond
-             ((fx>= (fx+ p 1) n) (LineIncomplete))
-             ((fx= (byte raw (fx+ p 1)) 10) (LineOk p (fx+ p 2)))
-             (t (LineErr "http1: bare CR not allowed"))))
-          ((not (field-byte? b)) (LineErr "http1: invalid control character"))
-          (t (scan-line-loop raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr))))))
+          ((fx< scan-hi n)
+           (let ((nb (byte raw scan-hi)))
+             (cond
+               ((fx= nb 10) (LineErr "http1: bare LF not allowed"))
+               ((and (not (fx= nb 13)) (not (field-byte? nb)))
+                (LineErr "http1: invalid control character"))
+               (t (LineErr (if line-le-hdr
+                             "http1: line exceeds max-line-bytes"
+                             "http1: headers exceed max-header-bytes"))))))
+          ((fx> (fx- n i) max-line) (LineErr "http1: line exceeds max-line-bytes"))
+          ((fx> (fx+ n 2) hdr-limit) (LineErr "http1: headers exceed max-header-bytes"))
+          (t (LineIncomplete)))
+        (let ((b (byte raw p)))
+          (cond
+            ((fx= b 10) (LineErr "http1: bare LF not allowed"))
+            ((fx= b 13)
+             (cond
+               ((fx>= (fx+ p 1) n) (LineIncomplete))
+               ((fx= (byte raw (fx+ p 1)) 10) (LineOk p (fx+ p 2)))
+               (t (LineErr "http1: bare CR not allowed"))))
+            ((not (field-byte? b)) (LineErr "http1: invalid control character"))
+            (t (scan-line-loop raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr)))))))
 
   ;; Returns t when raw[start .. end) is a byte-for-byte prefix of lit.
   (def- prefix-eq-loop ((raw str) (start i64) (i i64) (plen i64) (lit str)) -> bool
@@ -510,8 +511,8 @@
     (HdrBlockIncomplete)
     (HdrBlockErr (msg str)))
 
-  ;; Parses one strict header line raw[i .. line-end) into (name . trimmed-value), rejecting obs-fold and CTLs.
-  (def- parse-header-line ((raw str) (i i64) (line-end i64)) -> (res/Result (pair str str) str)
+  ;; Split a field into (name . trimmed-value). Only a complete head scan establishes value-byte validity.
+  (def- parse-header-line ((raw str) (i i64) (line-end i64) (scanned bool)) -> (res/Result (pair str str) str)
     (if (and (fx< i line-end) (ows? (byte raw i)))
       (res/Err "http1: obs-fold header continuation not allowed")
       (let ((col (find-byte-in raw i line-end 58)))
@@ -522,7 +523,7 @@
            (res/Err "http1: whitespace before colon in header name"))
           ((not (all-tchar-loop raw i col))
            (res/Err "http1: invalid character in header name"))
-          ((not (all-field-bytes-loop raw (fx+ col 1) line-end))
+          ((and (not scanned) (not (all-field-bytes-loop raw (fx+ col 1) line-end)))
            (res/Err "http1: invalid control character in header value"))
           (t
            (let* ((vs (skip-ows raw (fx+ col 1) line-end))
@@ -553,7 +554,7 @@
             (HdrBlockOk (make-parsedheaders (reverse acc) next cnt host-cnt has-te te-ch te-last cl c-close c-ka)))
            ((fx> cnt2 (httpopts-max-headers opts)) (HdrBlockErr "http1: header count exceeds max-headers"))
            (t
-            (ok-let-or HdrBlockErr ((kv (parse-header-line raw i le)))
+            (ok-let-or HdrBlockErr ((kv (parse-header-line raw i le t)))
               (let ((name (car kv))
                     (val (cdr kv)))
                 (cond
@@ -830,7 +831,7 @@
         ((fx> line-cost ext-rem) (res/Err "http1: headers exceed max-header-bytes"))
         ((fx> cnt2 (httpopts-max-headers (httpchunkdecoder-opts dec))) (res/Err "http1: header count exceeds max-headers"))
         (t
-         (ok-let ((kv (parse-header-line line-src lstart lend)))
+         (ok-let ((kv (parse-header-line line-src lstart lend nil)))
            (if (forbidden-trailer-name? (car kv))
              (res/Err "http1: forbidden framing or routing header in chunked trailer")
              (chunk-feed-loop (dec-with dec (phase 4) (pending "") (rem-data 0) (hdr-count cnt2)
@@ -985,11 +986,9 @@
             (res/Err "http1: formatted output exceeds 64 MiB limit")
             (res/Ok total))))))
 
-  ;; Appends header fragments onto sb in wire order.
-  (def- push-parts-loop ((parts (list str)) (sb !strbuf)) -> !strbuf
-    (if (null parts)
-      sb
-      (push-parts-loop (cdr parts) (strbuf-push-str! sb (car parts)))))
+  ;; Transfer validated head chunks into an exactly sized message buffer.
+  (def- write-parts ((parts (list str)) (sb !strbuf)) -> !strbuf
+    (if (null parts) sb (write-parts (cdr parts) (strbuf-push-str! sb (car parts)))))
 
   ;; Appends the lowercase hex digits of v from bit shift sh down to 0.
   (def- push-hex ((sb !strbuf) (v i64) (sh i64)) -> !strbuf
@@ -998,14 +997,14 @@
       (let ((d (fxand (fxshr v sh) 15)))
         (push-hex (strbuf-push-byte! sb (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) v (fx- sh 4)))))
 
-  ;; Appends body[i .. n) as chunks of at most csz bytes, then the "0\r\n" last-chunk line.
+  ;; Appends chunks and the last-chunk line. CRLF is the little-endian word 0x0A0D (2573).
   (def- write-chunks ((body str) (i i64) (n i64) (csz i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       (strbuf-push-str! sb "0\r\n")
       (let* ((take (if (fx< (fx- n i) csz) (fx- n i) csz))
              ((hd !strbuf) (push-hex sb take (fx* 4 (fx- (hex-len take) 1)))))
         (write-chunks body (fx+ i take) n csz
-                      (strbuf-push-str! (strbuf-push-slice! (strbuf-push-str! hd "\r\n") body i (fx+ i take)) "\r\n")))))
+                      (strbuf-push-u16! (strbuf-push-slice! (strbuf-push-u16! hd 2573) body i (fx+ i take)) 2573)))))
 
   ;; Appends "name: value\r\n" per (already validated) trailer, then the final CRLF.
   (def- write-trailers ((trailers (list (pair str str))) (sb !strbuf)) -> !strbuf
@@ -1461,9 +1460,9 @@
             (let ((csz (if (fx> blen 0) blen 1))
                   (rem-out (fx- max-out nb1)))
               (ok-let ((exact (presize-chunked blen csz trailers rem-out)))
-                (let* (((sb0 !strbuf) (push-parts-loop (reverse p1) (strbuf-new (fx+ nb1 exact))))
-                       ((sb1 !strbuf) (write-chunks body 0 blen csz sb0)))
-                  (res/Ok (strbuf-to-str (write-trailers trailers sb1)))))))))
+                (let* (((head !strbuf) (write-parts (reverse p1) (strbuf-new (fx+ nb1 exact))))
+                       ((chunks !strbuf) (write-chunks body 0 blen csz head)))
+                  (res/Ok (strbuf-to-str (write-trailers trailers chunks)))))))))
         (t
          (match cl-opt
            ((res/Some cl)

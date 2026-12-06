@@ -88,7 +88,7 @@
         ((equal work "upper") (cons (require-ok (uc/to-upper s)) 0))
         ((equal work "graphemes") (cons (graphemes s verify) 0))
         ((equal work "deflate")
-         (let ((packed (zip/deflate-compress-level s 1)))
+         (let ((packed (zip/deflate-compress-level s 6)))
            (cons (require-ok (zip/deflate-decompress packed)) (len packed))))
         ((string-eq-at work 0 "zstd-") (cons (require-ok (zstd/decompress-limits s 67108864 134217728)) 0))
         ((string-eq-at work 0 "lz4-") (cons (require-ok (lz4/frame-decompress s)) 0))
