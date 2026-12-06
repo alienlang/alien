@@ -399,35 +399,48 @@
       ((eq (dbt/coldef-type (car cs)) 'bytes) t)
       (t (has-bytes-col-p (cdr cs)))))
 
-  ;; Coerce a single DbVal to match a table column's declared storage type without SQL evaluation.
+  ;; UPSERT coercion of an integer value to column type ty.
+  (def- coerce-int-val ((v dbt/DbVal) (n i64) (ty sym)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (cond ((eq ty 'i64) (res/Ok v))
+          ((or (eq ty 'f64) (eq ty 'real)) (res/Ok (dbt/DbReal (f64 n))))
+          ((eq ty 'str) (res/Ok (dbt/DbText (str n))))
+          ((and (eq ty 'bool) (or (fx= n 0) (fx= n 1))) (res/Ok (dbt/DbBool (fx= n 1))))
+          (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
+
+  ;; UPSERT coercion of a real value to column type ty.
+  (def- coerce-real-val ((v dbt/DbVal) (r f64) (ty sym)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (cond ((not (dbt/db-f64-finite-p r)) (res/Err (dbt/DbErrRange "non-finite real rejected in UPSERT")))
+          ((or (eq ty 'f64) (eq ty 'real)) (res/Ok v))
+          ((eq ty 'str) (res/Ok (dbt/DbText (f64->str r))))
+          (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
+
+  ;; UPSERT coercion of a text value to column type ty.
+  (def- coerce-text-val ((v dbt/DbVal) (s str) (ty sym)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (cond ((eq ty 'str) (res/Ok v))
+          ((eq ty 'i64)
+           (let ((n (parse-strict-i61 s)))
+             (if (null n) (res/Err (dbt/DbErrConstraint "integer conversion failed")) (res/Ok (dbt/DbInt n)))))
+          (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
+
+  ;; UPSERT coercion of a boolean value to column type ty.
+  (def- coerce-bool-val ((v dbt/DbVal) (b bool) (ty sym)) -> (res/Result dbt/DbVal dbt/DbErr)
+    (cond ((eq ty 'bool) (res/Ok v))
+          ((eq ty 'i64) (res/Ok (dbt/DbInt (if b 1 0))))
+          ((eq ty 'str) (res/Ok (dbt/DbText (if b "t" "f"))))
+          (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
+
+  ;; Coerce a single DbVal to match a table column's declared storage type without SQL evaluation (split into
+  ;; per-variant helpers so --acr -O2 jump threading never leaves an unclaimed jump-table target block).
   (def- coerce-col-val ((v dbt/DbVal) (col dbt/ColDef)) -> (res/Result dbt/DbVal dbt/DbErr)
     (let ((ty (dbt/coldef-type col)))
       (match v
         (dbt/DbNull
          (if (dbt/coldef-nullable col) (res/Ok v)
            (res/Err (dbt/DbErrConstraint (cat "NOT NULL constraint failed: " (dbt/coldef-name col))))))
-        ((dbt/DbInt n)
-         (cond ((eq ty 'i64) (res/Ok v))
-               ((or (eq ty 'f64) (eq ty 'real)) (res/Ok (dbt/DbReal (f64 n))))
-               ((eq ty 'str) (res/Ok (dbt/DbText (str n))))
-               ((and (eq ty 'bool) (or (fx= n 0) (fx= n 1))) (res/Ok (dbt/DbBool (fx= n 1))))
-               (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
-        ((dbt/DbReal r)
-         (cond ((not (dbt/db-f64-finite-p r)) (res/Err (dbt/DbErrRange "non-finite real rejected in UPSERT")))
-               ((or (eq ty 'f64) (eq ty 'real)) (res/Ok v))
-               ((eq ty 'str) (res/Ok (dbt/DbText (f64->str r))))
-               (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
-        ((dbt/DbText s)
-         (cond ((eq ty 'str) (res/Ok v))
-               ((eq ty 'i64)
-                (let ((n (parse-strict-i61 s)))
-                  (if (null n) (res/Err (dbt/DbErrConstraint "integer conversion failed")) (res/Ok (dbt/DbInt n)))))
-               (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
-        ((dbt/DbBool b)
-         (cond ((eq ty 'bool) (res/Ok v))
-               ((eq ty 'i64) (res/Ok (dbt/DbInt (if b 1 0))))
-               ((eq ty 'str) (res/Ok (dbt/DbText (if b "t" "f"))))
-               (t (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))
+        ((dbt/DbInt n) (coerce-int-val v n ty))
+        ((dbt/DbReal r) (coerce-real-val v r ty))
+        ((dbt/DbText s) (coerce-text-val v s ty))
+        ((dbt/DbBool b) (coerce-bool-val v b ty))
         ((dbt/DbBytes _)
          (if (eq ty 'bytes) (res/Ok v) (res/Err (dbt/DbErrConstraint "type mismatch in UPSERT")))))))
 

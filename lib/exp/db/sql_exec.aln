@@ -3,7 +3,10 @@
   (export sql-command SqlCommand sqlcommand-stmt sqlcommand-body sqlcommand-returning
     sql-index-ddls sql-index-ddls-for sql-index-ddl sql-index-known-p sql-table-has-index-p
     sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
-    sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query)
+    sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query
+    WTok make-wtok wtok-kind wtok-text wtok-lo wtok-hi
+    sql-w7-lex sql-w7-route-p sql-w7-words sql-w7-param-count sql-w7-literal sql-w7-inline-params
+    sql-w7-tok-src sql-w7-join sql-w7-replace sql-w7-idents)
   (import result :as res)
   (import exp.sql :as sql)
   (import exp.sql_parse :as p)
@@ -73,7 +76,8 @@
   (def- catalog-name () -> str "__aliendb_sql_indexes")
 
   ;; Hide SQL implementation metadata from projected tables and PostgreSQL catalogs.
-  (def sql-hidden-table-p ((name str)) -> bool (equal (string-downcase name) (catalog-name)))
+  (def sql-hidden-table-p ((name str)) -> bool
+    (let ((low (string-downcase name))) (or (equal low (catalog-name)) (equal low "__aliendb_w7_catalog"))))
 
   ;; True when any row in rows is a SQL index targeting lowercased table name target-lc.
   (def- table-has-index-loop ((rows (list dbt/DbRow)) (target-lc str)) -> bool
@@ -238,8 +242,10 @@
       (cond
         ((or (equal name "integer") (equal name "int") (equal name "bigint")
              (equal name "smallint") (equal name "int8") (equal name "int4")) 'i64)
-        ((or (equal name "text") (equal name "varchar") (equal name "character varying")) 'str)
-        ((or (equal name "real") (equal name "float8") (equal name "double precision")) 'f64)
+        ((or (equal name "text") (equal name "varchar") (equal name "character varying") (equal name "jsonb")
+             (equal name "json")) 'str)
+        ((or (equal name "real") (equal name "float8") (equal name "double precision") (equal name "float")
+             (equal name "float4") (equal name "double")) 'f64)
         ((or (equal name "bool") (equal name "boolean")) 'bool)
         (t 'unsupported))))
 
@@ -373,4 +379,241 @@
       (cond
         ((fx= kind 8) (reverse acc))
         ((and (fx= kind 6) (equal txt ";") (fx= (lex/tok-kind (at ts (fx+ i 1))) 8)) (reverse acc))
-        (t (token-words ts (fx+ i 1) (cons (if (or (fx= kind 1) (fx= kind 6)) txt "") acc)))))))
+        (t (token-words ts (fx+ i 1) (cons (if (or (fx= kind 1) (fx= kind 6)) txt "") acc))))))
+  ;; ---------------------------------------------------------------------------
+  ;; W7 PostgreSQL-surface lexer (jsonb, pgvector, FTS and isolation syntax the exp.sql lexer rejects)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token of the W7 lexer: kind 1 identifier (unquoted ones lowercased), 2 quoted identifier, 3 string literal
+  ;; (unescaped body), 4 number, 5 operator or punctuation, 6 positional parameter ($n); lo/hi are source offsets.
+  (struct WTok (kind i64) (text str) (lo i64) (hi i64))
+
+  ;; True for ASCII whitespace bytes.
+  (def- w7-space-p ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+  ;; True for bytes that may start an identifier (letters, underscore, UTF-8 lead bytes).
+  (def- w7-ident-start-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (fx>= c 128)))
+
+  ;; True for bytes that may continue an identifier.
+  (def- w7-ident-char-p ((c i64)) -> bool
+    (or (w7-ident-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 36)))
+
+  ;; True for ASCII digits.
+  (def- w7-digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Offset after the identifier starting at i.
+  (def- w7-ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (w7-ident-char-p (byte s i))) (w7-ident-end s (fx+ i 1) n) i))
+
+  ;; Offset after a run of digits from i.
+  (def- w7-digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (w7-digit-p (byte s i))) (w7-digits-end s (fx+ i 1) n) i))
+
+  ;; Offset after a numeric literal starting at i (digits, fraction, exponent).
+  (def- w7-number-end ((s str) (i i64) (n i64)) -> i64
+    (let* ((a (w7-digits-end s i n))
+           (b (if (and (fx< a n) (fx= (byte s a) 46)) (w7-digits-end s (fx+ a 1) n) a))
+           (e (and (fx< b n) (or (fx= (byte s b) 101) (fx= (byte s b) 69))))
+           (sg (if (and e (fx< (fx+ b 1) n) (or (fx= (byte s (fx+ b 1)) 43) (fx= (byte s (fx+ b 1)) 45))) (fx+ b 2) (fx+ b 1))))
+      (if (and e (fx< sg n) (w7-digit-p (byte s sg))) (w7-digits-end s sg n) b)))
+
+  ;; Offset of the closing quote q for a quoted run starting at i (doubled quotes escape), or -1 if unterminated.
+  (def- w7-quote-close ((s str) (i i64) (n i64) (q i64)) -> i64
+    (let ((k (bytes-find-byte s i q)))
+      (cond
+        ((or (fx< k 0) (fx>= k n)) -1)
+        ((and (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) q)) (w7-quote-close s (fx+ k 2) n q))
+        (t k))))
+
+  ;; Collapse doubled quote bytes q inside a quoted body.
+  (def- w7-unquote ((body str) (q str)) -> str
+    (w7-replace-all body (cat q q) q))
+
+  ;; Replace every occurrence of from (non-empty) in s with to.
+  (def- w7-replace-all ((s str) (from str) (to str)) -> str
+    (if (fx< (string-find s from 0) 0) s (w7-replace-loop s from to 0 nil)))
+
+  ;; Piece accumulation loop of w7-replace-all.
+  (def- w7-replace-loop ((s str) (from str) (to str) (pos i64) (acc (list str))) -> str
+    (let ((k (string-find s from pos)))
+      (if (fx< k 0) (bytes-concat (reverse (cons (sub s pos (len s)) acc)))
+        (w7-replace-loop s from to (fx+ k (len from)) (cons to (cons (sub s pos k) acc))))))
+
+  ;; Offset after a block comment whose body starts at i.
+  (def- w7-comment-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (string-find s "*/" i))) (if (fx< j 0) n (fx+ j 2))))
+
+  ;; Multi-byte PostgreSQL operator at i (longest match) or a single punctuation byte.
+  (def- w7-op-at ((s str) (i i64) (n i64)) -> str
+    (let ((three (if (fx<= (fx+ i 3) n) (sub s i (fx+ i 3)) ""))
+          (two (if (fx<= (fx+ i 2) n) (sub s i (fx+ i 2)) "")))
+      (cond
+        ((or (equal three "->>") (equal three "#>>") (equal three "<->") (equal three "<=>") (equal three "<#>")) three)
+        ((fx>= (string-find " -> #> @> <@ :: <= >= <> != || ?| ?& == " (cat " " two " ") 0) 0) two)
+        (t (sub s i (fx+ i 1))))))
+
+  ;; Lexer loop accumulating W7 tokens in reverse; unterminated quotes become one token running to the end.
+  (def- w7-lex-loop ((s str) (i i64) (n i64) (acc (list WTok))) -> (list WTok)
+    (if (fx>= i n) (reverse acc)
+      (let ((c (byte s i)) (c2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((w7-space-p c) (w7-lex-loop s (fx+ i 1) n acc))
+          ((and (fx= c 45) (fx= c2 45)) (let ((j (bytes-find-byte s i 10))) (w7-lex-loop s (if (fx< j 0) n (fx+ j 1)) n acc)))
+          ((and (fx= c 47) (fx= c2 42)) (w7-lex-loop s (w7-comment-end s (fx+ i 2) n) n acc))
+          ((or (fx= c 39) (fx= c 34))
+           (let* ((k (w7-quote-close s (fx+ i 1) n c)) (e (if (fx< k 0) n k)) (j (if (fx< k 0) n (fx+ k 1))))
+             (w7-lex-loop s j n (cons (make-wtok (if (fx= c 39) 3 2) (w7-unquote (sub s (fx+ i 1) e) (bytes-byte c)) i j) acc))))
+          ((w7-ident-start-p c)
+           (let ((j (w7-ident-end s (fx+ i 1) n))) (w7-lex-loop s j n (cons (make-wtok 1 (string-downcase (sub s i j)) i j) acc))))
+          ((or (w7-digit-p c) (and (fx= c 46) (w7-digit-p c2)))
+           (let ((j (w7-number-end s i n))) (w7-lex-loop s j n (cons (make-wtok 4 (sub s i j) i j) acc))))
+          ((and (fx= c 36) (w7-digit-p c2))
+           (let ((j (w7-digits-end s (fx+ i 1) n))) (w7-lex-loop s j n (cons (make-wtok 6 (sub s i j) i j) acc))))
+          (t (let ((op (w7-op-at s i n)))
+               (w7-lex-loop s (fx+ i (len op)) n (cons (make-wtok 5 op i (fx+ i (len op))) acc))))))))
+
+  ;; Tokenize PostgreSQL-surface SQL (never raises; comments are dropped).
+  (def sql-w7-lex ((src str)) -> (list WTok) (w7-lex-loop src 0 (len src) nil))
+
+  ;; Original source text of token tk.
+  (def sql-w7-tok-src ((src str) (tk WTok)) -> str (sub src (wtok-lo tk) (wtok-hi tk)))
+
+  ;; Join the source text of toks with single spaces.
+  (def sql-w7-join ((src str) (toks (list WTok))) -> str
+    (string-join (w7-tok-srcs src toks nil) " "))
+
+  ;; Source texts of toks in order.
+  (def- w7-tok-srcs ((src str) (toks (list WTok)) (acc (list str))) -> (list str)
+    (if (null toks) (reverse acc) (w7-tok-srcs src (cdr toks) (cons (sql-w7-tok-src src (car toks)) acc))))
+
+  ;; Case-insensitive equality of s[i, j) with lowercase word w (no allocation).
+  (def- w7-ci-eq ((s str) (i i64) (j i64) (w str)) -> bool
+    (and (fx= (fx- j i) (len w)) (w7-ci-prefix s i j w)))
+
+  ;; Case-insensitive test that s[i, j) starts with lowercase prefix w.
+  (def- w7-ci-prefix ((s str) (i i64) (j i64) (w str)) -> bool
+    (and (fx>= (fx- j i) (len w)) (w7-ci-loop s i w 0)))
+
+  ;; Byte loop of w7-ci-prefix.
+  (def- w7-ci-loop ((s str) (i i64) (w str) (k i64)) -> bool
+    (or (fx>= k (len w))
+        (let ((c (byte s (fx+ i k))))
+          (and (fx= (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c) (byte w k)) (w7-ci-loop s i w (fx+ k 1))))))
+
+  ;; Offset of the next non-whitespace byte at or after i.
+  (def- w7-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (w7-space-p (byte s i))) (w7-skip-ws s (fx+ i 1) n) i))
+
+  ;; Offset of the first byte at or after i that is neither whitespace nor inside a leading -- or /* */ comment.
+  (def- w7-skip-lead ((s str) (i i64) (n i64)) -> i64
+    (let* ((k (w7-skip-ws s i n)) (c (if (fx< k n) (byte s k) 0)) (c2 (if (fx< (fx+ k 1) n) (byte s (fx+ k 1)) 0)))
+      (cond
+        ((and (fx= c 45) (fx= c2 45)) (let ((j (bytes-find-byte s k 10))) (if (fx< j 0) n (w7-skip-lead s (fx+ j 1) n))))
+        ((and (fx= c 47) (fx= c2 42)) (w7-skip-lead s (w7-comment-end s (fx+ k 2) n) n))
+        (t k))))
+
+  ;; True when identifier s[i, j) (preceded by non-space byte prev) needs W7 routing.
+  (def- w7-trigger-word-p ((s str) (i i64) (j i64) (n i64) (prev i64)) -> bool
+    (let ((nx (w7-skip-ws s j n)))
+      (or (and (w7-ci-eq s i j "over") (fx< nx n) (fx= (byte s nx) 40))
+          (and (w7-ci-eq s i j "select") (fx= prev 40))
+          (w7-ci-eq s i j "exists") (w7-ci-prefix s i j "fts_") (w7-ci-prefix s i j "jsonb_")
+          (w7-ci-prefix s i j "json_") (w7-ci-eq s i j "isolation") (w7-ci-eq s i j "serializable"))))
+
+  ;; Quote-aware byte scan for W7 operators (@ # ? :: -> <=>) and trigger identifiers.
+  (def- w7-scan-route ((s str) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte s i)) (c2 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((w7-space-p c) (w7-scan-route s (fx+ i 1) n prev))
+          ((or (fx= c 39) (fx= c 34))
+           (let ((k (w7-quote-close s (fx+ i 1) n c))) (and (fx>= k 0) (w7-scan-route s (fx+ k 1) n c))))
+          ((and (fx= c 45) (fx= c2 45)) (let ((j (bytes-find-byte s i 10))) (and (fx>= j 0) (w7-scan-route s (fx+ j 1) n prev))))
+          ((and (fx= c 47) (fx= c2 42)) (w7-scan-route s (w7-comment-end s (fx+ i 2) n) n prev))
+          ((or (fx= c 64) (fx= c 35) (fx= c 63) (and (fx= c 58) (fx= c2 58)) (and (fx= c 45) (fx= c2 62))
+               (and (fx= c 60) (fx= c2 61) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 62))) t)
+          ((w7-ident-start-p c)
+           (let ((j (w7-ident-end s (fx+ i 1) n))) (or (w7-trigger-word-p s i j n prev) (w7-scan-route s j n 97))))
+          (t (w7-scan-route s (fx+ i 1) n c))))))
+
+  ;; Cheap allocation-free classifier: true when sql may need the W7 engines (windows, subqueries, pgvector, FTS,
+  ;; JSONB, EXPLAIN, DDL, SET/SHOW/START or isolation syntax); false keeps every Cycle 2 fast path untouched.
+  (def sql-w7-route-p ((src str)) -> bool
+    (let* ((n (len src)) (i (w7-skip-lead src 0 n)) (j (w7-ident-end src i n)))
+      (or (and (fx> j i)
+               (or (w7-ci-eq src i j "create") (w7-ci-eq src i j "explain") (w7-ci-eq src i j "start")
+                   (w7-ci-eq src i j "set") (w7-ci-eq src i j "show")))
+          (w7-scan-route src i n 0))))
+
+  ;; Replace every occurrence of from (non-empty) in s with to.
+  (def sql-w7-replace ((s str) (from str) (to str)) -> str (w7-replace-all s from to))
+
+  ;; Downcased plain and double-quoted identifiers of src as a set (SIREAD table matching sees "doctors" too).
+  (def sql-w7-idents ((src str)) -> (map str bool) (w7-idents-loop (sql-w7-lex src) (map)))
+
+  ;; Fold of sql-w7-idents.
+  (def- w7-idents-loop ((ts (list WTok)) (acc (map str bool))) -> (map str bool)
+    (if (null ts) acc
+      (let ((k (wtok-kind (car ts))))
+        (w7-idents-loop (cdr ts) (if (or (fx= k 1) (fx= k 2)) (put acc (string-downcase (wtok-text (car ts))) t) acc)))))
+
+  ;; Statement words for SQL the exp.sql lexer rejects: identifiers lowercased, operators kept, literals as "",
+  ;; dropping one trailing semicolon (the same shape pg-select-text returns).
+  (def sql-w7-words ((src str)) -> (list str)
+    (w7-words-loop (sql-w7-lex src) nil))
+
+  ;; Word accumulation loop of sql-w7-words.
+  (def- w7-words-loop ((ts (list WTok)) (acc (list str))) -> (list str)
+    (cond
+      ((null ts) (reverse acc))
+      ((and (null (cdr ts)) (equal (wtok-text (car ts)) ";") (fx= (wtok-kind (car ts)) 5)) (reverse acc))
+      (t (w7-words-loop (cdr ts) (cons (if (or (fx= (wtok-kind (car ts)) 1) (fx= (wtok-kind (car ts)) 5)) (wtok-text (car ts)) "")
+                                       acc)))))
+
+  ;; Largest $n parameter index in src (0 when none; an index of more than 4 digits counts as 257, past the cap).
+  (def sql-w7-param-count ((src str)) -> i64 (w7-param-max (sql-w7-lex src) 0))
+
+  ;; Index of parameter token text "$n", bounded before conversion so huge indexes never become BigInts.
+  (def- w7-param-index ((txt str)) -> i64
+    (if (fx> (len txt) 5) 257 (int (sub txt 1 (len txt)))))
+
+  ;; Fold of sql-w7-param-count.
+  (def- w7-param-max ((ts (list WTok)) (m i64)) -> i64
+    (if (null ts) m
+      (let ((n (if (fx= (wtok-kind (car ts)) 6) (w7-param-index (wtok-text (car ts))) 0)))
+        (w7-param-max (cdr ts) (if (fx> n m) n m)))))
+
+  ;; Parenthesize a negative numeric literal so a preceding minus can never form a -- line comment.
+  (def- w7-signed ((s str)) -> str (if (and (fx> (len s) 0) (fx= (byte s 0) 45)) (cat "(" s ")") s))
+
+  ;; SQL literal text for one DbVal (strings single-quoted with doubled quotes; negative numbers parenthesized;
+  ;; non-finite reals become NULL).
+  (def sql-w7-literal ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "NULL")
+      ((dbt/DbInt n) (w7-signed (str n)))
+      ((dbt/DbReal r) (if (dbt/db-f64-finite-p r) (w7-signed (f64->str r)) "NULL"))
+      ((dbt/DbText s) (cat "'" (w7-replace-all s "'" "''") "'"))
+      ((dbt/DbBool b) (if b "TRUE" "FALSE"))
+      ((dbt/DbBytes s) (cat "'" (w7-replace-all s "'" "''") "'"))))
+
+  ;; Substitute $n parameters with SQL literals outside quotes and comments; $0, an index past 256 or one without
+  ;; a bound value fails (also when params is empty, so Simple Query never runs an unbound $n).
+  (def sql-w7-inline-params ((src str) (params (list dbt/DbVal))) -> (res/Result str str)
+    (if (and (null params) (fx< (bytes-find-byte src 0 36) 0)) (res/Ok src)
+      (w7-inline-loop src (sql-w7-lex src) (apply vec params) 0 nil)))
+
+  ;; Token walk of sql-w7-inline-params copying unchanged spans between parameters.
+  (def- w7-inline-loop ((src str) (ts (list WTok)) (ps (vec dbt/DbVal)) (pos i64) (acc (list str))) -> (res/Result str str)
+    (cond
+      ((null ts) (res/Ok (bytes-concat (reverse (cons (sub src pos (len src)) acc)))))
+      ((fx= (wtok-kind (car ts)) 6)
+       (let ((k (w7-param-index (wtok-text (car ts)))))
+         (cond
+           ((fx< k 1) (res/Err "sql: parameter $0 is not valid"))
+           ((fx> k 256) (res/Err "parameter index exceeds 256"))
+           ((fx> k (len ps)) (res/Err (cat "sql: no value bound for parameter $" (str k))))
+           (t (w7-inline-loop src (cdr ts) ps (wtok-hi (car ts))
+                              (cons (sql-w7-literal (at ps (fx- k 1))) (cons (sub src pos (wtok-lo (car ts))) acc)))))))
+      (t (w7-inline-loop src (cdr ts) ps pos acc)))))
