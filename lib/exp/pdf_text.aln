@@ -470,13 +470,14 @@
 
   ;; Sum of the widths (1/1000 units) of the codes in s, the space code counting the font's space width.
   (def text-width ((f Font) (s str)) -> f64
-    (if (font-two-byte f) (tw2 f s 0 0.0) (tw1 f s 0 0.0)))
+    (if (font-two-byte f) (tw2 f s 0 0.0)
+      (tw1 (font-widths f) (font-space-code f) (font-space-width f) (font-default-w f) s 0 (len s) 0.0)))
 
-  ;; Simple-font width loop.
-  (def- tw1 ((f Font) (s str) (i i64) (acc f64)) -> f64
-    (if (fx>= i (len s)) acc
-      (let* ((c (byte s i)) (w (at (font-widths f) c)))
-        (tw1 f s (fx+ i 1) (f64+ acc (cond ((fx= c (font-space-code f)) (font-space-width f)) ((f64< w 0.0) (font-default-w f)) (t w)))))))
+  ;; Simple-font width loop. Hoist font metadata above the per-byte loop.
+  (def- tw1 ((ws (vec f64)) (sc i64) (sw f64) (dw f64) (s str) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((c (byte s i)) (w (at ws c)))
+        (tw1 ws sc sw dw s (fx+ i 1) n (f64+ acc (cond ((fx= c sc) sw) ((f64< w 0.0) dw) (t w)))))))
 
   ;; Two-byte width loop over code units (a surrogate pair counts as one character with the default width).
   (def- tw2 ((f Font) (s str) (i i64) (acc f64)) -> f64
@@ -598,11 +599,11 @@
   (def- rtl? ((c i64)) -> bool
     (or (and (fx>= c 1424) (fx<= c 2303)) (and (fx>= c 64285) (fx<= c 65023)) (and (fx>= c 65136) (fx<= c 65279))))
 
-  ;; True when a string holds any right-to-left character (skips the per-character path otherwise).
+  ;; True when a string holds any right-to-left character (skips whole ASCII spans).
   (def- has-rtl? ((s str) (i i64)) -> bool
-    (cond ((fx>= i (len s)) nil)
-          ((fx< (byte s i) 128) (has-rtl? s (fx+ i 1)))
-          (t (bind ((cp i64) (j i64)) (pe/utf8-next s i) (or (rtl? cp) (has-rtl? s j))))))
+    (let ((p (bytes-find-non-ascii s i)))
+      (and (fx< p (len s))
+           (bind ((cp i64) (j i64)) (pe/utf8-next s p) (or (rtl? cp) (has-rtl? s j))))))
 
   ;; pypdf's get_display_str over decoded text: neutral characters follow the current direction, a direction change
   ;; completes the current run into the output.

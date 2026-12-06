@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Affine FBIP fills: `(vec-make n init)`, `(f64-vec-make n init)` and `(apply vec xs)` bind fresh `!vec` / `!f64-vec`
+;; values that update in place, and the in-place writes never reach the fill value or the spread list.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Square each slot index into v in place.
+(def- fill-sq ((v (!vec i64)) (i i64) (n i64)) -> (!vec i64)
+  (if (fx>= i n) v (fill-sq (put v i (fx* i i)) (fx+ i 1) n)))
+
+;; Halve each lane index into v in place.
+(def- fill-half ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (fill-half (f64-vec-set v i (f64/ (f64 i) (f64 2))) (fx+ i 1) n)))
+
+;; Replace slot 0 of a fresh vector built from a spread list.
+(def- head-swap ((xs (list i64))) -> (vec i64)
+  (let (((v (!vec i64)) (apply vec xs))) (put v 0 99)))
+
+;; A shared heap fill stays intact after every slot of the vector is overwritten.
+(def- keep-fill () -> list
+  (let* ((h (list 1 2))
+         ((v (!vec any)) (vec-make 3 h))
+         (w (put (put v 0 'a) 1 'b)))
+    (list (vec-ref w 0) (vec-ref w 1) (vec-ref w 2) h (eq (vec-ref w 2) h))))
+
+;; Fresh empty and one-slot vectors from apply also bind as `!vec`.
+(def- tiny () -> list
+  (let (((e (!vec i64)) (apply vec nil))
+        ((o (!vec i64)) (apply vec (list 4))))
+    (list (vec-len e) (vec-ref (put o 0 5) 0))))
+
+(def main ()
+  (let* ((xs (list 1 2 3))
+         (sq (let (((v (!vec i64)) (vec-make 6 0))) (fill-sq v 0 6)))
+         (hf (let (((f !f64-vec) (f64-vec-make 5 (f64 "-0.0")))) (fill-half f 0 5)))
+         (big (let (((v (!vec i64)) (vec-make (dyn 70000) 1))) (fill-sq v 0 70000))))
+    (list sq (f64-vec-sum hf) (f64-vec-ref hf 4) (head-swap xs) xs (keep-fill) (tiny)
+          (vec-ref big 69999) (vec-ref big 1))))

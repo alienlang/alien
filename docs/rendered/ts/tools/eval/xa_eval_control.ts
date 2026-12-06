@@ -273,8 +273,9 @@ export function xaeEvalLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: 
       } else {
         const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
         const rest = tail(bnds);
-        const ng = xaeGenvMarkHotIf(vsym, ng0);
+        const ng1 = xaeGenvMarkHotIf(vsym, ng0);
         const nextEnv = cons(cons(vsym, v), bodyEnv);
+        const [_ok, ng] = xaeT12CheckTypedBinder(head(b), cons(cons(vsym, v), lenv), ng1, who);
         if ((rest === null)) {
           return [nextEnv, ng];
         } else {
@@ -301,7 +302,10 @@ export function xaeEvalLetstarBndsD(bnds: unknown, lenv: unknown, genv: unknown,
       const vsym = (symbolp(lhs) ? lhs : xaeExtractBindLhs(lhs));
       if ((!(vsym === null))) {
         const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
-        return xaeEvalLetstarBndsD(tail(bnds), cons(cons(vsym, v), lenv), xaeGenvMarkHotIf(vsym, ng0), d);
+        const nlenv = cons(cons(vsym, v), lenv);
+        const ng1 = xaeGenvMarkHotIf(vsym, ng0);
+        const [_ok, ng2] = xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*");
+        return xaeEvalLetstarBndsD(tail(bnds), nlenv, ng2, d);
       } else {
         return xaeRaise(("Invalid let* binding: " + xaeFormatSexp(b)));
       }
@@ -895,8 +899,7 @@ function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint
     ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d)
     : xaeEvalSeqD(body, callLenv, ng2, d)
 );
-          const sres = xaeSingle(res);
-          const ensLenv = cons(cons(sym("result"), sres), callLenv);
+          const ensLenv = xaeT12BindEnsResults(res, callLenv);
           const [_en, ng4] = xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname);
           return [res, (al_truthy(sameEnv) ? xaeUnsyncDepth(useGenv, gSync, ng4) : genv)];
         }
