@@ -42,6 +42,28 @@
     (TlsAccH1Active (spid (pid sym)) (reply (pid bool)))
     (TlsAccH2Transferred (spid (pid sym))))
 
+  ;; Per-connection pre-allocated H2 constants avoiding per-request HAMT and singleton allocations.
+  (struct H2FastCtx
+    (proto wt/WebProto)
+    (empty-body wt/ReqBody)
+    (empty-params (vec (pair str str)))
+    (json-hdrs (map str str))
+    (text-hdrs (map str str))
+    (nosniff-hdrs (map str str))
+    (trace-resp h2/H2RespMap))
+
+  ;; Build per-connection pre-allocated H2 constants once on ALPN h2 handoff.
+  (def- make-h2-fast-ctx () -> H2FastCtx
+    (make-h2fastctx
+      (wt/ProtoH2)
+      (wt/ReqEmpty)
+      #()
+      (map "content-type" "application/json; charset=utf-8" "x-content-type-options" "nosniff")
+      (map "content-type" "text/plain; charset=utf-8" "x-content-type-options" "nosniff")
+      (map "x-content-type-options" "nosniff")
+      (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff")
+        "Method Not Allowed")))
+
   ;; Draw 128 bits directly from the OS CSPRNG. If entropy is unavailable, abort rather than issue a nonce.
   (def- fresh-csp-nonce () -> str !fs-ro
     (crypto/base64url-nopad-encode (sys-random-bytes 16)))
@@ -62,7 +84,7 @@
 
   ;; Convert an H2ReqMap into a normalized WebReq for unified routing across H1 and H2. A query-free path is
   ;; shared without slicing and an empty header map skips the sorted map-keys pass.
-  (def- h2-to-webreq ((hreq h2/H2ReqMap) (peer-cert str)) -> wt/WebReq
+  (def- h2-to-webreq ((hreq h2/H2ReqMap) (peer-cert str) (ctx H2FastCtx)) -> wt/WebReq
     (let* ((raw-path (h2/acr-h2-req-path hreq))
            (qpos (bytes-find-byte raw-path 0 63))
            (path (if (fx< qpos 0) raw-path (sub raw-path 0 qpos)))
@@ -70,9 +92,9 @@
            (body (h2/acr-h2-req-body hreq))
            (hm (h2/acr-h2-req-headers hreq))
            (hlist (if (fx= (len hm) 0) nil (map-to-pairs hm (map-keys hm) nil))))
-      (wt/make-webreq (wt/ProtoH2) (h2/acr-h2-req-method hreq) path raw-q
-        (h2/acr-h2-req-authority hreq) hlist #()
-        (if (fx= (len body) 0) (wt/ReqEmpty) (wt/ReqBytes body))
+      (wt/make-webreq (h2fastctx-proto ctx) (h2/acr-h2-req-method hreq) path raw-q
+        (h2/acr-h2-req-authority hreq) hlist (h2fastctx-empty-params ctx)
+        (if (fx= (len body) 0) (h2fastctx-empty-body ctx) (wt/ReqBytes body))
         "" peer-cert 0 "")))
 
   ;; True iff s[i..n) holds an ASCII uppercase byte.
@@ -135,16 +157,45 @@
         ((wt/RespHtml doc) (html/safehtml-bytes doc))
         ((wt/RespAssetId _) ""))))
 
+  ;; Fast-path canonical single-header JSON/plain-text responses without per-request HAMT allocation or rescan.
+  (def- webresp-fast-hdrs ((hs (list (pair str str))) (ctx H2FastCtx)) -> (? (map str str))
+    (if (and (not (null hs)) (null (cdr hs)))
+      (let ((kv (car hs)))
+        (if (equal (car kv) "content-type")
+          (let ((v (cdr kv)))
+            (cond
+              ((equal v "application/json; charset=utf-8") (h2fastctx-json-hdrs ctx))
+              ((equal v "text/plain; charset=utf-8") (h2fastctx-text-hdrs ctx))
+              (t nil)))
+          nil))
+      nil))
+
   ;; Convert a handler WebResp into an H2RespMap: explicit 501 for RespAssetId, 500 for a non-final status, unsafe
   ;; HTML sink, header injection or multiple Set-Cookie, canonical nosniff, and bodyless suppression.
-  (def- webresp-to-h2 ((meth str) (resp wt/WebResp)) -> h2/H2RespMap
+  (def- webresp-to-h2 ((meth str) (resp wt/WebResp) (ctx H2FastCtx)) -> h2/H2RespMap
     (match (wt/webresp-body resp)
       ((wt/RespAssetId _) (h2-plain-resp 501 "Not Implemented: static asset streaming over TLS/H2"))
+      ((wt/RespBytes b)
+       (let* ((st (wt/webresp-status resp))
+              (fast-hm (if (wt/resp-status-final-p st)
+                         (webresp-fast-hdrs (wt/webresp-headers resp) ctx)
+                         nil)))
+         (if (not (null fast-hm))
+           (h2/acr-h2-response st fast-hm
+             (if (or (equal meth "HEAD") (wt/resp-status-bodyless-p st)) "" b))
+           (match (wt/validate-resp-headers resp)
+             ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+             ((res/Ok _)
+              (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
+                ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
+                ((res/Ok hm0)
+                 (h2/acr-h2-response st hm0
+                   (if (or (equal meth "HEAD") (wt/resp-status-bodyless-p st)) "" b)))))))))
       (_
        (match (wt/validate-resp-headers resp)
          ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
          ((res/Ok _)
-          (match (pairs-to-h2-map (wt/webresp-headers resp) (map "x-content-type-options" "nosniff") 0)
+          (match (pairs-to-h2-map (wt/webresp-headers resp) (h2fastctx-nosniff-hdrs ctx) 0)
             ((res/Err _) (h2-plain-resp 500 "Internal Server Error"))
             ((res/Ok hm0)
              (let ((st (wt/webresp-status resp)))
@@ -153,12 +204,12 @@
 
   ;; Route one H2 request: TRACE -> 405 before the handler runs; otherwise the handler sees a fresh ReqEnv
   ;; (wall clock and its own 128-bit CSP nonce) and its response passes the webresp-to-h2 checks.
-  (def- (dispatch-h2-req !e) ((hreq h2/H2ReqMap) (peer-cert str) (wall-off-s i64)
+  (def- (dispatch-h2-req !e) ((hreq h2/H2ReqMap) (peer-cert str) (wall-off-s i64) (ctx H2FastCtx)
                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> h2/H2RespMap (!io !fs-ro !e)
     (let ((meth (h2/acr-h2-req-method hreq)))
       (if (equal meth "TRACE")
-        (h2/acr-h2-response 405 (map "allow" "GET, HEAD, OPTIONS" "x-content-type-options" "nosniff") "Method Not Allowed")
-        (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert) (tls-req-env wall-off-s))))))
+        (h2fastctx-trace-resp ctx)
+        (webresp-to-h2 meth (funcall handler (h2-to-webreq hreq peer-cert ctx) (tls-req-env wall-off-s)) ctx))))
 
   ;; Incremental O(N) TLS header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE on delimiter.
   (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
@@ -310,10 +361,10 @@
               (send acc-pid (TlsAccH2Transferred me))
               (if (null tr)
                 nil
-                (progn
+                (let ((ctx (make-h2-fast-ctx)))
                   (h2/acr-h2-serve-transport tr
                     (lambda ((hreq h2/H2ReqMap)) -> h2/H2RespMap
-                      (dispatch-h2-req hreq pcert wall-off-s handler)))
+                      (dispatch-h2-req hreq pcert wall-off-s ctx handler)))
                   t)))
             (let (((rep (pid bool)) (self)))
               (send acc-pid (TlsAccH1Active me rep))
