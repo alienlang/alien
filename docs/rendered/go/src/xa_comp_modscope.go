@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -53,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -80,6 +82,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -117,6 +120,22 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alDel(m map[any]any, k any) map[any]any {
+	out := make(map[any]any, len(m))
+	for mk, mv := range m { if mk != k { out[mk] = mv } }
+	return out
+}
+func alApply(fn any, args any) any { _ = args; return fn }
 
 // Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
 func xaModOwnTraitMethods(body any, acc any) any {
@@ -724,13 +743,9 @@ func xaModTraitForms(forms any, acc any) any {
 	}
 }
 
-// Privacy map of one XAO compilation unit: what its own `(module ...)` forms declare, plus, for a unit the linker
-// compiles from its authenticated `.xme` expansion (`xme-p`), the entries the record of that expansion adds for the
-// modules it already flattened away. The union is additive and this unit's own module ownership always wins, so a
-// record can only make more names private; every other path never reads one, and the frontend rejects it there.
-func xaModUnitPrivmap(forms0 any, ifm any, xmeP any) any {
-	own := func() any { if alTruthy(xaModHasFormsP(forms0)) { return alTail(xaModUnitIface(forms0, ifm)) }; return nil }()
-	xme := func() any { if alTruthy(xmeP) { return alTail(xaModXaoPrivmeta(forms0)) }; return nil }()
+// Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+func xaModUnitPrivmap(forms any, ifm any, xme any) any {
+	own := func() any { if alTruthy(xaModHasFormsP(forms)) { return alTail(xaModUnitIface(forms, ifm)) }; return nil }()
 	if (xme == nil) {
 		return own
 	} else {
@@ -751,17 +766,16 @@ func xaModPrivUnion(ks any, src any, dst any) any {
 	}
 }
 
-// Prints the privacy map of an expansion as the `(__xa_mod_priv_meta ...)` record of a cross-unit `.xme` body, the
-// only carrier of module privacy past flattening. The record is compiler-written into the linker's authenticated
-// cache and is read back only by the XAO compile and interface entry points (`xa-mod-xao-privmeta`): every other
-// frontend rejects it as an internal op, so user source can never supply one.
-func xaModPrivmetaSrc(privmap any) any {
-	if (privmap == nil) {
+// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+func xaModPrivmetaSrc(privmap any, aliases any) any {
+	if ((privmap == nil) && (aliases == nil)) {
 		return nil
 	} else {
-		return []any{
-			alSym("__xa_mod_priv_meta"),
-			[]any{alSym("quote"), xaModPrivAlist(xaAvlKeysStk([]any{privmap}, nil), privmap, nil)},
+		pm := []any{alSym("quote"), xaModPrivAlist(xaAvlKeysStk([]any{privmap}, nil), privmap, nil)}
+		if (aliases == nil) {
+			return []any{alSym("__xa_mod_priv_meta"), pm}
+		} else {
+			return []any{alSym("__xa_mod_priv_meta"), pm, []any{alSym("quote"), aliases}}
 		}
 	}
 }
@@ -790,26 +804,31 @@ func xaModHasPrivmetaP(forms any) any {
 	}
 }
 
-// Strips the privacy records of an XAO unit body, returning `(forms . privmap)`. Only the XAO entry points call
-// this: everywhere else the record stays forbidden user input.
+// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 func xaModXaoPrivmeta(forms any) any {
 	if (xaModHasPrivmetaP(forms) == nil) {
 		return alCons(forms, nil)
 	} else {
-		return xaModXaoPrivmetaLoop(forms, nil, nil)
+		return xaModXaoPrivmetaLoop(forms, nil, nil, nil)
 	}
 }
 
-// Accumulating half of `xa-mod-xao-privmeta`.
-func xaModXaoPrivmetaLoop(forms any, pm any, acc any) any {
+// Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+func xaModXaoPrivmetaLoop(forms any, pm any, aliases any, acc any) any {
 	if (pairp(forms) == nil) {
-		return alCons(reverse(acc), pm)
+		return alCons(xaXmeRestoreAliases(reverse(acc), aliases), pm)
 	} else {
 		f := alHead(forms)
 		if alEqual(xaMpmHead(f), "__xa_mod_priv_meta") {
-			return xaModXaoPrivmetaLoop(alTail(forms), xaModPrivFromSrc(xaListNthSafe(f, 1), pm), acc)
+			a := xaListNthSafe(f, 2)
+			return xaModXaoPrivmetaLoop(
+				alTail(forms),
+				xaModPrivFromSrc(xaListNthSafe(f, 1), pm),
+				func() any { if (pairp(a) && alEq(alHead(a), alSym("quote"))) { return xaListNthSafe(a, 1) }; return aliases }(),
+				acc,
+			)
 		} else {
-			return xaModXaoPrivmetaLoop(alTail(forms), pm, alCons(f, acc))
+			return xaModXaoPrivmetaLoop(alTail(forms), pm, aliases, alCons(f, acc))
 		}
 	}
 }
@@ -1112,22 +1131,38 @@ func xaXifPubTraitMetas(metas any, privmap any, sigTypes any, acc any) any {
 	}
 }
 
-// Expand macros and modules in `forms0` and print the resulting canonical Alien source program, module-preserving
-// (`xa-mpp-source`) when that provably matches the flattened expansion. Flattened text cannot express which struct,
-// data and trait helpers a module keeps private, so a module program that falls back to it is printed behind the
-// `xa-mod-nocache-marker` line and the CLI compiles it directly instead of caching that text.
+// Print the canonical macro expansion for tooling, preserving module structure when possible.
 // !caps: (!try !jit)
 func xaExpandProgramSource(forms0 any) any {
+	return xaExpandProgramSourceMode(forms0, nil)
+}
+
+// Return only the nocache marker when the expansion cannot be safely read back for compilation.
+// !caps: (!try !jit)
+func xaExpandProgramSourceCacheable(forms0 any) any {
+	return xaExpandProgramSourceMode(forms0, true)
+}
+
+// Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+// !caps: (!try !jit)
+func xaExpandProgramSourceMode(forms0 any, cacheable any) any {
 	fp := xaExpandProgramPm(forms0, nil)
 	forms := alHead(fp)
 	if (forms == nil) {
 		return ""
+	} else if (alTruthy(cacheable) && alTruthy(xaEsqLoop(forms, map[any]any{}))) {
+		return ";; xa-nocache: shared vector literal\n"
 	} else {
 		mp := xaMppSource(forms0, forms)
 		if stringp(mp) {
 			return mp
 		} else {
-			return alCat(func() any { if alTruthy(xaModFlatDropsPrivacyP(forms, alTail(fp))) { return xaModNocacheMarker() }; return "" }(), xaFmtSrcProgLoop(forms, nil, xaStdLparen(), xaStdRparen()))
+			losesP := xaModFlatDropsPrivacyP(forms, alTail(fp))
+			if (alTruthy(cacheable) && alTruthy(losesP)) {
+				return ";; xa-nocache: flattened module privacy\n"
+			} else {
+				return alCat(func() any { if alTruthy(losesP) { return xaModNocacheMarker() }; return "" }(), xaFmtSrcProgLoop(forms, nil, xaStdLparen(), xaStdRparen()))
+			}
 		}
 	}
 }
@@ -1285,5 +1320,292 @@ func xaXaoIfaceWithXme(forms0 any, extforms any) any {
 // !caps: !jit
 func xaXaoIfaceXme(forms0 any) any {
 	return xaXaoIfaceCore(forms0, nil, nil, true, true)
+}
+
+// Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+// objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+func xaXmeVecAliases(forms any) any {
+	return xaXmeAliasScan([]any{forms}, map[any]any{}, 0, nil)
+}
+
+// Match the source printer's raw and normalized vector forms, including quoted and nested data.
+func xaXmeVecP(x any) any {
+	return alOr(vecp(x), func() any { return xaFmtSrcIsVeclitP(x) })
+}
+
+// Return the vector's elements in source order regardless of its representation.
+func xaXmeVecElems(x any) any {
+	if vecp(x) {
+		return xaXmeRawElems(x, alWrap((alLen(x) - 1)), nil)
+	} else {
+		return alTail(x)
+	}
+}
+
+// Build the sequence of children without recursion on vector depth.
+func xaXmeRawElems(x any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		return xaXmeRawElems(x, alWrap((i - 1)), alCons(alVecRef(x, i), acc))
+	}
+}
+
+// Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+func xaXmeAliasFind(entries any, x any, fuel any) any {
+	if ((entries == nil) || (fuel == 0)) {
+		return nil
+	} else if alEq(alHead(alHead(entries)), x) {
+		return alTail(alHead(entries))
+	} else {
+		return xaXmeAliasFind(alTail(entries), x, alWrap((fuel - 1)))
+	}
+}
+
+// Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+func xaXmeAliasScan(stk any, seen any, i any, aliases any) any {
+	if (stk == nil) {
+		return reverse(aliases)
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if alTruthy(xaXmeVecP(x)) {
+			key := xaEsqKey(x)
+			ents := alGet(seen, key)
+			hit := xaXmeAliasFind(ents, x, 256)
+			kids := xaAppendFast(xaXmeVecElems(x), rest)
+			if (hit == nil) {
+				return xaXmeAliasScan(kids, alPut(seen, key, alCons(alCons(x, i), ents)), alWrap((i + 1)), aliases)
+			} else {
+				return xaXmeAliasScan(kids, seen, alWrap((i + 1)), alCons([]any{i, hit}, aliases))
+			}
+		} else if pairp(x) {
+			return xaXmeAliasScan(alCons(alHead(x), alCons(alTail(x), rest)), seen, i, aliases)
+		} else {
+			return xaXmeAliasScan(rest, seen, i, aliases)
+		}
+	}
+}
+
+// Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+func xaXmeAliasIndex(aliases any, idx any, prev any) any {
+	if (aliases == nil) {
+		return idx
+	} else {
+		a := func() any { if pairp(aliases) { return alHead(aliases) }; return nil }()
+		if (pairp(a) &&
+			pairp(alTail(a)) &&
+			(alTail(alTail(a)) == nil) &&
+			numberp(alHead(a)) &&
+			(!f64p(alHead(a))) &&
+			numberp(nth(1, a)) &&
+			(!(f64p(nth(1, a)))) &&
+			(alHead(a) > prev) &&
+			(nth(1, a) >= 0) &&
+			(nth(1, a) < alHead(a))) {
+			prior := nth(1, a)
+			return xaXmeAliasIndex(alTail(aliases), alPut(alPut(idx, prior, prior), alHead(a), prior), alHead(a))
+		} else {
+			panic("Malformed XME vector identity metadata")
+		}
+	}
+}
+
+// Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+func xaXmeRestoreAliases(forms any, aliases any) any {
+	if (aliases == nil) {
+		return forms
+	} else {
+		return xaXmeRestoreLoop(
+			[]any{alCons(0, xaNormVecLits(forms))},
+			nil,
+			0,
+			xaXmeAliasIndex(aliases, map[any]any{}, -1),
+			map[any]any{},
+		)
+	}
+}
+
+// Schedule vector children from right to left so the explicit worklist visits them in source order.
+func xaXmeRestoreKids(rev any, stk any) any {
+	if (rev == nil) {
+		return stk
+	} else {
+		return xaXmeRestoreKids(alTail(rev), alCons(alCons(0, alHead(rev)), stk))
+	}
+}
+
+// Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+func xaXmeRestoreLoop(stk any, vals any, i any, pending any, saved any) any {
+	if (stk == nil) {
+		if (alLen(pending) == 0) {
+			return alHead(vals)
+		} else {
+			panic("Unresolved XME vector identity metadata")
+		}
+	} else {
+		fr := alHead(stk)
+		kind := alHead(fr)
+		x := alTail(fr)
+		rest := alTail(stk)
+		if alEq(kind, 1) {
+			a := nth(1, vals)
+			d := alHead(vals)
+			return xaXmeRestoreLoop(
+				rest,
+				alCons(func() any { if (alEq(a, alHead(x)) && alEq(d, alTail(x))) { return x }; return alCons(a, d) }(), alTail(alTail(vals))),
+				i,
+				pending,
+				saved,
+			)
+		} else if alEq(kind, 2) {
+			ord := nth(0, x)
+			orig := nth(1, x)
+			kids := nth(2, x)
+			p := xaNvlPopN(xaListLen(kids), vals, nil)
+			elems := alHead(p)
+			prior := alGet(pending, ord)
+			if ((!(prior == nil)) && (!(alEq(ord, prior)))) {
+				v := alGet(saved, prior)
+				if (v == nil) {
+					panic("Missing XME vector identity target")
+				} else {
+					return xaXmeRestoreLoop(rest, alCons(v, alTail(p)), i, alDel(pending, ord), saved)
+				}
+			} else {
+				v := func() any {
+					if alTruthy(xaNvlSameP(elems, kids)) {
+						return orig
+					} else if vecp(orig) {
+						return alApply(vec, elems)
+					} else {
+						return alCons(alSym("__xa_vec_lit"), elems)
+					}
+				}()
+				if (prior == nil) {
+					return xaXmeRestoreLoop(rest, alCons(v, alTail(p)), i, pending, saved)
+				} else {
+					return xaXmeRestoreLoop(rest, alCons(v, alTail(p)), i, alDel(pending, ord), alPut(saved, ord, v))
+				}
+			}
+		} else if alTruthy(xaXmeVecP(x)) {
+			kids := xaXmeVecElems(x)
+			resume := alCons(alCons(2, []any{i, x, kids}), rest)
+			return xaXmeRestoreLoop(xaXmeRestoreKids(reverse(kids), resume), vals, alWrap((i + 1)), pending, saved)
+		} else if pairp(x) {
+			return xaXmeRestoreLoop(
+				alCons(alCons(0, alHead(x)), alCons(alCons(0, alTail(x)), alCons(alCons(1, x), rest))),
+				vals,
+				i,
+				pending,
+				saved,
+			)
+		} else {
+			return xaXmeRestoreLoop(rest, alCons(x, vals), i, pending, saved)
+		}
+	}
+}
+
+// Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+// !caps: !jit
+func xaXaoExpandUnitXme(unitForms any, preludeItems any, unitIdxStr any) any {
+	res := xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr)
+	forms := xaNormVecLits(nth(0, res))
+	hdr := alCat(";; xao-xme-meta: ", alCat(xaStdFormatSexp([]any{nth(1, res), nth(2, res)}), "\n"))
+	meta := xaModPrivmetaSrc(nth(3, res), xaXmeVecAliases(forms))
+	out := func() any { if (meta == nil) { return forms }; return xaAppendFast(forms, []any{meta}) }()
+	body := func() any { if (out == nil) { return "" }; return xaFmtSrcProgLoop(out, nil, xaStdLparen(), xaStdRparen()) }()
+	return alCat(hdr, body)
+}
+
+// Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+func xaEsqFind(ents any, d any, lim any) any {
+	if (ents == nil) {
+		return alSym("miss")
+	} else if (lim <= 0) {
+		return alSym("full")
+	} else if alEq(alHead(ents), d) {
+		return alSym("hit")
+	} else {
+		return xaEsqFind(alTail(ents), d, alWrap((lim - 1)))
+	}
+}
+
+// Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+func xaEsqPlen(x any, n any) any {
+	if pairp(x) {
+		return xaEsqPlen(alTail(x), alWrap((n + 1)))
+	} else {
+		return n
+	}
+}
+
+// Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+func xaEsqKey(d any) any {
+	if alTruthy(xaAirLSmallSexpP(d, nil, 128)) {
+		return alCat("C:", xaStdFormatSexp(d))
+	} else if vecp(d) {
+		return alCat("V:", numberToString(alLen(d)))
+	} else {
+		return alCat("L:", numberToString(xaEsqPlen(d, 0)))
+	}
+}
+
+// Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+func xaEsqVecP(d any) any {
+	return (vecp(d) ||
+		(pairp(d) && symbolp(alHead(d)) && alEqual(symbolToString(alHead(d)), "__xa_vec_lit")))
+}
+
+// Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+func xaEsqNote(d any, seen any) any {
+	k := xaEsqKey(d)
+	ents := alGet(seen, k)
+	if alEq(xaEsqFind(ents, d, 256), alSym("miss")) {
+		return alPut(seen, k, alCons(d, ents))
+	} else {
+		return nil
+	}
+}
+
+// Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+func xaEsqLoop(stk any, seen any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if vecp(x) {
+			s1 := xaEsqNote(x, seen)
+			if (s1 == nil) {
+				return true
+			} else {
+				return xaEsqLoop(rest, s1)
+			}
+		} else if (!pairp(x)) {
+			return xaEsqLoop(rest, seen)
+		} else if (symbolp(alHead(x)) && alEqual(symbolToString(alHead(x)), "quote") && pairp(alTail(x))) {
+			d := alHead(alTail(x))
+			if alTruthy(xaEsqVecP(d)) {
+				s1 := xaEsqNote(d, seen)
+				if (s1 == nil) {
+					return true
+				} else {
+					return xaEsqLoop(rest, s1)
+				}
+			} else {
+				return xaEsqLoop(rest, seen)
+			}
+		} else if alTruthy(xaEsqVecP(x)) {
+			s1 := xaEsqNote(x, seen)
+			if (s1 == nil) {
+				return true
+			} else {
+				return xaEsqLoop(rest, s1)
+			}
+		} else {
+			return xaEsqLoop(alCons(alHead(x), alCons(alTail(x), rest)), seen)
+		}
+	}
 }
 

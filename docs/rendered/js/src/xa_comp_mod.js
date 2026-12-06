@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1113 fns, 0 structs | 124 effectful]
+// [Alien pure view (js) | 1112 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4791,9 +4791,9 @@ function xaXaoOptHooksA64(localSet, force_2) {
 /** @caps (!jit !io !try) */
 function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const uforms = (al_truthy(xmeP) ? head(xaModXaoPrivmeta(forms0)) : forms0);
-  const mforms = xaExpandProgramIf(uforms, ifm);
-  const privmap = xaModUnitPrivmap(forms0, ifm, xmeP);
+  const unit = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const mforms = xaExpandProgramIf(head(unit), ifm);
+  const privmap = xaModUnitPrivmap(head(unit), ifm, tail(unit));
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -5184,9 +5184,9 @@ function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
 /** @caps (!jit !io !try) */
 function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const uforms = (al_truthy(xmeP) ? head(xaModXaoPrivmeta(forms0)) : forms0);
-  const mforms = xaExpandProgramIf(uforms, ifm);
-  const privmap = xaModUnitPrivmap(forms0, ifm, xmeP);
+  const unit = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const mforms = xaExpandProgramIf(head(unit), ifm);
+  const privmap = xaModUnitPrivmap(head(unit), ifm, tail(unit));
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -12608,21 +12608,6 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
 /** @caps !jit */
 function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
   return nth(0n, xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr));
-}
-
-/**
- * Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
- * wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
- * a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
- */
-/** @caps !jit */
-function xaXaoExpandUnitXme(unitForms, preludeItems, unitIdxStr) {
-  const res = xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr);
-  const hdr = (";; xao-xme-meta: " + (xaStdFormatSexp([nth(1n, res), nth(2n, res)]) + "\n"));
-  const pmf = xaModPrivmetaSrc(nth(3n, res));
-  const out = ((pmf === null) ? nth(0n, res) : xaAppendFast(nth(0n, res), [pmf]));
-  const body = ((out === null) ? "" : xaFmtSrcProgLoop(out, null, xaStdLparen(), xaStdRparen()));
-  return (hdr + body);
 }
 
 /** Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string. */
@@ -22652,6 +22637,11 @@ function xaExpandModulePrivateMacrosSource(forms0) {
       ));
       const exps = xaMpmExportSet(hdrs, null);
       const _k = xaMpmChkExportsKept(xaAvlKeysStk([exps], null), xaMpmDefNames(body, null), xaMpmDefNames(ebody, null));
+      const _sv = (
+        (al_truthy(xaEsqLoop(ebody, new Map())) || al_truthy(xaEsqLoop(ref, new Map())))
+          ? xaMpmReject("macro expansion shares a vector literal")
+          : true
+      );
       const out = cons(sym("module"), cons(mname, xaAppendFast(hdrs, ebody)));
       const txt = xaMpmUnwrap("format", xaTry(
         (() => {

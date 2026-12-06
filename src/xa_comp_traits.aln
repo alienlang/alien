@@ -3777,19 +3777,8 @@
 (def xa-nvl-pk3 (rev i ma mb mc stk)
   (if (null rev)
     stk
-    (xa-nvl-pk3 (cdr rev)
-      (- i 1)
-      ma
-      mb
-      mc
-      (cons
-        (cons
-          (cond
-            ((equal i 0) ma)
-            ((equal i 1) mb)
-            (t mc))
-          (car rev))
-        stk))))
+    (let ((m (cond ((equal i 0) ma) ((equal i 1) mb) (t mc))))
+      (xa-nvl-pk3 (cdr rev) (- i 1) ma mb mc (cons (cons m (car rev)) stk)))))
 
 ;; Counts the proper prefix length of a possibly dotted list during literal normalization.
 (def xa-nvl-list-len (x n)
@@ -3801,9 +3790,14 @@
 
 ;; Pops `n` normalized values off the value stack and conses them onto `acc` to rebuild a list or vector literal.
 (def xa-nvl-pop-n (n vals acc)
-  (if (equal n 0)
-    (cons acc vals)
-    (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+  (if (equal n 0) (cons acc vals) (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+(def xa-nvl-same-p (a b)
+  (cond
+    ((eq a b) t)
+    ((and (pairp a) (pairp b) (eq (car a) (car b))) (xa-nvl-same-p (cdr a) (cdr b)))
+    (t nil)))
 
 ;; Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 ;; and wraps in `(quote <f64>)` in code.
@@ -3845,8 +3839,8 @@
        (let* ((n (xa-nvl-list-len x 0))
               (dtl (xa-nvl-list-tail x))
               (stk1 (if (not (null dtl))
-                      (cons (cons kind dtl) (cons (cons 7 n) stk))
-                      (cons (cons 2 (cons n nil)) stk))))
+                      (cons (cons kind dtl) (cons (cons 7 (cons n x)) stk))
+                      (cons (cons 2 (list n nil x)) stk))))
          (xa-nvl-loop
            (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) kind kind kind stk1)
            vals)))
@@ -3854,15 +3848,15 @@
             (pairp tl) (null (cdr tl)))
        (let ((nk (if (equal kind 10) 1 (- kind 1))))
          (xa-nvl-loop
-           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
            vals)))
       ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
        (xa-nvl-loop
-         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
          vals))
       (t
        (xa-nvl-loop
-         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 x) stk)))
          vals)))))
 
 ;; Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
@@ -3876,8 +3870,8 @@
            (stk1 (if (and (not (null tl))
                           (or (equal kind 4)
                               (and (equal kind 6) (f64p tl))))
-                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                   (cons (cons 2 (cons n tl)) stk))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 (cons n x)) stk))
+                   (cons (cons 2 (list n tl x)) stk))))
       (xa-nvl-loop
         (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
         vals))))
@@ -3893,7 +3887,7 @@
     (t (xa-nvl-loop stk (cons x vals)))))
 
 ;; Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
-;; data-reader paths.
+;; data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
 (def xa-nvl-loop (stk vals)
   (if (null stk)
     (car vals)
@@ -3902,16 +3896,18 @@
            (x (cdr fr)))
       (cond
         ((equal kind 2)
-         (let ((pr (xa-nvl-pop-n (car x) vals (cdr x))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) vals (nth 1 x))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (nth 2 x)) (nth 2 x) (car pr)) (cdr pr)))))
         ((equal kind 3)
          (let ((pr (xa-nvl-pop-n x vals nil)))
            (xa-nvl-loop (cdr stk) (cons (cons '__xa_vec_lit (car pr)) (cdr pr)))))
         ((equal kind 7)
-         (let ((pr (xa-nvl-pop-n x (cdr vals) (car vals))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) (cdr vals) (car vals))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (cdr x)) (cdr x) (car pr)) (cdr pr)))))
         ((equal kind 8)
-         (xa-nvl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
+         (let ((a (car (cdr vals)))
+               (d (car vals)))
+           (xa-nvl-loop (cdr stk) (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))))))
         (t (xa-nvl-visit kind x (cdr stk) vals))))))
 
 ;; Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
