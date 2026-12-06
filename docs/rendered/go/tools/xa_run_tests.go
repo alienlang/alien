@@ -3731,6 +3731,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-timeseries-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"timeseries"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-search-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"search"}),
