@@ -1,0 +1,399 @@
+;;; One-call multi-tensor transfers for CPU and CUDA daemons. The MLB1 format is
+;;; defined in ext/ml/rt_bulk_io.h. Small uploads use the SHM request tail;
+;;; large frames use a reusable arena. Serialize each session through the entire
+;;; handoff (including the readback), and stop the session after a transport timeout.
+
+(module exp.ml.runtime_bulk
+  (import exp.ml.runtime :as rt)
+  (import exp.str :as s)
+  (import result :as r)
+  (export BulkTensor make-bulktensor bulktensor-dtype bulktensor-numel bulktensor-bytes
+          BulkView bulkview-dtype bulkview-numel bulkview-handle bulkview-bytes
+          rt-pack-multi rt-unpack-multi rt-upload-multi-frame
+          rt-upload-multi-bytes rt-upload-multi-into rt-download-multi-bytes
+          ArenaView arenaview-dtype arenaview-numel arenaview-handle arenaview-size
+          arena-read-bytes rt-with-download-multi-arena)
+
+  ;; Raw little-endian tensor storage, as accepted by single-tensor rt-upload-bytes.
+  (struct BulkTensor (dtype str) (numel i64) (bytes str))
+
+  ;; A validated tensor view borrows its bytes from the one immutable response frame.
+  (struct BulkView (dtype str) (numel i64) (handle i64) (bytes slice))
+
+  ;; Keeps offsets, lengths and multiplication bounded well within fixnum range.
+  (def- frame-cap () -> i64 67108864)
+
+  ;; V1 dtype order is part of MLB1; keep it in sync with the C enum.
+  (def- dtype-names () -> (vec str)
+    (vec "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8"))
+
+  ;; Return the element width of a validated wire dtype.
+  (def- dtype-width ((code i64)) -> i64
+    (case code
+      ((0 2 3) 4)
+      ((1 4 5) 8)
+      ((7 8) 2)
+      (else 1)))
+
+  ;; Look up a wire dtype, returning -1 for a spelling outside V1.
+  (def- dtype-code ((dt str)) -> i64
+    (case dt
+      ("f32" 0) ("f64" 1) ("i32" 2) ("u32" 3) ("i64" 4)
+      ("u64" 5) ("bool" 6) ("f16" 7) ("bf16" 8) ("u8" 9)
+      (else -1)))
+
+  ;; Round a payload cursor bounded by frame-cap; frame-cap + 7 still fits in a fixnum.
+  (def- align8 ((n i64)) -> i64
+    (fxand (fx+ n 7) -8))
+
+  ;; MLB1 u64 values are nonnegative fixnums; the C daemon handles the full wire width.
+  (def- word64 ((n i64)) -> str
+    (cat (bytes-u32 n) (bytes-u32 (fxshr n 32))))
+
+  ;; Refuse a wire value above the representable positive fixnum domain.
+  (def- get64 ((buf str) (off i64)) -> i64
+    (let ((hi (bytes-u32-at buf (fx+ off 4))))
+      (if (fx>= hi 268435456)
+        -1
+        (fx+ (bytes-u32-at buf off) (fxshl hi 32)))))
+
+  ;; Encode one descriptor; numel and byte ranges have already been validated.
+  (def- descriptor ((code i64) (n i64) (off i64) (size i64) (h i64)) -> str
+    (cat (bytes-u32 code) (bytes-u32 0) (word64 n) (bytes-u32 off) (bytes-u32 size) (word64 h)))
+
+  ;; Keep large tensor strings intact so arena publication never packs them into a new string.
+  (struct UploadPlan (size i64) (header str) (payload (list str)))
+
+  ;; Build metadata and a list of original payloads and padding before touching any transport.
+  (def- pack-loop ((xs (list BulkTensor)) (hs (list i64)) (into bool) (end i64)
+                   (desc (list str)) (data (list str))) -> (r/Result UploadPlan str)
+    (if (null xs)
+      (r/Ok (make-uploadplan end (bytes-concat (reverse desc)) (reverse data)))
+      (let* ((x (car xs))
+             (h (if into (car hs) 0))
+             (raw (bulktensor-bytes x))
+             (n (bulktensor-numel x))
+             (code (dtype-code (bulktensor-dtype x)))
+             (off (align8 end))
+             (size (len raw)))
+        (cond
+          ((or (fx< code 0) (fx< n 0) (fx> n (frame-cap))) (r/Err "invalid bulk dtype or numel"))
+          ((or (fx> size (fx- (frame-cap) off)) (not (fx= size (fx* n (dtype-width code)))))
+           (r/Err "bulk tensor byte count mismatch or frame exceeds 64 MiB"))
+          ((and into (fx<= h 0)) (r/Err "invalid bulk target handle"))
+          (t (pack-loop (cdr xs) (if into (cdr hs) nil) into (fx+ off size)
+                        (cons (descriptor code n off size h) desc)
+                        (cons raw (if (fx= off end) data
+                                    (cons (sub (word64 0) 0 (fx- off end)) data)))))))))
+
+  ;; Plan either a fresh upload or an in-place update (one target per input).
+  (def- plan-upload ((xs (list BulkTensor)) (targets (list i64))) -> (r/Result UploadPlan str)
+    (let ((n (len xs)))
+      (if (or (fx< n 1) (fx> n 256) (and (not (null targets)) (not (fx= n (len targets)))))
+        (r/Err "bulk upload requires 1..256 tensors and matching targets, if supplied")
+        (pack-loop xs targets (not (null targets)) (fx+ 8 (fx* 32 n))
+                   (list (cat "MLB1" (bytes-u32 n))) nil))))
+
+  ;; Materialize MLB1 only for the explicit codec and the small ring or legacy blob transports.
+  (def- plan-frame ((p UploadPlan)) -> str
+    (bytes-concat (cons (uploadplan-header p) (uploadplan-payload p))))
+
+  ;; Pack one fresh upload (no targets) or one update (one target per tensor).
+  (def rt-pack-multi ((xs (list BulkTensor)) (targets (list i64))) -> (r/Result str str)
+    (match (plan-upload xs targets)
+      ((r/Err e) (r/Err e))
+      ((r/Ok p) (r/Ok (plan-frame p)))))
+
+  ;; Decode metadata independently of the backing storage. The offsets refer to the MLB1 frame.
+  (struct BulkRange (dtype str) (numel i64) (handle i64) (off i64) (size i64))
+
+  ;; Validate one stable descriptor snapshot against the actual payload size.
+  (def- unpack-loop ((buf str) (size i64) (i i64) (n i64) (end i64) (acc (list BulkRange)))
+    -> (r/Result (list BulkRange) str)
+    (if (fx= i n)
+      (if (fx= end size) (r/Ok (reverse acc)) (r/Err "trailing bulk frame bytes"))
+      (let* ((d (fx+ 8 (fx* 32 i)))
+             (code (bytes-u32-at buf d))
+             (reserved (bytes-u32-at buf (fx+ d 4)))
+             (numel (get64 buf (fx+ d 8)))
+             (off (bytes-u32-at buf (fx+ d 16)))
+             (bytes (bytes-u32-at buf (fx+ d 20)))
+             (h (get64 buf (fx+ d 24)))
+             (next (fx+ off bytes)))
+        (if (or (fx> code 9) (not (fx= reserved 0)) (fx< h 0) (fx< numel 0)
+                (fx> numel (frame-cap)) (not (fx= off (align8 end))) (fx> next size)
+                (not (fx= bytes (fx* numel (dtype-width code)))))
+          (r/Err "invalid bulk frame descriptor")
+          (unpack-loop buf size (fx+ i 1) n next
+                       (cons (make-bulkrange (at (dtype-names) code) numel h off bytes) acc))))))
+
+  ;; Check header and extent before decoding fields; callers may supply only the metadata prefix.
+  (def- unpack-ranges ((buf str) (size i64)) -> (r/Result (list BulkRange) str)
+    (if (or (fx< (len buf) 8) (fx> size (frame-cap)) (not (string-eq-at buf 0 "MLB1")))
+      (r/Err "invalid bulk frame header")
+      (let* ((n (bytes-u32-at buf 4))
+             (end (fx+ 8 (fx* 32 n))))
+        (if (or (fx< n 1) (fx> n 256) (fx> end (len buf)))
+          (r/Err "invalid or truncated bulk descriptor table")
+          (unpack-loop buf size 0 n end nil)))))
+
+  ;; Convert checked ranges to immutable slices of the owned response.
+  (def- make-views ((buf str) (ranges (list BulkRange)) (acc (list BulkView))) -> (list BulkView)
+    (if (null ranges) (reverse acc)
+      (let* ((v (car ranges)) (off (bulkrange-off v)))
+        (make-views buf (cdr ranges)
+                    (cons (make-bulkview (bulkrange-dtype v) (bulkrange-numel v) (bulkrange-handle v)
+                                         (slice buf off (fx+ off (bulkrange-size v)))) acc)))))
+
+  ;; Verify the complete frame before exposing any tensor view.
+  (def rt-unpack-multi ((buf str)) -> (r/Result (list BulkView) str)
+    (match (unpack-ranges buf (len buf))
+      ((r/Err e) (r/Err e))
+      ((r/Ok ranges) (r/Ok (make-views buf ranges nil)))))
+
+  ;; Scan a canonical positive decimal list without allocating substrings or overflowing fixnums.
+  (def- reply-handles ((buf str) (i i64) (h i64) (left i64) (acc (list i64))) -> (r/Result (list i64) str)
+    (cond
+      ((fx= i (len buf))
+       (if (and (fx= left 1) (fx> h 0)) (r/Ok (reverse (cons h acc)))
+         (r/Err "missing bulk upload handles")))
+      ((fx<= left 0) (r/Err "extra bulk upload handles"))
+      (t (let ((d (fx- (byte buf i) 48)))
+           (cond
+             ((and (fx= d -16) (fx> h 0)) (reply-handles buf (fx+ i 1) 0 (fx- left 1) (cons h acc)))
+             ((or (fx< d 0) (fx> d 9) (and (fx= h 0) (fx= d 0))
+                  (fx> h 115292150460684697) (and (fx= h 115292150460684697) (fx> d 5)))
+              (r/Err "invalid bulk upload handle"))
+             (t (reply-handles buf (fx+ i 1) (fx+ (fx* h 10) d) left acc)))))))
+
+  ;; Abstract over the V1 client's legacy (ok . any) convention at the I/O boundary.
+  (def- command ((sess rt/RtSession) (cmd str)) -> (r/Result str str) (!io !net !try)
+    (let ((rep (rt/rt-rpc sess cmd)))
+      (if (eq (car rep) 'ok) (r/Ok (cdr rep)) (r/Err (cdr rep)))))
+
+  ;; Legacy fallback for daemons without the sealed arena or the SHM bulk verbs.
+  (def- upload-blob ((sess rt/RtSession) (frame str) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (let* ((n (len frame))
+           (path (cat (rt/rtsession-dir sess) "/bulk-in.bin")))
+      (if (or (fx< n 8) (fx> n (frame-cap)))
+        (r/Err "invalid bulk frame size")
+        (let ((wr (xa-try (lambda () (bytes-write-file frame path 384)))))
+          (if (eq (at wr 0) 'ok)
+            (let ((rep (command sess (cat (if into "UPLOAD_MULTI_INTO " "UPLOAD_MULTI ") (str n)))))
+              (match rep
+                ((r/Err e) (progn (xa-try (lambda () (sys-unlink path))) (r/Err e)))
+                ((r/Ok s) (reply-handles s 0 0 (bytes-u32-at frame 4) nil))))
+            (progn
+              (xa-try (lambda () (sys-unlink path)))
+              (r/Err (cat "could not write bulk frame: " (str (at wr 1))))))))))
+
+  ;; Place small frames at the end of the existing ring request buffer, leaving room for the V1 line.
+  (def- ring-offset ((sess rt/RtSession) (n i64)) -> i64
+    (let ((cap (rt/rtsession-shm-cap sess)))
+      (if (and (fx> (rt/rtsession-shm-handle sess) 0) (fx<= n 262144) (fx<= (fx+ n 136) cap))
+        (fx- (fx+ cap 56) n) -1)))
+
+  ;; The daemon exposes its sealed Linux memfd in the private session directory on first use.
+  ;; A negative success value means this daemon only supports the portable one-shot files.
+  (def- arena-fd ((sess rt/RtSession) (write? bool)) -> (r/Result i64 str) (!io !fs !net !try)
+    (let* ((path (cat (rt/rtsession-dir sess) (if write? "/bulk-arena-in.bin" "/bulk-arena-out.bin")))
+           (flags (if write? 1 0))
+           (fd (fd-open path flags 0)))
+      (if (fx>= fd 0) (r/Ok fd)
+        (match (command sess (if write? "UPLOAD_MULTI_RESERVE in" "UPLOAD_MULTI_RESERVE out"))
+          ((r/Err e) (if (or (s/contains e "ERR_UNSUPPORTED") (s/contains e "ERR_PARSE unknown verb"))
+                        (r/Ok -1) (r/Err e)))
+          ((r/Ok _) (r/Ok (fd-open path flags 0)))))))
+
+  ;; Fill preallocated file pages by offset. A failed or short write never publishes the ticket.
+  (def- write-pieces ((fd i64) (xs (list str)) (off i64)) -> bool !fs
+    (if (null xs) t
+      (let* ((x (car xs)) (n (len x)))
+        (and (fx= (fd-pwrite fd x off) n) (write-pieces fd (cdr xs) (fx+ off n))))))
+
+  ;; Publish after closing the fd, and require the one matching RPC response.
+  (def- send-shared ((sess rt/RtSession) (fd i64) (off i64) (n i64) (header str) (parts (list str)) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (let* ((ticket (sys-time-ns))
+           (stamp (word64 ticket))
+           (wr (if (fx> off 0)
+                 (let ((frame (bytes-concat (cons stamp (cons header parts)))))
+                   (fx= (fd-pwrite fd frame off) (fx+ n 8)))
+                 (and (write-pieces fd (cons header parts) 8) (fx= (fd-pwrite fd stamp 0) 8))))
+           (_ (fd-close fd)))
+      (if (not wr) (r/Err "could not write bulk shared frame")
+        (match (command sess (cat (if into "UPLOAD_MULTI_INTO_" "UPLOAD_MULTI_")
+                                  (if (fx> off 0) "RING " "ARENA ") (str n) " " (str ticket)))
+          ((r/Err e) (r/Err e))
+          ((r/Ok s) (reply-handles s 0 0 (bytes-u32-at header 4) nil))))))
+
+  ;; Stream original buffers into the arena, falling back only before any upload is submitted.
+  (def- upload-arena ((sess rt/RtSession) (n i64) (header str) (parts (list str)) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (match (arena-fd sess t)
+      ((r/Err e) (r/Err e))
+      ((r/Ok afd) (if (fx>= afd 0) (send-shared sess afd 0 n header parts into)
+                    (upload-blob sess (if (null parts) header (bytes-concat (cons header parts))) into)))))
+
+  ;; Use the ring for small inputs. Retry only when an older daemon explicitly rejects the verb.
+  (def- upload-pieces ((sess rt/RtSession) (n i64) (header str) (parts (list str)) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (let* ((off (ring-offset sess n))
+           (fd (if (fx> off 0) (fd-open (cat (rt/rtsession-dir sess) "/rpc.shm") 65 0) -1)))
+      (if (fx< fd 0) (upload-arena sess n header parts into)
+        (let ((out (send-shared sess fd off n header parts into)))
+          (match out
+            ((r/Err e) (if (s/ends-with e "ERR_PARSE unknown verb")
+                          (upload-arena sess n header parts into) out))
+            ((r/Ok _) out))))))
+
+  ;; Send a prepacked frame without repacking its tensors.
+  (def rt-upload-multi-frame ((sess rt/RtSession) (frame str) (into bool))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (let ((n (len frame)))
+      (if (or (fx< n 8) (fx> n (frame-cap))) (r/Err "invalid bulk frame size")
+        (upload-pieces sess n frame nil into))))
+
+  ;; Allocate one slot per input in one RPC, returning handles in input order.
+  (def rt-upload-multi-bytes ((sess rt/RtSession) (xs (list BulkTensor)))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (match (plan-upload xs nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok p) (upload-pieces sess (uploadplan-size p) (uploadplan-header p) (uploadplan-payload p) nil))))
+
+  ;; Overwrite distinct existing slots of the same dtype and size, without allocating tensor slots.
+  (def rt-upload-multi-into ((sess rt/RtSession) (targets (list i64)) (xs (list BulkTensor)))
+    -> (r/Result (list i64) str) (!io !fs !net !try)
+    (if (null targets)
+      (r/Err "bulk update requires target handles")
+      (match (plan-upload xs targets)
+        ((r/Err e) (r/Err e))
+        ((r/Ok p)
+         (match (upload-pieces sess (uploadplan-size p) (uploadplan-header p) (uploadplan-payload p) t)
+           ((r/Err e) (r/Err e))
+           ((r/Ok hs) (if (equal hs targets) (r/Ok hs) (r/Err "bulk update target mismatch"))))))))
+
+  ;; Validate the response order and identity, including repeated download handles.
+  (def- same-handles? ((xs (list BulkView)) (hs (list i64))) -> bool
+    (cond
+      ((null xs) (null hs))
+      ((null hs) nil)
+      (t (and (fx= (bulkview-handle (car xs)) (car hs)) (same-handles? (cdr xs) (cdr hs))))))
+
+  ;; Check the readback length and handle order before exposing immutable slices.
+  (def- check-download ((rd vec) (size i64) (hs (list i64))) -> (r/Result (list BulkView) str)
+    (if (not (eq (at rd 0) 'ok))
+      (r/Err (cat "could not read bulk reply: " (str (at rd 1))))
+      (let (((frame str) (at rd 1)))
+        (if (not (fx= (len frame) size))
+          (r/Err "bulk download size mismatch")
+          (match (rt-unpack-multi frame)
+            ((r/Err e) (r/Err e))
+            ((r/Ok xs) (if (same-handles? xs hs) (r/Ok xs) (r/Err "bulk download handle mismatch"))))))))
+
+  ;; Consume the legacy one-shot blob, even if the read fails.
+  (def- read-blob ((sess rt/RtSession) (size i64) (hs (list i64))) -> (r/Result (list BulkView) str) (!fs !fs-ro !try)
+    (let* ((path (cat (rt/rtsession-dir sess) "/bulk-out.bin"))
+           (rd (xa-try (lambda () (mmap-file path))))
+           (_rm (xa-try (lambda () (sys-unlink path)))))
+      (check-download rd size hs)))
+
+  ;; Format handles without generic higher-order dispatch on the wire path.
+  (def- handle-tokens ((hs (list i64)) (acc (list str))) -> (list str)
+    (if (null hs) (reverse acc)
+      (handle-tokens (cdr hs) (cons (str (car hs)) acc))))
+
+  ;; Commit the download and validate the announced frame size before reading or mapping it.
+  (def- download-size ((sess rt/RtSession) (shared bool) (hs (list i64)))
+    -> (r/Result i64 str) (!io !net !try)
+    (match (command sess (cat (if shared "DOWNLOAD_MULTI_ARENA " "DOWNLOAD_MULTI ")
+                             (string-join (handle-tokens hs nil) " ")))
+      ((r/Err e) (r/Err e))
+      ((r/Ok s)
+       (let ((n (if (fx<= (len s) 8) (s/parse-int-strict s) nil)))
+         (if (or (null n) (fx< n 8) (fx> n (frame-cap))) (r/Err "invalid bulk reply size")
+           (r/Ok n))))))
+
+  ;; Read from the arena once, or fall back to the legacy one-shot blob on older daemons.
+  (def- download ((sess rt/RtSession) (fd i64) (hs (list i64)))
+    -> (r/Result (list BulkView) str) (!io !fs !fs-ro !net !try)
+    (match (download-size sess (fx>= fd 0) hs)
+      ((r/Err e) (r/Err e))
+      ((r/Ok n) (if (fx< fd 0) (read-blob sess n hs)
+                  (check-download (xa-try (lambda () (fd-pread fd n 8))) n hs)))))
+
+  ;; Download in one RPC; the views remain valid even after the arena is reused or closed.
+  (def rt-download-multi-bytes ((sess rt/RtSession) (hs (list i64)))
+    -> (r/Result (list BulkView) str) (!io !fs !fs-ro !net !try)
+    (if (or (null hs) (fx> (len hs) 256))
+      (r/Err "bulk download requires 1..256 handles")
+      (match (arena-fd sess nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fd)
+         (let* ((out (download sess fd hs))
+                (_ (if (fx>= fd 0) (fd-close fd) 0)))
+           out)))))
+
+  ;; A read-only tensor range tied to a mapping generation, valid within the download callback.
+  (struct ArenaView (dtype str) (numel i64) (handle i64) (size i64) (mapping i64) (off i64))
+
+  ;; Copy only the requested window. The runtime rejects expired mappings even if a view escapes.
+  (def arena-read-bytes ((v ArenaView) (off i64) (n i64)) -> u8-vec !fs-ro
+    (if (or (fx< off 0) (fx< n 0) (fx> off (arenaview-size v)) (fx> n (fx- (arenaview-size v) off)))
+      (error "bulk arena byte range is out of bounds")
+      (fd-mmap-read-u8 (arenaview-mapping v) (fx+ (arenaview-off v) off) n)))
+
+  ;; Associate validated tensor ranges with the scoped mapping, checking requested order.
+  (def- lease-views ((rs (list BulkRange)) (hs (list i64)) (mh i64) (acc (list ArenaView)))
+    -> (r/Result (list ArenaView) str)
+    (cond
+      ((and (null rs) (null hs)) (r/Ok (reverse acc)))
+      ((or (null rs) (null hs) (not (fx= (bulkrange-handle (car rs)) (car hs))))
+       (r/Err "bulk download handle mismatch"))
+      (t (let ((v (car rs)))
+           (lease-views (cdr rs) (cdr hs) mh
+                        (cons (make-arenaview (bulkrange-dtype v) (bulkrange-numel v) (car hs)
+                                              (bulkrange-size v) mh (fx+ 8 (bulkrange-off v))) acc))))))
+
+  ;; Take an owned snapshot of exactly the expected table, not the payload.
+  (def- arena-ranges ((fd i64) (size i64) (nh i64)) -> (r/Result (list BulkRange) str) (!fs-ro !try)
+    (let ((n (fx+ 8 (fx* 32 nh))))
+      (if (fx> n size) (r/Err "truncated bulk download table")
+        (let ((rd (xa-try (lambda () (fd-pread fd n 8)))))
+          (if (eq (at rd 0) 'ok) (unpack-ranges (at rd 1) size)
+            (r/Err (cat "could not read bulk reply: " (str (at rd 1)))))))))
+
+  ;; Unmap even on callback failure; escaped views never alias a later generation.
+  (def- (use-arena a !e) ((mh i64) (hs (list i64)) (rs (list BulkRange)) (use (fn ((list ArenaView)) a !e)))
+    -> (r/Result a str) (!fs-ro !try !e)
+    (let* ((views (lease-views rs hs mh nil))
+           (out (match views
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok vs)
+                   (let ((run (xa-try (lambda () (funcall use vs)))))
+                     (if (eq (at run 0) 'ok) (r/Ok (at run 1)) (r/Err (str (at run 1))))))))
+           (unmap (fd-munmap mh)))
+      (if (fx= unmap 0) out (r/Err "could not unmap bulk arena readback"))))
+
+  ;; Download a scoped read-only view without copying payload bytes into the Alien heap.
+  ;; The callback must finish reading before it returns and must not call bulk RPCs on this session.
+  (def (rt-with-download-multi-arena a !e) ((sess rt/RtSession) (hs (list i64)) (use (fn ((list ArenaView)) a !e)))
+    -> (r/Result a str) (!io !fs !fs-ro !net !try !e)
+    (if (or (null hs) (fx> (len hs) 256))
+      (r/Err "bulk download requires 1..256 handles")
+      (match (arena-fd sess nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok fd)
+         (if (fx< fd 0) (r/Err "bulk arena unavailable")
+           (let* ((out (match (download-size sess t hs)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok n)
+                          (match (arena-ranges fd n (len hs))
+                            ((r/Err e) (r/Err e))
+                            ((r/Ok rs)
+                             (let ((mh (fd-mmap-ro fd (fx+ n 8) 0)))
+                               (if (fx< mh 0) (r/Err "could not map bulk arena readback")
+                                 (use-arena mh hs rs use))))))))
+                  (_ (fd-close fd)))
+             out)))))))
