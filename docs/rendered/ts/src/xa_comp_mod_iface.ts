@@ -292,7 +292,7 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
   );
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
-  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
+  const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
   const mod1 = xaRstlLowerCmod(
     (
       (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
@@ -316,7 +316,7 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
       : cons(cons("xa-std-proper-list-p", 1n), extalist)
   );
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
-  const mvRetMap = xaXaoA64MvRetMap(ifitems, aliasMetas, new Map());
+  const mvRetMap = xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, new Map());
   const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
   const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
   const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);
@@ -1206,7 +1206,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
       al_truthy(hascap)
         ? al_or(
           (al_truthy(isgenfn) ? xaXifHdrHasEffvarP(tail(hdr)) : null),
-          () => xaXifRawHasFnEffP(rawtypes)
+          () => al_or(xaXifRawHasFnEffP(rawtypes), () => xaTrmImplFnP(fname))
         )
         : null
     );
@@ -1409,7 +1409,7 @@ export function xaXifStripDef(f: unknown): unknown {
 }
 
 /** Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking. */
-/** @caps !jit */
+/** @caps (!jit !try) */
 export function xaXaoIface(forms0: unknown): unknown {
   return xaXaoIfaceCore(forms0, null, null, true, null);
 }
@@ -1419,7 +1419,7 @@ export function xaXaoIface(forms0: unknown): unknown {
  * unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
  * tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
  */
-/** @caps !jit */
+/** @caps (!jit !try) */
 export function xaXaoIfaceWith(forms0: unknown, extforms: unknown): unknown {
   const _shape = (
     ((extforms === null) || (pairp(extforms) && (tail(extforms) === null)))
@@ -1477,7 +1477,7 @@ export function xaXifUdefsSigTypes(defs: unknown, acc: unknown): unknown {
  * Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
  * and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
  */
-/** @caps !jit */
+/** @caps (!jit !try) */
 export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, partial: unknown, xmeP: unknown): unknown {
   const tp0 = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
   const forms0b = head(tp0);
@@ -1516,15 +1516,22 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const implDefs0 = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
   const implDefs = ((privmap === null) ? implDefs0 : head(xaModFilterPubDefs(implDefs0, privmap, null, null)));
   const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
-  const sigTypes = ((privmap === null) ? null : xaXifUdefsSigTypes(udefs, null));
+  const tgen = xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial);
+  const sigTypes = ((privmap === null) ? null : xaXifCollectTypeSyms([tgen], xaXifUdefsSigTypes(udefs, null)));
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
   const metas = xaAppendFast(
     modMetas,
-    xaAppendFast(pubMetas, xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null))
+    xaAppendFast(
+      pubMetas,
+      xaAppendFast(xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null), tgen)
+    )
   );
   const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
   const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
-  const trigs0 = xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)));
+  const trigs0 = xaTgxTriggerNames(
+    tgen,
+    xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)))
+  );
   const mtrig = xaXifModTriggers(forms0b, null, trigs0);
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
@@ -1542,7 +1549,7 @@ export function xaXifItemKindP(it: unknown, kind: unknown): unknown {
 
 /**
  * Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
- * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
+ * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
  */
 export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
   if ((items === null)) {
@@ -1550,7 +1557,9 @@ export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
   } else {
     const it = head(items);
     return xaXifPickItemMetas(tail(items), (
-      (al_truthy(xaXifItemKindP(it, "xif-meta")) && (!al_truthy(xaXifDbasePinItemP(it))))
+      (al_truthy(xaXifItemKindP(it, "xif-meta")) &&
+        (!al_truthy(xaXifDbasePinItemP(it))) &&
+        (!(al_truthy(xaTgxMetaP(nth(1n, it))))))
         ? cons(nth(1n, it), acc)
         : acc
     ));
@@ -1922,8 +1931,19 @@ export function xaXifScanUnit(forms: unknown, objid: unknown, items: unknown, if
   const _pchk = xaCheckPureSyntax(forms);
   const _nchk = xaModChkNestedModimp(forms);
   const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModulesIf(forms, ifm) : forms);
-  const xforms0 = xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, null)));
-  const xforms = xaModLocalizePrivDefs(xforms0, privmap, null);
+  const xr = xaExpandMacrosSeededX(
+    mforms,
+    xaAppendFast(ifm, xaXifPickDbasePins(items, null)),
+    xaTgxPickItems(items, null),
+    privmap,
+    true
+  );
+  const linked = tail(xr);
+  const xforms = xaTgxGlobalize(
+    xaModLocalizePrivDefs(head(xr), privmap, null),
+    xaTgxUnion(nth(1n, linked), null),
+    null
+  );
   const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(xforms));
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
   const __th_1 = mod;
@@ -1931,7 +1951,8 @@ export function xaXifScanUnit(forms: unknown, objid: unknown, items: unknown, if
   const __th_3 = xaXifPreMarkGen(items, aliasMetas, __th_2);
   const __th_4 = xaScanPreMetas(xforms, __th_3);
   const __th_5 = xaScanTopRaw(xforms, __th_4);
-  return xaXifApplySigsLoop(items, aliasMetas, __th_5);
+  const __th_6 = xaXifApplySigsLoop(items, aliasMetas, __th_5);
+  return xaTgxMarkMod(linked, __th_6);
 }
 
 /** Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing. */

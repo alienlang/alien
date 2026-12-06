@@ -2296,6 +2296,12 @@
 ;; Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 ;; enforces privacy.
 (def xa-expand-macros-body (forms00 nodelim)
+  (xa-expand-macros-post-b (xa-expand-macros-pre-b forms00 nodelim) nodelim))
+
+;; Whole-program expansion up to (not including) trait Pass B: `(res0 pa stbl)`, with `pa` the Pass A result
+;; `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
+;; point where every constrained generic is still a template written in fully expanded, module-qualified code.
+(def xa-expand-macros-pre-b (forms00 nodelim)
   (let* ((forms0 (xa-ref-desugar forms00))
          (_pre (xa-mod-chk-privs-pre forms0))
          (need (xa-tr-needs-p forms0))
@@ -2303,9 +2309,15 @@
          (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
          (stbl0 (xa-mac-collect-structs forms nil))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
-         (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (cons 'lazy forms)) nil))
-         (res (if need (xa-tr-pass-b res0 (cdr pa)) res0))
-         (_chk (if (> nodelim 0) (xa-mac-sbx-chk res stbl) t)))
+         (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (cons 'lazy forms)) nil)))
+    (list res0 pa stbl)))
+
+;; Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.
+(def xa-expand-macros-post-b (pre nodelim)
+  (let* ((res0 (nth 0 pre))
+         (pa (nth 1 pre))
+         (res (if (null pa) res0 (xa-tr-pass-b res0 (cdr pa))))
+         (_chk (if (> nodelim 0) (xa-mac-sbx-chk res (nth 2 pre)) t)))
     (xa-mod-enforce-privs-opts res nil)))
 
 ;; Bounded macro-expansion entry point that skips the pass only when `xa-mac-top-needs-p` finds no expandable forms

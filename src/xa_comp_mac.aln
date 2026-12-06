@@ -974,7 +974,7 @@
     ((equal name "vec-set") (list 3 "rt_b_vec_set" "rt_clo_vec_set"))
     ((equal name "vec-len") (list 1 "rt_b_vec_len" "rt_clo_vec_len"))
     ((equal name "vecp") (list 1 "rt_b_vecp" "rt_clo_vecp"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 (def xa-builtin-info-i32 (name)
@@ -1933,9 +1933,10 @@
         ((xa-norm-or-desc-p c) (cons 'opt c))
         (t 0)))))
 
-;; Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+;; Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
+;; (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
 (def xa-norm-or-desc-p (c)
-  (and (pairp c) (eq (car c) 'or)))
+  (and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf))))
 
 ;; Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 ;; union containing it degrades to the unguarded `0` descriptor.
@@ -2089,10 +2090,10 @@
     ((pairp typ) (xa-typ-desc-name typ))
     (t "any")))
 
-;; Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+;; Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
 (def xa-typ-desc-name (typ)
   (cond
-    ((eq (car typ) 'or) (cat "(or" (cat (xa-typ-name-join (cdr typ) "") ")")))
+    ((or (eq (car typ) 'or) (eq (car typ) 'or-inf)) (cat "(or" (cat (xa-typ-name-join (cdr typ) "") ")")))
     ((eq (car typ) 'opt) (cat "(? " (cat (xa-typ-name (cdr typ)) ")")))
     (t "any")))
 

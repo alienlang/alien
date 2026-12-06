@@ -250,7 +250,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     )
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
-    mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
+    mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
     mod1 = xa_rstl_lower_cmod(
         (
             mod1a
@@ -274,7 +274,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
         else cons(cons("xa-std-proper-list-p", 1), extalist)
     )
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
-    mv_ret_map = xa_xao_a64_mv_ret_map(ifitems, alias_metas, {})
+    mv_ret_map = xa_xao_a64_mv_ret_map(xa_tgx_ext_items(ifitems), alias_metas, {})
     ext_sigs = xa_xao_a64_ext_sigs_loop(extalist1, local_set, mv_ret_map, {})
     fn_lbl_map_ext = xa_xao_a64_ext_lbls_loop(extalist1, local_set, {})
     top_fn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(mod1ty), fn_lbl_map_ext, ("xa_top_" + objid), 0)
@@ -1016,7 +1016,7 @@ def xa_xif_sig_line(f, stypes, isgen):
         keep_cap = (
             al_or(
                 (xa_xif_hdr_has_effvar_p(tail(hdr)) if al_truthy(isgenfn) else None),
-                lambda: xa_xif_raw_has_fn_eff_p(rawtypes)
+                lambda: al_or(xa_xif_raw_has_fn_eff_p(rawtypes), lambda: xa_trm_impl_fn_p(fname))
             )
             if al_truthy(hascap)
             else None
@@ -1182,14 +1182,14 @@ def xa_xif_strip_def(f):
         return f
 
 # Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
-# !caps: !jit
+# !caps: (!jit !try)
 def xa_xao_iface(forms0):
     return xa_xao_iface_core(forms0, None, None, True, None)
 
 # Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 # unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
 # tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
-# !caps: !jit
+# !caps: (!jit !try)
 def xa_xao_iface_with(forms0, extforms):
     _shape = (
         True
@@ -1235,7 +1235,7 @@ def xa_xif_udefs_sig_types(defs, acc):
 
 # Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 # and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
-# !caps: !jit
+# !caps: (!jit !try)
 def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     tp0 = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
     forms0b = head(tp0)
@@ -1282,7 +1282,12 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
         else head(xa_mod_filter_pub_defs(impl_defs0, privmap, None, None))
     )
     udefs = (udefs0 if (impl_defs is None) else xa_append_fast(udefs0, impl_defs))
-    sig_types = (None if (privmap is None) else xa_xif_udefs_sig_types(udefs, None))
+    tgen = xa_tgx_iface_records(forms0b, ifm, pins, privmap, partial)
+    sig_types = (
+        None
+        if (privmap is None)
+        else xa_xif_collect_type_syms([tgen], xa_xif_udefs_sig_types(udefs, None))
+    )
     pub_metas = xa_mod_filter_pub_metas(
         xa_append_fast(tmetas, sdmetas),
         privmap,
@@ -1293,11 +1298,17 @@ def xa_xao_iface_core(forms0, ifm, pins, partial, xme_p):
     )
     metas = xa_append_fast(
         mod_metas,
-        xa_append_fast(pub_metas, xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None))
+        xa_append_fast(
+            pub_metas,
+            xa_append_fast(xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None), tgen)
+        )
     )
     r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None)
     r2 = xa_xif_sig_lines(reverse(gdefs), stypes, True, tail(r1), head(r1))
-    trigs0 = xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
+    trigs0 = xa_tgx_trigger_names(
+        tgen,
+        xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))
+    )
     mtrig = xa_xif_mod_triggers(forms0b, None, trigs0)
     trigs = xa_xif_slash_mod_triggers(trigs0, head(mtrig), tail(mtrig))
     tline = xa_join_rev(cons("\n", xa_xif_join_names(trigs, ["T"])))
@@ -1310,7 +1321,7 @@ def xa_xif_item_kind_p(it, kind):
     return (pairp(it) and (symbolp(head(it)) and al_equal(string_downcase(str(head(it))), kind)))
 
 # Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-# linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
+# linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
 def xa_xif_pick_item_metas(items, acc):
     if (items is None):
         return reverse(acc)
@@ -1318,7 +1329,9 @@ def xa_xif_pick_item_metas(items, acc):
         it = head(items)
         return xa_xif_pick_item_metas(tail(items), (
             cons(nth(1, it), acc)
-            if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) and (not al_truthy(xa_xif_dbase_pin_item_p(it))))
+            if (al_truthy(xa_xif_item_kind_p(it, "xif-meta")) and
+                (not al_truthy(xa_xif_dbase_pin_item_p(it))) and
+                (not al_truthy(xa_tgx_meta_p(nth(1, it)))))
             else acc
         ))
 
@@ -1616,8 +1629,19 @@ def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
     _pchk = xa_check_pure_syntax(forms)
     _nchk = xa_mod_chk_nested_modimp(forms)
     mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
-    xforms0 = xa_expand_macros_seeded(mforms, xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)))
-    xforms = xa_mod_localize_priv_defs(xforms0, privmap, None)
+    xr = xa_expand_macros_seeded_x(
+        mforms,
+        xa_append_fast(ifm, xa_xif_pick_dbase_pins(items, None)),
+        xa_tgx_pick_items(items, None),
+        privmap,
+        True
+    )
+    linked = tail(xr)
+    xforms = xa_tgx_globalize(
+        xa_mod_localize_priv_defs(head(xr), privmap, None),
+        xa_tgx_union(nth(1, linked), None),
+        None
+    )
     _rsv = (True if al_equal(objid, "std_") else xa_xao_chk_reserved_defs(xforms))
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
     __th_1 = mod
@@ -1625,7 +1649,8 @@ def xa_xif_scan_unit(forms, objid, items, ifm, privmap, mod):
     __th_3 = xa_xif_pre_mark_gen(items, alias_metas, __th_2)
     __th_4 = xa_scan_pre_metas(xforms, __th_3)
     __th_5 = xa_scan_top_raw(xforms, __th_4)
-    return xa_xif_apply_sigs_loop(items, alias_metas, __th_5)
+    __th_6 = xa_xif_apply_sigs_loop(items, alias_metas, __th_5)
+    return xa_tgx_mark_mod(linked, __th_6)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 def xa_uxd_ws_p(ch: int) -> bool:

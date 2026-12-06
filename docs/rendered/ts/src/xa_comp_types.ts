@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -197,8 +197,8 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
       const args = tail(test);
       if (((al_truthy(truth) && al_equal(hn, "and")) || ((truth === null) && al_equal(hn, "or")))) {
         return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc);
-      } else if ((al_truthy(truth) && (!(xaSymMonoEqFact(hn, args, env, funs, mset) === null)))) {
-        return xaTypF64TestVars(rem, env, funs, mset, cons(xaSymMonoEqFact(hn, args, env, funs, mset), acc));
+      } else if ((!(xaSymMonoEqFact(hn, args, env, funs, mset, truth) === null))) {
+        return xaTypF64TestVars(rem, env, funs, mset, cons(xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc));
       } else if ((pairp(args) && (tail(args) === null))) {
         const name = xaBiName(hn);
         const isnot = al_equal(name, "not");
@@ -235,12 +235,8 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
  * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
  */
 export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
-  if (al_truthy(xaSymLitP(tgt))) {
-    if (((tp === null) || al_equal(tp, 0n) || al_equal(tp, "sym") || al_equal(tp, "__err__"))) {
-      return tgt;
-    } else {
-      return tp;
-    }
+  if ((al_truthy(xaSymLitP(tgt)) || (pairp(tgt) && al_eq(head(tgt), sym("sym-not"))))) {
+    return xaSymMonoRefine(tp, tgt);
   } else if (al_equal(tgt, "f64")) {
     if ((al_equal(tp, 1n) ||
       (stringp(tp) &&
@@ -1830,7 +1826,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
             return 0n;
           }
         } else {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         }
       }
       case 97n:
@@ -2616,8 +2612,11 @@ export function xaGtypOrAddList(ms: unknown, acc: unknown): unknown {
   }
 }
 
-/** Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper. */
-export function xaGtypMkOrFin(rs: unknown, optp: unknown): unknown {
+/**
+ * Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
+ * or their nullable `("?" ...)` wrapper.
+ */
+export function xaGtypMkOrFinK(rs: unknown, optp: unknown, inf: unknown): unknown {
   if ((rs === null)) {
     if (al_truthy(optp)) {
       return "nil";
@@ -2631,13 +2630,18 @@ export function xaGtypMkOrFin(rs: unknown, optp: unknown): unknown {
       return head(rs);
     }
   } else {
-    const u = ["or", rs];
+    const u = (al_truthy(inf) ? ["or", rs, sym("inf")] : ["or", rs]);
     if (al_truthy(optp)) {
       return xaGtypMkOpt(u);
     } else {
       return u;
     }
   }
+}
+
+/** Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper. */
+export function xaGtypMkOrFin(rs: unknown, optp: unknown): unknown {
+  return xaGtypMkOrFinK(rs, optp, null);
 }
 
 /**
@@ -2649,10 +2653,10 @@ export function xaGtypOrLim(): unknown {
 }
 
 /**
- * Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
- * `"nil"` members hoisted into a surrounding `("?" ...)`.
+ * Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+ * `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
  */
-export function xaGtypMkOr(ms: unknown): unknown {
+export function xaGtypMkOrK(ms: unknown, inf: unknown): unknown {
   const acc = xaGtypOrAddList(ms, cons(null, null));
   if (al_eq(acc, sym("any"))) {
     return null;
@@ -2661,9 +2665,17 @@ export function xaGtypMkOr(ms: unknown): unknown {
     if ((xaListLen(rs) > xaGtypOrLim())) {
       throw new Error("Type error: closed union exceeds the member type budget");
     } else {
-      return xaGtypMkOrFin(rs, tail(acc));
+      return xaGtypMkOrFinK(rs, tail(acc), inf);
     }
   }
+}
+
+/**
+ * Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+ * `"nil"` members hoisted into a surrounding `("?" ...)`.
+ */
+export function xaGtypMkOr(ms: unknown): unknown {
+  return xaGtypMkOrK(ms, null);
 }
 
 /**
@@ -3439,7 +3451,7 @@ export function xaGtypResolveEv(tp: unknown, subst: unknown, kstk: unknown, n: u
     return xaGtypResolveEv(head(ts), subst, cons([5n, null, tail(ts), expl], kstk), (n + 1n));
   } else if (al_truthy(xaGtypOrP(d))) {
     const ms = nth(1n, d);
-    return xaGtypResolveEv(head(ms), subst, cons([9n, null, tail(ms)], kstk), (n + 1n));
+    return xaGtypResolveEv(head(ms), subst, cons([9n, null, tail(ms), xaNthSafe(2n, d)], kstk), (n + 1n));
   } else if ((pairp(d) && al_equal(head(d), "?"))) {
     return xaGtypResolveEv(nth(1n, d), subst, cons([6n, xaNthSafe(2n, d)], kstk), (n + 1n));
   } else if ((pairp(d) && al_equal(head(d), "fn"))) {
@@ -3520,10 +3532,11 @@ export function xaGtypResolveCont(val: unknown, subst: unknown, kstk: unknown, n
     } else if (al_equal(kind, 9n)) {
       const ndone = cons(val, nth(1n, fr));
       const todo = nth(2n, fr);
+      const inf = nth(3n, fr);
       if ((todo === null)) {
-        return xaGtypResolveCont(xaGtypMkOr(reverse(ndone)), subst, rem, n);
+        return xaGtypResolveCont(xaGtypMkOrK(reverse(ndone), inf), subst, rem, n);
       } else {
-        return xaGtypResolveEv(head(todo), subst, cons([9n, ndone, tail(todo)], rem), n);
+        return xaGtypResolveEv(head(todo), subst, cons([9n, ndone, tail(todo), inf], rem), n);
       }
     } else if (al_equal(kind, 10n)) {
       return xaGtypResolveCont(xaGtypMkVnK(nth(1n, fr), val, nth(2n, fr), nth(3n, fr)), subst, rem, n);

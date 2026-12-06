@@ -845,10 +845,17 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			todo := nth(2, fr)
+			inf := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypFreshUvsCont(xaGtypMkOr(reverse(ndone)), tmap, uvmap, rem, gid)
+				return xaGtypFreshUvsCont(xaGtypMkOrK(reverse(ndone), inf), tmap, uvmap, rem, gid)
 			} else {
-				return xaGtypFreshUvsEval(alHead(todo), tmap, uvmap, alCons([]any{9, ndone, alTail(todo)}, rem), gid)
+				return xaGtypFreshUvsEval(
+					alHead(todo),
+					tmap,
+					uvmap,
+					alCons([]any{9, ndone, alTail(todo), inf}, rem),
+					gid,
+				)
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypFreshUvsCont(xaGtypMkVnK(nth(1, fr), val, nth(2, fr), nth(3, fr)), tmap, uvmap, rem, gid)
@@ -898,7 +905,13 @@ func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 		)
 	} else if alTruthy(xaGtypOrP(tp)) {
 		ms := nth(1, tp)
-		return xaGtypFreshUvsEval(alHead(ms), tmap, uvmap, alCons([]any{9, nil, alTail(ms)}, kstk), gid)
+		return xaGtypFreshUvsEval(
+			alHead(ms),
+			tmap,
+			uvmap,
+			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, tp)}, kstk),
+			gid,
+		)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -1004,14 +1017,15 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 		} else if alEqual(kind, 9) {
 			ndone := alCons(val, nth(1, fr))
 			todo := nth(2, fr)
+			inf := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypInstPolyCont(xaGtypMkOr(reverse(ndone)), min_gid, uvmap, rem, gid)
+				return xaGtypInstPolyCont(xaGtypMkOrK(reverse(ndone), inf), min_gid, uvmap, rem, gid)
 			} else {
 				return xaGtypInstPolyEval(
 					alHead(todo),
 					min_gid,
 					uvmap,
-					alCons([]any{9, ndone, alTail(todo)}, rem),
+					alCons([]any{9, ndone, alTail(todo), inf}, rem),
 					gid,
 				)
 			}
@@ -1060,7 +1074,13 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 		)
 	} else if alTruthy(xaGtypOrP(tp)) {
 		ms := nth(1, tp)
-		return xaGtypInstPolyEval(alHead(ms), min_gid, uvmap, alCons([]any{9, nil, alTail(ms)}, kstk), gid)
+		return xaGtypInstPolyEval(
+			alHead(ms),
+			min_gid,
+			uvmap,
+			alCons([]any{9, nil, alTail(ms), xaNthSafe(2, tp)}, kstk),
+			gid,
+		)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -1541,7 +1561,13 @@ func xaGtypRwEffEval(ty any, fneff any, emap any, mode any, kstk any) any {
 			if (pairp(ms) == nil) {
 				return xaGtypRwEffCont(ty, fneff, emap, mode, kstk)
 			} else {
-				return xaGtypRwEffEval(alHead(ms), fneff, emap, mode, alCons([]any{5, nil, alTail(ms)}, kstk))
+				return xaGtypRwEffEval(
+					alHead(ms),
+					fneff,
+					emap,
+					mode,
+					alCons([]any{5, nil, alTail(ms), xaNthSafe(2, ty)}, kstk),
+				)
 			}
 		} else if alEqual(tg, "u") {
 			return xaGtypRwEffEval(nth(1, ty), fneff, emap, mode, alCons([]any{6, nth(2, ty)}, kstk))
@@ -1624,10 +1650,17 @@ func xaGtypRwEffCont(val any, fneff any, emap any, mode any, kstk any) any {
 		} else if alEqual(k, 5) {
 			ndone := alCons(val, nth(1, fr))
 			todo := nth(2, fr)
+			inf := nth(3, fr)
 			if (todo == nil) {
-				return xaGtypRwEffCont(xaGtypMkOr(reverse(ndone)), fneff, emap, mode, rem)
+				return xaGtypRwEffCont(xaGtypMkOrK(reverse(ndone), inf), fneff, emap, mode, rem)
 			} else {
-				return xaGtypRwEffEval(alHead(todo), fneff, emap, mode, alCons([]any{5, ndone, alTail(todo)}, rem))
+				return xaGtypRwEffEval(
+					alHead(todo),
+					fneff,
+					emap,
+					mode,
+					alCons([]any{5, ndone, alTail(todo), inf}, rem),
+				)
 			}
 		} else if alEqual(k, 6) {
 			return xaGtypRwEffEval(nth(1, fr), fneff, emap, mode, alCons([]any{7, val}, rem))

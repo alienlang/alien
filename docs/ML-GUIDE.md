@@ -857,6 +857,18 @@ Run the `fp8` section of [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.
 
 ---
 
+### 2.7 Vulkan Compute Sessions
+
+`make ml-runtime` builds `ext/ml/build/alien-ml-rt` and `ext/ml/build/libalien_ml_rt.so`. The Vulkan backend needs no SDK or link-time Vulkan library. At runtime it needs a Vulkan 1.1 loader and a compute-capable device, including software ICDs such as Lavapipe for explicit requests. Start the daemon with `--device vulkan` (or `vulkan:0`), use `rt-start` with `"vulkan"` in `exp.ml.runtime`, or pass `"vulkan"` to `rtf-start` in `exp.ml.runtime_ffi`. An unavailable backend returns `ERR_NO_VULKAN UNAVAILABLE` instead of opening a CPU session. `READY` and `INFO` report the selected backend.
+
+`auto` still prefers CUDA. Outside macOS, without an explicit CUDA ordinal or deterministic mode, it next tries Vulkan on integrated or discrete GPUs only, then falls back to CPU. On macOS, `auto` skips Vulkan and uses the native CPU path when CUDA is unavailable. Use `vulkan` explicitly on macOS or to select a virtual GPU or software ICD on other platforms. Metal remains an explicit daemon selection. Automatic Vulkan sessions can fall back to CPU for generic GEMM if staging or dispatch fails.
+
+The [Vulkan adapter](../ext/ml/rt_vulkan_dispatch.h) stages only the active operand and destination slices for each synchronous dispatch. It accelerates generic FP32 `GEMM` and eight existing `MTL_*` verbs on a Vulkan session: FP32 `ADD`, `SWIGLU`, `RMSNORM`, `SOFTMAX`, `ROPE`, `GEMM`, `GEMV`, and `Q8_0_GEMV`. Use the `exp.ml.metal_rt` verb wrappers with a session opened by `rt-start`. Other operations, including FP16 and Q4 verbs, run on the host. DLPack exports reference CPU memory, not Vulkan handles; the exported buffers can outlive the session. Inspect `vulkan_dispatches`, `vulkan_active_handles`, and `vulkan_live_bytes` in `INFO` to confirm dispatch and staging cleanup.
+
+Run `make test-ml-vulkan` on Linux to check strict builds, no-ICD behavior and FP64 reference parity. Set `ALIEN_ML_AARCH64_SYSROOT` to a Linux AArch64 sysroot to also cross-compile the runtime objects.
+
+---
+
 ## Track 3: For Distributed Systems Engineers
 
 ### 3.1 Why Distributed ML Fails in Practice (and How Alien-ML Fixes It)

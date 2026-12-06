@@ -28,6 +28,7 @@
     ((equal name "bytes-f32-at") (list 2 "rt_b_bytes_f32_at" "rt_clo_bytes_f32_at"))
     ((equal name "bytes-f64be-at") (list 2 "rt_b_bytes_f64be_at" "rt_clo_bytes_f64be_at"))
     ((equal name "f64-vec-make") (list 2 "rt_b_f64_vec_make" "rt_clo_f64_vec_make"))
+    ((equal name "vec-make") (list 2 "rt_b_vec_make" "rt_clo_vec_make"))
     ((equal name "bytes-ascii-upcase") (list 1 "rt_b_bytes_ascii_upcase" "rt_clo_bytes_ascii_upcase"))
     ((equal name "bytes-ascii-downcase") (list 1 "rt_b_bytes_ascii_downcase" "rt_clo_bytes_ascii_downcase"))
     ((equal name "bytes-xxh32") (list 4 "rt_b_bytes_xxh32" "rt_clo_bytes_xxh32"))
@@ -64,22 +65,23 @@
   (xa-str-in hn "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
 
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-;; f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
 (def xa-word-ret-type (hn argc)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
     ((and (equal argc 2) (equal hn "f64-vec-make")) "f64-vec")
+    ((and (equal argc 2) (equal hn "vec-make")) "vec")
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-;; offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
+;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
 ;; two fixnum bounds and an exact integer seed.
 (def xa-word-arg-type (hn argc idx)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) (if (equal idx 0) "str" 1))
-    ((and (equal argc 2) (equal hn "f64-vec-make")) (if (equal idx 0) 1 0))
+    ((and (equal argc 2) (xa-str-in hn "f64-vec-make" "vec-make")) (if (equal idx 0) 1 0))
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (cond ((equal idx 0) "str") ((equal idx 3) "int") (t 1)))
     (t 0)))
@@ -94,9 +96,15 @@
   (cond
     ((xa-word-rt-f64-p rtn) "f64")
     ((equal rtn "rt_b_f64_vec_make") "f64-vec")
+    ((equal rtn "rt_b_vec_make") "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase") "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
     (t nil)))
+
+;; AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
+;; fresh boxed vector), else nil.
+(def xa-word-rt-kind-fact (rtn)
+  (if (equal (xa-word-rt-kind rtn) "vec") (list "kind" "vec") nil))
 
 ;; Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 (def xa-word-rt-fix-p (rtn)
@@ -113,11 +121,11 @@
 (def xa-word-rt-nogc-p (rtn)
   (or (xa-word-rt-fix-p rtn) (equal rtn "rt_w1d_strbuf_writable")))
 
-;; Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
-;; fixed arity two (backend ABI descriptors).
+;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
+;; all of fixed arity two (backend ABI descriptors).
 (def xa-word-rt-arity2-p (rtn)
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
-      (xa-word-rt-f64-p rtn) (equal rtn "rt_b_f64_vec_make")))
+      (xa-word-rt-f64-p rtn) (equal rtn "rt_b_f64_vec_make") (equal rtn "rt_b_vec_make")))
 
 ;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
 ;; FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;

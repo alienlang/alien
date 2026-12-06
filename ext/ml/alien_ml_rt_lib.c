@@ -6,7 +6,7 @@
  * executor code is duplicated: alien_ml_ffi_rpc answers through the same send_all capture path the SHM ring
  * uses (shm_resp_capture), pointed at the caller's buffer instead of a shared mapping.
  *
- * Build (the flags match rt-build-daemon so results are bit-identical to the daemon):
+ * Build with Vulkan support: make ml-runtime. For a standalone CPU/CUDA build:
  *   cc -std=c11 -O3 -march=native -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
  *      -fPIC -shared -fvisibility=hidden ext/ml/alien_ml_rt_lib.c \
  *      -o ext/ml/build/libalien_ml_rt.so -pthread -ldl -lm
@@ -95,7 +95,7 @@ static _Thread_local bool g_ffi_fork_held = false;
  * entries are released by the next alien_ml_ffi_create), FFI_FORK_UNUSABLE when another thread held g_ffi_mu
  * at fork() time, inside a call or across its own concurrent fork() (the registries may be half-updated, so
  * no runtime can be created in this child). */
-enum { FFI_FORK_NONE = 0, FFI_FORK_ABANDONED = 1, FFI_FORK_UNUSABLE = 2 };
+enum { FFI_FORK_NONE = 0, FFI_FORK_ABANDONED = 1, FFI_FORK_UNUSABLE = 2, FFI_FORK_VULKAN = 3 };
 static int g_ffi_fork_state = FFI_FORK_NONE;
 static pthread_once_t g_ffi_atfork_once = PTHREAD_ONCE_INIT;
 
@@ -154,6 +154,11 @@ static void ffi_atfork_child(void) {
     g_ffi_prev_ctx = NULL;
     g_ffi_bind_failed = false;
     if (g_ffi_live != NULL) {
+#ifdef ALIEN_ML_WITH_VULKAN
+        /* The inherited Vulkan loader/ICD can own locks and worker threads.
+         * Never reopen it in this child without exec, even after a quiet fork. */
+        if (g_ffi_live->vulkan && g_ffi_fork_state == FFI_FORK_NONE) g_ffi_fork_state = FFI_FORK_VULKAN;
+#endif
         if (g_ffi_fork_state == FFI_FORK_NONE) g_ffi_fork_state = FFI_FORK_ABANDONED;
         g_ffi_live = NULL;
         g_ffi_handle = NULL;
@@ -543,7 +548,8 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
     const char *be = backend ? backend : "auto";
     bool cpu = strcmp(be, "cpu") == 0;
     bool cuda = strcmp(be, "cuda") == 0;
-    if (!cpu && !cuda && strcmp(be, "auto") != 0) {
+    bool vulkan = strcmp(be, "vulkan") == 0;
+    if (!cpu && !cuda && !vulkan && strcmp(be, "auto") != 0) {
         ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid backend: %.64s", be);
         return NULL;
     }
@@ -566,6 +572,11 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
                                 "started process");
         return NULL;
     }
+    if (g_ffi_fork_state == FFI_FORK_VULKAN) {
+        ffi_unlock();
+        ffi_fail(RT_FFI_E_INIT, "ERR_INIT Vulkan runtime inherited across fork; exec before creating a session");
+        return NULL;
+    }
     if (g_ffi_fork_state == FFI_FORK_ABANDONED) {
         ffi_fork_drop_inherited();
         g_ffi_fork_state = FFI_FORK_NONE;
@@ -575,10 +586,10 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         if (getentropy(&salt, sizeof(salt)) != 0) salt = (uint64_t)(uintptr_t)&g_ffi_mu ^ (uint64_t)time(NULL);
         g_ffi_handle_salt = (salt & UINT64_C(0x00007ffffffffffe)) | UINT64_C(0x0000100000000001);
     }
-    /* Same device selection as the daemon's main(): ALIEN_ML_DEVICE_ID unless the backend is cpu. */
+    /* ALIEN_ML_DEVICE_ID selects a CUDA ordinal, never a Vulkan device. */
     int device_id = 0;
     bool device_set = false;
-    if (!cpu) {
+    if (!cpu && !vulkan) {
         const char *env_dev = getenv("ALIEN_ML_DEVICE_ID");
         if (env_dev && env_dev[0] != '\0') {
             uint64_t dev_v = 0;
@@ -613,17 +624,29 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         st->handle_seed &= RT_HANDLE_GEN_MASK;
         const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
         st->deterministic = env_det && strcmp(env_det, "1") == 0;
-        if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
+        if (vulkan) {
+            RtVulkanStatus vk = rt_open_vulkan(st, false, errbuf, sizeof(errbuf));
+            if (vk == RT_VULKAN_ERR_UNAVAILABLE)
+                rc = ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_VULKAN UNAVAILABLE: %s", errbuf);
+            else if (vk != RT_VULKAN_OK)
+                rc = ffi_fail(RT_FFI_E_INIT, "ERR_VULKAN: %s", errbuf);
+        } else if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cuda init failed: %s", errbuf);
-        } else if (!rt_setup_cache_dir(st, errbuf, sizeof(errbuf))) {
+        }
+#if defined(ALIEN_ML_WITH_VULKAN) && !defined(__APPLE__)
+        if (rc == RT_FFI_OK && !cpu && !cuda && !vulkan && !device_set && !st->is_cuda && !st->deterministic)
+            (void)rt_open_vulkan(st, true, errbuf, sizeof(errbuf));
+#endif
+        if (rc == RT_FFI_OK && !rt_setup_cache_dir(st, errbuf, sizeof(errbuf))) {
             ffi_cuda_abort_init(st);
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cache dir failed: %s", errbuf);
-        } else if (!rt_create_session_dir(st, errbuf, sizeof(errbuf))) {
+        } else if (rc == RT_FFI_OK && !rt_create_session_dir(st, errbuf, sizeof(errbuf))) {
             ffi_cuda_abort_init(st);
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT session dir failed: %s", errbuf);
         }
     }
     if (rc != RT_FFI_OK) {
+        rt_close_vulkan(st);
         free(st);
         free(req);
         free(resp);
@@ -1341,7 +1364,7 @@ RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *handle, const char *mode,
  * again). Holding the entry mutex keeps every guarded access out meanwhile. A call still running on another
  * thread, or a fork() child whose SIGBUS state may be half-updated, leaves the handler installed. */
 __attribute__((destructor)) static void ffi_library_fini(void) {
-    if (g_ffi_fork_state == FFI_FORK_UNUSABLE) return;
+    if (g_ffi_fork_state == FFI_FORK_UNUSABLE || g_ffi_fork_state == FFI_FORK_VULKAN) return;
     if (pthread_mutex_trylock(&g_ffi_mu) != 0) return;
     (void)rt_sigbus_uninstall();
     pthread_mutex_unlock(&g_ffi_mu);

@@ -46,6 +46,7 @@
     (cons t)
     (list t)
     (vec t)
+    (vec-make t)
     (car t)
     (cdr t)
     (len t)
@@ -67,6 +68,7 @@
     (f64< t)
     (f64> t)
     (f64= t)
+    (f64-vec-make t)
     (f32-vec-make t)
     (f32-vec-from-list t)
     (f32-vecp t)
@@ -619,16 +621,16 @@
     (t nil)))
 
 ;; A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
-;; qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
-;; shadow only the declaration whose own target is being read right now, which `visiting` carries: in
-;; `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
-;; refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
+;; qualified name, a builtin type name or a declared nominal `struct`/`data` name would make the form an ordinary
+;; applied type instead. Type aliases are per-declaration and do not block binders in other aliases, so
+;; `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly.
 (def- xao-refine-binder-p (b cur-al visiting) -> bool
   (and (xao-non-nil-sym-p b) (not (eq b t)) (not (xao-sym-bang-p b))
        (let ((s (string-downcase (str b))))
          (and (fx> (len s) 0) (not (xao-str-has-slash s)) (not (equal s "_"))
               (not (xao-builtin-type-name-p s)) (not (xao-builtin-type-ctor-p s))
               (or (null cur-al) (not (has cur-al s))
+                  (not (eq (at (get cur-al s) 0) 'nominal))
                   (and (not (null visiting)) (has visiting s)))))))
 
 ;; A refinement type expression is `(Base binder pred ...)` of length >= 3; alien-opt recognizes the shape only to

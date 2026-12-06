@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 98 fns, 0 structs | 52 effectful]
+// [Alien pure view (ts) | 135 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -724,8 +724,14 @@ export function xalPlanUserObjs(origPaths: unknown, paths: unknown, hashes: unkn
         })()
     );
     const selfrec = (al_at(ictx, 0n)).get(idx);
-    const exts = xalSortByCarStr(xalXifDropSelf(extsRaw, xalXifSelfNames(al_at(selfrec, 2n), new Map()), null));
-    const extBytes = (xalFormatExterns(exts) + xalXifItemsWithPins(xalXifTextOf(xms, cbin, ictx), xalXifPinFor(ictx, idx)));
+    const exts = xalSortByCarStr(
+      xalXifDropSelf(
+        xalTgenAddExterns(extsRaw, al_at(xms, 3n)),
+        xalXifSelfNames(al_at(selfrec, 2n), new Map()),
+        null
+      )
+    );
+    const extBytes = (xalFormatExterns(exts) + xalXifItemsWithPins(xalXifTextOf(xms, xcbin, ictx), xalXifPinFor(ictx, idx)));
     const keyParts = (
       (al_len(globalDeclsH16) === 0n)
         ? [compilerKey, "xif5", objId, srcH16, extBytes]
@@ -2164,6 +2170,7 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
         )
       ),
       gmap(xalXifSeedGmap(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), gmap1)),
+      cmap2(xalXifSeedImplCaps(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), cmap)),
       raws0(
         (() => {
           const m0 = (al_truthy(rtRaw) ? mapPut(new Map(), rtX2, rtRaw) : new Map());
@@ -2175,7 +2182,7 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, srcMap: unk
         })()
       ),
       (() => {
-        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, cons(target, tcMode)], raws0);
+        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, cons(target, tcMode)], raws0);
         return null;
       })(),
       failIf(xalRunCompileJobs(compJobs, nw)),
@@ -2400,6 +2407,651 @@ export function xalBuildManifestPrivate(manifestPath: string, outElf: string, co
           })()
       )
     );
+  }
+}
+
+/** Module prefix of a qualified name (`m` of `m/f`), or "" for an unqualified name, as `xa-tr-name-mod` reads it. */
+export function xalTgenModOf(nm: string): string {
+  const sl = xalXifLastSlash(nm, 0n, al_len(nm), -1n);
+  if ((sl <= 0n)) {
+    return "";
+  } else {
+    return al_sub(nm, 0n, sl);
+  }
+}
+
+/** A published name: non-empty, lowercase, outside the reserved `__xat_` namespace. */
+export function xalTgenNameP(nm: unknown): boolean {
+  return (
+    stringp(nm) &&
+    (
+      al_bool((al_len(nm) > 0n)) &&
+      (al_equal(nm, stringDowncase(nm)) && al_bool((stringFind(nm, "__xat_", 0n) < 0n)))
+    )
+  );
+}
+
+/** An integer in `[lo, hi)`. */
+export function xalTgenIntInP(x: unknown, lo: bigint, hi: bigint): boolean {
+  return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= lo)) && al_bool((x < hi)))));
+}
+
+/** One generic header entry: a bare type or effect parameter, or a constrained `(a Trait ...)` list of symbols. */
+export function xalTgenTpP(x: unknown): boolean {
+  return (
+    (symbolp(x) && (!(x === null)))
+      ? true
+      : (
+        pairp(x)
+          ? (al_truthy(xalXifProperListP(x)) ? (pairp(tail(x)) ? xalXifSymListP(x) : null) : null)
+          : null
+      )
+  );
+}
+
+/** Every entry of a header tail is a valid generic parameter, and at least one (`seen`) carries a trait constraint. */
+export function xalTgenTpsP(xs: unknown, seen: boolean): boolean {
+  if ((xs === null)) {
+    return seen;
+  } else if ((pairp(xs) && al_truthy(xalTgenTpP(head(xs))))) {
+    return xalTgenTpsP(tail(xs), (al_truthy(seen) ? seen : pairp(head(xs))));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The template definition: a proper `def`/`def-`/`defun`/`defun-local` form defining exactly `nm` under a
+ * constrained generic header, with a proper parameter list and a body.
+ */
+export function xalTgenDefP(f: unknown, nm: string): boolean {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xalXifProperListP(f))
+          ? (
+            (xalListLen(f) >= 4n)
+              ? (
+                symbolp(head(f))
+                  ? (
+                    (!(head(f) === null))
+                      ? (
+                        al_truthy((() => {
+                          const h = stringDowncase(al_str(head(f)));
+                          return (
+                            al_equal(h, "def") ||
+                            (al_equal(h, "def-") || (al_equal(h, "defun") || al_equal(h, "defun-local")))
+                          );
+                        })())
+                          ? (
+                            al_truthy((() => {
+                              const hdr = nth(1n, f);
+                              return (
+                                pairp(hdr)
+                                  ? (
+                                    al_truthy(xalXifProperListP(hdr))
+                                      ? (
+                                        symbolp(head(hdr))
+                                          ? (
+                                            (!(head(hdr) === null))
+                                              ? (al_equal(stringDowncase(al_str(head(hdr))), nm) ? xalTgenTpsP(tail(hdr), null) : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              );
+                            })())
+                              ? (al_truthy(xalXifProperListP(nth(2n, f))) ? xalTgenHasBodyP(tail(tail(tail(f)))) : null)
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * The link list: `("<fn>" <ar> <umask> <cmask> <pub> <stub>)` entries naming functions of the template's own module
+ * (a top-level template links only public top-level functions), an arity below 4096, a non-negative fixnum unique
+ * mask, a capability mask of defined bits (0..9) and a body-less `defun` stub of exactly that name and arity.
+ */
+export function xalTgenLinksP(ls: unknown, mod: string): boolean {
+  if ((ls === null)) {
+    return true;
+  } else if ((!pairp(ls))) {
+    return null;
+  } else {
+    const e = head(ls);
+    return (
+      pairp(e)
+        ? (
+          al_truthy(xalXifProperListP(e))
+            ? (
+              (xalListLen(e) === 6n)
+                ? (
+                  al_truthy(xalTgenNameP(nth(0n, e)))
+                    ? (
+                      al_equal(xalTgenModOf(nth(0n, e)), mod)
+                        ? (
+                          al_truthy(xalTgenIntInP(nth(1n, e), 0n, 4096n))
+                            ? (
+                              numberp(nth(2n, e))
+                                ? (
+                                  (!(f64p(nth(2n, e))))
+                                    ? (
+                                      (nth(2n, e) >= 0n)
+                                        ? (
+                                          (nth(2n, e) <= 1152921504606846975n)
+                                            ? (
+                                              al_truthy(xalTgenIntInP(nth(3n, e), 0n, 1024n))
+                                                ? (
+                                                  ((nth(4n, e) === null) || al_eq(nth(4n, e), true))
+                                                    ? (
+                                                      ((!(al_equal(mod, ""))) || al_eq(nth(4n, e), true))
+                                                        ? (
+                                                          al_truthy(xalTgenStubP(nth(5n, e), nth(0n, e), nth(1n, e)))
+                                                            ? xalTgenLinksP(tail(ls), mod)
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** The tail of a stub after its parameters: an optional `-> <ret>`, an optional capability spec, then the `nil` body. */
+export function xalTgenStubTailP(xs: unknown): boolean {
+  const r1 = ((pairp(xs) && al_eq(head(xs), sym("->")) && pairp(tail(xs))) ? tail(tail(xs)) : xs);
+  const r2 = ((pairp(r1) && pairp(tail(r1)) && al_truthy(xalTgenCapSpecP(head(r1)))) ? tail(r1) : r1);
+  return (pairp(r2) && (al_bool((head(r2) === null)) && al_bool((tail(r2) === null))));
+}
+
+/** A capability spec: a `!cap` symbol or a non-empty proper list of them. */
+export function xalTgenCapSpecP(x: unknown): boolean {
+  return al_or(
+    xalTgenBangP(x),
+    () => (pairp(x) ? (al_truthy(xalXifProperListP(x)) ? xalTgenAllBangP(x) : null) : null)
+  );
+}
+
+/** A non-nil symbol spelled with a leading `!`. */
+export function xalTgenBangP(x: unknown): boolean {
+  return (
+    symbolp(x) &&
+    (
+      al_bool((!(x === null))) &&
+      (al_bool((al_len(al_str(x)) > 1n)) && al_bool((al_at(al_str(x), 0n) === 33n)))
+    )
+  );
+}
+
+/** Every element of a proper list is a `!` symbol. */
+export function xalTgenAllBangP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(xalTgenBangP(head(xs)))) {
+    return xalTgenAllBangP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** A template body follows the parameters, an optional `-> <ret>` and an optional capability spec. */
+export function xalTgenHasBodyP(xs: unknown): boolean {
+  const r1 = ((pairp(xs) && al_eq(head(xs), sym("->")) && pairp(tail(xs))) ? tail(tail(xs)) : xs);
+  const r2 = ((pairp(r1) && pairp(tail(r1)) && al_truthy(xalTgenCapSpecP(head(r1)))) ? tail(r1) : r1);
+  return pairp(r2);
+}
+
+/**
+ * A link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` under a plain
+ * or unconstrained generic header, with `ar` parameters and no `&rest` tail.
+ */
+export function xalTgenStubP(st: unknown, nm: string, ar: bigint): boolean {
+  return (
+    pairp(st)
+      ? (
+        al_truthy(xalXifProperListP(st))
+          ? (
+            al_eq(head(st), sym("defun"))
+              ? (
+                (xalListLen(st) >= 4n)
+                  ? (
+                    al_truthy(xalTgenStubTailP(tail(tail(tail(st)))))
+                      ? (
+                        al_truthy((() => {
+                          const hdr = nth(1n, st);
+                          return (
+                            (symbolp(hdr) && (!(hdr === null)) && al_equal(stringDowncase(al_str(hdr)), nm))
+                              ? true
+                              : (
+                                pairp(hdr)
+                                  ? (
+                                    al_truthy(xalXifProperListP(hdr))
+                                      ? (
+                                        symbolp(head(hdr))
+                                          ? (
+                                            (!(head(hdr) === null))
+                                              ? (al_equal(stringDowncase(al_str(head(hdr))), nm) ? xalXifSymListP(tail(hdr)) : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                          );
+                        })())
+                          ? (
+                            al_truthy(xalXifProperListP(nth(2n, st)))
+                              ? (
+                                al_bool((!(al_truthy(xalTgenHasRestP(nth(2n, st)))))) &&
+                                al_bool((xalXifParamCount(nth(2n, st), 0n) === ar))
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Whether a parameter list carries an `&rest` marker. */
+export function xalTgenHasRestP(ps: unknown): boolean {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((symbolp(head(ps)) &&
+    (!(head(ps) === null)) &&
+    al_equal(stringDowncase(al_str(head(ps))), "&rest"))) {
+    return true;
+  } else {
+    return xalTgenHasRestP(tail(ps));
+  }
+}
+
+/** Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/xa_comp_traits.aln. */
+export function xalTgenValidP(f: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xalXifProperListP(f))
+          ? (
+            (xalListLen(f) === 6n)
+              ? (
+                al_truthy(xalTgenNameP(nth(1n, f)))
+                  ? (
+                    ((nth(2n, f) === null) || al_eq(nth(2n, f), true))
+                      ? (
+                        al_truthy(xalTgenDefP(nth(3n, f), nth(1n, f)))
+                          ? (
+                            al_truthy(xalTgenLinksP(nth(4n, f), xalTgenModOf(nth(1n, f))))
+                              ? xalTgenFreesP(nth(5n, f))
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** The free-reference list: a proper list of published names. */
+export function xalTgenFreesP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && al_truthy(xalTgenNameP(head(xs))))) {
+    return xalTgenFreesP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Parsed `__xa_tgen_meta` records among a list of pulled metadata texts. */
+export function xalTgenForms(metas: XalStrlist, acc: readonly unknown[]): readonly unknown[] {
+  if ((metas === null)) {
+    return acc;
+  } else {
+    return xalTgenForms(tail(metas), (
+      al_truthy(stringEqAt(head(metas), 0n, "(__xa_tgen_meta"))
+        ? (() => {
+          const r = tryParseLisp(head(metas));
+          if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+            return cons(head(al_at(r, 1n)), acc);
+          } else {
+            return acc;
+          }
+        })()
+        : acc
+    ));
+  }
+}
+
+/** Adds every string of a list to a set unless `self` (the caller's own definitions) holds it. */
+export function xalTgenAddNames(xs: unknown, self: XalStrset, acc: XalStrset): XalStrset {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if (self.has(head(xs))) {
+    return xalTgenAddNames(tail(xs), self, acc);
+  } else {
+    return xalTgenAddNames(tail(xs), self, mapPut(acc, head(xs), true));
+  }
+}
+
+/** Adds the link-list names of one record to a set unless `self` holds them. */
+export function xalTgenAddLinks(ls: unknown, self: XalStrset, acc: XalStrset): XalStrset {
+  if ((!pairp(ls))) {
+    return acc;
+  } else if (self.has(nth(0n, head(ls)))) {
+    return xalTgenAddLinks(tail(ls), self, acc);
+  } else {
+    return xalTgenAddLinks(tail(ls), self, mapPut(acc, nth(0n, head(ls)), true));
+  }
+}
+
+/**
+ * The candidate references the imported templates of a record list add to a caller: each record's free
+ * references and linked functions, never a name the caller defines itself (a caller definition must not be
+ * overridden by an extern, and one that collides with a template reference is refused by the caller's compile).
+ */
+export function xalTgenTokens(fs: readonly unknown[], self: XalStrset, acc: XalStrset): XalStrset {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    return xalTgenTokens(tail(fs), self, xalTgenAddLinks(nth(4n, head(fs)), self, xalTgenAddNames(nth(5n, head(fs)), self, acc)));
+  }
+}
+
+/** Extern entry value of one link-list entry, in the `xal-ext-sig-val` shape. */
+export function xalTgenExtVal(e: unknown): unknown {
+  const ar = nth(1n, e);
+  const um = nth(2n, e);
+  const cm = nth(3n, e);
+  if ((cm > 0n)) {
+    return cons(ar, cons(um, cm));
+  } else if ((um > 0n)) {
+    return cons(ar, um);
+  } else {
+    return ar;
+  }
+}
+
+/** Map of the externs the link lists of a record list declare, `name -> extern value`. */
+export function xalTgenLinkMap(fs: readonly unknown[], acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    return xalTgenLinkMap(tail(fs), xalTgenLinkMapOne(nth(4n, head(fs)), acc));
+  }
+}
+
+/** Adds one record's link-list entries to an extern map. */
+export function xalTgenLinkMapOne(ls: unknown, acc: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
+  if ((!pairp(ls))) {
+    return acc;
+  } else {
+    return xalTgenLinkMapOne(tail(ls), mapPut(acc, nth(0n, head(ls)), xalTgenExtVal(head(ls))));
+  }
+}
+
+/**
+ * Pull closure of a unit's imported templates: their symbols are scanned like the unit's own candidate references,
+ * pulling the sibling units and signatures they name, until no new symbol appears (bounded, since each round only
+ * grows `toks`). Returns (vec mods sigs toks forms).
+ */
+export function xalTgenExtend(self: bigint, ictx: readonly unknown[], mods: unknown, sigs: unknown, toks: XalStrset, rounds: bigint, own: XalStrset): readonly unknown[] {
+  const fs = xalTgenForms(xalXifModsMetas(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null), null);
+  const ntoks = xalTgenTokens(fs, own, toks);
+  if (((fs === null) || (al_len(ntoks) === al_len(toks)) || (rounds > 64n))) {
+    return [mods, sigs, ntoks, fs];
+  } else {
+    const bin = xalXifNamesBin(xalSortStrList(mapKeys(ntoks)), null);
+    const r = xalXifScanCands(bin, 0n, al_len(bin), self, ictx, mods, sigs);
+    const seed = xalXifClosureSeed(
+      mapKeys(al_at(r, 1n)),
+      al_at(ictx, 2n),
+      mapKeys(al_at(r, 0n)),
+      al_at(ictx, 0n),
+      null
+    );
+    const m2 = xalXifMetaClosure(seed, self, ictx, al_at(r, 0n));
+    return xalTgenExtend(self, ictx, m2, al_at(r, 1n), ntoks, al_wrap((rounds + 1n)), own);
+  }
+}
+
+/**
+ * Adds the names of a packed `[u32 len, name]*` table to a set: applied to a unit's XSG8 pruned references, the
+ * names it both references and defines itself (public, `def-` and module members alike).
+ */
+export function xalTgenBinNames(bin: string, pos: bigint, n: bigint, acc: unknown): XalStrset {
+  if ((pos >= n)) {
+    return acc;
+  } else {
+    const [nm, np] = xalReadStrAt(bin, pos);
+    return xalTgenBinNames(bin, np, n, mapPut(acc, nm, true));
+  }
+}
+
+/** Adds the extern entries of a template link map that a unit's externs alist does not already carry. */
+export function xalTgenAddExterns(exts: readonly XalStranypair[], lm: ReadonlyMap<string, unknown>): readonly XalStranypair[] {
+  if ((al_len(lm) === 0n)) {
+    return exts;
+  } else {
+    const have = xalTgenExtNames(exts, new Map());
+    return xalTgenAddExternsLoop(mapKeys(lm), lm, have, exts);
+  }
+}
+
+/** The names of an externs alist. */
+export function xalTgenExtNames(exts: readonly XalStranypair[], acc: XalStrset): XalStrset {
+  if ((exts === null)) {
+    return acc;
+  } else {
+    return xalTgenExtNames(tail(exts), mapPut(acc, head(head(exts)), true));
+  }
+}
+
+/** Appends every link-map entry whose name `have` lacks. */
+export function xalTgenAddExternsLoop(ks: XalStrlist, lm: ReadonlyMap<string, unknown>, have: XalStrset, acc: readonly XalStranypair[]): readonly XalStranypair[] {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xalTgenAddExternsLoop(tail(ks), lm, have, (have.has(head(ks)) ? acc : cons(cons(head(ks), lm.get(head(ks))), acc)));
+  }
+}
+
+/**
+ * A COMDAT symbol: the function or closure symbol of a compiler-generated `__xat_` definition (a template instance
+ * or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
+ * it identically from one published template and the manifest's single impl per `(trait, type)`.
+ */
+export function xalComdatSymP(sym_2: string): boolean {
+  return (
+    al_truthy(al_or(stringEqAt(sym_2, 0n, "xfn:"), () => stringEqAt(sym_2, 0n, "xclo:")))
+      ? al_bool((stringFind(sym_2, "__xat_", 0n) >= 0n))
+      : null
+  );
+}
+
+/** Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key). */
+export function xalDupSymFn(sym_2: string): string {
+  return stringDowncase(al_sub(sym_2, (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? 4n : 5n), al_len(sym_2)));
+}
+
+/** Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it. */
+export function xalComdatAgreeP(sym_2: string, a: readonly unknown[], b: readonly unknown[]): boolean {
+  const fn = xalDupSymFn(sym_2);
+  return (
+    al_equal((xalUnpackU64Map(al_at(a, 18n))).get(fn), (xalUnpackU64Map(al_at(b, 18n))).get(fn)) &&
+    al_equal((xalUnpackU64Map(al_at(a, 16n))).get(fn), (xalUnpackU64Map(al_at(b, 16n))).get(fn))
+  );
+}
+
+/** Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far. */
+export function xalDupSymsBin(bin: string, pos: bigint, n: bigint, idx: bigint, obj: readonly unknown[], owners: XalIntmap, objs: XalIdxvecmap): readonly unknown[] {
+  if ((pos >= n)) {
+    return [owners, null];
+  } else {
+    const slen = xalReadU32At(bin, al_wrap((pos + 4n)));
+    const s0 = al_wrap((pos + 8n));
+    const sym_2 = xalReadSliceAt(bin, s0, slen, "def sym");
+    const prev = (
+      (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) || al_truthy(stringEqAt(sym_2, 0n, "xclo:")))
+        ? owners.get(sym_2)
+        : null
+    );
+    if (((prev === null) || (prev === idx))) {
+      return xalDupSymsBin(bin, al_wrap((s0 + slen)), n, idx, obj, (
+        (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) || al_truthy(stringEqAt(sym_2, 0n, "xclo:")))
+          ? mapPut(owners, sym_2, idx)
+          : owners
+      ), objs);
+    } else if ((!al_truthy(xalComdatSymP(sym_2)))) {
+      return [
+        owners,
+        ("Link error: symbol " + sym_2 + " is defined by both units " + al_at(objs.get(prev), 0n) + " and " + al_at(obj, 0n))
+      ];
+    } else if ((!(al_truthy(xalComdatAgreeP(sym_2, objs.get(prev), obj))))) {
+      return [
+        owners,
+        ("Link error: template instance " + sym_2 + " has different capability or uniqueness exports in units " + al_at(objs.get(prev), 0n) + " and " + al_at(obj, 0n))
+      ];
+    } else {
+      return xalDupSymsBin(bin, al_wrap((s0 + slen)), n, idx, obj, owners, objs);
+    }
+  }
+}
+
+/** Walks every user object's global text and deferred closure definitions in manifest order (`xal-check-dup-syms`). */
+export function xalDupSymsLoop(iobjs: readonly XalIdxobjpair[], owners: XalIntmap, objs: XalIdxvecmap): unknown {
+  if ((iobjs === null)) {
+    return null;
+  } else {
+    const idx = head(head(iobjs));
+    const obj = tail(head(iobjs));
+    if ((al_truthy(al_at(obj, 2n)) || (!(al_truthy(xalObjHasLocalPfx(al_at(obj, 0n))))))) {
+      return xalDupSymsLoop(tail(iobjs), owners, objs);
+    } else {
+      const objs1 = mapPut(objs, idx, obj);
+      const r1 = xalDupSymsBin(al_at(obj, 7n), 0n, al_len(al_at(obj, 7n)), idx, obj, owners, objs1);
+      const r2 = (
+        al_truthy(al_at(r1, 1n))
+          ? r1
+          : xalDupSymsBin(al_at(obj, 15n), 0n, al_len(al_at(obj, 15n)), idx, obj, al_at(r1, 0n), objs1)
+      );
+      if (al_truthy(al_at(r2, 1n))) {
+        return al_at(r2, 1n);
+      } else {
+        return xalDupSymsLoop(tail(iobjs), al_at(r2, 0n), objs1);
+      }
+    }
+  }
+}
+
+/**
+ * Rejects a function or closure symbol two user units both define, except a COMDAT `__xat_` duplicate whose
+ * exports agree; the layout passes then keep its first definition (`xal-reg-defs-loop`, `xal-scan-xclo-defs-loop`).
+ * Returns an error string or nil.
+ */
+export function xalCheckDupSyms(iobjs: readonly XalIdxobjpair[]): unknown {
+  return xalDupSymsLoop(iobjs, new Map(), new Map());
+}
+
+/** Capability mask of an `S` stub's trailing capability spec (the form before its `nil` body), or 0. */
+export function xalStubCapMask(stub: unknown): bigint {
+  const n = (al_truthy(xalXifProperListP(stub)) ? xalListLen(stub) : 0n);
+  const c = ((n >= 5n) ? nth(al_wrap((n - 2n)), stub) : null);
+  if (al_truthy(xalTgenBangP(c))) {
+    return xalCapTokMask(stringDowncase(al_str(c)));
+  } else if ((pairp(c) && al_truthy(xalTgenCapSpecP(c)))) {
+    return xalStubCapListMask(c, 0n);
+  } else {
+    return 0n;
+  }
+}
+
+/** Sum of the masks of a list of `!cap` symbols. */
+export function xalStubCapListMask(cs: unknown, acc: bigint): bigint {
+  if ((cs === null)) {
+    return acc;
+  } else {
+    return xalStubCapListMask(tail(cs), (acc | xalCapTokMask(stringDowncase(al_str(head(cs))))));
+  }
+}
+
+/**
+ * Seeds the capability masks of the Wave-T9C impl helpers (`__xat_impl_*`) from their `S` stubs. No source scan sees a
+ * lowered impl name, so without this a caller's extern for an effectful impl method carries mask 0 and either fails
+ * the link-time CAP_EXPORT equality or misses the caller's compile-time capability check.
+ */
+export function xalXifSeedImplCaps(names: XalStrlist, smap: XalVecmap, cmap: XalIntmap): XalIntmap {
+  if ((names === null)) {
+    return cmap;
+  } else {
+    const nm = head(names);
+    return xalXifSeedImplCaps(tail(names), smap, (
+      (al_truthy(stringEqAt(nm, 0n, "__xat_impl_")) && (!cmap.has(nm)))
+        ? (() => {
+          const r = tryParseLisp(al_at(smap.get(nm), 2n));
+          const st = ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n))) ? head(al_at(r, 1n)) : null);
+          const cm = ((st === null) ? 0n : xalStubCapMask(st));
+          if ((cm > 0n)) {
+            return mapPut(cmap, nm, cm);
+          } else {
+            return cmap;
+          }
+        })()
+        : cmap
+    ));
   }
 }
 

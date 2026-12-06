@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1533,6 +1533,10 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
           const argc = xaListLen(args);
           if ((al_equal(bhn, "error") || al_equal(bhn, "__xa_contract_fail"))) {
             return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-err")], kstk), state);
+          } else if ((al_equal(argc, 2n) && al_equal(bhn, "vec-make"))) {
+            return xaUqEvalFnArgs([head(args)], 0n, null, null, env, dead, uid, cons([sym("vmk-init"), nth(1n, args), env], kstk), state);
+          } else if (al_truthy(xaUqApplyVecP(bhn, args, env, state))) {
+            return xaUqEvalFnArgs(args, 0n, null, null, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state);
           } else if (((al_equal(argc, 1n) && al_truthy(xaUqRo1argP(bhn))) ||
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
@@ -1568,6 +1572,110 @@ export function xaUqEvalCall(hn: unknown, args: unknown, borrowP: unknown, env: 
         }
       }
     }
+  }
+}
+
+/**
+ * `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
+ * function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
+ * spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
+ */
+export function xaUqApplyVecP(bhn: unknown, args: unknown, env: unknown, state: unknown): unknown {
+  return (
+    al_equal(bhn, "apply")
+      ? (
+        pairp(args)
+          ? (
+            pairp(tail(args))
+              ? (
+                symbolp(head(args))
+                  ? (() => {
+                    const fnm = al_str(head(args));
+                    return (
+                      al_equal(fnm, "__xa_b_vec") ||
+                      (
+                        al_equal(fnm, "vec") &&
+                        (
+                          al_bool((xaSbHasP(fnm, xaUqEnvVars(env)) === null)) &&
+                          (
+                            al_bool((xaSbGetVal(fnm, nth(0n, state)) === null)) &&
+                            al_bool((xaSbHasP(fnm, nth(2n, state)) === null))
+                          )
+                        )
+                      )
+                    );
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
+ * `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
+ * vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
+ */
+export function xaUqPlainFreshCallP(e: unknown, env: unknown, state: unknown): unknown {
+  return (
+    pairp(e)
+      ? (
+        symbolp(head(e))
+          ? (
+            (!(head(e) === null))
+              ? (() => {
+                const hn = al_str(head(e));
+                const bhn = xaBiName(hn);
+                const args = tail(e);
+                const argc = xaListLen(args);
+                return (
+                  al_truthy(al_or(
+                    xaBiAliasP(hn),
+                    () => (
+                      al_bool((xaSbHasP(hn, xaUqEnvVars(env)) === null)) &&
+                      al_bool((xaSbGetVal(hn, nth(0n, state)) === null))
+                    )
+                  ))
+                    ? (
+                      (!(xaUqFreshProdType(bhn, argc) === null))
+                        ? true
+                        : (
+                          (al_equal(argc, 2n) && al_equal(bhn, "vec-make"))
+                            ? true
+                            : xaUqApplyVecP(bhn, args, env, state)
+                        )
+                    )
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
+ * unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
+ * handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
+ */
+export function xaUqContVmk(kind: unknown, fr: unknown, val: unknown, dead: unknown, uid: unknown, rem: unknown, state: unknown): unknown {
+  if (al_eq(kind, sym("vmk-init"))) {
+    const c = xaUqConsumeAny(val, nth(2n, fr), dead, nth(3n, state));
+    const plain = xaUqPlainFreshCallP(nth(1n, fr), nth(2n, fr), state);
+    return xaUqEval(nth(1n, fr), null, nth(2n, fr), tail(c), uid, cons([sym("vmk-chk"), nth(2n, fr), plain], rem), state);
+  } else if ((pairp(val) &&
+    (al_eq(head(val), sym("uvar")) || (al_eq(head(val), sym("ufresh")) && (nth(2n, fr) === null))))) {
+    throw new Error(("Uniqueness error: vec-make cannot replicate unique value !" + (al_str(nth(1n, val)) + " into every slot")));
+  } else {
+    const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
+    return xaUqCont([sym("ufresh"), "vec"], tail(c), uid, rem, state);
   }
 }
 
@@ -1864,6 +1972,8 @@ export function xaUqCont4(kind: unknown, fr: unknown, val: unknown, dead: unknow
     const v0 = head(c);
     const resbase = ((pairp(v0) && al_eq(head(v0), sym("ufresh"))) ? xaUqUpdResultBase(hn, nth(1n, v0)) : null);
     return xaUqEvalFnArgs(rest, 0n, null, null, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state);
+  } else if ((al_eq(kind, sym("vmk-init")) || al_eq(kind, sym("vmk-chk")))) {
+    return xaUqContVmk(kind, fr, val, dead, uid, rem, state);
   } else {
     const resbase = nth(1n, fr);
     return xaUqCont(((resbase === null) ? sym("shared") : [sym("ufresh"), resbase]), dead, uid, rem, state);

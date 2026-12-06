@@ -558,6 +558,10 @@ function xaireBuiltinRtAlias(bname: string): string | null {
     {
       return "rt_b_f64_vec_make";
     }
+    case "vec-make":
+    {
+      return "rt_b_vec_make";
+    }
     case "bytes-ascii-upcase":
     {
       return "rt_b_bytes_ascii_upcase";

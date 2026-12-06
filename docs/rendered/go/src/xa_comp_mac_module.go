@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3889,6 +3889,13 @@ func xaTaXifExpandD(forms any, ifm any) any {
 // Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 // enforces privacy.
 func xaExpandMacrosBody(forms00 any, nodelim any) any {
+	return xaExpandMacrosPostB(xaExpandMacrosPreB(forms00, nodelim), nodelim)
+}
+
+// Whole-program expansion up to (not including) trait Pass B: `(res0 pa stbl)`, with `pa` the Pass A result
+// `(forms . ctx)` or nil when the program uses no trait syntax. The Wave-T14 template planner reads `res0`, the one
+// point where every constrained generic is still a template written in fully expanded, module-qualified code.
+func xaExpandMacrosPreB(forms00 any, nodelim any) any {
 	forms0 := xaRefDesugar(forms00)
 	_pre := xaModChkPrivsPre(forms0)
 	need := xaTrNeedsP(forms0)
@@ -3901,8 +3908,15 @@ func xaExpandMacrosBody(forms00 any, nodelim any) any {
 	stbl0 := xaMacCollectStructs(forms, nil)
 	stbl := func() any { if (nodelim > 0) { return xaAvlPut("__sbx_nodelim", nodelim, stbl0) }; return stbl0 }()
 	res0 := xaMacExpandTopLoop(forms, stbl, alCons(1, alCons(alSym("lazy"), forms)), nil)
-	res := func() any { if alTruthy(need) { return xaTrPassB(res0, alTail(pa)) }; return res0 }()
-	_chk := func() any { if (nodelim > 0) { return xaMacSbxChk(res, stbl) }; return true }()
+	return []any{res0, pa, stbl}
+}
+
+// Finishes a `xa-expand-macros-pre-b` result: Pass B, the sandbox node-budget check and privacy enforcement.
+func xaExpandMacrosPostB(pre any, nodelim any) any {
+	res0 := nth(0, pre)
+	pa := nth(1, pre)
+	res := func() any { if (pa == nil) { return res0 }; return xaTrPassB(res0, alTail(pa)) }()
+	_chk := func() any { if (nodelim > 0) { return xaMacSbxChk(res, nth(2, pre)) }; return true }()
 	return xaModEnforcePrivsOpts(res, nil)
 }
 

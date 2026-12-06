@@ -1093,7 +1093,7 @@ pub fn xa_compile_xao7_air_x64_xme(forms: Val, objid: Val, extforms: Val) -> Val
 }
 
 /// The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
-// !caps: !jit
+// !caps: (!jit !try)
 pub fn xa_xao_iface_with_xme(forms0: Val, extforms: Val) -> Val {
     let _shape = if (extforms.is_none() || (pairp(extforms) && tail(extforms).is_none())) {
         true
@@ -1107,7 +1107,7 @@ pub fn xa_xao_iface_with_xme(forms0: Val, extforms: Val) -> Val {
 }
 
 /// The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-// !caps: !jit
+// !caps: (!jit !try)
 pub fn xa_xao_iface_xme(forms0: Val) -> Val {
     xa_xao_iface_core(forms0, None, None, true, true)
 }
