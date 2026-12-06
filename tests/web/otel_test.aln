@@ -178,8 +178,110 @@
       (chk "readyz-503-no-store" (equal (resp-hdr rz-down "cache-control") "no-store"))
       (chk "readyz-503-json" (equal (resp-body-str rz-down) "{\"status\":\"not_ready\",\"service\":\"edge-api\"}")))))
 
+;; True iff traceparent hdr parses.
+(def- tp-ok ((hdr str)) -> bool
+  (match (otel/otel-parse-traceparent hdr) ((res/Ok _) t) (_ nil)))
+
+;; Trace flags parsed from hdr, or -1 when it is rejected.
+(def- tp-flags ((hdr str)) -> i64
+  (match (otel/otel-parse-traceparent hdr) ((res/Ok tc) (otel/tracecontext-trace-flags tc)) (_ -1)))
+
+;; 5. Wave-4: W3C Level 1 section 4.3 future-version traceparent handling.
+(def- test-w4-traceparent-versions () -> bool
+  (let* ((ids "-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-")
+         (h (funcall (otel/otel-middleware "seed")
+              (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok"))))
+         (r (funcall h (mk-req "GET" "/" (list (cons "traceparent" (cat "cc" ids "09-what-ever")))) (mk-env 1700000000000)))
+         (out (resp-hdr r "traceparent")))
+    (and
+      (chk "w4-tp-v01-exact" (fx= (tp-flags (cat "01" ids "01")) 1))
+      (chk "w4-tp-v01-extra-fields" (fx= (tp-flags (cat "01" ids "01-future-data")) 1))
+      (chk "w4-tp-v01-unknown-flags-masked" (fx= (tp-flags (cat "01" ids "ff")) 1))
+      (chk "w4-tp-v01-unsampled" (fx= (tp-flags (cat "01" ids "02")) 0))
+      (chk "w4-tp-v00-keeps-flags" (fx= (tp-flags (cat "00" ids "03")) 3))
+      (chk "w4-tp-vfe-ok" (tp-ok (cat "fe" ids "00")))
+      (chk "w4-tp-v01-no-dash-after" (not (tp-ok (cat "01" ids "01x"))))
+      (chk "w4-tp-v00-extra-rejected" (not (tp-ok (cat "00" ids "01-x"))))
+      (chk "w4-tp-vff-rejected" (not (tp-ok (cat "ff" ids "01-x"))))
+      (chk "w4-tp-version-upper-rejected" (not (tp-ok (cat "0A" ids "01"))))
+      (chk "w4-tp-version-nonhex-rejected" (not (tp-ok (cat "0g" ids "01"))))
+      (chk "w4-tp-flags-upper-rejected" (not (tp-ok (cat "00" ids "0A"))))
+      (chk "w4-tp-v01-zero-trace-rejected"
+        (not (tp-ok "01-00000000000000000000000000000000-00f067aa0ba902b7-01-x")))
+      (chk "w4-tp-mw-future-version-propagated"
+        (and (not (null out)) (fx= (len out) 55) (equal (sub out 0 36) (cat "00" (sub ids 0 34)))
+             (equal (sub out 52 55) "-01"))))))
+
+;; tracestate echoed by the middleware for incoming ts under a valid traceparent ("" when dropped).
+(def- ts-echo ((ts str)) -> str
+  (let* ((h (funcall (otel/otel-middleware "seed")
+              (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok"))))
+         (r (funcall h (mk-req "GET" "/" (list (cons "traceparent" "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                                              (cons "tracestate" ts)))
+              (mk-env 1700000000000)))
+         (v (resp-hdr r "tracestate")))
+    (if (null v) "" v)))
+
+;; 6. Wave-4: W3C tracestate key/value grammar and duplicate-key rejection.
+(def- test-w4-tracestate () -> bool
+  (let ((k256 (cat "a" (repeat-str-loop "b" 255 (strbuf-new 256))))
+        (v256 (repeat-str-loop "v" 256 (strbuf-new 256))))
+    (and
+      (chk "w4-ts-valid" (equal (ts-echo "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE") "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"))
+      (chk "w4-ts-multitenant" (equal (ts-echo "1tenant@sys_x=v") "1tenant@sys_x=v"))
+      (chk "w4-ts-key-chars" (equal (ts-echo "a_-*/9=v w") "a_-*/9=v w"))
+      (chk "w4-ts-key-256-ok" (equal (ts-echo (cat k256 "=v")) (cat k256 "=v")))
+      (chk "w4-ts-value-256-ok" (equal (ts-echo (cat "k=" v256)) (cat "k=" v256)))
+      (chk "w4-ts-key-257-dropped" (equal (ts-echo (cat k256 "c=v")) ""))
+      (chk "w4-ts-value-257-dropped" (equal (ts-echo (cat "k=" v256 "v")) ""))
+      (chk "w4-ts-upper-key-dropped" (equal (ts-echo "Rojo=1") ""))
+      (chk "w4-ts-digit-simple-key-dropped" (equal (ts-echo "1k=v") ""))
+      (chk "w4-ts-system-digit-dropped" (equal (ts-echo "t@1x=v") ""))
+      (chk "w4-ts-system-15-dropped" (equal (ts-echo "t@abcdefghijklmno=v") ""))
+      (chk "w4-ts-two-at-dropped" (equal (ts-echo "a@b@c=v") ""))
+      (chk "w4-ts-empty-tenant-dropped" (equal (ts-echo "@b=v") ""))
+      (chk "w4-ts-dup-key-dropped" (equal (ts-echo "k=1,k=2") ""))
+      (chk "w4-ts-eq-in-value-dropped" (equal (ts-echo "k=a=b") ""))
+      (chk "w4-ts-empty-value-dropped" (equal (ts-echo "k=") ""))
+      (chk "w4-ts-space-in-key-dropped" (equal (ts-echo "k x=v") ""))
+      (chk "w4-ts-tab-in-value-dropped" (equal (ts-echo "k=a\tb") ""))
+      (chk "w4-ts-empty-members-ok" (equal (ts-echo "k=v, ,j=w") "k=v, ,j=w")))))
+
+;; Record n requests with distinct method tokens "M<i>" on fresh routes (after the cap) into reg.
+(def- record-many-methods ((reg otel/OtelRegistry) (i i64) (n i64)) -> otel/OtelRegistry
+  (if (fx>= i n)
+    reg
+    (record-many-methods (otel/otel-record-req reg (cat "/m/" (str i)) (cat "M" (str i)) (cat "s" (str i)) 1)
+      (fx+ i 1) n)))
+
+;; 7. Wave-4: overflow series stay bounded under attacker-chosen methods/status classes; duration clamping.
+(def- test-w4-cardinality-and-duration () -> bool
+  (let* ((full (record-many-routes (otel/otel-registry-new) 0 2048))
+         (flood (record-many-methods full 0 600))
+         (flood2 (otel/otel-record-req (otel/otel-record-req flood "/x" "DELETE" "4xx" 1) "/y" "DELETE" "4xx" 1))
+         (txt (otel/otel-render-prometheus flood2))
+         (big (otel/otel-record-req (otel/otel-registry-new) "/" "GET" "2xx" 1152921504606846975))
+         (big2 (otel/otel-record-req big "/" "GET" "2xx" 1152921504606846975))
+         (neg (otel/otel-record-req (otel/otel-registry-new) "/" "GET" "2xx" -1152921504606846976))
+         (big-txt (otel/otel-render-prometheus big2))
+         (neg-txt (otel/otel-render-prometheus neg)))
+    (and
+      (chk "w4-prom-method-flood-bounded" (fx<= (len (otel/otelregistry-req-counts flood2)) 2108))
+      (chk "w4-prom-method-flood-other"
+        (fx>= (string-find txt "http_requests_total{method=\"__other__\",route=\"__overflow__\",status_class=\"__other__\"} 600\n" 0) 0))
+      (chk "w4-prom-known-method-kept"
+        (fx>= (string-find txt "http_requests_total{method=\"DELETE\",route=\"__overflow__\",status_class=\"4xx\"} 2\n" 0) 0))
+      (chk "w4-prom-no-attacker-method" (fx< (string-find txt "method=\"M1\"" 0) 0))
+      (chk "w4-prom-huge-duration-clamped" (fx>= (string-find big-txt "http_request_duration_seconds_sum 2000000.000000\n" 0) 0))
+      (chk "w4-prom-huge-duration-inf" (fx>= (string-find big-txt "http_request_duration_seconds_bucket{le=\"10.0\"} 0\n" 0) 0))
+      (chk "w4-prom-sum-nonnegative" (fx< (string-find big-txt "_sum -" 0) 0))
+      (chk "w4-prom-negative-duration-zero"
+        (and (fx>= (string-find neg-txt "http_request_duration_seconds_sum 0.000000\n" 0) 0)
+             (fx>= (string-find neg-txt "http_request_duration_seconds_bucket{le=\"0.0005\"} 1\n" 0) 0))))))
+
 ;; Run all exp.web.otel tests.
 (def main () -> i64
-  (if (and (test-traceparent) (test-otel-middleware) (test-prometheus-metrics) (test-probes))
+  (if (and (test-traceparent) (test-otel-middleware) (test-prometheus-metrics) (test-probes)
+           (test-w4-traceparent-versions) (test-w4-tracestate) (test-w4-cardinality-and-duration))
     0
     1))
