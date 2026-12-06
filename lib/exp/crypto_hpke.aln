@@ -1,10 +1,15 @@
-;;; lib/exp/crypto_hpke.aln -- Pure zero-dependency RFC 9180 HPKE + PQC X25519MLKEM768 (0x647A)
+;;; lib/exp/crypto_hpke.aln -- Pure zero-dependency RFC 9180 HPKE + PQC X-Wing / MLKEM768-X25519 (0x647A)
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Implements RFC 9180 LabeledExtract / LabeledExpand, KeySchedule
 ;;; (mode_base = 0x00, mode_psk = 0x01, mode_auth = 0x02, mode_auth_psk = 0x03), single-shot Seal / Open,
 ;;; multi-message ContextS / ContextR with strict monotonic nonce sequence counter (fail-closed before overflow),
-;;; and Export. Supports DHKEM(X25519, HKDF-SHA256) (0x0020) and PQC hybrid X25519MLKEM768 (0x647A), KDF
-;;; HKDF-SHA256 (0x0001), and AEADs AES-128-GCM (0x0001) and ChaCha20Poly1305 (0x0003).
+;;; and Export. Supports DHKEM(X25519, HKDF-SHA256) (0x0020) and PQC hybrid X-Wing / MLKEM768-X25519 (0x647A,
+;;; draft-connolly-cfrg-xwing-kem, distinct from TLS 1.3 group X25519MLKEM768 0x11EC), KDF HKDF-SHA256
+;;; (0x0001), and AEADs AES-128-GCM (0x0001) and ChaCha20Poly1305 (0x0003).
+;;;
+;;; SECURITY WARNING: HpkeContext is an immutable value. For multi-message encryption/decryption, callers MUST
+;;; thread the returned next-ctx from hpke-ctx-seal / hpke-ctx-open and MUST NEVER reuse an earlier HpkeContext
+;;; value, as reusing a sender context repeats the AEAD nonce under the same key.
 
 (module exp.crypto_hpke
   (import result :as res)
@@ -16,12 +21,13 @@
           HpkeContext hpkectx-role hpkectx-suite hpkectx-key hpkectx-base-nonce hpkectx-seq hpkectx-max-seq hpkectx-exporter-secret
           HpkeSenderSetup hpkesetup-enc hpkesetup-ctx
           HpkeSealOut hpkeseal-enc hpkeseal-ct
-          hpke-kem-x25519-sha256 hpke-kem-x25519-mlkem768
+          hpke-kem-x25519-sha256 hpke-kem-xwing hpke-kem-x25519-mlkem768
           hpke-kdf-hkdf-sha256
           hpke-aead-aes-128-gcm hpke-aead-chacha20-poly1305 hpke-aead-export-only
           hpke-mode-base hpke-mode-psk hpke-mode-auth hpke-mode-auth-psk
           hpke-suite hpke-labeled-extract hpke-labeled-expand
-          hpke-derive-keypair hpke-derive-keypair-x25519 hpke-derive-keypair-x25519-mlkem768
+          hpke-derive-keypair hpke-derive-keypair-x25519
+          hpke-xwing-keygen-derand hpke-derive-keypair-xwing hpke-derive-keypair-x25519-mlkem768
           hpke-setup-base-s hpke-setup-base-r
           hpke-setup-psk-s hpke-setup-psk-r
           hpke-setup-auth-s hpke-setup-auth-r
@@ -39,7 +45,10 @@
   ;; RFC 9180 KEM identifier for DHKEM(X25519, HKDF-SHA256) (0x0020).
   (def hpke-kem-x25519-sha256 () -> i64 32)
 
-  ;; IETF HPKE-PQ KEM identifier for X25519MLKEM768 (0x647A).
+  ;; IETF HPKE-PQ / draft-connolly-cfrg-xwing-kem KEM identifier for X-Wing / MLKEM768-X25519 (0x647A).
+  (def hpke-kem-xwing () -> i64 25722)
+
+  ;; Alias for hpke-kem-xwing (0x647A, X-Wing / MLKEM768-X25519; distinct from TLS group 0x11EC).
   (def hpke-kem-x25519-mlkem768 () -> i64 25722)
 
   ;; RFC 9180 KDF identifier for HKDF-SHA256 (0x0001).
@@ -617,11 +626,11 @@
   (def- xwing-label () -> str
     (cat (bytes-byte 92) (bytes-byte 46) (bytes-byte 47) (bytes-byte 47) (bytes-byte 94) (bytes-byte 92)))
 
-  ;; X-Wing / X25519MLKEM768 (0x647A, draft-connolly-cfrg-xwing-kem-09) DeriveKeyPair from 32-byte seed ikm (sk = ikm, 1216B pk).
-  (def hpke-derive-keypair-x25519-mlkem768 ((ikm str)) -> (res/Result HpkeKeyPair str)
-    (if (not (fx= (len ikm) 32))
-      (res/Err "hpke: X25519MLKEM768 seed must be 32 bytes")
-      (let* ((exp (sha3/shake256 ikm 96))
+  ;; X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) GenerateKeyPairDerand from 32-byte seed.
+  (def hpke-xwing-keygen-derand ((seed str)) -> (res/Result HpkeKeyPair str)
+    (if (not (fx= (len seed) 32))
+      (res/Err "hpke: X-Wing seed must be 32 bytes")
+      (let* ((exp (sha3/shake256 seed 96))
              (d (sub exp 0 32))
              (z (sub exp 32 64))
              (sk-x (sub exp 64 96)))
@@ -630,13 +639,21 @@
           ((res/Ok mk)
            (match (c/x25519-base sk-x)
              ((res/Err e) (res/Err e))
-             ((res/Ok pk-x) (res/Ok (make-hpkekeypair ikm (cat (mlkem/kemkeys-ek mk) pk-x))))))))))
+             ((res/Ok pk-x) (res/Ok (make-hpkekeypair seed (cat (mlkem/kemkeys-ek mk) pk-x))))))))))
 
-  ;; X-Wing / X25519MLKEM768 (0x647A, draft-connolly-cfrg-xwing-kem-09) Encap: SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
+  ;; X-Wing / MLKEM768-X25519 (0x647A) HPKE DeriveKeyPair(ikm) = GenerateKeyPairDerand(SHAKE256(ikm, 32)).
+  (def hpke-derive-keypair-xwing ((ikm str)) -> (res/Result HpkeKeyPair str)
+    (hpke-xwing-keygen-derand (sha3/shake256 ikm 32)))
+
+  ;; Alias for hpke-derive-keypair-xwing (X-Wing / MLKEM768-X25519, 0x647A).
+  (def hpke-derive-keypair-x25519-mlkem768 ((ikm str)) -> (res/Result HpkeKeyPair str)
+    (hpke-derive-keypair-xwing ikm))
+
+  ;; X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) Encap: SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
   (def- pq-encap ((pk-r str) (ikm-e str)) -> (res/Result KemOut str)
     (cond
-      ((not (fx= (len pk-r) 1216)) (res/Err "hpke: X25519MLKEM768 pkR must be 1216 bytes"))
-      ((not (fx= (len ikm-e) 64)) (res/Err "hpke: X25519MLKEM768 ikmE must be 64 bytes"))
+      ((not (fx= (len pk-r) 1216)) (res/Err "hpke: X-Wing pkR must be 1216 bytes"))
+      ((not (fx= (len ikm-e) 64)) (res/Err "hpke: X-Wing ikmE must be 64 bytes"))
       (t
        (let ((ek-m (sub pk-r 0 1184))
              (pk-rx (sub pk-r 1184 1216))
@@ -657,11 +674,11 @@
                          (ss (sha3/sha3-256 (cat ss-m ss-x pk-ex pk-rx (xwing-label)))))
                     (res/Ok (make-kemout ss enc)))))))))))))
 
-  ;; PQC hybrid X25519MLKEM768 (0x647A) Decap from 1120-byte enc and 32-byte seed sk-r.
+  ;; X-Wing / MLKEM768-X25519 (0x647A) Decap from 1120B enc and 32B seed sk-r (fail-closed on low-order X25519 share).
   (def- pq-decap ((enc str) (sk-r str)) -> (res/Result str str)
     (cond
-      ((not (fx= (len enc) 1120)) (res/Err "hpke: X25519MLKEM768 enc must be 1120 bytes"))
-      ((not (fx= (len sk-r) 32)) (res/Err "hpke: X25519MLKEM768 skR seed must be 32 bytes"))
+      ((not (fx= (len enc) 1120)) (res/Err "hpke: X-Wing enc must be 1120 bytes"))
+      ((not (fx= (len sk-r) 32)) (res/Err "hpke: X-Wing skR seed must be 32 bytes"))
       (t
        (let* ((exp (sha3/shake256 sk-r 96))
               (seed-m (sub exp 0 64))
@@ -679,11 +696,11 @@
                  ((res/Ok ss-x)
                   (res/Ok (sha3/sha3-256 (cat ss-m ss-x pk-ex pk-rx (xwing-label))))))))))))))
 
-  ;; Derive a KEM key pair for the requested kem-id from ikm.
+  ;; Derive a KEM key pair for the requested kem-id from arbitrary-length ikm.
   (def hpke-derive-keypair ((kem-id i64) (ikm str)) -> (res/Result HpkeKeyPair str)
     (cond
       ((fx= kem-id 32) (hpke-derive-keypair-x25519 ikm))
-      ((fx= kem-id 25722) (hpke-derive-keypair-x25519-mlkem768 ikm))
+      ((fx= kem-id 25722) (hpke-derive-keypair-xwing ikm))
       (t (res/Err "hpke: unsupported KEM identifier"))))
 
   ;; Dispatch KEM Encap for kem-id.
@@ -783,6 +800,7 @@
                                 (hpkecontext-exporter-secret ctx)))))
 
   ;; RFC 9180 Section 5.2 ContextS.Seal(aad, pt): fails closed if seq >= max-seq, returns (next-ctx . ct).
+  ;; Callers MUST use the returned next-ctx for subsequent messages and MUST NOT reuse ctx (nonce reuse).
   (def hpke-ctx-seal ((ctx HpkeContext) (aad str) (pt str)) -> (res/Result (pair HpkeContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
           (seq (hpkecontext-seq ctx)))
@@ -801,6 +819,7 @@
                 (res/Ok (cons next ct))))))))))
 
   ;; RFC 9180 Section 5.2 ContextR.Open(aad, ct): fails closed on seq >= max-seq or AEAD tag failure.
+  ;; Callers MUST thread the returned next-ctx for subsequent messages in sequence order.
   (def hpke-ctx-open ((ctx HpkeContext) (aad str) (ct str)) -> (res/Result (pair HpkeContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
           (seq (hpkecontext-seq ctx)))
