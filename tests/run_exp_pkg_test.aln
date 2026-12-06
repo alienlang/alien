@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet] ...
 ;;;   (default: all)
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
@@ -345,6 +345,11 @@
 ;;;         zero-caps strict compile checks of all 7 modules, 146-check exact semi-naive == naive oracle + safety/Tarjan
 ;;;         stratification + unification/SLD + review regressions (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64),
 ;;;         and 11 crafted hostile attacks + 60,000-mutant fuzz suite across all modes + AArch64 (0 raises, bounded RSS).
+;;;   wavelet  exp.wavelet_filters, exp.wavelet_dwt and exp.wavelet_2d pure multi-resolution wavelet suite: zero-caps
+;;;         strict compiles of all 3 modules, exact PR/Parseval/CDF53/CDF97/SWT/denoise/2D/CWT oracles
+;;;         (tests/exp_wavelet_test.aln, pinned WAVELET_SHA256 parity across -O1/-O2/GC64K, AArch64 -O2 under
+;;;         qemu-aarch64, and 1c vs 8c taskset), and 56,000 hostile + wide-int edge trials
+;;;         (tests/exp_wavelet_edge_test.aln, 0 raises, PEAK_LIVE <= 64 MiB at -O2 and -O2 GC64K, smoke on AArch64).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -4326,6 +4331,54 @@
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_control_edge" "tests/exp_control_edge_test.aln"
       "CONTROL_EDGE_OK trials=50000 raises=0")))
 
+;; Pinned deterministic SHA-256 digest marker for tests/exp_wavelet_test.aln across all optimization, GC, target, and core modes.
+(def- wavelet-digest-marker () -> str
+  "WAVELET_SHA256=4e89b3c90bcd306cee2fb697c7650ea5b082ee4749394c474601725933c81b11")
+
+;; Runs tests/exp_wavelet_test.aln main-digest pinned to 1 CPU and 8 CPUs, requiring exact SHA-256 parity ([SKIP] without taskset/8 CPUs).
+(def- run-wavelet-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset"))
+         (bin (sh/path-join tmp-dir "wavelet_cores"))
+         (eight (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
+    (if (not eight)
+      (progn (print "[SKIP] exp_wavelet 1-core vs 8-core digest: taskset or 8 CPUs not available") tally)
+      (->> tally
+        (run-marker-check repo-dir "exp_wavelet digest build -O2"
+          (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_wavelet_test.aln" "--bin" bin) nil nil)
+        (run-marker-check repo-dir "exp_wavelet digest on 1 core (taskset -c 0)" (list ts "-c" "0" bin "--call" "main-digest") nil
+          (wavelet-digest-marker))
+        (run-marker-check repo-dir "exp_wavelet digest on 8 cores (taskset -c 0-7)" (list ts "-c" "0-7" bin "--call" "main-digest") nil
+          (wavelet-digest-marker))))))
+
+;; Builds tests/exp_wavelet_edge_test.aln for aarch64-linux -O2 and runs smoke under qemu-aarch64 ([SKIP] if absent).
+(def- run-wavelet-edge-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_wavelet_edge aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_wavelet_edge_a64"))
+             (t1 (run-marker-check repo-dir "exp_wavelet_edge build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                         "--lib-dir" "lib" "--file" "tests/exp_wavelet_edge_test.aln" "--bin" bin) nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_wavelet_edge smoke aarch64 -O2 (qemu-aarch64)"
+            (list qemu bin "--call" "smoke") nil "WAVELET_EDGE_OK trials=2000 raises=0" t1)
+          t1)))))
+
+;; Section wavelet: zero-caps strict compiles of exp.wavelet_{filters,dwt,2d}, exact PR/Parseval/lifting/SWT/denoise/2D/CWT
+;; oracles in all modes and AArch64 with pinned SHA-256 parity across 1c and 8c, and 56,000 hostile + wide-int edge trials.
+(def run-wavelet ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-combopt-modules repo-dir alien tmp-dir (list "wavelet_filters" "wavelet_dwt" "wavelet_2d"))
+    (run-modes repo-dir alien "exp_wavelet oracles --strict-types --caps none" "tests/exp_wavelet_test.aln"
+      (list "--strict-types" "--caps" "none") (cat (wavelet-digest-marker) " ALL_TESTS_PASSED") (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_wavelet" "tests/exp_wavelet_test.aln"
+      (cat (wavelet-digest-marker) " ALL_TESTS_PASSED"))
+    (run-wavelet-cores repo-dir alien tmp-dir)
+    (run-peak-live-modes repo-dir alien "exp_wavelet_edge 56k hostile + wide-int (0 raises)" "tests/exp_wavelet_edge_test.aln"
+      (list "--strict-types" "--caps" "none") "WAVELET_EDGE_OK trials=56000 raises=0" 67108864 (list 'o2 'o2gc))
+    (run-wavelet-edge-a64 repo-dir alien tmp-dir)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -4436,8 +4489,9 @@
          (t88 (if (or all-p (equal section "jsonschema")) (run-jsonschema repo-dir alien tmp-dir t87) t87))
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
          (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89))
-         (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf)))
-    (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct)))
+         (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf))
+         (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct)))
+    (if (or all-p (equal section "wavelet")) (run-wavelet repo-dir alien tmp-dir st) st)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4758,7 +4812,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -4830,7 +4884,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
