@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1360,9 +1360,30 @@ pub fn xa_air_rt_shake_core_roots() -> Val {
     ]
 }
 
-/// Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-/// data on static targets), keeping complete signatures and function label map for lowering and lookup.
-pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, trim_data: Val, index: Val) -> Val {
+/// A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+/// to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
+pub fn xa_air_rt_standalone_jit_alts() -> Val {
+    vec![
+        cons("rt_b_xa_jit_call", "rt_aot_jit_call"),
+        cons("rt_w2s_jit_cli_exec", "rt_aot_jit_cli_exec"),
+        cons("rt_w2s_unwind_try_jit", "rt_aot_jit_unwind")
+    ]
+}
+
+/// Override old entry names for the runtime dependency walk. When using template records,
+/// hide the old canonical record so the existing alias lookup takes precedence.
+pub fn xa_air_rt_standalone_jit_aliases(alts: Val, recs: Val, aliases: Val) -> Val {
+    if alts.is_none() {
+        cons(recs, aliases)
+    } else {
+        let edge = head(alts);
+        xa_air_rt_standalone_jit_aliases(tail(alts), (if recs.is_none() { None } else { map_del(recs, head(edge)) }), xa_sb_put(head(edge), tail(edge), aliases))
+    }
+}
+
+/// Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+/// selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots: Val, link_mode: Val, index: Val) -> Val {
     let forms = xa_air_rt_full_merged_forms_for(target);
     let maps = xa_air_rt_raw_build_maps_and_lbls(forms, HashMap::new(), HashMap::new(), xa_air_rt_default_sigs(), None, HashMap::new());
     let body_m = nth(0, maps);
@@ -1375,8 +1396,12 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
         xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(extra_roots, u_refs))
     );
     let bclo_tbl = xa_air_rt_bclo_table();
-    let visited = if al_truthy(&(trim_data)) {
-        xa_air_rt_raw_worklist_indexed(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl, index)
+    let visited = if al_truthy(&(link_mode)) {
+        xa_air_rt_raw_worklist_indexed(wl0, HashMap::new(), if al_eq(link_mode, sym("compact")) {
+            tail(xa_air_rt_standalone_jit_aliases(xa_air_rt_standalone_jit_alts(), None, alias_m))
+        } else {
+            alias_m
+        }, body_m, target, bclo_tbl, index)
     } else {
         xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl)
     };
@@ -1388,7 +1413,7 @@ pub fn xa_air_rt_shaken_raw_from_refs_opts(target: Val, u_refs: Val, extra_roots
     };
     let dr = xa_air_rt_split_mod_items(kept_forms, None, None);
     vec![
-        if al_truthy(&(trim_data)) {
+        if al_truthy(&(link_mode)) {
             xa_air_rt_raw_live_data(head(dr), visited, None)
         } else {
             head(dr)

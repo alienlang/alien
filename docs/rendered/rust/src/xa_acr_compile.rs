@@ -599,7 +599,7 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
             let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
             let asm_refs = xa_acr_rt_stock_asm_refs();
             let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
-            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None);
+            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None, None);
             let cmod0d = nth(0, s2);
             let sst2 = nth(1, s2);
             let bclo_refs = nth(2, s2);
