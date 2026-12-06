@@ -9,16 +9,29 @@
 ;;;   (3) CPU daemon: plan ALLOC (zero fill, numel 0; bad dtype / negative / oversized / malformed rejected at
 ;;;       PLAN_CREATE) and TOPK_F32 (direct verb and plan) == stable descending ARGSORT[:, :K] with the original
 ;;;       value bits (ties, NaN, +-Inf, +-0, denormals; K = 0 .. 1024; N up to 200,000; B = 1 and 12).
-;;;   (4) Mock CUDA (ALIEN_ML_PLAN_CGRAPH=1): ALLOC capture + replay, TOPK_F32 plan plumbing, and the
-;;;       zero-copy bind lifecycle (same handle, re-uploaded, swapped and aliased handles, BIND=0 override).
+;;;   (4) Mock CUDA (ALIEN_ML_PLAN_CGRAPH=1): ALLOC capture + replay, TOPK_F32 plans (exact: the mock
+;;;       emulates the kernel), the zero-copy bind lifecycle (same handle, re-uploaded, swapped and aliased
+;;;       handles, BIND=0 override), and the review regressions shared with gates (3) and (5): duplicate
+;;;       plan outputs on first launch and replay, per-buffer and batched copies (PLAN_CREATE refuses them on
+;;;       the wire, so tests/ml/m13_gpu_plan_perf_harness.c compiles the runtime in), a self-dirtying ALLOC
+;;;       register re-zeroed on every replay, BATCH_RUN TOPK_F32 poison only after a real caller-tensor write,
+;;;       an empty TOPK_F32 inside a cold caller capture, and a batch-copy probe sync fault that must poison
+;;;       with zero later copy / launch / eager submissions.
 ;;;   (5) Physical GPU ([SKIP] without one): gate (4) with exact values, TOPK_F32 == CPU bytes for every
 ;;;       case (eager and inside a replayed CUDA Graph plan), ALLOC ERR_OOM with zero handle leak, in-place
-;;;       mutation of a bound input, and the perf report (TOPK_F32 B = 1..12, N = 100,000, K = 100 vs the CPU
-;;;       path; multi-input DLRM-style and jagged HSTU PLAN_RUN staged vs bound).
+;;;       mutation of a bound input; with --perf the perf report (TOPK_F32 B = 1..12, N = 100,000, K = 100 vs
+;;;       the CPU path; multi-input DLRM-style and jagged HSTU PLAN_RUN staged vs bound).
 ;;;   (6) --asan: Clang ASan + UBSan -Werror daemon (ALIEN_ML_ASAN_CC, else clang on PATH) re-running gates
-;;;       (3) and (4).
+;;;       (3) and (4), with the C harness built by the same sanitizer compiler.
+;;; Options, each a flag of the built binary or an environment variable set to 1: --skip-gpu
+;;; (ALIEN_ML_SKIP_GPU) skips gate (5), --require-gpu (ALIEN_ML_REQUIRE_GPU) fails without a usable GPU,
+;;; --gpu-only (ALIEN_ML_M13_GPU_ONLY) runs gate (5) alone, --perf (ALIEN_ML_M13_PERF) adds the perf
+;;; report, --asan (ALIEN_ML_M13_ASAN) adds gate (6). tests/ml/run_ml_tests.aln runs the CPU + mock gates in
+;;; its m13 section and the physical gate (--gpu-only --require-gpu) in its cuda section.
 ;;; Run from the repo root:
-;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --run xa-cli-main [-- --asan]
+;;;   [ALIEN_ML_SKIP_GPU=1] build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --run xa-cli-main
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_gpu_plan_perf_test.aln --out-elf /tmp/m13_perf &&
+;;;     /tmp/m13_perf --call xa-cli-main -- --asan
 (import exp.ml.runtime :as rt)
 (import exp.sh :as sh)
 (import exp.str :as s)
@@ -442,6 +455,44 @@
          (_b (check (cat tag " in-place mutation keeps the binding: " i1) (fx= (field i1 "captures") (field i0 "captures")))))
     (free-all! sess (list hc))))
 
+;; Delta of one PLAN_INFO counter between two payloads.
+(def- dfield ((a str) (b str) (key str)) -> i64
+  (fx- (field b key) (field a key)))
+
+;; Bind policy edges (review LOW 1): a pending bind whose input moved before the recapture binds only the
+;; inputs still at their streak address, and a bound input that moves on a signature miss counts as an
+;; unbind; bind-policy captures are counted apart from ordinary (first run / signature) captures.
+(def- bind-policy-suite! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((live0 (live-handles sess))
+         (pid (expect-ok "plan add" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (ha (up-ints sess 4096 41))
+         (hb (up-ints sess 4096 42))
+         (_w (add-runs! tag sess pid ha hb 16))
+         (i0 (info sess pid))
+         (ha2 (up-ints sess 4096 43))
+         (_m (add-runs! (cat tag " pending bind, moved input") sess pid ha2 hb 1))
+         (i1 (info sess pid))
+         (_a (check (cat tag " pending bind recaptures once (a bind-policy capture) and binds only the stable input: " i1)
+                    (and (fx= (field i0 "captures") 1) (fx= (field i0 "cg_binds") 0) (fx= (field i1 "captures") 2)
+                         (fx= (field i1 "cg_bind_captures") 1) (fx= (field i1 "cg_binds") 1))))
+         (_r (add-runs! (cat tag " moved input staged") sess pid ha2 hb 1))
+         (i2 (info sess pid))
+         (_s (check (cat tag " the moved input stays staged, the stable one is read in place: " i2)
+                    (and (fx= (dfield i1 i2 "replays") 1) (fx= (dfield i1 i2 "cg_in_copies") 1) (fx= (dfield i1 i2 "cg_in_skipped") 1))))
+         (hc (up-ints sess 2048 44))
+         (hd (up-ints sess 2048 45))
+         (_g (add-runs! (cat tag " signature change") sess pid hc hd 2))
+         (i3 (info sess pid))
+         (_u (check (cat tag " a bound input moved by a signature change unbinds (ordinary capture): " i3)
+                    (and (fx= (field i3 "captures") 3) (fx= (field i3 "cg_unbinds") 1) (fx= (field i3 "cg_bind_captures") 1)
+                         (fx= (dfield i2 i3 "cg_in_copies") 2))))
+         (_f (free-all! sess (list ha hb ha2 hc hd)))
+         (_p (free-plans! sess (list pid))))
+    (check (cat tag " bind policy handle leak") (fx= live0 (live-handles sess)))
+    (print (cat "[M13-PERF] " tag ": bind policy (pending bind with a moved input, unbind on a signature miss, "
+                "bind-policy vs ordinary captures) PASS (" i3 ")"))
+    t))
+
 ;; BIND=0: every replay stages every input (one batch-copy launch per replay on a real GPU).
 (def- nobind-suite! ((tag str) (sess rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((pid (expect-ok "plan add" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
@@ -456,6 +507,200 @@
          (_f (free-all! sess (list ha hb)))
          (_p (free-plans! sess (list pid))))
     (print (cat "[M13-PERF] " tag ": ALIEN_ML_PLAN_CG_BIND=0 stages every input (" i1 ") PASS"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Review regressions: duplicate outputs, empty TOPK in a batch, self-dirtying ALLOC, probe poison
+;; ---------------------------------------------------------------------------
+
+;; Raises unless the session still answers PING.
+(def- alive! ((label str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((p (raw! sess "PING")))
+    (check (cat label ": session alive (PING " p ")") (s/starts-with p "OK"))))
+
+;; The wire refuses duplicate plan output registers at PLAN_CREATE (so the capture path's duplicate-output
+;; handling is only reachable through the compiled-in harness below); the session stays healthy.
+(def- dup-refused! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((r (raw! sess "PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 0 0;NOPS 1;ALLOC f32 4")))
+    (err-code! (cat tag " PLAN_CREATE OUTPUTS 2 0 0") r "ERR_INVALID_ARG")
+    (alive! (cat tag " duplicate-output PLAN_CREATE") sess)))
+
+;; The host C compiler (cc on PATH, else plain "cc").
+(def- cc-bin () -> str (!exec !fs-ro)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Builds tests/ml/m13_gpu_plan_perf_harness.c (the runtime compiled in) as dir/name with cc and extra flags.
+(def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (cons cc flags)
+                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/m13_gpu_plan_perf_harness.c"
+                                       "-o" bin "-pthread" "-ldl" "-lm")) "")))
+    (check (cat "build " name ": " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
+    bin))
+
+;; TOPK_F32 overlap check on synthetic CPU and CUDA slot pairs (integer address ranges, including ranges
+;; that end at the top of the address space); passes iff the harness prints TOPK_OVERLAP_HARNESS_OK.
+(def- topk-overlap-run! ((tag str) (bin str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "topk-overlap") "")))
+    (check (cat tag " TOPK_F32 overlap harness: " (s/trunc (cat (at r 1) (at r 2)) 4000 "..."))
+           (and (fx= 0 (at r 0)) (s/contains (at r 1) "TOPK_OVERLAP_HARNESS_OK")))
+    (print (cat "[M13-PERF] " tag ": TOPK_F32 index / score overlap check on synthetic CPU + CUDA slot pairs PASS"))))
+
+;; Runs the duplicate-output harness under env (VAR=VALUE strings): duplicate CUDA Graph plan outputs on the
+;; first launch and on replays, with PING and independent frees; passes iff it prints DUPOUT_HARNESS_OK.
+(def- dupout-run! ((label str) (bin str) (env (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (cons "env" env) (list bin "dupout")) "")))
+    (check (cat label " duplicate-output harness: " (s/trunc (cat (at r 1) (at r 2)) 4000 "..."))
+           (and (fx= 0 (at r 0)) (s/contains (at r 1) "DUPOUT_HARNESS_OK")))
+    (print (cat "[M13-PERF] " label ": duplicate CUDA Graph plan outputs (first launch + replays, PING, independent frees) PASS"))))
+
+;; Sends one BATCH_INLINE of op lines with one output register; returns the reply line.
+(def- batch! ((sess rt/RtSession) (out i64) (ops (list str))) -> str (!io !fs !fs-ro !net !try)
+  (raw! sess (cat "BATCH_INLINE DONATE 0;OUTPUTS 1 " (str out) ";NOPS " (str (length ops)) ";" (string-join ops ";"))))
+
+;; A batch failure after a TOPK_F32 that stored nothing outside the batch stays recoverable.
+(def- topk-batch-recoverable! ((label str) (sess rt/RtSession) (out i64) (ops (list str))) -> bool (!io !fs !fs-ro !net !try)
+  (let ((r (batch! sess out ops)))
+    (check (cat label ": recoverable ERR_INVALID_ARG, got " r)
+           (and (s/starts-with r "ERR") (s/contains r "ERR_INVALID_ARG") (not (s/contains r "POISONED"))))
+    (alive! label sess)))
+
+;; BATCH_RUN poison bookkeeping of TOPK_F32: K = 0, B = 0 and a nonempty batch-register destination
+;; mutate nothing outside the batch (a later failure is recoverable); a nonempty caller destination
+;; does (psess is poisoned, CUDA first checks an empty TOPK inside a caller capture on psess).
+(def- topk-batch-suite! ((tag str) (sess rt/RtSession) (psess rt/RtSession) (cuda bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_c (if cuda (topk-capture-noop! tag psess) t))
+         (live0 (live-handles sess))
+         (hx (up-f32-bytes sess (scores 4 0 71)))
+         (hx0 (expect-ok "x0" (rt/rt-fill sess 'f32 0 0.0)))
+         (hi0 (expect-ok "i0" (rt/rt-fill sess 'i64 0 0)))
+         (x (cat "h:" (str hx)))
+         (bad (cat "TOPK_F32 " x " 1 4 5 h:" (str hi0)))
+         (_k (topk-batch-recoverable! (cat tag " batch TOPK K=0") sess 0 (list (cat "TOPK_F32 " x " 1 4 0 h:" (str hi0)) bad)))
+         (_b (topk-batch-recoverable! (cat tag " batch TOPK B=0") sess 0
+                                      (list (cat "TOPK_F32 h:" (str hx0) " 0 4 2 h:" (str hi0)) bad)))
+         (_r (topk-batch-recoverable! (cat tag " batch TOPK into a register") sess 1
+                                      (list "FILL i64 2 0" (cat "TOPK_F32 " x " 1 4 2 r:0") bad)))
+         (ok (ok-h! (cat tag " batch TOPK into a register") (batch! sess 1 (list "FILL i64 2 0" (cat "TOPK_F32 " x " 1 4 2 r:0")))))
+         (_f (free-all! sess (list ok hx hx0 hi0)))
+         (_l (check (cat tag " batch TOPK handle leak") (fx= live0 (live-handles sess))))
+         (_p (topk-batch-poison! tag psess)))
+    (print (cat "[M13-PERF] " tag ": batch TOPK_F32 poison only after a real caller-tensor write (K=0 / B=0 / register "
+                "recoverable, caller tensor poisons" (if cuda "; empty TOPK inside a cold capture" "") ") PASS"))
+    t))
+
+;; A batch TOPK_F32 that stored into a caller tensor followed by a failure poisons the session.
+(def- topk-batch-poison! ((tag str) (psess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (up-f32-bytes psess (scores 4 0 72)))
+         (hi (expect-ok "i2" (rt/rt-fill psess 'i64 2 0)))
+         (x (cat "h:" (str hx)))
+         (r (batch! psess 0 (list (cat "TOPK_F32 " x " 1 4 2 h:" (str hi)) (cat "TOPK_F32 " x " 1 4 5 h:" (str hi)))))
+         (_c (check (cat tag " batch TOPK into a caller tensor, then a failure: poisoned, got " r) (s/contains r "ERR_SESSION_POISONED")))
+         (p (raw! psess "PING")))
+    (check (cat tag " poisoned session refuses PING, got " p) (s/contains p "ERR_SESSION_POISONED"))))
+
+;; An empty TOPK_F32 inside a caller CGRAPH capture on a session that never loaded the plan module.
+(def- topk-capture-noop! ((tag str) (psess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (up-f32-bytes psess (scores 4 0 73)))
+         (hi0 (expect-ok "i0" (rt/rt-fill psess 'i64 0 0)))
+         (_b (check "CGRAPH_BEGIN" (s/starts-with (raw! psess "CGRAPH_BEGIN") "OK")))
+         (r (raw! psess (cat "TOPK_F32 " (str hx) " 1 4 0 " (str hi0))))
+         (e (raw! psess "CGRAPH_END"))
+         (_c (check (cat tag " empty TOPK_F32 inside a cold caller capture: " r " / " e)
+                    (and (s/starts-with r "OK") (s/starts-with e "OK"))))
+         (_g (raw! psess (cat "CGRAPH_FREE " (str (ok-h! "CGRAPH_END" e))))))
+    (free-all! psess (list hx hi0 (ok-h! "empty TOPK" r)))))
+
+;; True when bag[j] == cnt * tab[j] for every j < d (table row 0 summed cnt times; small integers).
+(def- bag-row0 ((bag f32-vec) (tab f32-vec) (cnt i64) (d i64) (j i64)) -> bool
+  (cond
+    ((fx>= j d) (fx= (f32-vec-len bag) d))
+    ((f64= (f32-vec-ref bag j) (f64* (f64 cnt) (f32-vec-ref tab j))) (bag-row0 bag tab cnt d (fx+ j 1)))
+    (t nil)))
+
+;; One self-dirty run on fresh scores: the bag must read an all-zero ALLOC register and the index
+;; output must equal the direct TOPK_F32 (nonzero, so the register really was overwritten).
+(def- self-dirty-run! ((label str) (sess rt/RtSession) (pid i64) (tab f32-vec) (b i64) (n i64) (k i64) (d i64) (seed i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hx (up-f32-bytes sess (scores (fx* b n) 0 seed)))
+         (o (expect-ok "PLAN_RUN self-dirty" (rt/rt-plan-run sess pid (list hx) nil)))
+         (bag (expect-ok "dl bag" (rt/rt-download-f32 sess (nth 0 o))))
+         (r (topk! sess hx b n k))
+         (idx (bytes-of sess (nth 1 o)))
+         (_z (check (cat label ": ALLOC register reads zero (bag == B*K x table row 0)") (bag-row0 bag tab (fx* b k) d 0)))
+         (_i (check (cat label ": TOPK overwrote the register in the same plan")
+                    (and (equal idx (bytes-of sess (cdr r))) (not (all-zero idx 0))))))
+    (free-all! sess (append (list hx (car r) (cdr r)) o))))
+
+;; Runs self-dirty-run! rounds times with fresh scores each round.
+(def- self-dirty-runs! ((tag str) (sess rt/RtSession) (pid i64) (tab f32-vec) (b i64) (n i64) (k i64) (d i64) (round i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (fx<= round 0)
+    t
+    (let ((_r (self-dirty-run! (cat tag " self-dirty run " (str round)) sess pid tab b n k d (fx+ 950 round))))
+      (self-dirty-runs! tag sess pid tab b n k d (fx- round 1)))))
+
+;; ALLOC re-zeroing inside one graph: r0 = ALLOC i64 B*K is read as EMBEDDING_BAG indices and then
+;; overwritten by TOPK_F32 in the same plan, so every replay must see the memset node zero it again.
+(def- self-dirty-suite! ((tag str) (sess rt/RtSession) (cuda bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (n 64) (k 8) (d 4) (bk (fx* b k))
+         (live0 (live-handles sess))
+         (htab (up-ints sess (fx* n d) 81))
+         (hoff (expect-ok "offs" (rt/rt-upload-i64 sess (list->i64-vec (list 0 bk)))))
+         (pid (expect-ok "plan self-dirty"
+                         (rt/rt-plan-create sess 1 (list 1 0)
+                                            (list (cat "ALLOC i64 " (str bk))
+                                                  (cat "EMBEDDING_BAG h:" (str htab) " r:0 h:" (str hoff) " none " (str n) " 1 " (str d) " 0")
+                                                  (cat "TOPK_F32 p:0 " (str b) " " (str n) " " (str k) " r:0")))))
+         (tab (expect-ok "dl tab" (rt/rt-download-f32 sess htab)))
+         (_r (self-dirty-runs! tag sess pid tab b n k d 5))
+         (i (info sess pid))
+         (_c (if cuda
+               (check (cat tag " self-dirty plan captured and replayed: " i) (and (fx>= (field i "captures") 1) (fx>= (field i "replays") 3)))
+               t))
+         (_f (free-all! sess (list htab hoff)))
+         (_p (free-plans! sess (list pid))))
+    (check (cat tag " self-dirty handle leak") (fx= live0 (live-handles sess)))
+    (print (cat "[M13-PERF] " tag ": self-dirtying ALLOC register re-zeroed on every " (if cuda "replay" "run") " PASS (" i ")"))
+    t))
+
+;; Lines of xs after the first one equal to needle (nil when absent).
+(def- after-first ((xs (list str)) (needle str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) needle) (cdr xs)) (t (after-first (cdr xs) needle))))
+
+;; Drops the first n elements of xs.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; True when a mock log line is a stream submission (kernel, graph, async copy or memset).
+(def- submission-p ((l str)) -> bool
+  (or (equal l "cuLaunchKernel") (equal l "cuGraphLaunch") (equal l "cuMemcpyDtoDAsync_v2") (equal l "cuMemcpyDtoD_v2")
+      (equal l "cuMemcpyHtoDAsync_v2") (equal l "cuMemcpyDtoHAsync_v2") (s/starts-with l "cuMemsetD")))
+
+;; Counts submissions in a list of mock log lines.
+(def- count-submissions ((xs (list str)) (acc i64)) -> i64
+  (cond ((null xs) acc) ((submission-p (car xs)) (count-submissions (cdr xs) (fx+ acc 1))) (t (count-submissions (cdr xs) acc))))
+
+;; Mock CUDA: the batch-copy probe's synchronization faults (sticky context error) on the first replay.
+;; The run must report ERR_SESSION_POISONED with zero copy, graph-launch or eager submissions after it.
+(def- probe-fault-suite! ((tag str) (ln str) (log str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (expect-ok "probe-fault daemon" (rt/rt-start ln "cuda")))
+         (pid (expect-ok "plan add" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (ha (up-ints sess 4096 91))
+         (hb (up-ints sess 4096 92))
+         (_f (free-all! sess (expect-ok "first run (capture)" (rt/rt-plan-run sess pid (list ha hb) nil))))
+         (n0 (length (s/split-lines (read-file log))))
+         (r2 (rt/rt-plan-run sess pid (list ha hb) nil))
+         (_e (check (cat tag " batch-copy probe sync fault: ERR_SESSION_POISONED, got " (format-sexp r2))
+                    (and (eq (car r2) 'err) (s/contains (format-sexp r2) "ERR_SESSION_POISONED"))))
+         (after (after-first (drop-n (s/split-lines (read-file log)) n0) "cuLaunchKernel"))
+         (_p (check (cat tag " the probe launched and synchronized") (equal (car after) "cuStreamSynchronize")))
+         (subs (count-submissions after 0))
+         (_z (check (cat tag " zero copy / graph launch / eager submissions after the poisoning sync (got " (str subs) ")") (fx= subs 0)))
+         (p (raw! sess "PING"))
+         (_q (check (cat tag " poisoned session refuses PING, got " p) (s/contains p "ERR_SESSION_POISONED")))
+         (_s (rt/rt-stop sess)))
+    (print (cat "[M13-PERF] " tag ": batch-copy probe sync fault poisons with 0 later copy / launch / eager submissions PASS"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -705,10 +950,17 @@
   (let ((i (string-find hay needle pos)))
     (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
-;; Runs ptxas -v for one target; every entry must report 0 spill bytes (optional targets may [SKIP]).
+;; True when ptxas output is the specific unknown-target diagnostic for arch (an older toolkit), as
+;; opposed to an assembly or resource error on a supported target.
+(def- ptxas-unsupported-arch ((out str) (arch str)) -> bool
+  (or (s/contains out (cat "Value '" arch "' is not defined for option 'gpu-name'"))
+      (s/contains out (cat "Unsupported gpu architecture '" arch "'"))))
+
+;; Runs ptxas -v for one target; every entry must report 0 spill bytes. An optional target is
+;; [SKIP]ped only on the unknown-target diagnostic; any other ptxas failure fails the gate.
 (def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (optional bool)) -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) "")))
-    (if (and optional (not (fx= 0 (at r 0))))
+    (if (and optional (not (fx= 0 (at r 0))) (ptxas-unsupported-arch (cat (at r 1) (at r 2)) arch))
       (let ((_m (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))) t)
       (let* ((_ok (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0))))
              (z (count-sub (cat (at r 1) (at r 2)) "0 bytes spill stores, 0 bytes spill loads" 0 0)))
@@ -756,45 +1008,69 @@
 
 ;; Builds a mock library from ext/ml.
 (def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+  (let* ((cc (cc-bin))
          (so (sh/path-join dir name))
          (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src "-lm") "")))
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     so))
 
-;; Gate 3: CPU daemon.
-(def- cpu-gate! ((rt-bin str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Gate 3: CPU daemon (hb is the compiled-in harness).
+(def- cpu-gate! ((rt-bin str) (hb str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
          (live0 (live-handles cpu))
          (_a (alloc-suite! (cat tag " CPU") cpu nil))
          (_t (cpu-topk-all! cpu (topk-cases) 101))
          (_e (topk-errors! cpu))
          (_p (topk-plan-suite! (cat tag " CPU") cpu cpu nil t))
+         (_d (dup-refused! (cat tag " CPU") cpu))
+         (_o (topk-overlap-run! (cat tag " CPU") hb))
+         (_y (self-dirty-suite! (cat tag " CPU") cpu nil))
+         (pcpu (expect-ok "cpu daemon (poison)" (rt/rt-start rt-bin "cpu")))
+         (_b (topk-batch-suite! (cat tag " CPU") cpu pcpu nil))
+         (_ps (rt/rt-stop pcpu))
          (_l (check (cat tag " CPU handle leak") (fx= live0 (live-handles cpu))))
          (_s (expect-ok "stop cpu" (rt/rt-stop cpu))))
     (print (cat "[M13-PERF] " tag " CPU: TOPK_F32 == stable descending ARGSORT[:, :K] + original value bits for "
                 (str (length (topk-cases))) " cases (ties, NaN, +-Inf, +-0, denormals; K 0..1024; N <= 200000) PASS"))
     t))
 
-;; Gate 4: mock CUDA (plumbing; mock kernels other than the vector adds do not compute).
-(def- mock-gate! ((rt-bin str) (dir str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Gate 4: mock CUDA (plumbing; the mock computes the vector adds, EMBEDDING_BAG and TOPK_F32, and
+;; with ALIEN_ML_MOCK_CUDA_BCOPY=1 the batched replay copies, so those paths are checked exactly).
+(def- mock-gate! ((rt-bin str) (dir str) (hb str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so"))
          (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so"))
          (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb " ALIEN_ML_PLAN_CGRAPH=1"))
          (ln (launcher! dir (cat "mock_" tag ".sh") rt-bin env))
          (ln0 (launcher! dir (cat "mock0_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CG_BIND=0")))
+         (lnb0 (launcher! dir (cat "mockb0_" tag ".sh") rt-bin (cat env " ALIEN_ML_MOCK_CUDA_BCOPY=1 ALIEN_ML_PLAN_CG_BIND=0")))
+         (log (sh/path-join dir (cat "probe_fault_" tag ".log")))
+         (lnf (launcher! dir (cat "mockf_" tag ".sh") rt-bin
+                         (cat env " ALIEN_ML_MOCK_CUDA_BCOPY=1 ALIEN_ML_MOCK_CUDA_BCOPY_FAULT=1 ALIEN_ML_MOCK_CUDA_LOG=" log)))
          (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
          (dev (expect-ok "mock cuda daemon" (rt/rt-start ln "cuda")))
          (dev0 (expect-ok "mock nobind daemon" (rt/rt-start ln0 "cuda")))
+         (devb0 (expect-ok "mock batch-copy nobind daemon" (rt/rt-start lnb0 "cuda")))
+         (pdev (expect-ok "mock cuda daemon (poison)" (rt/rt-start ln "cuda")))
          (_b (check "mock backend" (equal (rt/rtsession-backend dev) "cuda")))
          (_a (alloc-suite! (cat tag " mock CUDA") dev t))
          (_e (topk-errors! dev))
-         (_p (topk-plan-suite! (cat tag " mock CUDA") cpu dev t nil))
+         (_p (topk-plan-suite! (cat tag " mock CUDA") cpu dev t t))
          (_z (bind-suite! (cat tag " mock CUDA") dev nil))
+         (_bp (bind-policy-suite! (cat tag " mock CUDA") dev))
          (_n (nobind-suite! (cat tag " mock CUDA") dev0 nil))
+         (_nb (nobind-suite! (cat tag " mock CUDA batch-copy") devb0 t))
+         (_d (dup-refused! (cat tag " mock CUDA") dev))
+         (menv (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" mc) (cat "ALIEN_ML_CUBLAS_LIB=" mb) "ALIEN_ML_PLAN_CGRAPH=1"))
+         (_h1 (dupout-run! (cat tag " mock CUDA batch-copy") hb (cons "ALIEN_ML_MOCK_CUDA_BCOPY=1" menv)))
+         (_h2 (dupout-run! (cat tag " mock CUDA per-buffer copies") hb (cons "ALIEN_ML_PLAN_CG_BATCH_COPY=0" menv)))
+         (_y (self-dirty-suite! (cat tag " mock CUDA") dev t))
+         (_t (topk-batch-suite! (cat tag " mock CUDA") dev pdev t))
+         (_f (probe-fault-suite! (cat tag " mock CUDA") lnf log))
          (_s1 (expect-ok "stop" (rt/rt-stop cpu)))
          (_s2 (expect-ok "stop" (rt/rt-stop dev)))
-         (_s3 (expect-ok "stop" (rt/rt-stop dev0))))
+         (_s3 (expect-ok "stop" (rt/rt-stop dev0)))
+         (_s5 (expect-ok "stop" (rt/rt-stop devb0)))
+         (_s6 (rt/rt-stop pdev)))
     t))
 
 ;; GPU daemon TOPK parity against the CPU daemon for every case.
@@ -826,8 +1102,9 @@
     (print "[M13-PERF] physical GPU: plan ALLOC 60 GB -> ERR_OOM (capture warm-up and eager), zero handle leak PASS")
     t))
 
-;; Gate 5: physical GPU (CUDA_VISIBLE_DEVICES picks the device); returns nil when absent.
-(def- gpu-gate! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Gate 5: physical GPU (CUDA_VISIBLE_DEVICES picks the device); returns nil when absent. The perf
+;; report runs only with --perf (or ALIEN_ML_M13_PERF=1).
+(def- gpu-gate! ((rt-bin str) (dir str) (perf bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((ln (launcher! dir "gpu.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
          (ln0 (launcher! dir "gpu0.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0"))
          (lnb (launcher! dir "gpub.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0 ALIEN_ML_PLAN_CG_BATCH_COPY=0"))
@@ -846,9 +1123,17 @@
              (_e (topk-errors! gpu))
              (_p (topk-plan-suite! "physical GPU" cpu gpu t t))
              (_z (bind-suite! "physical GPU" gpu t))
+             (_bp (bind-policy-suite! "physical GPU" gpu))
              (_n (nobind-suite! "physical GPU" gpu0 t))
-             (_k (topk-perf! gpu cpu))
-             (_q (bind-perf! gpub gpu0 gpu))
+             (hb (perf-harness! dir (cc-bin) "m13_perf_harness_gpu" (list "-O1")))
+             (_h1 (dupout-run! "physical GPU batch-copy" hb (list "ALIEN_ML_PLAN_CGRAPH=1")))
+             (_h2 (dupout-run! "physical GPU per-buffer copies" hb (list "ALIEN_ML_PLAN_CGRAPH=1" "ALIEN_ML_PLAN_CG_BATCH_COPY=0")))
+             (_y (self-dirty-suite! "physical GPU" gpu t))
+             (pgpu (expect-ok "gpu daemon (poison)" (rt/rt-start ln "cuda")))
+             (_t (topk-batch-suite! "physical GPU" gpu pgpu t))
+             (_ps (rt/rt-stop pgpu))
+             (_k (if perf (topk-perf! gpu cpu) (print "[SKIP] physical GPU perf report: pass --perf (or ALIEN_ML_M13_PERF=1)")))
+             (_q (if perf (bind-perf! gpub gpu0 gpu) t))
              (_s1 (expect-ok "stop" (rt/rt-stop cpu)))
              (_s2 (expect-ok "stop" (rt/rt-stop gpu)))
              (_s3 (expect-ok "stop" (rt/rt-stop gpu0)))
@@ -863,28 +1148,48 @@
     (if (fx= (len clang) 0)
       (let ((_m (print "[SKIP] ASan gate: clang not found"))) t)
       (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-             (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+             (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
                                    "-fno-omit-frame-pointer" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
                                    "ext/ml/alien_ml_rt.c" "-o" bin "-pthread" "-ldl" "-lm") "")))
         (check (cat "ASan build: " (s/trunc (at b 2) 3000 "...")) (fx= 0 (at b 0)))
-        (cpu-gate! bin "asan")
-        (mock-gate! bin dir "asan")
+        (let ((hb (perf-harness! dir clang "m13_perf_harness_asan"
+                                 (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))))
+          (cpu-gate! bin hb "asan")
+          (mock-gate! bin dir hb "asan"))
         (print "[M13-PERF] Clang ASan + UBSan -Werror daemon: CPU + mock CUDA gates PASS")
         t))))
 
-;; Drives the gates.
+;; True when flag is in argv or the environment variable env is "1".
+(def- flag-or-env ((argv (list str)) (flag str) (env str)) -> bool !exec
+  (or (has-flag argv flag) (equal (sh/getenv env) "1")))
+
+;; Gate 5 under the run's gating: skipped on request, and a required GPU that is absent fails.
+(def- gpu-gate-gated! ((rt-bin str) (dir str) (argv (list str))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (flag-or-env argv "--skip-gpu" "ALIEN_ML_SKIP_GPU")
+    (let ((_m (print "[SKIP] physical GPU gate: --skip-gpu / ALIEN_ML_SKIP_GPU=1"))) t)
+    (let ((g (gpu-gate! rt-bin dir (flag-or-env argv "--perf" "ALIEN_ML_M13_PERF"))))
+      (check "physical GPU required (--require-gpu / ALIEN_ML_REQUIRE_GPU=1) but no CUDA device was usable"
+             (or g (not (flag-or-env argv "--require-gpu" "ALIEN_ML_REQUIRE_GPU")))))))
+
+;; Drives the gates (--gpu-only skips the ptxas, GCC, CPU and mock gates).
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
+         (full (not (flag-or-env argv "--gpu-only" "ALIEN_ML_M13_GPU_ONLY")))
          (dir (sh/mktemp-dir "m13-gpu-plan-perf"))
          (r (xa-try
               (lambda ()
-                (ptxas-gate! dir)
-                (gcc-gate! dir)
+                (if full (ptxas-gate! dir) t)
+                (if full (gcc-gate! dir) t)
                 (let ((rt-bin (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
-                  (cpu-gate! rt-bin "gcc")
-                  (mock-gate! rt-bin dir "gcc")
-                  (gpu-gate! rt-bin dir)
-                  (if (has-flag argv "--asan") (asan-gate! dir) (print "[SKIP] ASan gate: pass --asan"))
+                  (if full
+                    (let ((hb (perf-harness! dir (cc-bin) "m13_perf_harness" (list "-O1"))))
+                      (cpu-gate! rt-bin hb "gcc")
+                      (mock-gate! rt-bin dir hb "gcc"))
+                    t)
+                  (gpu-gate-gated! rt-bin dir argv)
+                  (if (and full (flag-or-env argv "--asan" "ALIEN_ML_M13_ASAN"))
+                    (asan-gate! dir)
+                    (print "[SKIP] ASan gate: pass --asan (or ALIEN_ML_M13_ASAN=1)"))
                   t)))))
     (sh/rm-rf dir)
     (check (cat "all gates: " (format-sexp r)) (eq 'ok (at r 0))))

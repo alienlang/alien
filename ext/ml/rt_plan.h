@@ -229,6 +229,13 @@ struct RtCompiledPlan {
     bool cg_bind_enable;
     bool cg_bind_pending;
     uint64_t cg_binds, cg_unbinds, cg_in_copies, cg_in_skipped;
+    /* Captures forced by the bind policy (a pending bind or a moved bound input), as opposed to
+     * captures caused by a first run or a signature change (cg_captures counts both). */
+    uint64_t cg_bind_captures;
+    /* Copy source of each replay output: cg_out_bufs[cg_out_src[j]]. A duplicate output entry
+     * (two outputs naming one register) points at the entry that owns the buffer; ownership for
+     * rt_plan_cg_destroy stays in cg_out_bufs (the duplicate's dev_ptr is 0). */
+    int cg_out_src[RT_PLAN_MAX_IO];
     /* Remaining replay copies (staged inputs, outputs) go through one batch-copy launch per 128
      * (ALIEN_ML_PLAN_CG_BATCH_COPY=0 keeps one cuMemcpyDtoDAsync_v2 per buffer). */
     bool cg_bcopy_enable;
@@ -293,6 +300,7 @@ static void rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     /* CR3-W1: bound inputs belong to the caller and were never cuMemFree'd above (dev_ptr 0). */
     memset(pl->cg_in_ptrs, 0, sizeof(pl->cg_in_ptrs));
     memset(pl->cg_in_bound, 0, sizeof(pl->cg_in_bound));
+    memset(pl->cg_out_src, 0, sizeof(pl->cg_out_src));
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
     memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
     memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
@@ -682,7 +690,8 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
     snprintf(buf, sz,
              "ops=%d cgraph=%d replays=%llu captures=%llu "
              "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu "
-             "cg_bind=%d cg_binds=%llu cg_unbinds=%llu cg_in_copies=%llu cg_in_skipped=%llu cg_copy_batches=%llu",
+             "cg_bind=%d cg_binds=%llu cg_unbinds=%llu cg_in_copies=%llu cg_in_skipped=%llu cg_copy_batches=%llu "
+             "cg_bind_captures=%llu",
              pl->n_ops, pl->cgraph_enable ? 1 : 0,
              (unsigned long long)pl->cg_replays,
              (unsigned long long)pl->cg_captures,
@@ -695,7 +704,8 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
              (unsigned long long)pl->cg_unbinds,
              (unsigned long long)pl->cg_in_copies,
              (unsigned long long)pl->cg_in_skipped,
-             (unsigned long long)pl->cg_copy_batches);
+             (unsigned long long)pl->cg_copy_batches,
+             (unsigned long long)pl->cg_bind_captures);
     /* CR1-W3 end */
 }
 
@@ -2852,27 +2862,46 @@ static bool rt_plan_cg_sig_match(const RtCompiledPlan *pl,
 /* Bind only steady-state plans: one recapture is amortized over the long replay tail. */
 #define RT_PLAN_BIND_STREAK 16
 
-/* Replay gate for bound inputs: true when every bound input of this run still sits at its
- * captured address and no bind recapture is pending. Otherwise the live graph is destroyed and
- * the caller falls through to the capture path, which re-records this run (the warm-up runs
- * every op eagerly, so the result is exact). A bound input that moved is never bound again. */
-static bool rt_plan_cg_bind_gate(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
+/* Move bookkeeping for bound inputs, run on every graph-eligible PLAN_RUN whether or not the
+ * signature still matches: a bound input whose live slot left its captured address is never
+ * bound again, the live graph is destroyed (the capture path re-records this run; its warm-up
+ * runs every op eagerly, so the result is exact), and a second move disables binding for the
+ * plan. Returns true when a bound input moved. */
+static bool rt_plan_cg_bind_moves(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots, int ni) {
     bool moved = false;
-    for (int i = 0; i < ni; ++i) {
+    for (int i = 0; i < ni && i < pl->cg_n_in; ++i) {
         if (!pl->cg_in_bound[i] || in_slots[i]->dev_ptr == pl->cg_in_ptrs[i]) continue;
         moved = true;
         pl->cg_bind_want[i] = false;
         pl->cg_bind_never[i] = true;
         pl->cg_ptr_streak[i] = 0;
     }
-    if (!moved && !pl->cg_bind_pending) return true;
+    if (!moved) return false;
     /* Two moves in one plan: its callers re-allocate inputs, so stop binding (bounds recaptures). */
-    if (moved && ++pl->cg_unbinds >= 2) {
+    if (++pl->cg_unbinds >= 2) {
         pl->cg_bind_enable = false;
+        pl->cg_bind_pending = false;
         memset(pl->cg_bind_want, 0, sizeof(pl->cg_bind_want));
     }
     rt_plan_cg_destroy(st, pl);
+    return true;
+}
+
+/* Replay gate: true unless a bind recapture is pending, in which case the live graph is
+ * destroyed and the run falls through to the (bind-policy) capture path. */
+static bool rt_plan_cg_bind_gate(RtState *st, RtCompiledPlan *pl, bool *bind_capture) {
+    if (!pl->cg_bind_pending) return true;
+    *bind_capture = true;
+    rt_plan_cg_destroy(st, pl);
     return false;
+}
+
+/* True when input i of this run may be bound by the capture in progress: binding is wanted and
+ * the input still sits at the address that held for the whole streak (a pending bind whose input
+ * moved, or a signature change that brought a new buffer, captures it staged). */
+static bool rt_plan_cg_may_bind(const RtCompiledPlan *pl, int i, const RtSlot *in_s) {
+    return pl->cg_bind_enable && pl->cg_bind_want[i] && !pl->cg_bind_never[i] && in_s->dev_ptr != 0 &&
+           in_s->dev_ptr == pl->cg_last_ptr[i] && pl->cg_ptr_streak[i] >= RT_PLAN_BIND_STREAK;
 }
 
 /* Records each input's caller address after a run that used (or just built) the graph. Once, when
@@ -2912,14 +2941,26 @@ static bool rt_plan_cg_stage_inputs(RtState *st, RtCompiledPlan *pl, RtSlot *con
     return rt_cuda_copy_many(st, copies, n, pl->cg_bcopy_enable, &pl->cg_copy_batches);
 }
 
-/* Copies the replayed graph's outputs into the freshly reserved output slots. */
+/* Authoritative copy source of output j (duplicate entries resolve to the owning entry), or 0
+ * when the recorded source is invalid. */
+static CUdeviceptr rt_plan_cg_out_src(const RtCompiledPlan *pl, int j) {
+    int s = pl->cg_out_src[j];
+    if (s < 0 || s > j || s >= pl->cg_n_out) return 0;
+    return pl->cg_out_bufs[s].dev_ptr;
+}
+
+/* Copies the graph's outputs into the freshly reserved output slots (first launch and every
+ * replay, batched or per-buffer). False on a CUDA error or a missing source buffer, which is
+ * refused before anything is queued. */
 static bool rt_plan_cg_copy_outputs(RtState *st, RtCompiledPlan *pl, const uint64_t *out_hs) {
     static RtCudaCopy copies[RT_PLAN_MAX_IO];
     int n = 0;
-    for (int j = 0; j < pl->cg_n_out; ++j)
-        if (pl->cg_out_nbytes[j] > 0)
-            copies[n++] = (RtCudaCopy){ st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[j].dev_ptr,
-                                        pl->cg_out_nbytes[j] };
+    for (int j = 0; j < pl->cg_n_out; ++j) {
+        if (pl->cg_out_nbytes[j] == 0) continue;
+        CUdeviceptr src = rt_plan_cg_out_src(pl, j), dst = st->slots[rt_handle_slot(out_hs[j])].dev_ptr;
+        if (!src || !dst) return false;
+        copies[n++] = (RtCudaCopy){ dst, src, pl->cg_out_nbytes[j] };
+    }
     return rt_cuda_copy_many(st, copies, n, pl->cg_bcopy_enable, &pl->cg_copy_batches);
 }
 
@@ -2931,7 +2972,7 @@ static bool rt_plan_cg_prepare_input(RtState *st, RtCompiledPlan *pl, int i, con
     pl->cg_in_numel[i] = in_s->numel;
     pl->cg_in_dtype[i] = in_s->dtype;
     pl->cg_n_in = i + 1;
-    if (pl->cg_bind_enable && pl->cg_bind_want[i] && !pl->cg_bind_never[i] && in_s->dev_ptr) {
+    if (rt_plan_cg_may_bind(pl, i, in_s)) {
         pl->cg_in_bound[i] = true;
         pl->cg_in_ptrs[i] = in_s->dev_ptr;
         return true;
@@ -3086,9 +3127,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)ni);
     if (cg_alias) rt_plan_cg_destroy(st, pl);
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !pl->cg_disabled &&
-        !cg_alias && rt_plan_cg_sig_match(pl, in_slots, (int)ni) &&
-        rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, in_slots, (int)ni)) {
+    /* CR3-W1: bound-input move bookkeeping runs on signature hits and misses alike. A capture forced
+     * by the bind policy (a bound input moved while the signature still matched, or a pending bind)
+     * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
+    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !cg_alias;
+    bool cg_sig = cg_elig && rt_plan_cg_sig_match(pl, in_slots, (int)ni);
+    bool cg_bind_capture = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)ni) && cg_sig;
+    if (cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
+        rt_plan_ref_handles_live(st, pl) && rt_plan_cg_bind_gate(st, pl, &cg_bind_capture)) {
         int n_alloced = 0;
         bool launched = false;
         /* Reserve every output slot before any copy or launch: a full slot table then fails the
@@ -3132,11 +3178,14 @@ cg_replay_fail:
         rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
         rt_plan_scratch_mark_dirty(pl);
-        if (launched && (pl->cg_mutates_ext || st->poisoned)) {
-            /* The graph may have updated caller tensors: an eager rerun would apply them twice. */
+        if (st->poisoned || (launched && pl->cg_mutates_ext)) {
+            /* The graph may have updated caller tensors (an eager rerun would apply them twice),
+             * or the stream already faulted (CR3-W1: e.g. in the batch-copy probe, before any
+             * launch): either way nothing more may be submitted in this RPC. */
             st->poisoned = true;
             send_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
-                     "CUDA Graph replay of an in-place plan failed after launch");
+                     launched ? "CUDA Graph replay of an in-place plan failed after launch"
+                              : "CUDA stream faulted while staging a CUDA Graph replay");
             return;
         }
         /* Nothing ran (or the graph only writes plan buffers): fall through to the eager path. */
@@ -3407,9 +3456,11 @@ plan_exec:
         for (int i = 0; i < pl->n_ops; ++i) detached_for_reg[i] = -1;
         for (int j = 0; j < pl->n_outputs; ++j) {
             int ri = pl->out_regs[j];
+            pl->cg_out_src[j] = j; /* CR3-W1: an entry whose register was not live has no source */
             if (detached_for_reg[ri] >= 0) {
                 /* Duplicate output entry: share the already-detached buffer. */
                 int src = detached_for_reg[ri];
+                pl->cg_out_src[j] = src; /* CR3-W1: copy source, separate from ownership */
                 pl->cg_out_bufs[j] = pl->cg_out_bufs[src];
                 pl->cg_out_nbytes[j] = pl->cg_out_nbytes[src];
                 pl->cg_out_numel[j] = pl->cg_out_numel[src];
@@ -3456,6 +3507,7 @@ plan_exec:
             bool any_bound = false;
             for (int i = 0; i < pl->cg_n_in; ++i) any_bound = any_bound || pl->cg_in_bound[i];
             if (any_bound) pl->cg_binds++;
+            if (cg_bind_capture) pl->cg_bind_captures++;
             pl->cg_bind_pending = false;
             rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
         }
@@ -3486,27 +3538,15 @@ plan_exec:
             rt_plan_scratch_mark_dirty(pl);
             goto plan_failed;
         }
-        /* D2D copy cg_out_bufs -> the reserved output slots. */
-        for (int j = 0; j < pl->cg_n_out; ++j) {
-            /* Duplicate out_regs share a source buffer, so compute each fresh slot
-             * from the authoritative dev_ptr/nbytes (the duplicate entries were
-             * zeroed above but kept their nbytes mirror in cg_out_nbytes/dtype). */
-            int src = j;
-            if (pl->cg_out_bufs[j].dev_ptr == 0) {
-                for (int s = 0; s < j; ++s) {
-                    if (pl->out_regs[s] == pl->out_regs[j]) { src = s; break; }
-                }
-            }
-            if (pl->cg_out_nbytes[j] > 0 &&
-                st->cu.cuMemcpyDtoDAsync_v2(st->slots[rt_handle_slot(out_hs[j])].dev_ptr, pl->cg_out_bufs[src].dev_ptr,
-                                            pl->cg_out_nbytes[j], st->cu.stream) != CUDA_SUCCESS) {
-                (void)rt_cuda_sync(st);
-                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
-                strcpy(errbuf, "plan output copy after the first CUDA Graph launch failed");
-                rt_plan_scratch_mark_dirty(pl);
-                goto plan_failed;
-            }
+        /* D2D copy cg_out_bufs -> the reserved output slots, with the same authoritative source
+         * resolution (duplicate outputs read the owning entry) as every replay (CR3-W1). */
+        if (!rt_plan_cg_copy_outputs(st, pl, out_hs)) {
+            (void)rt_cuda_sync(st);
+            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
+            failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
+            strcpy(errbuf, "plan output copy after the first CUDA Graph launch failed");
+            rt_plan_scratch_mark_dirty(pl);
+            goto plan_failed;
         }
         if (rt_cuda_sync(st) != CUDA_SUCCESS) {
             for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
