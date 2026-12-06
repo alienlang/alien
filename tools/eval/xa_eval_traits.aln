@@ -1074,37 +1074,52 @@
      (xae-trait-ctr-preds (cdr cs) kind binds (xae-rev-append (xae-trait-wrap-preds (cdr (car cs)) binds nil) acc)))
     (t (xae-trait-ctr-preds (cdr cs) kind binds acc))))
 
-;; Rejects an impl whose return does not restate the predicate of a trait method's plain two-element `-> (T pred)`
-;; return, as the compiler's signature check does: that predicate is part of the trait signature, never carried onto an
-;; impl, so an impl declared `-> T` was accepted with the trait's predicate silently dropped. The trait's return is read
-;; in the trait's own type scope, where its parameter `a` never names a refined alias `A`.
+;; Rejects an impl whose return does not carry exactly the signature predicate of the trait method's return, as the
+;; compiler's signature check does: a plain two-element `-> (T pred)` predicate is part of a method signature, never
+;; carried onto an impl, so an impl declared `-> T` was accepted with the trait's predicate silently dropped, and an impl
+;; declared `-> (i64 (> result 0))` against a trait's `-> i64` or `-> Even` was accepted though every compiled build
+;; refuses it. A refinement (`-> Even`, `-> (i64 r (> r 0))`) is an `ensures`, never part of the signature. The trait's
+;; return is read in the trait's own type scope, where its parameter `a` never names a refined alias `A`.
 (def xae-impl-chk-ret-pred (rawret tret (mlow str) (tname str) (ty str) (tp str) tysym smap btp)
-  (let ((tpred (cdr (xae-split-ret-refinement tret smap (put btp tp t)))))
-    (if (or (null tpred) (equal (cdr (xae-split-ret-refinement rawret smap btp)) tpred))
-      t
-      (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty " must return "
-                      (xae-format-sexp (xae-subst-tparam tret tp tysym)) ", got " (xae-format-sexp rawret))))))
+  (if (equal (xae-t12-sig-pred rawret smap btp) (xae-t12-sig-pred tret smap (put btp tp t)))
+    t
+    (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty " must return "
+                    (xae-format-sexp (xae-subst-tparam tret tp tysym)) ", got " (xae-format-sexp rawret)))))
 
-;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, with
-;; the compiler's diagnostic (`xa-tr-chk-ctr-capture`): the clauses run inside the impl, where that parameter shadows
-;; the function, so a trait method refined with `Even` (or written `(requires (even-p y))`) called an impl parameter
-;; `even-p` instead. A trait parameter's name is exempt: the carried clause rebinds it to the impl argument in its slot.
+;; The predicate a `->` return keeps in a method signature: that of the plain two-element Wave-T11 `(T pred)` shape,
+;; nil for a refinement the compiler carries as an `ensures` instead (`xae-t12-trait-ret`) and for any other return.
+(def xae-t12-sig-pred (rawret smap tpset)
+  (if (null (xae-t12-trait-ret rawret smap tpset))
+    (cdr (xae-split-ret-refinement-tp rawret smap tpset))
+    nil))
+
+;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+;; like any other free name they read, with the compiler's diagnostic (`xa-tr-chk-ctr-capture`): the clauses run inside
+;; the impl, where that parameter shadows the name, so a trait method refined with `Even` (or written `(requires (even-p
+;; y))` or `(requires (funcall even-p y))`) reached an impl parameter `even-p` instead. A trait parameter's name is
+;; exempt: the carried clause rebinds it to the impl argument in its slot.
 (def xae-trait-chk-ctr-capture (cs tps ips (mlow str) (tname str) (ty str) smap)
-  (let ((hit (xae-trait-capture-hit cs (xae-t12-fv-add-names tps (map)) (xae-t12-fv-add-names ips (map)) smap)))
-    (if (null hit)
+  (let* ((tset (xae-t12-fv-add-names tps (map)))
+         (iset (xae-t12-fv-add-names ips (map)))
+         (hit (xae-trait-capture-hit cs tset iset smap nil))
+         (vhit (if (null hit) (xae-trait-capture-hit cs tset iset smap t) nil)))
+    (if (and (null hit) (null vhit))
       t
       (xae-raise (cat "Impl error: a contract of method " mlow " of trait " tname " carried onto its impl for " ty
-                      " calls " hit ", which an impl parameter of the same name shadows there; rename that parameter")))))
+                      (if (null hit) " references " " calls ") (if (null hit) vhit hit)
+                      ", which an impl parameter of the same name shadows there; rename that parameter")))))
 
-;; First function name a `requires` / `ensures` clause of `cs` calls that `iset` binds and `tset` does not, or nil.
-(def xae-trait-capture-hit (cs tset iset smap)
+;; First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+;; that `iset` binds and `tset` does not, or nil.
+(def xae-trait-capture-hit (cs tset iset smap (refs bool))
   (cond
     ((not (pairp cs)) nil)
     ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs))))
           (let ((h (string-downcase (str (car (car cs)))))) (or (equal h "requires") (equal h "ensures"))))
-     (let ((hit (xae-trait-capture-key (map-keys (xae-t12-hy-heads (cdr (car cs)) smap (map))) tset iset)))
-       (if (null hit) (xae-trait-capture-hit (cdr cs) tset iset smap) hit)))
-    (t (xae-trait-capture-hit (cdr cs) tset iset smap))))
+     (let* ((ns (if refs (xae-t12-free-refs (cdr (car cs)) smap (map)) (xae-t12-hy-heads (cdr (car cs)) smap (map))))
+            (hit (xae-trait-capture-key (map-keys ns) tset iset)))
+       (if (null hit) (xae-trait-capture-hit (cdr cs) tset iset smap refs) hit)))
+    (t (xae-trait-capture-hit (cdr cs) tset iset smap refs))))
 
 ;; First key of `ks` that `iset` binds and `tset` does not, or nil.
 (def xae-trait-capture-key (ks tset iset)
