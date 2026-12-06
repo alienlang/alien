@@ -1,7 +1,7 @@
 ;;; Internal byte scanner shared by the JSON, JSON-RPC, and SSE codecs.
 
 (module exp.json_scan
-  (export scan-plain utf8-len scan-utf8 valid-utf8-p)
+  (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p)
 
   ;; Returns the length of a non-ASCII RFC 3629 scalar, or 0 for an invalid or truncated sequence.
   (def utf8-len ((s str) (i i64) (n i64)) -> i64
@@ -98,7 +98,24 @@
       n
       (scan-utf8-16 s i (fx- n 16) n)))
 
+  ;; Fast path for short ASCII fields, with no read outside the caller's validated range.
+  (def valid-utf8-range-p ((s str) (i i64) (end i64)) -> bool
+    (or (case (fx- end i)
+          (0 t)
+          (1 (fx< (byte s i) 128))
+          (2 (fx< (fxor (byte s i) (byte s (fx+ i 1))) 128))
+          (3 (fx< (fxor (fxor (byte s i) (byte s (fx+ i 1))) (byte s (fx+ i 2))) 128))
+          (4 (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+          (else nil))
+        (fx= (scan-utf8 s i end) end)))
+
+  ;; Use the SIMD high-bit scan on whole strings, then validate only non-ASCII scalars.
+  (def- scan-utf8-suffix ((s str) (i i64) (n i64)) -> bool
+    (let ((p (bytes-find-non-ascii s i)))
+      (if (fx= p n) t
+        (let ((k (utf8-len s p n))) (and (fx> k 0) (scan-utf8-suffix s (fx+ p k) n))))))
+
   ;; Returns t iff the entire byte string s is valid RFC 3629 UTF-8.
   (def valid-utf8-p ((s str)) -> bool
     (let ((n (len s)))
-      (fx= (scan-utf8 s 0 n) n))))
+      (if (fx< n 16) (valid-utf8-range-p s 0 n) (scan-utf8-suffix s 0 n)))))
