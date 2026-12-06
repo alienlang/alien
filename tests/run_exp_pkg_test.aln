@@ -4,7 +4,7 @@
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
-;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, and 56,000 bounded edge trials per heap mode.
+;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, extreme-scale regressions, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
 ;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
@@ -4186,12 +4186,16 @@
     (transcript-parity repo-dir alien tmp-dir "exp_gp_bo_review" "tests/exp_gp_bo_review_test.aln")
     (gp-bo-edge repo-dir alien tmp-dir)))
 
-;; Checks all three modules, raw-field transcripts, and both heap modes on the same bounded corpus.
+;; Checks all three modules, raw-field transcripts, extreme-scale regressions, and both heap modes on the same bounded corpus.
 (def- run-spectral-pde ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
     (scicomp-compiles repo-dir alien tmp-dir (list "spectral_etd" "spectral_pde2d" "spectral_pde"))
     (transcript-parity repo-dir alien tmp-dir "exp_spectral_pde" "tests/exp_spectral_pde_test.aln")
+    (run-modes repo-dir alien "exp_spectral_pde extreme-scale regressions" "tests/exp_spectral_pde_scale_test.aln"
+      (list "--strict-types" "--caps" "none") "SPDE_SCALE_REVIEW_OK" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_spectral_pde_scale" "tests/exp_spectral_pde_scale_test.aln"
+      "SPDE_SCALE_REVIEW_OK")
     (spectral-pde-edge repo-dir alien tmp-dir)))
 
 ;; Lock the complete binary state transcript across compiler modes, heaps, cores and ISAs.
