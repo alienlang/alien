@@ -53,7 +53,7 @@
 ;;;   graph exp.graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   diff  exp.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime exp.datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
-;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, and list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
+;;;   markdown exp.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/exp_markdown_tight_test.aln), unclosed-fence list item regressions (tests/exp_markdown_open_fence_test.aln), and the 16 MB inline-syntax bound (tests/exp_markdown_mem_test.aln).
 ;;;   semver   exp.semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
 ;;;   http1    exp.http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk encoder bound (tests/exp_http1_mem_test.aln).
 ;;;   csv      exp.csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
@@ -1209,8 +1209,8 @@
           t4)))))
 
 ;; Section markdown: zero-caps compile check of exp.markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
-;; the CommonMark list tightness and tight-item paragraph regressions in every mode, and the 16 MB inline-syntax
-;; heap bound (each tests/exp_markdown_mem_test.aln case in its own process).
+;; the CommonMark list tightness, tight-item paragraph and unclosed-fence list item regressions in every mode, and the
+;; 16 MB inline-syntax heap bound (each tests/exp_markdown_mem_test.aln case in its own process).
 (def run-markdown (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.markdown compiles with --caps none --strict-types -O2"
@@ -1224,6 +1224,8 @@
       (list "--strict-types" "--caps" "io") "MD_REDOS_OK" (list 'o1 'o2))
     (run-modes repo-dir alien "exp_markdown_tight --strict-types --caps none" "tests/exp_markdown_tight_test.aln"
       (list "--strict-types" "--caps" "none") "MD_TIGHT_OK" (all-modes))
+    (run-modes repo-dir alien "exp_markdown_open_fence --strict-types --caps none" "tests/exp_markdown_open_fence_test.aln"
+      (list "--strict-types" "--caps" "none") "MD_OPEN_FENCE_OK" (all-modes))
     (run-peak-live-cases repo-dir alien tmp-dir "exp_markdown_mem" "tests/exp_markdown_mem_test.aln"
       (list "--strict-types" "--caps" "fs-ro") (markdown-mem-cases) "MD_MEM_OK" (mem-limits 134217728 2147483648 262144)
       (list 'o1 'o2))))
