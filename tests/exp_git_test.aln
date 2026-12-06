@@ -991,6 +991,67 @@
                      (equal (obj/gitobject-data (nth 3 xs)) "dup-base")))
                ((res/Err _) nil)) "R59 MED1 duplicate base OID + deferred OFS-over-REF resolves once"))))
 
+;; Verify cold and cross-limit warm store reads of target-oid agree with want-ok at max-decompressed-bytes md.
+(def- check-loose-md-parity ((praw str) (pidx str) (loid str) (lraw str) (target-oid str) (want-data str)
+                             (warmc pk/GitPackCache) (md i64) (want-ok bool)) -> bool
+  (let* ((lim (obj/limits-with-max-decompressed-bytes (g/default-limits) md))
+         (pk0 (match (g/pack-open-with praw pidx lim) ((res/Ok p) p) ((res/Err m) (error m))))
+         (st (g/store-add-pack (g/store-add-loose (g/store-new lim) loid lraw) pk0))
+         (cold (g/store-read-object st target-oid))
+         (warm (rev/store-read-object-cached (rev/make-gitstorestate st warmc) target-oid)))
+    (if want-ok
+      (and (match cold ((res/Ok o) (equal (obj/gitobject-data o) want-data)) ((res/Err _) nil))
+           (match warm ((res/Ok pr) (equal (obj/gitobject-data (car pr)) want-data)) ((res/Err _) nil)))
+      (and (is-git-err? cold) (is-git-err? warm)))))
+
+;; Sweep max-decompressed-bytes from lo..hi inclusive, checking cold/warm parity against exact threshold thresh.
+(def- sweep-loose-md ((praw str) (pidx str) (loid str) (lraw str) (target-oid str) (want-data str)
+                      (warmc pk/GitPackCache) (lo i64) (hi i64) (thresh i64)) -> bool
+  (if (fx> lo hi)
+    t
+    (and (check (check-loose-md-parity praw pidx loid lraw target-oid want-data warmc lo (fx>= lo thresh))
+                (cat "R65 LOW1 loose-base md=" (str lo) " thresh=" (str thresh)))
+         (sweep-loose-md praw pidx loid lraw target-oid want-data warmc (fx+ lo 1) hi thresh))))
+
+;; Check R65 LOW-1: loose-base header accounting parity (cold == warm at exact cost boundary 1004..1010 and 2-step 1009..1015).
+(def- test-r65-loose-base-parity () -> bool
+  (let* ((lbase (repeat-str "L" 1000 (strbuf-new 1000)))
+         (lraw (make-loose (obj/GitBlob) lbase))
+         (loid (g/git-hash-object (obj/GitBlob) lbase))
+         (d1-pay (make-delta 1000 100 (delta-copy-op 0 100)))
+         (d1-tgt (sub lbase 0 100))
+         (d1-oid (g/git-hash-object (obj/GitBlob) d1-tgt))
+         (d2-pay (make-delta 100 50 (delta-copy-op 0 50)))
+         (d2-tgt (sub lbase 0 50))
+         (d2-oid (g/git-hash-object (obj/GitBlob) d2-tgt))
+         (le1 (cat (encode-pack-hdr 7 (len d1-pay)) loid (zlib/zlib-compress d1-pay)))
+         (le2 (cat (encode-pack-hdr 6 (len d2-pay)) (encode-ofs-delta (len le1)) (zlib/zlib-compress d2-pay)))
+         (praw (finish-pack 2 (cat le1 le2)))
+         (psha (sub praw (fx- (len praw) 20) (len praw)))
+         (pidx (build-idx-v2 (list (vec d1-oid 0 12) (vec d2-oid 0 (fx+ 12 (len le1)))) psha nil))
+         (pkd (match (g/pack-open-with praw pidx (g/default-limits)) ((res/Ok p) p) ((res/Err m) (error m))))
+         (stdef (g/store-add-pack (g/store-add-loose (g/store-new (g/default-limits)) loid lraw) pkd))
+         (warmc (match (rev/store-read-object-cached (rev/make-gitstorestate stdef (pk/pack-cache-new 32 1048576)) d2-oid)
+                  ((res/Ok pr) (rev/gitstorestate-cache (cdr pr)))
+                  ((res/Err m) (error m))))
+         (lim-mo999 (obj/limits-with-max-object-bytes (g/default-limits) 999))
+         (lim-mo1000 (obj/limits-with-max-object-bytes (g/default-limits) 1000))
+         (st999 (g/store-add-pack (g/store-add-loose (g/store-new lim-mo999) loid lraw)
+                                  (match (g/pack-open-with praw pidx lim-mo999) ((res/Ok p) p) ((res/Err m) (error m)))))
+         (st1000 (g/store-add-pack (g/store-add-loose (g/store-new lim-mo1000) loid lraw)
+                                   (match (g/pack-open-with praw pidx lim-mo1000) ((res/Ok p) p) ((res/Err m) (error m))))))
+    (and
+      (sweep-loose-md praw pidx loid lraw d1-oid d1-tgt warmc 1004 1010 (fx+ 1000 (len d1-pay)))
+      (sweep-loose-md praw pidx loid lraw d2-oid d2-tgt warmc 1009 1015 (fx+ 1000 (fx+ (len d1-pay) (len d2-pay))))
+      (check (is-git-err? (g/store-read-object st999 d1-oid)) "R65 LOW1 loose-base max-obj 999 cold ERR")
+      (check (is-git-err? (rev/store-read-object-cached (rev/make-gitstorestate st999 warmc) d1-oid))
+             "R65 LOW1 loose-base max-obj 999 warm ERR")
+      (check (match (g/store-read-object st1000 d1-oid) ((res/Ok o) (equal (obj/gitobject-data o) d1-tgt)) ((res/Err _) nil))
+             "R65 LOW1 loose-base max-obj 1000 cold OK")
+      (check (match (rev/store-read-object-cached (rev/make-gitstorestate st1000 warmc) d1-oid)
+               ((res/Ok pr) (equal (obj/gitobject-data (car pr)) d1-tgt))
+               ((res/Err _) nil)) "R65 LOW1 loose-base max-obj 1000 warm OK"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1000,6 +1061,7 @@
            (test-revwalk-and-diff)
            (test-review-regressions)
            (test-r58-audit-regressions)
-           (test-r61-review-regressions))
+           (test-r61-review-regressions)
+           (test-r65-loose-base-parity))
     "ALL_TESTS_PASSED"
     (error "exp_git_test failed")))

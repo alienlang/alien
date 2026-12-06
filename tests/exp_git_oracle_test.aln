@@ -8,6 +8,7 @@
 (import result :as res)
 (import exp.sh :as sh)
 (import exp.deflate :as zlib)
+(import exp.crypto_hash :as ch)
 (import exp.git_obj :as obj)
 (import exp.git_index :as ix)
 (import exp.git_rev :as rev)
@@ -286,7 +287,8 @@
       (check (res/err-p r-eloop-ref) "M2 resolve-ref on ELOOP returns Err")
       (check (res/err-p r-bad-gd) "LOW gitdir: /etc rejected")
       (test-r58-loose-overhead git-bin r2)
-      (test-r61-deep-repack-oracle git-bin td))))
+      (test-r61-deep-repack-oracle git-bin td)
+      (test-r65-fs-loose-base-parity git-bin td))))
 
 ;; Commit n sequential one-line edits to a 64 KiB file in dir, returning blob hex OIDs newest-first.
 (def- commit-deep-edits ((git-bin str) (dir str) (base str) (i i64) (n i64) (oids (list str)))
@@ -333,6 +335,82 @@
              "R59 HIGH1/MED2 20-rev deep repack reads cleanly cold and warm newest-first")
       (check (check-revs-cold-and-warm repo-b repo-b (reverse oids))
              "R59 HIGH1/MED2 20-rev deep repack reads cleanly cold and warm oldest-first"))))
+
+;; Append a big-endian u32 to an affine strbuf.
+(def- push-be32-ora ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Push 256-entry fanout table for a 1-entry .idx v2 whose OID starts with b0.
+(def- push-fanout1 ((sb !strbuf) (b0 i64) (i i64)) -> !strbuf
+  (if (fx= i 256)
+    sb
+    (push-fanout1 (push-be32-ora sb (if (fx<= b0 i) 1 0)) b0 (fx+ i 1))))
+
+;; Build a valid 1-entry Git .idx v2 file mapping oid20 to offset 12 for pack-sha.
+(def- build-idx-1 ((oid20 str) (pack-sha str)) -> str
+  (let* (((sb !strbuf) (strbuf-new 1152))
+         ((sb !strbuf) (push-be32-ora sb 4285812579))
+         ((sb !strbuf) (push-be32-ora sb 2))
+         ((sb !strbuf) (push-fanout1 sb (byte oid20 0) 0))
+         ((sb !strbuf) (strbuf-push-str! sb oid20))
+         ((sb !strbuf) (push-be32-ora sb 0))
+         ((sb !strbuf) (push-be32-ora sb 12))
+         ((sb !strbuf) (strbuf-push-str! sb pack-sha))
+         (body (strbuf-to-str sb)))
+    (cat body (ch/sha1 body))))
+
+;; Sweep max-decompressed-bytes lo..hi on a disk-backed repo with a loose-base REF_DELTA, verifying cold == warm parity.
+(def- sweep-fs-loose-md ((rdir str) (doid str) (want str) (warm-repo gfs/GitFsRepo) (lo i64) (hi i64) (thresh i64))
+  -> bool (!io !fs-ro !try)
+  (if (fx> lo hi)
+    t
+    (let* ((lim (obj/limits-with-max-decompressed-bytes (g/default-limits) lo))
+           (rc (match (gfs/git-open-repo-with rdir lim) ((res/Ok r) r) ((res/Err m) (error m))))
+           (rw (gfs/make-gitfsrepo (gfs/gitfsrepo-root rc) (gfs/gitfsrepo-gitdir rc) (gfs/gitfsrepo-commondir rc)
+                                   (gfs/gitfsrepo-packs rc) (gfs/gitfsrepo-packed-refs rc) lim
+                                   (gfs/gitfsrepo-cache warm-repo)))
+           (cold (gfs/git-fs-read-object rc doid))
+           (warm (gfs/git-fs-read-object-cached rw doid))
+           (want-ok (fx>= lo thresh))
+           (ok (if want-ok
+                 (and (match cold ((res/Ok o) (equal (obj/gitobject-data o) want)) ((res/Err _) nil))
+                      (match warm ((res/Ok pr) (equal (obj/gitobject-data (car pr)) want)) ((res/Err _) nil)))
+                 (and (res/err-p cold) (res/err-p warm)))))
+      (and (check ok (cat "R65 LOW1 git_fs loose-base md=" (str lo)))
+           (sweep-fs-loose-md rdir doid want warm-repo (fx+ lo 1) hi thresh)))))
+
+;; R65 LOW-1 live filesystem check: loose 1000 B base + 5 B REF_DELTA (cost 1005) has exact cold/warm parity at 1004..1010.
+(def- test-r65-fs-loose-base-parity ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r4 (sh/path-join td "repo_loose_base"))
+         (_mk (sh/mkdir-p r4))
+         (_init (git-cmd git-bin r4 (list "init" "-q") "1700001300" ""))
+         (lbase (repeat-byte-str 76 1000 (strbuf-new 1000)))
+         (loid (g/git-hash-object (obj/GitBlob) lbase))
+         (lhex (obj/oid-to-hex loid))
+         (ldir (sh/path-join (sh/path-join r4 ".git/objects") (sub lhex 0 2)))
+         (_ml (sh/mkdir-p ldir))
+         (_wl (write-file (sh/path-join ldir (sub lhex 2 40))
+                          (zlib/zlib-compress (cat "blob 1000" (bytes-byte 0) lbase))))
+         (dpay (cat (bytes-byte 232) (bytes-byte 7) (bytes-byte 100) (bytes-byte 144) (bytes-byte 100)))
+         (dtgt (sub lbase 0 100))
+         (doid (g/git-hash-object (obj/GitBlob) dtgt))
+         (ent (cat (bytes-byte 117) loid (zlib/zlib-compress dpay)))
+         (pbody (strbuf-to-str (strbuf-push-str!
+                                 (push-be32-ora (push-be32-ora (strbuf-push-str! (strbuf-new 128) "PACK") 2) 1) ent)))
+         (psha (ch/sha1 pbody))
+         (praw (cat pbody psha))
+         (iraw (build-idx-1 doid psha))
+         (pdir (sh/path-join r4 ".git/objects/pack"))
+         (_mp (sh/mkdir-p pdir))
+         (stem (cat "pack-" (obj/oid-to-hex psha)))
+         (_wp (write-file (sh/path-join pdir (cat stem ".pack")) praw))
+         (_wi (write-file (sh/path-join pdir (cat stem ".idx")) iraw))
+         (rdef (match (gfs/git-open-repo r4) ((res/Ok r) r) ((res/Err m) (error m))))
+         (rwarm (match (gfs/git-fs-read-object-cached rdef doid) ((res/Ok pr) (cdr pr)) ((res/Err m) (error m)))))
+    (sweep-fs-loose-md r4 doid dtgt rwarm 1004 1010 1005)))
 
 ;; Append stored DEFLATE blocks of at most step bytes covering raw[pos..n) into sb.
 (def- push-stored-blocks ((raw str) (pos i64) (n i64) (step i64) (sb !strbuf)) -> !strbuf
