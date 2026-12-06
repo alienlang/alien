@@ -865,9 +865,9 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None)
     udata = (xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
     rt_data_pal = xa_be_a64_rt_data_pal(apple_p)
-    jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, None), rt_data_pal))
+    jit_syms = xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, None, apple_p), rt_data_pal))
     rt_split = xa_rt_bss_split(
-        xa_append_fast(xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms), rt_data_pal),
+        xa_append_fast(xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, apple_p), rt_data_pal),
         sym("lbl"),
         sym("zeros")
     )

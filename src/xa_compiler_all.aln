@@ -147221,6 +147221,8 @@ zE U2 ^ !zE0 #AA
   (case op
     (v-fmla (xa-be-a64-dproc2-word (fxor 237030400 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
+    (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-orr
      (xa-be-a64-dproc2-word
        (fxor 245373952 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON orr arrangement"))))
@@ -147285,6 +147287,17 @@ zE U2 ^ !zE0 #AA
     ;; Scalar FP fused multiply-subtract: (fmsub-{d,s} rd rn rm ra) computes ra - rn * rm.
     (fmsub-d (xa-be-a64-dproc3-word 524320768 a1 a2 a3 a4))
     (fmsub-s (xa-be-a64-dproc3-word 520126464 a1 a2 a3 a4))
+    ;; ARMv8.1 CRC32C: (crc32c{b,h,w,x} rd rn rm) computes crc32c(wn, wm/xm) -> wd.
+    (crc32cb (xa-be-a64-dproc2-word 448811008 a1 a2 a3))
+    (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
+    (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))
+    (crc32cx (xa-be-a64-dproc2-word 2596297728 a1 a2 a3))
+    ;; ARMv8 SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
+    (v-rev32 (xa-be-a64-dproc2-word 1847592960 a1 a2 0))
+    (v-sha256h (xa-be-a64-dproc2-word 1577074688 a1 a2 a3))
+    (v-sha256h2 (xa-be-a64-dproc2-word 1577078784 a1 a2 a3))
+    (v-sha256su0 (xa-be-a64-dproc2-word 1579689984 a1 a2 0))
+    (v-sha256su1 (xa-be-a64-dproc2-word 1577082880 a1 a2 a3))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)
@@ -149506,7 +149519,8 @@ zE U2 ^ !zE0 #AA
         (if (and (not (null li))
                  (if (xa-be-a64-peep-fp-rx-op-p (car li))
                    (xa-be-a64-peep-gpr-dead-in-p rest rd 4)
-                   (equal (nth 1 ins1) rd)))
+                   (or (equal (nth 1 ins1) rd)
+                       (xa-be-a64-peep-gpr-dead-in-p rest rd 4))))
           (cond
             ((fx= sh 0) (list (car li) (nth 1 ins1) rn rm 0))
             ((and (fx> (cdr li) 0) (fx= sh (cdr li))) (list (car li) (nth 1 ins1) rn rm 1))
@@ -149674,7 +149688,8 @@ zE U2 ^ !zE0 #AA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
         ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-        cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
+        cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
+        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0
         align8 align16 zeros bytes u64 u64-lbl addr)
        fpd)
@@ -149794,7 +149809,8 @@ zE U2 ^ !zE0 #AA
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-          cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
+          cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl
+          v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
           v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0
           align8 align16 zeros bytes u64 u64-lbl addr)
          (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm))
@@ -150918,10 +150934,11 @@ zE U2 ^ !zE0 #AA
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldr-rd ldr-rs ldr-rq
       fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcvt-ds fcvt-sd fmov-ss fmov-sx
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0)
+      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
+      v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
-    ((v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
+    ((v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 2 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
@@ -151243,7 +151260,8 @@ zE U2 ^ !zE0 #AA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
+        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        0)
       ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset
@@ -159412,45 +159430,12 @@ zE U2 ^ !zE0 #AA
     (xa-be-a64-simd-lane-loop opstr (fx+ idx 1) lanes tmp0 tmp1 tmp2 t0
       (xa-be-a64-simd-lane-step opstr (fx* idx 8) tmp0 tmp1 tmp2 t0 st))))
 
-;; Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
-(def- xa-be-a64-simd-cmpgt-step (ety off tmp0 tmp1 t0 st)
-  (let ((d-a (fx+ tmp0 off))
-        (d-b (fx+ tmp1 off)))
-    (if (or (equal ety "f32") (equal ety "f64"))
-      (let* ((f32-p (equal ety "f32"))
-             (fk (if f32-p 's 'd))
-             (fc (if f32-p 'fcmp-s 'fcmp-d))
-             (sk (if f32-p 'w 'x)))
-        (->> st
-          (xa-be-a64-emit-load-off fk 30 29 d-a 17)
-          (xa-be-a64-emit-load-off fk 31 29 d-b 17)
-          (xa-be-a64-emit (list fc 30 31))
-          (xa-be-a64-emit (list 'csinv 16 31 31 "le"))
-          (xa-be-a64-emit-store-off sk 16 29 d-a 17)))
-      (let ((lk (cond ((equal ety "i8") 'sb) ((equal ety "i16") 'sh) ((equal ety "i32") 'sw) (t 'x)))
-            (sk (cond ((equal ety "i8") 'b) ((equal ety "i16") 'h) ((equal ety "i32") 'w) (t 'x))))
-        (->> st
-          (xa-be-a64-emit-load-off lk 16 29 d-a 17)
-          (xa-be-a64-emit-load-off lk t0 29 d-b 17)
-          (xa-be-a64-emit (list 'cmp-r 16 t0))
-          (xa-be-a64-emit (list 'csinv 16 31 31 "le"))
-          (xa-be-a64-emit-store-off sk 16 29 d-a 17))))))
-
-;; Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
-(def- xa-be-a64-simd-cmpgt-loop (ety eb idx lanes tmp0 tmp1 t0 st)
-  (if (fx>= idx lanes)
-    st
-    (xa-be-a64-simd-cmpgt-loop ety eb (fx+ idx 1) lanes tmp0 tmp1 t0
-      (xa-be-a64-simd-cmpgt-step ety (fx* idx eb) tmp0 tmp1 t0 st))))
-
-;; Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
-;; in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
+;; Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
+;; keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 (def xa-be-a64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((vi (xa-be-a64-vec-info vty))
          (ety (nth 0 vi))
-         (eb (nth 2 vi))
-         (cmpgt-p (equal opstr "v.cmpgt"))
-         (chk (if (or cmpgt-p (equal ety "i64"))
+         (chk (if (equal ety "i64")
                 t (error (cat "xa_be_a64: no lane emulation for " opstr " on " ety))))
          (tmp0 (xa-be-a64-fr-tmp0 fr))
          (tmp1 (xa-be-a64-fr-tmp1 fr))
@@ -159468,9 +159453,7 @@ zE U2 ^ !zE0 #AA
                  (xa-be-a64-load-op-fpr op-c 30 loc-map vmap fr data-map)
                  (xa-be-a64-emit-store-off 'q 30 29 tmp2 17))))
          (s2a (xa-be-a64-emit-store-off 'x t0 29 tmp3 17 s1))
-         (s2b (if cmpgt-p
-                (xa-be-a64-simd-cmpgt-loop ety eb 0 (nth 1 vi) tmp0 tmp1 t0 s2a)
-                (xa-be-a64-simd-lane-loop opstr 0 (nth 1 vi) tmp0 tmp1 tmp2 t0 s2a)))
+         (s2b (xa-be-a64-simd-lane-loop opstr 0 (nth 1 vi) tmp0 tmp1 tmp2 t0 s2a))
          (s2 (xa-be-a64-emit-load-off 'x t0 29 tmp3 17 s2b))
          (dx (xa-be-a64-op-fpr-id d0-xloc)))
     (if (fx>= dx 0)
@@ -159507,7 +159490,7 @@ zE U2 ^ !zE0 #AA
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
-      ((equal opstr "v.cmpgt") nil)
+      ((equal opstr "v.cmpgt") (if fl 'v-fcmgt 'v-cmgt))
       ((equal opstr "v.fma") (cond (fl 'v-fmla) ((equal ety "i64") nil) (t 'v-mla)))
       ((equal opstr "v.or") 'v-orr)
       (t nil))))
@@ -162445,10 +162428,12 @@ zE U2 ^ !zE0 #AA
                nil nil))
             (t term)))))))
 
-;; Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
-(def xa-be-a64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
-  (let ((op1 (str (xa-air-inst-op ins1))))
-    (if (not (equal op1 "l.zext"))
+;; Classify a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext`/`l.sext` as `'zext`
+;; (zero-extending load) or `'sext` (sign-extending `ldrsb`/`ldrsh`/`ldrsw` load), else nil.
+(def xa-be-a64-fusible-load-ext-kind (ins0 ins1 use-cnt-m)
+  (let* ((op1 (str (xa-air-inst-op ins1)))
+         (ek (cond ((equal op1 "l.zext") 'zext) ((equal op1 "l.sext") 'sext) (t nil))))
+    (if (null ek)
       nil
       (let ((op0 (str (xa-air-inst-op ins0))))
         (if (not (or (equal op0 "l.load") (equal op0 "l.load.imm") (equal op0 "l.load.vol")
@@ -162468,12 +162453,21 @@ zE U2 ^ !zE0 #AA
                      (has-ty1 (and (pairp args1) (eq (xa-air-v-op-tag (car args1)) 'imm-type)))
                      (src1 (if has-ty1 (nth 1 args1) (car args1)))
                      (dty1 (str (xa-air-v-dst-type (car d1s)))))
-                (and (equal (xa-be-a64-use-cnt-get use-cnt-m vname) 1)
-                     (eq (xa-air-v-op-tag src1) 'var)
-                     (equal (xa-air-v-op-arg1 src1) vname)
-                     (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32") (equal dty1 "i16")))
-                         (and (equal mty0 "i16") (equal dty0 "i16") (or (equal dty1 "i64") (equal dty1 "i32")))
-                         (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64"))))))))))))
+                (if (and (equal (xa-be-a64-use-cnt-get use-cnt-m vname) 1)
+                         (eq (xa-air-v-op-tag src1) 'var)
+                         (equal (xa-air-v-op-arg1 src1) vname)
+                         (if (eq ek 'zext)
+                           (or (and (equal mty0 "i8") (equal dty0 "i8") (or (equal dty1 "i64") (equal dty1 "i32") (equal dty1 "i16")))
+                               (and (equal mty0 "i16") (equal dty0 "i16") (or (equal dty1 "i64") (equal dty1 "i32")))
+                               (and (equal mty0 "i32") (equal dty0 "i32") (equal dty1 "i64")))
+                           (and (equal mty0 dty0) (equal dty1 "i64")
+                                (or (equal mty0 "i8") (equal mty0 "i16") (equal mty0 "i32")))))
+                  ek
+                  nil)))))))))
+
+;; Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
+(def xa-be-a64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
+  (eq (xa-be-a64-fusible-load-ext-kind ins0 ins1 use-cnt-m) 'zext))
 
 ;; Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`).
 (def xa-be-a64-ty64-p (ty)
@@ -162871,19 +162865,21 @@ zE U2 ^ !zE0 #AA
                 (vmap (at ctx 3))
                 (fr (at ctx 4)))
            (cond
-             ((and (fx= c21 122) (equal op1 "l.zext")
+             ((and (or (and (fx= c21 122) (equal op1 "l.zext"))
+                       (and (fx= c21 115) (equal op1 "l.sext")))
                    (fx= c20 108)
                    (or (equal op0 "l.load") (equal op0 "l.load.imm") (equal op0 "l.load.vol")
                        (equal op0 "l.load.acq") (equal op0 "l.load.sc") (equal op0 "l.loadx"))
-                   (xa-be-a64-fusible-load-zext-p ins ins1 use-cnt-m))
-              (let* ((zd0 (car (xa-air-inst-dsts ins1)))
+                   (not (null (xa-be-a64-fusible-load-ext-kind ins ins1 use-cnt-m))))
+              (let* ((zext-p (equal op1 "l.zext"))
+                     (zd0 (car (xa-air-inst-dsts ins1)))
                      (zd0-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name zd0) loc-map vmap fr))
                      (dty0 (xa-air-v-dst-type (car (xa-air-inst-dsts ins))))
                      (st1 (if (equal op0 "l.loadx")
-                            (xa-be-a64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 t
+                            (xa-be-a64-emit-loadx-ex zd0-xloc (xa-air-inst-args ins) dty0 zext-p
                               loc-map vmap fr (at ctx 1) st)
                             (xa-be-a64-emit-load-ex zd0-xloc (xa-air-inst-args ins) dty0
-                              (or (equal op0 "l.load.acq") (equal op0 "l.load.sc")) t
+                              (or (equal op0 "l.load.acq") (equal op0 "l.load.sc")) zext-p
                               loc-map vmap fr (at ctx 1) st))))
                 (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx st1)))
              ((and (fx= c21 115) (equal op1 "l.select"))
@@ -163056,9 +163052,12 @@ zE U2 ^ !zE0 #AA
     (xa-append-fast (reverse hot-acc) (reverse cold-acc))
     (let* ((bid (car ord))
            (blk (xa-air-v-blk-at blks bid))
+           (top (xa-air-inst-op (xa-air-blk-term blk)))
            (cold-p (and (not (fx= bid 0))
                         (or (and (pairp (xa-air-blk-attrs blk))
                                  (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+                            (eq top 'trap) (equal top "trap")
+                            (eq top 'unreachable) (equal top "unreachable")
                             (and (not (null bjoin-m))
                                  (has bjoin-m (xa-air-blk-name blk)))))))
       (if cold-p
@@ -163153,6 +163152,7 @@ zE U2 ^ !zE0 #AA
            (cons (cat "invalid stlxr operand at #" (str idx)) errs)))
         ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
                 sdiv udiv lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
+                crc32cb crc32ch crc32cw crc32cx v-sha256h v-sha256h2 v-sha256su1
                 casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
                 swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
@@ -163329,14 +163329,14 @@ zE U2 ^ !zE0 #AA
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
-    ((v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr)
+    ((v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins))
               (xa-be-a64-chk-reg31-p (nth 4 ins)))
        errs
        (cons (cat "invalid NEON 3-reg operand at #" (str idx)) errs)))
-    ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d)
+    ((v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha256su0)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-reg31-p (nth 2 ins)))
        errs
        (cons (cat "invalid NEON 2-reg operand at #" (str idx)) errs)))
@@ -163379,7 +163379,7 @@ zE U2 ^ !zE0 #AA
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 (def xa-be-a64-chk-v-arr-p (op arr)
   (case op
-    ((v-fadd v-fmul v-fmla v-fcmeq) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
+    ((v-fadd v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
     ((v-mul v-mla)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
@@ -163995,7 +163995,8 @@ zE U2 ^ !zE0 #AA
       fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-      v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
+      v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+      v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
      t)
@@ -164288,7 +164289,8 @@ zE U2 ^ !zE0 #AA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
+        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        ins)
       (mov-rr
@@ -164322,7 +164324,7 @@ zE U2 ^ !zE0 #AA
       ((and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
        (list op (xa-be-a64-rcs-r (nth 1 ins) remap-m) (xa-be-a64-rcs-r (nth 2 ins) remap-m) (nth 3 ins) (nth 4 ins)))
       ((add-r sub-r adds-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r
-        mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32
+        mul smulh umulh sdiv udiv lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
         stlxr-x stlxr-w stlxr-h stlxr-b
         casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
         swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
@@ -164381,7 +164383,8 @@ zE U2 ^ !zE0 #AA
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0
-        v-add v-mul v-mla v-cmeq v-fadd v-fmul v-fmla v-fcmeq v-orr
+        v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+        v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        nil)
       ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)
@@ -167771,7 +167774,61 @@ zE U2 ^ !zE0 #AA
 
 ;; Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 ;; symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
+;; Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
+(def- xa-be-a64-u32-list-bytes-loop (ws acc)
+  (if (null ws)
+    (bytes-concat (reverse acc))
+    (xa-be-a64-u32-list-bytes-loop (cdr ws) (cons (bytes-u32 (car ws)) acc))))
+
+;; Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2.
+(def- xa-be-a64-sha256-k64-bytes ()
+  (xa-be-a64-u32-list-bytes-loop
+    (list 1116352408 1899447441 3049323471 3921009573
+          961987163 1508970993 2453635748 2870763221
+          3624381080 310598401 607225278 1426881987
+          1925078388 2162078206 2614888103 3248222580
+          3835390401 4022224774 264347078 604807628
+          770255983 1249150122 1555081692 1996064986
+          2554220882 2821834349 2952996808 3210313671
+          3336571891 3584528711 113926993 338241895
+          666307205 773529912 1294757372 1396182291
+          1695183700 1986661051 2177026350 2456956037
+          2730485921 2820302411 3259730800 3345764771
+          3516065817 3600352804 4094571909 275423344
+          430227734 506948616 659060556 883997877
+          958139571 1322822218 1537002063 1747873779
+          1955562222 2024104815 2227730452 2361852424
+          2428436474 2756734187 3204031479 3329325298)
+    nil))
+
+;; Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
+(def- xa-be-a64-rt-data-hw-tail (apple-p)
+  (xa-append-fast
+    (list
+      (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
+      (list 'lbl "rt_has_sha_ni") (list 'u64 (if apple-p 1 0))
+      (list 'lbl "rt_has_sse42") (list 'u64 (if apple-p 1 2))
+      (list 'align16)
+      (list 'lbl "a64_sha256_k64")
+      (list 'bytes (xa-be-a64-sha256-k64-bytes)))
+    (xa-append-fast
+      (xa-be-a64-rt-cstr-data "a64_env_crc32" "ALIEN_A64_CRC32=")
+      (xa-append-fast
+        (xa-be-a64-rt-cstr-data "a64_env_sha2" "ALIEN_A64_SHA2=")
+        (xa-be-a64-rt-cstr-data "a64_env_noshani" "ALIEN_NO_SHA_NI=")))))
+
+;; Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
+(def xa-be-a64-rt-data-globals-base-tgt (apple-p)
+  (xa-append-fast
+    (xa-be-a64-rt-data-globals-base-core)
+    (xa-be-a64-rt-data-hw-tail apple-p)))
+
+;; Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 (def xa-be-a64-rt-data-globals-base ()
+  (xa-be-a64-rt-data-globals-base-tgt nil))
+
+;; Emit core RW runtime data layout before the hardware feature tail.
+(def- xa-be-a64-rt-data-globals-base-core ()
   (list
     (list 'align8)
     (list 'lbl "a64_static_roots_start")
@@ -167871,10 +167928,7 @@ zE U2 ^ !zE0 #AA
     (list 'lbl "a64_opt_tsep") (list 'u64 0)
     (list 'lbl "a64_opt_sfile") (list 'u64 0)
     (list 'lbl "a64_bench_t0") (list 'zeros 16)
-    (list 'lbl "a64_bench_t1") (list 'zeros 16)
-    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
-    (list 'lbl "rt_has_sha_ni") (list 'u64 0)
-    (list 'lbl "rt_has_sse42") (list 'u64 2)))
+    (list 'lbl "a64_bench_t1") (list 'zeros 16)))
 
 ;; Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
 (def xa-be-a64-rt-data-globals ()
@@ -167908,8 +167962,9 @@ zE U2 ^ !zE0 #AA
          (ents (xa-be-a64-rt-jsym-ents-loop syms 0 nil)))
     (xa-append-fast s1 (xa-append-fast hdr ents))))
 
-;; Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab).
-(def xa-be-a64-rt-data-for-opts (bclo-refs jit-syms)
+;; Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
+;; with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
+(def xa-be-a64-rt-data-for-opts-tgt (bclo-refs jit-syms apple-p)
   (let* ((bclo-data
            (if (null bclo-refs)
              nil
@@ -167939,8 +167994,12 @@ zE U2 ^ !zE0 #AA
       (xa-append-fast
         (xa-be-a64-rt-data-strs)
         (xa-append-fast
-          (xa-be-a64-rt-data-globals-base)
+          (xa-be-a64-rt-data-globals-base-tgt apple-p)
           (xa-append-fast bclo-data symtab-data))))))
+
+;; Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
+(def xa-be-a64-rt-data-for-opts (bclo-refs jit-syms)
+  (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms nil))
 
 ;; Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 ;; handle table, init error buffer) for relocatable AArch64 objects; the 8 KiB futex parking table only on Apple
@@ -168070,6 +168129,7 @@ zE U2 ^ !zE0 #AA
     (list 'add-r-lsl 0 20 0 3)
     (list 'adr-lbl 16 "rt_cli_envp")
     (list 'str-x 0 16 0)
+    (list 'bl "a64_detect_cpu_features")
     ;; Default nursery size 4194304 (64 << 16 = 4 MiB); x23 tracks explicit --gc-size/-s
     (list 'movz 21 64 1)
     (list 'movz 23 0 0)
@@ -169869,13 +169929,16 @@ zE U2 ^ !zE0 #AA
     (list 'ldr-x 16 9 24)
     (list 'br 16)))
 
-;; Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
-;; with fuel/memory/stack isolation), `rt_sb_catch_a64`, and `rt_sb_longjmp`.
+;; Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
+;; `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
 (def xa-be-a64-tramp-sb-ir ()
   (xa-append-fast (xa-be-a64-tramp-sb-ir-p1)
     (xa-append-fast (xa-be-a64-tramp-sb-ir-p2)
       (xa-append-fast (xa-be-a64-tramp-sb-ir-p3)
-        (xa-be-a64-tramp-sb-ir-p4)))))
+        (xa-append-fast (xa-be-a64-tramp-sb-ir-p4)
+          (xa-append-fast (xa-be-a64-tramp-sha256-hw-ir)
+            (xa-append-fast (xa-be-a64-tramp-crc32c-hw-ir)
+              (xa-be-a64-tramp-cpu-detect-ir))))))))
 
 ;; Part 1 of 4 of the `xa-be-a64-tramp-sb-ir` instruction list (concatenated in order), starting at: rt_jit_invoke_tramp(x0=entry, x1=argc, x2=argv_i, x3=sb_mode, x4=fuel...
 (def- xa-be-a64-tramp-sb-ir-p1 ()
@@ -170227,12 +170290,202 @@ zE U2 ^ !zE0 #AA
     (list 'ldr-x 24 28 384)
     (list 'ldr-x 25 28 392)
     (list 'ldr-x 16 28 360)
-    (list 'br 16)
-    ;; AArch64 stub for x86-64 SHA-NI multi-block trampoline (unreachable since rt_has_sha_ni == 0 on AArch64)
-    (list 'lbl "rt_sha256_blocks_shani")
-    (list 'ret)
-    ;; AArch64 stub for the x86-64 SSE4.2 CRC32C leaf: its probe mode returns x0 (0), so the portable loop is kept
+    (list 'br 16)))
+
+;; Emit the 16 unrolled 4-round groups (64 rounds) of ARMv8 hardware SHA-256 compression.
+(def- xa-be-a64-sha256-rounds-ir (g acc)
+  (if (fx>= g 16)
+    (reverse acc)
+    (let* ((vm (fx+ 4 (fxand g 3)))
+           (a1 (->> acc
+                 (cons (list 'ldr-q 18 3 (fx* g 16)))
+                 (cons (list 'v-add 's4 16 vm 18))
+                 (cons (list 'v-mov 17 0))
+                 (cons (list 'v-sha256h 0 1 16))
+                 (cons (list 'v-sha256h2 1 17 16))))
+           (a2 (if (fx< g 12)
+                 (let ((vm1 (fx+ 4 (fxand (fx+ g 1) 3)))
+                       (vm2 (fx+ 4 (fxand (fx+ g 2) 3)))
+                       (vm3 (fx+ 4 (fxand (fx+ g 3) 3))))
+                   (cons (list 'v-sha256su1 vm vm2 vm3)
+                     (cons (list 'v-sha256su0 vm vm1) a1)))
+                 a1)))
+      (xa-be-a64-sha256-rounds-ir (fx+ g 1) a2))))
+
+;; Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
+(def- xa-be-a64-tramp-sha256-hw-ir ()
+  (xa-append-fast
+    (list
+      (list 'lbl "rt_sha256_blocks_shani")
+      (list 'cmp-i 2 0)
+      (list 'bcond "le" ".La_sha256_done")
+      (list 'adr-lbl 3 "a64_sha256_k64")
+      (list 'ldr-q 0 0 0)
+      (list 'ldr-q 1 0 16)
+      (list 'lbl ".La_sha256_blk")
+      (list 'v-mov 2 0)
+      (list 'v-mov 3 1)
+      (list 'ldr-q 4 1 0)
+      (list 'v-rev32 4 4)
+      (list 'ldr-q 5 1 16)
+      (list 'v-rev32 5 5)
+      (list 'ldr-q 6 1 32)
+      (list 'v-rev32 6 6)
+      (list 'ldr-q 7 1 48)
+      (list 'v-rev32 7 7)
+      (list 'add-i 1 1 64))
+    (xa-append-fast
+      (xa-be-a64-sha256-rounds-ir 0 nil)
+      (list
+        (list 'v-add 's4 0 0 2)
+        (list 'v-add 's4 1 1 3)
+        (list 'subs-i 2 2 1)
+        (list 'bcond "ne" ".La_sha256_blk")
+        (list 'str-q 0 0 0)
+        (list 'str-q 1 0 16)
+        (list 'lbl ".La_sha256_done")
+        (list 'ret)))))
+
+;; Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+(def- xa-be-a64-tramp-crc32c-hw-ir ()
+  (list
     (list 'lbl "rt_crc32c_hw")
+    (list 'tbnz 2 63 ".La_crc32c_probe")
+    (list 'mvn-r 0 0)
+    (list 'cmp-i 2 8)
+    (list 'bcond "lo" ".La_crc32c_t4")
+    (list 'lbl ".La_crc32c_q")
+    (list 'ldr-x 3 1 0)
+    (list 'crc32cx 0 0 3)
+    (list 'add-i 1 1 8)
+    (list 'sub-i 2 2 8)
+    (list 'cmp-i 2 8)
+    (list 'bcond "hs" ".La_crc32c_q")
+    (list 'lbl ".La_crc32c_t4")
+    (list 'tbz 2 2 ".La_crc32c_t2")
+    (list 'ldr-w 3 1 0)
+    (list 'crc32cw 0 0 3)
+    (list 'add-i 1 1 4)
+    (list 'lbl ".La_crc32c_t2")
+    (list 'tbz 2 1 ".La_crc32c_t1")
+    (list 'ldr-h 3 1 0)
+    (list 'crc32ch 0 0 3)
+    (list 'add-i 1 1 2)
+    (list 'lbl ".La_crc32c_t1")
+    (list 'tbz 2 0 ".La_crc32c_done")
+    (list 'ldr-b 3 1 0)
+    (list 'crc32cb 0 0 3)
+    (list 'lbl ".La_crc32c_done")
+    (list 'mvn-r 0 0)
+    (list 'ubfm 0 0 0 31)
+    (list 'ret)
+    (list 'lbl ".La_crc32c_probe")
+    (list 'adr-lbl 16 "rt_has_sse42")
+    (list 'ldr-x 0 16 0)
+    (list 'cbnz 0 ".La_crc32c_pret")
+    (list 'movz 0 2 0)
+    (list 'str-x 0 16 0)
+    (list 'lbl ".La_crc32c_pret")
+    (list 'ret)))
+
+;; Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
+;; `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+(def- xa-be-a64-tramp-cpu-detect-ir ()
+  (list
+    (list 'lbl "a64_env_prefix_val")
+    (list 'lbl ".La_epv_lp")
+    (list 'ldr-b 2 1 0)
+    (list 'cbz 2 ".La_epv_val")
+    (list 'ldr-b 3 0 0)
+    (list 'cmp-r 3 2)
+    (list 'bcond "ne" ".La_epv_no")
+    (list 'add-i 0 0 1)
+    (list 'add-i 1 1 1)
+    (list 'b ".La_epv_lp")
+    (list 'lbl ".La_epv_val")
+    (list 'ldr-b 2 0 0)
+    (list 'ldr-b 3 0 1)
+    (list 'cbnz 3 ".La_epv_no")
+    (list 'cmp-i 2 48)
+    (list 'bcond "eq" ".La_epv_z")
+    (list 'cmp-i 2 49)
+    (list 'bcond "eq" ".La_epv_o")
+    (list 'lbl ".La_epv_no")
+    (list 'movn 0 0 0)
+    (list 'ret)
+    (list 'lbl ".La_epv_z")
+    (list 'movz 0 0 0)
+    (list 'ret)
+    (list 'lbl ".La_epv_o")
+    (list 'movz 0 1 0)
+    (list 'ret)
+    (list 'lbl "a64_detect_cpu_features")
+    (list 'cbz 0 ".La_cpu_ret_imm")
+    (list 'mov-rr 4 0)
+    (list 'movn 5 0 0)
+    (list 'movn 6 0 0)
+    (list 'mov-rr 7 30)
+    (list 'lbl ".La_cpu_env_lp")
+    (list 'ldr-x 8 4 0)
+    (list 'add-i 4 4 8)
+    (list 'cbz 8 ".La_cpu_auxv")
+    (list 'mov-rr 0 8)
+    (list 'adr-lbl 1 "a64_env_crc32")
+    (list 'bl "a64_env_prefix_val")
+    (list 'cmp-i 0 0)
+    (list 'bcond "lt" ".La_cpu_chk_sha")
+    (list 'movz 5 1 0)
+    (list 'cbnz 0 ".La_cpu_env_lp")
+    (list 'movz 5 2 0)
+    (list 'b ".La_cpu_env_lp")
+    (list 'lbl ".La_cpu_chk_sha")
+    (list 'mov-rr 0 8)
+    (list 'adr-lbl 1 "a64_env_sha2")
+    (list 'bl "a64_env_prefix_val")
+    (list 'cmp-i 0 0)
+    (list 'bcond "lt" ".La_cpu_chk_noshani")
+    (list 'mov-rr 6 0)
+    (list 'b ".La_cpu_env_lp")
+    (list 'lbl ".La_cpu_chk_noshani")
+    (list 'mov-rr 0 8)
+    (list 'adr-lbl 1 "a64_env_noshani")
+    (list 'bl "a64_env_prefix_val")
+    (list 'cmp-i 0 1)
+    (list 'bcond "ne" ".La_cpu_env_lp")
+    (list 'movz 6 0 0)
+    (list 'b ".La_cpu_env_lp")
+    (list 'lbl ".La_cpu_auxv")
+    (list 'movz 8 0 0)
+    (list 'lbl ".La_cpu_aux_lp")
+    (list 'ldr-x 0 4 0)
+    (list 'ldr-x 1 4 8)
+    (list 'add-i 4 4 16)
+    (list 'cbz 0 ".La_cpu_apply")
+    (list 'cmp-i 0 16)
+    (list 'bcond "ne" ".La_cpu_aux_lp")
+    (list 'mov-rr 8 1)
+    (list 'b ".La_cpu_aux_lp")
+    (list 'lbl ".La_cpu_apply")
+    (list 'tbnz 5 63 ".La_cpu_crc_hw")
+    (list 'b ".La_cpu_crc_st")
+    (list 'lbl ".La_cpu_crc_hw")
+    (list 'movz 5 2 0)
+    (list 'tbz 8 7 ".La_cpu_crc_st")
+    (list 'movz 5 1 0)
+    (list 'lbl ".La_cpu_crc_st")
+    (list 'adr-lbl 16 "rt_has_sse42")
+    (list 'str-x 5 16 0)
+    (list 'tbnz 6 63 ".La_cpu_sha_hw")
+    (list 'b ".La_cpu_sha_st")
+    (list 'lbl ".La_cpu_sha_hw")
+    (list 'movz 6 0 0)
+    (list 'tbz 8 6 ".La_cpu_sha_st")
+    (list 'movz 6 1 0)
+    (list 'lbl ".La_cpu_sha_st")
+    (list 'adr-lbl 16 "rt_has_sha_ni")
+    (list 'str-x 6 16 0)
+    (list 'mov-rr 30 7)
+    (list 'lbl ".La_cpu_ret_imm")
     (list 'ret)))
 
 ;;; src/xa_be_a64_prog_b.aln -- AArch64 Program Builder, Part B: trampoline assembly, init, W^X JIT, XAO, C-ABI exports & TC-free leaves (sections 9-9c)
@@ -172138,7 +172391,8 @@ zE U2 ^ !zE0 #AA
     acc
     (let* ((fty (xa-be-x64-param-fty (car ps)))
            (a (cond
-                ((equal fty "i64") (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
+                ((or (equal fty "i64") (equal fty "int"))
+                 (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
                 ((or (equal fty "u64") (equal fty "c-ptr"))
                  (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 i 60 63) acc)))
                 (t acc))))
@@ -172591,6 +172845,8 @@ zE U2 ^ !zE0 #AA
                (xa-be-a64-tramp-save-regs 'x saved-regs)
                (cons (list 'mov-rr 19 0))
                (cons (list 'mov-rr 20 1))
+               (cons (list 'mov-rr 0 2))
+               (cons (list 'bl "a64_detect_cpu_features"))
                (xa-be-a64-emit-imm64-onto 0 131072)
                (cons (list 'bl "rt_pal_mmap_anon_raw"))
                (cons (list 'cmp-i 0 0))
@@ -172899,6 +173155,8 @@ zE U2 ^ !zE0 #AA
     ((v-cmeq b16 0 1 2) 1847757856)
     ((v-cmeq s2 3 4 5) 782601347)
     ((v-cmeq d2 6 7 8) 1860734182)
+    ((v-cmgt b16 0 1 2) 1310864416)
+    ((v-cmgt d2 6 7 8) 1323840742)
     ((v-fadd s2 0 1 2) 237163552)
     ((v-fadd s4 3 4 5) 1311102083)
     ((v-fadd d2 30 31 29) 1316870142)
@@ -172909,6 +173167,17 @@ zE U2 ^ !zE0 #AA
     ((v-fmla d2 31 30 0) 1314967519)
     ((v-fcmeq s4 1 2 3) 1310975041)
     ((v-fcmeq d2 4 5 6) 1315366052)
+    ((v-fcmgt s4 1 2 3) 1856234561)
+    ((v-fcmgt d2 4 5 6) 1860625572)
+    ((crc32cb 0 1 3) 449007648)
+    ((crc32ch 0 1 3) 449008672)
+    ((crc32cw 0 1 3) 449009696)
+    ((crc32cx 0 1 3) 2596494368)
+    ((v-rev32 4 5) 1847593124)
+    ((v-sha256h 0 1 16) 1578123296)
+    ((v-sha256h2 1 17 16) 1578127905)
+    ((v-sha256su0 4 5) 1579690148)
+    ((v-sha256su1 4 6 7) 1577541828)
     ((v-orr b8 7 8 9) 245964039)
     ((v-orr b16 10 11 12) 1319902570)
     ((v-mov 30 7) 1319574782)
@@ -173108,7 +173377,7 @@ zE U2 ^ !zE0 #AA
   '((v-fmla d2 _ _ _) (v-fmul d2 _ _ _) (v-fadd d2 _ _ _) (v-fcmeq d2 _ _ _) (v-movi0 _) (v-dup-d _ _ 1) (v-dup-elt d2 _ 31 0)
     (v-faddp-d _ _) (v-fmla s4 _ _ _) (v-fcvtl _ _) (v-fcvtl2 30 _) (fcvt-sd _ 31) (v-mul s4 _ _ _)
     (v-mla s4 _ _ _) (v-add s4 _ _ _) (v-sxtl _ _) (v-smov-s _ _ 2) (v-addv s4 31 _) (v-smov-s _ 31 0)
-    (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-orr b16 _ _ _)
+    (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-cmgt b16 _ _ _) (v-orr b16 _ _ _)
     (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28) (v-umov-b _ 31 0)
     (v-umov-b 17 31 8) (add-r-lsl _ _ 17 8) (v-sminv b16 31 _) (v-smaxv b16 31 _) (v-smov-b _ 31 0)
     (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1)))
@@ -243976,8 +244245,8 @@ zE U2 ^ !zE0 #AA
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) rt-data-pal)))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs jit-syms) rt-data-pal)
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil apple-p) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms apple-p) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
@@ -276363,7 +276632,7 @@ zE U2 ^ !zE0 #AA
                                     init-ir)
                               nil))
                   ;; PAL globals (perm slabs, --lib lifecycle, Apple futex table) as in xa-obj-finish-a64.
-                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f nil)
+                  (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil apple-p)
                                                (xa-be-a64-rt-data-pal apple-p))
                               'lbl 'zeros))
                   (data-split (xa-acr-uring-split-data data-norm))

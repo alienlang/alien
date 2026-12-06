@@ -979,9 +979,9 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, ex
   const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
   const rtDataPal = xaBeA64RtDataPal(appleP);
-  const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, null), rtDataPal));
+  const jitSyms = xaObjA64JitSyms(usesJitP, rtLblMap, trampIr, rtIrs, xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, null, appleP), rtDataPal));
   const rtSplit = xaRtBssSplit(
-    xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), rtDataPal),
+    xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, appleP), rtDataPal),
     sym("lbl"),
     sym("zeros")
   );
