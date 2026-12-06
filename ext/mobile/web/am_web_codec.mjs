@@ -1,4 +1,3 @@
-// Alien-UI v1 host codecs over the generated am_web_protocol.mjs IDs: profile admission, AMEV/AMBP/AMEF/AMMQ/AMMR, TRS (§2).
 import * as AM from "./am_web_protocol.mjs";
 
 export { AM };
@@ -7,7 +6,6 @@ const Q4MIN = AM.AM_Q4_COORD_MIN, Q4MAX = AM.AM_Q4_COORD_MAX;
 const inQ4 = (v) => v >= Q4MIN && v <= Q4MAX;
 const isI32 = (v) => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
 
-// Profile admission: generated predicates (NATIVE_EVENT binds at decode; the reconciler requires a NATIVE view).
 export const viewCount = AM.amProfileViewCount, evAdmitted = AM.amProfileEventAdmitted, effAdmitted = AM.amProfileEffectAdmitted;
 export const capMask = AM.amProfileCapMask, propIsI32 = AM.amProfilePropI32Admitted, propIsStr = AM.amProfilePropStrAdmitted;
 export const evBindable = (p, k) => AM.amProfileEventBindable(p, p > 1 ? 12 : 0, k);
@@ -59,8 +57,8 @@ function writer(n) {
     u64: (x) => v.setBigUint64(at(8), BigInt(x), true), bytes: (x) => b.set(x, at(x.length)) });
   return w;
 }
-const header = (r, magic, what) => { if (r.u32() !== magic || r.u16() !== 1) fail(what + " header"); };
-const done = (r, what) => { if (r.left()) fail(what + " trailing"); };
+const header = (r, magic) => { if (r.u32() !== magic || r.u16() !== 1) fail("hdr"); };
+const done = (r) => { if (r.left()) fail("tail"); };
 
 export function encodeEv(r) {
   const s = r.str == null ? new Uint8Array(0) : utf8(r.str), w = writer(44 + s.length);
@@ -90,11 +88,11 @@ const OPS = [, "id kind:8", "id", , "parent child", "id", "parent child index", 
   "id list total first end itemH:i contentH:l origin:l restore:l scrollGen jump", "id target:l jump", "id target:l jump"];
 const RD = { 8: "u8", 16: "u16", i: "i32", l: "i64", undefined: "u32" };
 export function decodeAmbp(b, profile) {
-  if (b.length < 20 || b.length > 4194304) fail("ambp size");
+  if (b.length < 20 || b.length > 4194304) fail("sz");
   const r = reader(b);
-  header(r, AM.AM_MAGIC_AMBP, "ambp");
+  header(r, AM.AM_MAGIC_AMBP);
   const flags = r.u16(), viewEpoch = r.u32(), frameSeq = r.u32(), n = r.u32(), ops = [];
-  if (flags & ~1 || n > 65536) fail("ambp flags");
+  if (flags & ~1 || n > 65536) fail("fl");
   for (let i = 0; i < n; i++) {
     const op = r.u8(), o = { op }, L = OPS[op];
     if (op === 3) {
@@ -103,10 +101,10 @@ export function decodeAmbp(b, profile) {
       for (let j = 0; j < d; j++) {
         const e = { screen: r.u32(), root: r.u32(), pres: r.u8() };
         e.title = r.str(r.u16());
-        if (d > 8 || e.pres < 1 || e.pres > 3 || !e.root || o.entries.some((x) => x.screen === e.screen || x.root === e.root)) fail("present");
+        if (d > 8 || e.pres < 1 || e.pres > 3 || !e.root || o.entries.some((x) => x.screen === e.screen || x.root === e.root)) fail("pr");
         o.entries.push(e);
       }
-    } else if (!L) fail("opcode");
+    } else if (!L) fail("op");
     else for (const f of L.split(" ")) { const [k, t] = f.split(":"); o[k] = t === "s" ? r.str(r.u16()) : r[RD[t]](); }
     const bad = {
       1: o.kind >= viewCount(profile), 2: false, 3: false,
@@ -118,25 +116,25 @@ export function decodeAmbp(b, profile) {
         || o.scrollGen >= 0xffffff00 || !o.list,
       14: o.target < 0,
     }[op === 6 || op === 7 ? 4 : op === 15 ? 14 : op];
-    if (bad || ("id" in o && !o.id && op !== 2)) fail("ambp op " + op);
+    if (bad || ("id" in o && !o.id && op !== 2)) fail(op);
     ops.push(o);
   }
-  done(r, "ambp");
+  done(r);
   return { flags, reset: (flags & 1) === 1, viewEpoch, frameSeq, ops };
 }
 
 export function decodeAmef(b) {
-  if (b.length < 16 || b.length > 262144) fail("amef size");
+  if (b.length < 16 || b.length > 262144) fail("sz");
   const r = reader(b);
-  header(r, AM.AM_MAGIC_AMEF, "amef");
+  header(r, AM.AM_MAGIC_AMEF);
   const flags = r.u16(), codeEpoch = r.u32(), n = r.u32(), effects = [];
-  if (flags || n > 256) fail("amef count");
+  if (flags || n > 256) fail("fl");
   for (let i = 0; i < n; i++) {
     const id = r.u32(), kind = r.u8();
-    if (r.u8()) fail("amef pad");
+    if (r.u8()) fail("pad");
     effects.push({ id, kind, payload: r.bytes(r.u16()).slice() });
   }
-  done(r, "amef");
+  done(r);
   return { codeEpoch, effects };
 }
 export function parseNativePayload(bytes) {
@@ -148,15 +146,15 @@ export function parseNativePayload(bytes) {
 }
 export function decodeAmmq(b) {
   const r = reader(b);
-  header(r, AM.AM_MAGIC_AMMQ, "ammq");
+  header(r, AM.AM_MAGIC_AMMQ);
   const q = { round: r.u16(), token: r.u64(), envGen: r.u32(), reqs: [] }, n = r.u32();
-  if (n > 512) fail("ammq count");
+  if (n > 512) fail("n");
   for (let i = 0; i < n; i++) {
     const m = { id: r.u32(), font: r.u16(), weight: r.u16(), sizeQ4: r.i32(), maxWQ4: r.i32(), maxLines: r.u16() };
     m.text = r.str(r.u16());
     q.reqs.push(m);
   }
-  done(r, "ammq");
+  done(r);
   return q;
 }
 export function encodeAmmr(round, token, envGen, res) {
