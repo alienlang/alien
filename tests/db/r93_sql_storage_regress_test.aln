@@ -177,6 +177,30 @@
             (chk "arithmetic CHECK (>= (- hi lo) 0) enforced" (constraint-err-p bad-arith "CHECK constraint failed on hi"))
             (chk "unsupported CHECK operator fails closed" (constraint-err-p odd "cannot be enforced"))))))
 
+;; Table notes(id, owner str with a string-literal CHECK, n i64) with table id 11.
+(def- notes-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 11 "notes" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'str nil "(!= owner \"\")")
+          (dbt/make-coldef "n" 'i64 nil ""))
+    nil 'raft))
+
+;; Section 2c: a mistyped row stored natively before the statement is left alone, and string-literal CHECKs work.
+(def- test-sql-preexisting-and-literals () -> bool !io
+  (let* ((s0 (snap-with (notes-schema) (list (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "ann") (dbt/DbInt 0)))
+                                             (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "x") (dbt/DbText "abc"))))))
+         (e0 (st/make-dbengine s0 nil 0 (map) 1 nil 0))
+         (upd (exec-sql e0 "UPDATE notes SET owner = 'bea' WHERE id = 1"))
+         (e1 (engine-or upd e0))
+         (empty (exec-sql e1 "INSERT INTO notes VALUES (3, '', 0)"))
+         (fine (exec-sql e1 "INSERT INTO notes VALUES (4, 'cy', 0)"))
+         (vs2 (row-vals e1 11 2)))
+    (all-ok
+      (list (chk "statement succeeds next to an untouched mistyped native row" (match upd ((res/Ok _) t) (_ nil)))
+            (chk "untouched mistyped native row kept verbatim"
+                 (and (fx= (len vs2) 3) (match (at vs2 2) ((dbt/DbText x) (equal x "abc")) (_ nil))))
+            (chk "string-literal CHECK rejects ''" (constraint-err-p empty "CHECK constraint failed on owner"))
+            (chk "string-literal CHECK accepts 'cy'" (match fine ((res/Ok _) t) (_ nil)))))))
+
 ;; Two-column kv table used by the checkpoint section.
 (def- kv-schema () -> dbt/TableSchema
   (dbt/make-tableschema 1 "kv" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'raft))
@@ -244,7 +268,8 @@
   (let* ((t1 (test-reserved-identifiers))
          (t2 (test-sql-check-and-types))
          (t3 (test-sql-bools-and-nulls))
+         (t3b (test-sql-preexisting-and-literals))
          (t4 (test-ckpt-post-rename)))
-    (if (and t1 t2 t3 t4)
+    (if (and t1 t2 t3 t3b t4)
       (progn (print "[PASS] AlienDB r93 SQL render/write validation/checkpoint regressions ALL PASSED") 0)
       (progn (print "[FAIL] AlienDB r93 regressions had failures") 1))))
