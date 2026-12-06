@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 19 structs | 81 effectful]
+// [Alien pure view (rust) | 143 fns, 19 structs | 82 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -13,6 +13,8 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_h2 {
@@ -288,10 +290,11 @@ pub mod acr_h2 {
         pub closed: bool,
         pub srv_owner: Option<Pid<H2srvcoordmsg>>,
         pub cli_owner: Option<Pid<H2ClientCmd>>,
+        pub out: H2outbuf,
     }
 
-    pub fn make_h2wstate(tr: H2Transport, hpack: HpackCtx, conn_win: i64, peer_init_win: i64, max_frame: i64, swins: HashMap<i64, i64>, pending: Vec<H2pendingdata>, closed: bool, srv_owner: Option<Pid<H2srvcoordmsg>>, cli_owner: Option<Pid<H2ClientCmd>>) -> H2WState {
-        H2WState { tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner }
+    pub fn make_h2wstate(tr: H2Transport, hpack: HpackCtx, conn_win: i64, peer_init_win: i64, max_frame: i64, swins: HashMap<i64, i64>, pending: Vec<H2pendingdata>, closed: bool, srv_owner: Option<Pid<H2srvcoordmsg>>, cli_owner: Option<Pid<H2ClientCmd>>, out: H2outbuf) -> H2WState {
+        H2WState { tr, hpack, conn_win, peer_init_win, max_frame, swins, pending, closed, srv_owner, cli_owner, out }
     }
 
     /// Result of one round-robin pass draining pending outbound DATA frames.
@@ -818,59 +821,73 @@ pub mod acr_h2 {
         hp::acr_h2_reader_window()
     }
 
-    /// Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame.
+    /// Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame.
     // local
     // !caps: (!io !actors)
-    fn write_header_block(tr: H2Transport, sid: i64, hblock: String, off: i64, max_frame: i64, end_stream: bool, first: bool) -> bool {
+    fn write_header_block(ws: H2WState, sid: i64, hblock: String, off: i64, end_stream: bool, first: bool) -> H2WState {
         let hlen = hblock.len();
-        let rem = al_wrap((hlen - off));
-        let take = hp::fx_min(rem, max_frame);
+        let take = hp::fx_min(al_wrap((hlen - off)), h2wstate_max_frame(ws));
         let is_last = (al_wrap((off + take)) >= hlen);
-        let chunk = (&hblock[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        let ftype = (if al_truthy(&(first)) { 1 } else { 9 });
         let f_es = (if (al_truthy(&(first)) && al_truthy(&(end_stream))) { 1 } else { 0 });
         let f_eh = (if al_truthy(&(is_last)) { 4 } else { 0 });
-        let wire = acr_h2_encode_frame(ftype, (f_es | f_eh), sid, chunk);
-        if (!(al_truthy(&(transport_write_all(tr, wire, 15000))))) {
-            None
-        } else if al_truthy(&(is_last)) {
+        let ws1 = writer_write(ws, acr_h2_encode_frame((if al_truthy(&(first)) { 1 } else { 9 }), (f_es | f_eh), sid, (&hblock[off..al_wrap((off + take))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)));
+        if (al_truthy(&(is_last)) || al_truthy(&(h2wstate_closed(ws1)))) {
+            ws1
+        } else {
+            write_header_block(ws1, sid, hblock, al_wrap((off + take)), end_stream, None)
+        }
+    }
+
+    /// Queue a coordinator event behind the frames already batched, so it is only reported once they
+    /// have actually reached the transport.
+    // local
+    fn writer_defer(ws: H2WState, ev: i64) -> H2WState {
+        h2wstate_with_out(ws, outbuf_defer(h2wstate_out(ws), ev))
+    }
+
+    /// Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+    // local
+    fn writer_notify(ws: H2WState, sid: i64, kind: i64) -> H2WState {
+        writer_defer(ws, al_wrap((al_wrap((sid * 2)) + kind)))
+    }
+
+    /// Report that one control reply left the writer, returning its credit to the coordinator.
+    // local
+    fn writer_ctl_ack(ws: H2WState) -> H2WState {
+        writer_defer(ws, -1)
+    }
+
+    /// Deliver deferred coordinator events in the order they were queued.
+    // local
+    // !caps: !actors
+    fn writer_emit_evs(ws: H2WState, evs: Vec<i64>) -> bool {
+        if evs.is_none() {
             true
         } else {
-            write_header_block(tr, sid, hblock, al_wrap((off + take)), max_frame, end_stream, None)
+            let so = h2wstate_srv_owner(ws);
+            let co = h2wstate_cli_owner(ws);
+            let ev = head(evs);
+            if (ev < 0) {
+                if (!so.is_none()) {
+                    send(so, h2srvctlack());
+                }
+                if (!co.is_none()) {
+                    send(co, acr_h2::H2ClientCmd::H2CliCtlAck);
+                }
+            } else {
+                if (!so.is_none()) {
+                    send(so, h2srvwriterev(al_wrap(al_div(ev, 2)), (ev & 1)));
+                }
+                if (!co.is_none()) {
+                    send(co, acr_h2::H2ClientCmd::H2CliWriterEv(al_wrap(al_div(ev, 2)), (ev & 1)));
+                }
+            }
+            writer_emit_evs(ws, tail(evs))
         }
     }
 
-    /// Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
-    // local
-    // !caps: !actors
-    fn writer_notify(ws: H2WState, sid: i64, kind: i64) -> bool {
-        let so = h2wstate_srv_owner(ws);
-        let co = h2wstate_cli_owner(ws);
-        if (!so.is_none()) {
-            send(so, h2srvwriterev(sid, kind));
-        }
-        if (!co.is_none()) {
-            send(co, acr_h2::H2ClientCmd::H2CliWriterEv(sid, kind));
-        }
-        true
-    }
-
-    /// Tell the owning coordinator that one control reply left the writer, returning its credit.
-    // local
-    // !caps: !actors
-    fn writer_ctl_ack(ws: H2WState) -> bool {
-        let so = h2wstate_srv_owner(ws);
-        let co = h2wstate_cli_owner(ws);
-        if (!so.is_none()) {
-            send(so, h2srvctlack());
-        }
-        if (!co.is_none()) {
-            send(co, acr_h2::H2ClientCmd::H2CliCtlAck);
-        }
-        true
-    }
-
-    /// Close the transport exactly once (waking the reader) and drop all send state.
+    /// Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+    /// deferred events stay queued so every coordinator waiter is still answered.
     // local
     // !caps: (!io !actors)
     fn writer_fail(ws: H2WState) -> H2WState {
@@ -878,31 +895,77 @@ pub mod acr_h2 {
             ws
         } else {
             transport_close(h2wstate_tr(ws));
-            make_h2wstate(
-                h2wstate_tr(ws),
-                h2wstate_hpack(ws),
-                h2wstate_conn_win(ws),
-                h2wstate_peer_init_win(ws),
-                h2wstate_max_frame(ws),
-                HashMap::new(),
-                None,
-                true,
-                h2wstate_srv_owner(ws),
-                h2wstate_cli_owner(ws)
+            h2wstate_with_out(
+                h2wstate_with_closed(h2wstate_with_pending(h2wstate_with_swins(ws, HashMap::new()), None), true),
+                outbuf_drop_bytes(h2wstate_out(ws))
             )
         }
     }
 
-    /// Write wire bytes unless already closed; a failed write closes the transport via writer-fail.
+    /// Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+    /// release its deferred events; a failed write closes the transport via writer-fail first.
     // local
     // !caps: (!io !actors)
-    fn writer_write(ws: H2WState, wire: String, tmo: i64) -> H2WState {
+    fn writer_flush(ws: H2WState, tmo: i64) -> H2WState {
+        let ob = h2wstate_out(ws);
+        let ok = al_or(
+            h2wstate_closed(ws),
+            || if (h2outbuf_bytes(ob) == 0) {
+                true
+            } else {
+                transport_write_all(h2wstate_tr(ws), outbuf_wire(ob), tmo)
+            }
+        );
+        let ws1 = (if al_truthy(&(ok)) { ws } else { writer_fail(ws) });
+        writer_emit_evs(ws1, reverse(h2outbuf_evs(ob)));
+        h2wstate_with_out(ws1, outbuf_new())
+    }
+
+    /// Flush everything still batched, then close the transport.
+    // local
+    // !caps: (!io !actors)
+    fn writer_close(ws: H2WState, tmo: i64) -> H2WState {
+        writer_fail(writer_flush(ws, tmo))
+    }
+
+    /// Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+    /// for cleartext h2c sockets.
+    // local
+    fn writer_cap(ws: H2WState) -> i64 {
+        match h2wstate_tr(ws) {
+            acr_h2::H2Transport::H2TcpTransport(_fd) => {
+                65536
+            }
+            _ => {
+                16384
+            }
+        }
+    }
+
+    /// Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+    /// flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+    // local
+    // !caps: (!io !actors)
+    fn writer_write(ws: H2WState, wire: String) -> H2WState {
         if al_truthy(&(h2wstate_closed(ws))) {
             ws
-        } else if al_truthy(&(transport_write_all(h2wstate_tr(ws), wire, tmo))) {
-            ws
         } else {
-            writer_fail(ws)
+            let cap = writer_cap(ws);
+            let ws1 = if al_truthy(&(outbuf_fits_p(h2wstate_out(ws), wire.len(), cap))) {
+                ws
+            } else {
+                writer_flush(ws, 15000)
+            };
+            if al_truthy(&(h2wstate_closed(ws1))) {
+                ws1
+            } else {
+                let ws2 = h2wstate_with_out(ws1, outbuf_push(h2wstate_out(ws1), wire));
+                if al_truthy(&(outbuf_full_p(h2wstate_out(ws2), cap))) {
+                    writer_flush(ws2, 15000)
+                } else {
+                    ws2
+                }
+            }
         }
     }
 
@@ -936,7 +999,13 @@ pub mod acr_h2 {
                 let rem = al_wrap((data.len() - off));
                 let swin = swins.get(sid);
                 let cwin = h2wstate_conn_win(ws);
-                let avail = hp::fx_min(hp::fx_min(cwin, swin), hp::fx_min(h2wstate_max_frame(ws), rem));
+                let avail = hp::fx_min(
+                    hp::fx_min(cwin, swin),
+                    hp::fx_min(
+                        hp::fx_min(h2wstate_max_frame(ws), rem),
+                        outbuf_data_limit(h2wstate_out(ws), writer_cap(ws), rem)
+                    )
+                );
                 if (avail <= 0) {
                     drain_pending_pass(ws, tail(items), cons(item, kept), progressed)
                 } else {
@@ -944,7 +1013,7 @@ pub mod acr_h2 {
                     let done = (noff >= data.len());
                     let fin = (if al_truthy(&(done)) { es } else { None });
                     let wire = acr_h2_encode_frame(0, (if al_truthy(&(fin)) { 1 } else { 0 }), sid, (&data[off..noff] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                    let ws1 = writer_write(ws, wire, 15000);
+                    let ws1 = writer_write(ws, wire);
                     if al_truthy(&(h2wstate_closed(ws1))) {
                         make_drainpassres(ws1, None)
                     } else {
@@ -958,10 +1027,7 @@ pub mod acr_h2 {
                             }
                         );
                         let kept1 = (if al_truthy(&(done)) { kept } else { cons(make_h2pendingdata(sid, data, noff, es), kept) });
-                        if al_truthy(&(fin)) {
-                            writer_notify(ws3, sid, 0);
-                        }
-                        drain_pending_pass(ws3, tail(items), kept1, true)
+                        drain_pending_pass((if al_truthy(&(fin)) { writer_notify(ws3, sid, 0) } else { ws3 }), tail(items), kept1, true)
                     }
                 }
             }
@@ -995,17 +1061,16 @@ pub mod acr_h2 {
         let enc = acr_h2_hpack_encode(h2wstate_hpack(ws), append(pseudo, reg), true);
         let ws1 = h2wstate_with_hpack(ws, tail(enc));
         let no_body = (body.len() == 0);
-        let ok = write_header_block(h2wstate_tr(ws1), sid, head(enc), 0, h2wstate_max_frame(ws1), no_body, true);
-        if (!al_truthy(&(ok))) {
-            writer_fail(ws1)
+        let ws2 = write_header_block(ws1, sid, head(enc), 0, no_body, true);
+        if al_truthy(&(h2wstate_closed(ws2))) {
+            ws2
         } else if al_truthy(&(no_body)) {
-            writer_notify(ws1, sid, 0);
-            h2wstate_with_swins(ws1, map_del(h2wstate_swins(ws1), sid))
+            h2wstate_with_swins(writer_notify(ws2, sid, 0), map_del(h2wstate_swins(ws2), sid))
         } else {
-            let sw = h2wstate_swins(ws1);
-            let sw1 = (if sw.contains_key(sid) { sw } else { map_put(sw, sid, h2wstate_peer_init_win(ws1)) });
-            let pend = append(h2wstate_pending(ws1), vec![make_h2pendingdata(sid, body, 0, true)]);
-            drain_pending_all(h2wstate_with_pending(h2wstate_with_swins(ws1, sw1), pend))
+            let sw = h2wstate_swins(ws2);
+            let sw1 = (if sw.contains_key(sid) { sw } else { map_put(sw, sid, h2wstate_peer_init_win(ws2)) });
+            let pend = append(h2wstate_pending(ws2), vec![make_h2pendingdata(sid, body, 0, true)]);
+            drain_pending_all(h2wstate_with_pending(h2wstate_with_swins(ws2, sw1), pend))
         }
     }
 
@@ -1020,7 +1085,7 @@ pub mod acr_h2 {
         } else if (sid == 0) {
             let nw = al_wrap((h2wstate_conn_win(ws) + inc));
             if (nw > 2147483647) {
-                writer_fail(writer_write(ws, acr_h2_frame_goaway(0, 3, "connection window overflow"), 5000))
+                writer_close(writer_write(ws, acr_h2_frame_goaway(0, 3, "connection window overflow")), 5000)
             } else {
                 drain_pending_all(h2wstate_with_conn_win(ws, nw))
             }
@@ -1029,9 +1094,7 @@ pub mod acr_h2 {
         } else {
             let nw = al_wrap((swins.get(sid) + inc));
             if (nw > 2147483647) {
-                let ws1 = writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, 3), 5000), sid);
-                writer_notify(ws1, sid, 1);
-                ws1
+                writer_notify(writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, 3)), sid), sid, 1)
             } else {
                 drain_pending_all(h2wstate_with_swins(ws, map_put(swins, sid, nw)))
             }
@@ -1059,10 +1122,11 @@ pub mod acr_h2 {
                 h2wstate_pending(ws),
                 None,
                 h2wstate_srv_owner(ws),
-                h2wstate_cli_owner(ws)
+                h2wstate_cli_owner(ws),
+                h2wstate_out(ws)
             );
             if al_truthy(&(stream_wins_overflow_p(sw1, map_keys(sw1)))) {
-                writer_fail(writer_write(ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow"), 5000))
+                writer_close(writer_write(ws1, acr_h2_frame_goaway(0, 3, "initial window size overflow")), 5000)
             } else {
                 drain_pending_all(ws1)
             }
@@ -1070,72 +1134,77 @@ pub mod acr_h2 {
     }
 
     /// Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
-    /// any write failure closes the transport exactly once so descriptors never leak.
+    /// any write failure closes the transport exactly once so descriptors never leak. Frames from every
+    /// command already queued are batched and flushed in one write once the mailbox is momentarily empty.
     // local
     // !caps: (!io !actors)
     fn h2_writer_loop(ws: H2WState) -> Symbol {
-        let __xar_msg = recv(); // recv-match
-        if false {
-            h2_writer_loop(writer_write(ws, wire, 15000))
-        } else if false {
-            let ws1 = writer_write(ws, wire, 15000);
-            writer_ctl_ack(ws1);
-            h2_writer_loop(ws1)
-        } else if false {
-            if al_truthy(&(h2wstate_closed(ws))) {
-                h2_writer_loop(ws)
-            } else {
-                h2_writer_loop(h2wstate_with_swins(ws, map_put(h2wstate_swins(ws), sid, h2wstate_peer_init_win(ws))))
+        let __xar_msg = recv_timeout((if al_truthy(&(outbuf_idle_p(h2wstate_out(ws)))) { 3600000 } else { 0 })); // recv-match
+        match __xar_msg {
+            None => {
+                h2_writer_loop(writer_flush(ws, 15000))
             }
-        } else if false {
-            if al_truthy(&(h2wstate_closed(ws))) {
-                h2_writer_loop(ws)
-            } else {
-                h2_writer_loop(writer_send_headers(ws, sid, if (method == "CONNECT") {
-                    vec![cons(":method", method), cons(":authority", authority)]
+            Some(__xar_m) => {
+                if false {
+                    h2_writer_loop(writer_write(ws, wire))
+                } else if false {
+                    h2_writer_loop(writer_ctl_ack(writer_write(ws, wire)))
+                } else if false {
+                    if al_truthy(&(h2wstate_closed(ws))) {
+                        h2_writer_loop(ws)
+                    } else {
+                        h2_writer_loop(h2wstate_with_swins(ws, map_put(h2wstate_swins(ws), sid, h2wstate_peer_init_win(ws))))
+                    }
+                } else if false {
+                    if al_truthy(&(h2wstate_closed(ws))) {
+                        h2_writer_loop(ws)
+                    } else {
+                        h2_writer_loop(writer_send_headers(ws, sid, if (method == "CONNECT") {
+                            vec![cons(":method", method), cons(":authority", authority)]
+                        } else {
+                            vec![
+                                cons(":method", method),
+                                cons(":scheme", scheme),
+                                cons(":authority", authority),
+                                cons(":path", path)
+                            ]
+                        }, headers, body))
+                    }
+                } else if false {
+                    if (al_truthy(&(h2wstate_closed(ws))) || (!h2wstate_swins(ws).contains_key(sid))) {
+                        h2_writer_loop(ws)
+                    } else {
+                        let st = (if ((status >= 200) && (status <= 599)) { status } else { 500 });
+                        h2_writer_loop(writer_send_headers(ws, sid, vec![cons(":status", st.to_string())], headers, body))
+                    }
+                } else if false {
+                    h2_writer_loop(writer_window_update(ws, sid, inc))
+                } else if false {
+                    h2_writer_loop(writer_peer_settings(ws, new_max_frame, new_init_win, new_hdr_tbl))
+                } else if false {
+                    h2_writer_loop(writer_drop_stream(ws, sid))
+                } else if false {
+                    h2_writer_loop(writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, err_code)), sid))
+                } else if false {
+                    if h2wstate_swins(ws).contains_key(sid) {
+                        h2_writer_loop(writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, err_code)), sid))
+                    } else {
+                        h2_writer_loop(ws)
+                    }
+                } else if false {
+                    h2_writer_loop(writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug)))
+                } else if false {
+                    writer_close(writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug)), 3000);
+                    writer_ack(reply_to);
+                    sym("closed")
+                } else if false {
+                    writer_close(ws, 3000);
+                    writer_ack(reply_to);
+                    sym("stopped")
                 } else {
-                    vec![
-                        cons(":method", method),
-                        cons(":scheme", scheme),
-                        cons(":authority", authority),
-                        cons(":path", path)
-                    ]
-                }, headers, body))
+                    None
+                }
             }
-        } else if false {
-            if (al_truthy(&(h2wstate_closed(ws))) || (!h2wstate_swins(ws).contains_key(sid))) {
-                h2_writer_loop(ws)
-            } else {
-                let st = (if ((status >= 200) && (status <= 599)) { status } else { 500 });
-                h2_writer_loop(writer_send_headers(ws, sid, vec![cons(":status", st.to_string())], headers, body))
-            }
-        } else if false {
-            h2_writer_loop(writer_window_update(ws, sid, inc))
-        } else if false {
-            h2_writer_loop(writer_peer_settings(ws, new_max_frame, new_init_win, new_hdr_tbl))
-        } else if false {
-            h2_writer_loop(writer_drop_stream(ws, sid))
-        } else if false {
-            h2_writer_loop(writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, err_code), 5000), sid))
-        } else if false {
-            if h2wstate_swins(ws).contains_key(sid) {
-                h2_writer_loop(writer_drop_stream(writer_write(ws, acr_h2_frame_rst_stream(sid, err_code), 5000), sid))
-            } else {
-                h2_writer_loop(ws)
-            }
-        } else if false {
-            h2_writer_loop(writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug), 3000))
-        } else if false {
-            let ws1 = writer_write(ws, acr_h2_frame_goaway(last_sid, err_code, debug), 3000);
-            writer_fail(ws1);
-            writer_ack(reply_to);
-            sym("closed")
-        } else if false {
-            writer_fail(ws);
-            writer_ack(reply_to);
-            sym("stopped")
-        } else {
-            None
         }
     }
 
@@ -1605,7 +1674,8 @@ pub mod acr_h2 {
                                 None,
                                 None,
                                 coord,
-                                None
+                                None,
+                                outbuf_new()
                             ))
                         }),
                         None
@@ -2555,7 +2625,8 @@ pub mod acr_h2 {
                                 None,
                                 None,
                                 None,
-                                cself
+                                cself,
+                                outbuf_new()
                             ))
                         }),
                         None
