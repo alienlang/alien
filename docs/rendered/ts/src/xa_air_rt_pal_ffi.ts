@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 24 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1451,6 +1451,143 @@ function xaAirRtPalFfiWideScalars(): unknown {
           [sym("store"), sym("f64"), [sym("i64->ptr"), sym("addr")], 0n, sym("x")],
           [sym("ret"), [null]]
         ]
+      ]
+    ]
+  ];
+}
+
+/**
+ * Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
+ * dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
+ */
+// local
+function xaAirRtPalFfiSecretMemory(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_ffi_secret_alloc",
+      [[sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("let"),
+        [[sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]],
+        [
+          sym("if"),
+          [sym("or"), [sym("<="), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 4095n], -4096n]],
+            [sym("m"), sym("i64"), [sym("call"), "rt_pal_mmap_anon", sym("sz")]]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]],
+            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [null]]]
+          ],
+          [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 16n],
+          [sym("call"), "rt_pal_madvise", sym("m"), sym("sz"), 18n],
+          [sym("tailcall"), "rt_ffi_u64_to_val", sym("m")]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_zeroize",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("d"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+          [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("d"), 0n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym(">"), sym("n"), 0n],
+          [
+            sym("progn"),
+            [sym("call"), "rt_ffi_ptr_add_raw", sym("d"), sym("n")],
+            [
+              sym("let"),
+              [[sym("i"), sym("i64"), 0n]],
+              [
+                sym("while"),
+                [
+                  sym("and"),
+                  [sym("<"), sym("i"), sym("n")],
+                  [sym("!="), [sym("and"), [sym("+"), sym("d"), sym("i")], 7n], 0n]
+                ],
+                [
+                  sym("store-rel"),
+                  sym("i8"),
+                  [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]],
+                  0n,
+                  [sym("trunc"), sym("i8"), 0n]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+              ],
+              [
+                sym("while"),
+                [sym("<="), [sym("+"), sym("i"), 8n], sym("n")],
+                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]], 0n, 0n],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 8n]]
+              ],
+              [
+                sym("while"),
+                [sym("<"), sym("i"), sym("n")],
+                [
+                  sym("store-rel"),
+                  sym("i8"),
+                  [sym("i64->ptr"), [sym("+"), sym("d"), sym("i")]],
+                  0n,
+                  [sym("trunc"), sym("i8"), 0n]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+              ]
+            ],
+            [sym("fence")]
+          ]
+        ],
+        [sym("tailcall"), "rt_ffi_i64_to_val", sym("n")]
       ]
     ]
   ];
@@ -4470,11 +4607,12 @@ export function xaAirRtPalFfiRoutines(): unknown {
   const __th_7 = xaAppendFast(xaAirRtPalFfiI64Vectors(), __th_6);
   const __th_8 = xaAppendFast(xaAirRtPalFfiF64Vectors(), __th_7);
   const __th_9 = xaAppendFast(xaAirRtPalFfiByteMemory(), __th_8);
-  const __th_10 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_9);
-  const __th_11 = xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_10);
-  const __th_12 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_11);
-  const __th_13 = xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_12);
-  return xaAppendFast(xaAirRtPalFfiScalars(), __th_13);
+  const __th_10 = xaAppendFast(xaAirRtPalFfiSecretMemory(), __th_9);
+  const __th_11 = xaAppendFast(xaAirRtPalFfiWideScalars(), __th_10);
+  const __th_12 = xaAppendFast(xaAirRtPalFfiBytesAndStrings(), __th_11);
+  const __th_13 = xaAppendFast(xaAirRtPalFfiErrorsAndPointers(), __th_12);
+  const __th_14 = xaAppendFast(xaAirRtPalFfiStringsAndCleanup(), __th_13);
+  return xaAppendFast(xaAirRtPalFfiScalars(), __th_14);
 }
 
 /** Scan the remaining JSON string with bounded word loads, then copy only after validation. */

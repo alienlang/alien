@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 59 fns, 0 structs | 2 effectful]
 package acr_ws_wire
 
 // Alien semantics helpers used below
@@ -124,7 +124,6 @@ func alInt(x any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alGet(m map[any]any, k any) any { return m[k] }
@@ -415,37 +414,19 @@ func bytesCtEq(a string, b string) bool {
 	}
 }
 
-// Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
+// Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error.
 // local
 // !caps: !fs-ro
-func kernelRandomUuid() string {
-	u := readFile("/proc/sys/kernel/random/uuid")
-	if (alLen(u) == 37) {
-		return u
-	} else {
-		panic("acr_ws: could not read kernel CSPRNG UUID")
-	}
-}
-
-// Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
-// local
-// !caps: !fs-ro
-func randBytesLoop(rem int64, ctr int64, acc []string) string {
+func randBytesLoop(rem int64, acc []string) string {
 	if (rem <= 0) {
 		return bytesConcat(reverse(acc))
 	} else {
-		u0 := kernelRandomUuid()
-		u1 := func() any { if (rem > 16) { return kernelRandomUuid() }; return "" }()
-		blk := sha256(alCat(u0, ":", u1, ":", alStr(ctr)))
-		if (rem <= 32) {
-			return bytesConcat(reverse(alCons(alSub(blk, 0, rem), acc)))
-		} else {
-			return randBytesLoop(alWrap((rem - 32)), alWrap((ctr + 1)), alCons(blk, acc))
-		}
+		k := func() any { if (rem > 256) { return 256 }; return rem }()
+		return randBytesLoop(alWrap((rem - k)), alCons(sysRandomBytes(k), acc))
 	}
 }
 
-// Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+// Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 // !caps: !fs-ro
 func acrWsRandBytes(n int64) string {
 	if (n <= 0) {
@@ -453,7 +434,7 @@ func acrWsRandBytes(n int64) string {
 	} else if (n > 1048576) {
 		panic("acr_ws: acr-ws-rand-bytes n exceeds maximum")
 	} else {
-		return randBytesLoop(n, 0, nil)
+		return randBytesLoop(n, nil)
 	}
 }
 

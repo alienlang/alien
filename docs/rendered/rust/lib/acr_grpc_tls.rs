@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 29 fns, 3 structs | 20 effectful]
+// [Alien pure view (rust) | 32 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -25,6 +25,8 @@ pub mod acr_grpc_tls {
     use acr_tls as tls;
 
     use acr_grpc_codec as gc;
+
+    use acr_supervisor as sup;
 
     /// Catch mailbox-full errors on control paths that must still release ownership.
     // !caps: (!actors !try)
@@ -76,6 +78,22 @@ pub mod acr_grpc_tls {
         (!((grpctlsdir_seq_hi(d) == 4294967295) && (grpctlsdir_seq_lo(d) == 4294967295)))
     }
 
+    /// Compare sequence limbs directly so an out-of-budget count cannot wrap a fixnum.
+    // local
+    fn tls_dir_count_ge(d: GrpcTlsDir, n: i64) -> bool {
+        let hi = (n >> 32);
+        (
+            (grpctlsdir_seq_hi(d) > hi) ||
+            ((grpctlsdir_seq_hi(d) == hi) && (grpctlsdir_seq_lo(d) >= (n & 4294967295)))
+        )
+    }
+
+    /// The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
+    // local
+    fn tls_dir_tx_full(d: GrpcTlsDir) -> bool {
+        tls_dir_count_ge(d, al_wrap((tls::acr_tls_record_limit(grpctlsdir_key(d).len(), None) - 1)))
+    }
+
     /// Advance after exactly one successfully authenticated or transmitted record.
     pub fn tls_dir_next(d: GrpcTlsDir) -> GrpcTlsDir {
         let lo = al_wrap((grpctlsdir_seq_lo(d) + 1));
@@ -117,7 +135,8 @@ pub mod acr_grpc_tls {
     /// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
     // !caps: !io
     pub fn tls_record_write(fd: i64, d: GrpcTlsDir, typ: i64, body: String, until: i64) -> bool {
-        if (!al_truthy(&(tls_dir_live(d)))) {
+        if ((!al_truthy(&(tls_dir_live(d)))) ||
+            al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(grpctlsdir_key(d).len(), None))))) {
             None
         } else {
             let key = grpctlsdir_key(d);
@@ -202,7 +221,12 @@ pub mod acr_grpc_tls {
     /// needed), returning its (type . content) and the unconsumed input, or nil.
     // !caps: !io
     pub fn tls_record_read(fd: i64, d: GrpcTlsDir, raw: String, until: i64) -> Option<((i64, String), String)> {
-        let buf = (if al_truthy(&(tls_dir_live(d))) { tls_fill(fd, raw, 5, until) } else { None });
+        let buf = if (al_truthy(&(tls_dir_live(d))) &&
+                (!(al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(grpctlsdir_key(d).len(), true))))))) {
+            tls_fill(fd, raw, 5, until)
+        } else {
+            None
+        };
         if (buf.is_none() || (!(al_at(buf, 0) == 23)) || (!(gc::rd_u16(buf, 1) == 771))) {
             None
         } else {
@@ -427,7 +451,8 @@ pub mod acr_grpc_tls {
         }
     }
 
-    /// Chunk a transport write into TLS records, sharing the same deadline throughout.
+    /// Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
+    /// KeyUpdate before a key reaches its record budget.
     // local
     // !caps: (!io !actors)
     fn tls_write_data(fd: i64, d: GrpcTlsDir, data: String, off: i64, until: i64) -> Option<GrpcTlsDir> {
@@ -435,7 +460,12 @@ pub mod acr_grpc_tls {
             d
         } else {
             let end = gc::imin(data.len(), al_wrap((off + 16384)));
-            let ready = tls_write_owed(fd, d, until);
+            let owed = tls_write_owed(fd, d, until);
+            let ready = if (owed.is_none() || (!al_truthy(&(tls_dir_tx_full(owed))))) {
+                owed
+            } else {
+                tls_write_update(fd, owed, None, until)
+            };
             if ((!ready.is_none()) &&
                 al_truthy(&(tls_record_write(fd, ready, 23, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), until)))) {
                 tls_write_data(fd, tls_dir_next(ready), data, end, until)
@@ -606,6 +636,9 @@ pub mod acr_grpc_tls {
                 tls_read_data(fd, d, raw, client, writer, tls_until(ms), make_grpctlspost(None, 0, 4), 32)
             };
             if (r.is_none() || ((al_at(r, 1)).len() == 0)) {
+                if r.is_none() {
+                    net::acr_tcp_close(fd);
+                }
                 grpc_send(reply, h2::h2trreadres(me, (if r.is_none() { None } else { "" })));
                 sym("input-ended")
             } else {
@@ -632,34 +665,87 @@ pub mod acr_grpc_tls {
         }
     }
 
-    /// Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-    /// structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+    /// Publish a transport only after both actors have started. Partial startup closes the owned socket and
+    /// terminates the unpublished writer, which cannot have received a write request yet.
+    // local
     // !caps: (!io !actors !try)
-    pub fn tls_split(conn: tls::Tlsconnection) -> (h2::H2transport, Pid<GrpcTlsCtl>) {
-        let __xar_m = conn;
-        if false {
-            let c = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
-            let s = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
-            let out = (if al_truthy(&(client)) { c } else { s });
-            let in_ = (if al_truthy(&(client)) { s } else { c });
-            let wp = spawn(
+    fn tls_start_split(fd: i64, out: GrpcTlsDir, in_: GrpcTlsDir, raw: String, client: bool) -> P {
+        let result = {
+            let w = xa_try(
                 (|| {
-                    tls_writer_loop(fd, out, None)
-                }),
-                None
+                    spawn(
+                        (|| {
+                            tls_writer_loop(fd, out, None)
+                        }),
+                        None
+                    )
+                })
             );
-            let w_cmd: Pid<h2::H2transportcmd> = wp;
-            let w_ctl: Pid<GrpcTlsCtl> = wp;
-            let r_cmd: Pid<h2::H2transportcmd> = spawn(
-                (|| {
-                    tls_reader_loop(fd, in_, "", "", client, w_ctl)
-                }),
+            if (!(vecp(w) && al_eq(al_at(w, 0), sym("ok")))) {
+                net::acr_tcp_close(fd);
                 None
-            );
-            cons(h2::h2actortransport(r_cmd, w_cmd), w_ctl)
-        } else {
-            None
-        }
+            } else {
+                let w_ctl: Pid<GrpcTlsCtl> = al_at(w, 1);
+                let w_cmd: Pid<h2::H2transportcmd> = al_at(w, 1);
+                let r = xa_try(
+                    (|| {
+                        spawn(
+                            (|| {
+                                tls_reader_loop(fd, in_, "", raw, client, w_ctl)
+                            }),
+                            None
+                        )
+                    })
+                );
+                if (!(vecp(r) && al_eq(al_at(r, 0), sym("ok")))) {
+                    net::acr_tcp_close(fd);
+                    sup::exit_actor(w_cmd, sym("kill"));
+                    None
+                } else {
+                    cons(h2::h2actortransport(al_at(r, 1), w_cmd), w_ctl)
+                }
+            }
+        };
+        debug_assert!(al_truthy(&(pair(h2::h2transport, pid(grpctlsctl)))));
+        result
+    }
+
+    /// Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
+    /// acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
+    /// connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+    /// two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+    // !caps: (!io !actors !try)
+    pub fn tls_split(conn: tls::Tlsconnection) -> P {
+        let result = {
+            let owned = tls::acr_tls_handoff(conn);
+            if owned.is_none() {
+                None
+            } else {
+                let __xar_m = owned;
+                if false {
+                    let c = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
+                    let s = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
+                    let raw = tls::acr_tls_read_ahead(owned);
+                    let out = (if al_truthy(&(client)) { c } else { s });
+                    let in_ = (if al_truthy(&(client)) { s } else { c });
+                    let ready = if al_truthy(&(tls::acr_tls_update_owed(owned))) {
+                        tls_write_update(fd, out, None, tls_until(1500))
+                    } else {
+                        out
+                    };
+                    if ready.is_none() {
+                        net::acr_tcp_close(fd);
+                        None
+                    } else {
+                        tls_start_split(fd, ready, in_, raw, client)
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        debug_assert!(al_truthy(&(pair(h2::h2transport, pid(grpctlsctl)))));
+        result
     }
 
 }

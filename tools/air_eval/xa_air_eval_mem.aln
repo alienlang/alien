@@ -1825,6 +1825,9 @@
     (("rt_b_strbuf_push_f64" "rt_fbip_strbuf_push_f64") (cons 2 strbuf-push-f64!))
     (("rt_b_strbuf_push_f32" "rt_fbip_strbuf_push_f32") (cons 2 strbuf-push-f32!))
     (("rt_b_strbuf_clear" "rt_fbip_strbuf_clear") (cons 1 strbuf-clear!))
+    ;; The IEEE-754 bit casts (exact unsigned 64-bit pattern and its inverse).
+    ("rt_b_f64_to_bits" (cons 1 f64->bits))
+    ("rt_b_bits_to_f64" (cons 1 bits->f64))
     (else nil)))
 
 ;; Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
@@ -1880,18 +1883,20 @@
                           (and (stringp msg) (fx>= (len msg) 24) (equal (sub msg 0 24) "Vector size out of range"))) "bounds")
                      ((equal msg "Expected pair") "pair")
                      (t "type")))
-             ;; Keep the native error payload for builders, including the newline seen by xa-try.
-             (strbuf-op (or (string-eq-at rname 0 "rt_b_strbuf_")
+             ;; Keep the native error payload for builders and the bit casts, including the newline seen by xa-try.
+             (bits-op (or (equal rname "rt_b_f64_to_bits") (equal rname "rt_b_bits_to_f64")))
+             (strbuf-op (or bits-op
+                            (string-eq-at rname 0 "rt_b_strbuf_")
                             (string-eq-at rname 0 "rt_fbip_strbuf_")))
-             ;; A virtual value reaches the host as a wrapper: name the builder (or a float append's value) with its
-             ;; native type instead of the wrapper's.
+             ;; A virtual value reaches the host as a wrapper: name the builder (or a float append's or bit cast's
+             ;; value) with its native type instead of the wrapper's.
              (prefix (cond ((not (and strbuf-op (stringp msg))) nil)
                            ((string-eq-at msg 0 "strbuf: expected builder, got ") "strbuf: expected builder, got ")
-                           ((and (string-eq-at msg 0 "expected an f64 value, got ") (pairp (cdr args)))
+                           ((and (string-eq-at msg 0 "expected an f64 value, got ") (or bits-op (pairp (cdr args))))
                             "expected an f64 value, got ")
                            (else nil)))
              (virtual-type (cond ((null prefix) nil)
-                                 ((string-eq-at prefix 0 "strbuf") (xaire-virtual-type-name (car args) mem))
+                                 ((or bits-op (string-eq-at prefix 0 "strbuf")) (xaire-virtual-type-name (car args) mem))
                                  (else (xaire-virtual-type-name (cadr args) mem)))))
         (values nil (list 'trap kind
                       (cond (virtual-type (cat prefix virtual-type "\n"))

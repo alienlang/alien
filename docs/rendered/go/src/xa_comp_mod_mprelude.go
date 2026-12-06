@@ -131,7 +131,6 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 func xaXaoAddModExps(mname any, syms any, acc any) any {
@@ -763,7 +762,20 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 			hasauth := nth(2, pmInfo)
 			authcounts := func() any { if alTruthy(hasauth) { return nth(3, pmInfo) }; return nil }()
 			preMset := func() any { if alTruthy(allowPre) { return xaXaoBeforeSepMacs(forms, nil) }; return nil }()
-			crMacs := xaUmacCompileReady(ready, 0, nil, nil, nil, nil, privmap, hasauth, authcounts, preMset, nil)
+			crMacs := xaUmacCompileReady(
+				ready,
+				0,
+				nil,
+				nil,
+				nil,
+				nil,
+				privmap,
+				hasauth,
+				authcounts,
+				preMset,
+				nil,
+				xaUmacMresTable(forms, ready, preMset),
+			)
 			macFns := alHead(crMacs)
 			forms2 := func() any { if alTruthy(hasauth) { return xaModUpdatePrivmeta(forms, alTail(crMacs), nil) }; return forms }()
 			walker := xaStdParseLisp(xaUmacWalkerSrc())
@@ -2943,7 +2955,8 @@ func xaAirLowerSrcLText(src any) any {
 }
 
 // Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
-// jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+// jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+// so `alien-ir-verify` derives exact table span from the slot manifest length.
 func xaDumpAirMirExtractJtbls(cur any, stopTail any, tgts any, tseen any, acc any) any {
 	if ((cur == nil) || alEq(cur, stopTail)) {
 		return acc
@@ -2952,11 +2965,7 @@ func xaDumpAirMirExtractJtbls(cur any, stopTail any, tgts any, tseen any, acc an
 		op := func() any { if (pairp(it) && numberp(alHead(it))) { return alHead(it) }; return -1 }()
 		if ((op == 47) && pairp(alTail(it)) && stringp(nth(1, it))) {
 			tgt := nth(1, it)
-			if alHas(tseen, tgt) {
-				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, tgts, tseen, acc)
-			} else {
-				return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, alCons(tgt, tgts), alPut(tseen, tgt, true), acc)
-			}
+			return xaDumpAirMirExtractJtbls(alTail(cur), stopTail, alCons(tgt, tgts), tseen, acc)
 		} else if ((op == 0) &&
 			pairp(alTail(it)) &&
 			stringp(nth(1, it)) &&

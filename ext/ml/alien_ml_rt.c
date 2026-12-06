@@ -37,6 +37,7 @@
 #include "rt_cuda_lora.h"
 #include "rt_cuda_sampling.h"
 #include "rt_cuda_quant_w4_turbo.h"
+#include "rt_path_guard.h"
 #include "rt_shm.h"
 /* CR1-W4 begin */
 #include "rt_ann_ops.h"
@@ -862,6 +863,29 @@ static bool rt_create_session_dir(RtState *st, char *errbuf, size_t errsz) {
 static void rt_plans_free_all(RtState *st);
 
 static void pq_cleanup(void);
+static void rt_safetensors_teardown(RtState *st);
+static void rt_llama3_close(RtState *st);
+
+/* PathGuard's session file registry is process-wide, not safe for a reusable FFI host. */
+static bool rt_serving_daemon_paths(void) {
+#ifdef ALIEN_ML_RT_LIBRARY
+    return false;
+#else
+    return true;
+#endif
+}
+
+/* Retire serving modules only after CUDA shutdown has drained and destroyed graphs. */
+static void rt_serving_teardown(void *opaque) {
+    RtState *st = opaque;
+    st->cu.sampling_teardown = st->cu.serve_prior_teardown;
+    st->cu.serve_prior_teardown = NULL;
+    if (rt_serving_daemon_paths()) rt_safetensors_teardown(st);
+    if (st->cu.sv_mod) st->cu.cuModuleUnload(st->cu.sv_mod);
+    if (st->cu.l3_mod) st->cu.cuModuleUnload(st->cu.l3_mod);
+    st->cu.sv_mod = st->cu.l3_mod = NULL;
+    if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
+}
 
 /* Chain the existing late PTX teardown hook, after the graph and stream drain. */
 static void rt_cuda_kvq_lora_teardown(void *opaque) {
@@ -881,6 +905,9 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     /* Drain (or abort) async collectives before any slot is freed: a pool-full free would
      * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
     rt_cuda_streams_sync_comm(st);
+    if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
+    rt_llama3_close(st);
+    if (!st->cu.loaded && rt_serving_daemon_paths()) rt_safetensors_teardown(st);
     ht_shutdown(st);
     rt_plans_free_all(st);
     rt_wpack_release_state(st);
@@ -907,12 +934,17 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_kernels_cleanup(st);
     rt_bulk_cleanup(st);
     if (!st->cu.loaded) {
-        /* An abandoned FFI context still owns host KV metadata, but no live driver calls. */
+        /* An abandoned FFI context still owns host metadata, but no live driver calls. */
+        if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
         rt_cuda_kv_quant_teardown(st);
         rt_cuda_lora_teardown(st);
     } else if (st->cu.kv_quant || st->cu.lora_mod[0] || st->cu.lora_scratch_done) {
         st->cu.kvq_lora_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_cuda_kvq_lora_teardown;
+    }
+    if (st->cu.loaded && (rt_serving_daemon_paths() || st->cu.l3_mod || st->cu.sv_mod)) {
+        st->cu.serve_prior_teardown = st->cu.sampling_teardown;
+        st->cu.sampling_teardown = rt_serving_teardown;
     }
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
@@ -1079,6 +1111,11 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
     buf[n++] = '\n';
     (void)send_all(fd, buf, n);
 }
+
+#include "rt_safetensors.h"
+#include "rt_cuda_llama3.h"
+#include "rt_cuda_llama3_tp4.h"
+#include "rt_cuda_serve_ext.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
     int n = 0;
@@ -3384,6 +3421,10 @@ static bool rt_tok_is_mmap_handle(RtState *st, const char *tok) {
 
 static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, int ntoks) {
     if (st->active_mmap_handles <= 0) return false;
+    if ((strcmp(verb, "SAFETENSORS_LOAD_INTO") == 0 && ntoks == 7) ||
+        (strcmp(verb, "SAFETENSORS_SAVE_ADD") == 0 && ntoks == 6)) {
+        return rt_tok_is_mmap_handle(st, toks[5]);
+    }
     if (strcmp(verb, "ANN_TRAIN") == 0 && ntoks == 6) {
         return rt_tok_is_mmap_handle(st, toks[4]);
     }
@@ -3775,7 +3816,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
 
     if (strcmp(verb, "INFO") == 0) {
-        char payload[PATH_MAX * 2 + 1024];
+        char payload[PATH_MAX * 2 + 1536];
+        const RtLlama3Model *model = st->llama3_model;
         size_t vram_free = 0, vram_total = 0;
         if (st->is_cuda && st->cu.cuMemGetInfo_v2 && !st->cu.is_capturing) {
             (void)st->cu.cuMemGetInfo_v2(&vram_free, &vram_total);
@@ -3792,6 +3834,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
                  "cublas_calls=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
+                 "llama3_mode=%s llama3_mode_reason=%s llama3_gemm=%s llama3_load_ms=%.1f llama3_rope_scaling=%s "
                  /* CR1-W3 begin */
                  "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
                  /* CR1-W3 end */
@@ -3815,6 +3858,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
+                 rt_llama3_mode_name(st), model ? model->mode_reason : "none", model ? model->gemm_name : "none",
+                 model ? model->load_ms : 0.0, model ? model->rope_desc : "none",
                  /* CR1-W3 begin */
                  st->host_allocs, st->arena_slot_reuses, st->arena_total_bytes,
                  /* CR1-W3 end */
@@ -4691,6 +4736,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         char errcode[64] = {0}, errbuf[256] = {0};
+        if (st->llama3_model && st->llama3_model->pg_id == pg_id) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "close the Llama-3 model before destroying its group");
+            return true;
+        }
         if (!dist_reject_capture(st, errcode, errbuf, sizeof(errbuf))) rt_cuda_streams_sync_comm(st);
         if (!rt_dist_destroy(st, pg_id, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
@@ -4977,6 +5026,21 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
     }
     /* CR1-W4 end */
+    bool path_verb = strncmp(verb, "SAFETENSORS_", 12) == 0 || strncmp(verb, "LLAMA3_", 7) == 0;
+    if (path_verb || strncmp(verb, "L3_", 3) == 0 || strncmp(verb, "SV_", 3) == 0) {
+        if (path_verb && !rt_serving_daemon_paths()) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "safetensors and native Llama-3 engine require the daemon");
+            return true;
+        }
+        char payload[RT_ST_PAYLOAD] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+        int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
+        if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, payload, sizeof(payload), errcode, errbuf, sizeof(errbuf));
+        if (dr > 0) send_ok(fd, req_id, payload[0] ? payload : NULL);
+        else send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_PARSE", dr ? errbuf : "unknown verb");
+        return true;
+    }
     {
         char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         /* S18: W4 turbo stages its capture-time state before CGRAPH_BEGIN starts capturing. */
@@ -5001,6 +5065,16 @@ static bool handle_line(RtState *st, int fd, char *line) {
             if (dr < 0) rt_cgraph_mark_failed(st);
         }
         if (dr == 0) dr = rt_cuda_quant_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, sizeof(errbuf));
+        if (dr == 0 && rt_smp_replay_wrong_stream(st, verb, toks, ntoks)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, sizeof(errbuf), "sampling graph must replay on its capture stream");
+            dr = -1;
+        }
+        if (dr == 0 && rt_smp_stream_has_graph(st, verb, toks, ntoks)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, sizeof(errbuf), "free the sampling graph before destroying its capture stream");
+            dr = -1;
+        }
         if (dr == 0) dr = rt_cuda_ext_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
                                                    errcode, errbuf, sizeof(errbuf));
         if (dr == 0) dr = rt_cuda_streams_try_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),

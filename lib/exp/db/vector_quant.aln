@@ -1,15 +1,15 @@
 ;;; lib/exp/db/vector_quant.aln -- Pure compressed vector indexes: BQ1 (1-bit binary codes) and PQ8 (product codes)
 ;;; 100% pure (--caps none --strict-types). Bq1Index keeps one bit per dimension (the sign of the centered value, 32x
-;;; smaller than f32), scans every code with the u8-vec-hamming-rows XOR + popcount builtin into an oversampled beam and
-;;; reranks the survivors with exact f32 distances. Pq8Index splits vectors into m subspaces with 256 k-means centroids
+;;; smaller than f32), scans codes with the u8-vec-hamming-rows XOR + popcount builtin into an oversampled beam and
+;;; reranks survivors with exact f32 distances. Pq8Index splits vectors into m subspaces with 256 k-means centroids
 ;;; each (one byte per subspace, 8x-16x smaller at m = dim/2..dim/4), scores codes with the u8-vec-adc-rows lookup-table
 ;;; builtin (asymmetric distance computation) and optionally reranks with exact distances. Both serialize to a
-;;; CRC32C-sealed binary form that decodes fail-closed.
+;;; CRC32C-sealed binary form (AVQ1) that decodes fail-closed.
 
 (module exp.db.vector_quant
   (export
     Bq1Index make-bq1index bq1index-p bq1index-dim bq1index-n bq1index-nb bq1index-codes
-    bq1-build bq1-search bq1-search-batch bq1-count bq1-code-bytes bq1-encode bq1-decode
+    bq1-build bq1-search bq1-search-batch bq1-search-raw-batch bq1-count bq1-code-bytes bq1-encode bq1-decode
     Pq8Index make-pq8index pq8index-p pq8index-dim pq8index-n pq8index-m pq8index-codes
     pq8-build pq8-search pq8-search-batch pq8-count pq8-code-bytes pq8-encode pq8-decode)
 
@@ -18,7 +18,7 @@
   (import exp.db.vector :as vec)
 
   ;; ---------------------------------------------------------------------------
-  ;; 0. Shared helpers: metric weights, augmented slabs, scratch beams
+  ;; 0. Shared helpers: metric weights, augmented slabs, L1-sized scratch beams
   ;; ---------------------------------------------------------------------------
 
   ;; Larger of two i64 values.
@@ -26,6 +26,12 @@
 
   ;; Smaller of two i64 values.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Rows scored per native kernel call (2048 f64 lanes = 16 KiB, fits in L1d cache).
+  (def- block-rows () -> i64 2048)
+
+  ;; Start lane of the coarse candidate beam in the scratch f64-vec (after 2048 score lanes).
+  (def- beam-off () -> i64 2056)
 
   ;; Metric code of the branch-free kernels: 0 = L2, 1 = cosine, 2 = inner product.
   (def- metric-code ((m vec/VecDist)) -> i64
@@ -62,7 +68,8 @@
 
   ;; Augmented slab row of prepared vector v: dim lanes, ns*||v||^2, zero padding (raw bytes).
   (def- row-bytes ((mc i64) (v f32-vec) (dim i64) (rw i64)) -> str
-    (bytes-concat (list (bytes-from-tvec v 0 dim) (bytes-from-tvec (f32-vec-make 1 (f64* (metric-ns mc) (f32-vec-dot v v))) 0 1)
+    (bytes-concat (list (bytes-from-tvec v 0 dim)
+                        (bytes-from-tvec (f32-vec-make 1 (f64* (metric-ns mc) (f32-vec-dot v v))) 0 1)
                         (pad-bytes (fx- rw (fx+ dim 1))))))
 
   ;; Row byte strings of prepared vectors i..0, prepended in order.
@@ -73,11 +80,21 @@
   (def- slab-of ((mc i64) (vs (vec f32-vec)) (dim i64) (rw i64)) -> f32-vec
     (bytes-to-f32-vec (bytes-concat (rows-bytes mc vs dim rw (fx- (len vs) 1) nil)) 0 (fx* (len vs) rw)))
 
-  ;; Query form of prepared q: -ds*q, then ns, then zeros, so its dot with an augmented row is distance minus qc.
-  (def- qform ((mc i64) (q f32-vec) (dim i64) (rw i64)) -> f32-vec
-    (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec (f32-vec-scale q (f64- 0.0 (metric-ds mc))) 0 dim)
-                                      (bytes-from-tvec (f32-vec-make 1 (metric-ns mc)) 0 1) (pad-bytes (fx- rw (fx+ dim 1)))))
-      0 rw))
+  ;; Fill reusable augmented query form dst in-place for slice v[voff..voff+dsub): -ds*v, then ns, then zeros.
+  (def- qform-into ((v f32-vec) (voff i64) (vlen i64) (dsub i64) (ns f64) (mds f64) (i i64) (rw i64) (dst !f32-vec))
+      -> !f32-vec
+    (cond
+      ((fx>= i rw) dst)
+      ((fx< i dsub)
+       (let* ((x (fx+ voff i))
+              (val (if (fx< x vlen) (f64* mds (f32-vec-ref v x)) 0.0)))
+         (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i val))))
+      ((fx= i dsub) (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i ns)))
+      (t (qform-into v voff vlen dsub ns mds (fx+ i 1) rw (f32-vec-set dst i 0.0)))))
+
+  ;; Fill reusable augmented query form dst for full vector q under metric mc.
+  (def- qform-vec ((mc i64) (q f32-vec) (dim i64) (rw i64) (dst !f32-vec)) -> !f32-vec
+    (qform-into q 0 (f32-vec-len q) dim (metric-ns mc) (f64- 0.0 (metric-ds mc)) 0 rw dst))
 
   ;; Prepare every vector of a batch for metric mc.
   (def- prep-all ((mc i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
@@ -91,35 +108,29 @@
   (def- u8-of ((s str)) -> u8-vec
     (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
 
-  ;; Coarse code scan of one query: kind 1 scores code rows (w bytes) by Hamming distance to the binary query code q,
-  ;; kind 2 by the ADC lookup table lut over m = w subspaces.
-  (struct Scan (kind i64) (q u8-vec) (codes u8-vec) (w i64) (lut f64-vec))
-
-  ;; Merge the coarse scores of rows start..n-1 (512 rows at a time, written to lanes 0..cnt-1) into the beam at lane b
-  ;; with row payloads.
-  (def- scan-merge ((s !f64-vec) (sc Scan) (start i64) (n i64) (b i64)) -> !f64-vec
+  ;; Hamming scan of code rows start..n-1 (2048 rows at a time, zero allocations) merged into beam at lane b.
+  (def- scan-ham ((s !f64-vec) (qc u8-vec) (codes u8-vec) (nb i64) (start i64) (n i64) (b i64)
+                  (ei i32-vec) (eu u8-vec)) -> !f64-vec
     (if (fx>= start n) s
-      (let* ((cnt (imin 512 (fx- n start)))
-             ((s1 !f64-vec) (if (fx= (scan-kind sc) 1) (u8-vec-hamming-rows (scan-q sc) (scan-codes sc) (scan-w sc) start cnt s)
-                              (u8-vec-adc-rows (scan-codes sc) (scan-w sc) (scan-lut sc) start cnt s))))
-        (scan-merge (f64-beam-merge s1 0 (i32-vec-make 0 0) start cnt b (u8-vec-make 0 0)) sc (fx+ start cnt) n b))))
+      (let* ((cnt (imin (block-rows) (fx- n start)))
+             ((s1 !f64-vec) (u8-vec-hamming-rows qc codes nb start cnt s)))
+        (scan-ham (f64-beam-merge s1 0 ei start cnt b eu) qc codes nb (fx+ start cnt) n b ei eu))))
 
-  ;; Exact rerank of candidate rows cand[off..n-1] (512 at a time) against query form q over slab fl into the beam at b.
-  (def- rerank ((s !f64-vec) (q f32-vec) (fl f32-vec) (rw i64) (cand i32-vec) (off i64) (n i64) (b i64)) -> !f64-vec
+  ;; ADC lookup-table scan of code rows start..n-1 (2048 rows at a time, zero allocations) merged into beam at lane b.
+  (def- scan-adc ((s !f64-vec) (codes u8-vec) (m i64) (lut f64-vec) (start i64) (n i64) (b i64)
+                  (ei i32-vec) (eu u8-vec)) -> !f64-vec
+    (if (fx>= start n) s
+      (let* ((cnt (imin (block-rows) (fx- n start)))
+             ((s1 !f64-vec) (u8-vec-adc-rows codes m lut start cnt s)))
+        (scan-adc (f64-beam-merge s1 0 ei start cnt b eu) codes m lut (fx+ start cnt) n b ei eu))))
+
+  ;; Exact rerank of candidate rows cand[off..n-1] (2048 at a time, zero allocations) against query form q into beam b.
+  (def- rerank ((s !f64-vec) (q f32-vec) (fl f32-vec) (rw i64) (cand i32-vec) (off i64) (n i64) (b i64)
+                (eu u8-vec)) -> !f64-vec
     (if (fx>= off n) s
-      (let* ((cnt (imin 512 (fx- n off)))
+      (let* ((cnt (imin (block-rows) (fx- n off)))
              ((s1 !f64-vec) (f32-vec-dot-batch q fl rw rw cand off cnt s)))
-        (rerank (f64-beam-merge s1 0 cand off cnt b (u8-vec-make 0 0)) q fl rw cand (fx+ off cnt) n b))))
-
-  ;; Collect the row payloads of the sorted coarse beam (lane 520, entries j..r-1, up to the first sentinel) into cand,
-  ;; then rerank them exactly into the beam at bb and report its k best.
-  (def- collect ((s !f64-vec) (j i64) (r i64) (cand !i32-vec) (q f32-vec) (fl f32-vec) (rw i64) (bb i64) (k i64)
-                 (ids i64-vec) (mc i64) (qc f64)) -> (list (pair i64 f64))
-    (let* ((o (fx+ 524 (fx* 2 j))))
-      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
-        (beam-pairs (f64-beam-sort (rerank s q fl rw cand 0 j bb) bb k) bb ids mc qc 0 k nil)
-        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (collect s (fx+ j 1) r (i32-vec-set cand j p) q fl rw bb k ids mc qc)))))
+        (rerank (f64-beam-merge s1 0 cand off cnt b eu) q fl rw cand (fx+ off cnt) n b eu))))
 
   ;; Sorted results j..k-1 of the beam at lane b as ascending (external id . distance) pairs (distance = key + qc).
   (def- beam-pairs ((s f64-vec) (b i64) (ids i64-vec) (mc i64) (qc f64) (j i64) (k i64) (acc (list (pair i64 f64))))
@@ -129,22 +140,6 @@
         (beam-pairs s b ids mc qc (fx+ j 1) k
           (cons (cons (i64-vec-ref ids (f64->int (f64-vec-ref s (fx+ o 1)))) (report mc (f64+ (f64-vec-ref s o) qc))) acc)))))
 
-  ;; Copy the first k (id . dist) results into row qi of the row-major id matrix r (-1 padded).
-  (def- emit-row ((r !i64-vec) (qi i64) (k i64) (j i64) (xs (list (pair i64 f64)))) -> !i64-vec
-    (if (or (fx>= j k) (null xs)) r
-      (emit-row (i64-vec-set r (fx+ (fx* qi k) j) (car (car xs))) qi k (fx+ j 1) (cdr xs))))
-
-  ;; Coarse-then-exact top-k: the coarse beam keeps r candidates, reranked exactly when fl is non-empty, else the
-  ;; coarse keys (minus qadd) are the reported distances.
-  (def- two-stage ((scan Scan) (n i64) (r i64) (k i64) (q f32-vec) (fl f32-vec) (rw i64)
-                   (ids i64-vec) (mc i64) (qc f64) (cqc f64)) -> (list (pair i64 f64))
-    (let* ((bb (fx+ 524 (fx* 2 r)))
-           ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset (f64-zeros (fx+ bb (fx+ 4 (fx* 2 k)))) 520 r 0) bb k 0))
-           ((s1 !f64-vec) (f64-beam-sort (scan-merge s0 scan 0 n 520) 520 r)))
-      (if (fx= (f32-vec-len fl) 0)
-        (beam-pairs s1 520 ids mc cqc 0 k nil)
-        (collect s1 0 r (i32-vec-make (imax r 1) 0) q fl rw bb k ids mc qc))))
-
   ;; Ids 0..n-1 when ids is empty, else ids.
   (def- ids-or-range ((ids i64-vec) (n i64)) -> i64-vec
     (if (fx= (i64-vec-len ids) n) ids (i64-range n 0 (i64-vec-make n 0))))
@@ -152,10 +147,6 @@
   ;; Lanes i..n-1 of d set to their index.
   (def- i64-range ((n i64) (i i64) (d !i64-vec)) -> i64-vec
     (if (fx>= i n) d (i64-range n (fx+ i 1) (i64-vec-set d i i))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 1. BQ1: one bit per dimension, Hamming scan, exact rerank
-  ;; ---------------------------------------------------------------------------
 
   ;; ---------------------------------------------------------------------------
   ;; 1. k-means codebooks (shared by the BQ1 coarse lists and the PQ8 subspaces)
@@ -182,22 +173,27 @@
     (if (fx< j 0) (bytes-to-f32-vec (bytes-concat acc) 0 (fx* (fx* (km-m km) (km-kc km)) (km-srw km)))
       (init-cents tr km (fx- j 1) (cons (bytes-concat (init-rows tr j km (fx- (km-kc km) 1) nil)) acc))))
 
-  ;; Nearest centroid of subvector u of subspace j into lane 525 of scratch s (L2 over the augmented rows).
-  (def- nearest ((s !f64-vec) (cents f32-vec) (u f32-vec) (j i64) (km Km)) -> !f64-vec
-    (let* ((kc (km-kc km))
-           (srw (km-srw km))
-           ((s1 !f64-vec) (f32-vec-dot-rows (qform 0 u (km-dsub km) srw) cents srw srw (fx* j kc) kc s)))
-      (f64-beam-merge (f64-beam-reset s1 520 1 0) 0 (i32-vec-make 0 0) 0 kc 520 (u8-vec-make 0 0))))
-
-  ;; Encode vectors i.. of vs (subspace j.. of vector i next) into code row i at byte i*m (s is the scratch).
-  (def- km-codes ((s !f64-vec) (cents f32-vec) (vs (vec f32-vec)) (km Km) (i i64) (j i64) (out !u8-vec)) -> u8-vec
+  ;; Encode vectors i.. of vs (subspace j.. of vector i next) into code row i at byte i*m (zero scratch allocs).
+  (def- km-codes-loop ((s !f64-vec) (cents f32-vec) (vs (vec f32-vec)) (km Km) (i i64) (j i64)
+                       (ei i32-vec) (eu u8-vec) (out !u8-vec)) -> u8-vec
     (cond
       ((fx>= i (len vs)) out)
-      ((fx>= j (km-m km)) (km-codes s cents vs km (fx+ i 1) 0 out))
+      ((fx>= j (km-m km)) (km-codes-loop s cents vs km (fx+ i 1) 0 ei eu out))
       (t
-       (let* (((s1 !f64-vec) (nearest s cents (subvec (vec-ref vs i) j (km-dsub km)) j km))
-              (code (f64->int (f64-vec-ref s1 525))))
-         (km-codes s1 cents vs km i (fx+ j 1) (u8-vec-set out (fx+ (fx* i (km-m km)) j) code))))))
+       (let* ((kc (km-kc km))
+              (srw (km-srw km))
+              (ds (km-dsub km))
+              (v (vec-ref vs i))
+              (qf (qform-into v (fx* j ds) (f32-vec-len v) ds 1.0 -2.0 0 srw (f32-vec-make srw 0.0)))
+              ((s1 !f64-vec) (f32-vec-dot-rows qf cents srw srw (fx* j kc) kc s))
+              ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 520 1 0) 0 ei 0 kc 520 eu))
+              (code (f64->int (f64-vec-ref s2 525))))
+         (km-codes-loop s2 cents vs km i (fx+ j 1) ei eu (u8-vec-set out (fx+ (fx* i (km-m km)) j) code))))))
+
+  ;; Encode all vectors of vs against codebook cents into an n*m u8-vec.
+  (def- km-codes ((cents f32-vec) (vs (vec f32-vec)) (km Km)) -> u8-vec
+    (km-codes-loop (f64-zeros 532) cents vs km 0 0
+      (i32-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make (fx* (len vs) (km-m km)) 0)))
 
   ;; Add subvector j of v into the f64 sums of centroid slot (lanes slot*dsub ..).
   (def- acc-sub ((sums !f64-vec) (v f32-vec) (j i64) (slot i64) (dsub i64) (d i64)) -> !f64-vec
@@ -208,14 +204,15 @@
           v j slot dsub (fx+ d 1)))))
 
   ;; Accumulate member sums and counts of every subspace of training vectors i.. from their codes.
-  (def- acc-all ((sums !f64-vec) (cnt !i64-vec) (tr (vec f32-vec)) (codes u8-vec) (km Km) (i i64) (j i64)) -> (pair f64-vec i64-vec)
+  (def- acc-all ((sums !f64-vec) (cnt !i64-vec) (tr (vec f32-vec)) (codes u8-vec) (km Km) (i i64) (j i64))
+      -> (pair f64-vec i64-vec)
     (cond
       ((fx>= i (len tr)) (cons sums cnt))
       ((fx>= j (km-m km)) (acc-all sums cnt tr codes km (fx+ i 1) 0))
       (t
        (let* ((slot (fx+ (fx* j (km-kc km)) (u8-vec-ref codes (fx+ (fx* i (km-m km)) j)))))
-         (acc-all (acc-sub sums (vec-ref tr i) j slot (km-dsub km) 0) (i64-vec-set cnt slot (fx+ (i64-vec-ref cnt slot) 1)) tr codes
-           km i (fx+ j 1))))))
+         (acc-all (acc-sub sums (vec-ref tr i) j slot (km-dsub km) 0) (i64-vec-set cnt slot (fx+ (i64-vec-ref cnt slot) 1))
+           tr codes km i (fx+ j 1))))))
 
   ;; New centroid rows slot..0 (empty clusters keep their old centroid).
   (def- mean-rows ((old f32-vec) (sums f64-vec) (cnt i64-vec) (km Km) (slot i64) (acc (list str))) -> (list str)
@@ -234,7 +231,7 @@
   (def- km-lloyd ((cents f32-vec) (tr (vec f32-vec)) (km Km) (iters i64)) -> f32-vec
     (if (fx<= iters 0) cents
       (let* ((nslot (fx* (km-m km) (km-kc km)))
-             (codes (km-codes (f64-zeros 532) cents tr km 0 0 (u8-vec-make (fx* (len tr) (km-m km)) 0)))
+             (codes (km-codes cents tr km))
              (sc (acc-all (f64-zeros (fx* nslot (km-dsub km))) (i64-vec-make nslot 0) tr codes km 0 0))
              (rows (mean-rows cents (car sc) (cdr sc) km (fx- nslot 1) nil)))
         (km-lloyd (bytes-to-f32-vec (bytes-concat rows) 0 (fx* nslot (km-srw km))) tr km (fx- iters 1)))))
@@ -274,19 +271,19 @@
   (def- sum-vecs ((vs (vec f32-vec)) (i i64) (acc f32-vec)) -> f32-vec
     (if (fx>= i (len vs)) acc (sum-vecs vs (fx+ i 1) (f32-vec-add acc (vec-ref vs i)))))
 
-  ;; Byte j of the binary code of v: bit b set when v[8j+b] > c[8j+b] (lanes past dim are 0).
-  (def- code-byte ((v f32-vec) (c f32-vec) (dim i64) (j i64) (b i64) (acc i64)) -> i64
+  ;; Byte j of the binary code of v against centroid at coff in cents: bit b set when v[8j+b] > cents[coff+8j+b].
+  (def- code-byte-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (j i64) (b i64) (acc i64)) -> i64
     (let* ((d (fx+ (fx* 8 j) b)))
       (if (or (fx>= b 8) (fx>= d dim)) acc
-        (code-byte v c dim j (fx+ b 1) (if (f64> (f32-vec-ref v d) (f32-vec-ref c d)) (fxor acc (fxshl 1 b)) acc)))))
+        (code-byte-at v cents coff dim j (fx+ b 1)
+          (if (f64> (f32-vec-ref v d) (f32-vec-ref cents (fx+ coff d))) (fxor acc (fxshl 1 b)) acc)))))
 
-  ;; Write the nb code bytes of v at byte offset off of out.
-  (def- code-into ((v f32-vec) (c f32-vec) (dim i64) (nb i64) (j i64) (off i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= j nb) out (code-into v c dim nb (fx+ j 1) off (u8-vec-set out (fx+ off j) (code-byte v c dim j 0 0)))))
-
-  ;; Vector lanes of centroid c of a coarse slab.
-  (def- cent-vec ((cents f32-vec) (c i64) (dim i64) (rw i64)) -> f32-vec
-    (bytes-to-f32-vec (bytes-from-tvec cents (fx* c rw) dim) 0 dim))
+  ;; Write the nb code bytes of v against centroid at coff in cents into out at byte offset off.
+  (def- code-into-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (nb i64) (j i64) (off i64) (out !u8-vec))
+      -> !u8-vec
+    (if (fx>= j nb) out
+      (code-into-at v cents coff dim nb (fx+ j 1) off
+        (u8-vec-set out (fx+ off j) (code-byte-at v cents coff dim j 0 0)))))
 
   ;; List sizes of the coarse assignments i.. (one byte per vector).
   (def- count-lists ((asg u8-vec) (i i64) (cnt !i64-vec)) -> i64-vec
@@ -309,11 +306,13 @@
   (def- copy-i64 ((src i64-vec) (i i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i (i64-vec-len src)) dst (copy-i64 src (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src i)))))
 
-  ;; Codes of positions p.. (the vector at p is vs[perm[p]], coded against its list's centroid in cvs).
-  (def- bq-codes ((vs (vec f32-vec)) (perm i64-vec) (asg u8-vec) (cvs (vec f32-vec)) (dim i64) (nb i64) (p i64) (out !u8-vec)) -> u8-vec
+  ;; Codes of positions p.. (the vector at p is vs[perm[p]], coded directly against its list centroid in cents).
+  (def- bq-codes ((vs (vec f32-vec)) (perm i64-vec) (asg u8-vec) (cents f32-vec) (rw i64) (dim i64) (nb i64) (p i64)
+                  (out !u8-vec)) -> u8-vec
     (if (fx>= p (i64-vec-len perm)) out
-      (let* ((i (i64-vec-ref perm p)))
-        (bq-codes vs perm asg cvs dim nb (fx+ p 1) (code-into (vec-ref vs i) (vec-ref cvs (u8-vec-ref asg i)) dim nb 0 (fx* p nb) out)))))
+      (let* ((i (i64-vec-ref perm p))
+             (coff (fx* (u8-vec-ref asg i) rw)))
+        (bq-codes vs perm asg cents rw dim nb (fx+ p 1) (code-into-at (vec-ref vs i) cents coff dim nb 0 (fx* p nb) out)))))
 
   ;; Elements perm[p].. of xs (vectors) in position order.
   (def- permute ((vs (vec f32-vec)) (perm i64-vec) (p i64) (acc (list f32-vec))) -> (vec f32-vec)
@@ -322,10 +321,6 @@
   ;; External ids in position order.
   (def- permute-ids ((ids i64-vec) (perm i64-vec) (p i64) (out !i64-vec)) -> i64-vec
     (if (fx>= p (i64-vec-len perm)) out (permute-ids ids perm (fx+ p 1) (i64-vec-set out p (i64-vec-ref ids (i64-vec-ref perm p))))))
-
-  ;; Coarse centroid vectors 0..nl-1.
-  (def- cent-vecs ((cents f32-vec) (nl i64) (dim i64) (rw i64) (c i64) (acc (list f32-vec))) -> (vec f32-vec)
-    (if (fx< c 0) (apply vec acc) (cent-vecs cents nl dim rw (fx- c 1) (cons (cent-vec cents c dim rw) acc))))
 
   ;; Build a BQ1 index over data (external ids[i], or i when ids is empty): nlist (1..256) coarse lists, nprobe lists
   ;; scanned per query and oversample (>= 1) Hamming candidates per result reranked exactly.
@@ -339,12 +334,12 @@
            (nl (imax 1 (imin 256 (imin nlist (imax 1 n)))))
            (km (make-km 1 dim rw nl))
            (cents (if (fx= nl 1) (bytes-to-f32-vec (row-bytes 0 (mean-vec vs dim) dim rw) 0 rw) (km-train vs km 8)))
-           (asg (if (fx= nl 1) (u8-vec-make n 0) (km-codes (f64-zeros 532) cents vs km 0 0 (u8-vec-make n 0))))
+           (asg (if (fx= nl 1) (u8-vec-make n 0) (km-codes cents vs km)))
            (offs (prefix-offs (count-lists asg 0 (i64-vec-make nl 0)) 0 0 (i64-vec-make (fx+ nl 1) 0)))
            (perm (place asg 0 (copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0)) (i64-vec-make n 0))))
       (make-bq1index metric mc dim nb n (imax 1 oversample) nl (imax 1 (imin nprobe nl)) cents offs
         (permute-ids (ids-or-range ids n) perm 0 (i64-vec-make n 0))
-        (bq-codes vs perm asg (cent-vecs cents nl dim rw (fx- nl 1) nil) dim nb 0 (u8-vec-make (fx* n nb) 0)) rw
+        (bq-codes vs perm asg cents rw dim nb 0 (u8-vec-make (fx* n nb) 0)) rw
         (slab-of mc (permute vs perm (fx- n 1) nil) dim rw))))
 
   ;; Number of indexed vectors.
@@ -353,17 +348,36 @@
   ;; Bytes held by the binary codes (the slab used for reranking is reported separately by its length).
   (def bq1-code-bytes ((ix Bq1Index)) -> i64 (u8-vec-len (bq1index-codes ix)))
 
-  ;; Scan the probed lists j..np-1 (sorted probe beam at lane pb) into the candidate beam at lane 520.
-  (def- bq-probe ((s !f64-vec) (ix Bq1Index) (q f32-vec) (pb i64) (j i64) (np i64)) -> !f64-vec
+  ;; Scan the probed lists j..np-1 (sorted probe beam at lane pb) into the candidate beam at beam-off.
+  (def- bq-probe ((s !f64-vec) (ix Bq1Index) (q f32-vec) (pb i64) (j i64) (np i64)
+                  (ei i32-vec) (eu u8-vec)) -> !f64-vec
     (let* ((o (fx+ pb (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j np) (not (f64< (f64-vec-ref s o) 1.0e299))) s
         (let* ((c (f64->int (f64-vec-ref s (fx+ o 1))))
                (nb (bq1index-nb ix))
-               (qc (code-into q (cent-vec (bq1index-cents ix) c (bq1index-dim ix) (bq1index-rw ix)) (bq1index-dim ix) nb 0 0 (u8-vec-make nb 0)))
-               (offs (bq1index-offs ix)))
-          (bq-probe (scan-merge s (make-scan 1 qc (bq1index-codes ix) nb (f64-vec-make 0 0.0)) (i64-vec-ref offs c)
-                      (i64-vec-ref offs (fx+ c 1)) 520)
-            ix q pb (fx+ j 1) np)))))
+               (coff (fx* c (bq1index-rw ix)))
+               (qc (code-into-at q (bq1index-cents ix) coff (bq1index-dim ix) nb 0 0 (u8-vec-make nb 0)))
+               (offs (bq1index-offs ix))
+               ((s1 !f64-vec) (scan-ham s qc (bq1index-codes ix) nb (i64-vec-ref offs c)
+                                (i64-vec-ref offs (fx+ c 1)) (beam-off) ei eu)))
+          (bq-probe s1 ix q pb (fx+ j 1) np ei eu)))))
+
+  ;; Run coarse BQ1 Hamming scan for one prepared query q into sorted beam at beam-off.
+  (def- bq1-coarse ((s !f64-vec) (ix Bq1Index) (q f32-vec) (r i64) (kk i64)
+                    (bb i64) (pb i64) (ei i32-vec) (eu u8-vec)) -> !f64-vec
+    (let* ((nl (bq1index-nlist ix))
+           (np (bq1index-nprobe ix))
+           (bo (beam-off))
+           ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset (f64-beam-reset s bo r 0) bb kk 0) pb np 0)))
+      (if (fx= nl 1)
+        (let* ((nb (bq1index-nb ix))
+               (qc (code-into-at q (bq1index-cents ix) 0 (bq1index-dim ix) nb 0 0 (u8-vec-make nb 0))))
+          (f64-beam-sort (scan-ham s0 qc (bq1index-codes ix) nb 0 (bq1index-n ix) bo ei eu) bo r))
+        (let* ((rw (bq1index-rw ix))
+               (q0b (qform-vec 0 q (bq1index-dim ix) rw (f32-vec-make rw 0.0)))
+               ((s1 !f64-vec) (f32-vec-dot-rows q0b (bq1index-cents ix) rw rw 0 nl s0))
+               ((s2 !f64-vec) (f64-beam-sort (f64-beam-merge s1 0 ei 0 nl pb eu) pb np)))
+          (f64-beam-sort (bq-probe s2 ix q pb 0 np ei eu) bo r)))))
 
   ;; Top-k (external id . exact distance) ascending: rank the coarse centroids, Hamming-scan the nprobe nearest lists
   ;; into k*oversample candidates, then rerank them exactly.
@@ -372,26 +386,81 @@
       (let* ((mc (bq1index-mc ix))
              (rw (bq1index-rw ix))
              (q (prep mc query))
-             (qf (qform mc q (bq1index-dim ix) rw))
-             (nl (bq1index-nlist ix))
-             (np (bq1index-nprobe ix))
              (kk (imin k (bq1index-n ix)))
              (r (imin (bq1index-n ix) (imax kk (fx* kk (bq1index-oversample ix)))))
-             (bb (fx+ 524 (fx* 2 r)))
+             (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
              (pb (fx+ bb (fx+ 4 (fx* 2 kk))))
-             ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset (f64-beam-reset (f64-zeros (fx+ pb (fx+ 4 (fx* 2 np)))) 520 r 0) bb kk 0) pb np 0))
-             ((s1 !f64-vec) (f32-vec-dot-rows (qform 0 q (bq1index-dim ix) rw) (bq1index-cents ix) rw rw 0 nl s0))
-             ((s2 !f64-vec) (f64-beam-sort (f64-beam-merge s1 0 (i32-vec-make 0 0) 0 nl pb (u8-vec-make 0 0)) pb np))
-             ((s3 !f64-vec) (f64-beam-sort (bq-probe s2 ix q pb 0 np) 520 r)))
-        (collect s3 0 r (i32-vec-make (imax r 1) 0) qf (bq1index-flat ix) rw bb kk (bq1index-ids ix) mc (metric-qc mc q)))))
+             (np (bq1index-nprobe ix))
+             (ei (i32-vec-make 0 0))
+             (eu (u8-vec-make 0 0))
+             ((s3 !f64-vec) (bq1-coarse (f64-zeros (fx+ pb (fx+ 4 (fx* 2 np)))) ix q r kk bb pb ei eu))
+             (qf (qform-vec mc q (bq1index-dim ix) rw (f32-vec-make rw 0.0))))
+        (bq1-single-rerank s3 0 r (i32-vec-make (imax r 1) 0) qf ix rw bb kk mc (metric-qc mc q) eu))))
 
-  ;; Batch search: nq*k external ids, row-major and -1 padded.
+  ;; Gather candidates from sorted coarse beam (preserving unique s) and rerank into pairs for bq1-search.
+  (def- bq1-single-rerank ((s !f64-vec) (j i64) (r i64) (cand !i32-vec) (qf f32-vec) (ix Bq1Index) (rw i64)
+                           (bb i64) (kk i64) (mc i64) (qc f64) (eu u8-vec)) -> (list (pair i64 f64))
+    (let* ((o (fx+ (fx+ (beam-off) 4) (fx* 2 j))))
+      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (beam-pairs (f64-beam-sort (rerank s qf (bq1index-flat ix) rw cand 0 j bb eu) bb kk) bb (bq1index-ids ix) mc qc 0 kk nil)
+        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (bq1-single-rerank s (fx+ j 1) r (i32-vec-set cand j p) qf ix rw bb kk mc qc eu)))))
+
+  ;; Emit top-k external ids from sorted beam b (preserving unique s) into row i of out, then advance to query i+1.
+  (def- bq1-emit-next ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (pb i64) (raw bool)
+                       (b i64) (i i64) (j i64) (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((o (fx+ b (fx+ 4 (fx* 2 j)))))
+      (if (or (fx>= j kk) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (bq1-batch-loop ix qs k kk r bb pb raw (fx+ i 1) s ei eu out)
+        (let* ((ext (i64-vec-ref (bq1index-ids ix) (f64->int (f64-vec-ref s (fx+ o 1))))))
+          (bq1-emit-next ix qs k kk r bb pb raw b i (fx+ j 1) s ei eu (i64-vec-set out (fx+ (fx* i k) j) ext))))))
+
+  ;; Gather coarse candidates (preserving unique s), rerank into bb, then emit row i and advance.
+  (def- bq1-batch-rerank ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (pb i64)
+                          (i i64) (j i64) (qf f32-vec) (cand !i32-vec) (s !f64-vec)
+                          (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((o (fx+ (fx+ (beam-off) 4) (fx* 2 j))))
+      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (let* (((s2 !f64-vec) (f64-beam-sort (rerank s qf (bq1index-flat ix) (bq1index-rw ix) cand 0 j bb eu) bb kk)))
+          (bq1-emit-next ix qs k kk r bb pb nil bb i 0 s2 ei eu out))
+        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (bq1-batch-rerank ix qs k kk r bb pb i (fx+ j 1) qf (i32-vec-set cand j p) s ei eu out)))))
+
+  ;; Batch search loop reusing one affine scratch across all queries.
+  (def- bq1-batch-loop ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (pb i64) (raw bool)
+                        (i i64) (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (if (fx>= i (len qs)) out
+      (let* ((mc (bq1index-mc ix))
+             (q (prep mc (vec-ref qs i)))
+             ((s1 !f64-vec) (bq1-coarse s ix q r kk bb pb ei eu)))
+        (if raw
+          (bq1-emit-next ix qs k kk r bb pb raw (beam-off) i 0 s1 ei eu out)
+          (let* ((rw (bq1index-rw ix))
+                 (qf (qform-vec mc q (bq1index-dim ix) rw (f32-vec-make rw 0.0))))
+            (bq1-batch-rerank ix qs k kk r bb pb i 0 qf (i32-vec-make (imax r 1) 0) s1 ei eu out))))))
+
+  ;; Shared driver for BQ1 batch search (raw = nil reranks top k*oversample exactly; raw = t returns Hamming top-k).
+  (def- bq1-batch-run ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (raw bool)) -> i64-vec
+    (let* ((kk0 (imax 0 k))
+           (nq (len qs))
+           (n (bq1index-n ix)))
+      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (fx* nq kk0) -1)
+        (let* ((kk (imin kk0 n))
+               (r (if raw kk (imin n (imax kk (fx* kk (bq1index-oversample ix))))))
+               (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r)))
+               (pb (fx+ bb (fx+ 4 (fx* 2 kk))))
+               (np (bq1index-nprobe ix)))
+          (bq1-batch-loop ix qs kk0 kk r bb pb raw 0
+            (f64-zeros (fx+ pb (fx+ 4 (fx* 2 np))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
+
+  ;; Batch search with exact f32 rerank: nq*k external ids, row-major and -1 padded.
   (def bq1-search-batch ((ix Bq1Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
-    (bq1-batch-loop ix qs (imax 0 k) 0 (i64-vec-make (fx* (len qs) (imax 0 k)) -1)))
+    (bq1-batch-run ix qs k nil))
 
-  ;; Search query i.. of a BQ1 batch into the result matrix.
-  (def- bq1-batch-loop ((ix Bq1Index) (qs (vec f32-vec)) (k i64) (i i64) (r !i64-vec)) -> i64-vec
-    (if (fx>= i (len qs)) r (bq1-batch-loop ix qs k (fx+ i 1) (emit-row r i k 0 (bq1-search ix (vec-ref qs i) k)))))
+  ;; Raw Hamming-only batch search (no f32 rerank): nq*k external ids, row-major and -1 padded.
+  (def bq1-search-raw-batch ((ix Bq1Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
+    (bq1-batch-run ix qs k t))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. PQ8: m subspaces x 256 centroids, ADC lookup-table scan, optional exact rerank
@@ -417,7 +486,7 @@
            (km (make-km mm ds srw 256))
            (cents (km-train (if (fx= n 0) (vec (f32-vec-make dim 0.0)) vs) km iters)))
       (make-pq8index metric mc dim mm ds srw n (imax 0 rerank) cents
-        (km-codes (f64-zeros 532) cents vs km 0 0 (u8-vec-make (fx* n mm) 0)) (ids-or-range ids n) (row-width dim)
+        (km-codes cents vs km) (ids-or-range ids n) (row-width dim)
         (if (fx> rerank 0) (slab-of mc vs dim (row-width dim)) (f32-vec-make 0 0.0)))))
 
   ;; Number of indexed vectors.
@@ -426,40 +495,130 @@
   ;; Bytes held by the product codes.
   (def pq8-code-bytes ((ix Pq8Index)) -> i64 (u8-vec-len (pq8index-codes ix)))
 
-  ;; ADC lookup table of prepared query q: lane j*256 + c = ns*||c||^2 - ds*<q_j, c> for centroid c of subspace j.
-  (def- pq-lut ((ix Pq8Index) (q f32-vec) (j i64) (acc (list str))) -> f64-vec
-    (if (fx>= j (pq8index-m ix)) (bytes-to-f64-vec (bytes-concat (reverse acc)) 0 (fx* (pq8index-m ix) 256))
+  ;; Copy 256 f64 lanes from unique s[0..255] into lut[j*256..], then continue building lut for subspace j+1.
+  (def- pq-lut-copy ((ix Pq8Index) (q f32-vec) (j i64) (c i64) (s !f64-vec) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= c 256) (pq-lut-into ix q (fx+ j 1) s lut)
+      (let* ((v (f64-vec-ref s c)))
+        (pq-lut-copy ix q j (fx+ c 1) s (f64-vec-set lut (fx+ (fx* j 256) c) v)))))
+
+  ;; Fill ADC lookup table lut[0..m*256) in-place using scratch s[0..255] (zero per-subspace LUT allocs).
+  (def- pq-lut-into ((ix Pq8Index) (q f32-vec) (j i64) (s !f64-vec) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= j (pq8index-m ix)) lut
       (let* ((mc (pq8index-mc ix))
              (srw (pq8index-srw ix))
              (ds (pq8index-dsub ix))
-             (qj (qform mc (subvec q j ds) ds srw))
-             (keys (f32-vec-dot-rows qj (pq8index-cents ix) srw srw (fx* j 256) 256 (f64-vec-make 256 0.0))))
-        (pq-lut ix q (fx+ j 1) (cons (bytes-from-tvec keys 0 256) acc)))))
+             (sq (qform-into q (fx* j ds) (f32-vec-len q) ds (metric-ns mc) (f64- 0.0 (metric-ds mc)) 0 srw (f32-vec-make srw 0.0)))
+             ((s1 !f64-vec) (f32-vec-dot-rows sq (pq8index-cents ix) srw srw (fx* j 256) 256 s)))
+        (pq-lut-copy ix q j 0 s1 lut))))
+
+  ;; Gather candidates from sorted ADC beam (preserving unique s) and rerank into pairs for pq8-search.
+  (def- pq8-single-rerank ((s !f64-vec) (j i64) (r i64) (cand !i32-vec) (qf f32-vec) (ix Pq8Index) (rw i64)
+                           (bb i64) (kk i64) (mc i64) (qc f64) (eu u8-vec)) -> (list (pair i64 f64))
+    (let* ((o (fx+ (fx+ (beam-off) 4) (fx* 2 j))))
+      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (beam-pairs (f64-beam-sort (rerank s qf (pq8index-flat ix) rw cand 0 j bb eu) bb kk) bb (pq8index-ids ix) mc qc 0 kk nil)
+        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (pq8-single-rerank s (fx+ j 1) r (i32-vec-set cand j p) qf ix rw bb kk mc qc eu)))))
 
   ;; Top-k (external id . distance) ascending by ADC, reranked exactly when the index keeps its f32 slab.
   (def pq8-search ((ix Pq8Index) (query f32-vec) (k i64)) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (fx= (pq8index-n ix) 0)) nil
       (let* ((mc (pq8index-mc ix))
              (q (prep mc query))
-             (lut (pq-lut ix q 0 nil))
-             (codes (pq8index-codes ix))
              (m (pq8index-m ix))
              (kk (imin k (pq8index-n ix)))
-             (r (if (fx> (pq8index-rerank ix) 0) (imin (pq8index-n ix) (imax kk (fx* kk (pq8index-rerank ix)))) kk)))
-        (two-stage (make-scan 2 (u8-vec-make 0 0) codes m lut)
-          (pq8index-n ix) r kk (qform mc q (pq8index-dim ix) (pq8index-rw ix)) (pq8index-flat ix) (pq8index-rw ix)
-          (pq8index-ids ix) mc (metric-qc mc q) (metric-qc mc q)))))
+             (r (if (fx> (pq8index-rerank ix) 0) (imin (pq8index-n ix) (imax kk (fx* kk (pq8index-rerank ix)))) kk))
+             (bo (beam-off))
+             (bb (fx+ (fx+ bo 4) (fx* 2 r)))
+             (ei (i32-vec-make 0 0))
+             (eu (u8-vec-make 0 0))
+             (lut (pq-lut-into ix q 0 (f64-zeros 256) (f64-zeros (fx* m 256))))
+             ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset (f64-zeros (fx+ bb (fx+ 4 (fx* 2 kk)))) bo r 0) bb kk 0))
+             ((s1 !f64-vec) (f64-beam-sort (scan-adc s0 (pq8index-codes ix) m lut 0 (pq8index-n ix) bo ei eu) bo r))
+             (qc (metric-qc mc q)))
+        (if (fx= (f32-vec-len (pq8index-flat ix)) 0)
+          (beam-pairs s1 bo (pq8index-ids ix) mc qc 0 kk nil)
+          (let* ((rw (pq8index-rw ix))
+                 (qf (qform-vec mc q (pq8index-dim ix) rw (f32-vec-make rw 0.0))))
+            (pq8-single-rerank s1 0 r (i32-vec-make (imax r 1) 0) qf ix rw bb kk mc qc eu))))))
+
+  ;; Emit top-k external ids from sorted beam b (preserving unique s) into row i of out, then advance to query i+1.
+  (def- pq8-emit-next ((ix Pq8Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64)
+                       (b i64) (i i64) (j i64) (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((o (fx+ b (fx+ 4 (fx* 2 j)))))
+      (if (or (fx>= j kk) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (pq8-batch-loop ix qs k kk r bb (fx+ i 1) s ei eu out)
+        (let* ((ext (i64-vec-ref (pq8index-ids ix) (f64->int (f64-vec-ref s (fx+ o 1))))))
+          (pq8-emit-next ix qs k kk r bb b i (fx+ j 1) s ei eu (i64-vec-set out (fx+ (fx* i k) j) ext))))))
+
+  ;; Gather ADC candidates (preserving unique s), rerank into bb, then emit row i and advance.
+  (def- pq8-batch-rerank ((ix Pq8Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64)
+                          (i i64) (j i64) (qf f32-vec) (cand !i32-vec) (s !f64-vec)
+                          (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((o (fx+ (fx+ (beam-off) 4) (fx* 2 j))))
+      (if (or (fx>= j r) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (let* (((s2 !f64-vec) (f64-beam-sort (rerank s qf (pq8index-flat ix) (pq8index-rw ix) cand 0 j bb eu) bb kk)))
+          (pq8-emit-next ix qs k kk r bb bb i 0 s2 ei eu out))
+        (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (pq8-batch-rerank ix qs k kk r bb i (fx+ j 1) qf (i32-vec-set cand j p) s ei eu out)))))
+
+  ;; Copy 256 f64 lanes from unique s[0..255] into lut[j*256..], then continue batch LUT build for subspace j+1.
+  (def- pq8-batch-lut-copy ((ix Pq8Index) (qs (vec f32-vec)) (q f32-vec) (k i64) (kk i64) (r i64) (bb i64) (i i64) (j i64)
+                            (c i64) (s !f64-vec) (lut !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (if (fx>= c 256)
+      (pq8-batch-lut ix qs q k kk r bb i (fx+ j 1) s lut ei eu out)
+      (let* ((v (f64-vec-ref s c)))
+        (pq8-batch-lut-copy ix qs q k kk r bb i j (fx+ c 1) s
+          (f64-vec-set lut (fx+ (fx* j 256) c) v) ei eu out))))
+
+  ;; Fill lut for query i via tail recursion (preserving unique s), then run ADC scan + optional exact rerank.
+  (def- pq8-batch-lut ((ix Pq8Index) (qs (vec f32-vec)) (q f32-vec) (k i64) (kk i64) (r i64) (bb i64) (i i64) (j i64)
+                       (s !f64-vec) (lut !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (if (fx>= j (pq8index-m ix))
+      (pq8-batch-scan ix qs q k kk r bb i s lut ei eu out)
+      (let* ((mc (pq8index-mc ix))
+             (srw (pq8index-srw ix))
+             (ds (pq8index-dsub ix))
+             (sq (qform-into q (fx* j ds) (f32-vec-len q) ds (metric-ns mc) (f64- 0.0 (metric-ds mc)) 0 srw (f32-vec-make srw 0.0)))
+             ((s1 !f64-vec) (f32-vec-dot-rows sq (pq8index-cents ix) srw srw (fx* j 256) 256 s)))
+        (pq8-batch-lut-copy ix qs q k kk r bb i j 0 s1 lut ei eu out))))
+
+  ;; Run ADC scan + optional exact rerank for query i, then advance to query i+1.
+  (def- pq8-batch-scan ((ix Pq8Index) (qs (vec f32-vec)) (q f32-vec) (k i64) (kk i64) (r i64) (bb i64) (i i64)
+                        (s !f64-vec) (lut f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (let* ((bo (beam-off))
+           ((s0 !f64-vec) (f64-beam-reset (f64-beam-reset s bo r 0) bb kk 0))
+           ((s1 !f64-vec) (f64-beam-sort (scan-adc s0 (pq8index-codes ix) (pq8index-m ix) lut 0 (pq8index-n ix) bo ei eu)
+                            bo r)))
+      (if (fx= (f32-vec-len (pq8index-flat ix)) 0)
+        (pq8-emit-next ix qs k kk r bb bo i 0 s1 ei eu out)
+        (let* ((mc (pq8index-mc ix))
+               (rw (pq8index-rw ix))
+               (qf (qform-vec mc q (pq8index-dim ix) rw (f32-vec-make rw 0.0))))
+          (pq8-batch-rerank ix qs k kk r bb i 0 qf (i32-vec-make (imax r 1) 0) s1 ei eu out)))))
+
+  ;; Batch search loop over queries i.. reusing one affine scratch across all queries.
+  (def- pq8-batch-loop ((ix Pq8Index) (qs (vec f32-vec)) (k i64) (kk i64) (r i64) (bb i64) (i i64)
+                        (s !f64-vec) (ei i32-vec) (eu u8-vec) (out !i64-vec)) -> i64-vec
+    (if (fx>= i (len qs)) out
+      (pq8-batch-lut ix qs (prep (pq8index-mc ix) (vec-ref qs i)) k kk r bb i 0 s
+        (f64-zeros (fx* (pq8index-m ix) 256)) ei eu out)))
 
   ;; Batch search: nq*k external ids, row-major and -1 padded.
   (def pq8-search-batch ((ix Pq8Index) (qs (vec f32-vec)) (k i64)) -> i64-vec
-    (pq8-batch-loop ix qs (imax 0 k) 0 (i64-vec-make (fx* (len qs) (imax 0 k)) -1)))
-
-  ;; Search query i.. of a PQ8 batch into the result matrix.
-  (def- pq8-batch-loop ((ix Pq8Index) (qs (vec f32-vec)) (k i64) (i i64) (r !i64-vec)) -> i64-vec
-    (if (fx>= i (len qs)) r (pq8-batch-loop ix qs k (fx+ i 1) (emit-row r i k 0 (pq8-search ix (vec-ref qs i) k)))))
+    (let* ((kk0 (imax 0 k))
+           (nq (len qs))
+           (n (pq8index-n ix)))
+      (if (or (fx= kk0 0) (fx= nq 0) (fx= n 0)) (i64-vec-make (fx* nq kk0) -1)
+        (let* ((kk (imin kk0 n))
+               (r (if (fx> (pq8index-rerank ix) 0) (imin n (imax kk (fx* kk (pq8index-rerank ix)))) kk))
+               (bb (fx+ (fx+ (beam-off) 4) (fx* 2 r))))
+          (pq8-batch-loop ix qs kk0 kk r bb 0
+            (f64-zeros (fx+ bb (fx+ 4 (fx* 2 kk))))
+            (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make (fx* nq kk0) -1))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Binary serialization (AVQ1: magic, kind, header fields, payload sections, CRC32C seal)
+  ;; 4. Binary serialization (AVQ1: magic, kind, header fields, payload sections, CRC32C seal)
   ;; ---------------------------------------------------------------------------
 
   ;; Little-endian 8-byte field.

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 26 effectful]
 % effects: sys-exec=6
 -module(alien_mod).
--export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
+-export([xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_f5_src/0, xat_p15e_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16a_mac_src/0, xat_check_p16a_mac/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c_xao_targ/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p17ovr_write/3, xat_p17ovr_case/7, xat_o4r9_cli_xao_case/8, xat_check_o4r9_xao/4, xat_check_p17a_xao_ovr/3, xat_check_p17a_xao_xif2/3, xat_check_p17_macro_validation/4, xat_check_p17_result_io_hygiene/4, xat_check_p17_neon_lib/4, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0]).
 
 %% Execute a compiled binary with `ALIEN_GC_STATS=1 ALIEN_PROFILE_JSON=1` and parse `GC_COLLECTIONS=` and `ALLOC_BYTES=`.
 % !caps: !exec
@@ -1047,7 +1047,7 @@ xat_check_p16a(CliBin, Comp, Td) ->
                 xat_run_env_stats(Bp2, ["--call", "p16a-fbip-bench"], "Phase16A FBIP alloc"),
                 case (('_ab' < 0) orelse ('_ab' >= 32768)) of
                     true -> ("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " ++ al_str('_ab'));
-                    false -> xat_check_cli_rejects_loop(
+                    false -> case xat_check_cli_rejects_loop(
                         CliBin,
                         Comp,
                         Td,
@@ -1123,10 +1123,78 @@ xat_check_p16a(CliBin, Comp, Td) ->
                                 "Phase16A-rej-lambda-uniq"
                             ]
                         ]
-                    )
+                    ) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xat_check_p16a_mac(CliBin, Comp, Td)
+                    end
                 end
             )
         end
+    ).
+
+%% Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+%% the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
+xat_p16a_mac_src() ->
+    string_join(
+        [
+            "(module p16m",
+            "  (export p16m-bench)",
+            "  (def- p16m-bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))",
+            "  (def- p16m-arms () -> (list any)",
+            "    (list '((fx>= i n) v) '(t (p16m-loop (p16m-bump v (fxand i 63)) (fx+ i 1) n))))",
+            "  (defmacro p16m-def-loop ()",
+            "    (list 'def- 'p16m-loop '((v !i64-vec) (i i64) (n i64)) '-> '!i64-vec (cons 'cond (p16m-arms))))",
+            "  (p16m-def-loop)",
+            "  (def p16m-bench () -> i64 (i64-vec-sum (p16m-loop (i64-vec-make 64 0) 0 1024))))",
+            "(import p16m :as pm)",
+            "(def p16m-run () -> i64 (pm/p16m-bench))"
+        ],
+        "\n"
+    ).
+
+%% Phase 17A macro check: -O1/-O2 parity of the macro fixture, low ALLOC_BYTES (< 32 KiB over its 1024 in-place
+%% updates) and the static rejection of a macro-generated second use of a consumed unique vector.
+% !caps: (!io !fs !exec)
+xat_check_p16a_mac(CliBin, Comp, Td) ->
+    xat_bind_err(
+        ep(gc),
+        xat_p14_check_parity(
+            Comp,
+            Td,
+            "p16a_mac",
+            xat_p16a_mac_src(),
+            "p16m-run",
+            "1024",
+            true,
+            "Phase16A-macro-uniq"
+        ),
+        xat_bind_err(
+            es('_g', ab, out, '_err'),
+            xat_run_env_stats(
+                xat_path_join(Td, "p16a_mac_o2_elf"),
+                ["--call", "p16m-run"],
+                "Phase16A macro FBIP alloc"
+            ),
+            case ((ab < 0) orelse (ab >= 32768)) of
+                true -> ("Phase16A expected low macro-generated FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " ++ al_str(ab));
+                false ->
+                    xat_check_cli_rejects_loop(
+                        CliBin,
+                        Comp,
+                        Td,
+                        [
+                            [
+                                "p16a_rej_mac",
+                                ("(module p16r (export run)\n" ++ "  (def- bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))\n" ++ "  (defmacro gen () (list 'def- 'twice '((v !i64-vec)) '-> '!i64-vec '(let ((w (bump v 0))) (bump v 1))))\n" ++ "  (gen)\n" ++ "  (def run () -> i64 (i64-vec-ref (twice (i64-vec-make 4 0)) 0)))\n"),
+                                nil,
+                                ["Uniqueness error", "aliased/double use"],
+                                "Phase16A-rej-macro-double-use"
+                            ]
+                        ]
+                    )
+            end
+        )
     ).
 
 %% Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern).
@@ -3230,7 +3298,7 @@ xat_run_phase17(Cfg, Td) ->
             xat_pass(
                 T0,
                 "Phase 17",
-                ("!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" ++ "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" ++ "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
+                ("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" ++ "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" ++ "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
             )
     end.
 

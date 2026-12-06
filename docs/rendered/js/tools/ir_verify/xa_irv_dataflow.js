@@ -765,7 +765,15 @@ function xavFpmMergeKeys(ks, a, b, acc) {
       } else {
         return mapPut(acc, k, m);
       }
-    })() : (al_truthy(same) ? mapPut(acc, k, a.get(k)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw"))))));
+    })() : (((k >= 40n) && (k <= 55n)) ? (
+      (a.has(k) && b.has(k))
+        ? (() => {
+          const va = a.get(k);
+          const vb = b.get(k);
+          return mapPut(acc, k, ((va > vb) ? va : vb));
+        })()
+        : acc
+    ) : (al_truthy(same) ? mapPut(acc, k, a.get(k)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw")))))));
   }
 }
 

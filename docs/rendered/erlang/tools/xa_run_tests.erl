@@ -1621,6 +1621,7 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_w1_data_pvec.aln",
         "src/xa_air_rt_w1_data_bytes.aln",
         "src/xa_air_rt_w1_data_poly.aln",
+        "src/xa_air_rt_w1_data_aead.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1717,6 +1718,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_mod_obj.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
+        "src/xa_comp_aead_x64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
         "src/xa_dwarf_obj.aln",
@@ -2750,7 +2752,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/raft/run.aln",
         "bench/raft/driver.aln",
         "bench/crypto_proto/alien_arm.aln",
-        "bench/crypto_proto/run.aln"
+        "bench/crypto_proto/run.aln",
+        "bench/rope_crdt/workload.aln",
+        "bench/rope_crdt/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2883,6 +2887,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_trees_test.aln",
+        "tests/exp_combopt_test.aln",
+        "tests/exp_combopt_edge_test.aln",
+        "tests/exp_combopt_milp_review_test.aln",
         "tests/exp_flatbuffers_test.aln",
         "tests/exp_arrow_ipc_test.aln",
         "tests/exp_arrow_ipc_hostile_test.aln",
@@ -2926,7 +2933,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_gif_webp_hostile_test.aln",
         "tests/exp_gif_oracle_test.aln",
         "tests/exp_raft_test.aln",
-        "tests/exp_raft_hostile_test.aln"
+        "tests/exp_raft_hostile_test.aln",
+        "tests/exp_rope_crdt_test.aln",
+        "tests/exp_rope_crdt_hostile_test.aln",
+        "tests/exp_rope_crdt_oracle_test.aln",
+        "tests/exp_rope_crdt_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3533,6 +3544,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-combopt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["combopt"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-arrow-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["arrow"]),
@@ -3664,6 +3683,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-cryptoproto-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-ropecrdt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["ropecrdt"]),
             EnvS,
             Wd,
             nil

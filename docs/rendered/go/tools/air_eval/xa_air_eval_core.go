@@ -874,84 +874,22 @@ func xaireF64Ldexp(x float64, k int64) float64 {
 	}
 }
 
-// Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
+// Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+// payloads included, as AIR-L `l.bitcast` does on hardware.
 func xaireBitsToF64(u64 any) float64 {
-	u := xaireUwrap(u64, 64)
-	sign := alDiv(u, xaireI64Half())
-	rem1 := alMod(u, xaireI64Half())
-	p52 := 4503599627370496
-	exp := alDiv(rem1, p52)
-	frac := alMod(rem1, p52)
-	mag := func() any {
-		if (exp == 2047) {
-			if (frac == 0) {
-				return xaireF64Inf()
-			} else {
-				return xaireF64Nan()
-			}
-		} else if (exp == 0) {
-			if (frac == 0) {
-				return f64(0)
-			} else {
-				return xaireF64Ldexp(f64(frac), -1074)
-			}
-		} else {
-			return xaireF64Ldexp(f64((p52 + frac)), (exp - 1075))
-		}
-	}()
-	if alTruthy(xaireF64NanP(mag)) {
-		return mag
-	} else if (sign == 1) {
-		return (mag * f64(-1))
-	} else {
-		return mag
-	}
+	return bitsToF64(xaireUwrap(u64, 64))
 }
 
-// Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-func xaireF64ScaleStep(ax float64, e int64, lo float64, hi float64) struct{ Head float64; Tail int64 } {
-	if (ax < lo) {
-		return xaireF64ScaleStep((ax * f64(2)), (e - 1), lo, hi)
-	} else if (!(ax < hi)) {
-		return xaireF64ScaleStep((ax / f64(2)), (e + 1), lo, hi)
-	} else {
-		return alCons(ax, e)
-	}
+// Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+// callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+// local
+func xaireUntyped(v any) any {
+	return v
 }
 
-// Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
+// Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included).
 func xaireF64ToBits(x float64) any {
-	if alTruthy(xaireF64NanP(x)) {
-		return 9221120237041090560
-	} else if (x == xaireF64Inf()) {
-		return 9218868437227405312
-	} else if (x == xaireF64Ninf()) {
-		return alBigInt("18442240474082181120")
-	} else if (x == f64(0)) {
-		if alTruthy(xaireF64NegZeroP(x)) {
-			return xaireI64Half()
-		} else {
-			return 0
-		}
-	} else {
-		sign := func() any { if (x < f64(0)) { return 1 }; return 0 }()
-		ax := func() any { if (sign == 1) { return (x * f64(-1)) }; return x }()
-		p52 := 4503599627370496
-		minNorm := xaireF64Ldexp(f64(1), -1022)
-		signBit := (sign * xaireI64Half())
-		if (ax < minNorm) {
-			frac := f64ToInt(xaireF64Ldexp(ax, 1074))
-			return (signBit + frac)
-		} else {
-			lo := f64(p52)
-			hi := f64((p52 * 2))
-			sc := xaireF64ScaleStep(ax, 1075, lo, hi)
-			mant := f64ToInt(alHead(sc))
-			exp := alTail(sc)
-			frac := (mant - p52)
-			return (signBit + ((exp * p52) + frac))
-		}
-	}
+	return xaireUntyped(f64ToBits(x))
 }
 
 // Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.

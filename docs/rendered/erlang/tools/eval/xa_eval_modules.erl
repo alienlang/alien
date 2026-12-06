@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_decl_own/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
+-export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_decl_own/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mres_xam_mangled_p/1, xae_mres_split/1, xae_mres_member/1, xae_mres_field_sym/1, xae_mres_field_names/3, xae_mres_vfield_names/3, xae_mres_variant_names/2, xae_mres_form_names/3, xae_mres_put_all/2, xae_mres_index/2, xae_mres_cands/1, xae_mres_def_mod/2, xae_mres_ctx/2, xae_mres_out/3, xae_mres_sym/4, xae_mres_opq_p/1, xae_mres_spf_p/1, xae_mres_ctr_p/1, xae_mres_cap_p/1, xae_mres_len/1, xae_mres_revon/2, xae_mres_xr/3, xae_mres_xs/3, xae_mres_pop/3, xae_mres_pr/3, xae_mres_ps/3, xae_mres_rt/3, xae_mres_cb/4, xae_mres_def/3, xae_mres_lam/3, xae_mres_bn/8, xae_mres_let/4, xae_mres_aft_p/1, xae_mres_cl/4, xae_mres_clr/4, xae_mres_form/4, xae_mres_ex/5, xae_mres_qq/4, xae_mres_run/4, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
 
 %% ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
 %% whose result reaches a macro result) can become part of an expansion ----
@@ -3093,6 +3093,677 @@ xae_mod_enforce_privs_loop(Forms, Privmap, Hasauth, Authcounts, Acc) ->
             end
     end.
 
+%% True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p).
+xae_mres_xam_mangled_p(Nm) ->
+    case (al_len(Nm) >= 8) of
+        true ->
+            case (al_sub(Nm, 0, 7) =:= "__xam_p") of
+                true ->
+                    begin
+                        C = al_at(Nm, 7),
+                        ((C >= 48) andalso (C =< 57))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% `(module . member)` of a lowercase `<mod>/<name>` definition name; nil for an unqualified name, a name with an empty
+%% part or an XAO prelude mangling.
+xae_mres_split(Nm) ->
+    Sl = xae_mod_last_slash(Nm, 0, -1),
+    case ((Sl < 1) orelse
+        (al_wrap((Sl + 1)) =:= al_len(Nm)) orelse
+        al_truthy(xae_mres_xam_mangled_p(Nm))) of
+        true -> nil;
+        false -> al_cons(al_sub(Nm, 0, Sl), al_sub(Nm, al_wrap((Sl + 1)), al_len(Nm)))
+    end.
+
+%% Member part of a lowercase, possibly `<mod>/`-qualified, name.
+xae_mres_member(Nm) ->
+    Sl = xae_mod_last_slash(Nm, 0, -1),
+    case (Sl < 0) of
+        true -> Nm;
+        false -> al_sub(Nm, al_wrap((Sl + 1)), al_len(Nm))
+    end.
+
+%% Name symbol of a struct or variant field spec (a bare symbol or `(name type ...)`).
+xae_mres_field_sym(Spec) ->
+    case (is_list(Spec) andalso Spec =/= []) of
+        true -> al_car(Spec);
+        false -> Spec
+    end.
+
+%% The accessor and updater names `<s>-<field>` and `<s>-with-<field>` of a struct's fields, onto `acc`.
+xae_mres_field_names(S, Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            Fs = xae_mres_field_sym(al_car(Fields)),
+            xae_mres_field_names(
+                S,
+                al_cdr(Fields),
+                case (is_atom(Fs) andalso (not (Fs =:= nil orelse Fs =:= []))) of
+                    true ->
+                        Fnm = string:lowercase(al_str(Fs)),
+                        [(S ++ "-" ++ Fnm) | al_cons((S ++ "-with-" ++ Fnm), Acc)];
+                    false -> Acc
+                end
+            )
+    end.
+
+%% The accessor names `<v>-<field>` of a data variant's fields, onto `acc`.
+xae_mres_vfield_names(V, Fields, Acc) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> Acc;
+        false ->
+            Fs = xae_mres_field_sym(al_car(Fields)),
+            xae_mres_vfield_names(
+                V,
+                al_cdr(Fields),
+                case (is_atom(Fs) andalso (not (Fs =:= nil orelse Fs =:= []))) of
+                    true -> al_cons((V ++ "-" ++ string:lowercase(al_str(Fs))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% The constructor, predicate and accessor names of data variants, onto `acc`.
+xae_mres_variant_names(Vars, Acc) ->
+    case (not (is_list(Vars) andalso Vars =/= [])) of
+        true -> Acc;
+        false ->
+            V = al_car(Vars),
+            Vs = case (is_list(V) andalso V =/= []) of
+                true -> al_car(V);
+                false -> V
+            end,
+            Vn = case (is_atom(Vs) andalso (not (Vs =:= nil orelse Vs =:= []))) of
+                true -> xae_mres_member(string:lowercase(al_str(Vs)));
+                false -> nil
+            end,
+            xae_mres_variant_names(
+                al_cdr(Vars),
+                case (Vn =:= nil orelse Vn =:= []) of
+                    true -> Acc;
+                    false -> case (is_list(V) andalso V =/= []) of
+                        true -> xae_mres_vfield_names(Vn, al_cdr(V), [Vn | al_cons((Vn ++ "-p"), Acc)]);
+                        false -> [Vn | al_cons((Vn ++ "-p"), Acc)]
+                    end
+                end
+            )
+    end.
+
+%% The function names a module definition form with head `hn` and member name `nm` binds: the name of a definition,
+%% or the helpers a struct/defstruct or data declaration generates.
+xae_mres_form_names(Hn, F, Nm) ->
+    case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+        true -> xae_mres_field_names(Nm, al_cdr(al_cdr(F)), [("make-" ++ Nm), (Nm ++ "-p")]);
+        false -> case (Hn =:= "data") of
+            true -> xae_mres_variant_names(al_cdr(al_cdr(F)), [(Nm ++ "-p")]);
+            false -> [Nm]
+        end
+    end.
+
+%% Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+xae_mres_put_all(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> case (((al_len(al_car(Names)) >= 8) andalso (al_sub(al_car(Names), 0, 8) =:= "__xa_mh_")) orelse
+            (string_find(al_car(Names), "\n", 0) >= 0)) of
+            true -> xae_mres_put_all(al_cdr(Names), Acc);
+            false -> xae_mres_put_all(al_cdr(Names), al_put(Acc, al_car(Names), true))
+        end
+    end.
+
+%% Index the module function names of the top-level forms: each module maps to the names its own `<mod>/<name>`
+%% definitions and struct/data declarations bind. Macro output in a `__xa_mod_top` wrapper defines global names and
+%% belongs to no module (xa-mres-index).
+xae_mres_index(Stk, Mods) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Mods;
+        false ->
+            F = al_car(Stk),
+            Rem = al_cdr(Stk),
+            Hn = case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (not al_null(al_car(F))) andalso
+                al_pairp(al_cdr(F))) of
+                true -> string:lowercase(al_str(al_car(F)));
+                false -> ""
+            end,
+            Decl = ((Hn =:= "def") orelse
+                (Hn =:= "defun") orelse
+                (Hn =:= "def-") orelse
+                (Hn =:= "defun-local") orelse
+                (Hn =:= "struct") orelse
+                (Hn =:= "defstruct") orelse
+                (Hn =:= "data")),
+            Hd = case al_truthy(Decl) of
+                true -> xae_def_hdr_name(al_car(al_cdr(F)));
+                false -> nil
+            end,
+            Sp = case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+                true -> xae_mres_split(string:lowercase(al_str(Hd)));
+                false -> nil
+            end,
+            case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
+                true -> xae_mres_index(xae_mac_push_any(al_cdr(F), Rem), Mods);
+                false -> case (Sp =:= nil orelse Sp =:= []) of
+                    true -> xae_mres_index(Rem, Mods);
+                    false -> M = al_car(Sp),
+                    xae_mres_index(
+                        Rem,
+                        al_put(Mods, M, xae_mres_put_all(xae_mres_form_names(Hn, F, al_cdr(Sp)), al_map_get_or(Mods, M, #{})))
+                    )
+                end
+            end
+    end.
+
+%% The candidate map of the program `forms` one macro wave expands: each module with at least one function name -> that
+%% name set (xae-mres-index).
+xae_mres_cands(Forms) ->
+    xae_mres_index(Forms, #{}).
+
+%% Module context of a definition the top-level expander walks: `own` inside a module's top-level form, else the module
+%% prefix of the definition's name; nil for a macro-time helper copy or an expander-internal name (__xam_def_ctx).
+xae_mres_def_mod(Own, Hdr) ->
+    case (not (Own =:= nil orelse Own =:= [])) of
+        true -> Own;
+        false ->
+            S = case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> al_car(Hdr);
+                false -> Hdr
+            end,
+            case ((S =:= nil orelse S =:= []) orelse (not is_atom(S))) of
+                true -> nil;
+                false ->
+                    Nm = string:lowercase(al_str(S)),
+                    N = al_len(Nm),
+                    I = xae_mod_last_slash(Nm, 0, -1),
+                    Mb = case (I > 0) of
+                        true -> al_sub(Nm, al_wrap((I + 1)), N);
+                        false -> ""
+                    end,
+                    case ((I =< 0) orelse
+                        (al_wrap((I + 1)) >= N) orelse
+                        ((N >= 6) andalso (al_sub(Nm, 0, 6) =:= "__xam_")) orelse
+                        ((al_len(Mb) >= 8) andalso (al_sub(Mb, 0, 8) =:= "__xa_mh_"))) of
+                        true -> nil;
+                        false -> al_sub(Nm, 0, I)
+                    end
+            end
+    end.
+
+%% Lexical seed of a top-level form expanded in module `m`: a map whose key 0 carries `(m . candidates)` when `m` has
+%% resolvable names in `cmap` (the shadowing checks only read string keys), else an empty map.
+xae_mres_ctx(M, Cmap) ->
+    case (is_list(M) andalso maps:is_key(M, Cmap)) of
+        true -> al_put(#{}, 0, al_cons(M, maps:get(M, Cmap, nil)));
+        false -> #{}
+    end.
+
+%% Output `ex` of the macro `mrec` expanded in lexical scope `lex`, resolved when the macro belongs to the module the
+%% expansion site is in (__xam_mres_out).
+xae_mres_out(Ex, Mrec, Lex) ->
+    Ctx = al_map_get_or(Lex, 0, nil),
+    case ((is_list(Ctx) andalso Ctx =/= []) andalso (al_car(Ctx) =:= al_vec_get_or(Mrec, 6, nil))) of
+        true -> xae_mres_run([[0, Ex, Lex]], nil, al_car(Ctx), al_cdr(Ctx));
+        false -> Ex
+    end.
+
+%% A free name naming a candidate of module `m` that scope `sc` does not bind becomes `m/<name>`.
+xae_mres_sym(S, Sc, M, Cands) ->
+    case (S =:= nil orelse S =:= []) of
+        true -> S;
+        false ->
+            Nm = string:lowercase(al_str(S)),
+            case ((not maps:is_key(Nm, Sc)) andalso maps:is_key(Nm, Cands)) of
+                true -> al_sym((M ++ "/" ++ Nm));
+                false -> S
+            end
+    end.
+
+%% Heads of quoted data, declarations and metadata records, kept as written with all their subforms.
+xae_mres_opq_p(Hn) ->
+    ((Hn =:= "quote") orelse
+        (Hn =:= "__xa_vec_lit") orelse
+        (Hn =:= "unquote") orelse
+        (Hn =:= "unquote-splicing") orelse
+        (Hn =:= "struct") orelse
+        (Hn =:= "defstruct") orelse
+        (Hn =:= "data") orelse
+        (Hn =:= "type") orelse
+        (Hn =:= "trait") orelse
+        (Hn =:= "impl") orelse
+        (Hn =:= "defmacro") orelse
+        (Hn =:= "module") orelse
+        (Hn =:= "import") orelse
+        (Hn =:= "export") orelse
+        (Hn =:= "export-c") orelse
+        (Hn =:= "extern-c") orelse
+        (Hn =:= "law") orelse
+        (Hn =:= "bidi-law") orelse
+        (Hn =:= "verify-theorem") orelse
+        ((al_len(Hn) > 5) andalso
+            (al_sub(Hn, 0, 5) =:= "__xa_") andalso
+            (string_find(Hn, "meta", 0) >= 0))).
+
+%% Special forms whose head stays as written (a module function may share the name) while every argument resolves.
+xae_mres_spf_p(Hn) ->
+    ((Hn =:= "if") orelse
+        (Hn =:= "and") orelse
+        (Hn =:= "or") orelse
+        (Hn =:= "progn") orelse
+        (Hn =:= "values") orelse
+        (Hn =:= "with-arena") orelse
+        (Hn =:= "catch-return") orelse
+        (Hn =:= "return-val") orelse
+        (Hn =:= "future") orelse
+        (Hn =:= "->>") orelse
+        (Hn =:= "__xa_while") orelse
+        (Hn =:= "__xa_setq")).
+
+%% Contract clause heads recognized at the start of a definition body.
+xae_mres_ctr_p(Hn) ->
+    ((Hn =:= "requires") orelse (Hn =:= "ensures") orelse (Hn =:= "decreases")).
+
+%% Capability annotation: a `!name` symbol or a list headed by one (__xam_cap_p).
+xae_mres_cap_p(X) ->
+    S = case (is_list(X) andalso X =/= []) of
+        true -> al_car(X);
+        false -> X
+    end,
+    (is_atom(S) andalso
+        (not (S =:= nil orelse S =:= [])) andalso
+        (al_len(al_str(S)) > 1) andalso
+        (al_at(al_str(S), 0) =:= 33)).
+
+%% Proper-list length, or -1 for an improper list.
+xae_mres_len(X) ->
+    xae_proper_list_len_loop(X, 0).
+
+%% Reverse the work items of `racc` onto `tl`.
+xae_mres_revon(Racc, Tl) ->
+    case (Racc =:= nil orelse Racc =:= []) of
+        true -> Tl;
+        false -> xae_mres_revon(al_cdr(Racc), al_cons(al_car(Racc), Tl))
+    end.
+
+%% Push a resolve item for each of the reversed expressions `rxs` onto the work list.
+xae_mres_xr(Rxs, Sc, Wk) ->
+    case (Rxs =:= nil orelse Rxs =:= []) of
+        true -> Wk;
+        false -> xae_mres_xr(al_cdr(Rxs), Sc, al_cons([0, al_car(Rxs), Sc], Wk))
+    end.
+
+%% Work items resolving each expression of the proper list `xs` in order, on top of `wk`.
+xae_mres_xs(Xs, Sc, Wk) ->
+    xae_mres_xr(lists:reverse(Xs), Sc, Wk).
+
+%% Pop `n` values into a list ending in `acc`, keeping their push order; returns the new value stack (list . rest).
+xae_mres_pop(N, Vs, Acc) ->
+    case (N =< 0) of
+        true -> al_cons(Acc, Vs);
+        false -> xae_mres_pop(al_wrap((N - 1)), al_cdr(Vs), al_cons(al_car(Vs), Acc))
+    end.
+
+%% Work items building a parameter list (reversed in `rps`) whose refinement predicates `(x T pred ...)` resolve in the
+%% parameter scope `psc`; every other parameter stays as written.
+xae_mres_pr(Rps, Psc, Wk) ->
+    case (Rps =:= nil orelse Rps =:= []) of
+        true -> Wk;
+        false ->
+            P = al_car(Rps),
+            xae_mres_pr(
+                al_cdr(Rps),
+                Psc,
+                case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P)) andalso al_pairp(al_cdr(al_cdr(P)))) of
+                    true -> [[1, al_car(P)] | [[1, al_car(al_cdr(P))] | [[0, al_nth(2, P), Psc] | [[1, al_cdr(al_cdr(al_cdr(P)))] | [[4] | [[4] | al_cons([4], Wk)]]]]]];
+                    false -> al_cons([1, P], Wk)
+                end
+            )
+    end.
+
+%% Work items building one parameter list value (an improper list stays as written).
+xae_mres_ps(Ps, Psc, Wk) ->
+    case (xae_mres_len(Ps) < 0) of
+        true -> al_cons([1, Ps], Wk);
+        false -> xae_mres_pr(lists:reverse(Ps), Psc, al_cons([2, xae_mres_len(Ps), nil], Wk))
+    end.
+
+%% Work items for a return type: a refinement `(T pred)` resolves `pred` with `result` in scope.
+xae_mres_rt(Rt, Psc, Wk) ->
+    case al_truthy(xae_mac_ret_refinement_p(Rt)) of
+        true -> [[1, al_car(Rt)] | [[0, al_car(al_cdr(Rt)), al_put(Psc, "result", true)] | al_cons([2, 2, nil], Wk)]];
+        false -> al_cons([1, Rt], Wk)
+    end.
+
+%% Work items for a definition body: leading `requires`/`ensures`/`decreases` clauses followed by more forms keep their
+%% head (`result` in scope for `ensures` only), then every remaining form resolves in the parameter scope.
+xae_mres_cb(Xs, Psc, Racc, Wk) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_cdr(Xs)) andalso
+        al_pairp(al_car(Xs)) andalso
+        is_atom(caar(Xs)) andalso
+        (xae_mres_len(al_car(Xs)) >= 1) andalso
+        al_truthy(xae_mres_ctr_p(string:lowercase(al_str(caar(Xs)))))) of
+        true ->
+            xae_mres_cb(
+                al_cdr(Xs),
+                Psc,
+                al_cons([
+                    6,
+                    al_car(Xs),
+                    case (string:lowercase(al_str(caar(Xs))) =:= "ensures") of
+                        true -> al_put(Psc, "result", true);
+                        false -> Psc
+                    end
+                ], Racc),
+                Wk
+            );
+        false -> xae_mres_revon(Racc, xae_mres_xs(Xs, Psc, Wk))
+    end.
+
+%% Work items for a def-family form: its name, a `-> T` return type and capability annotations stay; parameter
+%% refinements, a return refinement, contract clauses and the body resolve with the parameters in scope.
+xae_mres_def(X, Sc, Wk) ->
+    case (xae_mres_len(X) < 3) of
+        true -> al_cons([1, X], Wk);
+        false ->
+            Ps = al_nth(2, X),
+            Psc = xae_mac_bind_ps(Ps, Sc),
+            Rest = al_cdr(al_cdr(al_cdr(X))),
+            Hasr = ((is_list(Rest) andalso Rest =/= []) andalso
+                is_atom(al_car(Rest)) andalso
+                (al_str(al_car(Rest)) =:= "->") andalso
+                al_pairp(al_cdr(Rest)) andalso
+                al_pairp(al_cdr(al_cdr(Rest)))),
+            Aft = case al_truthy(Hasr) of
+                true -> al_cdr(al_cdr(Rest));
+                false -> Rest
+            end,
+            Hasc = case (is_list(Aft) andalso Aft =/= []) of
+                true ->
+                    case al_truthy(xae_mres_cap_p(al_car(Aft))) of true -> al_pairp(al_cdr(Aft)); false -> nil end;
+                false -> nil
+            end,
+            Tl = xae_mres_cb(
+                case al_truthy(Hasc) of
+                    true -> al_cdr(Aft);
+                    false -> Aft
+                end,
+                Psc,
+                nil,
+                al_cons([2, xae_mres_len(X), nil], Wk)
+            ),
+            Tl2 = case al_truthy(Hasc) of
+                true -> al_cons([1, al_car(Aft)], Tl);
+                false -> Tl
+            end,
+            Tl3 = case al_truthy(Hasr) of
+                true -> al_cons([1, al_car(Rest)], xae_mres_rt(al_car(al_cdr(Rest)), Psc, Tl2));
+                false -> Tl2
+            end,
+            [[1, al_car(X)] | al_cons([1, al_car(al_cdr(X))], xae_mres_ps(Ps, Psc, Tl3))]
+    end.
+
+%% Work items for `(lambda params [-> T] body...)`: the parameters scope the refinements and the body.
+xae_mres_lam(X, Sc, Wk) ->
+    case (xae_mres_len(X) < 2) of
+        true -> al_cons([1, X], Wk);
+        false ->
+            Ps = al_car(al_cdr(X)),
+            Psc = xae_mac_bind_ps(Ps, Sc),
+            Aft = al_cdr(al_cdr(X)),
+            Hasr = ((is_list(Aft) andalso Aft =/= []) andalso
+                is_atom(al_car(Aft)) andalso
+                (al_str(al_car(Aft)) =:= "->") andalso
+                al_pairp(al_cdr(Aft))),
+            Tl = xae_mres_xs(
+                case al_truthy(Hasr) of
+                    true -> al_cdr(al_cdr(Aft));
+                    false -> Aft
+                end,
+                Psc,
+                al_cons([2, xae_mres_len(X), nil], Wk)
+            ),
+            Tl2 = case al_truthy(Hasr) of
+                true -> [[1, al_car(Aft)] | al_cons([1, al_car(al_cdr(Aft))], Tl)];
+                false -> Tl
+            end,
+            al_cons([1, al_car(X)], xae_mres_ps(Ps, Psc, Tl2))
+    end.
+
+%% Let-binding loop: a `(name init)` binding resolves `init` in the outer scope `osc` (the growing scope `nsc` for
+%% `let*`) and binds `name`; any other shape stays and binds its name. Then the body resolves in the scope of every binder.
+xae_mres_bn(Bs, Osc, Isstar, Nsc, Racc, Nb, X, Wk) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true ->
+            xae_mres_revon(
+                Racc,
+                al_cons([2, Nb, nil], xae_mres_xs(al_cdr(al_cdr(X)), Nsc, al_cons([2, xae_mres_len(X), nil], Wk)))
+            );
+        false ->
+            B = al_car(Bs),
+            case ((is_list(B) andalso B =/= []) andalso (xae_mres_len(B) =:= 2)) of
+                true ->
+                    xae_mres_bn(
+                        al_cdr(Bs),
+                        Osc,
+                        Isstar,
+                        xae_mac_bind_one(al_car(B), Nsc),
+                        [[2, 2, nil] | [[
+                            0,
+                            al_car(al_cdr(B)),
+                            case al_truthy(Isstar) of
+                                true -> Nsc;
+                                false -> Osc
+                            end
+                        ] | al_cons([1, al_car(B)], Racc)]],
+                        al_wrap((Nb + 1)),
+                        X,
+                        Wk
+                    );
+                false ->
+                    xae_mres_bn(
+                        al_cdr(Bs),
+                        Osc,
+                        Isstar,
+                        xae_mac_bind_one(B, Nsc),
+                        al_cons([1, B], Racc),
+                        al_wrap((Nb + 1)),
+                        X,
+                        Wk
+                    )
+            end
+    end.
+
+%% Work items for `let`/`let*`/`par-let` (a malformed form stays as written).
+xae_mres_let(X, Isstar, Sc, Wk) ->
+    case ((xae_mres_len(X) < 2) orelse (xae_mres_len(al_car(al_cdr(X))) < 0)) of
+        true -> al_cons([1, X], Wk);
+        false -> xae_mres_bn(al_car(al_cdr(X)), Sc, Isstar, Sc, [[1, al_car(X)]], 0, X, Wk)
+    end.
+
+%% True for a `recv-match` timeout pattern `(:after ms ...)`.
+xae_mres_aft_p(Pat) ->
+    ((is_list(Pat) andalso Pat =/= []) andalso
+        is_atom(al_car(Pat)) andalso
+        (not al_null(al_car(Pat))) andalso
+        (string:lowercase(al_str(al_car(Pat))) =:= ":after") andalso
+        al_pairp(al_cdr(Pat))).
+
+%% Work items for one clause (mode 0 `cond`: every element; 1 `case`: keys stay; 2 `match` and 3 `recv-match`: the
+%% pattern stays and its names scope the arm, a `(:after ms)` timeout resolves in the outer scope).
+xae_mres_cl(Cl, Sc, Mode, Wk) ->
+    case (xae_mres_len(Cl) < 1) of
+        true -> al_cons([1, Cl], Wk);
+        false -> case (Mode =:= 0) of
+            true -> al_cons([5, Cl, Sc], Wk);
+            false -> case (Mode =:= 1) of
+                true -> al_cons([1, al_car(Cl)], xae_mres_xs(al_cdr(Cl), Sc, al_cons([2, xae_mres_len(Cl), nil], Wk)));
+                false -> case ((Mode =:= 3) andalso al_truthy(xae_mres_aft_p(al_car(Cl)))) of
+                    true -> [[1, caar(Cl)] | [[0, al_car(al_cdr(al_car(Cl))), Sc] | [[1, al_cdr(al_cdr(al_car(Cl)))] | [[4] | al_cons([4], xae_mres_xs(al_cdr(Cl), Sc, al_cons([2, xae_mres_len(Cl), nil], Wk)))]]]];
+                    false -> al_cons([1, al_car(Cl)], xae_mres_xs(
+    al_cdr(Cl),
+    xae_mac_clause_pat_lex(al_car(Cl), Sc),
+    al_cons([2, xae_mres_len(Cl), nil], Wk)
+))
+                end
+            end
+        end
+    end.
+
+%% Work items for the clauses (reversed in `rcls`), one value each, on top of `wk`.
+xae_mres_clr(Rcls, Sc, Mode, Wk) ->
+    case (Rcls =:= nil orelse Rcls =:= []) of
+        true -> Wk;
+        false -> xae_mres_clr(al_cdr(Rcls), Sc, Mode, xae_mres_cl(al_car(Rcls), Sc, Mode, Wk))
+    end.
+
+%% Work items resolving a proper list headed by the symbol named `hn`.
+xae_mres_form(X, Hn, Sc, Wk) ->
+    case al_truthy(xae_mres_opq_p(Hn)) of
+        true -> al_cons([1, X], Wk);
+        false -> case (Hn =:= "quasiquote") of
+            true -> case (xae_mres_len(X) =:= 2) of
+                true -> [[1, al_car(X)] | [[3, al_car(al_cdr(X)), 0, Sc] | al_cons([2, 2, nil], Wk)]];
+                false -> al_cons([1, X], Wk)
+            end;
+            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                true -> xae_mres_let(X, (Hn =:= "let*"), Sc, Wk);
+                false -> case (Hn =:= "lambda") of
+                    true -> xae_mres_lam(X, Sc, Wk);
+                    false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                        true -> case (xae_mres_len(X) >= 3) of
+                            true ->
+                                [[1, al_car(X)] | [[1, al_car(al_cdr(X))] | al_cons([0, al_nth(2, X), Sc], xae_mres_xs(
+    al_cdr(al_cdr(al_cdr(X))),
+    xae_mac_bind_ps(al_car(al_cdr(X)), Sc),
+    al_cons([2, xae_mres_len(X), nil], Wk)
+))]];
+                            false -> al_cons([1, X], Wk)
+                        end;
+                        false -> case ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) of
+                            true -> xae_mres_def(X, Sc, Wk);
+                            false -> case (Hn =:= "cond") of
+                                true -> al_cons([1, al_car(X)], xae_mres_clr(lists:reverse(al_cdr(X)), Sc, 0, al_cons([2, xae_mres_len(X), nil], Wk)));
+                                false -> case ((Hn =:= "case") orelse (Hn =:= "match")) of
+                                    true -> case (xae_mres_len(X) >= 2) of
+                                        true ->
+                                            [[1, al_car(X)] | al_cons([0, al_car(al_cdr(X)), Sc], xae_mres_clr(
+    lists:reverse(al_cdr(al_cdr(X))),
+    Sc,
+    case (Hn =:= "case") of
+        true -> 1;
+        false -> 2
+    end,
+    al_cons([2, xae_mres_len(X), nil], Wk)
+))];
+                                        false -> al_cons([1, X], Wk)
+                                    end;
+                                    false -> case (Hn =:= "recv-match") of
+                                        true -> al_cons([1, al_car(X)], xae_mres_clr(lists:reverse(al_cdr(X)), Sc, 3, al_cons([2, xae_mres_len(X), nil], Wk)));
+                                        false -> case al_truthy(xae_mres_spf_p(Hn)) of
+                                            true -> al_cons([6, X, Sc], Wk);
+                                            false -> al_cons([5, X, Sc], Wk)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Work items resolving one expression `x` in scope `sc`.
+xae_mres_ex(X, Sc, M, Cands, Wk) ->
+    case is_atom(X) of
+        true -> al_cons([1, xae_mres_sym(X, Sc, M, Cands)], Wk);
+        false -> case ((not (is_list(X) andalso X =/= [])) orelse (xae_mres_len(X) < 0)) of
+            true -> al_cons([1, X], Wk);
+            false -> case (al_null(al_car(X)) orelse (not is_atom(al_car(X)))) of
+                true -> al_cons([5, X, Sc], Wk);
+                false -> xae_mres_form(X, string:lowercase(al_str(al_car(X))), Sc, Wk)
+            end
+        end
+    end.
+
+%% Work items walking quasiquote template `q` at nesting depth `d`: only the expressions of depth-0 unquote holes resolve.
+xae_mres_qq(Q, D, Sc, Wk) ->
+    case (not (is_list(Q) andalso Q =/= [])) of
+        true -> al_cons([1, Q], Wk);
+        false ->
+            Hd = al_car(Q),
+            Hn = case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+                true -> string:lowercase(al_str(Hd));
+                false -> ""
+            end,
+            One = (al_pairp(al_cdr(Q)) andalso al_null(al_cdr(al_cdr(Q)))),
+            case (al_truthy(One) andalso ((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing"))) of
+                true -> [[1, Hd] | [case (D =:= 0) of
+    true -> [0, al_car(al_cdr(Q)), Sc];
+    false -> [3, al_car(al_cdr(Q)), al_wrap((D - 1)), Sc]
+end | al_cons([2, 2, nil], Wk)]];
+                false -> case (al_truthy(One) andalso (Hn =:= "quasiquote")) of
+                    true -> [[1, Hd] | [[3, al_car(al_cdr(Q)), al_wrap((D + 1)), Sc] | al_cons([2, 2, nil], Wk)]];
+                    false -> [[3, Hd, D, Sc] | [[3, al_cdr(Q), D, Sc] | al_cons([4], Wk)]]
+                end
+            end
+    end.
+
+%% Work-stack resolver (no native recursion over the output): item kinds 0 resolve an expression, 1 push a value,
+%% 2 build a list from the top n values, 3 walk a quasiquote template, 4 cons the top two values, 5 resolve every
+%% element of a list, 6 keep a list's head and resolve the rest. Returns the last value left.
+xae_mres_run(Wk, Vs, M, Cands) ->
+    case (Wk =:= nil orelse Wk =:= []) of
+        true -> al_car(Vs);
+        false ->
+            It = al_car(Wk),
+            Rem = al_cdr(Wk),
+            K = al_car(It),
+            case (K =:= 0) of
+                true -> xae_mres_run(xae_mres_ex(al_car(al_cdr(It)), al_nth(2, It), M, Cands, Rem), Vs, M, Cands);
+                false -> case (K =:= 1) of
+                    true -> xae_mres_run(Rem, al_cons(al_car(al_cdr(It)), Vs), M, Cands);
+                    false -> case (K =:= 2) of
+                        true -> xae_mres_run(Rem, xae_mres_pop(al_car(al_cdr(It)), Vs, al_nth(2, It)), M, Cands);
+                        false -> case (K =:= 3) of
+                            true -> xae_mres_run(xae_mres_qq(al_car(al_cdr(It)), al_nth(2, It), al_nth(3, It), Rem), Vs, M, Cands);
+                            false -> case (K =:= 4) of
+                                true -> xae_mres_run(Rem, al_cons(al_cons(al_car(al_cdr(Vs)), al_car(Vs)), al_cdr(al_cdr(Vs))), M, Cands);
+                                false -> case (K =:= 5) of
+                                    true -> xae_mres_run(
+                                        xae_mres_xs(
+                                            al_car(al_cdr(It)),
+                                            al_nth(2, It),
+                                            al_cons([2, xae_mres_len(al_car(al_cdr(It))), nil], Rem)
+                                        ),
+                                        Vs,
+                                        M,
+                                        Cands
+                                    );
+                                    false -> xae_mres_run(
+                                        al_cons([1, al_car(al_car(al_cdr(It)))], xae_mres_xs(
+                                            al_cdr(al_car(al_cdr(It))),
+                                            al_nth(2, It),
+                                            al_cons([2, xae_mres_len(al_car(al_cdr(It))), nil], Rem)
+                                        )),
+                                        Vs,
+                                        M,
+                                        Cands
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
 xae_mod_imp_only_set(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
@@ -3423,6 +4094,15 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

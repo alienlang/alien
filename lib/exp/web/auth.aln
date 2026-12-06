@@ -27,7 +27,8 @@
   ;; 1. Constant-Time Byte Comparison
   ;; ---------------------------------------------------------------------------
 
-  ;; Compare two byte strings in constant time with zero early-exit branch on byte mismatch.
+  ;; Compare two byte strings in constant time with zero early-exit branch on byte mismatch; only the lengths
+  ;; (public for every token, MAC and challenge compared here) decide the result without scanning.
   (def auth-ct-eq ((a str) (b str)) -> bool
     (crypto/ct-eq a b))
 
@@ -97,11 +98,11 @@
               (mb64 (crypto/base64url-nopad-encode mac)))
          (res/Ok (cat nb64 "." mb64))))))
 
-  ;; Constant-time verify that cookie-tok equals req-tok and carries a valid HMAC bound to (secret, session-id).
+  ;; Authenticate the request token before testing equality with the cookie, so a bad request tag cannot
+  ;; use MAC computation time to distinguish a matching cookie from a nonmatching cookie.
   (def csrf-verify ((secret str) (session-id str) (cookie-tok str) (req-tok str)) -> bool
     (if (or (fx< (len secret) 32) (fx= (len session-id) 0)
-            (fx= (len cookie-tok) 0) (fx= (len req-tok) 0)
-            (not (auth-ct-eq cookie-tok req-tok)))
+            (fx= (len cookie-tok) 0) (fx= (len req-tok) 0))
       nil
       (let* ((n (len req-tok))
              (dot (bytes-find-byte req-tok 0 46)))
@@ -118,7 +119,8 @@
                    ((res/Err _) nil)
                    ((res/Ok raw-mac)
                     (and (fx= (len raw-mac) 32)
-                         (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64)))))))))))))
+                         (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64))
+                         (auth-ct-eq cookie-tok req-tok))))))))))))
 
   ;; True iff method is in the strict CSRF safe-method allowlist (GET, HEAD, OPTIONS).
   (def csrf-safe-method-p ((method str)) -> bool

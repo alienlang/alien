@@ -340,7 +340,7 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
             (Rtn =:= "rt_b_f64_sqrt") orelse
             (Rtn =:= "rt_f64_box") orelse
             (Rtn =:= "rt_b_f64_vec_ref") orelse
-            al_truthy(xa_word_rt_f64_p(Rtn)) orelse
+            (xa_word_rt_kind(Rtn) =:= "f64") orelse
             (Rtn =:= "rt_b_f32_vec_ref") orelse
             (Rtn =:= "rt_b_f32_vec_sum") orelse
             (Rtn =:= "rt_b_f32_vec_dot") orelse

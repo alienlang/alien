@@ -329,18 +329,33 @@
     ((equal w "Gliese") 5)
     (t 0)))
 
-;; Serialize one post DbRow into JSON, applying caption-prefix from live backend.aln config.
+;; Canonical author popularity score matching users_dim in AlienDW.
+(def- author-pop-of ((handle str)) -> i64
+  (cond
+    ((equal handle "@nova") 88)
+    ((equal handle "@orion") 74)
+    ((equal handle "@lyra") 92)
+    ((equal handle "@vega") 65)
+    ((equal handle "@solis") 81)
+    ((equal handle "@kael") 58)
+    (t 60)))
+
+;; Serialize one post DbRow into JSON, preserving raw stored caption_len before display prefix.
 (def- post-to-json ((r dbt/DbRow) (bms (map i64 i64)) (ccnts (map i64 i64)) (prefix str)) -> str
   (let* ((pid (dbt/dbrow-pk r))
          (w (row-str r 1))
-         (cap (cat prefix (row-str r 3)))
+         (auth (row-str r 2))
+         (raw-cap (row-str r 3))
+         (cap (cat prefix raw-cap))
          (saved (if (has bms pid) "true" "false"))
          (cmts (get-or ccnts pid 0)))
     (cat "{\"id\":" (str pid)
          ",\"world\":" (json/quote-str w)
          ",\"world_idx\":" (str (world-idx-of w))
-         ",\"author\":" (json/quote-str (row-str r 2))
+         ",\"author\":" (json/quote-str auth)
+         ",\"author_pop\":" (str (author-pop-of auth))
          ",\"caption\":" (json/quote-str cap)
+         ",\"caption_len\":" (str (len raw-cap))
          ",\"photo\":" (json/quote-str (row-str r 4))
          ",\"likes\":" (str (row-int r 5))
          ",\"created_at\":" (str (row-int r 6))
@@ -411,6 +426,7 @@
          ",\"default_sort\":" (json/quote-str (bev/backendcfg-default-sort cfg))
          ",\"feed_limit\":" (str (bev/backendcfg-feed-limit cfg))
          ",\"caption_prefix\":" (json/quote-str (bev/backendcfg-caption-prefix cfg))
+         ",\"ml_rank_mode\":" (json/quote-str (bev/backendcfg-ml-rank-mode cfg))
          ",\"require_auth\":" (if (bev/backendcfg-require-auth cfg) "true" "false")
          ",\"custom_routes\":" (strs-to-json rnames t (strbuf-push-str! (strbuf-new 64) "[")) "}")))
 
@@ -562,22 +578,27 @@
                     ",\"csrf\":" (json/quote-str csrf) "}")))
     (make-resp-envelope 200 "application/json" body "POST /api/auth/session" snap g cfg routes "" "" "" "")))
 
-;; GET /api/feed: query posts via secondary indexes, apply backend.aln sort/limit/prefix.
+;; GET /api/feed: query posts via secondary indexes; candidates=1 returns up to 100 posts for ML ranking.
 (def- handle-feed ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
-                   (routes (list bev/UserRoute)) (qmap (map str str))) -> str
+                   (routes (list bev/UserRoute)) (qmap (map str str)) (now-u i64)) -> str
   (let* ((world (get-or qmap "world" ""))
          (sort-m (get-or qmap "sort" (bev/backendcfg-default-sort cfg)))
+         (cand-p (equal (get-or qmap "candidates" "0") "1"))
+         (lim (if cand-p 100 (bev/backendcfg-feed-limit cfg)))
          (raw-rows (if (or (equal world "") (equal world "all") (equal world "All"))
                      (dbs/db-snap-all-rows snap 1)
                      (dbs/db-index-eq snap 1 "idx_world" (dbt/DbText world))))
          (sorted (sort-posts raw-rows sort-m))
-         (capped (take-rows sorted (bev/backendcfg-feed-limit cfg) nil))
+         (capped (take-rows sorted lim nil))
          (bms (user-bookmarks-map snap 1))
          (ccnts (comment-counts-map snap))
          (arr (posts-to-json capped bms ccnts (bev/backendcfg-caption-prefix cfg) t
                 (strbuf-push-str! (strbuf-new 512) "[")))
          (body (cat "{\"tx_id\":" (str (dbs/dbsnap-tx-id snap))
+                    ",\"now_unix\":" (str now-u)
                     ",\"site_title\":" (json/quote-str (bev/backendcfg-site-title cfg))
+                    ",\"ml_rank_mode\":" (json/quote-str (bev/backendcfg-ml-rank-mode cfg))
+                    ",\"feed_limit\":" (str (bev/backendcfg-feed-limit cfg))
                     ",\"sort\":" (json/quote-str sort-m)
                     ",\"total\":" (str (len raw-rows))
                     ",\"posts\":" arr "}")))
@@ -915,6 +936,7 @@
                   (cat "{\"ok\":true,\"routes\":" (str (len (bev/backendprog-routes prog)))
                        ",\"like_step\":" (str (bev/backendcfg-like-step cfg))
                        ",\"default_sort\":" (json/quote-str (bev/backendcfg-default-sort cfg))
+                       ",\"ml_rank_mode\":" (json/quote-str (bev/backendcfg-ml-rank-mode cfg))
                        ",\"site_title\":" (json/quote-str (bev/backendcfg-site-title cfg)) "}")
                   out-buf out-cap))))))))))
 
@@ -961,7 +983,7 @@
                    (pmap (params-vec-to-map (wr/routematch-params m) 0 (len (wr/routematch-params m)) (map))))
               (cond
                 ((fx= rid 1) (handle-auth-session snap g cfg routes now-u))
-                ((fx= rid 2) (handle-feed snap g cfg routes qmap))
+                ((fx= rid 2) (handle-feed snap g cfg routes qmap now-u))
                 ((fx= rid 3) (handle-get-post snap g cfg routes (get-or pmap "id" "")))
                 ((fx= rid 8) (handle-ssr-post snap g cfg routes (get-or pmap "id" "")))
                 ((fx= rid 10)

@@ -163,8 +163,8 @@
       (if (and (not (null r)) (equal (cdr r) (burst-msg i))) (read-burst (car r) (fx+ i 1) n) nil))))
 
 ;; Burst server: once all 60 records have arrived, the first read (with a wait) must read them all ahead, so after
-;; a write (which must keep the buffer) and closing the raw socket the other 59 are still served by timeout-0 polls,
-;; from the buffer alone.
+;; a write (which must keep the buffer) and the client closing its socket (so any socket read would see EOF) the
+;; other 59 are still served by timeout-0 polls, from the buffer alone.
 (def- burst-server ((lfd i64) (cert (pair str str)) (parent (pid (list sym)))) -> bool (!io !fs-ro !actors)
   (let ((conn (tls/acr-tls-accept lfd (car cert) (cdr cert) 15000)))
     (if (null conn) (progn (send parent (list 'srv 'accept-failed)) nil)
@@ -173,8 +173,10 @@
         (let* ((r (tls/acr-tls-read conn 10000))
                (first-ok (and (not (null r)) (equal (cdr r) (burst-msg 0))))
                (c1 (if first-ok (tls/acr-tls-write (car (need "first" r)) "ack") nil))
-               (_c (net/acr-tcp-close (tlsconn-fd conn)))
-               (rest (if (null c1) nil (read-burst c1 1 60))))
+               (_a (send parent (list 'srv 'acked)))
+               (go (recv-match ('go t) ((:after 10000) nil)))
+               (rest (if (or (null c1) (not go)) nil (read-burst c1 1 60))))
+          (net/acr-tcp-close (tlsconn-fd conn))
           (send parent (list 'srv (if (null rest) 'burst-failed 'burst-ok))))))))
 
 ;; Hostile-input server: each accepted connection must end in nil within its bound. Reports one tag per case.
@@ -236,11 +238,13 @@
 (def- test-burst ((cert (pair str str)) (pin str)) -> bool (!io !fs-ro !actors)
   (let* ((lr (need "listen" (net/acr-tcp-listen-opt 0)))
          (parent (self))
-         (_s (spawn (lambda () (burst-server (car lr) cert parent)) nil))
+         (s (spawn (lambda () (burst-server (car lr) cert parent)) nil))
          (c0 (need "connect" (tls/acr-tls-connect-pinned "127.0.0.1" (cdr lr) pin 15000)))
          (c1 (need "burst" (write-all c0 (burst-list 0 60)))))
-    (expect-srv 'burst-ok "60 records queued behind Finished are read ahead, kept across a write and polled after close")
-    (tls/acr-tls-close c1)
+    (expect-srv 'acked "server read the first burst record and answered")
+    (net/acr-tcp-close (tlsconn-fd c1))
+    (send s 'go)
+    (expect-srv 'burst-ok "60 records queued behind Finished are read ahead, kept across a write and polled after peer close")
     (net/acr-tcp-close (car lr))))
 
 ;; Raw bytes behind the handshake: an oversized length (rejected without waiting for its body), a truncated record

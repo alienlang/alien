@@ -1,4 +1,4 @@
-// Host controller for the 18-export Wasm interface: 4-phase transaction, intake, recovery, poisoning (§4).
+// Wasm host controller.
 import { AM, AmInvalid, decodeAmbp, decodeAmef, encodeEvBatch, trsInvert, utf8Len } from "./am_web_codec.mjs";
 import { TextMeasurer, watchMeasureEnv } from "./am_web_measure.mjs";
 import { AlienWebNativeRegistry, dispatchNative, installStandardServices } from "./am_web_native.mjs";
@@ -52,7 +52,7 @@ export class AlienWebHost {
     new Uint8Array(this.mem.buffer).set(b, p);
     return true;
   }
-  guard(fn) { // fail closed: an unexpected host exception faults instead of escaping
+  guard(fn) {
     try { return fn(); } catch (e) { if (e !== HALT) try { this.fault("host: " + e); } catch { /* HALT */ } return -1; }
   }
   start(bc) {
@@ -116,7 +116,7 @@ export class AlienWebHost {
     const permit = issuePermit(ev, this.nav);
     try {
       this.coal.flush();
-      this.drain(1); // post-FULL_RESET cancels still precede fresh input
+      this.drain(1);
       if (!this.busy && this.live(r)) this.guard(() => this.turn([r], permit));
     } finally { permit?.revoke(); }
     this.drain();
@@ -139,8 +139,10 @@ export class AlienWebHost {
     return n ? n.mount === r.snap[0] && n.bind === r.snap[1] && h && r.handler === h : r.handler === h && (h || r.kind === 6);
   }
   viewport() {
-    const w = this.win, vv = w.visualViewport, vp = this.rec.vp = { wQ4: Math.round((vv?.width ?? w.innerWidth ?? 0) * 16),
-      hQ4: Math.round((vv?.height ?? w.innerHeight ?? 0) * 16), safeTopQ4: 0, safeBotQ4: 0 };
+    const w = this.win, v = w.visualViewport, m = this.rec.mount, r = m?.getBoundingClientRect?.();
+    const mh = m?.clientHeight || 0, kb = mh && v?.height && (v.scale || 1) <= 1.01 && r ? Math.max(0, r.top + mh - ((v.offsetTop || 0) + v.height)) : 0;
+    const ch = mh ? Math.max(0, mh - kb) : (v?.height || w.innerHeight || 0);
+    const vp = this.rec.vp = { wQ4: Math.round((m?.clientWidth || v?.width || w.innerWidth || 0) * 16), hQ4: Math.round(ch * 16), safeTopQ4: 0, safeBotQ4: 0, kb };
     this.enqueue({ kind: 1, arg0: Math.max(16, Math.min(128, Math.round((w.devicePixelRatio || 1) * 16))), arg1: vp.wQ4, arg2: vp.hQ4, aux: this.envGen });
   }
   navPop(done) { this.enqueue({ kind: 7, arg1: Math.max(0, this.rec.committed.stack.length - 1), arg3: this.epoch(), done }); }
@@ -209,7 +211,7 @@ export class AlienWebHost {
     this.ledger = prep.nextLedger;
     if (reset) {
       this.gestures.reset();
-      try { // failure-atomic: build fully, commit to the queue, THEN clear the snapshot
+      try {
         this.cancelQ = this.cancelQ.concat(buildCancelBatch(this.preReset, (i, k) => this.bound(i, k), viewEpoch));
         this.preReset = EMPTY_LEDGER;
       } catch { /* snapshot and queue stay intact */ }
@@ -268,15 +270,15 @@ const meta = (n) => globalThis.document?.querySelector?.(`meta[name="${n}"]`)?.c
 export async function boot() {
   const doc = document, win = window;
   for (const el of [doc.documentElement, doc.body]) el.style.overscrollBehaviorY = "contain";
-  const [mod, bc] = await Promise.all([fetch(meta("alien-wasm")).then((r) => r.arrayBuffer()).then((b) => WebAssembly.instantiate(b, {})),
-    fetch(meta("alien-ambc")).then((r) => r.arrayBuffer())]);
+  const ab = (n) => fetch(meta(n)).then((r) => r.arrayBuffer());
+  const [mod, bc] = await Promise.all([ab("alien-wasm").then((b) => WebAssembly.instantiate(b, {})), ab("alien-ambc")]);
   const host = new AlienWebHost({ wasm: mod.instance, mount: doc.getElementById("app"), history: win.history, tier: 2,
     assetUrl: (id) => meta("alien-assets") + id });
   win.addEventListener("resize", () => host.viewport());
   win.addEventListener("popstate", (e) => host.modal.pop(e));
   win.addEventListener("pageshow", (e) => e.persisted && host.modal.resume());
   host.start(new Uint8Array(bc));
-  if (doc.getElementById("aw-dev-cfg")) { // dev server page: never register the SW
+  if (doc.getElementById("aw-dev-cfg")) {
     if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win });
   } else if (navigator.serviceWorker) {
     const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./" }), sw = navigator.serviceWorker;

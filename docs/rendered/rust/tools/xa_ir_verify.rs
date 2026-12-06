@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 13 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -30,7 +30,13 @@ pub fn xav_print_help() -> Val {
     print("Usage: alien-ir-verify [options]");
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2");
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
+    print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
+    print("  --ct-check <fn>:<i,j,...>");
+    print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
+    print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file");
+    print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
+    print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
     print(xav_self_test_usage());
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
@@ -108,8 +114,12 @@ pub fn xav_default_cfg() -> XaiCfgMap {
     let m_6 = map_put(m_5, "compiler", None);
     let m_7 = map_put(m_6, "jobs", 8);
     let m_8 = map_put(m_7, "verbose", None);
-    let m_9 = map_put(m_8, "help", None);
-    m_9
+    let m_9 = map_put(m_8, "strict-unpriv", None);
+    let m_10 = map_put(m_9, "help", None);
+    let m_11 = map_put(m_10, "ct-specs", None);
+    let m_12 = map_put(m_11, "ct-declass", None);
+    let m_13 = map_put(m_12, "ct-level", "both");
+    m_13
 }
 
 /// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -135,8 +145,12 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
         let rem = tail(args);
         if ((a == "--help") || (a == "-h")) {
             xav_parse_args_loop(rem, map_put(cfg, "help", true))
-        } else if ((a == "--verbose") || (a == "-v")) {
+        } else if (a == "--verbose") {
             xav_parse_args_loop(rem, map_put(cfg, "verbose", true))
+        } else if (a == "-v") {
+            xav_parse_args_loop(rem, map_put(cfg, "verbose", true))
+        } else if (a == "--strict-unpriv") {
+            xav_parse_args_loop(rem, map_put(cfg, "strict-unpriv", true))
         } else if (a == "--check-encoder") {
             xav_parse_args_loop(rem, map_put(cfg, "check-encoder", true))
         } else if (a == "--self-test") {
@@ -164,6 +178,24 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
                 cons(None, "missing value for --air-file")
             } else {
                 xav_parse_args_loop(tail(rem), map_put(cfg, "air-file", head(rem)))
+            }
+        } else if (a == "--ct-check") {
+            if rem.is_none() {
+                cons(None, "missing value for --ct-check")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "ct-specs", xav_append_fast(cfg.get("ct-specs"), vec![head(rem)])))
+            }
+        } else if (a == "--ct-declassify") {
+            if rem.is_none() {
+                cons(None, "missing value for --ct-declassify")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "ct-declass", cons(head(rem), cfg.get("ct-declass"))))
+            }
+        } else if (a == "--ct-level") {
+            if (rem.is_none() || (!((head(rem) == "a") || (head(rem) == "b") || (head(rem) == "both")))) {
+                cons(None, "invalid --ct-level value (expected a, b or both)")
+            } else {
+                xav_parse_args_loop(tail(rem), map_put(cfg, "ct-level", head(rem)))
             }
         } else if (a == "--compiler") {
             if rem.is_none() {
@@ -199,7 +231,7 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     if (!al_truthy(&(xav_file_exists_p(lp)))) {
         xav_finish(td, t0, None, concat("source file not found: ", lp))
     } else {
-        let rt_tbls = xav_make_rt_tables();
+        let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
         let (ok1, m1, af1, mf1, mi1) = xav_verify_lisp_air_rt(comp, lp, td, "file_air", None, rt_tbls);
         if ok1.is_none() {
             xav_finish(td, t0, None, concat(lp, " (AIR): ", m1))
@@ -219,6 +251,41 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     }
 }
 
+/// Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
+/// --file produced by the compiler; returns exit code 0 only when every check passes.
+// !caps: (!io !fs-ro !exec !try)
+pub fn xav_run_ct_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
+    let specs = cfg.get("ct-specs");
+    let lvl = cfg.get("ct-level");
+    let dc = cfg.get("ct-declass");
+    if (!cfg.get("air-file").is_none()) {
+        if al_truthy(&(xcb_run_dump(cfg.get("air-file"), specs, "dump", lvl, dc, xav_make_rt_tables()))) {
+            0
+        } else {
+            1
+        }
+    } else if cfg.get("file").is_none() {
+        xav_err("--ct-check requires --file <aln> or --air-file <dump>")
+    } else if (!al_truthy(&(xav_file_exists_p(cfg.get("file"))))) {
+        xav_err(concat("source file not found: ", cfg.get("file")))
+    } else if (!al_truthy(&(xav_file_exists_p(cfg.get("compiler"))))) {
+        xav_err(concat("compiler not found: ", cfg.get("compiler")))
+    } else {
+        let td_res = xav_mktemp_dir();
+        if head(td_res).is_none() {
+            xav_err(tail(td_res))
+        } else {
+            let ok = xcb_run_file(cfg.get("compiler"), cfg.get("file"), tail(td_res), specs, lvl, dc);
+            xav_rm_rf(tail(td_res));
+            if al_truthy(&(ok)) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
 /// Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
@@ -230,9 +297,12 @@ pub fn xa_cli_main() -> Val {
         let cfg = xav_fill_defaults(tail(pres));
         if al_truthy(&(cfg.get("help"))) {
             xav_print_help()
+        } else if (!cfg.get("ct-specs").is_none()) {
+            xav_run_ct_mode(cfg, t0)
         } else if (!cfg.get("air-file").is_none()) {
             let ap = cfg.get("air-file");
-            let (ok, msg, af, mf, mi) = xav_verify_air_file(ap);
+            let rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"));
+            let (ok, msg, af, mf, mi) = xav_verify_air_file_rt(ap, rt_tbls);
             if al_truthy(&(ok)) {
                 xav_finish(None, t0, true, concat("air-file=", ap, " air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string()))
             } else {

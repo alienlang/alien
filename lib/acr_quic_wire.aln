@@ -334,10 +334,11 @@
   ;; Derive 32 independent bytes for purpose label from a connection seed.
   (def seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
 
-  ;; 32-byte seed from three kernel CSPRNG UUIDs.
+  ;; Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+  ;; BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
   (def random-seed () -> str !fs-ro
-    (sha256 (cat (read-file "/proc/sys/kernel/random/uuid") (read-file "/proc/sys/kernel/random/uuid")
-                 (read-file "/proc/sys/kernel/random/uuid"))))
+    (let ((r (sys-random-bytes 32)))
+      (if (fx= (len r) 32) r (error "acr_quic: OS CSPRNG returned short output"))))
 
   ;; Sum the in-flight bytes of sent packets.
   (def (sent-bytes f) ((ps (list (QSent f))) (acc i64)) -> i64
