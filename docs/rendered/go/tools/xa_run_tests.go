@@ -2930,6 +2930,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/jsonschema/run.aln",
 		"bench/jsonschema/alien_arm.aln",
 		"bench/jsonschema/fixtures.aln",
+		"bench/datalog/fixtures.aln",
+		"bench/datalog/datalog_alien.aln",
+		"bench/datalog/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3168,6 +3171,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_jsonschema_test.aln",
 		"tests/exp_jsonschema_hostile_test.aln",
 		"tests/exp_jsonschema_regress_test.aln",
+		"tests/exp_datalog_test.aln",
+		"tests/exp_datalog_hostile_test.aln",
 	}
 	return append(
 		srcFs,
@@ -4129,6 +4134,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-jsonschema-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"jsonschema"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-datalog-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"datalog"}),
 			envS,
 			wd,
 			nil,
