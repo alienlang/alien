@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 110 fns, 7 structs | 80 effectful]
+// [Alien pure view (go) | 111 fns, 7 structs | 80 effectful]
 // effects: spawn=7
 package acr_http
 
@@ -1696,22 +1696,39 @@ func serveResponse[V any](fd int64, resp map[AlSym]V, ka bool, headP bool, wrTmo
 	}
 }
 
-// Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-// content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
+// Last canonical response on this connection: #(status body content-type wire head-p headers).
+// The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
 type WireCache = []any
 
-// Placeholder cache that never matches: an empty wire marks it unused.
+// Start each connection with no response to reuse.
 // local
 func emptyWireCache() WireCache {
-	return []any{0, "", "", ""}
+	return []any{0, "", nil, "", nil, nil}
 }
 
-// Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-// A response with the identical status, body string and content-type objects as the cached one reuses its wire
-// bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+// Inspect a fresh response header map only when it is not the cached single-entry map.
+// local
+func repeatContentType[H any](headers0 H, cache WireCache) *string {
+	headers := func() any { if (0 == 1) { return alSym("headers") }; return headers0 }()
+	if ((!(alAt(cache, 5) == nil)) && alEq(headers, alAt(cache, 5))) {
+		return alNarrow[*string](alAt(cache, 2))
+	} else if (mapp(headers) && (alLen(headers) == 1)) {
+		ct := alGet(headers, "content-type")
+		if stringp(ct) {
+			return ct
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return nil
+	}
+}
+
+// Always run the handler. Only reuse response framing when status, body and content-type objects
+// match and both requests agree on HEAD. Returns the next cache, or nil to stop.
 // local
 // !caps: (!io !actors !e)
-func serveRepeatRequest[V any](fd int64, handler func(HttpReq) map[AlSym]V, req HttpReq, headP bool, wrTmo int64, cache WireCache) *WireCache {
+func serveKeepAlive[V any](fd int64, handler func(HttpReq) map[AlSym]V, req HttpReq, headP bool, wrTmo int64, cache WireCache) *WireCache {
 	resp := handler(req)
 	if ((!mapp(resp)) ||
 		(alHas(resp, alSym(":streamed")) && (!(alGet(resp, alSym(":streamed")) == nil)))) {
@@ -1723,15 +1740,15 @@ func serveRepeatRequest[V any](fd int64, handler func(HttpReq) map[AlSym]V, req 
 	} else {
 		s0 := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
 		status := func() any { if (numberp(s0) && (!f64p(s0))) { return alInt(s0) }; return 200 }()
-		h0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
-		hdrs := func() any { if mapp(h0) { return coerceRespHdrs(h0) }; return map[any]any{} }()
+		hdrs0 := func() any { if alHas(resp, alSym(":headers")) { return alGet(resp, alSym(":headers")) }; return nil }()
 		b0 := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
 		body0 := func() any { if stringp(b0) { return b0 }; return "" }()
-		ct := func() any { if (alLen(hdrs) == 1) { return alGet(hdrs, "content-type") }; return nil }()
-		if ((alLen(alAt(cache, 3)) > 0) &&
+		ct := repeatContentType(hdrs0, cache)
+		if ((!(ct == nil)) &&
 			(status == alAt(cache, 0)) &&
 			alEq(body0, alAt(cache, 1)) &&
-			alEq(ct, alAt(cache, 2))) {
+			alEq(ct, alAt(cache, 2)) &&
+			alEq(headP, alAt(cache, 4))) {
 			if alTruthy(writeHttpWire(fd, alAt(cache, 3), wrTmo)) {
 				return cache
 			} else {
@@ -1758,7 +1775,14 @@ func serveRepeatRequest[V any](fd int64, handler func(HttpReq) map[AlSym]V, req 
 					nil,
 				)
 				if alTruthy(writeHttpWire(fd, wire, wrTmo)) {
-					return []any{func() any { if (status == 200) { return 200 }; return 404 }(), body0, ct, wire}
+					return []any{
+						func() any { if (status == 200) { return 200 }; return 404 }(),
+						body0,
+						ct,
+						wire,
+						headP,
+						func() any { if mapp(hdrs0) { return coerceRespHdrs(hdrs0) }; return nil }(),
+					}
 				} else {
 					panic("non-exhaustive")
 				}
@@ -1771,8 +1795,8 @@ func serveRepeatRequest[V any](fd int64, handler func(HttpReq) map[AlSym]V, req 
 	}
 }
 
-// Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-// back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+// Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+// the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
 // local
 // !caps: (!io !actors !e)
 func connServeRepeated[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64, wire string, req HttpReq, headP bool, want int64, rdTmo int64, wrTmo int64, cache WireCache) AlSym {
@@ -1782,7 +1806,7 @@ func connServeRepeated[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg H
 	} else if (alLen(chunk) == 0) {
 		return alSym("eof")
 	} else if ((remReqs > 1) && alEqual(chunk, wire)) {
-		next := serveRepeatRequest(fd, handler, req, headP, wrTmo, cache)
+		next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
 		if (next == nil) {
 			return alSym("done")
 		} else {
@@ -1801,14 +1825,14 @@ func connServeRepeated[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg H
 			)
 		}
 	} else {
-		return connServeLoop(fd, chunk, 0, handler, cfg, remReqs)
+		return connServeLoop(fd, chunk, 0, handler, cfg, remReqs, cache)
 	}
 }
 
 // Serves sequential requests, retaining an unread pipeline suffix via its cursor.
 // local
 // !caps: (!io !actors !e)
-func connServeLoop[V any](fd int64, buf string, start int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64) AlSym {
+func connServeLoop[V any](fd int64, buf string, start int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, remReqs int64, cache WireCache) AlSym {
 	if (remReqs <= 0) {
 		return alSym("max-requests")
 	} else {
@@ -1835,25 +1859,31 @@ func connServeLoop[V any](fd int64, buf string, start int64, handler func(HttpRe
 			req := func() any { if alEq(reqKa, ka) { return req0 }; return alPut(req0, alSym(":keep-alive"), ka) }()
 			wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
 			headP := alEqual(alGet(req, alSym(":method")), "HEAD")
-			if (!(alTruthy(serveTcpRequest(fd, handler, req, ka, headP, wrTmo)))) {
+			if (!alTruthy(ka)) {
+				serveTcpRequest(fd, handler, req, nil, headP, wrTmo)
 				return alSym("done")
-			} else if alTruthy(alAt(rr, 5)) {
-				lim := alWrap((alGet(cfg, alSym(":max-header-bytes")) + 4))
-				return connServeRepeated(
-					fd,
-					handler,
-					cfg,
-					alWrap((remReqs - 1)),
-					nextBuf,
-					req,
-					headP,
-					func() any { if (lim < 4096) { return lim }; return 4096 }(),
-					alGet(cfg, alSym(":read-timeout-ms")),
-					wrTmo,
-					emptyWireCache(),
-				)
 			} else {
-				return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)))
+				next := serveKeepAlive(fd, handler, req, headP, wrTmo, cache)
+				if (next == nil) {
+					return alSym("done")
+				} else if alTruthy(alAt(rr, 5)) {
+					lim := alWrap((alGet(cfg, alSym(":max-header-bytes")) + 4))
+					return connServeRepeated(
+						fd,
+						handler,
+						cfg,
+						alWrap((remReqs - 1)),
+						nextBuf,
+						req,
+						headP,
+						func() any { if (lim < 4096) { return lim }; return 4096 }(),
+						alGet(cfg, alSym(":read-timeout-ms")),
+						wrTmo,
+						next,
+					)
+				} else {
+					return connServeLoop(fd, nextBuf, nextStart, handler, cfg, alWrap((remReqs - 1)), next)
+				}
 			}
 		}
 	}
@@ -1897,7 +1927,15 @@ func lingerDrainLoop(fd int64, deadlineNs int64) bool {
 // !caps: (!io !actors !e)
 func connActor[V any](fd int64, handler func(HttpReq) map[AlSym]V, cfg Httpcfg, reaper AlPid[HttpReaperMsg]) AlSym {
 	{
-		tag := connServeLoop(fd, "", 0, handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
+		tag := connServeLoop(
+			fd,
+			"",
+			0,
+			handler,
+			cfg,
+			alGet(cfg, alSym(":max-keep-alive-requests")),
+			emptyWireCache(),
+		)
 		if (alEq(tag, alSym("eof")) || alEq(tag, alSym("eof-partial"))) {
 			_ = nil
 		} else {
