@@ -2952,10 +2952,6 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![3, 3, "rt_ffi_span_eq", "ffi"]
     } else if (hn == "ffi-copy-at") {
         vec![5, 5, "rt_ffi_copy_at", "ffi"]
-    } else if (hn == "ffi-scan-copy-json-str") {
-        vec![6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
-    } else if (hn == "ffi-parse-i64-to") {
-        vec![5, 5, "rt_ffi_parse_i64_to", "ffi"]
     } else if (hn == "ffi-read-f64-vec") {
         vec![2, 2, "rt_ffi_read_f64_vec", "ffi"]
     } else if (hn == "ffi-read-f64-vec-into!") {

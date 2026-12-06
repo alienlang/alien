@@ -3,6 +3,8 @@
 ;;; Uploads pure Tensors to alien-ml-rt, downloads realized runtime Tensors (materializing
 ;;; strided views if needed), and lowers arbitrary lazy Tensor DAGs into a single
 ;;; transactional BATCH_RUN RPC with deterministic 120-bit ID memoization and zero handle leaks.
+;;; CPU graphs lower through exp.ml.cpu_lower and share exp.ml.exec_wire's marshalling with the
+;;; in-process transport API (ml-*-via!); this module keeps sessions, plans and CUDA lowering.
 
 (module exp.ml.exec_rt
   (import exp.str :as s)
@@ -10,6 +12,7 @@
   (import exp.ml.bin_codec :as bc)
   (import exp.ml.shape :as sh)
   (import exp.ml.tensor :as ten)
+  (import exp.ml.shape_fast :as shf)
   (import exp.ml.runtime :as rt)
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
@@ -20,139 +23,22 @@
   (import exp.ml.mixed_precision :as mp)
   (import exp.ml.cuda_fuse_lower :as fz)
   (import exp.ml.cuda_mem_plan :as mem)
+  (import exp.ml.exec_wire :as ew)
+  (import exp.ml.cpu_lower :as cl)
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
-          ml-plan-compile! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose)
+          ml-plan-compile! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
+          ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
+          ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via!)
 
   ;; ---------------------------------------------------------------------------
   ;; Scalar and wire-format helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the ASCII code of the lowercase hexadecimal digit for a 4-bit nibble in [0, 15].
-  (def- hex-ascii ((d i64)) -> i64
-    (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
-
-  ;; Packs the 4 hex digits of a 16-bit value, most significant first, as one little-endian word.
-  (def- hex4-word ((u i64)) -> i64
-    (fxor (fxor (hex-ascii (fxand (fxshr u 12) 15)) (fxshl (hex-ascii (fxand (fxshr u 8) 15)) 8))
-          (fxor (fxshl (hex-ascii (fxand (fxshr u 4) 15)) 16) (fxshl (hex-ascii (fxand u 15)) 24))))
-
-  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string in one allocation.
-  (def- u16-to-hex4 ((v i64)) -> str
-    (bytes-u32 (hex4-word (fxand v 65535))))
-
-  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (bytes-u32 (hex4-word (fxshr u 16))) (bytes-u32 (hex4-word (fxand u 65535))))))
-
-  ;; Converts an Alien numeric or boolean value to f64.
-  (def- to-f64 ((v any)) -> f64
-    (cond
-      ((f64p v) v)
-      ((numberp v) (f64 v))
-      ((eq v t) 1.0)
-      ((null v) 0.0)
-      (t (error "exec_rt: cannot convert value to f64"))))
-
-  ;; Formats a scalar value for the V1 FILL wire protocol, returning (ok . str) or (err . msg).
-  (def- format-fill-scalar ((dt sym) (val any)) -> (pair sym str)
-    (cond
-      ((eq dt 'f16)
-       (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits (to-f64 val))))))
-      ((eq dt 'bf16)
-       (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
-      ((eq dt 'f32)
-       (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
-      ((eq dt 'f64)
-       (let ((bits (bc/f64-to-bits (to-f64 val))))
-         (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))
-      ((eq dt 'bool)
-       (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
-      (t (cons 'ok (str val)))))
-
-  ;; Describes the V1 CPU fusion wire contract. Optional refs use 0, never h:0.
-  (def- cpu-fused-schema ((verb sym)) -> (list any)
-    (cond
-      ((eq verb 'rmsnorm-fwd) '("CPU_RMSNORM_FWD" ref ref i64 i64 f64))
-      ((eq verb 'rmsnorm-bwd-dx) '("CPU_RMSNORM_BWD_DX" ref ref ref i64 i64 f64))
-      ((eq verb 'rmsnorm-bwd-dw) '("CPU_RMSNORM_BWD_DW" ref ref ref i64 i64 f64))
-      ((eq verb 'layernorm-fwd) '("CPU_LAYERNORM_FWD" ref opt-ref opt-ref i64 i64 f64))
-      ((eq verb 'layernorm-bwd-dx) '("CPU_LAYERNORM_BWD_DX" ref ref opt-ref i64 i64 f64))
-      ((eq verb 'softmax-fwd) '("CPU_SOFTMAX_FWD" ref i64 i64))
-      ((eq verb 'softmax-bwd) '("CPU_SOFTMAX_BWD" ref ref i64 i64))
-      ((eq verb 'gelu-tanh-fwd) '("CPU_GELU_TANH_FWD" ref))
-      ((eq verb 'swiglu-fwd) '("CPU_SWIGLU_FWD" ref ref))
-      ((eq verb 'swiglu-bwd-gate) '("CPU_SWIGLU_BWD_GATE" ref ref ref))
-      ((eq verb 'swiglu-bwd-up) '("CPU_SWIGLU_BWD_UP" ref ref))
-      ((eq verb 'rope-neox-fwd) '("CPU_ROPE_NEOX_FWD" ref i64 i64 i64 i64 i64 f64))
-      ((eq verb 'rope-neox-bwd) '("CPU_ROPE_NEOX_BWD" ref i64 i64 i64 i64 i64 f64))
-      ((eq verb 'sdpa-fwd) '("CPU_SDPA_FWD" ref ref ref i64 i64 i64 i64 flag f64))
-      ((eq verb 'sdpa-bwd-q) '("CPU_SDPA_BWD_Q" ref ref ref ref ref i64 i64 i64 i64 flag f64))
-      ((eq verb 'sdpa-bwd-kv) '("CPU_SDPA_BWD_KV" ref ref ref ref ref i64 i64 i64 i64 flag f64 flag))
-      ((eq verb 'ce-fwd) '("CPU_CE_FWD" ref ref i64 i64 i64))
-      ((eq verb 'ce-bwd) '("CPU_CE_BWD" ref ref ref i64 i64 i64))
-      ((eq verb 'linear-bias) '("CPU_LINEAR_BIAS" ref ref opt-ref i64 i64 i64))
-      ((eq verb 'sum-sq-f64) '("CPU_SUM_SQ_F64" ref))
-      ((eq verb 'adamw-m) '("CPU_ADAMW_M" ref ref opt-ref f64 f64))
-      ((eq verb 'adamw-v) '("CPU_ADAMW_V" ref ref opt-ref f64 f64))
-      ((eq verb 'adamw-param) '("CPU_ADAMW_PARAM" ref ref ref f64 f64 f64 f64 f64))
-      ;; x w bias|none res|none M N K trans-a trans-b; C = (x @ op(w) + bias) + res, rounded like
-      ;; GEMM then EW_BINARY add (see ops/t-proj).
-      ((eq verb 'gemm-epi) '("GEMM_EPI none" ref ref none-ref none-ref i64 i64 i64 flag flag))
-      (t nil)))
-
-  ;; True iff bytes i..n-1 of s are all ASCII digits.
-  (def- ascii-digits-from-p ((s str) (i i64) (n i64)) -> bool
-    (or (fx>= i n)
-        (let ((c (byte s i)))
-          (and (fx>= c 48) (fx<= c 57) (ascii-digits-from-p s (fx+ i 1) n)))))
-
-  ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text.
-  ;; Up to 18 digits (a ref of at most 20 bytes) the leading-digit rule alone bounds the value;
-  ;; only 19-digit refs need the exact numeric range check.
-  (def- cpu-fused-ref-p ((arg any)) -> bool
-    (if (not (stringp arg)) nil
-      (let* ((n (len arg))
-             (h (s/starts-with arg "h:"))
-             (r (s/starts-with arg "r:")))
-        (cond
-          ((not (and (or h r) (fx>= n 3) (fx<= n 21)
-                     (or (and r (fx= n 3)) (not (fx= (byte arg 2) 48)))))
-           nil)
-          ((fx<= n 20) (ascii-digits-from-p arg 2 n))
-          (t
-           (let ((i (s/parse-uint (sub arg 2 n))))
-             (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807))))))))
-
-  ;; Validates the number and types of tokens before assembling the batch command.
-  (def- cpu-fused-tokens ((schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
-    (cond
-      ((and (null schema) (null args)) (cons 'ok (string-join (reverse rev) " ")))
-      ((or (null schema) (null args)) (cons 'err "CPU fusion: wrong argument count"))
-      (t
-       (let* ((kind (car schema))
-              (arg (car args))
-              (token (cond
-                       ((and (eq kind 'opt-ref) (null arg)) "0")
-                       ((and (eq kind 'none-ref) (null arg)) "none")
-                       ((and (or (eq kind 'ref) (eq kind 'opt-ref) (eq kind 'none-ref)) (cpu-fused-ref-p arg)) arg)
-                       ((and (eq kind 'f64) (f64p arg)) (cdr (format-fill-scalar 'f64 arg)))
-                       ((and (eq kind 'i64) (numberp arg)
-                             (>= arg -9223372036854775808) (<= arg 9223372036854775807)) (str arg))
-                       ((and (eq kind 'flag) (or (eq arg t) (null arg))) (if arg "1" "0"))
-                       (t nil))))
-         (if (null token)
-           (cons 'err "CPU fusion: invalid wire argument")
-           (cpu-fused-tokens (cdr schema) (cdr args) (cons token rev)))))))
-
   ;; Encodes one CPU fusion command in wire order. Flags are booleans; nil also denotes an absent optional ref.
   (def cpu-fused-line ((verb sym) (args (list any))) -> (pair sym str)
-    (let ((schema (cpu-fused-schema verb)))
-      (if (null schema)
-        (cons 'err "CPU fusion: unsupported verb")
-        (cpu-fused-tokens (cdr schema) args (list (car schema))))))
+    (ew/cpu-fused-line verb args))
 
   ;; Accepts only the explicit W3 capability in a caller-cached successful INFO response.
   (def cpu-fused-verbs-enabled ((info (map str str))) -> bool
@@ -187,249 +73,29 @@
       acc
       (fmt-i64-scalar-args-acc (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
 
-  ;; Joins a list of i64 integers with separator sep.
-  (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
-    (if (null xs)
-      (reverse acc)
-      (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
-
-  ;; Formats a list of i64 values separated by sep.
-  (def- join-ints ((xs (list i64)) (sep str)) -> str
-    (string-join (join-ints-loop xs nil) sep))
-
-  ;; Tail-recursively collects the first k elements of a list of i64 into reversed acc.
-  (def- list-take-i64-loop ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
-    (if (or (fx<= k 0) (null xs))
-      (reverse acc)
-      (list-take-i64-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-  ;; Returns the first k elements of a list of i64.
-  (def- list-take-i64 ((xs (list i64)) (k i64)) -> (list i64)
-    (list-take-i64-loop xs k nil))
-
-  ;; Drops the first k elements of a list of i64.
-  (def- list-drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
-    (if (or (fx<= k 0) (null xs))
-      xs
-      (list-drop-i64 (cdr xs) (fx- k 1))))
-
-  ;; Returns the element at index idx in a list of i64.
-  (def- list-nth-i64 ((xs (list i64)) (idx i64)) -> i64
-    (if (fx= idx 0)
-      (car xs)
-      (list-nth-i64 (cdr xs) (fx- idx 1))))
-
   ;; ---------------------------------------------------------------------------
   ;; Host <-> Device typed vector conversion and upload/download
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs f32 lanes directly into byte strings, limiting the number of live per-lane objects.
-  (def- pack-f32-list-bytes ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
-    (cond
-      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
-      ((fx= n 256) (pack-f32-list-bytes xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
-      (t (pack-f32-list-bytes (cdr xs) (fx+ n 1)
-           (cons (bytes-u32 (bc/f32-to-bits (to-f64 (car xs)))) words) chunks))))
-
-  ;; Converts a list of numeric/bool values to a list of f64.
-  (def- list->f64-list-loop ((xs (list any)) (acc (list f64))) -> (list f64)
-    (if (null xs)
-      (reverse acc)
-      (list->f64-list-loop (cdr xs) (cons (to-f64 (car xs)) acc))))
-
-  ;; Copies a list of i64 into an affine !i32-vec.
-  (def- list->i32-vec-loop ((xs (list any)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs)
-      v
-      (let (((v1 !i32-vec) (put v i (car xs))))
-        (list->i32-vec-loop (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Copies a list of i64 into an affine !i64-vec.
-  (def- list->i64-vec-loop ((xs (list any)) (v !i64-vec) (i i64)) -> !i64-vec
-    (if (null xs)
-      v
-      (let (((v1 !i64-vec) (put v i (car xs))))
-        (list->i64-vec-loop (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Copies a list of u8 integers into an affine !u8-vec.
-  (def- list->u8-vec-loop ((xs (list any)) (v !u8-vec) (i i64)) -> !u8-vec
-    (if (null xs)
-      v
-      (let (((v1 !u8-vec) (put v i (fxand (car xs) 255))))
-        (list->u8-vec-loop (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Copies a list of booleans into an affine !u8-vec of 0/1 bytes.
-  (def- bool-list->u8-vec-loop ((xs (list any)) (v !u8-vec) (i i64)) -> !u8-vec
-    (if (null xs)
-      v
-      (let (((v1 !u8-vec) (put v i (if (car xs) 1 0))))
-        (bool-list->u8-vec-loop (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Converts an f32-vec into a flat list of f64.
-  (def- f32-vec->list-loop ((v f32-vec) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
-  ;; Converts an f64-vec into a flat list of f64.
-  (def- f64-vec->list-loop ((v f64-vec) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (f64-vec->list-loop v (fx- i 1) (cons (f64-vec-ref v i) acc))))
-
-  ;; Converts an i32-vec into a flat list of i64.
-  (def- i32-vec->list-loop ((v i32-vec) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (i32-vec->list-loop v (fx- i 1) (cons (i32-vec-ref v i) acc))))
-
-  ;; Converts an i64-vec into a flat list of i64.
-  (def- i64-vec->list-loop ((v i64-vec) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (i64-vec->list-loop v (fx- i 1) (cons (i64-vec-ref v i) acc))))
-
-  ;; Converts a raw byte string into a flat list of u8 integers.
-  (def- bytes->u8-list-loop ((raw str) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (bytes->u8-list-loop raw (fx- i 1) (cons (byte raw i) acc))))
-
-  ;; Converts a raw byte string into a flat list of booleans.
-  (def- bytes->bool-list-loop ((raw str) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0)
-      acc
-      (bytes->bool-list-loop raw (fx- i 1) (cons (if (fx= (byte raw i) 0) nil t) acc))))
-
   ;; Uploads a cpu-pure (or lazy) Tensor to alien-ml-rt, returning (ok . rt-Tensor).
   (def ml-upload-tensor! ((sess rt/RtSession) (tn ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
-    (if (ten/tensor-is-rt-p tn)
-      (cons 'ok tn)
-      (let* ((dt (ten/tensor-dtype tn))
-             (shape (ten/tensor-shape tn))
-             (vals (ten/tensor-to-list tn))
-             (n (length vals))
-             (rh
-               (cond
-                 ((eq dt 'f16)
-                  (rt/rt-upload-f16 sess (list->f64-list-loop vals nil)))
-                 ((eq dt 'bf16)
-                  (rt/rt-upload-bf16 sess (list->f64-list-loop vals nil)))
-                 ((eq dt 'f32)
-                  (rt/rt-upload-bytes sess 'f32 n (pack-f32-list-bytes vals 0 nil nil)))
-                 ((eq dt 'f64)
-                  (rt/rt-upload-f64 sess (f64-vec-from-list (list->f64-list-loop vals nil))))
-                 ((eq dt 'i32)
-                  (let (((v !i32-vec) (i32-vec-make n 0)))
-                    (rt/rt-upload-i32 sess (list->i32-vec-loop vals v 0))))
-                 ((eq dt 'i64)
-                  (let (((v !i64-vec) (i64-vec-make n 0)))
-                    (rt/rt-upload-i64 sess (list->i64-vec-loop vals v 0))))
-                 ((eq dt 'u8)
-                  (let (((v !u8-vec) (u8-vec-make n 0)))
-                    (rt/rt-upload-bytes sess "u8" n (list->u8-vec-loop vals v 0))))
-                 ((eq dt 'bool)
-                  (let (((v !u8-vec) (u8-vec-make n 0)))
-                    (rt/rt-upload-bytes sess "bool" n (bool-list->u8-vec-loop vals v 0))))
-                 (t (cons 'err (cat "ml-upload-tensor!: unsupported dtype: " (str dt)))))))
-        (if (eq (car rh) 'err)
-          rh
-          (cons 'ok (ten/tensor-from-rt-handle (cdr rh) dt shape))))))
+    (ew/upload-via "ml-upload-tensor!" tn
+                   (lambda ((dt any) (n i64) (raw any)) -> (pair sym any) (rt/rt-upload-bytes sess dt n raw))
+                   (lambda ((v f64-vec)) -> (pair sym any) (rt/rt-upload-f64 sess v))
+                   (lambda ((v i32-vec)) -> (pair sym any) (rt/rt-upload-i32 sess v))
+                   (lambda ((v i64-vec)) -> (pair sym any) (rt/rt-upload-i64 sess v))))
 
   ;; Downloads a contiguous runtime handle of dtype dt into a flat Alien list.
   (def- download-handle-as-list! ((sess rt/RtSession) (h i64) (dt sym)) -> (pair sym any) (!io !fs-ro !net !try)
     (cond
-      ((eq dt 'f16)
-       (let ((r (rt/rt-download-f16 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (f32-vec->list-loop v (fx- (f32-vec-len v) 1) nil))))))
-      ((eq dt 'bf16)
-       (let ((r (rt/rt-download-bf16 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (f32-vec->list-loop v (fx- (f32-vec-len v) 1) nil))))))
-      ((eq dt 'f32)
-       (let ((r (rt/rt-download-f32 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (f32-vec->list-loop v (fx- (f32-vec-len v) 1) nil))))))
-      ((eq dt 'f64)
-       (let ((r (rt/rt-download-f64 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (f64-vec->list-loop v (fx- (f64-vec-len v) 1) nil))))))
-      ((eq dt 'i32)
-       (let ((r (rt/rt-download-i32 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (i32-vec->list-loop v (fx- (i32-vec-len v) 1) nil))))))
-      ((eq dt 'i64)
-       (let ((r (rt/rt-download-i64 sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((v (cdr r)))
-             (cons 'ok (i64-vec->list-loop v (fx- (i64-vec-len v) 1) nil))))))
-      ((eq dt 'u8)
-       (let ((r (rt/rt-download-bytes sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((raw (cdr r)))
-             (cons 'ok (bytes->u8-list-loop raw (fx- (len raw) 1) nil))))))
-      ((eq dt 'bool)
-       (let ((r (rt/rt-download-bytes sess h)))
-         (if (eq (car r) 'err)
-           r
-           (let ((raw (cdr r)))
-             (cons 'ok (bytes->bool-list-loop raw (fx- (len raw) 1) nil))))))
+      ((eq dt 'f16) (ew/download-result->list (rt/rt-download-f16 sess h) dt))
+      ((eq dt 'bf16) (ew/download-result->list (rt/rt-download-bf16 sess h) dt))
+      ((eq dt 'f32) (ew/download-result->list (rt/rt-download-f32 sess h) dt))
+      ((eq dt 'f64) (ew/download-result->list (rt/rt-download-f64 sess h) dt))
+      ((eq dt 'i32) (ew/download-result->list (rt/rt-download-i32 sess h) dt))
+      ((eq dt 'i64) (ew/download-result->list (rt/rt-download-i64 sess h) dt))
+      ((or (eq dt 'u8) (eq dt 'bool)) (ew/download-result->list (rt/rt-download-bytes sess h) dt))
       (t (cons 'err (cat "ml-to-host-list!: unsupported dtype: " (str dt))))))
-
-  ;; Returns true if tensor node is a view op (transpose/permute/slice/expand/reshape).
-  (def- is-view-op-node-p ((node any)) -> bool
-    (if (and (pairp node) (eq (car node) 'op))
-      (let ((op (car (cdr node))))
-        (or (eq op 'transpose)
-            (eq op 'permute)
-            (eq op 'slice)
-            (eq op 'expand)
-            (eq op 'reshape)))
-      nil))
-
-  ;; Iterates one dimension of a strided view, accumulating elements in reverse order.
-  (def- gather-strided-dim ((v vec)
-                            (dim i64)
-                            (stride i64)
-                            (i i64)
-                            (off i64)
-                            (rem-sh (list i64))
-                            (rem-st (list i64))
-                            (acc (list any))) -> (list any)
-    (if (fx>= i dim)
-      acc
-      (let ((acc1 (gather-strided-rec v (fx+ off (fx* i stride)) rem-sh rem-st acc)))
-        (gather-strided-dim v dim stride (fx+ i 1) off rem-sh rem-st acc1))))
-
-  ;; Recursively gathers elements of vec v according to (offset, shape, strides) in row-major order.
-  (def- gather-strided-rec ((v vec)
-                            (off i64)
-                            (sh (list i64))
-                            (st (list i64))
-                            (acc (list any))) -> (list any)
-    (if (null sh)
-      (cons (at v off) acc)
-      (gather-strided-dim v (car sh) (car st) 0 off (cdr sh) (cdr st) acc)))
-
-  ;; Materializes a strided view from flat downloaded storage list in pure host Alien.
-  (def- gather-strided-list ((raw (list any)) (off i64) (sh (list i64)) (st (list i64))) -> (list any)
-    (if (fx= (sh/shape-numel sh) 0)
-      nil
-      (let ((v (apply vec raw)))
-        (reverse (gather-strided-rec v off sh st nil)))))
 
   ;; Downloads a realized rt-Tensor into a flat Alien list, materializing strided views first.
   (def ml-to-host-list! ((sess rt/RtSession) (tn ten/Tensor)) -> (pair sym any) (!io !fs-ro !net !try)
@@ -440,13 +106,13 @@
         (cond
           ((and (ten/tensor-contiguous-p tn)
                 (fx= (ten/tensor-offset tn) 0)
-                (not (is-view-op-node-p (ten/tensor-node tn))))
+                (not (ew/is-view-op-node-p (ten/tensor-node tn))))
            (download-handle-as-list! sess h dt))
           ((equal (rt/rtsession-backend sess) "cuda")
            (let ((rd (download-handle-as-list! sess h dt)))
              (if (eq (car rd) 'err)
                rd
-               (cons 'ok (gather-strided-list (cdr rd)
+               (cons 'ok (ew/gather-strided-list (cdr rd)
                                               (ten/tensor-offset tn)
                                               (ten/tensor-shape tn)
                                               (ten/tensor-strides tn))))))
@@ -518,19 +184,12 @@
                                  (lowerstate-plan-memory st))))
       (cons ref st1)))
 
-  ;; Finds hi in a CPU memo chain of (hi . ref) entries, newest first, or returns nil.
-  (def- memo-chain-ref ((es any) (hi i64)) -> (? str)
-    (cond
-      ((null es) nil)
-      ((fx= (car (car es)) hi) (cdr (car es)))
-      (t (memo-chain-ref (cdr es) hi))))
-
   ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which
   ;; cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
   (def- memo-get ((memo any) (is-cuda bool) (lo i64) (hi i64)) -> (? str)
     (if is-cuda
       (get-or memo (cons lo hi) nil)
-      (memo-chain-ref (get-or memo lo nil) hi)))
+      (ew/memo-chain-ref (get-or memo lo nil) hi)))
 
   ;; Binds key -> ref in the representation memo-get reads; a rebinding shadows the older ref.
   (def- memo-bind ((memo any) (is-cuda bool) (key (pair i64 i64)) (ref str)) -> any
@@ -630,29 +289,6 @@
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)))
 
-  ;; Formats a COPY_STRIDED batch op line (handling rank-0 scalars as shape (1)).
-  (def- fmt-copy-strided ((in-ref str)
-                          (in-off i64)
-                          (shape (list i64))
-                          (in-strides (list i64))
-                          (out-numel i64)
-                          (out-off i64)
-                          (out-strides (list i64))) -> str
-    (let* ((is-scalar (null shape))
-           (sh-u (if is-scalar (list 1) shape))
-           (ist-u (if is-scalar (list 1) in-strides))
-           (ost-u (if is-scalar (list 1) out-strides)))
-      (string-join (list "COPY_STRIDED"
-                         in-ref
-                         (str (length sh-u))
-                         (str in-off)
-                         (join-ints sh-u ",")
-                         (join-ints ist-u ",")
-                         (str out-numel)
-                         (str out-off)
-                         (join-ints ost-u ","))
-                   " ")))
-
   ;; Frees a list of temporary uploaded handles, ignoring individual free errors.
   (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
     (if (null hs)
@@ -669,26 +305,22 @@
           r
           (lower-tensor-list! sess (cdr ts) (cdr (cdr r)) (cons (car (cdr r)) acc))))))
 
-  ;; Widens a typed shape result pair for gradual-mode lowering dispatch.
-  (def- unwrap-sh-res ((r any)) -> (pair sym any)
-    r)
-
   ;; Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
   (def- maybe-bcast-matmul-op ((ref str) (src-shape (list i64)) (batch-shape (list i64)) (rows i64) (cols i64) (st LowerState)) -> (pair sym any)
     (let* ((rank (sh/shape-rank src-shape))
-           (src-bshape (list-take-i64 src-shape (fx- rank 2))))
+           (src-bshape (ew/list-take-i64 src-shape (fx- rank 2))))
       (if (equal src-bshape batch-shape)
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (unwrap-sh-res (ten/fast-shape-expand src-shape src-cstrides target-shape))))
+               (er (ew/unwrap-sh-res (shf/fast-shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-run!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
                    (nst (car (cdr (cdr er))))
                    (out-n (sh/shape-numel ns))
                    (out-st (sh/shape-contiguous-strides ns))
-                   (line (fmt-copy-strided ref 0 ns nst out-n 0 out-st))
+                   (line (ew/fmt-copy-strided ref 0 ns nst out-n 0 out-st))
                    (em (emit-op st line)))
               (cons 'ok em)))))))
 
@@ -712,17 +344,10 @@
       (let ((p (concat2-tree-pass items rows st nil)))
         (concat2-tree-reduce (car p) rows (cdr p)))))
 
-  ;; Builds (ref . (ax-len * inner)) items for N-way concat.
-  (def- concat2-collect-items ((ins (list ten/Tensor)) (refs (list str)) (ax i64) (inner i64)) -> (list (pair str i64))
-    (if (null ins)
-      nil
-      (cons (cons (car refs) (fx* (list-nth-i64 (ten/tensor-shape (car ins)) ax) inner))
-            (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
-
   ;; Lowers N-way concat via a balanced CONCAT2 tree (O(N log N) memcpy, zero bool masks/where).
   (def- lower-concat-tree ((ins (list ten/Tensor)) (in-refs (list str)) (ax i64)
                            (rows i64) (inner i64) (st LowerState)) -> (pair str LowerState)
-    (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
+    (concat2-tree-reduce (ew/concat2-collect-items ins in-refs ax inner) rows st))
 
   ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
   (def- lower-concat-loop ((ins (list ten/Tensor))
@@ -739,7 +364,7 @@
       (let* ((cur (car ins))
              (in-sh (ten/tensor-shape cur))
              (in-n (ten/tensor-numel cur))
-             (ax-len (list-nth-i64 in-sh ax))
+             (ax-len (ew/list-nth-i64 in-sh ax))
              (rest (cdr ins))
              (combined
                ;; Emit one empty output handle only when every input is empty.
@@ -747,11 +372,11 @@
                  (cons acc-ref st)
                  (let* ((in-st (sh/shape-contiguous-strides in-sh))
                         (out-off (if (fx= in-n 0) 0 (fx* cum-ax inner)))
-                        (part (emit-op st (fmt-copy-strided (car refs) 0 in-sh in-st out-numel out-off out-strides))))
+                        (part (emit-op st (ew/fmt-copy-strided (car refs) 0 in-sh in-st out-numel out-off out-strides))))
                    (if (null acc-ref)
                      part
                      (let* ((ones (emit-op (cdr part) (cat "FILL bool " (str in-n) " 1")))
-                            (mask (emit-op (cdr ones) (fmt-copy-strided (car ones) 0 in-sh in-st out-numel out-off out-strides))))
+                            (mask (emit-op (cdr ones) (ew/fmt-copy-strided (car ones) 0 in-sh in-st out-numel out-off out-strides))))
                        (emit-op (cdr mask) (cat "EW_TERNARY where " (car mask) " " (car part) " " acc-ref))))))))
         (lower-concat-loop rest (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides
                            (car combined) (cdr combined)))))
@@ -761,7 +386,7 @@
     (let ((dt (ten/tensor-dtype tn)))
       (cond
         ((eq op 'fill)
-         (let ((rf (format-fill-scalar dt (car attrs))))
+         (let ((rf (ew/format-fill-scalar dt (car attrs))))
            (if (eq (car rf) 'err)
              (cons 'err (cons (cdr rf) st))
              (let ((line (cat "FILL " (str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf))))
@@ -781,12 +406,12 @@
                 (src-sh (ten/tensor-shape src))
                 (src-st (sh/shape-contiguous-strides src-sh))
                 (res
-                  (unwrap-sh-res
+                  (ew/unwrap-sh-res
                     (cond
                       ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
                       ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
                       ((eq op 'slice) (sh/shape-slice src-sh src-st 0 (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))))
-                      (t (ten/fast-shape-expand src-sh src-st (car attrs)))))))
+                      (t (shf/fast-shape-expand src-sh src-st (car attrs)))))))
            (if (not (eq (car res) 'ok))
              (cons 'err (cons (cat "ml-run!: view op failed: " (cdr res)) st))
              (let* ((info (cdr res))
@@ -798,7 +423,7 @@
                ;; slice that only adds or keeps size-1 axes) is the source buffer itself.
                (if (and (fx= noff 0) (fx= out-n (sh/shape-numel src-sh)) (sh/shape-is-contiguous-p ns nst))
                  (cons 'ok (cons (car in-refs) st))
-                 (let ((line (fmt-copy-strided (car in-refs) noff ns nst out-n 0
+                 (let ((line (ew/fmt-copy-strided (car in-refs) noff ns nst out-n 0
                                                (sh/shape-contiguous-strides ns))))
                    (cons 'ok (emit-op st line))))))))
         ((or (eq op 'neg) (eq op 'abs) (eq op 'exp) (eq op 'log)
@@ -807,14 +432,14 @@
          (cons 'ok (emit-op st (cat "EW_UNARY " (str op) " " (car in-refs)))))
         ((eq op 'cast)
          (cons 'ok (emit-op st (cat "CAST " (str dt) " " (car in-refs)))))
-        ((cpu-ew-binary-p op)
+        ((ew/cpu-ew-binary-p op)
          (cons 'ok (emit-op st (cat "EW_BINARY " (str op) " " (car in-refs) " " (car (cdr in-refs))))))
         ((eq op 'where)
          (cons 'ok (emit-op st (cat "EW_TERNARY where " (car in-refs) " " (car (cdr in-refs)) " " (car (cdr (cdr in-refs)))))))
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a (car ins))
                 (b (car (cdr ins)))
-                (mr (unwrap-sh-res (ten/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
+                (mr (ew/unwrap-sh-res (shf/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
              (let* ((info (cdr mr))
@@ -844,7 +469,7 @@
                 (rop (if (eq op 'sum) "sum" "max")))
            (if (null axis)
              (cons 'ok (emit-op st (cat "REDUCE_AXIS " rop " " (car in-refs) " 1 " (str (ten/tensor-numel src)) " 1")))
-             (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
+             (let ((rr (ew/unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
                (if (not (eq (car rr) 'ok))
                  (cons 'err (cons (cat "ml-run!: reduce shape error: " (cdr rr)) st))
                  (let* ((info (cdr rr))
@@ -864,14 +489,14 @@
                 (src (car (cdr ins)))
                 (rows (if (pairp attrs) (car attrs) (car (ten/tensor-shape tn))))
                 (idx-rank (sh/shape-rank (ten/tensor-shape idx)))
-                (cols (sh/shape-numel (list-drop-i64 (ten/tensor-shape src) idx-rank))))
+                (cols (sh/shape-numel (ew/list-drop-i64 (ten/tensor-shape src) idx-rank))))
            (cons 'ok (emit-op st (cat "SCATTER_ADD " (str rows) " " (str cols) " "
                                       (car in-refs) " " (car (cdr in-refs)))))))
         ((eq op 'embedding-bag)
          (let* ((tbl (car ins))
                 (tsh (ten/tensor-shape tbl))
                 (v (car tsh))
-                (d (list-nth-i64 tsh 1))
+                (d (ew/list-nth-i64 tsh 1))
                 (b (car (ten/tensor-shape tn)))
                 (mode-code (car attrs))
                 (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
@@ -882,7 +507,7 @@
          (let* ((gout (car ins))
                 (gsh (ten/tensor-shape gout))
                 (b (car gsh))
-                (d (list-nth-i64 gsh 1))
+                (d (ew/list-nth-i64 gsh 1))
                 (v (car attrs))
                 (mode-code (car (cdr attrs)))
                 (w-ref (if (pairp (cdr (cdr (cdr in-refs)))) (car (cdr (cdr (cdr in-refs)))) "none")))
@@ -892,8 +517,8 @@
         ((eq op 'rowwise-adagrad-state)
          (let* ((wsh (ten/tensor-shape (car ins)))
                 (v (car wsh))
-                (d (list-nth-i64 wsh 1))
-                (wd-f (format-fill-scalar 'f64 (car attrs))))
+                (d (ew/list-nth-i64 wsh 1))
+                (wd-f (ew/format-fill-scalar 'f64 (car attrs))))
            (if (eq (car wd-f) 'err)
              (cons 'err (cons (cdr wd-f) st))
              (cons 'ok (emit-op st (cat "ROWWISE_ADAGRAD_STATE " (car in-refs) " " (car (cdr in-refs)) " "
@@ -901,10 +526,10 @@
         ((eq op 'rowwise-adagrad-param)
          (let* ((wsh (ten/tensor-shape (car ins)))
                 (v (car wsh))
-                (d (list-nth-i64 wsh 1))
-                (lr-f (format-fill-scalar 'f64 (car attrs)))
-                (wd-f (format-fill-scalar 'f64 (car (cdr attrs))))
-                (eps-f (format-fill-scalar 'f64 (car (cdr (cdr attrs))))))
+                (d (ew/list-nth-i64 wsh 1))
+                (lr-f (ew/format-fill-scalar 'f64 (car attrs)))
+                (wd-f (ew/format-fill-scalar 'f64 (car (cdr attrs))))
+                (eps-f (ew/format-fill-scalar 'f64 (car (cdr (cdr attrs))))))
            (cond
              ((eq (car lr-f) 'err) (cons 'err (cons (cdr lr-f) st)))
              ((eq (car wd-f) 'err) (cons 'err (cons (cdr wd-f) st)))
@@ -918,11 +543,11 @@
                 (osh (ten/tensor-shape tn))
                 (b (car osh))
                 (ml (car attrs))
-                (d (list-nth-i64 vsh 1))
+                (d (ew/list-nth-i64 vsh 1))
                 (pv-raw (car (cdr attrs)))
                 ;; Integer dtypes take the truncated pad (as ml-eval-pure does); the daemon rejects "-1.0" for i64.
-                (pv (if (or (eq dt 'i32) (eq dt 'i64)) (int (to-f64 pv-raw)) pv-raw))
-                (pv-f (format-fill-scalar dt pv)))
+                (pv (if (or (eq dt 'i32) (eq dt 'i64)) (int (ew/to-f64 pv-raw)) pv-raw))
+                (pv-f (ew/format-fill-scalar dt pv)))
            (if (eq (car pv-f) 'err)
              (cons 'err (cons (cdr pv-f) st))
              (cons 'ok (emit-op st (cat "JAGGED_TO_PADDED " (str dt) " " (car in-refs) " " (car (cdr in-refs)) " "
@@ -930,8 +555,8 @@
         ((eq op 'padded-to-jagged)
          (let* ((dsh (ten/tensor-shape (car ins)))
                 (b (car dsh))
-                (ml (list-nth-i64 dsh 1))
-                (d (list-nth-i64 dsh 2))
+                (ml (ew/list-nth-i64 dsh 1))
+                (d (ew/list-nth-i64 dsh 2))
                 (l (car attrs)))
            (cons 'ok (emit-op st (cat "PADDED_TO_JAGGED " (car in-refs) " " (car (cdr in-refs)) " "
                                       (str b) " " (str ml) " " (str d) " " (str l))))))
@@ -939,7 +564,7 @@
          (let* ((a (car ins))
                 (ax (car attrs))
                 (desc-p (car (cdr attrs)))
-                (rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape a) ax nil))))
+                (rr (ew/unwrap-sh-res (sh/shape-reduce (ten/tensor-shape a) ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: argsort shape error: " (cdr rr)) st))
              (cons 'ok (emit-op st (cat "ARGSORT " (car in-refs) " "
@@ -956,7 +581,7 @@
                 (d (ten/tensor-numel w))
                 (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0))
                 (b-ref (if (pairp (cdr (cdr in-refs))) (car (cdr (cdr in-refs))) "none"))
-                (eps-f (format-fill-scalar 'f32 (car attrs))))
+                (eps-f (ew/format-fill-scalar 'f32 (car attrs))))
            (if (eq (car eps-f) 'err)
              (cons 'err (cons (cdr eps-f) st))
              (cons 'ok (emit-op st (cat "LAYERNORM_FWD " (car in-refs) " " (car (cdr in-refs)) " "
@@ -966,7 +591,7 @@
                 (w (car (cdr (cdr ins))))
                 (d (ten/tensor-numel w))
                 (m (if (fx> d 0) (fx/ (ten/tensor-numel x) d) 0))
-                (eps-f (format-fill-scalar 'f32 (car attrs)))
+                (eps-f (ew/format-fill-scalar 'f32 (car attrs)))
                 (has-b (car (cdr attrs))))
            (if (eq (car eps-f) 'err)
              (cons 'err (cons (cdr eps-f) st))
@@ -979,13 +604,13 @@
                 (offs (car (cdr (cdr (cdr ins)))))
                 (qsh (ten/tensor-shape q))
                 (total-l (car qsh))
-                (h (list-nth-i64 qsh 1))
-                (d (list-nth-i64 qsh 2))
+                (h (ew/list-nth-i64 qsh 1))
+                (d (ew/list-nth-i64 qsh 2))
                 (b (fx- (ten/tensor-numel offs) 1))
                 (b-ref (if (pairp (cdr (cdr (cdr (cdr in-refs)))))
                          (car (cdr (cdr (cdr (cdr in-refs)))))
                          "none"))
-                (scale-f (format-fill-scalar 'f64 (car attrs)))
+                (scale-f (ew/format-fill-scalar 'f64 (car attrs)))
                 (norm-mode (car (cdr attrs)))
                 (causal-p (car (cdr (cdr attrs))))
                 (max-s (car (cdr (cdr (cdr attrs)))))
@@ -1002,13 +627,13 @@
                 (offs (car (cdr (cdr (cdr (cdr ins))))))
                 (qsh (ten/tensor-shape q))
                 (total-l (car qsh))
-                (h (list-nth-i64 qsh 1))
-                (d (list-nth-i64 qsh 2))
+                (h (ew/list-nth-i64 qsh 1))
+                (d (ew/list-nth-i64 qsh 2))
                 (b (fx- (ten/tensor-numel offs) 1))
                 (b-ref (if (pairp (cdr (cdr (cdr (cdr (cdr in-refs))))))
                          (car (cdr (cdr (cdr (cdr (cdr in-refs))))))
                          "none"))
-                (scale-f (format-fill-scalar 'f64 (car attrs)))
+                (scale-f (ew/format-fill-scalar 'f64 (car attrs)))
                 (norm-mode (car (cdr attrs)))
                 (causal-p (car (cdr (cdr attrs))))
                 (max-s (car (cdr (cdr (cdr attrs)))))
@@ -1028,8 +653,8 @@
                 (dsh (ten/tensor-shape dense))
                 (ssh (ten/tensor-shape sparse))
                 (b (car dsh))
-                (t-cnt (list-nth-i64 ssh 1))
-                (d (list-nth-i64 dsh 1)))
+                (t-cnt (ew/list-nth-i64 ssh 1))
+                (d (ew/list-nth-i64 dsh 1)))
            (cons 'ok (emit-op st (cat "INTERACT_DOT_FWD " (car in-refs) " " (car (cdr in-refs)) " "
                                       (str b) " " (str t-cnt) " " (str d))))))
         ((eq op 'dot-interact-bwd)
@@ -1038,8 +663,8 @@
                 (dsh (ten/tensor-shape dense))
                 (ssh (ten/tensor-shape sparse))
                 (b (car dsh))
-                (t-cnt (list-nth-i64 ssh 1))
-                (d (list-nth-i64 dsh 1)))
+                (t-cnt (ew/list-nth-i64 ssh 1))
+                (d (ew/list-nth-i64 dsh 1)))
            (cons 'ok (emit-op st (cat "INTERACT_DOT_BWD " (car in-refs) " " (car (cdr in-refs)) " "
                                       (car (cdr (cdr in-refs))) " "
                                       (str b) " " (str t-cnt) " " (str d))))))
@@ -1060,7 +685,7 @@
                 (first-sh (ten/tensor-shape (car ins)))
                 (r (sh/shape-rank first-sh))
                 (ax (if (fx< axis 0) (fx+ r axis) axis))
-                (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
+                (rr (ew/unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let ((inner (at rr 5)))
@@ -1069,7 +694,7 @@
                   ;; One CPU copy, with no padded outputs or mask. In particular this is the KV append path.
                   (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
                                             (str (* (at rr 4) inner)) " "
-                                            (str (* (list-nth-i64 (ten/tensor-shape (cadr ins)) ax) inner))))))
+                                            (str (* (ew/list-nth-i64 (ten/tensor-shape (cadr ins)) ax) inner))))))
                  ((pairp (cdr ins))
                   (cons 'ok (lower-concat-tree ins in-refs ax (at rr 3) inner st)))
                  (t
@@ -1077,8 +702,8 @@
                          (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
                     (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st)))))))))
         ((eq op 'tril-mask)
-         (let* ((rf-ninf (format-fill-scalar dt (num/f64-ninf)))
-                (rf-zero (format-fill-scalar dt 0.0)))
+         (let* ((rf-ninf (ew/format-fill-scalar dt (num/f64-ninf)))
+                (rf-zero (ew/format-fill-scalar dt 0.0)))
            (cond
              ((eq (car rf-ninf) 'err) (cons 'err (cons (cdr rf-ninf) st)))
              ((eq (car rf-zero) 'err) (cons 'err (cons (cdr rf-zero) st)))
@@ -1087,9 +712,9 @@
                      (n2 (fx* n n))
                      (e1 (emit-op st (cat "ARANGE i32 " (str n))))
                      (r-idx (car e1))
-                     (e2 (emit-op (cdr e1) (fmt-copy-strided r-idx 0 (list n n) (list 1 0) n2 0 (list n 1))))
+                     (e2 (emit-op (cdr e1) (ew/fmt-copy-strided r-idx 0 (list n n) (list 1 0) n2 0 (list n 1))))
                      (r-row (car e2))
-                     (e3 (emit-op (cdr e2) (fmt-copy-strided r-idx 0 (list n n) (list 0 1) n2 0 (list n 1))))
+                     (e3 (emit-op (cdr e2) (ew/fmt-copy-strided r-idx 0 (list n n) (list 0 1) n2 0 (list n 1))))
                      (r-col (car e3))
                      (e4 (emit-op (cdr e3) (cat "EW_BINARY gt " r-col " " r-row)))
                      (r-cond (car e4))
@@ -1417,7 +1042,7 @@
                                  (out-strides (list i64))
                                  (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (if (half-dt-p dt)
-      (cons 'ok (emit-op st (fmt-copy-strided in-ref in-off shape in-strides out-numel out-off out-strides)))
+      (cons 'ok (emit-op st (ew/fmt-copy-strided in-ref in-off shape in-strides out-numel out-off out-strides)))
       (let* ((full-cover (and (fx= out-off 0) (fx= (sh/shape-numel shape) out-numel)))
              (ra (if full-cover
                    (cuda-alloc-uninit dt out-numel st)
@@ -1632,12 +1257,12 @@
                                     (cols i64)
                                     (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((rank (sh/shape-rank src-shape))
-           (src-bshape (list-take-i64 src-shape (fx- rank 2))))
+           (src-bshape (ew/list-take-i64 src-shape (fx- rank 2))))
       (if (equal src-bshape batch-shape)
         (cons 'ok (cons ref st))
         (let* ((target-shape (append batch-shape (list rows cols)))
                (src-cstrides (sh/shape-contiguous-strides src-shape))
-               (er (unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
+               (er (ew/unwrap-sh-res (sh/shape-expand src-shape src-cstrides target-shape))))
           (if (not (eq (car er) 'ok))
             (cons 'err (cons (cat "ml-run!: matmul broadcast failed: " (cdr er)) st))
             (let* ((ns (car (cdr er)))
@@ -1670,7 +1295,7 @@
              (cur-ref (car refs))
              (in-sh (ten/tensor-shape cur-t))
              (in-st (sh/shape-contiguous-strides in-sh))
-             (ax-len (list-nth-i64 in-sh ax))
+             (ax-len (ew/list-nth-i64 in-sh ax))
              (out-off (fx* cum-ax inner))
              (rc (cuda-copy-strided-into! sess dt cur-ref out-ref 0 in-sh in-st out-off out-strides st)))
         (if (eq (car rc) 'err)
@@ -1717,8 +1342,8 @@
                                     (eps f64)
                                     (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((md (fx* m d))
-           (rf-d (format-fill-scalar 'f32 (f64 d)))
-           (rf-eps (format-fill-scalar 'f32 eps)))
+           (rf-d (ew/format-fill-scalar 'f32 (f64 d)))
+           (rf-eps (ew/format-fill-scalar 'f32 eps)))
       (cond
         ((eq (car rf-d) 'err) (cons 'err (cons (cdr rf-d) st)))
         ((eq (car rf-eps) 'err) (cons 'err (cons (cdr rf-eps) st)))
@@ -1917,7 +1542,7 @@
            (numel (ten/tensor-numel tn)))
       (cond
         ((eq op 'fill)
-         (let ((rf (format-fill-scalar dt (car attrs))))
+         (let ((rf (ew/format-fill-scalar dt (car attrs))))
            (if (eq (car rf) 'err)
              (cons 'err (cons (cdr rf) st))
              (cons 'ok (emit-op st (cat "FILL " dt-s " " (str numel) " " (cdr rf)))))))
@@ -1937,7 +1562,7 @@
                 (src-sh (ten/tensor-shape src))
                 (src-st (sh/shape-contiguous-strides src-sh))
                 (res
-                  (unwrap-sh-res
+                  (ew/unwrap-sh-res
                     (cond
                       ((eq op 'transpose) (sh/shape-transpose src-sh src-st (car attrs) (car (cdr attrs))))
                       ((eq op 'permute) (sh/shape-permute src-sh src-st (car attrs)))
@@ -1970,7 +1595,7 @@
         ((or (eq op 'matmul) (eq op 'bmm))
          (let* ((a (car ins))
                 (b (car (cdr ins)))
-                (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
+                (mr (ew/unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
            (if (not (eq (car mr) 'ok))
              (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
              (let* ((info (cdr mr))
@@ -2072,7 +1697,7 @@
                 (dims-res
                   (if (null axis)
                     (cons 'ok (list 1 (ten/tensor-numel src) 1))
-                    (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
+                    (let ((rr (ew/unwrap-sh-res (sh/shape-reduce (ten/tensor-shape src) axis keepdim))))
                       (if (not (eq (car rr) 'ok))
                         (cons 'err (cat "ml-run!: reduce shape error: " (cdr rr)))
                         (let ((info (cdr rr)))
@@ -2182,7 +1807,7 @@
                 (idx-dt-s (str idx-dt))
                 (rows (if (pairp attrs) (car attrs) (car (ten/tensor-shape tn))))
                 (idx-rank (sh/shape-rank (ten/tensor-shape idx)))
-                (cols (sh/shape-numel (list-drop-i64 (ten/tensor-shape src) idx-rank)))
+                (cols (sh/shape-numel (ew/list-drop-i64 (ten/tensor-shape src) idx-rank)))
                 (idx-n (ten/tensor-numel idx))
                 (out-n (fx* rows cols))
                 (half-p (half-dt-p dt))
@@ -2227,7 +1852,7 @@
                 (first-sh (ten/tensor-shape (car ins)))
                 (r (sh/shape-rank first-sh))
                 (ax (if (fx< axis 0) (fx+ r axis) axis))
-                (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
+                (rr (ew/unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
            (if (not (eq (car rr) 'ok))
              (cons 'err (cons (cat "ml-run!: concat shape error: " (cdr rr)) st))
              (let* ((inner (car (cdr (cdr (cdr (cdr (cdr rr)))))))
@@ -2245,8 +1870,8 @@
                       (cons 'ok (emit-op (cdr (cdr rc)) (cat "CAST " dt-s " " (car (cdr rc))))))
                      (t rc))))))))
         ((eq op 'tril-mask)
-         (let* ((rf-ninf (format-fill-scalar dt (num/f64-ninf)))
-                (rf-zero (format-fill-scalar dt 0.0)))
+         (let* ((rf-ninf (ew/format-fill-scalar dt (num/f64-ninf)))
+                (rf-zero (ew/format-fill-scalar dt 0.0)))
            (cond
              ((eq (car rf-ninf) 'err) (cons 'err (cons (cdr rf-ninf) st)))
              ((eq (car rf-zero) 'err) (cons 'err (cons (cdr rf-zero) st)))
@@ -2320,7 +1945,7 @@
         ((eq op 'padded-to-jagged)
          (if (or (eq dt0 'f32) (eq dt0 'f64) (eq dt0 'i32) (eq dt0 'i64)) nil (cat "requires 4- or 8-byte elements, got " (str dt0))))
         ((eq op 'argsort)
-         (let ((rr (unwrap-sh-res (sh/shape-reduce (ten/tensor-shape (car ins)) (car attrs) nil))))
+         (let ((rr (ew/unwrap-sh-res (sh/shape-reduce (ten/tensor-shape (car ins)) (car attrs) nil))))
            (cond
              ((not (eq dt0 'i64)) (cat "requires i64 keys, got " (str dt0)))
              ((or (not (eq (car rr) 'ok)) (not (fx= (at rr 5) 1))) "supports only the innermost axis")
@@ -2416,7 +2041,7 @@
                                    (b ten/Tensor)
                                    (st LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((dt (ten/tensor-dtype tn))
-           (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
+           (mr (ew/unwrap-sh-res (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
@@ -2433,8 +2058,8 @@
                ;; Fast-path: [...batch, M, K] @ [K, N] (or [N, K]^T) -> single flattened 2D GEMM [B*M, K] @ op(B)!
                ;; Eliminates B-fold weight broadcast copy_strided_r3 + replaces batched BMM with 1 dense GEMM!
                (can-flat-2d (and (not (null bsh)) (fx= rank-b 2) (not ta-raw)))
-               (a-need-bc (and (not can-flat-2d) (not (null bsh)) (not (equal (list-take-i64 (ten/tensor-shape a) (fx- rank-a 2)) bsh))))
-               (b-need-bc (and (not can-flat-2d) (not (null bsh)) (not (equal (list-take-i64 (ten/tensor-shape b) (fx- rank-b 2)) bsh))))
+               (a-need-bc (and (not can-flat-2d) (not (null bsh)) (not (equal (ew/list-take-i64 (ten/tensor-shape a) (fx- rank-a 2)) bsh))))
+               (b-need-bc (and (not can-flat-2d) (not (null bsh)) (not (equal (ew/list-take-i64 (ten/tensor-shape b) (fx- rank-b 2)) bsh))))
                (a-low (if a-need-bc a a-src))
                (ta (if a-need-bc nil ta-raw))
                (b-low (if b-need-bc b b-src))
@@ -2546,8 +2171,8 @@
              (ar (ten/tensor-rank a))
              (br (ten/tensor-rank b))
              (matched (and (fx= ar br)
-                           (equal (list-take-i64 (ten/tensor-shape a) (fx- ar 2))
-                                  (list-take-i64 (ten/tensor-shape b) (fx- br 2)))))
+                           (equal (ew/list-take-i64 (ten/tensor-shape a) (fx- ar 2))
+                                  (ew/list-take-i64 (ten/tensor-shape b) (fx- br 2)))))
              (sa (if matched (cpu-last2-transpose-source a ar st) nil))
              (sb (if (or matched (fx= br 2)) (cpu-last2-transpose-source b br st) nil)))
         (if (or (not (null sa)) (not (null sb))) (list sa sb) nil))
@@ -2557,7 +2182,7 @@
   ;; The transposed GEMV reduction can round differently from multi-row GEMM.
   (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
     (let* ((b (cadr inputs))
-           (mr (unwrap-sh-res (ten/fast-shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
+           (mr (ew/unwrap-sh-res (shf/fast-shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
       (if (not (eq (car mr) 'ok))
         (cons 'err (cons (cat "ml-run!: matmul shape error: " (cdr mr)) st))
         (let* ((info (cdr mr))
@@ -2574,12 +2199,6 @@
                                      " " (str n) " " (str k) " "
                                      (if ta "1" "0") " " (if tb "1" "0"))))))))
 
-  ;; Identifies the binary ALU op family whose CPU wire verb broadcasts packed scalars.
-  (def- cpu-ew-binary-p ((op sym)) -> bool
-    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
-        (eq op 'pow) (eq op 'max) (eq op 'min)
-        (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
-
   ;; Finds an expanded scalar unless a plan input already binds this expanded value.
   (def- expanded-scalar-source ((x ten/Tensor) (st LowerState)) -> (? ten/Tensor)
     (let ((node (ten/tensor-node x)))
@@ -2594,7 +2213,7 @@
   ;; keeps the full size (even for all-scalar expands), and empty outputs do not broadcast.
   (def- cpu-ew-inputs ((op sym) (out ten/Tensor) (ins (list ten/Tensor)) (st LowerState)) -> (list ten/Tensor)
     (let ((ternary (eq op 'where)))
-      (if (or ternary (cpu-ew-binary-p op))
+      (if (or ternary (ew/cpu-ew-binary-p op))
         (let* ((a (expanded-scalar-source (car ins) st))
                (b (expanded-scalar-source (cadr ins) st))
                (c (if ternary (expanded-scalar-source (at ins 2) st) nil)))
@@ -2613,7 +2232,7 @@
   (def- lower-cpu-fused! ((sess rt/RtSession) (hint ops/CpuFusion) (ts (list (? ten/Tensor)))
                          (st LowerState) (refs-rev (list any))) -> (pair sym any) (!io !fs !net !try)
     (if (null ts)
-      (let ((line (cpu-fused-line (ops/cpufusion-verb hint) (append (reverse refs-rev) (ops/cpufusion-args hint)))))
+      (let ((line (ew/cpu-fused-line (ops/cpufusion-verb hint) (append (reverse refs-rev) (ops/cpufusion-args hint)))))
         (if (eq (car line) 'ok)
           (cons 'ok (emit-op st (cdr line)))
           (cons 'err (cons (cdr line) st))))
@@ -2653,8 +2272,8 @@
                            nil))
            (qsh (ten/tensor-shape q))
            (total-l (car qsh))
-           (h (list-nth-i64 qsh 1))
-           (d (list-nth-i64 qsh 2))
+           (h (ew/list-nth-i64 qsh 1))
+           (d (ew/list-nth-i64 qsh 2))
            (b (fx- (ten/tensor-numel offs) 1))
            (scale (car attrs))
            (norm-mode (car (cdr attrs)))
@@ -2740,9 +2359,9 @@
              (let* ((ref (car (cdr r)))
                     (st1 (memo-put (cdr (cdr r)) key ref)))
                (cons 'ok (cons ref st1))))))
-        ((and (ten/tensor-is-pure-p tn) (not (is-view-op-node-p node)))
+        ((and (ten/tensor-is-pure-p tn) (not (ew/is-view-op-node-p node)))
          (let ((rf (if (fx= (ten/tensor-numel tn) 1)
-                     (format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
+                     (ew/format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
                      (cons 'err "non-scalar"))))
            (if (eq (car rf) 'ok)
              (cons 'ok (emit-op-memo st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)) key))
@@ -2795,7 +2414,7 @@
               (cuda-lower-view-plan! sess tn fz-view key st))
              (expand-fill-p
               (let* ((sattrs (car (cdr (cdr (cdr (ten/tensor-node (car inputs)))))))
-                     (rf (format-fill-scalar dt (car sattrs))))
+                     (rf (ew/format-fill-scalar dt (car sattrs))))
                 (if (eq (car rf) 'err)
                   (cons 'err (cons (cdr rf) st))
                   (cons 'ok (emit-op-memo st (cat "FILL " (str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf)) key)))))
@@ -2878,12 +2497,12 @@
                      rc
                      (let ((ref (car (cdr rc))))
                        (cons 'ok (cons ref (memo-put (cdr (cdr rc)) key ref))))))
-                 (cons 'ok (emit-op-memo st (fmt-copy-strided href (ten/tensor-offset tn) sh-t (ten/tensor-strides tn)
+                 (cons 'ok (emit-op-memo st (ew/fmt-copy-strided href (ten/tensor-offset tn) sh-t (ten/tensor-strides tn)
                                                               (ten/tensor-numel tn) 0 (sh/shape-contiguous-strides sh-t))
                                          key)))))))
         ((ten/tensor-is-pure-p tn)
          (let ((rf (if (fx= (ten/tensor-numel tn) 1)
-                     (format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
+                     (ew/format-fill-scalar (ten/tensor-dtype tn) (car (ten/tensor-to-list tn)))
                      (cons 'err "non-scalar"))))
            (if (eq (car rf) 'ok)
              (cons 'ok (emit-op-memo st (cat "FILL " (str (ten/tensor-dtype tn)) " 1 " (cdr rf)) key))
@@ -2926,28 +2545,10 @@
                     (if (null new-idx)
                       (cons 'err (cons "ml-run!: internal error: expected batch register ref" (cdr (cdr rc))))
                       (ensure-output-regs! sess (cdr outs) (cdr refs) (put used new-idx t) (cdr (cdr rc)) (cons new-idx acc))))))
-              (let* ((line (fmt-copy-strided ref 0 sh-t cs (ten/tensor-numel t) 0 cs))
+              (let* ((line (ew/fmt-copy-strided ref 0 sh-t cs (ten/tensor-numel t) 0 cs))
                      (new-idx (lowerstate-next-reg st))
                      (em (emit-op st line)))
                 (ensure-output-regs! sess (cdr outs) (cdr refs) (put used new-idx t) (cdr em) (cons new-idx acc)))))))))
-
-  ;; Extracts rt-handle integers from donate-tensors list.
-  (def- collect-donate-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
-    (if (null ts)
-      (cons 'ok (reverse acc))
-      (let ((t (car ts)))
-        (if (ten/tensor-is-rt-p t)
-          (collect-donate-handles (cdr ts) (cons (ten/tensor-rt-handle t) acc))
-          (cons 'err "ml-run!: donate tensor is not backed by rt-handle")))))
-
-  ;; Wraps returned runtime handles into realized Tensors matching each output's dtype and shape.
-  (def- wrap-output-tensors ((outs (list ten/Tensor)) (hs (list i64)) (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (null outs)
-      (reverse acc)
-      (let* ((t (car outs))
-             (h (car hs))
-             (rt-t (ten/tensor-from-rt-handle h (ten/tensor-dtype t) (ten/tensor-shape t))))
-        (wrap-output-tensors (cdr outs) (cdr hs) (cons rt-t acc)))))
 
   ;; Lowers lazy Tensor DAGs into one transactional BATCH_RUN and returns (ok . (list Tensor)).
   ;; On --backend cuda, cuda_fuse_lower fusion is on unless ALIEN_ML_FUSE=0 is set in the environment.
@@ -2965,52 +2566,155 @@
                                 (info (map str str))) -> (pair sym any) (!io !fs !net !try)
     (ml-run-lowered! sess outputs donate-tensors 'env (cpu-fused-verbs-enabled info)))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Transport-generic CPU execution API (daemon RtSession or in-process RtFfiSession)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generic per-op CPU lowering behind exp.ml.cpu_lower's specialized-op fallback (RecSys, HSTU, ...):
+  ;; runs lower-op-node on a temporary LowerState and returns #(ref ops nr) or (err . msg).
+  (def- cpu-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                            (attrs any) (ops (list str)) (nr i64)) -> any
+    (let ((r (lower-op-node tn op ins in-refs attrs
+                            (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil))))
+      (if (eq (car r) 'err)
+        (cons 'err (cadr r))
+        (vec (cadr r) (lowerstate-ops (cddr r)) (lowerstate-next-reg (cddr r))))))
+
+  ;; Uploads a pure Tensor through effect-polymorphic upload callbacks (shared by daemon and FFI transports).
+  (def (ml-upload-via! !e) ((tn ten/Tensor)
+                            (up-bytes (fn (any i64 any) (pair sym any) !e))
+                            (up-f64 (fn (f64-vec) (pair sym any) !e))
+                            (up-i32 (fn (i32-vec) (pair sym any) !e))
+                            (up-i64 (fn (i64-vec) (pair sym any) !e))) -> (pair sym any) !e
+    (ew/upload-via "ml-upload-via!" tn up-bytes up-f64 up-i32 up-i64))
+
+  ;; Downloads a realized runtime Tensor via transport download callbacks into a flat Alien list
+  ;; (f16/bf16 decode from dl-bytes).
+  (def (ml-to-host-list-via! !e) ((tn ten/Tensor)
+                                  (dl-bytes (fn (i64) (pair sym any) !e))
+                                  (dl-f32 (fn (i64) (pair sym any) !e))
+                                  (dl-f64 (fn (i64) (pair sym any) !e))
+                                  (dl-i32 (fn (i64) (pair sym any) !e))
+                                  (dl-i64 (fn (i64) (pair sym any) !e))) -> (pair sym any) !e
+    (ew/to-host-list-via tn dl-bytes dl-f32 dl-f64 dl-i32 dl-i64))
+
+  ;; Lowers and runs lazy CPU Tensor DAGs through any transport (daemon RtSession or in-process RtFfiSession).
+  (def (ml-run-cpu-via! !e) ((outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor)) (cpu-fused bool)
+                             (upload-fn (fn (ten/Tensor) (pair sym any) !e))
+                             (batch-run-fn (fn ((list i64) (list i64) (list str)) (pair sym any) !e))
+                             (free-fn (fn (i64) (pair sym any) !e))) -> (pair sym any) !e
+    (cl/run-via outputs donate-tensors cpu-fused upload-fn batch-run-fn free-fn cpu-fallback-lower))
+
+  ;; Compiles a CPU Tensor DAG into an RtPlan bound to owner, a token naming the transport session (its
+  ;; runtime session dir), via any transport. cpu-fused must be nil: PLAN_CREATE has no CPU_* fused verbs.
+  (def (ml-plan-compile-cpu-via! !e) ((owner str) (inputs (list ten/Tensor)) (outputs (list ten/Tensor))
+                                      (cpu-fused bool)
+                                      (upload-fn (fn (ten/Tensor) (pair sym any) !e))
+                                      (plan-create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                      (free-fn (fn (i64) (pair sym any) !e))) -> (pair sym any) !e
+    (cond
+      (cpu-fused (cons 'err "ml-plan-compile-cpu-via!: cpu-fused plans are unsupported (PLAN_CREATE has no CPU_* fused verbs); pass nil"))
+      ((equal owner "") (cons 'err "ml-plan-compile-cpu-via!: owner must name the transport session"))
+      (t
+       (let ((r (cl/plan-compile-via inputs outputs upload-fn plan-create-fn free-fn cpu-fallback-lower)))
+         (if (eq (car r) 'err)
+           r
+           (let ((p (cdr r)))
+             (cons 'ok (make-rtplan (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) owner))))))))
+
+  ;; Validates a plan run (owner session, input count) and collects its handles as (ok . (in-hs . donate-hs)).
+  ;; Plan ids are per runtime, so a plan compiled for another owner session is refused, never run as a foreign plan.
+  (def- plan-run-handles ((owner str) (plan RtPlan) (inputs (list ten/Tensor)) (donate-tensors (list ten/Tensor)))
+    -> (pair sym any)
+    (cond
+      ((not (equal (rtplan-owner plan) owner))
+       (cons 'err "ml-plan-run!: plan belongs to a different runtime session"))
+      ((not (fx= (length inputs) (rtplan-n-inputs plan)))
+       (cons 'err "ml-plan-run!: input count mismatch"))
+      (t
+       (let ((ri (ew/collect-plan-input-handles inputs nil)))
+         (if (eq (car ri) 'err)
+           ri
+           (let ((rd (ew/collect-donate-handles donate-tensors nil)))
+             (if (eq (car rd) 'err) rd (cons 'ok (cons (cdr ri) (cdr rd))))))))))
+
+  ;; Wraps a transport's plan-run result handles as the plan's output Tensors (errors pass through).
+  (def- plan-run-outputs ((plan RtPlan) (rr (pair sym any))) -> (pair sym any)
+    (if (eq (car rr) 'err)
+      rr
+      (cons 'ok (ew/wrap-plan-outputs (rtplan-out-dtypes plan) (rtplan-out-shapes plan) (cdr rr) nil))))
+
+  ;; Runs a compiled RtPlan of session owner via plan-run-fn (e.g. rf/rtf-plan-run-direct).
+  (def (ml-plan-run-via! !e) ((owner str) (plan RtPlan) (inputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))
+                              (plan-run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))) -> (pair sym any) !e
+    (let ((h (plan-run-handles owner plan inputs donate-tensors)))
+      (if (eq (car h) 'err)
+        h
+        (plan-run-outputs plan (plan-run-fn (rtplan-plan-id plan) (car (cdr h)) (cdr (cdr h)))))))
+
+  ;; Frees a compiled RtPlan of session owner and its captured constant handles via transport callbacks.
+  (def (ml-plan-free-via! !e) ((owner str) (plan RtPlan)
+                               (plan-free-fn (fn (i64) (pair sym any) !e))
+                               (free-fn (fn (i64) (pair sym any) !e))) -> (pair sym any) !e
+    (if (not (equal (rtplan-owner plan) owner))
+      (cons 'err "ml-plan-free!: plan belongs to a different runtime session")
+      (let* ((rf (plan-free-fn (rtplan-plan-id plan)))
+             (_fr (ew/free-handles-via! (rtplan-temp-hs plan) free-fn)))
+        rf)))
+
+  ;; Uploads a pure Tensor onto daemon RtSession and returns (ok . handle) for cpu-lower-dfs.
+  (def- daemon-upload-handle! ((sess rt/RtSession) (tn ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+    (let ((ru (ml-upload-tensor! sess tn)))
+      (if (eq (car ru) 'err) ru (cons 'ok (ten/tensor-rt-handle (cdr ru))))))
+
   ;; Shares batching, donation and cleanup between portable execution and opt-in backend fusion.
   (def- ml-run-lowered! ((sess rt/RtSession) (outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor))
                          (fuse any) (cpu-fused bool)) -> (pair sym any) (!io !fs !net !try)
-    (let ((rd (collect-donate-handles donate-tensors nil)))
-      (if (eq (car rd) 'err)
-        rd
-        (let ((donate-hs (cdr rd)))
-          (if (null outputs)
-            (let ((_fr (free-handles-loop! sess donate-hs)))
-              (cons 'ok nil))
-            (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-                   (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
-                   (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
-                   (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-                   (env (if is-cuda (fz/fz-env-read) ""))
-                   (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
-                   (fz-ctx (cond
-                             ((and is-cuda fuse-p) (fz/fz-use-counts outputs))
-                             ((and (not is-cuda) cpu-fused) 'cpu-fused)
-                             (t nil)))
-                   (planned (and is-cuda (mem/planning-enabled!)))
-                   (st0 (make-lowerstate nil 0 (map) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx planned))
-                   (rl (lower-tensor-list! sess outputs st0 nil)))
-              (if (eq (car rl) 'err)
-                (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
-                  (cons 'err (car (cdr rl))))
-                (let* ((out-refs (car (cdr rl)))
-                       (st1 (cdr (cdr rl)))
-                       (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
-                  (if (eq (car er) 'err)
-                    (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr er))))))
-                      (cons 'err (car (cdr er))))
-                    (let* ((out-regs (car (cdr er)))
-                           (st2 (cdr (cdr er)))
-                           (_fs (if is-cuda
-                                  (fz/fz-stats-append! (fz/fz-env-lookup env "ALIEN_ML_FUSE_STATS")
-                                                       "ml-run!" (lowerstate-ops st2) (lowerstate-kcache st2))
-                                  nil))
-                           (_fd (if is-cuda (fz/fz-dump-ops! (fz/fz-env-lookup env "ALIEN_ML_FUSE_DUMP") (reverse (lowerstate-ops st2)) (lowerstate-kcache st2)) nil))
-                           (ops (reverse (lowerstate-ops st2)))
-                           (batch (if planned (mem/rewrite-batch ops out-regs (lowerstate-kcache st2)) (cons out-regs ops)))
-                           (rb (rt/rt-batch-run sess donate-hs (car batch) (cdr batch)))
-                           (_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
-                      (if (eq (car rb) 'err)
-                        rb
-                        (cons 'ok (wrap-output-tensors outputs (cdr rb) nil)))))))))))))
+    (if (not (equal (rt/rtsession-backend sess) "cuda"))
+      (ml-run-cpu-via! outputs donate-tensors cpu-fused
+                       (lambda ((tn ten/Tensor)) -> (pair sym any)
+                         (daemon-upload-handle! sess tn))
+                       (lambda ((don (list i64)) (oregs (list i64)) (ops (list str))) -> (pair sym any)
+                         (rt/rt-batch-run sess don oregs ops))
+                       (lambda ((h i64)) -> (pair sym any)
+                         (rt/rt-free sess h)))
+      (let ((rd (ew/collect-donate-handles donate-tensors nil)))
+        (if (eq (car rd) 'err)
+          rd
+          (let ((donate-hs (cdr rd)))
+            (if (null outputs)
+              (let ((_fr (free-handles-loop! sess donate-hs)))
+                (cons 'ok nil))
+              (let* ((has-cublas (rt/rt-session-has-cublas sess))
+                     (has-cublas-gemm-ex (rt/rt-session-has-cublas-gemm-ex sess))
+                     (cuda-arch (rt/rt-session-arch sess))
+                     (env (fz/fz-env-read))
+                     (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p env "ALIEN_ML_FUSE") (not (null fuse))))
+                     (fz-ctx (if fuse-p (fz/fz-use-counts outputs) nil))
+                     (planned (mem/planning-enabled!))
+                     (st0 (make-lowerstate nil 0 (map) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx planned))
+                     (rl (lower-tensor-list! sess outputs st0 nil)))
+                (if (eq (car rl) 'err)
+                  (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
+                    (cons 'err (car (cdr rl))))
+                  (let* ((out-refs (car (cdr rl)))
+                         (st1 (cdr (cdr rl)))
+                         (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
+                    (if (eq (car er) 'err)
+                      (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr er))))))
+                        (cons 'err (car (cdr er))))
+                      (let* ((out-regs (car (cdr er)))
+                             (st2 (cdr (cdr er)))
+                             (_fs (fz/fz-stats-append! (fz/fz-env-lookup env "ALIEN_ML_FUSE_STATS")
+                                                       "ml-run!" (lowerstate-ops st2) (lowerstate-kcache st2)))
+                             (_fd (fz/fz-dump-ops! (fz/fz-env-lookup env "ALIEN_ML_FUSE_DUMP") (reverse (lowerstate-ops st2)) (lowerstate-kcache st2)))
+                             (ops (reverse (lowerstate-ops st2)))
+                             (batch (if planned (mem/rewrite-batch ops out-regs (lowerstate-kcache st2)) (cons out-regs ops)))
+                             (rb (rt/rt-batch-run sess donate-hs (car batch) (cdr batch)))
+                             (_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
+                        (if (eq (car rb) 'err)
+                          rb
+                          (cons 'ok (ew/wrap-output-tensors outputs (cdr rb) nil))))))))))))))
 
   ;; Reduces each nonempty gradient to a nonfinite flag, then combines it with the prior flags.
   (def- accumulate-nonfinite ((flag ten/Tensor) (grad ten/Tensor)) -> ten/Tensor
@@ -3056,13 +2760,20 @@
                          (mp/mp-adamw-step master-params unscaled state lr beta1 beta2 eps wd))))
           (cons 'ok (cons update next))))))
 
-  ;; Compiled daemon-side PLAN_CREATE handle with output metadata and captured constant handles.
+  ;; Compiled PLAN_CREATE handle with output metadata, captured constant handles and the owner token of
+  ;; the runtime session that created it (plan ids are only meaningful inside that runtime).
   (struct RtPlan
     (plan-id i64)
     (n-inputs i64)
     (out-dtypes (list sym))
     (out-shapes (list (list i64)))
-    (temp-hs (list i64)))
+    (temp-hs (list i64))
+    (owner str))
+
+  ;; Owner token binding daemon plans to one RtSession: its unique runtime session dir (in-process sessions
+  ;; pass their own unique dir). Returning the session's own string keeps the per-run owner check O(1).
+  (def- daemon-owner ((sess rt/RtSession)) -> str
+    (rt/rtsession-dir sess))
 
   ;; Seeds memo map with input tensor IDs mapped to plan placeholder refs "p:0", "p:1", ...
   (def- seed-plan-inputs ((ins (list ten/Tensor)) (idx i64) (memo any) (is-cuda bool)) -> (pair sym any)
@@ -3073,92 +2784,56 @@
           (cons 'err "ml-plan-compile!: duplicate input tensor in input list")
           (seed-plan-inputs (cdr ins) (fx+ idx 1) (memo-bind memo is-cuda (ten/tensor-id x) (cat "p:" (str idx))) is-cuda)))))
 
-  ;; Extracts output dtypes from a list of output Tensors.
-  (def- collect-out-dtypes ((outs (list ten/Tensor)) (acc (list sym))) -> (list sym)
-    (if (null outs)
-      (reverse acc)
-      (collect-out-dtypes (cdr outs) (cons (ten/tensor-dtype (car outs)) acc))))
-
-  ;; Extracts output shapes from a list of output Tensors.
-  (def- collect-out-shapes ((outs (list ten/Tensor)) (acc (list (list i64)))) -> (list (list i64))
-    (if (null outs)
-      (reverse acc)
-      (collect-out-shapes (cdr outs) (cons (ten/tensor-shape (car outs)) acc))))
-
-  ;; Extracts contiguous zero-offset rt-handle integers for plan runtime inputs.
-  (def- collect-plan-input-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
-    (if (null ts)
-      (cons 'ok (reverse acc))
-      (let ((tn (car ts)))
-        (cond
-          ((not (ten/tensor-is-rt-p tn))
-           (cons 'err "ml-plan-run!: input tensor is not backed by rt-handle"))
-          ((or (not (ten/tensor-contiguous-p tn)) (not (fx= (ten/tensor-offset tn) 0)))
-           (cons 'err "ml-plan-run!: input tensor must be contiguous with zero offset"))
-          (t
-           (collect-plan-input-handles (cdr ts) (cons (ten/tensor-rt-handle tn) acc)))))))
-
-  ;; Wraps returned plan handles into realized Tensors using stored output dtypes and shapes.
-  (def- wrap-plan-outputs ((dts (list sym)) (shs (list (list i64))) (hs (list i64))
-                           (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (null hs)
-      (reverse acc)
-      (wrap-plan-outputs (cdr dts) (cdr shs) (cdr hs)
-                         (cons (ten/tensor-from-rt-handle (car hs) (car dts) (car shs)) acc))))
-
   ;; Compiles a Tensor DAG once via daemon PLAN_CREATE for repeated zero-overhead PLAN_RUN execution.
   (def ml-plan-compile! ((sess rt/RtSession) (inputs (list ten/Tensor))
                          (outputs (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
-    (let* ((is-cuda (equal (rt/rtsession-backend sess) "cuda"))
-           (sm (seed-plan-inputs inputs 0 (map) is-cuda)))
-      (if (eq (car sm) 'err)
-        sm
-        (let* ((has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
-               (has-cublas-gemm-ex (if is-cuda (rt/rt-session-has-cublas-gemm-ex sess) nil))
-               (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
-               (st0 (make-lowerstate nil 0 (cdr sm) nil is-cuda has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil nil nil))
-               (rl (lower-tensor-list! sess outputs st0 nil)))
-          (if (eq (car rl) 'err)
-            (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
-              (cons 'err (car (cdr rl))))
-            (let* ((out-refs (car (cdr rl)))
-                   (st1 (cdr (cdr rl)))
-                   (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
-              (if (eq (car er) 'err)
-                (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr er))))))
-                  (cons 'err (car (cdr er))))
-                (let* ((out-regs (car (cdr er)))
-                       (st2 (cdr (cdr er)))
-                       (n-in (length inputs))
-                       (rp (rt/rt-plan-create sess n-in out-regs (reverse (lowerstate-ops st2)))))
-                  (if (eq (car rp) 'err)
-                    (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
-                      rp)
-                    (cons 'ok (make-rtplan (cdr rp) n-in
-                                           (collect-out-dtypes outputs nil)
-                                           (collect-out-shapes outputs nil)
-                                           (lowerstate-temp-hs st2))))))))))))
+    (if (not (equal (rt/rtsession-backend sess) "cuda"))
+      (ml-plan-compile-cpu-via! (daemon-owner sess) inputs outputs nil
+                                (lambda ((tn ten/Tensor)) -> (pair sym any)
+                                  (daemon-upload-handle! sess tn))
+                                (lambda ((nin i64) (oregs (list i64)) (ops (list str))) -> (pair sym any)
+                                  (rt/rt-plan-create sess nin oregs ops))
+                                (lambda ((h i64)) -> (pair sym any)
+                                  (rt/rt-free sess h)))
+      (let ((sm (seed-plan-inputs inputs 0 (map) t)))
+        (if (eq (car sm) 'err)
+          sm
+          (let* ((has-cublas (rt/rt-session-has-cublas sess))
+                 (has-cublas-gemm-ex (rt/rt-session-has-cublas-gemm-ex sess))
+                 (cuda-arch (rt/rt-session-arch sess))
+                 (st0 (make-lowerstate nil 0 (cdr sm) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil nil nil))
+                 (rl (lower-tensor-list! sess outputs st0 nil)))
+            (if (eq (car rl) 'err)
+              (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr rl))))))
+                (cons 'err (car (cdr rl))))
+              (let* ((out-refs (car (cdr rl)))
+                     (st1 (cdr (cdr rl)))
+                     (er (ensure-output-regs! sess outputs out-refs (map) st1 nil)))
+                (if (eq (car er) 'err)
+                  (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs (cdr (cdr er))))))
+                    (cons 'err (car (cdr er))))
+                  (let* ((out-regs (car (cdr er)))
+                         (st2 (cdr (cdr er)))
+                         (n-in (length inputs))
+                         (rp (rt/rt-plan-create sess n-in out-regs (reverse (lowerstate-ops st2)))))
+                    (if (eq (car rp) 'err)
+                      (let ((_fr (free-handles-loop! sess (lowerstate-temp-hs st2))))
+                        rp)
+                      (cons 'ok (make-rtplan (cdr rp) n-in
+                                             (ew/collect-out-dtypes outputs nil)
+                                             (ew/collect-out-shapes outputs nil)
+                                             (lowerstate-temp-hs st2) (daemon-owner sess)))))))))))))
 
   ;; Runs a compiled daemon RtPlan on realized input Tensors and optional donated Tensors.
   (def ml-plan-run! ((sess rt/RtSession) (plan RtPlan) (inputs (list ten/Tensor))
                      (donate-tensors (list ten/Tensor))) -> (pair sym any) (!io !net !try)
-    (if (not (fx= (length inputs) (rtplan-n-inputs plan)))
-      (cons 'err "ml-plan-run!: input count mismatch")
-      (let ((ri (collect-plan-input-handles inputs nil)))
-        (if (eq (car ri) 'err)
-          ri
-          (let ((rd (collect-donate-handles donate-tensors nil)))
-            (if (eq (car rd) 'err)
-              rd
-              (let ((rr (rt/rt-plan-run sess (rtplan-plan-id plan) (cdr ri) (cdr rd))))
-                (if (eq (car rr) 'err)
-                  rr
-                  (cons 'ok (wrap-plan-outputs (rtplan-out-dtypes plan)
-                                               (rtplan-out-shapes plan)
-                                               (cdr rr) nil))))))))))
+    (let ((h (plan-run-handles (daemon-owner sess) plan inputs donate-tensors)))
+      (if (eq (car h) 'err)
+        h
+        (plan-run-outputs plan (rt/rt-plan-run sess (rtplan-plan-id plan) (car (cdr h)) (cdr (cdr h)))))))
 
   ;; Frees a compiled daemon RtPlan and any constant tensor handles captured during compilation.
   (def ml-plan-free! ((sess rt/RtSession) (plan RtPlan)) -> (pair sym any) (!io !net !try)
-    (let* ((rf (rt/rt-plan-free sess (rtplan-plan-id plan)))
-           (_fr (free-handles-loop! sess (rtplan-temp-hs plan))))
-      rf)))
+    (ml-plan-free-via! (daemon-owner sess) plan
+                       (lambda ((pid i64)) -> (pair sym any) (rt/rt-plan-free sess pid))
+                       (lambda ((h i64)) -> (pair sym any) (rt/rt-free sess h)))))
