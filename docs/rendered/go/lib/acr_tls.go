@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 3 structs | 69 effectful]
+// [Alien pure view (go) | 178 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -211,7 +211,7 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -3070,6 +3070,7 @@ func tlsLimitSelfCheck() bool {
 		alEqual(word64Be(tlsconnectionCSeq(alAt(b, 0))), word64Be(makeWord64(0, 1))) &&
 		(!(b2 == nil)) &&
 		(alLen(alAt(b2, 2)) == 1) &&
+		alTruthy(tlsScrubbedP(acrTlsScrub(conn))) &&
 		(!alTruthy(tlsTxAtLimit(cc))) &&
 		alTruthy(tlsTxAtLimit(tlsUpdateSeq(cc, true, makeWord64(15, 4294967295)))) &&
 		alTruthy(tlsRxBudgetOk(makeWord64(0, alWrap((tlsRecordLimit(16, true) - 1))), k)) &&
@@ -3466,6 +3467,56 @@ func acrTlsClose(conn TLSConnection) bool {
 		tlsSendClose(c)
 		return acrTcpClose(tlsconnectionFd(c))
 	}
+}
+
+// Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
+// fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+func acrTlsScrub(conn TLSConnection) TLSConnection {
+	m := tlsconnectionMeta(conn)
+	return makeTlsconnection(
+		-1,
+		tlsconnectionClient(conn),
+		"",
+		"",
+		"",
+		"",
+		tlsSeqZero(),
+		tlsSeqZero(),
+		"",
+		"",
+		makeTlsconnmeta(
+			nil,
+			tlsconnmetaCipher(m),
+			tlsconnmetaAlpn(m),
+			tlsconnmetaPeerCert(m),
+			"",
+			0,
+			-1,
+			0,
+			tlsconnmetaResumed(m),
+			"",
+			"",
+			"",
+			0,
+			0,
+		),
+	)
+}
+
+// True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
+// local
+func tlsScrubbedP(c TLSConnection) bool {
+	m := tlsconnectionMeta(c)
+	return ((tlsconnectionFd(c) == -1) &&
+		(tlsconnmetaEpoch(m) == -1) &&
+		alEqual(alCat(tlsconnectionCKey(c), tlsconnectionCIv(c), tlsconnectionSKey(c), tlsconnectionSIv(c), tlsconnectionCSecret(c), tlsconnectionSSecret(c), tlsconnmetaResSecret(m), tlsconnmetaTicket(m), tlsconnmetaRbuf(m)), ""))
+}
+
+// acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
+// !caps: !io
+func acrTlsCloseScrub(conn TLSConnection) TLSConnection {
+	_c := acrTlsClose(conn)
+	return acrTlsScrub(conn)
 }
 
 // Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or

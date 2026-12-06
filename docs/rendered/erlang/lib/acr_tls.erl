@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 175 fns, 3 structs | 69 effectful]
+% [Alien pure view (erlang) | 178 fns, 3 structs | 70 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
 %% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
 %% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
@@ -3230,14 +3230,18 @@ tls_limit_self_check() ->
                                                 true ->
                                                     case (al_len(al_at(B2, 2)) =:= 1) of
                                                         true ->
-                                                            case (not al_truthy(tls_tx_at_limit(Cc))) of
+                                                            case al_truthy(tls_scrubbed_p(acr_tls_scrub(Conn))) of
                                                                 true ->
-                                                                    case al_truthy(tls_tx_at_limit(tls_update_seq(Cc, true, make_word64(15, 4294967295)))) of
+                                                                    case (not al_truthy(tls_tx_at_limit(Cc))) of
                                                                         true ->
-                                                                            case al_truthy(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), K)) of
+                                                                            case al_truthy(tls_tx_at_limit(tls_update_seq(Cc, true, make_word64(15, 4294967295)))) of
                                                                                 true ->
-                                                                                    ((not al_truthy(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), K))) andalso
-                                                                                        (not al_truthy(tls_rx_budget_ok(make_word64(16, 0), Ck))));
+                                                                                    case al_truthy(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), K)) of
+                                                                                        true ->
+                                                                                            ((not al_truthy(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), K))) andalso
+                                                                                                (not al_truthy(tls_rx_budget_ok(make_word64(16, 0), Ck))));
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil
@@ -3716,6 +3720,56 @@ acr_tls_close(Conn) ->
             tls_send_close(C),
             acr_tcp_close(tlsconnection_fd(C))
     end.
+
+%% Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
+%% fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+% -spec acr_tls_scrub(tlsconnection()) -> tlsconnection().
+acr_tls_scrub(Conn) ->
+    M = tlsconnection_meta(Conn),
+    make_tlsconnection(
+        -1,
+        tlsconnection_client(Conn),
+        "",
+        "",
+        "",
+        "",
+        tls_seq_zero(),
+        tls_seq_zero(),
+        "",
+        "",
+        make_tlsconnmeta(
+            nil,
+            tlsconnmeta_cipher(M),
+            tlsconnmeta_alpn(M),
+            tlsconnmeta_peer_cert(M),
+            "",
+            0,
+            -1,
+            0,
+            tlsconnmeta_resumed(M),
+            "",
+            "",
+            "",
+            0,
+            0
+        )
+    ).
+
+%% True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
+% local
+% -spec tls_scrubbed_p(tlsconnection()) -> boolean().
+tls_scrubbed_p(C) ->
+    M = tlsconnection_meta(C),
+    ((tlsconnection_fd(C) =:= -1) andalso
+        (tlsconnmeta_epoch(M) =:= -1) andalso
+        ((tlsconnection_c_key(C) ++ tlsconnection_c_iv(C) ++ tlsconnection_s_key(C) ++ tlsconnection_s_iv(C) ++ tlsconnection_c_secret(C) ++ tlsconnection_s_secret(C) ++ tlsconnmeta_res_secret(M) ++ tlsconnmeta_ticket(M) ++ tlsconnmeta_rbuf(M)) =:= "")).
+
+%% acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
+% !caps: !io
+% -spec acr_tls_close_scrub(tlsconnection()) -> tlsconnection().
+acr_tls_close_scrub(Conn) ->
+    _C = acr_tls_close(Conn),
+    acr_tls_scrub(Conn).
 
 %% Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or
 %% 4867 (TLS_CHACHA20_POLY1305_SHA256).
