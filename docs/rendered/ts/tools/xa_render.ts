@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 9 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -149,7 +151,7 @@ export function xarParseArgsLoop(args: XarStrlist, opts: ReadonlyMap<unknown, un
     } else if (al_equal(a, "--")) {
       if ((rest === null)) {
         return cons(true, opts);
-      } else if (((tail(rest) === null) && (opts.get("file") === null))) {
+      } else if (((tail(rest) === null) && ((opts.get("file") ?? null) === null))) {
         return cons(true, mapPut(opts, "file", head(rest)));
       } else {
         return cons(null, "unexpected extra positional arguments after --");
@@ -157,7 +159,7 @@ export function xarParseArgsLoop(args: XarStrlist, opts: ReadonlyMap<unknown, un
     } else if (((al_len(a) > 0n) && (al_at(a, 0n) === 45n))) {
       return cons(null, ("unknown option: " + a));
     } else {
-      if ((opts.get("file") === null)) {
+      if (((opts.get("file") ?? null) === null)) {
         return xarParseArgsLoop(rest, mapPut(opts, "file", a));
       } else {
         return cons(null, ("unexpected positional argument: " + a));
@@ -180,7 +182,7 @@ export function xarFormatStats(lang: string, df: bigint, st: bigint, ef: bigint,
  */
 /** @caps (!io !fs !try) */
 export function xarRunRenderFile(opts: ReadonlyMap<unknown, unknown>): bigint {
-  const inPath = opts.get("file");
+  const inPath = (opts.get("file") ?? null);
   if ((inPath === null)) {
     return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)");
   } else if ((!al_truthy(xarRegularFileP(inPath)))) {
@@ -193,9 +195,9 @@ export function xarRunRenderFile(opts: ReadonlyMap<unknown, unknown>): bigint {
       return xarErr(("parse error in " + inPath + ": " + tail(pres)));
     } else {
       const lang = al_map_get_or(opts, "lang", "py");
-      const outPath = opts.get("out");
-      const wantAnn = opts.get("annotate");
-      const wantStats = opts.get("stats");
+      const outPath = (opts.get("out") ?? null);
+      const wantAnn = (opts.get("annotate") ?? null);
+      const wantStats = (opts.get("stats") ?? null);
       const tr = xaTry(
         (() => {
           const [out, df, st, ef, lines] = (
@@ -277,9 +279,9 @@ export function xaCliMain(): unknown {
       return xarErr(tail(pres));
     } else {
       const opts = tail(pres);
-      if (al_truthy(opts.get("help"))) {
+      if (al_truthy((opts.get("help") ?? null))) {
         return xarPrintHelp();
-      } else if (al_truthy(opts.get("self-test"))) {
+      } else if (al_truthy((opts.get("self-test") ?? null))) {
         return xarRunSelfTest();
       } else {
         return xarRunRenderFile(opts);

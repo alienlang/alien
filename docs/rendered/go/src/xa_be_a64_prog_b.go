@@ -118,12 +118,56 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -133,7 +177,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
@@ -252,12 +296,12 @@ func xaBeA64F64ToBits(x any) any {
 		minNorm := xaBeA64F64Ldexp(f64(1), -1022)
 		signBit := func() any { if (sign == 1) { return alBigInt("9223372036854775808") }; return 0 }()
 		if (ax < minNorm) {
-			return xaBeA64U64ToI64((signBit + f64ToInt(xaBeA64F64Ldexp(ax, 1074))))
+			return xaBeA64U64ToI64((signBit + alInt(xaBeA64F64Ldexp(ax, 1074))))
 		} else {
 			lo := f64(p52)
 			hi := f64((p52 * 2))
 			sc := xaBeA64F64ScaleStep(ax, 1075, lo, hi)
-			mant := f64ToInt(alHead(sc))
+			mant := alInt(alHead(sc))
 			exp := alTail(sc)
 			frac := (mant - p52)
 			return xaBeA64U64ToI64((signBit + ((exp * p52) + frac)))
@@ -405,7 +449,7 @@ func xaBeA64InitQval(qv any, nextSlot any, maxSlot any, cmod any, acc any) any {
 		if alTruthy(xaBeA64FixnumFits(qv)) {
 			return []any{maxSlot, cmod, xaBeA64EmitImm64Onto(0, (qv * 8), acc)}
 		} else {
-			pr := xaCmodInternBig(numberToString(qv), cmod)
+			pr := xaCmodInternBig(alStr(qv), cmod)
 			cm1 := alTail(pr)
 			lbl := xaObjSym("xbig_", alHead(pr), cm1)
 			return []any{maxSlot, cm1, alCons([]any{alSym("adr-ldr-x"), 0, lbl}, acc)}
@@ -1156,6 +1200,7 @@ func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 		if alTruthy(xaAirErrP(sr)) {
 			panic(alTail(sr))
 		} else {
+			fnLblMapp := xaAirAddScanDefLbls(sr, fnLblMap0)
 			fnSigs := nth(0, alTail(sr))
 			dSp := xaAirSplitTopDefs(nth(1, alTail(sr)), topFn, nil, nil)
 			defs := alHead(dSp)
@@ -1167,7 +1212,7 @@ func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 			cmodp := xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0))
 			cmodw := xaBeA64CmodChunkInit(cmodp, 0)
 			id0 := xaCmodXcmid(cmodp)
-			svM := xaBeA64ComputeAstSvLbls(defs, fnSigs, fnLblMap0)
+			svM := xaBeA64ComputeAstSvLbls(defs, fnSigs, fnLblMapp)
 			tasks := xaBeA64SplitFusedChunksLoop(
 				defs,
 				0,
@@ -1177,7 +1222,7 @@ func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 				id0,
 				cmodw,
 				fnSigs,
-				fnLblMap0,
+				fnLblMapp,
 				topFn,
 				prof,
 				svM,
@@ -1196,7 +1241,7 @@ func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 							topDefs,
 							cmodw,
 							fnSigs,
-							fnLblMap0,
+							fnLblMapp,
 							topFn,
 							prof,
 							svM,
@@ -1243,7 +1288,7 @@ func xaBeA64BuildElfFromCmod(cmod0 any, prof any) any {
 				bcloRefs0,
 				rtPr,
 				topFn,
-				fnLblMap0,
+				fnLblMapp,
 			)
 		}
 	} else {

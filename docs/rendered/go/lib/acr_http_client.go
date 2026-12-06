@@ -114,12 +114,58 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
-func alGet(m map[any]any, k any) any { return m[k] }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_http_client
 
@@ -173,7 +219,7 @@ func formatHttpRequestWire[K any, U any](host string, port int64, method string,
 func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs int64, rem1xx int64) struct{ Head *map[AlSym]V; Tail bool } {
 	hr := readHeaderBlock(fd, buf, 65536, timeoutMs, 0)
 	if (!(alEq(alAt(hr, 0), alSym("ok")))) {
-		return alCons(nil, nil)
+		return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 	} else {
 		hdrBlock := alAt(hr, 1)
 		rest0 := alAt(hr, 2)
@@ -183,7 +229,7 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
 		sl := func() any { if alTruthy(httpHeadFramingOkP(hdrBlock)) { return parseStatusLine(sline) }; return []any{alSym("err"), "invalid header framing", 0, ""} }()
 		if (!(alEq(alAt(sl, 0), alSym("ok")))) {
-			return alCons(nil, nil)
+			return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 		} else {
 			version := alAt(sl, 1)
 			status := alAt(sl, 2)
@@ -202,15 +248,15 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 				},
 			)
 			if (headers0 == nil) {
-				return alCons(nil, nil)
+				return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 			} else if alTruthy(isInterim) {
 				if (rem1xx <= 0) {
-					return alCons(nil, nil)
+					return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 				} else {
 					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
 				}
 			} else if alTruthy(noBody) {
-				return alCons(hrec(
+				return struct{ Head *map[AlSym]V; Tail bool }{Head: hrec(
 					map[any]any{
 						alSym(":status"): status,
 						alSym(":reason"): reason,
@@ -218,9 +264,9 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 						alSym(":headers"): headers,
 						alSym(":body"): "",
 					},
-				), nil)
+				), Tail: nil}
 			} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
-				return alCons(nil, nil)
+				return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 			} else {
 				cl := func() any { if alTruthy(hasCl) { return httpParseNonnegInt(alGet(headers, "content-length")) }; return -1 }()
 				br := func() any {
@@ -243,9 +289,9 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 					}
 				}()
 				if (!(alEq(alAt(br, 0), alSym("ok")))) {
-					return alCons(nil, nil)
+					return struct{ Head *map[AlSym]V; Tail bool }{Head: nil, Tail: nil}
 				} else {
-					return alCons(hrec(
+					return struct{ Head *map[AlSym]V; Tail bool }{Head: hrec(
 						map[any]any{
 							alSym(":status"): status,
 							alSym(":reason"): reason,
@@ -253,7 +299,7 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 							alSym(":headers"): headers,
 							alSym(":body"): alAt(br, 1),
 						},
-					), alAnd(
+					), Tail: alAnd(
 						alOr(hasTe, func() any { return hasCl }),
 						func() any {
 							return alAnd(
@@ -268,7 +314,7 @@ func readHttpResponseLoop[V any](fd int64, buf string, method string, timeoutMs 
 								},
 							)
 						},
-					))
+					)}
 				}
 			}
 		}
@@ -490,7 +536,7 @@ func httpsFetchPinnedImpl[K any, U any, V any](host string, port int64, method s
 				rr := tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16)
 				tls.acrTlsClose(alAt(rr, 3))
 				if alEq(alAt(rr, 0), alSym("ok")) {
-					return alAt(rr, 1)
+					return alNarrow[*map[AlSym]V](alAt(rr, 1))
 				} else {
 					panic("non-exhaustive")
 				}

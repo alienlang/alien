@@ -117,12 +117,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -132,10 +156,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -592,6 +618,7 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			vnm := alVecRef(fr, 1)
 			vexp := alVecRef(fr, 2)
 			oenv := alVecRef(fr, 3)
+			_bc := func() any { if alEqual(val, "__err__") { return true }; return xaGtrecChkBinderCast(val, vexp, alHead(dyn), "setq") }()
 			if (alEqual(val, "__err__") || ((val == nil) && (xaGtypEffCastBadP(vexp, alHead(dyn)) == nil))) {
 				return xaGtypCont(val, oenv, rem, state, dyn)
 			} else {
@@ -819,6 +846,7 @@ func xaGtypContAt11(val any, fr any, rem any, state any, dyn any) any {
 	} else if alEqual(cval, "__err__") {
 		return xaGtypCont(declt, oenv, rem, state, dyn)
 	} else {
+		_bc := xaGtrecChkBinderCast(cval, declt, alHead(dyn), "let binder")
 		ur0 := xaGtypCompatOne(cval, declt, dyn)
 		ur := func() any { if alTruthy(alHead(ur0)) { return ur0 }; return xaGtypLitFit(alVecRef(fr, 3), cval, declt, oenv, state, dyn) }()
 		if alTruthy(alHead(ur)) {
@@ -841,6 +869,7 @@ func xaGtypContAt11(val any, fr any, rem any, state any, dyn any) any {
 				(!(alTruthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)))))) {
 				panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": function effect ", alCat(xaGtypFmtEff(xaGtypFnEff(da)), alCat(" exceeds expected ", xaGtypFmtEff(xaGtypFnEff(dk))))))))
 			} else {
+				_w := xaGtrecRaiseWhy(state, cval, declt, alHead(dyn))
 				panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": let binding expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), alCat(", got ", xaGtypFmtEval(cval, alHead(dyn), nil)))))))
 			}
 		}
@@ -886,6 +915,7 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 			(!(alTruthy(xaGtypEffSubP(xaGtypFnEff(dtr), xaGtypFnEff(dexp)))))) {
 			panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": function effect ", alCat(xaGtypFmtEff(xaGtypFnEff(dtr)), alCat(" exceeds expected ", xaGtypFmtEff(xaGtypFnEff(dexp))))))))
 		} else {
+			_w := xaGtrecRaiseWhy(state, tr, exp, alHead(dyn1))
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": return expected ", alCat(xaGtypFmtEval(exp, alHead(dyn1), nil), alCat(", got ", xaGtypFmtEval(tr, alHead(dyn1), nil)))))))
 		}
 	}
@@ -2492,6 +2522,8 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		return []any{alSym("__xa_b_vecp"), vsym}
 	} else if alEqual(pt, "map") {
 		return []any{alSym("__xa_b_mapp"), vsym}
+	} else if alTruthy(xaTypRecCodeP(pt)) {
+		return xaRecGuardAst(vsym, pt, alSym("inline"), st0)
 	} else if alEqual(pt, "slice") {
 		return []any{alSym("__xa_b_slicep"), vsym}
 	} else if alEqual(pt, "strbuf") {

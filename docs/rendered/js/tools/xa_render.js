@@ -151,7 +151,7 @@ function xarParseArgsLoop(args, opts) {
     } else if (al_equal(a, "--")) {
       if ((rest === null)) {
         return cons(true, opts);
-      } else if (((tail(rest) === null) && (opts.get("file") === null))) {
+      } else if (((tail(rest) === null) && ((opts.get("file") ?? null) === null))) {
         return cons(true, mapPut(opts, "file", head(rest)));
       } else {
         return cons(null, "unexpected extra positional arguments after --");
@@ -159,7 +159,7 @@ function xarParseArgsLoop(args, opts) {
     } else if (((al_len(a) > 0n) && (al_at(a, 0n) === 45n))) {
       return cons(null, ("unknown option: " + a));
     } else {
-      if ((opts.get("file") === null)) {
+      if (((opts.get("file") ?? null) === null)) {
         return xarParseArgsLoop(rest, mapPut(opts, "file", a));
       } else {
         return cons(null, ("unexpected positional argument: " + a));
@@ -183,7 +183,7 @@ function xarFormatStats(lang, df, st, ef, lines, ms) {
  */
 /** @param {ReadonlyMap<unknown, unknown>} opts @caps (!io !fs !try) @returns {bigint} */
 function xarRunRenderFile(opts) {
-  const inPath = opts.get("file");
+  const inPath = (opts.get("file") ?? null);
   if ((inPath === null)) {
     return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)");
   } else if ((!al_truthy(xarRegularFileP(inPath)))) {
@@ -196,9 +196,9 @@ function xarRunRenderFile(opts) {
       return xarErr(("parse error in " + inPath + ": " + tail(pres)));
     } else {
       const lang = al_map_get_or(opts, "lang", "py");
-      const outPath = opts.get("out");
-      const wantAnn = opts.get("annotate");
-      const wantStats = opts.get("stats");
+      const outPath = (opts.get("out") ?? null);
+      const wantAnn = (opts.get("annotate") ?? null);
+      const wantStats = (opts.get("stats") ?? null);
       const tr = xaTry(
         (() => {
           const [out, df, st, ef, lines] = (
@@ -281,9 +281,9 @@ function xaCliMain() {
       return xarErr(tail(pres));
     } else {
       const opts = tail(pres);
-      if (al_truthy(opts.get("help"))) {
+      if (al_truthy((opts.get("help") ?? null))) {
         return xarPrintHelp();
-      } else if (al_truthy(opts.get("self-test"))) {
+      } else if (al_truthy((opts.get("self-test") ?? null))) {
         return xarRunSelfTest();
       } else {
         return xarRunRenderFile(opts);

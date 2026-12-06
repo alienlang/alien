@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1926,6 +1926,32 @@ pub fn xan_parse_def_header(hdr: Val) -> Val {
     }
 }
 
+/// Split a def header's parameter tail at a Wave-T15 `:where` keyword into `(cons pre post)`: `post` is nil
+/// without one and the `(:where c ...)` tail with one, so module flattening can read both halves.
+pub fn xan_mod_where_split(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        cons(reverse(acc), None)
+    } else if al_eq(head(ps), sym(":where")) {
+        cons(reverse(acc), ps)
+    } else {
+        xan_mod_where_split(tail(ps), cons(head(ps), acc))
+    }
+}
+
+/// Read a def header that may carry a `:where` tail: `(cons hdr post)` with `hdr` the pre-`:where` header as
+/// xan-parse-def-header reads it (nil when unreadable) and `post` the `(:where ...)` tail or nil.
+pub fn xan_mod_parse_where_hdr(h: Val) -> Val {
+    if (pairp(h) && al_truthy(&(xan_proper_list_p(h)))) {
+        let sp = xan_mod_where_split(tail(h), None);
+        cons(
+            xan_parse_def_header((if head(sp).is_none() { head(h) } else { cons(head(h), head(sp)) })),
+            tail(sp)
+        )
+    } else {
+        cons(xan_parse_def_header(h), None)
+    }
+}
+
 /// Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates,
 /// admitting Wave-T9B effect binders (!e) alongside value type parameters.
 pub fn xan_validate_tparams_loop(tps: Val, seen: Val, ctx: Val) -> Val {
@@ -2342,7 +2368,7 @@ pub fn xan_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val) ->
     }
 }
 
-/// Collect and validate symbol names from an (export ...) declaration, rejecting duplicates.
+/// Collect and validate symbol names from an (export ...) declaration, keeping each distinct name once.
 pub fn xan_mod_collect_exps(syms: Val, mname: Val, exps: Val, seen: Val) -> Val {
     if syms.is_none() {
         cons(true, cons(exps, seen))
@@ -2353,11 +2379,41 @@ pub fn xan_mod_collect_exps(syms: Val, mname: Val, exps: Val, seen: Val) -> Val 
         } else {
             let nm = string_downcase(s.to_string());
             if seen.contains_key(nm) {
-                cons(None, concat("Module error: duplicate export '", nm, "' in module ", mname))
+                xan_mod_collect_exps(tail(syms), mname, exps, seen)
             } else {
                 xan_mod_collect_exps(tail(syms), mname, cons(nm, exps), map_put(seen, nm, true))
             }
         }
+    }
+}
+
+/// A Wave-T15 associated type entry `(:type Name ...)` of a trait or impl body.
+pub fn xan_mod_assoc_entry_p(e: Val) -> Val {
+    (
+        pairp(e) &&
+        (
+            symbolp(head(e)) &&
+            ((!head(e).is_none()) && (string_downcase(head(e).to_string()) == ":type"))
+        )
+    )
+}
+
+/// Lowercased name an associated type declaration `(:type Name Bound ...)` introduces into its module's type
+/// scope (exported and imported as `m/Name`, like the compiler); a missing, qualified or builtin name fails.
+pub fn xan_mod_assoc_name(e: Val, mname: Val) -> Val {
+    let nm = (if pairp(tail(e)) { head(tail(e)) } else { None });
+    if ((!symbolp(nm)) ||
+        nm.is_none() ||
+        al_eq(nm, true) ||
+        al_truthy(&(xan_has_slash_p(nm.to_string())))) {
+        xan_err_cat("Module error: malformed associated type in module ", mname)
+    } else if al_truthy(&(xan_decl_reserved_type_name_p(string_downcase(nm.to_string())))) {
+        cons(
+            None,
+            concat("Module error: associated type '", string_downcase(nm.to_string()), "' shadows a builtin type name in module ", mname)
+        )
+    } else {
+        cons(true, string_downcase(nm.to_string()))
     }
 }
 
@@ -2374,6 +2430,8 @@ pub fn xan_mod_scan_trait_items(items: Val, mname: Val, defmap: Val, typmap: Val
         al_truthy(&(xan_proper_list_p(head(items)))) &&
         symbolp(head(head(items))))) {
         xan_err_cat("Module error: malformed trait member in module ", mname)
+    } else if al_truthy(&(xan_mod_assoc_entry_p(head(items)))) {
+        xan_let_ok((an(xan_mod_assoc_name(head(items), mname)))(), xan_mod_scan_trait_items(tail(items), mname, defmap, map_put(typmap, an, true)))
     } else {
         let it = head(items);
         let msym = if al_truthy(&(xan_def_head_p(head(it)))) {
@@ -2393,16 +2451,29 @@ pub fn xan_mod_scan_trait_items(items: Val, mname: Val, defmap: Val, typmap: Val
     }
 }
 
+/// True when every entry of a trait header's parameter list is a non-nil symbol; the Wave-T15 trait pass still
+/// checks distinctness, keywords and reserved spellings after flattening, as it does for a top-level trait.
+pub fn xan_mod_tyvar_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (!(pairp(xs) && symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_eq(head(xs), true))))) {
+        None
+    } else {
+        xan_mod_tyvar_list_p(tail(xs))
+    }
+}
+
 /// Validate a module-scoped trait header and index the names it contributes to its module's scope.
 pub fn xan_mod_scan_trait(f: Val, mname: Val, defmap: Val, typmap: Val) -> Val {
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     if (!(pairp(hdr) &&
         al_truthy(&(xan_proper_list_p(hdr))) &&
-        (xan_proper_list_len(hdr) == 2) &&
+        (xan_proper_list_len(hdr) >= 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
         (!(al_eq(head(hdr), true))) &&
-        (!al_truthy(&(xan_has_slash_p(head(hdr).to_string())))))) {
+        (!al_truthy(&(xan_has_slash_p(head(hdr).to_string())))) &&
+        al_truthy(&(xan_mod_tyvar_list_p(tail(hdr)))))) {
         xan_err_cat("Module error: malformed trait header in module ", mname)
     } else {
         let tn = string_downcase(head(hdr).to_string());
@@ -2437,7 +2508,7 @@ pub fn xan_mod_scan_body(body: Val, mname: Val, exps: Val, expseen: Val, defmap:
             } else if al_eq(hd, sym("export")) {
                 xan_let_ok((er(xan_mod_collect_exps(tail(f), mname, exps, expseen)))(), xan_mod_scan_body(tail(body), mname, head(er), tail(er), defmap, typmap, adtset, imps))
             } else if al_truthy(&(xan_def_head_p(hd))) {
-                let hdr = (if pairp(tail(f)) { xan_parse_def_header(head(tail(f))) } else { None });
+                let hdr = (if pairp(tail(f)) { head(xan_mod_parse_where_hdr(head(tail(f)))) } else { None });
                 if ((xan_proper_list_len(f) < 4) ||
                     hdr.is_none() ||
                     al_truthy(&(xan_has_slash_p(head(hdr).to_string()))) ||
@@ -3532,6 +3603,8 @@ pub fn xan_mod_rw_trait_items(items: Val, cur_mod: Val, ldefs: Val, ltyps: Val, 
         al_truthy(&(xan_proper_list_p(head(items)))) &&
         symbolp(head(head(items))))) {
         cons(None, "Module error: malformed trait member")
+    } else if al_truthy(&(xan_mod_assoc_entry_p(head(items)))) {
+        xan_let_ok((ar(xan_mod_rw_assoc_decl(head(items), cur_mod, ltyps, impenv, mods)))(), xan_mod_rw_trait_items(tail(items), cur_mod, ldefs, ltyps, impenv, mods, tps, cons(ar, acc)))
     } else if al_truthy(&(xan_def_head_p(head(head(items))))) {
         xan_let_ok((dr(xan_mod_rw_trait_def(head(items), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), xan_mod_rw_trait_items(tail(items), cur_mod, ldefs, ltyps, impenv, mods, tps, cons(dr, acc)))
     } else {
@@ -3539,64 +3612,97 @@ pub fn xan_mod_rw_trait_items(items: Val, cur_mod: Val, ldefs: Val, ltyps: Val, 
     }
 }
 
-/// Flatten a module-scoped `(trait (Name tv) ...)` into a qualified top-level trait, so a trait declared in
-/// module m becomes m's own trait with m's own method names and no two modules can collide on either.
+/// Flatten a trait's `(:type Name Bound ...)` declaration: the name becomes the module member `m__name` (the
+/// spelling every reference in the module's type scope resolves to) and each bound resolves as a trait name.
+pub fn xan_mod_rw_assoc_decl(e: Val, cur_mod: Val, ltyps: Val, impenv: Val, mods: Val) -> Val {
+    xan_let_ok((an(xan_mod_assoc_name(e, (if cur_mod.is_none() { "<top>" } else { cur_mod }))))(bs(xan_mod_rw_trait_names(tail(tail(e)), cur_mod, ltyps, impenv, mods, None))), cons(
+        true,
+        cons(
+            head(e),
+            cons((if cur_mod.is_none() { head(tail(e)) } else { xan_mod_qual_sym(cur_mod, an) }), bs)
+        )
+    ))
+}
+
+/// Flatten an impl's `(:type Name T)` binding: the name resolves through the module's type scope and imports to
+/// the trait's own `m__name` member (an unresolvable name stays bare, so the trait pass refuses it) and `T` is
+/// rewritten as a type with the impl's own type parameters kept.
+pub fn xan_mod_rw_assoc_bind(e: Val, cur_mod: Val, ltyps: Val, impenv: Val, mods: Val, tps: Val) -> Val {
+    if (!(al_truthy(&(xan_proper_list_p(e))) &&
+        (xan_proper_list_len(e) == 3) &&
+        symbolp(head(tail(e))) &&
+        (!head(tail(e)).is_none()))) {
+        cons(None, "Module error: malformed associated type binding, expected (:type Name T)")
+    } else {
+        xan_let_ok((nr(xan_mod_rewrite_sym(head(tail(e)), cur_mod, HashMap::new(), ltyps, impenv, mods, tps)))(tr(xan_mod_rw_type(nth(2, e), cur_mod, ltyps, impenv, mods, tps))), cons(true, vec![head(e), nr, tr]))
+    }
+}
+
+/// Flatten a module-scoped `(trait (Name tv ...) ...)` into a qualified top-level trait, so a trait declared in
+/// module m becomes m's own trait with m's own method and associated type names and no two modules collide.
+/// A Wave-T15 trait may take several type parameters; all of them stay unqualified in its members.
 pub fn xan_mod_rw_trait(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val) -> Val {
     let hdr = (if pairp(tail(f)) { head(tail(f)) } else { None });
     if (!(pairp(hdr) &&
         al_truthy(&(xan_proper_list_p(hdr))) &&
-        (xan_proper_list_len(hdr) == 2) &&
+        (xan_proper_list_len(hdr) >= 2) &&
         symbolp(head(hdr)) &&
-        symbolp(nth(1, hdr)) &&
         (!head(hdr).is_none()) &&
-        (!(nth(1, hdr)).is_none()))) {
-        cons(None, "Module error: malformed trait header, expected (trait (Name a) method ...)")
+        al_truthy(&(xan_mod_tyvar_list_p(tail(hdr)))))) {
+        cons(None, "Module error: malformed trait header, expected (trait (Name a ...) method ...)")
     } else {
         let tn = head(hdr);
-        let tv = nth(1, hdr);
+        let tvs = tail(hdr);
         let ntn = if cur_mod.is_none() {
             tn
         } else {
             xan_mod_qual_sym(cur_mod, string_downcase(tn.to_string()))
         };
-        let tps = xan_mod_bind_syms(vec![tv], HashMap::new());
-        xan_let_ok((mr(xan_mod_rw_trait_items(tail(tail(f)), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), cons(true, vec![cons(sym("trait"), cons(vec![ntn, tv], mr))]))
+        let tps = xan_mod_bind_syms(tvs, HashMap::new());
+        xan_let_ok((mr(xan_mod_rw_trait_items(tail(tail(f)), cur_mod, ldefs, ltyps, impenv, mods, tps, None)))(), cons(true, vec![cons(sym("trait"), cons(cons(ntn, tvs), mr))]))
     }
 }
 
 /// Flatten every member of an impl block, qualifying each method name through the same scope the trait's own
-/// declaration used, so an impl's lowered method is the one its trait declares.
+/// declaration used, so an impl's lowered method is the one its trait declares; a Wave-T15 `(:type Name T)`
+/// binding resolves its name in the type scope instead.
 pub fn xan_mod_rw_impl_defs(ds: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val, tps: Val, nmfx: Val, acc: Val) -> Val {
     if ds.is_none() {
         cons(true, reverse(acc))
     } else {
-        xan_let_ok((dr(xan_mod_rw_trait_def(head(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx)))(), xan_mod_rw_impl_defs(tail(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)))
+        xan_let_ok((dr(
+            if al_truthy(&(xan_mod_assoc_entry_p(head(ds)))) {
+                xan_mod_rw_assoc_bind(head(ds), cur_mod, ltyps, impenv, mods, tps)
+            } else {
+                xan_mod_rw_trait_def(head(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx)
+            }
+        ))(), xan_mod_rw_impl_defs(tail(ds), cur_mod, ldefs, ltyps, impenv, mods, tps, nmfx, cons(dr, acc)))
     }
 }
 
-/// Flatten a module-scoped `(impl (Trait Type) def ...)`, including the Wave-T11 parameterized
-/// `(impl ((a Ord)) (Ord (list a)) def ...)` shape, into a qualified top-level impl block.
+/// Flatten a module-scoped `(impl (Trait T ...) def ...)`, including the parameterized
+/// `(impl ((a Ord)) (Ord (list a)) def ...)` and bare `(impl (a b) (C a (list b)) ...)` shapes, into a qualified
+/// top-level impl block. The parameterized shape is told apart by the trait pass's own rule (`xan-t15-pimpl-p`),
+/// so flattening and trait lowering never disagree about a form, and an N-ary header rewrites every type.
 pub fn xan_mod_rw_impl(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val) -> Val {
+    let parm = xan_t15_pimpl_p(f);
     let a1 = (if pairp(tail(f)) { head(tail(f)) } else { None });
-    let parm = if pairp(a1) {
-        (if al_truthy(&(xan_proper_list_p(a1))) { pairp(head(a1)) } else { None })
-    } else {
-        None
-    };
-    let hdr = (if al_truthy(&(parm)) { (if pairp(tail(tail(f))) { nth(2, f) } else { None }) } else { a1 });
+    let hdr = (if al_truthy(&(parm)) { nth(2, f) } else { a1 });
     let cons_ps = (if al_truthy(&(parm)) { a1 } else { None });
-    let ds = (if al_truthy(&(parm)) { (if pairp(tail(tail(f))) { tail(tail(tail(f))) } else { None }) } else { (if pairp(tail(f)) { tail(tail(f)) } else { None }) });
+    let ds = (if al_truthy(&(parm)) { tail(tail(tail(f))) } else { (if pairp(tail(f)) { tail(tail(f)) } else { None }) });
     if (!(pairp(hdr) &&
         al_truthy(&(xan_proper_list_p(hdr))) &&
-        (xan_proper_list_len(hdr) == 2) &&
+        (xan_proper_list_len(hdr) >= 2) &&
         symbolp(head(hdr)) &&
-        (!head(hdr).is_none()))) {
-        cons(None, "Module error: malformed impl header, expected (impl (Trait Type) def ...)")
+        (!head(hdr).is_none()) &&
+        al_truthy(&(xan_proper_list_p(ds))) &&
+        ((!al_truthy(&(parm))) || al_truthy(&(xan_proper_list_p(cons_ps)))))) {
+        cons(None, "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
     } else {
         let tps = xan_mod_bind_syms(xan_mod_impl_tyvars(cons_ps, None), HashMap::new());
         xan_let_ok((trn(xan_mod_rewrite_sym(head(hdr), cur_mod, HashMap::new(), ltyps, impenv, mods, HashMap::new())))(
             cps(xan_mod_rw_hdr_params(cons_ps, cur_mod, ltyps, impenv, mods, None)),
-            tyr(xan_mod_rw_type(nth(1, hdr), cur_mod, ltyps, impenv, mods, tps)),
+            tyr(xan_mod_rw_type_list(tail(hdr), cur_mod, ltyps, impenv, mods, tps, None)),
             dr(xan_mod_rw_impl_defs(ds, cur_mod, ldefs, ltyps, impenv, mods, tps, xan_mod_trait_prefix(trn, head(hdr)), None))
         ), cons(
             true,
@@ -3604,9 +3710,9 @@ pub fn xan_mod_rw_impl(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val
                 cons(
                     sym("impl"),
                     if al_truthy(&(parm)) {
-                        cons(cps, cons(vec![trn, tyr], dr))
+                        cons(cps, cons(cons(trn, tyr), dr))
                     } else {
-                        cons(vec![trn, tyr], dr)
+                        cons(cons(trn, tyr), dr)
                     }
                 )
             ]
@@ -3639,6 +3745,87 @@ fn xan_mod_qual_type_hdr(tn: Val, tps: Val, cur_mod: Val) -> Val {
     }
 }
 
+/// Qualify the constraints of a Wave-T15 `:where` tail in module scope, exactly as the compiler's module pass
+/// does: each trait name resolves through the module's own declarations and imports, and every type argument
+/// and both sides of an `(= (m/Elem c) T)` equality are rewritten as types with the header's parameters `tps` kept.
+pub fn xan_mod_rw_where_cons(cs: Val, cur_mod: Val, ltyps: Val, impenv: Val, mods: Val, tps: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        cons(true, reverse(acc))
+    } else if (!pairp(cs)) {
+        cons(None, "Module error: malformed :where constraint list")
+    } else {
+        let c = head(cs);
+        if (pairp(c) && al_truthy(&(xan_proper_list_p(c))) && al_eq(head(c), sym("="))) {
+            xan_let_ok((r(xan_mod_rw_type_list(tail(c), cur_mod, ltyps, impenv, mods, tps, None)))(), xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(cons(head(c), r), acc)))
+        } else if (pairp(c) && al_truthy(&(xan_proper_list_p(c))) && symbolp(head(c)) && (!head(c).is_none())) {
+            xan_let_ok((tn(xan_mod_rewrite_sym(head(c), cur_mod, HashMap::new(), ltyps, impenv, mods, HashMap::new())))(r(xan_mod_rw_type_list(tail(c), cur_mod, ltyps, impenv, mods, tps, None))), xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(cons(tn, r), acc)))
+        } else {
+            xan_mod_rw_where_cons(tail(cs), cur_mod, ltyps, impenv, mods, tps, cons(c, acc))
+        }
+    }
+}
+
+/// Flatten one def/defun/def-/defun-local form into qualified top-level form: its name, its generic header (the
+/// Wave-T9C constraint entries and a Wave-T15 `:where` tail alike), its parameters, return spec and body.
+pub fn xan_mod_rw_def_form(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val) -> Val {
+    let hd = head(f);
+    let hw = (if pairp(tail(f)) { xan_mod_parse_where_hdr(head(tail(f))) } else { cons(None, None) });
+    let hdr = head(hw);
+    let wtail = tail(hw);
+    if ((xan_proper_list_len(f) < 4) ||
+        hdr.is_none() ||
+        (!(al_truthy(&(xan_proper_list_p(nth(2, f))))))) {
+        cons(None, "Module error: malformed def/defun form")
+    } else {
+        let nm = head(hdr);
+        let raw_ps = tail(hdr);
+        let nnm = if cur_mod.is_none() {
+            nm
+        } else {
+            xan_mod_qual_sym(cur_mod, string_downcase(nm.to_string()))
+        };
+        let ps = nth(2, f);
+        xan_let_ok((sp(xan_split_def_params(raw_ps, concat("def ", nm.to_string()))))(rps(xan_mod_rw_hdr_params(raw_ps, cur_mod, ltyps, impenv, mods, None))), {
+            let tp_set = xan_mod_bind_syms(head(sp), HashMap::new());
+            xan_let_ok((wr(xan_mod_rw_where_cons(tail(wtail), cur_mod, ltyps, impenv, mods, tp_set, None)))(), {
+                let nhdr = (if (!wtail.is_none()) { cons(nnm, xan_append_fast(rps, cons(head(wtail), wr))) } else { (if raw_ps.is_none() { nnm } else { cons(nnm, rps) }) });
+                xan_let_ok((pr(xan_mod_rw_params(ps, cur_mod, ldefs, ltyps, impenv, mods, tp_set, HashMap::new(), None)))(), xan_mod_rw_def_tail(f, hd, nhdr, head(pr), tail(pr), cur_mod, ldefs, ltyps, impenv, mods, tp_set))
+            })
+        })
+    }
+}
+
+/// Rewrite the `-> R [cap] contracts... body...` tail of a def being flattened and assemble the qualified form.
+pub fn xan_mod_rw_def_tail(f: Val, hd: Val, nhdr: Val, ps1: Val, bnd: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val, tp_set: Val) -> Val {
+    let rest0 = tail(tail(tail(f)));
+    let has_ret = if pairp(rest0) {
+        (if al_truthy(&(xan_arrow_sym_p(head(rest0)))) { pairp(tail(rest0)) } else { None })
+    } else {
+        None
+    };
+    xan_let_ok((rr(
+        if al_truthy(&(has_ret)) {
+            xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd)
+        } else {
+            cons(true, None)
+        }
+    ))(), {
+        let rest1 = (if al_truthy(&(has_ret)) { tail(tail(rest0)) } else { rest0 });
+        let has_cap = if pairp(rest1) {
+            (if al_truthy(&(xan_cap_form_p(head(rest1)))) { pairp(tail(rest1)) } else { None })
+        } else {
+            None
+        };
+        let cap_tok = (if al_truthy(&(has_cap)) { head(rest1) } else { None });
+        let rest2 = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });
+        xan_let_ok((br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd, None)))(), {
+            let tail1 = (if al_truthy(&(has_cap)) { cons(cap_tok, br) } else { br });
+            let tail2 = (if al_truthy(&(has_ret)) { cons(sym("->"), cons(rr, tail1)) } else { tail1 });
+            cons(true, vec![cons(hd, cons(nhdr, cons(ps1, tail2)))])
+        })
+    })
+}
+
 /// Flatten one top-level or module-body declaration (def, struct, data, law) into qualified top-level form.
 pub fn xan_mod_rw_form(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val, mods: Val) -> Val {
     if ((!pairp(f)) || (!al_truthy(&(xan_proper_list_p(f)))) || (!symbolp(head(f)))) {
@@ -3652,56 +3839,7 @@ pub fn xan_mod_rw_form(f: Val, cur_mod: Val, ldefs: Val, ltyps: Val, impenv: Val
         } else if al_eq(hd, sym("impl")) {
             xan_mod_rw_impl(f, cur_mod, ldefs, ltyps, impenv, mods)
         } else if al_truthy(&(xan_def_head_p(hd))) {
-            let hdr = (if pairp(tail(f)) { xan_parse_def_header(head(tail(f))) } else { None });
-            if ((xan_proper_list_len(f) < 4) ||
-                hdr.is_none() ||
-                (!(al_truthy(&(xan_proper_list_p(nth(2, f))))))) {
-                cons(None, "Module error: malformed def/defun form")
-            } else {
-                let nm = head(hdr);
-                let raw_ps = tail(hdr);
-                let nnm = if cur_mod.is_none() {
-                    nm
-                } else {
-                    xan_mod_qual_sym(cur_mod, string_downcase(nm.to_string()))
-                };
-                let ps = nth(2, f);
-                xan_let_ok((sp(xan_split_def_params(raw_ps, concat("def ", nm.to_string()))))(rps(xan_mod_rw_hdr_params(raw_ps, cur_mod, ltyps, impenv, mods, None))), {
-                    let tp_set = xan_mod_bind_syms(head(sp), HashMap::new());
-                    let nhdr = (if raw_ps.is_none() { nnm } else { cons(nnm, rps) });
-                    xan_let_ok((pr(xan_mod_rw_params(ps, cur_mod, ldefs, ltyps, impenv, mods, tp_set, HashMap::new(), None)))(), {
-                        let ps1 = head(pr);
-                        let bnd = tail(pr);
-                        let rest0 = tail(tail(tail(f)));
-                        let has_ret = if pairp(rest0) {
-                            (if al_truthy(&(xan_arrow_sym_p(head(rest0)))) { pairp(tail(rest0)) } else { None })
-                        } else {
-                            None
-                        };
-                        xan_let_ok((rr(
-                            if al_truthy(&(has_ret)) {
-                                xan_mod_rw_ret_spec(head(tail(rest0)), cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd)
-                            } else {
-                                cons(true, None)
-                            }
-                        ))(), {
-                            let rest1 = (if al_truthy(&(has_ret)) { tail(tail(rest0)) } else { rest0 });
-                            let has_cap = if pairp(rest1) {
-                                (if al_truthy(&(xan_cap_form_p(head(rest1)))) { pairp(tail(rest1)) } else { None })
-                            } else {
-                                None
-                            };
-                            let cap_tok = (if al_truthy(&(has_cap)) { head(rest1) } else { None });
-                            let rest2 = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });
-                            xan_let_ok((br(xan_mod_rw_clauses_and_body(rest2, cur_mod, ldefs, ltyps, impenv, mods, tp_set, bnd, None)))(), {
-                                let tail1 = (if al_truthy(&(has_cap)) { cons(cap_tok, br) } else { br });
-                                let tail2 = (if al_truthy(&(has_ret)) { cons(sym("->"), cons(rr, tail1)) } else { tail1 });
-                                cons(true, vec![cons(hd, cons(nhdr, cons(ps1, tail2)))])
-                            })
-                        })
-                    })
-                })
-            }
+            xan_mod_rw_def_form(f, cur_mod, ldefs, ltyps, impenv, mods)
         } else if al_eq(hd, sym("type")) {
             let hdr = (if (xan_proper_list_len(f) == 3) { xan_parse_type_header(head(tail(f))) } else { None });
             if hdr.is_none() {
@@ -3804,7 +3942,8 @@ pub fn xan_mod_collect_all(forms: Val, mods: Val, mod_order: Val, top_imps: Val,
     }
 }
 
-/// Method names one trait declaration introduces, in declaration order.
+/// Member names one trait declaration introduces, in declaration order: its methods and, as in the compiler's
+/// module pass, its associated types, so exporting a trait exports `m/Elem` with it.
 pub fn xan_mod_trait_method_names(items: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
@@ -3818,7 +3957,7 @@ pub fn xan_mod_trait_method_names(items: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let it = head(items);
-        let msym = if al_truthy(&(xan_def_head_p(head(it)))) {
+        let msym = if (al_truthy(&(xan_def_head_p(head(it)))) || al_truthy(&(xan_mod_assoc_entry_p(it)))) {
             (if pairp(tail(it)) { head(tail(it)) } else { None })
         } else {
             head(it)
@@ -3883,13 +4022,30 @@ pub fn xan_mod_flatten_mods(morder: Val, mods: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads.
+/// Add the associated type names a top-level trait body declares to the top-level type scope.
+pub fn xan_mod_top_assoc_typs(items: Val, acc: Val) -> Val {
+    if (!pairp(items)) {
+        acc
+    } else if (al_truthy(&(xan_mod_assoc_entry_p(head(items)))) &&
+        pairp(tail(head(items))) &&
+        symbolp(head(tail(head(items)))) &&
+        (!head(tail(head(items))).is_none())) {
+        xan_mod_top_assoc_typs(tail(items), map_put(acc, string_downcase(head(tail(head(items))).to_string()), true))
+    } else {
+        xan_mod_top_assoc_typs(tail(items), acc)
+    }
+}
+
+/// Collect top-level struct, data, type alias and associated type names so top-level signatures recognize local
+/// type heads, and an unqualified import never captures a name the program itself declares.
 pub fn xan_mod_collect_top_typs(forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         acc
     } else {
         let f = head(forms);
-        if (pairp(f) &&
+        if (pairp(f) && al_truthy(&(xan_proper_list_p(f))) && al_eq(head(f), sym("trait"))) {
+            xan_mod_collect_top_typs(tail(forms), xan_mod_top_assoc_typs(tail(tail(f)), acc))
+        } else if (pairp(f) &&
             al_truthy(&(xan_proper_list_p(f))) &&
             pairp(tail(f)) &&
             symbolp(head(f)) &&
@@ -3920,7 +4076,7 @@ pub fn xan_mod_collect_top_defs(forms: Val, acc: Val) -> Val {
             pairp(tail(f)) &&
             symbolp(head(f)) &&
             al_truthy(&(xan_def_head_p(head(f))))) {
-            let hdr = xan_parse_def_header(head(tail(f)));
+            let hdr = head(xan_mod_parse_where_hdr(head(tail(f))));
             if hdr.is_none() {
                 xan_mod_collect_top_defs(tail(forms), acc)
             } else {

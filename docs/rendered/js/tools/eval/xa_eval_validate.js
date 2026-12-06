@@ -768,7 +768,7 @@ function xaePvTraitForm(hn, args) {
   if (al_equal(hn, "trait")) {
     return xaePvImplClauses(xaePvDefItems(xaeTraitBodyItems((pairp(args) ? tail(args) : null)), null));
   } else {
-    return xaePvImplClauses((pairp(args) ? tail(args) : null));
+    return xaePvImplClauses(xaePvDefItems((pairp(args) ? tail(args) : null), null));
   }
 }
 
@@ -1700,7 +1700,7 @@ function xaeMacChkOutLoop(stk, args, mid, am, dids, gm, privmap, macOwn) {
         return xaeRaise(("Macro output cannot emit internal symbol " + al_str(x)));
       } else if (((al_len(privmap) > 0n) &&
         al_truthy((() => {
-          const pm = privmap.get(s);
+          const pm = (privmap.get(s) ?? null);
           return (
             al_bool((!(pm === null))) &&
             (
@@ -1709,7 +1709,7 @@ function xaeMacChkOutLoop(stk, args, mid, am, dids, gm, privmap, macOwn) {
             )
           );
         })()))) {
-        const pm = privmap.get(s);
+        const pm = (privmap.get(s) ?? null);
         return xaeRaise(("Module error: symbol " + al_sub(s, al_wrap((al_len(pm) + 1n)), al_len(s)) + " is not exported by module " + pm));
       } else if (((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 5n), "__mg_"))) {
         const id = xaeMacMgidLoop(s, 5n, al_len(s), 0n);
@@ -1723,7 +1723,7 @@ function xaeMacChkOutLoop(stk, args, mid, am, dids, gm, privmap, macOwn) {
             return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm, privmap, macOwn);
           } else if ((al_truthy(xaeMacDerivedP(s, am2, 7n, al_len(s))) &&
             al_truthy((() => {
-              const ow = gm.get(s);
+              const ow = (gm.get(s) ?? null);
               return (al_bool((ow === null)) || al_equal(ow, mid));
             })()))) {
             return xaeMacChkOutLoop(rem, args, mid, am2, dids, mapPut(gm, s, mid), privmap, macOwn);
@@ -2576,8 +2576,8 @@ function xaeMacExpExpr(expr, mmap, lex, step, mid, tot, menv) {
         } else if ((head(tot) >= 200000n)) {
           return xaeRaise("Macro expansion count limit exceeded");
         } else {
-          const [ex, gm2] = xaeMacApply(mmap.get(hn), args, mid, menv, tail(tot));
-          return xaeMacExpExpr(xaeMresOut(ex, mmap.get(hn), lex), mmap, lex, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
+          const [ex, gm2] = xaeMacApply((mmap.get(hn) ?? null), args, mid, menv, tail(tot));
+          return xaeMacExpExpr(xaeMresOut(ex, (mmap.get(hn) ?? null), lex), mmap, lex, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv);
         }
       } else {
         const [na, m1, t1] = xaeMacExpList(args, mmap, lex, mid, tot, menv, null);
@@ -2602,8 +2602,8 @@ function xaeMacExpTopMac(f, mmap, step, mid, tot, menv, lex) {
     } else if ((head(tot) >= 200000n)) {
       return xaeRaise("Macro expansion count limit exceeded");
     } else {
-      const [ex, gm2] = xaeMacApply(mmap.get(hn), tail(f), mid, menv, tail(tot));
-      return xaeMacExpTopMac(xaeMresOut(ex, mmap.get(hn), lex), mmap, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv, lex);
+      const [ex, gm2] = xaeMacApply((mmap.get(hn) ?? null), tail(f), mid, menv, tail(tot));
+      return xaeMacExpTopMac(xaeMresOut(ex, (mmap.get(hn) ?? null), lex), mmap, al_wrap((step + 1n)), (mid + 1n), cons(al_wrap((head(tot) + 1n)), gm2), menv, lex);
     }
   } else {
     return [f, mid, tot];
@@ -2905,7 +2905,7 @@ function xaeMacPrepWave(forms, blocked, menv, mmap, privmap, hasauth, authcounts
           const own0 = xaeModPrivOfFn(mname);
           const mkey = (((!(own0 === null)) && al_truthy(hasauth)) ? ("mac:" + mname) : "");
           const hasMkey = (al_bool((al_len(mkey) > 0n)) && al_bool(authcounts.has(mkey)));
-          const mcnt = (al_truthy(hasMkey) ? authcounts.get(mkey) : 0n);
+          const mcnt = (al_truthy(hasMkey) ? (authcounts.get(mkey) ?? null) : 0n);
           const _redef = (
             (al_truthy(hasMkey) && (mcnt <= 0n))
               ? xaeRaise(("Module error: identifier cannot contain '/': " + al_str(head(tail(f)))))

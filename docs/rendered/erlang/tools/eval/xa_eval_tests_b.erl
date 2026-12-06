@@ -39,9 +39,12 @@ xae_run_suite_by_name(Nm) ->
                                                                     true -> xae_test_t11();
                                                                     false -> case (Nm =:= "t12") of
                                                                         true -> xae_test_t12();
-                                                                        false -> case (Nm =:= "parity") of
-                                                                            true -> xae_test_parity();
-                                                                            false -> nil
+                                                                        false -> case (Nm =:= "t15") of
+                                                                            true -> xae_test_t15();
+                                                                            false -> case (Nm =:= "parity") of
+                                                                                true -> xae_test_parity();
+                                                                                false -> nil
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -1047,7 +1050,7 @@ xae_parity_wave2_typing_type_aliases() ->
         true ->
             case al_truthy(xae_check_eval(
                 "w2-type-aliases-core",
-                "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))",
+                "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct RecordT (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-recordt 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (recordt-hi r)\n                 (escore-s en)\n                 (+ u v))))",
                 [7, 10, al_cons(8, 8), 1, 99, 7, 10]
             )) of
                 true ->
@@ -2961,7 +2964,7 @@ xae_run_all_suites(Suites, Passed, Failed) ->
             end
     end.
 
-%% Runs all 18 built-in reference-evaluator verification suites for CLI --self-test (parity last).
+%% Runs all 19 built-in reference-evaluator verification suites for CLI --self-test (parity last).
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_run_self_test() -> integer().
 xae_run_self_test() ->
@@ -2984,6 +2987,7 @@ xae_run_self_test() ->
             "t9c",
             "t11",
             "t12",
+            "t15",
             "parity"
         ],
         nil,

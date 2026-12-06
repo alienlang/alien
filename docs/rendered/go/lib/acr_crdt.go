@@ -113,13 +113,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -139,7 +163,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -609,7 +633,7 @@ func collectLiveElems(ks []string, adds map[string]map[string]bool, tombs map[st
 		return acc
 	} else {
 		e := alHead(ks)
-		edots := alGet(adds, e)
+		edots := adds[e]
 		return collectLiveElems(
 			alTail(ks),
 			adds,
@@ -632,8 +656,8 @@ func mergeAddsKeys(ks []string, src map[string]map[string]bool, dst map[string]m
 		return dst
 	} else {
 		k := alHead(ks)
-		sdots := alGet(src, k)
-		ndots := func() any { if alHas(dst, k) { return unionBoolMaps(alGet(dst, k), sdots) }; return unionBoolMaps(sdots, map[any]any{}) }()
+		sdots := src[k]
+		ndots := func() any { if alHas(dst, k) { return unionBoolMaps(dst[k], sdots) }; return unionBoolMaps(sdots, map[any]any{}) }()
 		return mergeAddsKeys(alTail(ks), src, alPut(dst, k, ndots))
 	}
 }
@@ -1149,7 +1173,7 @@ func encOrsetAddsLoop(ks []string, adds map[string]map[string]bool, acc []string
 		return acc
 	} else {
 		k := alHead(ks)
-		return encOrsetAddsLoop(alTail(ks), adds, alCons(encBoolMap(alGet(adds, k)), alCons(encStr(k), acc)))
+		return encOrsetAddsLoop(alTail(ks), adds, alCons(encBoolMap(adds[k]), alCons(encStr(k), acc)))
 	}
 }
 
@@ -1231,7 +1255,7 @@ func checkElemDots(ks []string, adds map[string]map[string]bool, clocks map[stri
 	if (ks == nil) {
 		return seen
 	} else {
-		r := checkDots(mapKeys(alGet(adds, alHead(ks))), clocks, seen)
+		r := checkDots(mapKeys(adds[alHead(ks)]), clocks, seen)
 		if (r == nil) {
 			return nil
 		} else {

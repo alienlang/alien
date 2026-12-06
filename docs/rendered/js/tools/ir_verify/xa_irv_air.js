@@ -704,10 +704,10 @@ function xavAirCheckTgtList(tgts, b2i, b2a, b2h, fnName, bname, allowOmitP, succ
       if ((al_truthy(allowOmitP) && (!al_truthy(head(hm))))) {
         return [null, null, (fnName + "/" + bname + ": h.catch.enter target '" + tn + "' must carry (attrs handler)")];
       } else if (((!(al_truthy(allowOmitP) && (targs === null) && al_truthy(tail(hm)))) &&
-        (!(xavListLen(targs) === b2a.get(tn))))) {
-        return [null, null, (fnName + "/" + bname + ": block arg arity mismatch to '" + tn + "' (got " + al_str(xavListLen(targs)) + ", want " + al_str(b2a.get(tn)) + ")")];
+        (!(xavListLen(targs) === (b2a.get(tn) ?? null))))) {
+        return [null, null, (fnName + "/" + bname + ": block arg arity mismatch to '" + tn + "' (got " + al_str(xavListLen(targs)) + ", want " + al_str((b2a.get(tn) ?? null)) + ")")];
       } else {
-        return xavAirCheckTgtList(tail(tgts), b2i, b2a, b2h, fnName, bname, allowOmitP, cons(b2i.get(tn), succsAcc));
+        return xavAirCheckTgtList(tail(tgts), b2i, b2a, b2h, fnName, bname, allowOmitP, cons((b2i.get(tn) ?? null), succsAcc));
       }
     }
   }
@@ -831,7 +831,7 @@ function xavAirInterPreds(preds, reach, domM, acc) {
     if ((!reach.has(p))) {
       return xavAirInterPreds(tail(preds), reach, domM, acc);
     } else {
-      const dp = domM.get(p);
+      const dp = (domM.get(p) ?? null);
       return xavAirInterPreds(tail(preds), reach, domM, ((acc === null) ? dp : xavAirMapInter(acc, dp)));
     }
   }
@@ -849,7 +849,7 @@ function xavAirDomPass(rblks, reach, predsM, domM, changed) {
     } else {
       const inter = xavAirInterPreds(al_map_get_or(predsM, b, null), reach, domM, null);
       const nd = mapPut(((inter === null) ? new Map() : inter), b, true);
-      const od = domM.get(b);
+      const od = (domM.get(b) ?? null);
       if (al_truthy(xavSetEqP(od, nd))) {
         return xavAirDomPass(tail(rblks), reach, predsM, domM, changed);
       } else {
@@ -972,8 +972,8 @@ function xavAirCheckUsesList(vars, bid, pos, domB, defBlk, defPos, fnName, bname
     if ((!defBlk.has(v))) {
       return (fnName + "/" + bname + ": use of undefined SSA value '" + v + "'");
     } else {
-      const db = defBlk.get(v);
-      const dp = defPos.get(v);
+      const db = (defBlk.get(v) ?? null);
+      const dp = (defPos.get(v) ?? null);
       if (((db === bid) && (dp < pos))) {
         return xavAirCheckUsesList(tail(vars), bid, pos, domB, defBlk, defPos, fnName, bname);
       } else if (((!(db === bid)) && domB.has(db))) {
@@ -1016,7 +1016,7 @@ function xavAirCheckAllDom(blks, reach, domM, defBlk, defPos, fnName) {
     if ((!reach.has(bid))) {
       return xavAirCheckAllDom(tail(blks), reach, domM, defBlk, defPos, fnName);
     } else {
-      const domB = domM.get(bid);
+      const domB = (domM.get(bid) ?? null);
       const e1 = xavAirCheckBlkDomInsts(insts, bid, 0n, domB, defBlk, defPos, fnName, bname);
       if ((!(e1 === null))) {
         return e1;
@@ -1120,7 +1120,7 @@ function xavAirInstIsSafepointP(ins, fnEffMap) {
     if ((pairp(c0) && al_equal(xavAirId(head(c0)), "sym") && pairp(tail(c0)))) {
       const cn = xavAirId(nth(1n, c0));
       if (((!(cn === null)) && fnEffMap.has(cn))) {
-        return al_or(fnEffMap.get(cn), () => xavAirClausesHasAttrP(cls, "safepoint"));
+        return al_or((fnEffMap.get(cn) ?? null), () => xavAirClausesHasAttrP(cls, "safepoint"));
       } else {
         return true;
       }
@@ -1305,7 +1305,7 @@ function xavAirP1PropSuccs(sids, outSt, isHandlerP, inM, wl) {
     if ((!inM.has(sb))) {
       return xavAirP1PropSuccs(tail(sids), outSt, isHandlerP, mapPut(inM, sb, est), cons(sb, wl));
     } else {
-      const old = inM.get(sb);
+      const old = (inM.get(sb) ?? null);
       const mrg = xavAirP1StMerge(old, est);
       if (al_truthy(xavAirP1StEqP(old, mrg))) {
         return xavAirP1PropSuccs(tail(sids), outSt, isHandlerP, inM, wl);
@@ -1330,7 +1330,7 @@ function xavAirTermIsSafepointP(term, fnEffMap) {
     if ((pairp(c0) && al_equal(xavAirId(head(c0)), "sym") && pairp(tail(c0)))) {
       const cn = xavAirId(nth(1n, c0));
       if (((!(cn === null)) && fnEffMap.has(cn))) {
-        return al_or(fnEffMap.get(cn), () => xavAirClausesHasAttrP(cls, "safepoint"));
+        return al_or((fnEffMap.get(cn) ?? null), () => xavAirClausesHasAttrP(cls, "safepoint"));
       } else {
         return true;
       }
@@ -1366,12 +1366,12 @@ function xavAirP1WlLoop(wl, blkM, b2i, fnEffMap, inM, fnName, steps) {
   } else {
     const bid = head(wl);
     const rem = tail(wl);
-    const blk = blkM.get(bid);
+    const blk = (blkM.get(bid) ?? null);
     const bname = nth(1n, blk);
     const bparams = nth(2n, blk);
     const insts = nth(3n, blk);
     const term = nth(4n, blk);
-    const ist = inM.get(bid);
+    const ist = (inM.get(bid) ?? null);
     const defd0 = xavAirP1AddParamPtrs(bparams, nth(0n, ist));
     const pois0 = xavAirP1DelDsts(bparams, nth(1n, ist));
     const [okS, outSt, errS] = xavAirP1StepInsts(insts, defd0, pois0, nth(2n, ist), fnEffMap, fnName, bname);
@@ -1401,7 +1401,7 @@ function xavAirTgtsToIds(tgts, b2i, acc) {
   if ((tgts === null)) {
     return reverse(acc);
   } else {
-    return xavAirTgtsToIds(tail(tgts), b2i, cons(b2i.get(head(head(tgts))), acc));
+    return xavAirTgtsToIds(tail(tgts), b2i, cons((b2i.get(head(head(tgts))) ?? null), acc));
   }
 }
 
@@ -3852,7 +3852,7 @@ function xavAirRtReturnsValP(cn, sigm) {
   if ((cn === null)) {
     return null;
   } else if (sigm.has(cn)) {
-    return xavAirAllValTysP(tail(sigm.get(cn)));
+    return xavAirAllValTysP(tail((sigm.get(cn) ?? null)));
   } else if ((al_equal(cn, "rt_call_clo") || al_equal(cn, "rt_call_clo_vec"))) {
     return true;
   } else {

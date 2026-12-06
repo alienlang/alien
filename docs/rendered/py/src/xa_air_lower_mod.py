@@ -184,6 +184,8 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
 def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
+    elif al_truthy(xa_typ_rec_code_p(pt)):
+        return xa_rec_pred_call(var_sym, pt, cmod)
     elif al_truthy(xa_sym_lit_p(pt)):
         return xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     elif (not (xa_air_l_vn_spec(pt) is None)):
@@ -506,6 +508,10 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "__xa_b_i32-vecp",
         "__xa_b_u8-vecp",
         "__xa_b_len",
+        "__xa_b_map-has",
+        "__xa_b_map-get",
+        "__xa_b_map-len",
+        "__xa_b_fx+",
         "__xa_b_error",
         "and",
         "or",
@@ -514,6 +520,7 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
         "quote",
         "__air_ret",
         "__air_tag",
+        "__air_rv",
         "__air_pcnt",
         "__air_pshf",
         "__air_proot",
@@ -574,6 +581,7 @@ def xa_air_l_cmod_type_sym_name(tc, allowbig):
         return None
     elif stringp(tc):
         if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
+            al_truthy(xa_typ_rec_code_p(tc)) or
             ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
             ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "tup:")) or
             ((al_len(tc) >= 5) and al_equal(al_sub(tc, 0, 4), "opt:"))):
@@ -633,6 +641,8 @@ def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
         return None
     elif al_truthy(xa_sym_lit_p(pt)):
         return [sym("symlit"), xa_sym_lit_name(pt)]
+    elif al_truthy(xa_typ_rec_code_p(pt)):
+        return [sym("rec"), xa_rec_code_canon(pt), xa_rec_pred_name(pt, cmod)]
     elif al_equal(pt, "pvec"):
         return [sym("pvec")]
     elif al_equal(pt, "future"):
@@ -737,6 +747,10 @@ def xa_air_l_cmod_guard_ret_type(fname, rtype, cmod):
         return rtype
     elif al_truthy(xa_sym_lit_p(rtype)):
         return "sym"
+    elif al_truthy(xa_typ_rec_code_p(rtype)):
+        return "map"
+    elif (stringp(rtype) and (al_len(rtype) >= 8) and al_equal(al_sub(rtype, 0, 8), "opt:rec:")):
+        return "opt:map"
     elif (al_truthy(xa_air_l_ty_or_p(rtype)) or
         al_truthy(xa_air_l_ty_opt_p(rtype)) or
         (stringp(rtype) and (al_len(rtype) >= 5) and al_equal(al_sub(rtype, 0, 4), "opt:"))):
@@ -1425,6 +1439,8 @@ def xa_air_l_cw_ret_kind(nm, ctx):
 def xa_air_l_cw_ret_desc_kind(d):
     if al_truthy(xa_air_l_gk_symlit_p(d)):
         return "symbol"
+    elif al_truthy(xa_air_l_gk_rec_p(d)):
+        return "map"
     elif (al_truthy(xa_air_l_gk_or_p(d)) and al_truthy(xa_air_l_cw_all_symlit_p(tail(d)))):
         return "symbol"
     else:
@@ -3754,7 +3770,7 @@ def xa_air_l_bce_params(ps, ge0s, lenks, groups, acc):
 # Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 # and resolve return arities.
 def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
-    cmod = xa_rstl_lower_cmod(cmod0)
+    cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0))
     tfn = ("xa_main" if (top_fn is None) else (top_fn if (stringp(top_fn) and (al_len(top_fn) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn))))
     tt = xa_cmod_typtbl(cmod)
     ftypes = (None if (tt is None) else head(tt))

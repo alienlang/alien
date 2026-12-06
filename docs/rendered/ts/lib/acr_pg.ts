@@ -520,8 +520,8 @@ export namespace acr_pg {
     if ((ps === null)) {
       return true;
     } else {
-      const k = head(head(ps));
-      const v = tail(head(ps));
+      const k = head(ps)[0];
+      const v = head(ps)[1];
       if (((al_len(k) === 0n) || al_truthy(hasNul(k)) || al_truthy(hasNul(v)))) {
         return null;
       } else if (al_equal(k, "user")) {
@@ -543,8 +543,8 @@ export namespace acr_pg {
       return acc;
     } else {
       const kv = head(ps);
-      const klen = al_len(head(kv));
-      const vlen = al_len(tail(kv));
+      const klen = al_len(kv[0]);
+      const vlen = al_len(kv[1]);
       if (((klen > limit) || (vlen > limit))) {
         return al_wrap((limit + 1n));
       } else {
@@ -560,7 +560,7 @@ export namespace acr_pg {
       return bytesConcat(reverse(acc));
     } else {
       const kv = head(ps);
-      return encodeStartupParams(tail(ps), cons(bytesByte(0n), cons(tail(kv), cons(bytesByte(0n), cons(head(kv), acc)))));
+      return encodeStartupParams(tail(ps), cons(bytesByte(0n), cons(kv[1], cons(bytesByte(0n), cons(kv[0], acc)))));
     }
   }
 
@@ -745,8 +745,8 @@ export namespace acr_pg {
   /** Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy. */
   export function pgEncodeRowDesc(cols: readonly PgColDesc[]): Result<string, string> {
     const m = colDescsMeasure(cols, 0n, 2n);
-    const cnt = head(m);
-    const blen = tail(m);
+    const cnt = m[0];
+    const blen = m[1];
     if ((cnt === -2n)) {
       return err("limit: RowDescription exceeds 4096 columns");
     } else if ((cnt === -1n)) {
@@ -794,8 +794,8 @@ export namespace acr_pg {
   /** Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy. */
   export function pgEncodeDataRow(fields: readonly (string | null)[]): Result<string, string> {
     const m = dataRowMeasure(fields, 0n, 2n);
-    const cnt = head(m);
-    const blen = tail(m);
+    const cnt = m[0];
+    const blen = m[1];
     if ((cnt === -2n)) {
       return err("limit: DataRow exceeds 4096 fields");
     } else if ((blen > 16777212n)) {
@@ -815,9 +815,7 @@ export namespace acr_pg {
   function errFieldsOkP(fields: readonly [bigint, string][]): boolean {
     if ((fields === null)) {
       return true;
-    } else if (((head(head(fields)) < 1n) ||
-      (head(head(fields)) > 255n) ||
-      al_truthy(hasNul(tail(head(fields)))))) {
+    } else if (((head(fields)[0] < 1n) || (head(fields)[0] > 255n) || al_truthy(hasNul(head(fields)[1])))) {
       return null;
     } else {
       return errFieldsOkP(tail(fields));
@@ -832,7 +830,7 @@ export namespace acr_pg {
     } else if ((fields === null)) {
       return acc;
     } else {
-      const vlen = al_len(tail(head(fields)));
+      const vlen = al_len(head(fields)[1]);
       if ((vlen > limit)) {
         return al_wrap((limit + 1n));
       } else {
@@ -848,7 +846,7 @@ export namespace acr_pg {
       return bytesConcat(reverse(cons(bytesByte(0n), acc)));
     } else {
       const kv = head(fields);
-      return encodeErrFields(tail(fields), cons(bytesByte(0n), cons(tail(kv), cons(bytesByte(head(kv)), acc))));
+      return encodeErrFields(tail(fields), cons(bytesByte(0n), cons(kv[1], cons(bytesByte(kv[0]), acc))));
     }
   }
 
@@ -1161,8 +1159,8 @@ export namespace acr_pg {
       return null;
     } else {
       const kv = head(fields);
-      if ((head(kv) === code)) {
-        return tail(kv);
+      if ((kv[0] === code)) {
+        return kv[1];
       } else {
         return findErrField(tail(fields), code);
       }
@@ -1302,8 +1300,8 @@ export namespace acr_pg {
   // local
   /** @caps !io */
   function readOnePgMsg(fd: bigint, cur: [string, bigint], deadline: bigint): Result<[PgMsg, [string, bigint]], string> {
-    const buf = head(cur);
-    const pos = tail(cur);
+    const buf = cur[0];
+    const pos = cur[1];
     const __xar_m = pgDecodeMsgAt(buf, pos);
     if (false) {
       return ok(cons(head(p), cons(buf, tail(p))));
@@ -1322,8 +1320,8 @@ export namespace acr_pg {
   /** Compact a cursor to its unread tail, copying at most once per request. */
   // local
   function curRest(cur: [string, bigint]): string {
-    const buf = head(cur);
-    const pos = tail(cur);
+    const buf = cur[0];
+    const pos = cur[1];
     if ((pos === 0n)) {
       return buf;
     } else if ((pos >= al_len(buf))) {

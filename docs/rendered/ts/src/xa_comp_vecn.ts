@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 79 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -343,6 +343,8 @@ export function xaVecnRolesPush(typ: unknown, rem: unknown): unknown {
     }
   } else if (((pairp(typ) ? xaProperListP(typ) : null) === null)) {
     return rem;
+  } else if (al_truthy(xaRecTypeP(typ))) {
+    return xaRecRolesPush(tail(typ), rem);
   } else if ((symbolp(head(typ)) && al_equal(stringDowncase(al_str(head(typ))), "fn") && pairp(tail(typ)))) {
     return xaVecnRolesPushArgs(xaNthSafe(1n, typ), xaVecnRolesPushArgs(tail(tail(typ)), rem));
   } else if (symbolp(head(typ))) {
@@ -373,7 +375,10 @@ export function xaVecnRolesLoop(stk: unknown, tpset: unknown, lens: unknown, val
     const typ = head(it);
     const islen = tail(it);
     const rem = tail(stk);
-    if ((al_truthy(islen) && symbolp(typ))) {
+    if ((al_eq(islen, sym("row")) && symbolp(typ))) {
+      const s = stringDowncase(al_str(typ));
+      return xaVecnRolesLoop(rem, tpset, (al_truthy(xaSbHasP(s, tpset)) ? xaAvlPut((" row:" + s), true, lens) : lens), vals);
+    } else if ((al_truthy(islen) && symbolp(typ))) {
       const nm = xaVecnLenSymName(typ);
       if (((!(nm === null)) && (!(xaSbHasP(nm, tpset) === null)))) {
         return xaVecnRolesLoop(rem, tpset, xaAvlPut(nm, true, lens), vals);
@@ -442,6 +447,7 @@ export function xaVecnChkSigRoles(hi: unknown, args: unknown): unknown {
     const stk = xaVecnSigRetTypes(tail(tail(args)), xaVecnSigParamTypes(nth(1n, args), null));
     const rr = xaVecnRolesLoop(stk, tpset, null, null);
     const bad = xaVecnRolesClash(xaAvlKeysStk([head(rr)], null), tail(rr));
+    const _rw = xaRecChkRowRoles(xaAvlKeysStk([head(rr)], null), head(rr), tail(rr), nth(0n, hi));
     if ((bad === null)) {
       return true;
     } else {
@@ -1031,7 +1037,14 @@ export function xaVecnLenConj(psym: unknown, popt: unknown, peers: unknown, acc:
  * emitted), and the nil-tolerant pairwise conjunction otherwise.
  */
 export function xaVecnLenGuardOf(psym: unknown, pt: unknown, peers: unknown): unknown {
-  const popt = xaVecnPtypeOptP(pt);
+  return xaVecnLenGuardOpt(psym, xaVecnPtypeOptP(pt), peers);
+}
+
+/**
+ * `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+ * the caller already knows.
+ */
+export function xaVecnLenGuardOpt(psym: unknown, popt: unknown, peers: unknown): unknown {
   if ((peers === null)) {
     return null;
   } else if (al_truthy(xaVecnPeersAnyOptP(popt, peers))) {
@@ -1042,15 +1055,64 @@ export function xaVecnLenGuardOf(psym: unknown, pt: unknown, peers: unknown): un
 }
 
 /**
+ * Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+ * has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+ */
+export function xaVecnOccsOf(psym: unknown, pt: unknown): unknown {
+  const nm = xaVecnPtypeSym(pt);
+  const rs = xaRecLenOccs(psym, pt);
+  if ((nm === null)) {
+    return rs;
+  } else {
+    return cons([psym, nm, xaVecnPtypeOptP(pt)], rs);
+  }
+}
+
+/** Every occurrence of the parameters of a reversed prefix, in source order. */
+export function xaVecnPrefixOccs(rparams: unknown, rptypes: unknown, acc: unknown): unknown {
+  if (((rparams === null) || (rptypes === null))) {
+    return acc;
+  } else {
+    return xaVecnPrefixOccs(tail(rparams), tail(rptypes), xaAppendFast(xaVecnOccsOf(head(rparams), head(rptypes)), acc));
+  }
+}
+
+/** Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`. */
+export function xaVecnOccPeers(occs: unknown, nm: unknown, self: unknown, acc: unknown): unknown {
+  if ((occs === null)) {
+    return reverse(acc);
+  } else if ((al_equal(nth(1n, head(occs)), nm) && (!(al_equal(nth(0n, head(occs)), self))))) {
+    return xaVecnOccPeers(tail(occs), nm, self, cons(cons(nth(0n, head(occs)), nth(2n, head(occs))), acc));
+  } else {
+    return xaVecnOccPeers(tail(occs), nm, self, acc);
+  }
+}
+
+/**
+ * Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+ * ones of `own` itself).
+ */
+export function xaVecnOccsGuards(own: unknown, prior: unknown, acc: unknown): unknown {
+  if ((own === null)) {
+    return xaVecnConjList(reverse(acc));
+  } else {
+    const o = head(own);
+    const g = xaVecnLenGuardOpt(nth(0n, o), nth(2n, o), xaVecnOccPeers(prior, nth(1n, o), nth(0n, o), null));
+    return xaVecnOccsGuards(tail(own), xaAppendFast(prior, [o]), ((g === null) ? acc : cons(g, acc)));
+  }
+}
+
+/**
  * Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
- * walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
+ * walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+ * fields' lengths (Wave-T15), nil-tolerant below an optional key.
  */
 export function xaVecnParamLenGuard(psym: unknown, pt: unknown, rparams: unknown, rptypes: unknown): unknown {
-  const nm = xaVecnPtypeSym(pt);
-  if ((nm === null)) {
+  const own = xaVecnOccsOf(psym, pt);
+  if ((own === null)) {
     return null;
   } else {
-    return xaVecnLenGuardOf(psym, pt, xaVecnDropSelf(xaVecnLenPeers(rparams, rptypes, nm, null), psym, null));
+    return xaVecnOccsGuards(own, xaVecnPrefixOccs(rparams, rptypes, null), null);
   }
 }
 
@@ -1095,7 +1157,7 @@ export function xaVecnCwDropTypes(pts: unknown, drops: unknown, acc: unknown): u
   } else {
     return xaVecnCwDropTypes(tail(pts), (pairp(drops) ? tail(drops) : null), cons(
       (
-        (pairp(drops) && al_truthy(head(drops)) && (xaVecnPtypeSym(head(pts)) === null))
+        (pairp(drops) && al_truthy(head(drops)) && (xaVecnOccsOf(sym("x"), head(pts)) === null))
           ? 0n
           : head(pts)
       ),
@@ -1111,12 +1173,12 @@ export function xaVecnCwDropTypes(pts: unknown, drops: unknown, acc: unknown): u
  * `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
  */
 export function xaVecnRetLenGuard(rsym: unknown, rtype: unknown, params: unknown, ptypes: unknown): unknown {
-  const nm = xaVecnPtypeSym(rtype);
-  if ((nm === null)) {
+  const own = xaVecnOccsOf(rsym, rtype);
+  if ((own === null)) {
     return null;
   } else {
     const rp = xaAirLCmodRevParamTypes(params, ptypes, null, null);
-    return xaVecnLenGuardOf(rsym, rtype, xaVecnLenPeers(head(rp), tail(rp), nm, null));
+    return xaVecnOccsGuards(own, xaVecnPrefixOccs(head(rp), tail(rp), null), null);
   }
 }
 

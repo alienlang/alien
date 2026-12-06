@@ -326,16 +326,16 @@ export namespace acr_quic_wire {
     if ((rs === null)) {
       return bytesConcat(reverse(acc));
     } else {
-      const hi = head(head(rs));
-      const lo = tail(head(rs));
+      const hi = head(rs)[0];
+      const lo = head(rs)[1];
       return encAckRanges(lo, tail(rs), cons((vlq(al_wrap((al_wrap((prevLo - hi)) - 2n))) + vlq(al_wrap((hi - lo)))), acc));
     }
   }
 
   /** Encode an ACK frame (type 0x02) from descending ranges. */
   export function encAck(delay: bigint, rs: readonly [bigint, bigint][]): string {
-    const hi = head(head(rs));
-    const lo = tail(head(rs));
+    const hi = head(rs)[0];
+    const lo = head(rs)[1];
     return (b1(2n) + vlq(hi) + vlq(delay) + vlq(al_wrap((al_len(rs) - 1n))) + vlq(al_wrap((hi - lo))) + encAckRanges(lo, tail(rs), null));
   }
 
@@ -628,8 +628,8 @@ export namespace acr_quic_wire {
     if ((rs === null)) {
       return append(reverse(prefix), [cons(pn, pn)]);
     } else {
-      const hi = head(head(rs));
-      const lo = tail(head(rs));
+      const hi = head(rs)[0];
+      const lo = head(rs)[1];
       if ((pn > al_wrap((hi + 1n)))) {
         return append(reverse(prefix), cons(cons(pn, pn), rs));
       } else if ((pn === al_wrap((hi + 1n)))) {
@@ -662,7 +662,7 @@ export namespace acr_quic_wire {
   export function rangesHas(rs: readonly [bigint, bigint][], pn: bigint): boolean {
     if ((rs === null)) {
       return null;
-    } else if (((pn <= head(head(rs))) && (pn >= tail(head(rs))))) {
+    } else if (((pn <= head(rs)[0]) && (pn >= head(rs)[1]))) {
       return true;
     } else {
       return rangesHas(tail(rs), pn);
@@ -910,9 +910,9 @@ export namespace acr_quic_wire {
         return acc;
       }
     } else {
-      const k = head(head(cs));
+      const k = head(cs)[0];
       const acc1 = ((a < k) ? cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((k - off)))), acc) : acc);
-      return gapPieces(d, off, end, imax(a, al_wrap((k + al_len(tail(head(cs)))))), tail(cs), acc1);
+      return gapPieces(d, off, end, imax(a, al_wrap((k + al_len(head(cs)[1])))), tail(cs), acc1);
     }
   }
 
@@ -934,7 +934,7 @@ export namespace acr_quic_wire {
     if ((ps === null)) {
       return ck;
     } else {
-      return putPieces(ckPut(ck, head(head(ps)), tail(head(ps))), tail(ps));
+      return putPieces(ckPut(ck, head(ps)[0], head(ps)[1]), tail(ps));
     }
   }
 
@@ -985,8 +985,8 @@ export namespace acr_quic_wire {
     } else if ((off <= rxo)) {
       const head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d));
       const ab = absorb(chunks, end, "");
-      const first = ((al_len(tail(ab)) === 0n) ? [head_2] : [tail(ab), head_2]);
-      return reasmDrain(head(ab), al_wrap((end + al_len(tail(ab)))), first);
+      const first = ((al_len(ab[1]) === 0n) ? [head_2] : [ab[1], head_2]);
+      return reasmDrain(ab[0], al_wrap((end + al_len(ab[1]))), first);
     } else {
       const ps = uncoveredPieces(chunks, off, d);
       if ((ps === null)) {
@@ -1051,7 +1051,7 @@ export namespace acr_quic_wire {
     if ((!m.has(id))) {
       return dflt;
     } else {
-      const raw = m.get(id);
+      const raw = (m.get(id) ?? null);
       const r = vlqDecode(raw, 0n);
       if (((!(r === null)) && (tail(r) === al_len(raw)))) {
         return head(r);
@@ -1070,7 +1070,7 @@ export namespace acr_quic_wire {
     if ((!m.has(id))) {
       return dflt;
     } else {
-      const raw = m.get(id);
+      const raw = (m.get(id) ?? null);
       const r = streamCountAt(raw, 0n, al_len(raw));
       if (((!(r === null)) && (tail(r) === al_len(raw)))) {
         return imin(head(r), maxStreamCount());
@@ -1097,9 +1097,9 @@ export namespace acr_quic_wire {
     const ade = tpGet(m, 10n, 3n);
     const mad = tpGet(m, 11n, 25n);
     const acl = tpGet(m, 14n, 2n);
-    const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len(m.get(12n)) === 0n))));
-    const cidOk = (al_bool(m.has(15n)) && al_equal(m.get(15n), dcid));
-    const odcidOk = (al_bool((!al_truthy(client))) || (al_bool(m.has(0n)) && al_equal(m.get(0n), odcid)));
+    const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len((m.get(12n) ?? null)) === 0n))));
+    const cidOk = (al_bool(m.has(15n)) && al_equal((m.get(15n) ?? null), dcid));
+    const odcidOk = (al_bool((!al_truthy(client))) || (al_bool(m.has(0n)) && al_equal((m.get(0n) ?? null), odcid)));
     const roleOk = (
       al_truthy(client)
         ? al_bool((!m.has(16n)))
@@ -1489,11 +1489,11 @@ export namespace acr_quic_wire {
   /** ranges-descending step: prev is the range before rs. */
   // local
   function rangesDescLoop(rs: readonly [bigint, bigint][], prev: [bigint, bigint]): boolean {
-    if ((tail(prev) > head(prev))) {
+    if ((prev[1] > prev[0])) {
       return null;
     } else if ((rs === null)) {
       return true;
-    } else if ((head(head(rs)) >= tail(prev))) {
+    } else if ((head(rs)[0] >= prev[1])) {
       return null;
     } else {
       return rangesDescLoop(tail(rs), head(rs));
@@ -1516,7 +1516,7 @@ export namespace acr_quic_wire {
     if ((rs === null)) {
       return acc;
     } else {
-      return ackedRangesLoop(sent, tail(rs), snRangeDesc(sent, tail(head(rs)), head(head(rs)), acc));
+      return ackedRangesLoop(sent, tail(rs), snRangeDesc(sent, head(rs)[1], head(rs)[0], acc));
     }
   }
 
@@ -1710,7 +1710,7 @@ export namespace acr_quic_wire {
     const gone = dropRanges(all, 32n);
     return cons(
       takeRanges(all, 32n, null),
-      ((gone === null) ? floor : imax(floor, al_wrap((head(head(gone)) + 1n))))
+      ((gone === null) ? floor : imax(floor, al_wrap((head(gone)[0] + 1n))))
     );
   }
 
@@ -1794,7 +1794,7 @@ export namespace acr_quic_wire {
   export function mapKeysFor<V>(m: ReadonlyMap<string, V>, ks: readonly string[], target: V, acc: readonly string[]): readonly string[] {
     if ((ks === null)) {
       return acc;
-    } else if (al_equal(m.get(head(ks)), target)) {
+    } else if (al_equal((m.get(head(ks)) ?? null), target)) {
       return mapKeysFor(m, tail(ks), target, cons(head(ks), acc));
     } else {
       return mapKeysFor(m, tail(ks), target, acc);
@@ -1935,7 +1935,7 @@ export namespace acr_quic_wire {
     if ((ks === null)) {
       return [b, n, off];
     } else {
-      const st = m.get(head(ks));
+      const st = (m.get(head(ks)) ?? null);
       const ch = qstreamRxChunks(st);
       return streamTotalsMap(m, tail(ks), al_wrap((b + ckBytes(ch))), al_wrap((n + ckCount(ch))), al_wrap((off + qstreamRxOff(st))));
     }

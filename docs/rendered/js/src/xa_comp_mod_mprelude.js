@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 149 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 151 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1826,6 +1826,31 @@ function xaAirBuildFnLblMap(cmod, topFn) {
   }
 }
 
+/**
+ * Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
+ * `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+ * mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
+ */
+function xaAirAddScanDefLbls(sr, lblMap) {
+  if (al_truthy(xaAirErrP(sr))) {
+    return lblMap;
+  } else {
+    return xaAirAddDefLblsLoop(nth(1n, tail(sr)), lblMap);
+  }
+}
+
+/** Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions. */
+function xaAirAddDefLblsLoop(defs, m) {
+  if ((defs === null)) {
+    return m;
+  } else if (al_truthy(xaSbHasP(nth(0n, head(defs)), m))) {
+    return xaAirAddDefLblsLoop(tail(defs), m);
+  } else {
+    const n = nth(0n, head(defs));
+    return xaAirAddDefLblsLoop(tail(defs), xaSbPut(n, [("xfn_" + n), ("xclo_" + n), xaListLen(nth(1n, head(defs))), null], m));
+  }
+}
+
 /** Index AIR module data items by label into `(kind payload)` entries for backend data lowering. */
 function xaAirBuildDataMapLoop(items, acc) {
   if ((items === null)) {
@@ -1918,7 +1943,7 @@ function xaAirHookMaskWalk(x, stk, mask, want, memo) {
   } else if (pairp(x)) {
     return xaAirHookMaskWalk(head(x), cons(tail(x), stk), mask, want, memo);
   } else {
-    const hit = ((symbolp(x) && (!(x === null))) ? memo.get(x) : 0n);
+    const hit = ((symbolp(x) && (!(x === null))) ? (memo.get(x) ?? null) : 0n);
     const bits = ((hit === null) ? xaAirHookMaskSym(al_str(x), 0n) : hit);
     if ((stk === null)) {
       return (mask | bits);

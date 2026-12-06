@@ -82,6 +82,28 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -114,13 +136,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -140,10 +186,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -440,7 +488,11 @@ func xaeXatAuditTopDef(f any, smap any) any {
 		decs := alAt(cinfo, 2)
 		body := alAt(cinfo, 3)
 		sh0 := xaeXatShadowParams(params, map[any]any{}, tpset, smap)
-		xaeTcallChkBody(body, params, tpset, alAt(hinfo, 5), smap)
+		if (alVecGetOr(hinfo, 6, nil) == nil) {
+			xaeTcallChkBody(body, params, tpset, alAt(hinfo, 5), smap)
+		} else {
+			_ = true
+		}
 		xaeXatAuditDefParts(body, reqs, ens, decs, sh0, rty, smap, true)
 		if (!(alGet(smap, alSym("__xat_any_gen")) == nil)) {
 			return xaeXatRoots(xaeXatHeadsAll(body), map[any]any{}, smap, nil)
@@ -931,7 +983,9 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		smap := xaeGenvStructs(genv)
 		_trm := xaeChkNotTraitMethod(fname, smap)
 		cns := alAt(hinfo, 5)
+		wcons := alVecGetOr(hinfo, 6, nil)
 		_cns := xaeValidateConstraints(cns, alStr(fname), smap)
+		_wcns := xaeT15ValidateWhereCons(wcons, alStr(fname), alAt(hinfo, 2), smap)
 		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
 		effset := alAt(hinfo, 4)
 		pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
@@ -956,7 +1010,23 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		_qchk := xaeValidateExprsTypes(reqs, smap, tpset, effset)
 		_echk := xaeValidateExprsTypes(ens, smap, tpset, effset)
 		_dchk := xaeValidateExprsTypes(decs, smap, tpset, effset)
-		_tcall := xaeTcallChkBody(body, alHead(alTail(args)), tpset, cns, smap)
+		_tcall := func() any {
+			if (wcons == nil) {
+				return xaeTcallChkBody(body, alHead(alTail(args)), tpset, cns, smap)
+			} else {
+				return xaeT15ChkDefHdrAndBody(
+					alStr(fname),
+					alAt(hinfo, 1),
+					cns,
+					wcons,
+					alHead(alTail(args)),
+					hasRet,
+					alHead(rpair),
+					body,
+					smap,
+				)
+			}
+		}()
 		cbody := xaeTconWrapBody(body, xaeTconSpec(cns, alHead(alTail(args)), nil))
 		clenv := func() any { if ((!(alLen(tpset) == 0)) || (!(alLen(effset) == 0))) { return alCons(alCons(alSym("__xa_tscope"), alCons(tpset, effset)), lenv) }; return lenv }()
 		clo := xaeMakeCloTr(
@@ -1257,7 +1327,7 @@ func xaeEvalBindD(hd any, args any, lenv any, genv any, d int64) any {
 		mvals := func() any { if alTruthy(xaeMvp(prod)) { return alTail(prod) }; return []any{prod} }()
 		nlenv := xaeBindMvVars(vars, mvals, lenv)
 		ng2 := func() any { if ((xaeGenvHotRedef(ng1) == 0) && alTruthy(xaeAnyHotBiP(vars))) { return alPut(ng1, 16, 1) }; return ng1 }()
-		_ok, ng3 := xaeT12CheckBindList(alHead(args), nlenv, ng2, stringDowncase(alStr(hd)))
+		_, ng3 := xaeT12CheckBindList(alHead(args), nlenv, ng2, stringDowncase(alStr(hd)))
 		return xaeEvalSeqD(body, nlenv, ng3, d)
 	}
 }

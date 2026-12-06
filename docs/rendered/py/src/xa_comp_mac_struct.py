@@ -484,7 +484,9 @@ def xa_ret_or_type_args_loop(stk, ctx):
                 "!f64-vec",
                 "!f32-vec",
                 "!i32-vec",
-                "!u8-vec"
+                "!u8-vec",
+                "record",
+                "!record"
             ))):
             return xa_ret_or_type_args_loop(rem, ctx)
         else:
@@ -531,7 +533,9 @@ def xa_split_ret_refinement_tp(rawret, stbl, isstypes, tpset):
                 al_equal(ts, "fn") or
                 al_equal(ts, "struct") or
                 al_equal(ts, "?") or
-                al_equal(ts, "tuple")):
+                al_equal(ts, "tuple") or
+                al_equal(ts, "record") or
+                al_equal(ts, "!record")):
                 return cons(rawret, None)
             else:
                 td = xa_lookup_tdecl_info(ts, stbl, isstypes)
@@ -1432,7 +1436,7 @@ def xa_chk_user_type_name(nm, pfx):
     if (al_equal(al_len(nm), 0) or al_equal(al_at(nm, 0), 33) or al_truthy(xa_builtin_type_name_p(nm))):
         raise RuntimeError((pfx + (": cannot redefine builtin type " + nm)))
     else:
-        return True
+        return xa_rec_chk_decl_name(nm)
 
 # Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
 def xa_mac_shad_bi_p(nm):

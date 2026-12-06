@@ -502,7 +502,7 @@ export function xaoDeclaredTypeKind(ty: unknown): unknown {
   } else if (al_truthy(xaoNumTypeP(base))) {
     return sym("num");
   } else {
-    return null;
+    return xaoT15DeclKind(base, null, null);
   }
 }
 
@@ -519,16 +519,18 @@ function xaoDeclKindResolve(ty: unknown, subst: unknown, aliases: unknown, visit
     return sym("exact-int");
   } else if (al_truthy(xaoNumTypeP(base))) {
     return sym("num");
+  } else if ((!(xaoT15DeclKind(base, subst, aliases) === null))) {
+    return sym("num");
   } else if ((depth >= 24n)) {
     return null;
   } else if (al_truthy(xaoNonNilSymP(base))) {
     const s = stringDowncase(al_str(base));
     if (((!(subst === null)) && subst.has(s))) {
-      return xaoDeclKindResolve(subst.get(s), null, aliases, visiting, al_wrap((depth + 1n)));
+      return xaoDeclKindResolve((subst.get(s) ?? null), null, aliases, visiting, al_wrap((depth + 1n)));
     } else if (((aliases === null) || visiting.has(s) || (!aliases.has(s)))) {
       return null;
     } else {
-      const entry = aliases.get(s);
+      const entry = (aliases.get(s) ?? null);
       if ((al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
         const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
         return xaoDeclKindResolve(al_at(entry, 2n), null, eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
@@ -545,7 +547,7 @@ function xaoDeclKindResolve(ty: unknown, subst: unknown, aliases: unknown, visit
     if ((visiting.has(s) || (!aliases.has(s)))) {
       return null;
     } else {
-      const entry = aliases.get(s);
+      const entry = (aliases.get(s) ?? null);
       if ((al_eq(al_at(entry, 0n), sym("alias")) &&
         (!(al_at(entry, 1n) === null)) &&
         (xaoProperListLen(args) === xaoProperListLen(al_at(entry, 1n))))) {
@@ -1071,7 +1073,7 @@ function xaoVecLenCtxP(x: unknown, tpset: unknown, subst: unknown, depth: bigint
   } else {
     const s = stringDowncase(al_str(x));
     if (((!(subst === null)) && subst.has(s))) {
-      const bnd = subst.get(s);
+      const bnd = (subst.get(s) ?? null);
       return xaoVecLenCtxP(al_at(bnd, 0n), tpset, al_at(bnd, 1n), al_wrap((depth + 1n)));
     } else if (((!(tpset === null)) && tpset.has(s))) {
       return true;
@@ -1130,7 +1132,7 @@ function xaoTyuseResolve(ty: unknown, subst: unknown, depth: bigint): unknown {
     al_truthy(xaoNonNilSymP(ty)) &&
     (!(subst === null)) &&
     subst.has(stringDowncase(al_str(ty))))) {
-    return xaoTyuseResolve(subst.get(stringDowncase(al_str(ty))), subst, al_wrap((depth + 1n)));
+    return xaoTyuseResolve((subst.get(stringDowncase(al_str(ty))) ?? null), subst, al_wrap((depth + 1n)));
   } else {
     return ty;
   }
@@ -1193,7 +1195,7 @@ function xaoTyuseLoop(stk: unknown, tpset: unknown, aliases: unknown, fuel: bigi
     if (al_truthy(xaoNonNilSymP(ty))) {
       const s = stringDowncase(al_str(ty));
       if (((!(subst === null)) && subst.has(s) && (depth < 24n))) {
-        return xaoTyuseLoop(cons([subst.get(s), null, al_wrap((depth + 1n))], rem), tpset, aliases, al_wrap((fuel - 1n)), lset, eset);
+        return xaoTyuseLoop(cons([(subst.get(s) ?? null), null, al_wrap((depth + 1n))], rem), tpset, aliases, al_wrap((fuel - 1n)), lset, eset);
       } else {
         return xaoTyuseLoop(rem, tpset, aliases, al_wrap((fuel - 1n)), lset, xaoTyuseNote(s, tpset, eset));
       }
@@ -1201,7 +1203,7 @@ function xaoTyuseLoop(stk: unknown, tpset: unknown, aliases: unknown, fuel: bigi
       const s = stringDowncase(al_str(head(ty)));
       const args = tail(ty);
       const argc = xaoProperListLen(args);
-      const entry = (((!(aliases === null)) && aliases.has(s)) ? aliases.get(s) : null);
+      const entry = (((!(aliases === null)) && aliases.has(s)) ? (aliases.get(s) ?? null) : null);
       if (al_equal(s, "quote")) {
         return xaoTyuseLoop(rem, tpset, aliases, al_wrap((fuel - 1n)), lset, eset);
       } else if (((al_equal(s, "vec") || al_equal(s, "!vec")) && (argc === 2n))) {
@@ -1417,7 +1419,7 @@ function xaoRefineBinderP(b: unknown, curAl: unknown, visiting: unknown): boolea
                             (
                               al_bool((!curAl.has(s))) ||
                               (
-                                al_bool((!(al_eq(al_at(curAl.get(s), 0n), sym("nominal"))))) ||
+                                al_bool((!(al_eq(al_at((curAl.get(s) ?? null), 0n), sym("nominal"))))) ||
                                 (al_bool((!(visiting === null))) && al_bool(visiting.has(s)))
                               )
                             )
@@ -1520,7 +1522,7 @@ function xaoRefineTypePosP(intarg: unknown): boolean {
 function xaoDeclGenericHeadP(s: string, curAl: unknown): boolean {
   return (
     al_bool((!(curAl === null))) &&
-    (al_bool(curAl.has(s)) && al_bool((!(al_at(curAl.get(s), 1n) === null))))
+    (al_bool(curAl.has(s)) && al_bool((!(al_at((curAl.get(s) ?? null), 1n) === null))))
   );
 }
 
@@ -1536,7 +1538,7 @@ function xaoRefineBaseKnownP(s: string, tpset: unknown, curAl: unknown): boolean
       (al_bool((!(tpset === null))) && al_bool(tpset.has(s))) ||
       (
         al_bool((!(curAl === null))) &&
-        (al_bool(curAl.has(s)) && al_bool((al_at(curAl.get(s), 1n) === null)))
+        (al_bool(curAl.has(s)) && al_bool((al_at((curAl.get(s) ?? null), 1n) === null)))
       )
     )
   );
@@ -1820,7 +1822,7 @@ function xaoValidEffSymCtxP(sym_2: unknown, epset: unknown, subst: unknown, dept
       if ((depth >= 32n)) {
         return null;
       } else {
-        const bnd = subst.get(low);
+        const bnd = (subst.get(low) ?? null);
         if (al_eq(al_at(bnd, 3n), sym("eff"))) {
           return xaoValidFnEffSpecCtxP(al_at(bnd, 0n), epset, al_at(bnd, 1n), al_wrap((depth + 1n)));
         } else {
@@ -1906,11 +1908,11 @@ function xaoOrHasNonNilCtxLoop(stk: unknown): boolean {
         if ((depth >= 32n)) {
           return null;
         } else {
-          const bnd = subst.get(s);
+          const bnd = (subst.get(s) ?? null);
           return xaoOrHasNonNilCtxLoop(cons([al_at(bnd, 0n), al_at(bnd, 1n), al_at(bnd, 2n), al_wrap((depth + 1n)), al_at(bnd, 4n)], rem));
         }
       } else if (((!(aliases === null)) && aliases.has(s))) {
-        const entry = aliases.get(s);
+        const entry = (aliases.get(s) ?? null);
         if ((al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
           if (((depth >= 32n) || visiting.has(s))) {
             return null;
@@ -1930,7 +1932,7 @@ function xaoOrHasNonNilCtxLoop(stk: unknown): boolean {
       if (al_equal(s, "or")) {
         return xaoOrHasNonNilCtxLoop(xaoPushOrCtxArgs(reverse(args), subst, visiting, depth, aliases, rem));
       } else if (((!(aliases === null)) && aliases.has(s))) {
-        const entry = aliases.get(s);
+        const entry = (aliases.get(s) ?? null);
         if ((al_eq(al_at(entry, 0n), sym("alias")) &&
           (!(al_at(entry, 1n) === null)) &&
           (xaoProperListLen(args) === xaoProperListLen(al_at(entry, 1n))))) {
@@ -2020,7 +2022,7 @@ export function xaoExpandAliasForListLoop(ty: unknown, aliases: unknown, visitin
     if ((visiting.has(s) || (!aliases.has(s)))) {
       return null;
     } else {
-      const entry = aliases.get(s);
+      const entry = (aliases.get(s) ?? null);
       if ((al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
         const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
         return xaoExpandAliasForListLoop(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
@@ -2034,7 +2036,7 @@ export function xaoExpandAliasForListLoop(ty: unknown, aliases: unknown, visitin
     if ((visiting.has(s) || (!aliases.has(s)))) {
       return null;
     } else {
-      const entry = aliases.get(s);
+      const entry = (aliases.get(s) ?? null);
       if ((al_eq(al_at(entry, 0n), sym("alias")) && (argc === xaoProperListLen(al_at(entry, 1n))))) {
         const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : aliases);
         return xaoExpandAliasForListLoop(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
@@ -2059,11 +2061,21 @@ export function xaoReservedTypeAliasNameP(s: string): boolean {
     () => al_or(
       xaoBuiltinTypeCtorP(s),
       () => (
-        al_equal(s, "_") ||
-        (
-          al_equal(s, "data") ||
-          (al_equal(s, "module") || (al_equal(s, "import") || al_equal(s, "type")))
-        )
+        al_equal(s, "_")
+          ? true
+          : (
+            al_equal(s, "data")
+              ? true
+              : (
+                al_equal(s, "module")
+                  ? true
+                  : (
+                    al_equal(s, "import")
+                      ? true
+                      : (al_equal(s, "type") ? true : (al_equal(s, "record") ? true : xaoT15SpaceNameP(s)))
+                  )
+              )
+          )
       )
     )
   );
@@ -2116,7 +2128,7 @@ export function xaoTypeExprSymStep(expr: unknown, intarg: unknown, subst: unknow
     if ((depth >= 32n)) {
       return null;
     } else {
-      const bnd = subst.get(s);
+      const bnd = (subst.get(s) ?? null);
       const bkind = al_at(bnd, 3n);
       const effIntarg = ((al_eq(bkind, sym("val")) && al_eq(intarg, sym("uarg"))) ? true : ((al_eq(bkind, sym("eff")) && (!(al_eq(intarg, sym("uarg"))))) ? sym("bad") : intarg));
       if (al_eq(effIntarg, sym("bad"))) {
@@ -2151,7 +2163,7 @@ export function xaoTypeExprSymStep(expr: unknown, intarg: unknown, subst: unknow
   } else if (((!(tpset === null)) && tpset.has(s))) {
     return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
   } else if (((!(curAl === null)) && curAl.has(s))) {
-    const entry = curAl.get(s);
+    const entry = (curAl.get(s) ?? null);
     if ((!(al_at(entry, 1n) === null))) {
       return null;
     } else if (al_eq(al_at(entry, 0n), sym("alias"))) {
@@ -2168,6 +2180,8 @@ export function xaoTypeExprSymStep(expr: unknown, intarg: unknown, subst: unknow
     (al_len(s) > 0n) &&
     (!al_truthy(xaoStrHasSlash(s))) &&
     (!(al_equal(s, "_"))) &&
+    (!(al_equal(s, "record"))) &&
+    (!al_truthy(xaoT15SpaceNameP(s))) &&
     (!(al_equal(s, "data"))) &&
     (!(al_equal(s, "module"))) &&
     (!(al_equal(s, "import"))) &&
@@ -2202,6 +2216,13 @@ export function xaoTypeExprAppStep(expr: unknown, intarg: unknown, subst: unknow
       return xaoTypeExprLoopEffCtx(rem, tpset, epset, allowUser, aliases);
     } else {
       return null;
+    }
+  } else if (al_truthy(xaoT15RecHeadP(hd))) {
+    const fts = xaoT15RecAppFields(expr, intarg, tpset);
+    if (al_eq(fts, sym("bad"))) {
+      return null;
+    } else {
+      return xaoTypeExprLoopEffCtx(xaoPushTargsCtxAl(reverse(fts), sym("field"), subst, visiting, depth, curAl, rem), tpset, epset, allowUser, aliases);
     }
   } else if ((al_truthy(xaoRefineTypePosP(intarg)) &&
     al_truthy(xaoBuiltinTypeCtorP(s)) &&
@@ -2314,7 +2335,7 @@ export function xaoTypeExprAppStep(expr: unknown, intarg: unknown, subst: unknow
     al_truthy(xaoRefineHeadOkP(s, tpset, curAl)))) {
     return xaoTypeExprLoopEffCtx(cons([hd, intarg, subst, visiting, depth, curAl], rem), tpset, epset, allowUser, aliases);
   } else if (((!(curAl === null)) && curAl.has(s))) {
-    const entry = curAl.get(s);
+    const entry = (curAl.get(s) ?? null);
     const aparams = al_at(entry, 1n);
     if ((aparams === null)) {
       return null;
@@ -2346,6 +2367,7 @@ export function xaoTypeExprAppStep(expr: unknown, intarg: unknown, subst: unknow
     (al_len(s) > 0n) &&
     (!al_truthy(xaoStrHasSlash(s))) &&
     (!(al_at(s, 0n) === 33n)) &&
+    (!al_truthy(xaoT15SpaceNameP(s))) &&
     (!al_truthy(xaoBuiltinTypeNameP(s))) &&
     (!(al_equal(s, "_"))) &&
     (!(al_equal(s, "data"))) &&
@@ -2625,7 +2647,7 @@ export function xaoValidateTypeAliasesLoop(ks: unknown, aliases: unknown): boole
     return true;
   } else {
     const k = head(ks);
-    const entry = aliases.get(k);
+    const entry = (aliases.get(k) ?? null);
     if (al_truthy(xaoValidateTypeDeclsLoop([cons(k, entry)], aliases, new Map()))) {
       return xaoValidateTypeAliasesLoop(tail(ks), aliases);
     } else {
@@ -2645,7 +2667,7 @@ function xaoProjectExportedTdeclsLoop(ks: unknown, al: unknown, hasExp: unknown,
     if ((!al_truthy(ok))) {
       return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, acc);
     } else {
-      const ent = al.get(k);
+      const ent = (al.get(k) ?? null);
       const e2 = (al_eq(al_at(ent, 0n), sym("alias")) ? [sym("alias"), al_at(ent, 1n), al_at(ent, 2n), al] : (al_eq(al_at(ent, 0n), sym("nominal")) ? [sym("nominal"), al_at(ent, 1n), al_at(ent, 2n), al_at(ent, 3n), al] : ent));
       return xaoProjectExportedTdeclsLoop(tail(ks), al, hasExp, expMap, mapPut(acc, k, e2));
     }
@@ -2659,7 +2681,7 @@ function xaoPutPrefixedTdeclsLoop(ks: unknown, tmap: unknown, pfx: string, alias
     return aliases;
   } else {
     const k = head(ks);
-    return xaoPutPrefixedTdeclsLoop(tail(ks), tmap, pfx, mapPut(aliases, (pfx + "/" + k), tmap.get(k)));
+    return xaoPutPrefixedTdeclsLoop(tail(ks), tmap, pfx, mapPut(aliases, (pfx + "/" + k), (tmap.get(k) ?? null)));
   }
 }
 
@@ -2670,7 +2692,7 @@ function xaoPutUnqualTdeclsLoop(ks: unknown, tmap: unknown, aliases: unknown): u
     return aliases;
   } else {
     const k = head(ks);
-    return xaoPutUnqualTdeclsLoop(tail(ks), tmap, mapPut(aliases, k, tmap.get(k)));
+    return xaoPutUnqualTdeclsLoop(tail(ks), tmap, mapPut(aliases, k, (tmap.get(k) ?? null)));
   }
 }
 
@@ -2682,7 +2704,7 @@ function xaoPutOnlyTdeclsLoop(xs: unknown, tmap: unknown, aliases: unknown): unk
   } else if (symbolp(head(xs))) {
     const k = stringDowncase(al_str(head(xs)));
     if (tmap.has(k)) {
-      return xaoPutOnlyTdeclsLoop(tail(xs), tmap, mapPut(aliases, k, tmap.get(k)));
+      return xaoPutOnlyTdeclsLoop(tail(xs), tmap, mapPut(aliases, k, (tmap.get(k) ?? null)));
     } else {
       return xaoPutOnlyTdeclsLoop(tail(xs), tmap, aliases);
     }
@@ -2698,7 +2720,7 @@ function xaoSeedModQualifiedTdeclsLoop(mks: unknown, modTdecls: unknown, aliases
     return aliases;
   } else {
     const mn = head(mks);
-    const tm = modTdecls.get(mn);
+    const tm = (modTdecls.get(mn) ?? null);
     return xaoSeedModQualifiedTdeclsLoop(tail(mks), modTdecls, xaoPutPrefixedTdeclsLoop(mapKeys(tm), tm, mn, aliases));
   }
 }
@@ -2724,7 +2746,7 @@ function xaoApplyImportsTdeclsLoop(forms: unknown, modTdecls: unknown, aliases: 
       if (((optsOk === null) || (modTdecls === null) || (!modTdecls.has(mname)))) {
         return xaoApplyImportsTdeclsLoop(tail(forms), modTdecls, aliases);
       } else {
-        const tm = modTdecls.get(mname);
+        const tm = (modTdecls.get(mname) ?? null);
         const ks = mapKeys(tm);
         const al1 = ((!(alias === null)) ? xaoPutPrefixedTdeclsLoop(ks, tm, alias, aliases) : (al_truthy(hasOnly) ? xaoPutOnlyTdeclsLoop(onlyList, tm, aliases) : xaoPutUnqualTdeclsLoop(ks, tm, aliases)));
         return xaoApplyImportsTdeclsLoop(tail(forms), modTdecls, al1);
@@ -2764,10 +2786,13 @@ function xaoCollectInFileModTdeclsLoop(forms: unknown, baseAliases: unknown, mod
   }
 }
 
-/** Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`. */
+/**
+ * Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`,
+ * with every Wave-T15 associated type name registered first so projections taint.
+ */
 // local
 function xaoCollectAndValidateAliasesWith(forms: unknown, baseAliases: unknown, modTdecls: unknown): unknown {
-  const baseAl = ((baseAliases === null) ? new Map() : baseAliases);
+  const baseAl = xaoT15RegAssoc(forms, "", ((baseAliases === null) ? new Map() : baseAliases));
   const mt0 = ((modTdecls === null) ? new Map() : modTdecls);
   const mr = xaoCollectInFileModTdeclsLoop(forms, baseAl, mt0);
   if ((head(mr) === null)) {
@@ -3140,7 +3165,8 @@ export function xaoSplitRetRefinementWithCtx(rawret: unknown, tpset: unknown, ep
         al_equal(ts, "struct") ||
         al_equal(ts, "?") ||
         al_equal(ts, "tuple") ||
-        al_equal(ts, "or"))) {
+        al_equal(ts, "or") ||
+        al_truthy(xaoT15RecHeadP(t0)))) {
         return cons(rawret, null);
       } else if ((al_equal(ts, "list") ||
         al_equal(ts, "vec") ||
@@ -3688,10 +3714,10 @@ export function xaoParseParamsLoop(rem: unknown, allowRef: boolean, allowUniq: b
         return [null, null, null];
       } else {
         const sr = xaoParamSeenAdd(p, seen);
-        if ((head(sr) === null)) {
+        if ((sr[0] === null)) {
           return [null, null, null];
         } else {
-          return xaoParseParamsLoop(tail(rem), allowRef, allowUniq, tpset, epset, tail(sr), cons(p, acc));
+          return xaoParseParamsLoop(tail(rem), allowRef, allowUniq, tpset, epset, sr[1], cons(p, acc));
         }
       }
     }
@@ -4146,7 +4172,7 @@ function xaoCtorsPut(ctors: unknown, key: string, info: unknown): unknown {
   if ((!ctors.has(key))) {
     return mapPut(ctors, key, info);
   } else {
-    const prev = ctors.get(key);
+    const prev = (ctors.get(key) ?? null);
     if (((!(al_eq(prev, sym("ambiguous")))) && al_equal(prev, info))) {
       return ctors;
     } else {
@@ -4203,7 +4229,7 @@ function xaoBuildCtorsLoop(ks: readonly unknown[], aliases: unknown, ctors: unkn
     return ctors;
   } else {
     const k = head(ks);
-    return xaoBuildCtorsLoop(tail(ks), aliases, (stringp(k) ? xaoCtorsAddEntry(k, aliases.get(k), aliases, ctors) : ctors));
+    return xaoBuildCtorsLoop(tail(ks), aliases, (stringp(k) ? xaoCtorsAddEntry(k, (aliases.get(k) ?? null), aliases, ctors) : ctors));
   }
 }
 
@@ -4289,7 +4315,7 @@ export function xaoScanDefunsImpurePassModA(forms: readonly unknown[], modPfx: u
           : aliases
       );
       const sub = xaoScanDefunsImpurePassModA(tail(tail(f)), mpfx, imp, chg, mal);
-      return xaoScanDefunsImpurePassModA(tail(forms), modPfx, tail(sub), (al_truthy(chg) ? chg : head(sub)), aliases);
+      return xaoScanDefunsImpurePassModA(tail(forms), modPfx, sub[1], (al_truthy(chg) ? chg : sub[0]), aliases);
     } else if ((pairp(f) &&
       al_truthy(xaoDefunHeadP(head(f))) &&
       (xaoProperListLen(f) >= 4n) &&
@@ -4347,10 +4373,10 @@ export function xaoFindImpureDefunsLoopA(forms: readonly unknown[], imp: XaoSymS
     return imp;
   } else {
     const res = xaoScanDefunsImpurePassA(forms, imp, null, aliases);
-    if ((head(res) === null)) {
-      return tail(res);
+    if ((res[0] === null)) {
+      return res[1];
     } else {
-      return xaoFindImpureDefunsLoopA(forms, tail(res), al_wrap((lim - 1n)), aliases);
+      return xaoFindImpureDefunsLoopA(forms, res[1], al_wrap((lim - 1n)), aliases);
     }
   }
 }

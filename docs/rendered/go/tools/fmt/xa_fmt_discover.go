@@ -131,18 +131,52 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -162,10 +196,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alValues(xs ...any) []any { return xs }
@@ -672,7 +708,7 @@ func xafDiscAlphaNode(nd any, rmap any, usedOrig any, gcnt any) any {
 
 // Entry point for alpha-normalizing a candidate site (optionally renaming lambda/bind parameters in scoped mode).
 func xafDiscAlphaNorm(nd any, scopedP any) any {
-	nd2, u, g := xafDiscAlphaNode(
+	nd2, _, _ := xafDiscAlphaNode(
 	nd,
 	func() any { if alTruthy(scopedP) { return alPut(map[any]any{}, alSym("scoped-binders"), true) }; return map[any]any{} }(),
 	map[any]any{},
@@ -1016,7 +1052,7 @@ func xafDiscWalkLoop(stk any, fileIdx any, fnHasCmts any, fileHasInt any, seq an
 								(xafListLen(items) >= 3) &&
 								alTruthy(xafParamSpecNodeP(xafItemNode(alHead(alTail(items)))))) {
 								b2 := xafBindParamSpec(xafItemNode(alHead(alTail(items))), bound)
-								_lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+								_, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
 								return xafDiscPushItems(lbody, b2, fctx, rem1)
 							} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
 								s1 := xafDiscPushCaseCls(reverse(alTail(alTail(items))), bound, fctx, rem1)
@@ -1136,8 +1172,8 @@ func xafDiscCollectTopForms(items any, bound any, fctx any, mmods any, mexports 
 				b2 := xafBindParamSpec(pNd, b1)
 				fnHasCmts := xafCstHasCmtsP(nd)
 				fnHasInt := xafHasInternalSymLoop([]any{nd})
-				hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(xs))))
-				ctrs, body := xafSkipDefunContracts(rest1, nil)
+				_, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(xs))))
+				_, body := xafSkipDefunContracts(rest1, nil)
 				stk0 := xafDiscPushItems(body, b2, fctx, nil)
 				seq2, sites2, om2 := xafDiscWalkLoop(stk0, fileIdx, fnHasCmts, fnHasInt, seq, sitesRev, outMap)
 				return xafDiscCollectTopForms(
@@ -1191,7 +1227,7 @@ func xafDiscParseAllFiles(srcPairs any, fileIdx any, accSites any, used any) (an
 		pair := alHead(srcPairs)
 		path := alHead(pair)
 		src := alTail(pair)
-		ok, items, trail := xafParseCst(src)
+		ok, items, _ := xafParseCst(src)
 		if (ok == nil) {
 			return nil, alCat("alien-fmt parse error in ", path, ": ", items), used
 		} else {
@@ -1206,7 +1242,7 @@ func xafDiscParseAllFiles(srcPairs any, fileIdx any, accSites any, used any) (an
 				xafPutStrList(mapKeys(alAt(fctx0, 3)), xafPutStrList(mapKeys(mmods), used)),
 			)
 			u2 := xafDiscCollectSymsLoop(xafPushItemNodes(items, nil), u1)
-			seq, sitesRev, outMap := xafDiscCollectTopForms(items, b1, fctx0, mmods, mexports, aconf, fileIdx, 0, nil, map[any]any{})
+			_, sitesRev, outMap := xafDiscCollectTopForms(items, b1, fctx0, mmods, mexports, aconf, fileIdx, 0, nil, map[any]any{})
 			fsites := xafDiscFinalizeSites(sitesRev, outMap, nil)
 			acc2 := xafRevAppend(fsites, accSites)
 			return xafDiscParseAllFiles(alTail(srcPairs), alWrap((fileIdx + 1)), acc2, u2)
@@ -2171,8 +2207,8 @@ func xafDiscExtractHoles(tnd any, nd any, gsMap any, curB any, hmap any) any {
 				alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
 				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(nits))), 1), curB)
 				gs2 := xafDiscParamGensyms(alAt(xafItemNode(alHead(alTail(tits))), 1), gsMap)
-				_lhdrT, lbodyT := xafSkipLambdaHeader(alTail(alTail(tits)))
-				_lhdrN, lbodyN := xafSkipLambdaHeader(alTail(alTail(nits)))
+				_, lbodyT := xafSkipLambdaHeader(alTail(alTail(tits)))
+				_, lbodyN := xafSkipLambdaHeader(alTail(alTail(nits)))
 				return xafDiscExtractItems(lbodyT, lbodyN, gs2, b2, hmap)
 			} else if ((alEqual(thn, "mv-let") || alEqual(thn, "bind")) &&
 				(xafListLen(tits) >= 4) &&
@@ -2676,7 +2712,7 @@ func xafDiscTmplFreeSyms(nd any, tloc any, acc any) any {
 			} else if (alEqual(hn, "lambda") &&
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
-				_lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+				_, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
 				return xafDiscTmplFreeItems(
 					lbody,
 					xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), tloc),
@@ -2824,7 +2860,7 @@ func xafDiscCountMatchesLoop(spec any, fsyms any, f1 any, f2 any, sites any, rem
 				savings,
 			)
 		} else {
-			ok, callNd, ncnt := xafTryOneT2Core(spec, nd, bound, fctx, true, alAt(s, 7), alAt(s, 6), alAt(s, 8))
+			ok, _, ncnt := xafTryOneT2Core(spec, nd, bound, fctx, true, alAt(s, 7), alAt(s, 6), alAt(s, 8))
 			if alTruthy(ok) {
 				oldSz := func() any { if (alAt(s, 8) > 0) { return alAt(s, 8) }; return xafAstNodeCount(nd) }()
 				return xafDiscCountMatchesLoop(
@@ -2960,7 +2996,7 @@ func xafDiscEvalFamily(insts any, siteIdx any, minGain any, scopedP any, seen an
 				lifted, binders := xafDiscBinderParams(mapKeys(captures), 0, map[any]any{}, nil)
 				tmpl0 := xafDiscFillHoles(tnd, hToP, lifted)
 				allParams := xafRevAppend(binders, params)
-				tmpl, gfin := xafDiscRenumGs(tmpl0, map[any]any{}, 0)
+				tmpl, _ := xafDiscRenumGs(tmpl0, map[any]any{}, 0)
 				return xafDiscScoreTemplate(allParams, tmpl, siteIdx, minGain, scopedP, seen, cands)
 			}
 		}
@@ -3187,7 +3223,7 @@ func xafDiscReadFiles(files XafStrlist, acc []struct{ Head string; Tail string }
 // !caps: (!io !fs)
 func xafDiscoverFiles(files XafStrlist, dcfg []any) int64 {
 	srcPairs := xafDiscReadFiles(files, nil)
-	ok, out, top := xafDiscoverSources(srcPairs, dcfg)
+	ok, out, _ := xafDiscoverSources(srcPairs, dcfg)
 	if (ok == nil) {
 		panic(out)
 	} else {

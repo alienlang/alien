@@ -75,8 +75,8 @@ export function xarCppScrutIsVariantP(scrut: unknown, hn: unknown, env: unknown,
     return null;
   } else {
     const [ak, _bk, _m, _tm] = xarResolveAdtVar(hn, env, stbl);
-    const adtTname = ((ak === null) ? null : stbl.get(("__cpp_vowner_" + ak)));
-    const lt = stbl.get(("__cpp_ltype_" + scrut));
+    const adtTname = ((ak === null) ? null : (stbl.get(("__cpp_vowner_" + ak)) ?? null));
+    const lt = (stbl.get(("__cpp_ltype_" + scrut)) ?? null);
     return (
       stringp(adtTname)
         ? (
@@ -99,7 +99,7 @@ export function xarCppPatFieldBoxedP(hn: unknown, rawField: unknown, env: unknow
   if (((stbl === null) || (hn === null))) {
     return null;
   } else {
-    const bx = stbl.get("__cpp_acc_boxed");
+    const bx = (stbl.get("__cpp_acc_boxed") ?? null);
     if ((bx === null)) {
       return null;
     } else {
@@ -172,7 +172,7 @@ export function xarCppPatQuoteEq(q: unknown, scrut: unknown): unknown {
 /** Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`, using `al_eq` for literal arms. */
 export function xarCppPatCond(pat: unknown, scrut: unknown, env: unknown, stbl: unknown): unknown {
   const nullFn = (
-    ((!(stbl === null)) && al_truthy(stbl.get(("__cpp_is_list_" + scrut))))
+    ((!(stbl === null)) && al_truthy((stbl.get(("__cpp_is_list_" + scrut)) ?? null)))
       ? "al_list_empty("
       : "al_is_null("
   );
@@ -432,7 +432,7 @@ export function xarCppRenderGuardWithBinds(guard: unknown, bnds: unknown, env: u
 /** Emit a C++20 fallback statement when a `match`, `cond`, or `if` block ends without matching in return mode. */
 export function xarCppEmitNilFallback(mode: unknown, lvl: unknown, env: unknown, stbl: unknown, _multiRet: unknown): unknown {
   const pad = xarCppIndent(lvl);
-  const rty0 = ((stbl === null) ? null : stbl.get("__cpp_cur_ret_ty"));
+  const rty0 = ((stbl === null) ? null : (stbl.get("__cpp_cur_ret_ty") ?? null));
   const rty = xarCppResolveAlias(rty0, env, stbl);
   if (al_equal(mode, "void")) {
     return "";
@@ -657,7 +657,7 @@ export function xarCppSymMutInP(sym_2: unknown, stbl: unknown): unknown {
       ? (
         (!(stbl === null))
           ? (() => {
-            const m = stbl.get("__cpp_muts");
+            const m = (stbl.get("__cpp_muts") ?? null);
             return (al_bool((!(m === null))) && al_bool(m.has(al_str(sym_2))));
           })()
           : null
@@ -694,12 +694,14 @@ export function xarCppEmitLetLine(nm: unknown, rstr: unknown, tyS: unknown, isMu
   }
 }
 
-/** Check whether an expression is a call to a prescanned `-> (? T)` function so unannotated `let` bindings track `std::optional<>` for narrowing. */
+/** Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing. */
 export function xarCppExprIsOptCallP(e: unknown, env: unknown, stbl: unknown): unknown {
   if (((stbl === null) || (!(pairp(e) && symbolp(head(e)))))) {
     return null;
+  } else if ((al_equal(al_str(head(e)), "__xar_t15_call") && pairp(tail(e)) && pairp(head(tail(e))))) {
+    return xarTyOptP(nth(5n, head(tail(e))));
   } else {
-    const ofns = stbl.get("__cpp_fn_opt");
+    const ofns = (stbl.get("__cpp_fn_opt") ?? null);
     if ((ofns === null)) {
       return null;
     } else {
@@ -1034,7 +1036,7 @@ export function xarCppRenderCondChain(clauses: unknown, mode: unknown, lvl: unkn
       const noBody = al_bool((tail(cl) === null));
       const body = (al_truthy(noBody) ? [tst] : tail(cl));
       const isElse = (
-        (al_eq(tst, true) && al_bool((xarEnvRmap(env).get("t") === null))) ||
+        (al_eq(tst, true) && al_bool(((xarEnvRmap(env).get("t") ?? null) === null))) ||
         (pairp(tst) && (al_eq(head(tst), sym("quote")) && al_eq(head(tail(tst)), true)))
       );
       const pad = xarCppIndent(lvl);
@@ -1234,7 +1236,7 @@ export function xarCppStaticIntKeyP(key: unknown, kstr: unknown, env: unknown, s
   if (numberp(key)) {
     return true;
   } else if ((symbolp(key) && (!(stbl === null)))) {
-    const lt = xarCppResolveAlias(stbl.get(("__cpp_ltype_" + kstr)), env, stbl);
+    const lt = xarCppResolveAlias((stbl.get(("__cpp_ltype_" + kstr)) ?? null), env, stbl);
     return (
       al_equal(lt, "int64_t") ||
       (
@@ -1284,7 +1286,7 @@ export function xarCppRenderMatchStmt(scrut: unknown, clauses: unknown, mode: un
   const sstr = xarIndentCont(xarCppRenderExpr(scrut, env, stbl), pad);
   const isAdt = xarMatchAdtInP(clauses, env, stbl);
   const [mv, env2] = xarCppEnvAlloc(sym("xar_m"), env);
-  const slt = ((symbolp(scrut) && (!(stbl === null))) ? stbl.get(("__cpp_ltype_" + sstr)) : null);
+  const slt = ((symbolp(scrut) && (!(stbl === null))) ? (stbl.get(("__cpp_ltype_" + sstr)) ?? null) : null);
   const stbl1 = (stringp(slt) ? mapPut(stbl, ("__cpp_ltype_" + mv), slt) : stbl);
   const stbl2 = (
     ((!(stbl1 === null)) && al_truthy(xarCppExprIsListP(scrut, env, stbl)))
@@ -1448,7 +1450,7 @@ export function xarCppRenderStmts(stmts: unknown, mode: unknown, lvl: unknown, e
         const rtyCur = (
           ((!al_truthy(multiRet)) || (stbl === null))
             ? null
-            : xarCppResolveAlias(stbl.get("__cpp_cur_ret_ty"), env, stbl)
+            : xarCppResolveAlias((stbl.get("__cpp_cur_ret_ty") ?? null), env, stbl)
         );
         const tupEts = xarCppTupleElemTys(rtyCur);
         const vals = (
@@ -1741,13 +1743,9 @@ export function xarCppRenderDefunProto(form: unknown, kindTag: unknown, env0: un
     const [tvars, tpset0] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
     const tpset = xarT12TpsetWithLens(tpset0, lenvs);
     const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
-    const tdecl = (
-      al_truthy(xarAnyBoundsP(bounds))
-        ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null)
-        : xarCppFmtTparamsDeclOpts(tvars, true, null)
-    );
     const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
     const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
+    const tdecl = ((!(xarT15Where(head(tail(form))) === null)) ? xarT15CppTparamsDecl(head(tail(form)), tvars, bounds, env0, stblTp, kw, tpset) : (al_truthy(xarAnyBoundsP(bounds)) ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null) : xarCppFmtTparamsDeclOpts(tvars, true, null)));
     const [hasRet, rawRet, _hc, _cs, _rq, _en, _dc, body] = xarSplitDefunPartsEv(rest, evset);
     const [retTyExpr, _hrp, _rpred] = (
   al_truthy(hasRet)
@@ -1936,7 +1934,7 @@ export function xarCppCollectStructFwdsLoop(forms: unknown, idx: unknown, lastTy
       const kw = xarEnvKw(env);
       const cm = xarEnvCurmod(env);
       const cname = xarCppDeclPascal(snameRaw, cm, stbl, kw);
-      if ((!(al_equal(lastTy.get(cname), idx)))) {
+      if ((!(al_equal((lastTy.get(cname) ?? null), idx)))) {
         return xarCppCollectStructFwdsLoop(rem, al_wrap((idx + 1n)), lastTy, env, stbl, acc);
       } else {
         const [tvars, _tpset] = xarCppDisambigTparams(tparams, kw, env, stbl, [cname]);
@@ -1964,7 +1962,7 @@ export function xarCppCollectFwdDeclsLoop(forms: unknown, idx: unknown, lastVal:
     const cm = xarEnvCurmod(env);
     const [fraw, ktag] = xarCppFnFormInfo(f);
     const cn = ((fraw === null) ? null : xarCppFnNameFor(fraw, cm, kw));
-    const isSurv = ((fraw === null) ? true : al_equal(lastVal.get(cn), idx));
+    const isSurv = ((fraw === null) ? true : al_equal((lastVal.get(cn) ?? null), idx));
     const needsFwd = ((!(fraw === null)) ? (al_truthy(isSurv) ? al_bool(seenRefs.has(fraw)) : null) : null);
     const proto = (al_truthy(needsFwd) ? xarCppRenderDefunProto(f, ktag, env, stbl) : "");
     const hasP = al_bool((al_len(proto) > 0n));
@@ -1991,18 +1989,14 @@ export function xarCppRenderDefunEnv(form: unknown, kindTag: unknown, env0: unkn
   const cm = xarEnvCurmod(env0);
   const fnName = xarCppFnNameFor(fnRaw, cm, kw);
   const modCtx = xarEnvToModCtx(env0);
-  const fwdFns = stbl.get("__cpp_fwd_fns");
+  const fwdFns = (stbl.get("__cpp_fwd_fns") ?? null);
   const wasFwd = (al_bool((!(fwdFns === null))) && al_bool(fwdFns.has(fnName)));
   const [tvars, tpset0] = xarCppDisambigTparams(tparams, kw, env0, stbl, null);
   const tpset = xarT12TpsetWithLens(tpset0, lenvs);
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
-  const tdecl = (
-    al_truthy(xarAnyBoundsP(bounds))
-      ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null)
-      : xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null)
-  );
   const evset = ((evars === null) ? null : xarTparamStrsToSet(evars, new Map()));
   const stblTp = xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset);
+  const tdecl = ((!(xarT15Where(head(tail(form))) === null)) ? xarT15CppTparamsDecl(head(tail(form)), tvars, bounds, env0, stblTp, kw, tpset) : (al_truthy(xarAnyBoundsP(bounds)) ? xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, null, null) : xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null)));
   if ((!((params === null) || pairp(params) || symbolp(params)))) {
     return ("inline const auto " + fnName + " = " + xarCppRenderExpr(params, env0, stbl) + ";\n\n");
   } else {
@@ -2126,7 +2120,7 @@ export function xarCppRenderDefstructEnv(form: unknown, env: unknown, stbl: unkn
       : (tdecl + "struct " + cname + " {\n" + xarCppStructFieldLines(fnames, ftypes, null) + "};\n\n")
   );
   const makeRaw = ("make-" + snameRaw);
-  const userHasMake = al_bool((!(xarEnvRmap(env).get(makeRaw) === null)));
+  const userHasMake = al_bool((!((xarEnvRmap(env).get(makeRaw) ?? null) === null)));
   const makeFn = xarCppSanitizeIdent(makeRaw, kw);
   const ctor = (
     al_truthy(userHasMake)
@@ -2542,7 +2536,7 @@ export function xarCppFindFwdTypes(forms: unknown, idx: unknown, lastTy: unknown
       const [_ts, traw, _tps] = xarSplitTypeHdr(head(tail(f)));
       const cn = xarCppDeclPascal(traw, cm, stbl, kw);
       const tlow = stringDowncase(traw);
-      if ((!(al_equal(lastTy.get(cn), idx)))) {
+      if ((!(al_equal((lastTy.get(cn) ?? null), idx)))) {
         return xarCppFindFwdTypes(rem, al_wrap((idx + 1n)), lastTy, allTys, defined, env, stbl, needFwd);
       } else {
         const refs = (al_truthy(xarStrEq2(hn, "struct", "defstruct")) ? (() => {
@@ -2586,7 +2580,7 @@ export function xarCppEmitFwdTypesLoop(forms: unknown, idx: unknown, lastTy: unk
       const [_ts, traw, tparams] = xarSplitTypeHdr(head(tail(f)));
       const cn = xarCppDeclPascal(traw, cm, stbl, kw);
       const tlow = stringDowncase(traw);
-      if (((!(al_equal(lastTy.get(cn), idx))) || (!needFwd.has(tlow)))) {
+      if (((!(al_equal((lastTy.get(cn) ?? null), idx))) || (!needFwd.has(tlow)))) {
         return xarCppEmitFwdTypesLoop(rem, al_wrap((idx + 1n)), lastTy, needFwd, env, stbl, acc);
       } else if (al_truthy(xarStrEq2(hn, "struct", "defstruct"))) {
         const [tvars, _tpset] = xarCppDisambigTparams(tparams, kw, env, stbl, [cn]);
@@ -2750,7 +2744,7 @@ export function xarCppRenderPass1(items: unknown, lastTy: unknown, allTys: unkno
       const [_ts, traw, _tps] = xarSplitTypeHdr(head(tail(f)));
       const cn = xarCppDeclPascal(traw, cm, stbl, kw);
       const tlow = stringDowncase(traw);
-      if ((!(al_equal(lastTy.get(cn), idx)))) {
+      if ((!(al_equal((lastTy.get(cn) ?? null), idx)))) {
         return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, acc);
       } else {
         const undefSet = xarCppDiffSets(mapKeys(allTys), defined, new Map());
@@ -2789,7 +2783,10 @@ export function xarCppCollectModNeededProtos(body: unknown, idx: unknown, lastVa
     const kw = xarEnvKw(menv);
     const cm = xarEnvCurmod(menv);
     const [fraw, ktag] = xarCppFnFormInfo(f);
-    const isSurv = (al_bool((!(fraw === null))) && al_equal(lastVal.get(xarCppFnNameFor(fraw, cm, kw)), idx));
+    const isSurv = (
+      al_bool((!(fraw === null))) &&
+      al_equal((lastVal.get(xarCppFnNameFor(fraw, cm, kw)) ?? null), idx)
+    );
     const proto = ((al_truthy(isSurv) && wantRefs.has(fraw)) ? xarCppRenderDefunProto(f, ktag, menv, stbl) : "");
     const acc2 = ((al_len(proto) > 0n) ? cons(proto, acc) : acc);
     return xarCppCollectModNeededProtos(tail(body), al_wrap((idx + 1n)), lastVal, wantRefs, menv, stbl, acc2);
@@ -2804,7 +2801,7 @@ export function xarCppEmitSplitModFwds(forms: unknown, idx: unknown, splitMods: 
     const f = head(forms);
     const rem = tail(forms);
     if (splitMods.has(idx)) {
-      const st = splitStates.get(idx);
+      const st = (splitStates.get(idx) ?? null);
       const ns = al_at(st, 0n);
       const body = al_at(st, 1n);
       const menv1 = al_at(st, 2n);
@@ -2873,7 +2870,7 @@ export function xarCppRenderPass2(items: unknown, lastVal: unknown, splitStates:
     } else if (al_truthy(xarCppIsFnOrMacroP(f))) {
       const [fraw, ktag] = xarCppFnFormInfo(f);
       const cn = xarCppFnNameFor(fraw, cm, kw);
-      if ((!(al_equal(lastVal.get(cn), idx)))) {
+      if ((!(al_equal((lastVal.get(cn) ?? null), idx)))) {
         return xarCppRenderPass2(rem, lastVal, splitStates, stbl, annotate, env, docmap, docPfx, acc);
       } else {
         const code = xarCppRenderDefunEnv(f, ktag, env, stbl);
@@ -2887,7 +2884,7 @@ export function xarCppRenderPass2(items: unknown, lastVal: unknown, splitStates:
       (xarProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
       const vn = xarCppSanitizeIdent(al_str(head(tail(f))), kw);
-      if ((!(al_equal(lastVal.get(vn), idx)))) {
+      if ((!(al_equal((lastVal.get(vn) ?? null), idx)))) {
         return xarCppRenderPass2(rem, lastVal, splitStates, stbl, annotate, env, docmap, docPfx, acc);
       } else {
         const vval = ((xarProperListLen(f) >= 3n) ? xarCppRenderExpr(head(tail(tail(f))), env, stbl) : "nullptr");
@@ -2900,7 +2897,7 @@ export function xarCppRenderPass2(items: unknown, lastVal: unknown, splitStates:
       al_equal(al_str(head(f)), "module") &&
       (xarProperListLen(f) >= 2n) &&
       symbolp(head(tail(f))))) {
-      const mstate = ((splitStates === null) ? null : splitStates.get(idx));
+      const mstate = ((splitStates === null) ? null : (splitStates.get(idx) ?? null));
       if ((!(mstate === null))) {
         const code = xarCppRenderModuleP2(mstate, stbl, annotate, docmap);
         const hadP1 = al_at(mstate, 8n);
@@ -2941,6 +2938,7 @@ export function xarCppRenderScope(forms: unknown, env: unknown, stbl: unknown, a
   const needFwd = xarCppFindFwdTypes(forms, 0n, lastTy, allTys, new Map(), env, stbl, new Map());
   const typeFwds = xarCppEmitFwdTypesLoop(forms, 0n, lastTy, needFwd, env, stbl, null);
   const [env1, p1Str, splitStates] = xarCppRenderPass1(p1, lastTy, allTys, needFwd, new Map(), splitMods, new Map(), stbl, annotate, env, docmap, docPfx, null);
+  const t15Specs = xarT15CppCollectImplDecls(forms, env1, stbl, null);
   const [fnFwds0, fwdSet] = xarCppCollectFwdDeclsLoop(forms, 0n, lastVal, rawVals, new Map(), env1, stbl, null, new Map());
   const fnFwds = (
     (al_len(fnFwds0) === 0n)
@@ -2953,7 +2951,7 @@ export function xarCppRenderScope(forms: unknown, env: unknown, stbl: unknown, a
       : xarCppEmitSplitModFwds(forms, 0n, splitMods, splitStates, new Map(), stbl, null)
   );
   const p2Str = xarCppRenderPass2(p2, lastVal, splitStates, mapPut(stbl, "__cpp_fwd_fns", fwdSet), annotate, env1, docmap, docPfx, null);
-  return (typeFwds + p1Str + fnFwds + splitFwds + p2Str);
+  return (typeFwds + p1Str + t15Specs + fnFwds + splitFwds + p2Str);
 }
 
 /** Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block. */

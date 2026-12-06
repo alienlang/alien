@@ -108,12 +108,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -133,7 +157,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 
 // Construct a constant linear inequality k <= 0 with empty variable terms.
@@ -1645,7 +1669,7 @@ func xanKHypAt(hyps []any, idx int64) any {
 // local
 func xanKCombHyps(weights []any, hyps []any, n int64, acc any) struct{ Head bool; Tail any } {
 	if (weights == nil) {
-		return alCons(true, acc)
+		return struct{ Head bool; Tail any }{Head: true, Tail: acc}
 	} else {
 		p := alHead(weights)
 		if (!(pairp(p) &&
@@ -1654,7 +1678,7 @@ func xanKCombHyps(weights []any, hyps []any, n int64, acc any) struct{ Head bool
 			(alHead(p) >= 0) &&
 			(alHead(p) < n) &&
 			(alTail(p) > 0))) {
-			return alCons(nil, nil)
+			return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
 		} else {
 			scaled := xanLinScale(xanKHypAt(hyps, alHead(p)), alTail(p))
 			return xanKCombHyps(alTail(weights), hyps, n, xanLinAdd(acc, scaled))
@@ -3669,7 +3693,7 @@ func xanSClassifyNlLoop(tids XanIntlist, terms map[int64]any, snl XanIntlist, dn
 		return []any{reverse(snl), reverse(dnl), hasMul, nlv}
 	} else {
 		tid := alHead(tids)
-		td := alGet(terms, tid)
+		td := terms[tid]
 		tag := alAt(td, 0)
 		if alEq(tag, alSym("mul")) {
 			a := alAt(td, 1)
@@ -4132,7 +4156,7 @@ func xanSAddBucketIntArgs(tids XanIntlist, terms map[int64]any, m XanIntuset) Xa
 	if (tids == nil) {
 		return m
 	} else {
-		td := alGet(terms, alHead(tids))
+		td := terms[alHead(tids)]
 		return xanSAddBucketIntArgs(alTail(tids), terms, xanSAddIntArgs(alAt(td, 2), terms, m))
 	}
 }

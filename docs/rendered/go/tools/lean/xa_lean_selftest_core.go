@@ -118,18 +118,52 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -149,10 +183,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
@@ -747,7 +783,7 @@ func xalStPrepDecreases(leanBin any, tmpDir any, usePre any) any {
 			if (ok == nil) {
 				return []any{alSym("done"), nil, leanCode}
 			} else {
-				bok, bleanCode, _bdc, _blc := xalTranslateProgramOpts(alTail(bpres), "BuggyTest", usePre)
+				bok, bleanCode, _, _ := xalTranslateProgramOpts(alTail(bpres), "BuggyTest", usePre)
 				if (bok == nil) {
 					return []any{alSym("done"), nil, bleanCode}
 				} else {
@@ -968,7 +1004,7 @@ func xalStPrepHardening(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "HardTest", usePre)
+			ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "HardTest", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, leanCode}
 			} else {
@@ -1099,8 +1135,8 @@ func xalStPrepSprint234(leanBin any, tmpDir any, usePre any) any {
 						alHead(p2),
 						func() any {
 							return func() any {
-								ok1, msg1, _dc1, _lc1 := xalTranslateProgram(alTail(p1), "RejPure")
-								ok2, msg2, _dc2, _lc2 := xalTranslateProgram(alTail(p2), "RejMix")
+								ok1, msg1, _, _ := xalTranslateProgram(alTail(p1), "RejPure")
+								ok2, msg2, _, _ := xalTranslateProgram(alTail(p2), "RejMix")
 								return alAnd(
 									(ok1 == nil),
 									func() any {
@@ -1662,7 +1698,7 @@ func xalStPrepModelFidelity(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, _dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "FidTest", usePre)
+			ok, leanCode, _, _ := xalTranslateProgramOpts(alTail(pres), "FidTest", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, leanCode}
 			} else {
@@ -1728,7 +1764,7 @@ func xalStFinishModelFidelity(leanBin any, tmpDir any, prep any, resMap any, use
 
 // t iff the program translates and the emitted Lean contains `needle` ("" = any).
 func xalStTranslatesWithP(forms any, mod any, needle any) any {
-	ok, leanCode, dcnt, lcnt := xalTranslateProgram(forms, mod)
+	ok, leanCode, _, _ := xalTranslateProgram(forms, mod)
 	if (ok == nil) {
 		return nil
 	} else {
@@ -2142,7 +2178,7 @@ func xalStPrepSoundness2(leanBin any, tmpDir any, usePre any) any {
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
 		} else {
-			ok, leanCode, _dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "Fid2", usePre)
+			ok, leanCode, _, _ := xalTranslateProgramOpts(alTail(pres), "Fid2", usePre)
 			if (ok == nil) {
 				return []any{alSym("done"), nil, leanCode}
 			} else {
@@ -2226,7 +2262,7 @@ func xalStPrepThread(leanBin any, tmpDir any, usePre any) any {
 	impRes := func() any {
 		pr := xalParseLisp("(def b8 () (->> 1 (+ 2) . 3))")
 		if alTruthy(alHead(pr)) {
-			ok, msg, _d, _l := xalTranslateProgram(alTail(pr), "ImpTest")
+			ok, msg, _, _ := xalTranslateProgram(alTail(pr), "ImpTest")
 			return alAnd((ok == nil), func() any { return xalStrContainsP(msg, "Malformed ->>") })
 		} else {
 			return nil
@@ -2235,7 +2271,7 @@ func xalStPrepThread(leanBin any, tmpDir any, usePre any) any {
 	cqOk := func() any {
 		pr := xalParseLisp("(def cq (x) (case x (quote (->> 1 (+ 2))) (else 0)))")
 		if alTruthy(alHead(pr)) {
-			ok, _lc, _d, _l := xalTranslateProgram(alTail(pr), "CaseQuoteThread")
+			ok, _, _, _ := xalTranslateProgram(alTail(pr), "CaseQuoteThread")
 			return (!(ok == nil))
 		} else {
 			return nil
@@ -2262,7 +2298,7 @@ func xalStPrepThread(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "ThreadTest", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "ThreadTest", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, leanCode}
 		} else {
@@ -2461,7 +2497,7 @@ func xalStR5Soundness() any {
 	p1 := xalParseLisp(src1)
 	r1 := func() any {
 		if alTruthy(alHead(p1)) {
-			ok, lc, _dc, _lc := xalTranslateProgram(alTail(p1), "R5M")
+			ok, lc, _, _ := xalTranslateProgram(alTail(p1), "R5M")
 			return alAnd(
 				ok,
 				func() any {
@@ -2481,7 +2517,7 @@ func xalStR5Soundness() any {
 	p2 := xalParseLisp(src2)
 	r2 := func() any {
 		if alTruthy(alHead(p2)) {
-			ok, lc, _dc, _lc := xalTranslateProgram(alTail(p2), "R5N")
+			ok, lc, _, _ := xalTranslateProgram(alTail(p2), "R5N")
 			return alAnd(
 				ok,
 				func() any {
@@ -2541,7 +2577,7 @@ func xalStR5Soundness() any {
 	p3 := xalParseLisp(src3)
 	r3 := func() any {
 		if alTruthy(alHead(p3)) {
-			ok, lc, _dc, _lc := xalTranslateProgram(alTail(p3), "R5V")
+			ok, lc, _, _ := xalTranslateProgram(alTail(p3), "R5V")
 			return alAnd(
 				ok,
 				func() any {
@@ -2588,7 +2624,7 @@ func xalStAllRejectedWithP(srcs any, needle any) any {
 		return xalLetOkNil(
 			p(xalParseLisp(alHead(srcs)))(),
 			func() any {
-				ok, msg, _dc, _lc := xalTranslateProgram(p, "RejectTest")
+				ok, msg, _, _ := xalTranslateProgram(p, "RejectTest")
 				if ((ok == nil) && alTruthy(xalStrContainsP(msg, needle))) {
 					return xalStAllRejectedWithP(alTail(srcs), needle)
 				} else {
@@ -2722,7 +2758,7 @@ func xalStPrepWave2(leanBin any, tmpDir any, usePre any) any {
 	} else if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		ok, leanCode, dcnt, _lcnt := xalTranslateProgramOpts(alTail(pres), "Wave2Test", usePre)
+		ok, leanCode, dcnt, _ := xalTranslateProgramOpts(alTail(pres), "Wave2Test", usePre)
 		if (ok == nil) {
 			return []any{alSym("done"), nil, leanCode}
 		} else {
@@ -2891,7 +2927,7 @@ func xalStNegChunk(srcs []string, prefix string, idx int64, remaining int64, lin
 		if (alHead(pr) == nil) {
 			return nil
 		} else {
-			ok, code, _dc, _lc := xalTranslateProgramOpts(alTail(pr), alCat(prefix, alStr(idx)), true)
+			ok, code, _, _ := xalTranslateProgramOpts(alTail(pr), alCat(prefix, alStr(idx)), true)
 			start := func() any { if alTruthy(ok) { return stringFind(code, "namespace ", 0) }; return -1 }()
 			if (start < 0) {
 				return nil
@@ -2917,11 +2953,11 @@ func xalStNegChunk(srcs []string, prefix string, idx int64, remaining int64, lin
 // !caps: !fs
 func xalStPrepNegBatches(srcs []string, tmpDir string, prefix string, idx int64, jobs [][]string, keys []any) struct{ Head []any; Tail []any } {
 	if (srcs == nil) {
-		return alCons(reverse(jobs), reverse(keys))
+		return struct{ Head []any; Tail []any }{Head: reverse(jobs), Tail: reverse(keys)}
 	} else {
 		chunk := xalStNegChunk(srcs, prefix, idx, 10, 3, nil, nil)
 		if (chunk == nil) {
-			return alCons(nil, []any{nil})
+			return struct{ Head []any; Tail []any }{Head: nil, Tail: []any{nil}}
 		} else {
 			key := alCat(prefix, alStr(idx))
 			path := alCat(tmpDir, "/", key, ".lean")

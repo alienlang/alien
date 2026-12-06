@@ -1255,7 +1255,7 @@ export function xaAvlGet(k: unknown, tr: unknown): unknown {
   if ((tr === null)) {
     return null;
   } else {
-    const v = tr.get(k);
+    const v = (tr.get(k) ?? null);
     if ((v === null)) {
       if (tr.has(k)) {
         return cons(true, null);
@@ -1273,7 +1273,7 @@ export function xaSbGet(s: unknown, sb: unknown): unknown {
   if ((sb === null)) {
     return null;
   } else {
-    const v = sb.get(s);
+    const v = (sb.get(s) ?? null);
     if ((v === null)) {
       if (sb.has(s)) {
         return cons(true, null);
@@ -1299,7 +1299,7 @@ export function xaSbGetVal(s: unknown, sb: unknown): unknown {
   if ((sb === null)) {
     return null;
   } else {
-    return sb.get(s);
+    return (sb.get(s) ?? null);
   }
 }
 
@@ -4061,7 +4061,7 @@ export function xaGcdJtables(ds: unknown, cur: unknown, acc: unknown): unknown {
   } else if ((head(head(ds)) === 0n)) {
     return xaGcdJtables(tail(ds), nth(1n, head(ds)), acc);
   } else if (((head(head(ds)) === 47n) && (!(cur === null)))) {
-    return xaGcdJtables(tail(ds), cur, mapPut(acc, cur, cons(nth(1n, head(ds)), (acc.has(cur) ? acc.get(cur) : null))));
+    return xaGcdJtables(tail(ds), cur, mapPut(acc, cur, cons(nth(1n, head(ds)), (acc.has(cur) ? (acc.get(cur) ?? null) : null))));
   } else {
     return xaGcdJtables(tail(ds), null, acc);
   }
@@ -4103,8 +4103,8 @@ export function xaGcdLabelIds(xs: unknown, chunks: unknown, k: unknown, ids: unk
 export function xaGcdLocalIds(ls: unknown, ids: unknown, acc: unknown): unknown {
   if ((ls === null)) {
     return acc;
-  } else if ((ids.has(head(ls)) && (!(al_truthy(xaSysMemq(ids.get(head(ls)), acc)))))) {
-    return xaGcdLocalIds(tail(ls), ids, cons(ids.get(head(ls)), acc));
+  } else if ((ids.has(head(ls)) && (!(al_truthy(xaSysMemq((ids.get(head(ls)) ?? null), acc)))))) {
+    return xaGcdLocalIds(tail(ls), ids, cons((ids.get(head(ls)) ?? null), acc));
   } else {
     return xaGcdLocalIds(tail(ls), ids, acc);
   }
@@ -4176,7 +4176,7 @@ export function xaGcdTableIds(ls: unknown, ids: unknown, acc: unknown): unknown 
   if ((ls === null)) {
     return acc;
   } else if (ids.has(head(ls))) {
-    return xaGcdTableIds(tail(ls), ids, cons(ids.get(head(ls)), acc));
+    return xaGcdTableIds(tail(ls), ids, cons((ids.get(head(ls)) ?? null), acc));
   } else {
     return sym("all");
   }
@@ -4398,13 +4398,13 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
         if ((al_truthy(al_vec_ref(st, 4n)) || (!(al_vec_ref(st, 5n) === null)))) {
           return sym("bail");
         } else {
-          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([1n, (al_vec_ref(st, 0n)).get(head(tail(ins))), i], xaGcdFlush(gen, kill, evs)), st);
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([1n, ((al_vec_ref(st, 0n)).get(head(tail(ins))) ?? null), i], xaGcdFlush(gen, kill, evs)), st);
         }
       }
       case 5n:
       case 6n:
       {
-        const id = (al_vec_ref(st, 0n)).get(nth(2n, ins));
+        const id = ((al_vec_ref(st, 0n)).get(nth(2n, ins)) ?? null);
         if ((al_truthy(al_vec_ref(st, 4n)) || (!(al_vec_ref(st, 5n) === null)))) {
           return sym("bail");
         } else if ((!(id === null))) {
@@ -4418,7 +4418,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 7n:
       case 8n:
       {
-        const id = (al_vec_ref(st, 0n)).get(head(tail(ins)));
+        const id = ((al_vec_ref(st, 0n)).get(head(tail(ins))) ?? null);
         if ((!(al_vec_ref(st, 5n) === null))) {
           return sym("bail");
         } else if ((!(id === null))) {
@@ -4447,7 +4447,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
               pairp(al_vec_ref(st, 8n)) &&
               jt.has(tl) &&
               al_truthy(xaGcdJtMatchP(al_vec_ref(st, 8n), ins)))
-              ? xaGcdTableIds(jt.get(tl), al_vec_ref(st, 0n), null)
+              ? xaGcdTableIds((jt.get(tl) ?? null), al_vec_ref(st, 0n), null)
               : sym("all")
           );
           return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([5n, tids, i], xaGcdFlush(gen, kill, evs)), st);

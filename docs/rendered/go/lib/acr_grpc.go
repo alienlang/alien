@@ -118,14 +118,38 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -145,16 +169,40 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_grpc
 
@@ -1847,7 +1895,7 @@ func gsHandlerMd(st GsConn, hdrs map[string]string) map[string]string {
 	if (alLen(gsconnPeerCert(st)) == 0) {
 		return md
 	} else {
-		return alPut(md, "grpc-peer-cert-bin", gsconnPeerCert(st))
+		return alNarrow[map[string]string](alPut(md, "grpc-peer-cert-bin", gsconnPeerCert(st)))
 	}
 }
 
@@ -1857,7 +1905,7 @@ func gsHandlerMd(st GsConn, hdrs map[string]string) map[string]string {
 // !caps: !e
 func gsDeadline(st GsConn, hdrs map[string]string, atNs int64) int64 {
 	cap_2 := grpcserveroptsMaxHandlerMs(gsconnOpts(st))
-	tmo := func() any { if alHas(hdrs, "grpc-timeout") { return grpcParseTimeout(alGet(hdrs, "grpc-timeout")) }; return -1 }()
+	tmo := func() any { if alHas(hdrs, "grpc-timeout") { return grpcParseTimeout(hdrs["grpc-timeout"]) }; return -1 }()
 	eff0 := func() any {
 		if (tmo < 0) {
 			if (cap_2 > 0) {
@@ -2226,9 +2274,9 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 // local
 func gsAdjustWins(ss map[int64]GsStream, ks []int64, delta int64, over bool) struct{ Head map[int64]GsStream; Tail bool } {
 	if (ks == nil) {
-		return alCons(ss, over)
+		return struct{ Head map[int64]GsStream; Tail bool }{Head: ss, Tail: over}
 	} else {
-		s := alGet(ss, alHead(ks))
+		s := ss[alHead(ks)]
 		nw := alWrap((gsstreamSendWin(s) + delta))
 		return gsAdjustWins(
 			alPut(ss, alHead(ks), gsstreamWithSendWin(s, nw)),
@@ -2529,7 +2577,7 @@ func gsNextDeadline(streams map[int64]GsStream, keys []int64, until int64, idleN
 	if (keys == nil) {
 		return until
 	} else {
-		s := alGet(streams, alHead(keys))
+		s := streams[alHead(keys)]
 		d := gsstreamDeadline(s)
 		u1 := func() any { if (d > 0) { return gc.imin(until, d) }; return until }()
 		u2 := func() any { if alTruthy(gsAwaitingP(s)) { return gc.imin(u1, alWrap((gsstreamRxAt(s) + idleNs))) }; return u1 }()
@@ -2543,7 +2591,7 @@ func gsBusyP(streams map[int64]GsStream, keys []int64) bool {
 	if (keys == nil) {
 		return nil
 	} else if alTruthy(func() any {
-		s := alGet(streams, alHead(keys))
+		s := streams[alHead(keys)]
 		return ((!(gsstreamWatcher(s) == nil)) && (!alTruthy(gsstreamFinished(s))))
 	}()) {
 		return true
@@ -2859,7 +2907,7 @@ func gsConnDown(conns GsConns, p AlPid[GsMsg], reason AlSym) GsConns {
 				nil,
 			)
 		}
-		return alDel(conns, p)
+		return alNarrow[GsConns](alDel(conns, p))
 	}
 }
 

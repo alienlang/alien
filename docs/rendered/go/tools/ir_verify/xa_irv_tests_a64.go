@@ -53,7 +53,31 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -1273,11 +1297,11 @@ func xavA64RunPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64
 		nm := nth(0, c)
 		alsoB := nth(1, c)
 		dump := nth(2, c)
-		ok1, m1, _a1, _f1, _i1 := xavA64VerifyFormRt(dump, rtA)
+		ok1, m1, _, _, _ := xavA64VerifyFormRt(dump, rtA)
 		if (ok1 == nil) {
 			return nil, cnt, alCat("A64 positive failed (Tier A): ", nm, " -> ", m1)
 		} else if alTruthy(alsoB) {
-			ok2, m2, _a2, _f2, _i2 := xavA64VerifyFormRt(dump, rtB)
+			ok2, m2, _, _, _ := xavA64VerifyFormRt(dump, rtB)
 			if (ok2 == nil) {
 				return nil, cnt, alCat("A64 positive failed (Tier B): ", nm, " -> ", m2)
 			} else {
@@ -1301,7 +1325,7 @@ func xavA64RunNegLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64
 		dump := nth(2, c)
 		want := nth(3, c)
 		tbls := func() any { if alTruthy(strictOnly) { return rtB }; return rtA }()
-		ok, msg, _a, _f, _i := xavA64VerifyFormRt(dump, tbls)
+		ok, msg, _, _, _ := xavA64VerifyFormRt(dump, tbls)
 		if alTruthy(ok) {
 			return nil, cnt, alCat("A64 negative unexpectedly passed: ", nm)
 		} else if (!(alTruthy(xavStrContainsP(msg, want)))) {
@@ -1375,19 +1399,19 @@ func xavA64RunRealDumps(comp string, td string, rtA []any, rtB []any, verbose an
 			return nil, 0, 0, nil, "could not extract xa-os-s-kernel-mod-src from tests/alien_s_os_selftest.aln"
 		} else {
 			_w2 := writeFile(sModFile, xavA64FormsToSrcLoop(sMod, nil))
-			ok1, m1, _a1, mf1, mi1 := xavA64VerifyLispRt(comp, hpPath, td, "st_a64_hp", nil, rtA)
+			ok1, m1, _, mf1, mi1 := xavA64VerifyLispRt(comp, hpPath, td, "st_a64_hp", nil, rtA)
 			if (ok1 == nil) {
 				return nil, 0, 0, nil, alCat("A64 real dump hello_pure -O1 failed: ", m1)
 			} else {
-				ok2, m2, _a2, mf2, mi2 := xavA64VerifyLispRt(comp, osBundle, td, "st_a64_os_o1", nil, rtB)
+				ok2, m2, _, mf2, mi2 := xavA64VerifyLispRt(comp, osBundle, td, "st_a64_os_o1", nil, rtB)
 				if (ok2 == nil) {
 					return nil, 0, 0, nil, alCat("A64 real dump os_kernel -O1 (--strict-unpriv) failed: ", m2)
 				} else {
-					ok3, m3, _a3, mf3, mi3 := xavA64VerifyLispRt(comp, osBundle, td, "st_a64_os_o2", true, rtB)
+					ok3, m3, _, mf3, mi3 := xavA64VerifyLispRt(comp, osBundle, td, "st_a64_os_o2", true, rtB)
 					if (ok3 == nil) {
 						return nil, 0, 0, nil, alCat("A64 real dump os_kernel -O2 (--strict-unpriv) failed: ", m3)
 					} else {
-						ok4, m4, _a4, mf4, mi4 := xavA64VerifySLispRt(comp, sModFile, td, "st_a64_s_os", rtB)
+						ok4, m4, _, mf4, mi4 := xavA64VerifySLispRt(comp, sModFile, td, "st_a64_s_os", rtB)
 						if (ok4 == nil) {
 							return nil, 0, 0, nil, alCat("A64 real dump alien_s_os_selftest (--strict-unpriv) failed: ", m4)
 						} else {

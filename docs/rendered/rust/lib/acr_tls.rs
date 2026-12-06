@@ -94,6 +94,8 @@ impl std::ops::Mul for AlienNum {
     }
 }
 
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -647,8 +649,8 @@ pub mod acr_tls {
     /// swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
     // local
     fn ed_comb_madd(p: Vec<Field>, entry: (Vec<Field>, i64)) -> Vec<Field> {
-        let n = head(entry);
-        let neg = tail(entry);
+        let n = entry.0;
+        let neg = entry.1;
         let ypx = nth(0, n);
         let ymx = nth(1, n);
         let t2d = nth(2, n);
@@ -2177,14 +2179,14 @@ pub mod acr_tls {
     /// Server (share . shared-secret) for (group . client-share): X25519 or X25519MLKEM768; nil on invalid share.
     // local
     fn tls_server_kex(kx: (i64, String), priv_: String, kem_rnd: String) -> Option<(String, String)> {
-        if (head(kx) == tls_group_hybrid()) {
+        if (kx.0 == tls_group_hybrid()) {
             tls_kem_server_encaps(
-                tail(kx),
+                kx.1,
                 (&kem_rnd[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 priv_
             )
         } else {
-            let shared = tls_shared_secret(priv_, tail(kx));
+            let shared = tls_shared_secret(priv_, kx.1);
             if shared.is_none() {
                 None
             } else {
@@ -2246,7 +2248,7 @@ pub mod acr_tls {
             let psk = (if psk_sel.is_none() { zero_key() } else { tlsserverticket_psk(tail(psk_sel)) });
             let resumed = (!psk_sel.is_none());
             let peer0 = (if psk_sel.is_none() { "" } else { tlsserverticket_peer_cert(tail(psk_sel)) });
-            let sh = tls_build_server_hello_psk(al_at(rnd, 1), head(kx), head(ks), sid, cipher, psk_idx);
+            let sh = tls_build_server_hello_psk(al_at(rnd, 1), kx.0, head(ks), sid, cipher, psk_idx);
             let tr = concat(concat(hrr_pfx, ch), sh);
             let hk = tls_psk_derive_hs_secrets(psk, tail(ks), sha256(tr), tls_cipher_key_len(cipher));
             if al_truthy(&(bad_binder)) {

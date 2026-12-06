@@ -571,7 +571,7 @@ function xavAmirFnLivenessPass(b, bsum, masks, lin, chg) {
   if ((b < 0n)) {
     return [lin, chg];
   } else {
-    const v = bsum.get(b);
+    const v = (bsum.get(b) ?? null);
     const cs = al_at(v, 3n);
     const u = ((cs === null) ? al_at(v, 0n) : xavAmirArgEdgesOr(cs, masks, al_at(v, 0n)));
     const nv = (u | (xavAmirSuccLiveOr(al_at(v, 2n), lin, 0n) & (53199n & (al_at(v, 1n) ^ 65535n))));
@@ -606,7 +606,7 @@ function xavAmirFnLivenessFix(nb, bsum, masks, lin, steps) {
 function xavAmirFnHasCalleesP(b, nb, bsum) {
   if ((b >= nb)) {
     return null;
-  } else if ((!(al_at(bsum.get(b), 3n) === null))) {
+  } else if ((!(al_at((bsum.get(b) ?? null), 3n) === null))) {
     return true;
   } else {
     return xavAmirFnHasCalleesP(al_wrap((b + 1n)), nb, bsum);

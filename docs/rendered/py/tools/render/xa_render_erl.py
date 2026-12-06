@@ -805,9 +805,9 @@ def xar_erl_render_type_list(tys, env, stbl, tpset, acc):
 # Resolve a user type reference in Erlang across module-qualified, module-local, and imported scopes,
 # returning `(values rendered-name is-remote)`.
 def xar_erl_resolve_type_atom(raw, env, stbl):
-    kw = xar_erl_env_kw(env)
+    kw = ({} if (env is None) else xar_erl_env_kw(env))
     low = string_downcase(raw)
-    cm = xar_erl_env_curmod(env)
+    cm = (None if (env is None) else xar_erl_env_curmod(env))
     if ((not (cm is None)) and al_truthy(xar_mod_has_type_p(cm, low, stbl))):
         return (xar_erl_flat_fn_name(raw, cm, kw, stbl), None)
     else:
@@ -856,10 +856,15 @@ def xar_erl_tvar_name(tp):
 def xar_erl_render_type(ty0, env, stbl, tpset):
     ty = xar_canon_or_nil_ty(ty0)
     eff_tp = xar_eff_tpset(tpset, stbl)
+    kw = ({} if (env is None) else xar_erl_env_kw(env))
     if al_truthy(xar_t12_sym_lit_p(ty)):
-        return xar_t12_sym_union_erl([xar_t12_sym_lit_name(ty)], xar_erl_env_kw(env), None)
+        return xar_t12_sym_union_erl([xar_t12_sym_lit_name(ty)], kw, None)
     elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
         return xar_erl_render_type(xar_t12_refine_base(ty), env, stbl, tpset)
+    elif al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, "erl", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return "term()"
     elif symbolp(ty):
         isb, nm = xar_strip_bang(string_downcase(str(ty)))
         raw_sym = (al_sub(str(ty), 1, al_len(str(ty))) if al_truthy(isb) else str(ty))
@@ -962,7 +967,7 @@ def xar_erl_render_type(ty0, env, stbl, tpset):
         elif al_equal(hn, "or"):
             sn = xar_t12_sym_union_names(xar_flatten_or_args(args))
             if (not (sn is None)):
-                return xar_t12_sym_union_erl(sn, xar_erl_env_kw(env), None)
+                return xar_t12_sym_union_erl(sn, kw, None)
             else:
                 ts = xar_dedup_strs(xar_erl_render_type_list(xar_flatten_or_args(args), env, stbl, eff_tp, None))
                 if (ts is None):
@@ -1002,7 +1007,11 @@ def xar_erl_collect_funs_loop(forms, curmod, mod_ctx, kw, stbl, funs, vars, exps
                 traw, _ty = xar_impl_hdr(f)
                 tkey = xar_resolve_trait_key_ctx(traw, mod_ctx, stbl)
                 tmod = xar_key_mod(tkey)
-                mems, fwds = xar_impl_expansion_parts_in(f, tkey, curmod, stbl)
+                mems, fwds = (
+    xar_t15_erl_collect_impl_funs(f, tkey, curmod, kw, stbl)
+    if al_truthy(xar_t15_impl_p(f, None, stbl))
+    else xar_impl_expansion_parts_in(f, tkey, curmod, stbl)
+)
                 f1, v1, e1 = xar_erl_collect_funs_loop(mems, curmod, mod_ctx, kw, stbl, funs, vars, None, exp_seen)
                 exps1 = xar_rev_append(e1, exps)
                 seen1 = xar_erl_add_seen_list(e1, exp_seen)
@@ -1022,8 +1031,10 @@ def xar_erl_collect_funs_loop(forms, curmod, mod_ctx, kw, stbl, funs, vars, exps
                 low = string_downcase(raw)
                 is_mac = al_equal(hn, "defmacro")
                 plist = head(tail(tail(f)))
-                arity = xar_erl_count_params_loop(plist, is_mac, 0)
-                fix_k = xar_fn_fixed_arity(plist, is_mac, 0)
+                dar = (0 if al_truthy(is_mac) else xar_t15_erl_where_arity(head(tail(f))))
+                arity = al_wrap((dar + xar_erl_count_params_loop(plist, is_mac, 0)))
+                fix_k0 = xar_fn_fixed_arity(plist, is_mac, 0)
+                fix_k = (al_wrap((dar + fix_k0)) if (fix_k0 >= 0) else fix_k0)
                 ename = xar_erl_flat_fn_name(raw, curmod, kw, stbl)
                 key = (low if (curmod is None) else (curmod + "/" + low))
                 ea_key = (ename + "/" + str(arity))
@@ -2734,8 +2745,8 @@ def xar_erl_render_collection_call(hn: str, args, n: int, env, stbl, lvl: int, k
                     (("\"\"", u1) if (avals is None) else ((head(avals), u1) if (tail(avals) is None) else (("(" + string_join(avals, " ++ ") + ")"), u1)))
             )(*(xar_erl_expr_list(args, env, stbl, None)))
         ),
-        "al_str"(1, "str"),
-        "al_int"(1, "int"),
+        "al_str"(1, "str", "number-to-string", "symbol-to-string"),
+        "al_int"(1, "int", "string-to-number"),
         (al_equal(hn, "f64") and al_bool(al_num_eq(n, 1)))(
             (
                 lambda a0_ast:
@@ -2840,6 +2851,8 @@ def xar_erl_call_expr(expr, env, stbl, in_seq, lvl):
         hn,
         n,
         xar_erl_m_call(args, env, stbl),
+        (al_equal(hn, "__xar_t15_call"))(xar_t15_erl_render_call(args, env, stbl, lvl)),
+        (al_equal(hn, "__xar_t15_generic"))(xar_t15_erl_render_generic(args, env, stbl, lvl)),
         (al_bool((not al_truthy(xar_special_head_p(hn)))) and al_bool((not (lhit is None))))(
             (
                 lambda avals0, u1:

@@ -121,18 +121,52 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -152,8 +186,30 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_tls_msg
 
@@ -799,12 +855,7 @@ func tlsChPskValid(ch string, ext map[int64]string) bool {
 					return alAnd(
 						(alAt(modes, 0) == alWrap((n - 1))),
 						func() any {
-							return alAnd(
-								tlsPskCheckLastExt(ch),
-								func() any {
-									return (!(tlsPskParseChExt(ch, alGet(ext, 41)) == nil))
-								},
-							)
+							return alAnd(tlsPskCheckLastExt(ch), func() any { return (!(tlsPskParseChExt(ch, ext[41]) == nil)) })
 						},
 					)
 				},
@@ -826,7 +877,7 @@ func tlsChPskInfo(ch string) struct{ Head bool; Tail string } {
 	extOff := alWrap((alWrap((compOff + 1)) + alAt(ch, compOff)))
 	ext := tlsExtAt(ch, extOff)
 	if ((ext == nil) || (!(alHas(ext, 41)))) {
-		return alCons(nil, "")
+		return struct{ Head bool; Tail string }{Head: nil, Tail: ""}
 	} else {
 		modes := alMapGetOr(ext, 45, "")
 		mn := alLen(modes)
@@ -841,7 +892,7 @@ func tlsChPskInfo(ch string) struct{ Head bool; Tail string } {
 				)
 			},
 		)
-		return alCons(dheOk, alGet(ext, 41))
+		return struct{ Head bool; Tail string }{Head: dheOk, Tail: alGet(ext, 41)}
 	}
 }
 
@@ -1290,17 +1341,17 @@ func tlsEeAlpn(ext map[int64]string, offered []string) *string {
 	groups := alHas(ext, 10)
 	alpn := alHas(ext, 16)
 	if ((alLen(ext) == alWrap((alWrap((func() any { if alTruthy(sni) { return 1 }; return 0 }() + func() any { if alTruthy(groups) { return 1 }; return 0 }())) + func() any { if alTruthy(alpn) { return 1 }; return 0 }()))) &&
-		((!alTruthy(sni)) || alEqual(alGet(ext, 0), "")) &&
+		((!alTruthy(sni)) || alEqual(ext[0], "")) &&
 		((!alTruthy(groups)) ||
 			alTruthy(func() any {
-				ids := alGet(ext, 10)
+				ids := ext[10]
 				n := alLen(ids)
 				return ((n >= 4) && ((n & 1) == 0) && (u16BeAt(ids, 0) == alWrap((n - 2))))
 			}()))) {
 		if (!alTruthy(alpn)) {
 			return ""
 		} else {
-			names := tlsAlpnParse(alGet(ext, 16))
+			names := tlsAlpnParse(ext[16])
 			if ((!(names == nil)) && (alTail(names) == nil) && alTruthy(strMember(alHead(names), offered))) {
 				return alHead(names)
 			} else {
@@ -1320,7 +1371,7 @@ func tlsParseCertRequest(msg string) *string {
 	} else {
 		ext := tlsExtAt(msg, 5)
 		if ((!(ext == nil)) && alHas(ext, 13) && alTruthy(tlsSigalgsOk(alGet(ext, 13)))) {
-			return alGet(ext, 13)
+			return alNarrow[*string](alGet(ext, 13))
 		} else {
 			panic("non-exhaustive")
 		}
@@ -1644,9 +1695,9 @@ func httpRespWire(code int64, ct string, body string) string {
 // that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
 // request data can never split the response or inject headers.
 func buildHttpResp[V any](resp map[AlSym]V) string {
-	status := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
-	body := func() any { if alHas(resp, alSym(":body")) { return alGet(resp, alSym(":body")) }; return "" }()
-	ct := func() any { if alHas(resp, alSym(":content-type")) { return alGet(resp, alSym(":content-type")) }; return "text/plain" }()
+	status := func() any { if alHas(resp, alSym(":status")) { return resp[alSym(":status")] }; return 200 }()
+	body := func() any { if alHas(resp, alSym(":body")) { return resp[alSym(":body")] }; return "" }()
+	ct := func() any { if alHas(resp, alSym(":content-type")) { return resp[alSym(":content-type")] }; return "text/plain" }()
 	code := func() any {
 		if (numberp(status) && (status >= 100) && (status <= 999)) {
 			return alInt(status)

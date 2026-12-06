@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/15, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_opt_rec_let/10, xao_opt_rec_letstar/9, xao_opt_rec_lambda/9, xao_opt_rec_app/11, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_trait_super_kw_p/1, xao_decl_result_taint_kind/1, xao_decl_result_taint_kind_al/2, xao_collect_taint_decls_al/3, xao_collect_taint_decls/2, xao_collect_module_taints_al/4, xao_collect_module_taints/3, xao_taints_merge/3, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4]).
+-export([xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/15, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_opt_rec_let/10, xao_opt_rec_letstar/9, xao_opt_rec_lambda/9, xao_opt_rec_app/11, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_trait_super_kw_p/1, xao_decl_result_taint_kind/1, xao_decl_result_taint_kind_al/2, xao_collect_taint_decls_al/3, xao_collect_taint_decls/2, xao_collect_module_taints_al/4, xao_collect_module_taints/3, xao_taints_merge/3, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex_tl/9, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4]).
 
 %% Drop laws referencing any lexically shadowed symbol before proof verification.
 xao_filter_unshadowed_laws_loop(Laws, Shadow, Acc) ->
@@ -2287,55 +2287,63 @@ xao_collect_top_shadow(Forms, Acc) ->
                     Hd = al_car(F),
                     case (al_truthy(xao_defun_head_p(Hd)) andalso al_truthy(xao_fn_hdr_valid_p(al_car(al_cdr(F))))) of
                         true -> xao_collect_top_shadow(al_cdr(Forms), xao_put_sym_both(Acc, xao_fn_hdr_name(al_car(al_cdr(F)))));
-                        false -> case ((Hd =:= defvar) andalso is_atom(al_car(al_cdr(F)))) of
-                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_put_sym_both(Acc, al_car(al_cdr(F))));
-                            false -> case ((Hd =:= defstruct) orelse (Hd =:= struct)) of
-                                true -> SnSym = xao_type_hdr_name(al_car(al_cdr(F))),
-                                case (SnSym =:= nil orelse SnSym =:= []) of
-                                    true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
-                                    false ->
-                                        Sn = al_str(SnSym),
-                                        Tpset = xao_tparams_set(xao_type_hdr_tparams(al_car(al_cdr(F))), #{}),
-                                        Fields = xao_extract_struct_fields_with(al_cdr(al_cdr(F)), Tpset),
-                                        Extra = xao_struct_ambiguous_extra(al_cdr(al_cdr(F)), Tpset),
-                                        M1 = xao_put_sym_type(Acc, SnSym),
-                                        M2 = xao_put_sym_both(M1, al_sym(("make-" ++ Sn))),
-                                        M3 = xao_put_sym_both(M2, al_sym((Sn ++ "-p"))),
-                                        M4 = case (Extra =:= nil orelse Extra =:= []) of
-                                            true -> xao_shadow_struct_fields(Sn, Fields, M3);
-                                            false -> xao_shadow_struct_fields_uncertain(Sn, Extra, xao_shadow_struct_fields(Sn, [al_car(Fields)], M3))
-                                        end,
-                                        xao_collect_top_shadow(al_cdr(Forms), M4)
-                                end;
-                                false -> case (Hd =:= data) of
-                                    true -> TnSym = xao_type_hdr_name(al_car(al_cdr(F))),
-                                    case (TnSym =:= nil orelse TnSym =:= []) of
-                                        true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
-                                        false ->
-                                            Tn = al_str(TnSym),
-                                            M1_1 = xao_put_sym_type(Acc, TnSym),
-                                            M2_1 = xao_put_sym_both(M1_1, al_sym((Tn ++ "-p"))),
-                                            M3_1 = case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
-                                                true -> xao_shadow_data_variants(al_cdr(al_cdr(F)), M2_1);
-                                                false -> M2_1
-                                            end,
-                                            xao_collect_top_shadow(al_cdr(Forms), M3_1)
-                                    end;
-                                    false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
-                                        true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                        Sub = xao_collect_top_shadow(al_cdr(al_cdr(F)), #{}),
-                                        Acc1 = xao_shadow_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
-                                        xao_collect_top_shadow(al_cdr(Forms), Acc1);
-                                        false -> case al_truthy(xao_opt_trait_form_p(F)) of
-                                            true -> xao_collect_top_shadow(
-                                                al_cdr(Forms),
-                                                xao_shadow_trait_members(al_cdr(al_cdr(F)), xao_put_sym_type(Acc, al_car(al_car(al_cdr(F)))))
-                                            );
-                                            false -> case al_truthy(xao_opt_impl_form_p(F)) of
-                                                true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(F)), Acc));
-                                                false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
-                                                    true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(al_cdr(F))), Acc));
-                                                    false -> xao_collect_top_shadow(al_cdr(Forms), Acc)
+                        false -> case (al_truthy(xao_defun_head_p(Hd)) andalso
+                            al_pairp(al_car(al_cdr(F))) andalso
+                            al_truthy(xao_non_nil_sym_p(al_car(al_car(al_cdr(F)))))) of
+                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_put_sym_both(Acc, al_car(al_car(al_cdr(F)))));
+                            false -> case (al_truthy(xao_defun_head_p(Hd)) andalso al_truthy(xao_non_nil_sym_p(al_car(al_cdr(F))))) of
+                                true -> xao_collect_top_shadow(al_cdr(Forms), xao_put_sym_both(Acc, al_car(al_cdr(F))));
+                                false -> case ((Hd =:= defvar) andalso is_atom(al_car(al_cdr(F)))) of
+                                    true -> xao_collect_top_shadow(al_cdr(Forms), xao_put_sym_both(Acc, al_car(al_cdr(F))));
+                                    false -> case ((Hd =:= defstruct) orelse (Hd =:= struct)) of
+                                        true -> SnSym = xao_type_hdr_name(al_car(al_cdr(F))),
+                                        case (SnSym =:= nil orelse SnSym =:= []) of
+                                            true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
+                                            false ->
+                                                Sn = al_str(SnSym),
+                                                Tpset = xao_tparams_set(xao_type_hdr_tparams(al_car(al_cdr(F))), #{}),
+                                                Fields = xao_extract_struct_fields_with(al_cdr(al_cdr(F)), Tpset),
+                                                Extra = xao_struct_ambiguous_extra(al_cdr(al_cdr(F)), Tpset),
+                                                M1 = xao_put_sym_type(Acc, SnSym),
+                                                M2 = xao_put_sym_both(M1, al_sym(("make-" ++ Sn))),
+                                                M3 = xao_put_sym_both(M2, al_sym((Sn ++ "-p"))),
+                                                M4 = case (Extra =:= nil orelse Extra =:= []) of
+                                                    true -> xao_shadow_struct_fields(Sn, Fields, M3);
+                                                    false -> xao_shadow_struct_fields_uncertain(Sn, Extra, xao_shadow_struct_fields(Sn, [al_car(Fields)], M3))
+                                                end,
+                                                xao_collect_top_shadow(al_cdr(Forms), M4)
+                                        end;
+                                        false -> case (Hd =:= data) of
+                                            true -> TnSym = xao_type_hdr_name(al_car(al_cdr(F))),
+                                            case (TnSym =:= nil orelse TnSym =:= []) of
+                                                true -> xao_collect_top_shadow(al_cdr(Forms), Acc);
+                                                false ->
+                                                    Tn = al_str(TnSym),
+                                                    M1_1 = xao_put_sym_type(Acc, TnSym),
+                                                    M2_1 = xao_put_sym_both(M1_1, al_sym((Tn ++ "-p"))),
+                                                    M3_1 = case al_truthy(xao_proper_list_p(al_cdr(al_cdr(F)))) of
+                                                        true -> xao_shadow_data_variants(al_cdr(al_cdr(F)), M2_1);
+                                                        false -> M2_1
+                                                    end,
+                                                    xao_collect_top_shadow(al_cdr(Forms), M3_1)
+                                            end;
+                                            false -> case ((Hd =:= module) andalso is_atom(al_car(al_cdr(F)))) of
+                                                true -> Mpfx = string:lowercase(al_str(al_car(al_cdr(F)))),
+                                                Sub = xao_collect_top_shadow(al_cdr(al_cdr(F)), #{}),
+                                                Acc1 = xao_shadow_prefix_all(maps:keys(Sub), Sub, Mpfx, Acc),
+                                                xao_collect_top_shadow(al_cdr(Forms), Acc1);
+                                                false -> case al_truthy(xao_opt_trait_form_p(F)) of
+                                                    true -> xao_collect_top_shadow(
+                                                        al_cdr(Forms),
+                                                        xao_shadow_trait_members(al_cdr(al_cdr(F)), xao_put_sym_type(Acc, al_car(al_car(al_cdr(F)))))
+                                                    );
+                                                    false -> case al_truthy(xao_opt_impl_form_p(F)) of
+                                                        true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(F)), Acc));
+                                                        false -> case al_truthy(xao_opt_param_impl_form_p(F)) of
+                                                            true -> xao_collect_top_shadow(al_cdr(Forms), xao_collect_top_shadow(al_cdr(al_cdr(al_cdr(F))), Acc));
+                                                            false -> xao_collect_top_shadow(al_cdr(Forms), Acc)
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -3002,12 +3010,25 @@ xao_opt_one_defun_form_a(F, Laws, MaxIters, NodeCap, ImpureFns, TopShadow, Requi
                         true -> xao_intvars_del_mut_syms(SetqVars, Piv0);
                         false -> Piv0
                     end,
-                    {values, Obody0, Ok, Chg0, BodyCerts0} = begin
-                        RootK = xao_def_root_class(Fhdr, Prefix, Body),
+                    Lg = case ((not al_truthy(HasSetq)) andalso al_truthy(xao_t15_litget_on_p(RequireLeanCert, Bmap))) of
+                        true -> xao_t15_litget_body(Body, Psh, Piv, ImpureFns);
+                        false -> al_cons(Body, 0)
+                    end,
+                    LgChg = case (al_cdr(Lg) > 0) of
+                        true ->
+                            xao_litget_verify_list(Body, al_car(Lg), Psh, Piv, ImpureFns);
+                        false -> nil
+                    end,
+                    Body1 = case al_truthy(LgChg) of
+                        true -> al_car(Lg);
+                        false -> Body
+                    end,
+                    {values, Obody00, Ok, Chg00, BodyCerts0} = begin
+                        RootK = xao_def_root_class(Fhdr, Prefix, Body1),
                         case (RootK =:= nil orelse RootK =:= []) of
                             true ->
                                 xao_opt_expr_list(
-                                    Body,
+                                    Body1,
                                     Laws,
                                     MaxIters,
                                     NodeCap,
@@ -3021,8 +3042,13 @@ xao_opt_one_defun_form_a(F, Laws, MaxIters, NodeCap, ImpureFns, TopShadow, Requi
                                     true,
                                     nil
                                 );
-                            false -> xao_opt_root_body(al_car(Body), Laws, MaxIters, NodeCap, ImpureFns, Psh, Piv, HasSetq, Tctx, RootK)
+                            false -> xao_opt_root_body(al_car(Body1), Laws, MaxIters, NodeCap, ImpureFns, Psh, Piv, HasSetq, Tctx, RootK)
                         end
+                    end,
+                    Chg0 = case Chg00 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> LgChg end,
+                    Obody0 = case al_truthy(Chg00) of
+                        true -> Obody00;
+                        false -> Body1
                     end,
                     Obody = case al_truthy(Chg0) of
                         true -> xao_def_body_keep_header(Prefix, Body, Obody0);
@@ -3768,9 +3794,26 @@ xao_opt_program_loop(Forms, Laws, MaxIters, NodeCap, ImpureFns, TopShadow, Requi
     end.
 
 %% Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+%% Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+%% `require-lean-cert` either way).
 % local
 % -spec xao_optimize_program_cert_with_shadow_ex_t(list(any()), any(), integer(), integer(), boolean(), xao_shadow_set(), xao_mod_exports(), any()) -> any().
 xao_optimize_program_cert_with_shadow_ex_t(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, TopShadow, ModExps, ModTdecls) ->
+    xao_optimize_program_cert_with_shadow_ex_tl(
+        Forms,
+        Laws,
+        MaxIters,
+        NodeCap,
+        RequireLeanCert,
+        TopShadow,
+        ModExps,
+        ModTdecls,
+        (not al_truthy(RequireLeanCert))
+    ).
+
+%% Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch.
+% -spec xao_optimize_program_cert_with_shadow_ex_tl(list(any()), any(), integer(), integer(), boolean(), xao_shadow_set(), xao_mod_exports(), any(), boolean()) -> any().
+xao_optimize_program_cert_with_shadow_ex_tl(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, TopShadow, ModExps, ModTdecls, Litget) ->
     OrigNodes = xao_prog_ast_size(Forms),
     Ar = xao_collect_and_validate_aliases_with(
         Forms,
@@ -3786,7 +3829,11 @@ xao_optimize_program_cert_with_shadow_ex_t(Forms, Laws, MaxIters, NodeCap, Requi
             Aliases = xao_pack_tdecls(al_at(Ar, 1), al_at(Ar, 2), xao_collect_taint_decls_al(Forms, #{}, al_at(Ar, 1))),
             ImpureFns = xao_find_impure_defuns_with(Forms, Aliases),
             LawIdx = xao_ensure_law_index(Laws),
-            Bmap = xao_builtin_law_names_map(),
+            Bmap0 = xao_builtin_law_names_map(),
+            Bmap = case (al_truthy(Litget) andalso (not al_truthy(RequireLeanCert))) of
+                true -> al_put(Bmap0, xao_t15_litget_flag(), true);
+                false -> Bmap0
+            end,
             {values, Oforms, Cnts, Crecs} = xao_opt_program_loop_ex_a(
                 Forms,
                 LawIdx,

@@ -114,13 +114,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,7 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -185,7 +209,7 @@ func xarCompactBindSym(sym any, bound any) any {
 // Extract the variable symbol from a possibly typed `let` binder and add it to the lexical shadow
 // set.
 func xarCompactBindLhs(lhs any, bound any) any {
-	sym, _ht, _ty := xarSplitLetLhs(lhs)
+	sym, _, _ := xarSplitLetLhs(lhs)
 	return xarCompactBindSym(sym, bound)
 }
 
@@ -195,7 +219,7 @@ func xarCompactBindParams(ps any, bound any) any {
 	if (ps == nil) {
 		return bound
 	} else if pairp(ps) {
-		sym, _ht, _ty := xarSplitTypedItem(alHead(ps))
+		sym, _, _ := xarSplitTypedItem(alHead(ps))
 		return xarCompactBindParams(alTail(ps), xarCompactBindSym(sym, bound))
 	} else if symbolp(ps) {
 		return xarCompactBindSym(ps, bound)
@@ -210,7 +234,7 @@ func xarCompactParamsListCtx(ps any, bound any, stbl any, modCtx any, acc any) a
 	if (ps == nil) {
 		return reverse(acc)
 	} else if pairp(ps) {
-		sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
+		sym, _, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 		if alTruthy(hasPred) {
 			return xarCompactParamsListCtx(
 				alTail(ps),
@@ -424,7 +448,7 @@ func xarCompactRecvClausesCtx(clauses any, bound any, stbl any, modCtx any, acc 
 // Compact a function/lambda's optional return refinement predicate (with `result` bound and local
 // type parameters), capability/effect header, and body forms.
 func xarCompactRetRestTpEv(rest any, bound any, stbl any, tpset any, evset any, modCtx any) any {
-	hasRet, rawRet, hasCap, capSpec, reqs, ens, decs, body := xarSplitDefunPartsEv(rest, evset)
+	hasRet, rawRet, hasCap, capSpec, reqs, ens, decs, _ := xarSplitDefunPartsEv(rest, evset)
 	afterRetList := func() any {
 		if alTruthy(hasRet) {
 			r2 := alTail(alTail(rest))
@@ -566,7 +590,7 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 				alEqual(hn, "def-")) &&
 			(flen >= 3) &&
 			alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-			_fsym, _fraw, tps0 := xarSplitFnHdr(alHead(alTail(f)))
+			_, _, tps0 := xarSplitFnHdr(alHead(alTail(f)))
 			tps, evs := xarPartitionTparams(tps0)
 			nhd := func() any { if alTruthy(xarStrEq2(hn, "defun", "def")) { return alSym("def") }; return alSym("def-") }()
 			fname := alHead(alTail(f))
@@ -579,6 +603,8 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 			rest2 := xarCompactRetRestTpEv(rest, bound, stbl, tpset, evset, modCtx)
 			return alCons(nhd, alCons(fname, alCons(params2, rest2)))
 		} else if alTruthy(xarTraitFormP(f)) {
+			return f
+		} else if alTruthy(xarT15AssocP(f)) {
 			return f
 		} else if (alTruthy(xarImplFormP(f)) && alTruthy(xarImplParamP(f))) {
 			return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(alHead(alTail(alTail(f))), xarMapList(
@@ -863,8 +889,8 @@ func xarFmtCompactDefun(hn any, node any, col any) any {
 	isLam := alEqual(hn, "lambda")
 	evset := func() any {
 		if ((!alTruthy(isLam)) && alTruthy(xarFnHdrP(alHead(alTail(node))))) {
-			_fs, _fr, tps0 := xarSplitFnHdr(alHead(alTail(node)))
-			_vt, evs := xarPartitionTparams(tps0)
+			_, _, tps0 := xarSplitFnHdr(alHead(alTail(node)))
+			_, evs := xarPartitionTparams(tps0)
 			if (evs == nil) {
 				return nil
 			} else {
@@ -1037,6 +1063,10 @@ func xarFmtCompactNode(node any, col any) any {
 				} else if ((alEqual(hn, "trait") && alTruthy(xarTraitFormP(node))) ||
 					(alEqual(hn, "impl") && alTruthy(xarImplFormP(node)))) {
 					return xarFmtCompactTraitImpl(node, col)
+				} else if alTruthy(xarT15RecordP(node)) {
+					bcol := alWrap((col + 2))
+					sep := alCat("\n", xarSpacesLoop(bcol, nil))
+					return alCat("(", hn, xarT15CompactRecordItems(alTail(node), bcol, sep, nil), ")")
 				} else if (alTruthy(xarStrEq2(hn, "fn", "function")) &&
 					(((len_2 == 3) && (alHead(alTail(node)) == nil)) ||
 						((len_2 == 4) &&
@@ -1259,12 +1289,12 @@ func xarCsCollectTopfnsLoop(forms any, acc any) any {
 					alEq(alHead(f), alSym("def-"))) &&
 				pairp(alTail(f)) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 				return xarCsCollectTopfnsLoop(rem, alPut(acc, stringDowncase(fraw), true))
 			} else if (alEq(alHead(f), alSym("defmacro")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
 				return xarCsCollectTopfnsLoop(rem, alPut(acc, stringDowncase(alStr(alHead(alTail(f)))), true))
 			} else if ((alEq(alHead(f), alSym("struct")) || alEq(alHead(f), alSym("defstruct"))) && pairp(alTail(f))) {
-				_ssym, sraw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, sraw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				if (alLen(sraw) == 0) {
 					return xarCsCollectTopfnsLoop(rem, acc)
 				} else {
@@ -1275,7 +1305,7 @@ func xarCsCollectTopfnsLoop(forms any, acc any) any {
 					return xarCsCollectTopfnsLoop(rem, a2)
 				}
 			} else if (alEq(alHead(f), alSym("data")) && pairp(alTail(f))) {
-				_dsym, draw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, draw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				if (alLen(draw) == 0) {
 					return xarCsCollectTopfnsLoop(rem, acc)
 				} else {
@@ -1286,7 +1316,7 @@ func xarCsCollectTopfnsLoop(forms any, acc any) any {
 					return xarCsCollectTopfnsLoop(rem, __th_3)
 				}
 			} else if (alEq(alHead(f), alSym("import")) && pairp(alTail(f))) {
-				hasAl, _alias, hasOn, onlys := xarParseImportOpts(alTail(alTail(f)), nil, nil, nil, nil)
+				hasAl, _, hasOn, onlys := xarParseImportOpts(alTail(alTail(f)), nil, nil, nil, nil)
 				a1 := func() any { if ((!alTruthy(hasAl)) && alTruthy(hasOn) && pairp(onlys)) { return xarCsAddSymList(onlys, acc) }; return acc }()
 				return xarCsCollectTopfnsLoop(rem, a1)
 			} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
@@ -1709,7 +1739,7 @@ func xarCsHandleAtom(src any, i any, end any, n any, topfns any, stk any, pendin
 			} else if (alEq(fk, alSym("expr")) && (fidx == 0)) {
 				hn := xarCsDecodeSym(src, i, end)
 				isBar := xarCsBarTokP(src, i, end)
-				if alTruthy(xarPjtrMStrIn(hn, "quote", "export", "import")) {
+				if alTruthy(xarPjtrMStrIn(hn, "quote", "export", "import", ":type")) {
 					return alCons([]any{fk, 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
 				} else if alEqual(hn, "quasiquote") {
 					return alCons([]any{alSym("qq"), 1, 0, fbound, fextra, nil, 1}, rem), spanStart, out

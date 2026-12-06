@@ -320,7 +320,11 @@ pub fn xae_xat_audit_top_def(f: Val, smap: Val) -> Val {
         let decs = al_at(cinfo, 2);
         let body = al_at(cinfo, 3);
         let sh0 = xae_xat_shadow_params(params, HashMap::new(), tpset, smap);
-        xae_tcall_chk_body(body, params, tpset, al_at(hinfo, 5), smap);
+        if (al_vec_get_or(hinfo, 6, None)).is_none() {
+            xae_tcall_chk_body(body, params, tpset, al_at(hinfo, 5), smap);
+        } else {
+            true;
+        }
         xae_xat_audit_def_parts(body, reqs, ens, decs, sh0, rty, smap, true);
         if (!smap.get(sym("__xat_any_gen")).is_none()) {
             xae_xat_roots(xae_xat_heads_all(body), HashMap::new(), smap, None)
@@ -781,7 +785,9 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         let smap = xae_genv_structs(genv);
         let _trm = xae_chk_not_trait_method(fname, smap);
         let cns = al_at(hinfo, 5);
+        let wcons = al_vec_get_or(hinfo, 6, None);
         let _cns = xae_validate_constraints(cns, fname.to_string(), smap);
+        let _wcns = xae_t15_validate_where_cons(wcons, fname.to_string(), al_at(hinfo, 2), smap);
         let tpset = if pairp(head(args)) {
             al_at(hinfo, 2)
         } else {
@@ -818,7 +824,21 @@ fn xae_eval_def_form(args: Val, lenv: Val, genv: Val) -> Val {
         let _qchk = xae_validate_exprs_types(reqs, smap, tpset, effset);
         let _echk = xae_validate_exprs_types(ens, smap, tpset, effset);
         let _dchk = xae_validate_exprs_types(decs, smap, tpset, effset);
-        let _tcall = xae_tcall_chk_body(body, head(tail(args)), tpset, cns, smap);
+        let _tcall = if wcons.is_none() {
+            xae_tcall_chk_body(body, head(tail(args)), tpset, cns, smap)
+        } else {
+            xae_t15_chk_def_hdr_and_body(
+                fname.to_string(),
+                al_at(hinfo, 1),
+                cns,
+                wcons,
+                head(tail(args)),
+                has_ret,
+                head(rpair),
+                body,
+                smap
+            )
+        };
         let cbody = xae_tcon_wrap_body(body, xae_tcon_spec(cns, head(tail(args)), None));
         let clenv = if ((!(tpset.len() == 0)) || (!(effset.len() == 0))) {
             cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)

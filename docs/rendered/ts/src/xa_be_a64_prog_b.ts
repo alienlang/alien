@@ -692,14 +692,14 @@ export function xaBeA64ShakeWorklist(wl: unknown, visited: unknown, aliasM: unkn
   } else {
     const sym_2 = head(wl);
     const rest = tail(wl);
-    const cname = (stringp(sym_2) ? aliasM.get(sym_2) : null);
+    const cname = (stringp(sym_2) ? (aliasM.get(sym_2) ?? null) : null);
     if ((cname === null)) {
       return xaBeA64ShakeWorklist(rest, visited, aliasM, fnM);
     } else if (visited.has(cname)) {
       return xaBeA64ShakeWorklist(rest, visited, aliasM, fnM);
     } else {
       const visited1 = mapPut(visited, cname, true);
-      const fn = fnM.get(cname);
+      const fn = (fnM.get(cname) ?? null);
       const blks = ((fn === null) ? null : xaAirFnBlocks(fn));
       const refs = ((blks === null) ? null : xaBeA64ShakeScanBlks(blks, 0n, xaAirVNblks(blks), null));
       return xaBeA64ShakeWorklist(xaRevPrepend(refs, rest), visited1, aliasM, fnM);
@@ -759,7 +759,7 @@ export function xaBeA64CollectBcloFlbls(refs: unknown, bcloTbl: unknown, acc: un
   if ((refs === null)) {
     return acc;
   } else {
-    const ent = bcloTbl.get(head(refs));
+    const ent = (bcloTbl.get(head(refs)) ?? null);
     if ((ent === null)) {
       return xaBeA64CollectBcloFlbls(tail(refs), bcloTbl, acc);
     } else {
@@ -1104,6 +1104,7 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));
     } else {
+      const fnLblMapp = xaAirAddScanDefLbls(sr, fnLblMap0);
       const fnSigs = nth(0n, tail(sr));
       const dSp = xaAirSplitTopDefs(nth(1n, tail(sr)), topFn, null, null);
       const defs = head(dSp);
@@ -1115,7 +1116,7 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
       const cmodw = xaBeA64CmodChunkInit(cmodp, 0n);
       const id0 = xaCmodXcmid(cmodp);
-      const svM = xaBeA64ComputeAstSvLbls(defs, fnSigs, fnLblMap0);
+      const svM = xaBeA64ComputeAstSvLbls(defs, fnSigs, fnLblMapp);
       const tasks = xaBeA64SplitFusedChunksLoop(
         defs,
         0n,
@@ -1125,7 +1126,7 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
         id0,
         cmodw,
         fnSigs,
-        fnLblMap0,
+        fnLblMapp,
         topFn,
         prof,
         svM,
@@ -1143,7 +1144,7 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
               topDefs,
               cmodw,
               fnSigs,
-              fnLblMap0,
+              fnLblMapp,
               topFn,
               prof,
               svM
@@ -1181,7 +1182,7 @@ export function xaBeA64BuildElfFromCmod(cmod0: unknown, prof: unknown): unknown 
       const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
       const extraRoots = xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c));
       const rtPr = xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0);
-      return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMap0);
+      return xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMapp);
     }
   } else {
     const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
@@ -1260,7 +1261,7 @@ export function xaBeA64JitExtTbl(symalist: unknown, tbl: unknown): unknown {
 
 /** Look up an external host runtime symbol address in `ext-tbl`, erroring if unresolved. */
 export function xaBeA64JitLookupExt(sym_2: unknown, extTbl: unknown): unknown {
-  const hit = extTbl.get(sym_2);
+  const hit = (extTbl.get(sym_2) ?? null);
   if ((hit === null)) {
     throw new Error(("Unknown AArch64 JIT symbol: " + al_str(sym_2)));
   } else {
@@ -1289,7 +1290,7 @@ export function xaBeA64JitEmitMov64Onto(rd: unknown, addr: unknown, acc: unknown
 
 /** Deduplicate and append a `movz/movk x16, #addr; br x16` trampoline veneer for out-of-range JIT calls/branches. */
 export function xaBeA64JitAddVeneer(sym_2: unknown, extTbl: unknown, nextId: unknown, venMap: unknown, venRev: unknown): unknown {
-  const hit = venMap.get(sym_2);
+  const hit = (venMap.get(sym_2) ?? null);
   if ((!(hit === null))) {
     return [hit, nextId, venMap, venRev];
   } else {
@@ -2642,7 +2643,7 @@ export function xaBeA64LeafMirOkP(code: unknown, labels: unknown, wl: unknown, s
   } else {
     const pc = head(head(wl));
     const incoming = tail(head(wl));
-    const old = seen.get(pc);
+    const old = (seen.get(pc) ?? null);
     const defs = ((old === null) ? incoming : (old & incoming));
     if (((pc === null) || (pc >= al_len(code)))) {
       return sym("fail");
@@ -2653,7 +2654,7 @@ export function xaBeA64LeafMirOkP(code: unknown, labels: unknown, wl: unknown, s
       const op = head(ins);
       const dst = xaBeA64LeafBranchPos(op);
       const next = xaBeA64LeafMins(ins, defs);
-      const target = (al_truthy(dst) ? labels.get(nth(dst, ins)) : null);
+      const target = (al_truthy(dst) ? (labels.get(nth(dst, ins)) ?? null) : null);
       const seen1 = mapPut(seen, pc, defs);
       if ((al_eq(next, sym("fail")) || (al_truthy(dst) && (target === null)))) {
         return sym("fail");
@@ -2693,7 +2694,7 @@ export function xaBeA64LeafEmit(code: unknown, i: unknown, labels: unknown, seen
     const ins = al_at(code, i);
     const op = head(ins);
     const pos = xaBeA64LeafBranchPos(op);
-    const l = (al_truthy(pos) ? xaBeA64LeafLabel(pfx, labels.get(nth(pos, ins))) : null);
+    const l = (al_truthy(pos) ? xaBeA64LeafLabel(pfx, (labels.get(nth(pos, ins)) ?? null)) : null);
     const a = ((!seen.has(i)) ? acc : (al_eq(op, sym("lbl")) ? cons([sym("lbl"), xaBeA64LeafLabel(pfx, i)], acc) : (al_eq(op, sym("b")) ? cons([sym("b"), l], acc) : (al_truthy(xaBeA64InListP(
       op,
       [sym("bcond"), sym("bcond-far"), sym("cbz"), sym("cbnz"), sym("cbz-far"), sym("cbnz-far")]
@@ -2860,7 +2861,7 @@ export function xaBeA64LeafIndex(funcs: unknown, irs: unknown, idx: unknown): un
  * --lib object callers supply an index; static callbacks never use this path.
  */
 export function xaBeA64LeafTramp(d: unknown, flbl: unknown, idx: unknown, general: unknown): unknown {
-  const hit = ((idx === null) ? null : idx.get(flbl));
+  const hit = ((idx === null) ? null : (idx.get(flbl) ?? null));
   const cSym = xaFfiExpCSym(d);
   const ps = xaFfiExpParams(d);
   const rt = xaFfiExpRet(d);

@@ -969,8 +969,8 @@ def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, last: int, need
 # local
 # !caps: !io
 def acr_redis__read_one_resp(fd: int, cur: tuple[str, int], deadline: int) -> Result[tuple[AcrRedis__RespVal, tuple[str, int]], str]:
-    buf = head(cur)
-    pos = tail(cur)
+    buf = cur[0]
+    pos = cur[1]
     __xar_m = acr_redis__resp_decode_at(buf, pos)
     if False:
         return ok(cons(head(p), cons(buf, tail(p))))
@@ -1022,8 +1022,8 @@ def acr_redis__read_n_resps(fd: int, cur: tuple[str, int], deadline: int, rem: i
 # Compact a cursor to its unread tail, copying at most once per request.
 # local
 def acr_redis__cur_rest(cur: tuple[str, int]) -> str:
-    buf = head(cur)
-    pos = tail(cur)
+    buf = cur[0]
+    pos = cur[1]
     if al_num_eq(pos, 0):
         return buf
     elif (pos >= al_len(buf)):

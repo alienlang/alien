@@ -114,12 +114,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -139,7 +163,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Return true when a type symbol or parameterized unique container carries Alien's leading `!` linear/unique ownership sigil.
 func xarTyIsUniqueP(ty any) any {
@@ -148,7 +172,12 @@ func xarTyIsUniqueP(ty any) any {
 		return ((alLen(s) > 1) && (alAt(s, 0) == 33))
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
 		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
-		return alAnd(isb, func() any { return xarStrEq2(hn, "vec", "map") })
+		return alAnd(
+			isb,
+			func() any {
+				return alOr(xarStrEq2(hn, "vec", "map"), func() any { return alEqual(hn, "record") })
+			},
+		)
 	} else {
 		return nil
 	}
@@ -249,17 +278,7 @@ func xarFnHdrP(hdr any) any {
 									return alAnd(
 										(!(alHead(hdr) == nil)),
 										func() any {
-											return alAnd(
-												(!(alEq(alHead(hdr), true))),
-												func() any {
-													return xarAllP(
-														alTail(hdr),
-														func(x any) any {
-															return alOr(symbolp(x), func() any { return xarTparamConstrainedP(x) })
-														},
-													)
-												},
-											)
+											return alAnd((!(alEq(alHead(hdr), true))), func() any { return xarT15FnHdrTailP(alTail(hdr)) })
 										},
 									)
 								},
@@ -291,7 +310,7 @@ func xarHdrConstraintsLoop(xs any, acc any) any {
 // Constraint map of a `def` header (empty when the declaration constrains nothing).
 func xarHdrConstraints(hdr any) any {
 	if (pairp(hdr) && symbolp(alHead(hdr))) {
-		return xarHdrConstraintsLoop(alTail(hdr), map[any]any{})
+		return xarHdrConstraintsLoop(xarT15HeaderParams(hdr), map[any]any{})
 	} else {
 		return map[any]any{}
 	}
@@ -321,7 +340,7 @@ func xarAnyBoundsP(bounds any) bool {
 // Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
 func xarSplitFnHdr(hdr any) (any, any, any) {
 	if (pairp(hdr) && symbolp(alHead(hdr))) {
-		return alHead(hdr), alStr(alHead(hdr)), xarTparamStrs(alTail(hdr), nil)
+		return alHead(hdr), alStr(alHead(hdr)), xarTparamStrs(xarT15HeaderParams(hdr), nil)
 	} else {
 		return hdr, func() any { if symbolp(hdr) { return alStr(hdr) }; return "" }(), nil
 	}
@@ -415,7 +434,7 @@ func xarCurBoundTvsIn(raw string, env any, stbl any) any {
 		if (bm == nil) {
 			return nil
 		} else {
-			tl, _mlow := xarMethodTraitIn(raw, env, stbl)
+			tl, _ := xarMethodTraitIn(raw, env, stbl)
 			if (tl == nil) {
 				return nil
 			} else {
@@ -453,7 +472,7 @@ func xarStblPutParamTysLoop(params any, acc any) any {
 	} else if (symbolp(alHead(params)) && alEqual(stringDowncase(alStr(alHead(params))), "&rest")) {
 		return xarStblPutParamTysLoop(alTail(params), acc)
 	} else {
-		psym, hasTy, ty, _hp, _pr := xarSplitTypedParam(alHead(params))
+		psym, hasTy, ty, _, _ := xarSplitTypedParam(alHead(params))
 		k := stringDowncase(alStr(psym))
 		return xarStblPutParamTysLoop(
 			alTail(params),
@@ -474,7 +493,7 @@ func xarTyIsFnP(ty any) bool {
 	return (pairp(ty) &&
 		symbolp(alHead(ty)) &&
 		alTruthy(func() any {
-			_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+			_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 			return xarStrEq2(hn, "fn", "function")
 		}()))
 }
@@ -483,7 +502,7 @@ func xarTyIsFnP(ty any) bool {
 // or `-1` when the type is not length-indexed.
 func xarTySizedLen(ty any) int64 {
 	if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		if alTruthy(xarPrimVecHeadP(hn)) {
 			return xarPrimVecLen(alTail(ty))
 		} else if (alEqual(hn, "vec") || alEqual(hn, "pvec")) {
@@ -530,7 +549,11 @@ func xarInferArgTy(arg any, stbl any) any {
 	} else if (pairp(arg) && symbolp(alHead(arg))) {
 		hn := stringDowncase(alStr(alHead(arg)))
 		args := alTail(arg)
-		if ((alEqual(hn, "at") ||
+		if alEqual(hn, "__xar_t15_call") {
+			return nth(5, alHead(alTail(arg)))
+		} else if (alEqual(hn, "cdr") && pairp(args)) {
+			return xarT15PairItemType(alHead(args), 1, stbl)
+		} else if ((alEqual(hn, "at") ||
 				alEqual(hn, "vec-ref") ||
 				alEqual(hn, "pvec-ref") ||
 				alEqual(hn, "vec-get-or") ||
@@ -540,8 +563,11 @@ func xarInferArgTy(arg any, stbl any) any {
 			pairp(args)) {
 			cty := xarInferArgTy(alHead(args), stbl)
 			if (pairp(cty) && symbolp(alHead(cty)) && pairp(alTail(cty))) {
-				_isb, chn := xarStripBang(stringDowncase(alStr(alHead(cty))))
-				if (alEqual(chn, "vec") || alEqual(chn, "pvec") || alEqual(chn, "list")) {
+				_, chn := xarStripBang(stringDowncase(alStr(alHead(cty))))
+				if ((alEqual(hn, "car") && alEqual(chn, "pair")) ||
+					alEqual(chn, "vec") ||
+					alEqual(chn, "pvec") ||
+					alEqual(chn, "list")) {
 					return alHead(alTail(cty))
 				} else {
 					return nil
@@ -824,7 +850,7 @@ func xarTraitDispatchIdxsLoop(params any, tyvar string, i int64, acc any) any {
 	if (!pairp(params)) {
 		return reverse(acc)
 	} else {
-		_ps, hasTy, ty := xarSplitTypedItem(alHead(params))
+		_, hasTy, ty := xarSplitTypedItem(alHead(params))
 		return xarTraitDispatchIdxsLoop(
 			alTail(params),
 			tyvar,
@@ -839,7 +865,7 @@ func xarTraitDispatchIdxs(mlow string, tf any) any {
 	if (tf == nil) {
 		return []any{0}
 	} else {
-		_tr, tyvar := xarTraitHdr(tf)
+		_, tyvar := xarTraitHdr(tf)
 		decls := xarFilter(
 			xarTraitMethods(tf),
 			func(d any) any {
@@ -857,7 +883,7 @@ func xarTraitDispatchIdxs(mlow string, tf any) any {
 // Resolve an inferred raw type expression to a matching rendered type parameter in `tvs`, or `nil`.
 func xarTyMatchBoundTv(aty any, tpset any, tvs XarStrlist) any {
 	if (symbolp(aty) && (!(tpset == nil))) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(aty)))
+		_, nm := xarStripBang(stringDowncase(alStr(aty)))
 		tv := alGet(tpset, nm)
 		if (stringp(tv) && alTruthy(xarStrInListP(tv, tvs))) {
 			return tv
@@ -911,7 +937,7 @@ func xarRustArgIsConcreteP(arg any, tpset any, stbl any) bool {
 		if (aty == nil) {
 			return nil
 		} else if symbolp(aty) {
-			_isb, nm := xarStripBang(stringDowncase(alStr(aty)))
+			_, nm := xarStripBang(stringDowncase(alStr(aty)))
 			return ((tpset == nil) || (!(alHas(tpset, nm))))
 		} else {
 			return true
@@ -1008,7 +1034,7 @@ func xarStblWithEvset(stbl any, evset any) any {
 
 // Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
 func xarStblWithHdrParams(stbl any, tpset any, tparams any) any {
-	_vtps, evars := xarPartitionTparams(tparams)
+	_, evars := xarPartitionTparams(tparams)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	return xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 }
@@ -1092,7 +1118,7 @@ func xarPartitionTparams(tps any) any {
 
 // Value (non-effect) parameters of a declared type header, the arity a target type application carries.
 func xarValueTparams(tps any) any {
-	vtps, _evs := xarPartitionTparams(tps)
+	vtps, _ := xarPartitionTparams(tps)
 	return vtps
 }
 
@@ -1199,7 +1225,7 @@ func xarTraitItemsLoop(xs any, acc any) any {
 		)
 	} else if alTruthy(xarTraitDefaultDefP(alHead(xs))) {
 		return xarTraitItemsLoop(alTail(xs), alCons(xarDefaultAsDecl(alHead(xs)), acc))
-	} else if alTruthy(xarT11MarkerP(alHead(xs))) {
+	} else if (alTruthy(xarT11MarkerP(alHead(xs))) || alTruthy(xarT15AssocP(alHead(xs)))) {
 		return xarTraitItemsLoop(alTail(xs), acc)
 	} else if alTruthy(xarTraitBodylessDefP(alHead(xs))) {
 		return xarTraitItemsLoop(alTail(xs), alCons(xarDefaultAsDecl(alHead(xs)), acc))
@@ -1357,33 +1383,7 @@ func xarImplFormP(f any) bool {
 		(xarProperListLen(f) >= 2) &&
 		pairp(alHead(alTail(f))) &&
 		alTruthy(xarProperListP(alHead(alTail(f)))) &&
-		alTruthy(func() any {
-			if symbolp(alHead(alHead(alTail(f)))) {
-				return pairp(alTail(alHead(alTail(f))))
-			} else {
-				return alAnd(
-					xarImplConsShapeP(alHead(alTail(f))),
-					func() any {
-						return alAnd(
-							pairp(alTail(alTail(f))),
-							func() any {
-								return alAnd(
-									pairp(alHead(alTail(alTail(f)))),
-									func() any {
-										return alAnd(
-											xarProperListP(alHead(alTail(alTail(f)))),
-											func() any {
-												return (symbolp(alHead(alHead(alTail(alTail(f))))) && pairp(alTail(alHead(alTail(alTail(f))))))
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			}
-		}()))
+		alTruthy(func() any { if alTruthy(xarT15ParamImplP(f)) { return alAnd(xarImplConsShapeP(alHead(alTail(f))), func() any { return pairp(alTail(nth(2, f))) }) }; return (symbolp(alHead(alHead(alTail(f)))) && pairp(alTail(alHead(alTail(f))))) }()))
 }
 
 // Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
@@ -1393,23 +1393,13 @@ func xarImplConsShapeP(x any) bool {
 		alTruthy(xarAllP(
 			x,
 			func(c any) any {
-				return alAnd(
-					pairp(c),
+				return alOr(
+					(symbolp(c) && (!alTruthy(xarT15KeywordP(c)))),
 					func() any {
 						return alAnd(
-							symbolp(alHead(c)),
+							pairp(c),
 							func() any {
-								return alAnd(
-									xarProperListP(c),
-									func() any {
-										return xarAllP(
-											alTail(c),
-											func(s any) any {
-												return symbolp(s)
-											},
-										)
-									},
-								)
+								return alAnd(symbolp(alHead(c)), func() any { return xarAllSymsP(alTail(c)) })
 							},
 						)
 					},
@@ -1420,7 +1410,7 @@ func xarImplConsShapeP(x any) bool {
 
 // True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 func xarImplParamP(f any) bool {
-	return pairp(alHead(alHead(alTail(f))))
+	return xarT15ParamImplP(f)
 }
 
 // Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl.
@@ -1435,11 +1425,7 @@ func xarImplHdrForm(f any) any {
 
 // Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 func xarImplCons(f any) any {
-	if alTruthy(xarImplParamP(f)) {
-		return alHead(alTail(f))
-	} else {
-		return nil
-	}
+	return xarT15ImplParams(f)
 }
 
 // Split an impl header into `(values trait-raw type-expr)`.
@@ -1647,7 +1633,7 @@ func xarImplMemberName(d any) string {
 
 // All renamed member definitions of an impl using canonical trait key `tkey` and enclosing module `impl-mod`.
 func xarImplRenamedMembersIn(f any, tkey string, implMod any) any {
-	_traw, ty := xarImplHdr(f)
+	_, ty := xarImplHdr(f)
 	base := xarImplBaseRawIn(tkey, implMod, ty)
 	cs := xarImplCons(f)
 	return xarMapList(
@@ -1676,7 +1662,7 @@ func xarParamSyms(params any, acc any) any {
 	if (!pairp(params)) {
 		return reverse(acc)
 	} else {
-		psym, _ht, _ty := xarSplitTypedItem(alHead(params))
+		psym, _, _ := xarSplitTypedItem(alHead(params))
 		return xarParamSyms(alTail(params), alCons(psym, acc))
 	}
 }
@@ -1687,7 +1673,7 @@ func xarMakeForwarderDefIn(mlow string, tkey string, rec any) any {
 	impl := xarImplRecForm(rec)
 	imod := xarImplRecMod(rec)
 	tmod := xarKeyMod(tkey)
-	_traw, ty := xarImplHdr(impl)
+	_, ty := xarImplHdr(impl)
 	d := alHead(xarFilter(
 		xarImplMembers(impl),
 		func(m any) any {
@@ -1710,7 +1696,7 @@ func xarMakeForwarderDef(mlow string, impl any) any {
 	return xarMakeForwarderDefIn(
 		mlow,
 		func() any {
-			traw, _ty := xarImplHdr(impl)
+			traw, _ := xarImplHdr(impl)
 			return stringDowncase(traw)
 		}(),
 		[]any{impl, nil, map[any]any{}, map[any]any{}},
@@ -1790,13 +1776,13 @@ func xarTraitDispatchDefs(tkey string, stbl any) any {
 func xarImplExpansionPartsIn(f any, tkey string, implMod any, stbl any) (any, any) {
 	mems := xarImplRenamedMembersIn(f, tkey, implMod)
 	recs := xarTraitImplRecs(tkey, stbl)
-	fwds := func() any { if alTruthy(xarImplIsLastRecP(f, implMod, recs)) { return xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) }; return nil }()
+	fwds := func() any { if ((!(alTruthy(xarT15ImplP(f, nil, stbl)))) && alTruthy(xarImplIsLastRecP(f, implMod, recs))) { return xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl)) }; return nil }()
 	return mems, fwds
 }
 
 // Definitions one impl contributes to a target without module context.
 func xarImplExpansionDefs(f any, stbl any) any {
-	traw, _ty := xarImplHdr(f)
+	traw, _ := xarImplHdr(f)
 	mems, fwds := xarImplExpansionPartsIn(f, stringDowncase(traw), nil, stbl)
 	return xarAppendFast(mems, fwds)
 }
@@ -1816,7 +1802,7 @@ func xarExpandImplFormsCtx(forms any, modCtx any, stbl any, acc any) any {
 				alCons(f, acc),
 			)
 		} else if alTruthy(xarImplFormP(f)) {
-			traw, _ty := xarImplHdr(f)
+			traw, _ := xarImplHdr(f)
 			cm := func() any { if (modCtx == nil) { return nil }; return alGet(modCtx, "__curmod") }()
 			tkey := func() any { if (stbl == nil) { return stringDowncase(traw) }; return xarResolveTraitKeyCtx(traw, modCtx, stbl) }()
 			return xarExpandImplFormsCtx(
@@ -1985,7 +1971,7 @@ func xarTraitDefaultFnSym(tf any, mlow string) any {
 	if (pairp(hit) && pairp(alTail(alTail(hit)))) {
 		return alHead(alTail(alTail(hit)))
 	} else {
-		traw, _tv := xarTraitHdr(tf)
+		traw, _ := xarTraitHdr(tf)
 		return alSym(alCat(stringDowncase(traw), "-default-", mlow))
 	}
 }
@@ -2077,7 +2063,7 @@ func xarStripNonlist(xs any) any {
 // dictionaries live on impl structs, never on the type itself; a default whose signature never
 // mentions the type variable stays a plain function, since no call could infer it.
 func xarTraitDefaultFnDef(f any, d any, lang string) any {
-	_traw, tyvar := xarTraitHdr(f)
+	_, tyvar := xarTraitHdr(f)
 	params, hasRet, ret, body := xarDefaultParts(d)
 	nm := xarTraitDefaultFnSym(f, stringDowncase(alStr(alHead(alTail(d)))))
 	generic := xarDefaultMentionsTyvarP(params, hasRet, ret, tyvar)
@@ -2093,8 +2079,8 @@ func xarTraitDefaultFnDef(f any, d any, lang string) any {
 // True for a default whose type variable appears in its return type but in no parameter: no call can
 // infer a shared generic function's type parameter, so each impl gets the body monomorphized instead.
 func xarDefaultMonoP(f any, d any) bool {
-	_traw, tyvar := xarTraitHdr(f)
-	params, hasRet, ret, _body := xarDefaultParts(d)
+	_, tyvar := xarTraitHdr(f)
+	params, hasRet, ret, _ := xarDefaultParts(d)
 	return ((!(alEqual(tyvar, ""))) &&
 		alEqual(xarSubstParams(params, tyvar, alSym("xar-no-tyvar"), nil), xarStripNonlist(params)) &&
 		alTruthy(hasRet) &&
@@ -2105,7 +2091,7 @@ func xarDefaultMonoP(f any, d any) bool {
 // forwarding to the shared default function (or, for a return-only type variable, carrying the
 // monomorphized body itself), so every target's impl machinery sees a full method set.
 func xarTraitDefaultStub(f any, d any, ty any, scope string) any {
-	_traw, tyvar := xarTraitHdr(f)
+	_, tyvar := xarTraitHdr(f)
 	params, hasRet, ret, body := xarDefaultParts(d)
 	fn := xarT11ScopedRef(
 		xarTraitDefaultFnSym(f, stringDowncase(alStr(alHead(alTail(d))))),
@@ -2308,7 +2294,7 @@ func xarT11FreshNames(base string, home string, ms any, taken any, claims any, a
 // per-home claim set extended with the names it minted.
 // local
 func xarT11NameDefaults(f any, taken any, claims any, scope string, tkey string, homes any) (any, any) {
-	traw, _tv := xarTraitHdr(f)
+	traw, _ := xarTraitHdr(f)
 	ms := xarTraitDefaultLows(f)
 	home := alMapGetOr(homes, tkey, scope)
 	names, claims2 := xarT11FreshNames(stringDowncase(traw), home, ms, taken, claims, nil)
@@ -2366,8 +2352,8 @@ func xarT11MarkTraits(forms any, taken any, scope string, homes any, tbl any, cl
 		return reverse(acc), tbl, claims
 	} else {
 		f := alHead(forms)
-		if (alTruthy(xarTraitFormP(f)) && (!(xarTraitDefaults(f) == nil))) {
-			traw, _tv := xarTraitHdr(f)
+		if (alTruthy(xarTraitFormP(f)) && (!alTruthy(xarT15TraitP(f))) && (!(xarTraitDefaults(f) == nil))) {
+			traw, _ := xarTraitHdr(f)
 			tkey := xarT11DeclKey(traw, scope)
 			nf, claims2 := xarT11NameDefaults(f, taken, claims, scope, tkey, homes)
 			return xarT11MarkTraits(
@@ -2409,12 +2395,14 @@ func xarT11MarkTraits(forms any, taken any, scope string, homes any, tbl any, cl
 func xarT11DfltKeys(forms any, scope string, acc any) any {
 	if (!pairp(forms)) {
 		return acc
-	} else if (alTruthy(xarTraitFormP(alHead(forms))) && (!(xarTraitDefaults(alHead(forms)) == nil))) {
+	} else if (alTruthy(xarTraitFormP(alHead(forms))) &&
+		(!alTruthy(xarT15TraitP(alHead(forms)))) &&
+		(!(xarTraitDefaults(alHead(forms)) == nil))) {
 		return xarT11DfltKeys(
 			alTail(forms),
 			scope,
 			func() any {
-				traw, _tv := xarTraitHdr(alHead(forms))
+				traw, _ := xarTraitHdr(alHead(forms))
 				return alPut(acc, xarT11DeclKey(traw, scope), true)
 			}(),
 		)
@@ -2532,7 +2520,7 @@ func xarT11HomeScopes(forms any, scope string, tbl any, acc any) any {
 			tbl,
 			func() any {
 				if (alTruthy(xarTraitFormP(f)) && (!(xarTraitDefaults(f) == nil))) {
-					traw, _tv := xarTraitHdr(f)
+					traw, _ := xarTraitHdr(f)
 					k := xarT11DeclKey(traw, scope)
 					if alHas(acc, alCat("i:", k)) {
 						return acc
@@ -2540,7 +2528,7 @@ func xarT11HomeScopes(forms any, scope string, tbl any, acc any) any {
 						return alPut(acc, k, scope)
 					}
 				} else if alTruthy(xarImplFormP(f)) {
-					traw, _ty := xarImplHdr(f)
+					traw, _ := xarImplHdr(f)
 					k := xarT11ResolveKey(traw, scope, tbl)
 					if (k == nil) {
 						return acc
@@ -2611,7 +2599,7 @@ func xarT11FillScope(forms any, tbl any, lang string, scope string, homes any) a
 func xarT11Desugar(forms any, lang string) any {
 	taken := xarUserNorms(forms)
 	homes := xarT11HomeScopes(forms, "", xarT11DfltKeys(forms, "", map[any]any{}), map[any]any{})
-	marked, tbl, _claims := xarT11MarkTraits(forms, taken, "", homes, map[any]any{}, map[any]any{}, nil)
+	marked, tbl, _ := xarT11MarkTraits(forms, taken, "", homes, map[any]any{}, map[any]any{}, nil)
 	if (alLen(mapKeys(tbl)) == 0) {
 		return forms
 	} else {

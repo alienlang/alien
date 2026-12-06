@@ -62,7 +62,7 @@ xar_sw_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, Pad) ->
 % local
 xar_sw_let_prep_loop(Bnds, Body, OuterEnv, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> {values, lists:reverse(Acc), Env};
+        true -> {values, lists:reverse(Acc), Env, Stbl};
         false ->
             B = al_car(Bnds),
             Lhs = case (is_list(B) andalso B =/= []) of
@@ -82,12 +82,13 @@ xar_sw_let_prep_loop(Bnds, Body, OuterEnv, Env, Stbl, Acc) ->
             end,
             IsMut = xar_sk_sym_mut_p(Sym, Body, "__sw_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
+            Stbl2 = xar_t15_sk_bind_var_ty(Stbl, Sym, HasTy, Ty, Rhs),
             xar_sw_let_prep_loop(
                 al_cdr(Bnds),
                 Body,
                 OuterEnv,
                 Env2,
-                Stbl,
+                Stbl2,
                 al_cons(al_vec([Nm, Rstr, TyS, IsMut, IsU]), Acc)
             )
     end.
@@ -116,7 +117,7 @@ xar_sw_emit_let_bnds(Pbnds, Lvl, Acc) ->
 % -spec xar_sw_letstar_emit_loop(any(), any(), integer(), any(), any(), any()) -> any().
 xar_sw_letstar_emit_loop(Bnds, Body, Lvl, Env, Stbl, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
-        true -> {values, Env, bytes_concat(lists:reverse(Acc))};
+        true -> {values, Env, Stbl, bytes_concat(lists:reverse(Acc))};
         false ->
             B = al_car(Bnds),
             Lhs = case (is_list(B) andalso B =/= []) of
@@ -135,9 +136,10 @@ xar_sw_letstar_emit_loop(Bnds, Body, Lvl, Env, Stbl, Acc) ->
             end,
             IsMut = xar_sk_sym_mut_p(Sym, al_cons(al_cdr(Bnds), Body), "__sw_muts", Stbl),
             IsU = case al_truthy(HasTy) of true -> xar_ty_is_unique_p(Ty); false -> nil end,
+            Stbl2 = xar_t15_sk_bind_var_ty(Stbl, Sym, HasTy, Ty, Rhs),
             {values, Nm, Env2} = xar_sw_env_alloc_wild(Sym, Env),
             Line = xar_sw_emit_let_line(Nm, Rstr, TyS, IsMut, IsU, xar_sw_indent(Lvl)),
-            xar_sw_letstar_emit_loop(al_cdr(Bnds), Body, Lvl, Env2, Stbl, al_cons(Line, Acc))
+            xar_sw_letstar_emit_loop(al_cdr(Bnds), Body, Lvl, Env2, Stbl2, al_cons(Line, Acc))
     end.
 
 %% Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
@@ -1332,13 +1334,13 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                 case (not al_truthy(xar_proper_list_p(Bnds))) of
                                     true -> xar_sw_render_stmts(Body, Mode, Lvl, Env, Stbl, Acc);
                                     false ->
-                                        {values, Pbnds, Env2} = xar_sw_let_prep_loop(Bnds, Body, Env, Env, Stbl, nil),
+                                        {values, Pbnds, Env2, Stbl2} = xar_sw_let_prep_loop(Bnds, Body, Env, Env, Stbl, nil),
                                         Cmt = case (Hn =:= "par-let") of
                                             true -> (xar_sw_indent(Lvl) ++ "// par-let\n");
                                             false -> ""
                                         end,
                                         Bstr = (Cmt ++ xar_sw_emit_let_bnds(Pbnds, Lvl, nil)),
-                                        xar_sw_render_stmts(Body, Mode, Lvl, Env2, Stbl, al_cons(Bstr, Acc))
+                                        xar_sw_render_stmts(Body, Mode, Lvl, Env2, Stbl2, al_cons(Bstr, Acc))
                                 end
                         end;
                         false -> case (Hn =:= "let*") of
@@ -1353,8 +1355,8 @@ xar_sw_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
                                     case (not al_truthy(xar_proper_list_p(Bnds_1))) of
                                         true -> xar_sw_render_stmts(Body_1, Mode, Lvl, Env, Stbl, Acc);
                                         false ->
-                                            {values, Env2_1, Bstr_1} = xar_sw_letstar_emit_loop(Bnds_1, Body_1, Lvl, Env, Stbl, nil),
-                                            xar_sw_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl, al_cons(Bstr_1, Acc))
+                                            {values, Env2_1, Stbl2_1, Bstr_1} = xar_sw_letstar_emit_loop(Bnds_1, Body_1, Lvl, Env, Stbl, nil),
+                                            xar_sw_render_stmts(Body_1, Mode, Lvl, Env2_1, Stbl2_1, al_cons(Bstr_1, Acc))
                                     end
                             end;
                             false -> case al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) of
@@ -1607,11 +1609,14 @@ xar_sw_render_defun_env(Form, KindTag, Lvl, InMod, Env0, Stbl) ->
     FnName = xar_sw_sanitize_ident(FnRaw, Kw),
     ModCtx = xar_env_to_mod_ctx(Env0),
     {values, Tvars, Tpset0} = xar_disambig_tparams(Tparams, Kw, true),
-    Tpset = xar_t12_tpset_with_lens(Tpset0, Lenvs),
-    Tdecl = case (Tvars =:= nil orelse Tvars =:= []) of
-        true -> "";
-        false -> ("<" ++ string_join(Tvars, ", ") ++ ">")
-    end,
+    TpsetOwn = xar_t12_tpset_with_lens(Tpset0, Lenvs),
+    Tpset = xar_t15_sk_merge_tpset(
+        case (Stbl =:= nil orelse Stbl =:= []) of
+            true -> nil;
+            false -> maps:get("__cur_tpset", Stbl, nil)
+        end,
+        TpsetOwn
+    ),
     Evset = case (Evars =:= nil orelse Evars =:= []) of
         true -> nil;
         false -> xar_tparam_strs_to_set(Evars, #{})
@@ -1632,14 +1637,19 @@ xar_sw_render_defun_env(Form, KindTag, Lvl, InMod, Env0, Stbl) ->
         is_atom(Params))) of
         true -> (Pad ++ Vis ++ "let " ++ FnName ++ " = " ++ xar_sw_render_expr(Params, Env0, Stbl) ++ "\n\n");
         false ->
+            {values, TvarsAll, Wparams, Wstr, StblW} = xar_t15_sw_prep_where(xar_t15_where(al_car(al_cdr(Form))), Tvars, Params, Tpset, Env0, StblTp),
             {values, HasRet, RawRet, HasCap, CapSpec, Reqs0, Ens0, Decs, Body} = xar_split_defun_parts_ev(Rest, Evset),
             {values, RetTyExpr, HasRpred, Rpred} = case al_truthy(HasRet) of
-                true -> xar_split_ret_refinement_tp(RawRet, StblTp, Tpset, ModCtx);
+                true -> xar_split_ret_refinement_tp(RawRet, StblW, Tpset, ModCtx);
                 false -> {values, nil, nil, nil}
             end,
-            {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_sw_bind_params(Params, (KindTag =:= "macro"), Env0, StblTp),
-            StblM = al_put(al_put(StblTp, "__sw_lbools", #{}), "__sw_muts", xar_sk_collect_muts(Body, #{})),
-            StblFn = xar_sw_record_bool_params(Pnames, Ptypes, StblM),
+            {values, Pnames, Ptypes, HasRest, ParamReqs, UniqPs, Env1} = xar_sw_bind_params(Params, (KindTag =:= "macro"), Env0, StblW),
+            Tdecl = case (TvarsAll =:= nil orelse TvarsAll =:= []) of
+                true -> "";
+                false -> ("<" ++ string_join(TvarsAll, ", ") ++ ">")
+            end,
+            StblM = al_put(al_put(StblW, "__sw_lbools", #{}), "__sw_muts", xar_sk_collect_muts(Body, #{})),
+            StblFn = xar_stbl_with_param_tys(xar_sw_record_bool_params(Pnames, Ptypes, StblM), Params),
             Reqs = xar_append_fast(ParamReqs, Reqs0),
             Ens = case al_truthy(HasRpred) of
                 true -> al_cons(Rpred, Ens0);
@@ -1676,8 +1686,9 @@ xar_sw_render_defun_env(Form, KindTag, Lvl, InMod, Env0, Stbl) ->
                 true -> "";
                 false -> (Pad ++ "// !unique: " ++ xar_sanitize_comment(string_join(UAll, ", "), nil) ++ "\n")
             end,
+            Pstr = xar_t15_sk_join_params(Wparams, xar_sw_fmt_fn_params(Pnames, Ptypes, HasRest, nil)),
             Blvl = al_wrap((Lvl + 1)),
-            (MCmt ++ CCmt ++ UCmt ++ Pad ++ Vis ++ "func " ++ FnName ++ Tdecl ++ "(" ++ xar_sw_fmt_fn_params(Pnames, Ptypes, HasRest, nil) ++ ") -> " ++ RetAnn ++ " {\n" ++ xar_sw_render_contract_cmts(Decs, "decreases", Blvl, Env1, StblFn, nil) ++ xar_sw_render_preconds(Reqs, "requires", Blvl, Env1, StblFn, nil) ++ xar_sw_render_fn_body(Body, RetMode, RetAnn, Blvl, Ens, Env1, StblFn) ++ Pad ++ "}\n\n")
+            (MCmt ++ CCmt ++ UCmt ++ Pad ++ Vis ++ "func " ++ FnName ++ Tdecl ++ "(" ++ Pstr ++ ") -> " ++ RetAnn ++ Wstr ++ " {\n" ++ xar_sw_render_contract_cmts(Decs, "decreases", Blvl, Env1, StblFn, nil) ++ xar_sw_render_preconds(Reqs, "requires", Blvl, Env1, StblFn, nil) ++ xar_sw_render_fn_body(Body, RetMode, RetAnn, Blvl, Ens, Env1, StblFn) ++ Pad ++ "}\n\n")
     end.
 
 %% Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
@@ -1871,30 +1882,38 @@ xar_sw_trait_methods(Ms, Lvl, Env, Stbl, Kw, Tpset, Acc) ->
             )
     end.
 
-%% Render a `(trait ...)` declaration as a Swift `protocol`.
+%% Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 % local
 % -spec xar_sw_render_trait_env(any(), integer(), any(), any()) -> string().
 xar_sw_render_trait_env(F, Lvl, Env, Stbl) ->
-    {values, Traw, Tyvar} = xar_trait_hdr(F),
-    Kw = xar_env_kw(Env),
-    Pad = xar_sw_indent(Lvl),
-    Tname = xar_sw_lookup_pascal(Traw, Env, Stbl, Kw),
-    Tpset = case (Tyvar =:= "") of
-        true -> nil;
-        false -> al_put(#{}, Tyvar, "Self")
-    end,
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
-    (Pad ++ "protocol " ++ Tname ++ " {\n" ++ xar_sw_trait_methods(xar_trait_methods(F), al_wrap((Lvl + 1)), Env, StblTp, Kw, Tpset, nil) ++ Pad ++ "}\n\n").
+    case al_truthy(xar_t15_trait_p(F)) of
+        true -> xar_t15_sw_render_trait(F, Lvl, Env, Stbl);
+        false ->
+            {values, Traw, Tyvar} = xar_trait_hdr(F),
+            Kw = xar_env_kw(Env),
+            Pad = xar_sw_indent(Lvl),
+            Tname = xar_sw_lookup_pascal(Traw, Env, Stbl, Kw),
+            Tpset = case (Tyvar =:= "") of
+                true -> nil;
+                false -> al_put(#{}, Tyvar, "Self")
+            end,
+            StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+            (Pad ++ "protocol " ++ Tname ++ " {\n" ++ xar_sw_trait_methods(xar_trait_methods(F), al_wrap((Lvl + 1)), Env, StblTp, Kw, Tpset, nil) ++ Pad ++ "}\n\n")
+    end.
 
-%% Render an `(impl ...)` block in Swift as a commented group of functions implementing the trait.
+%% Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 % local
 % -spec xar_sw_render_impl_env(any(), integer(), boolean(), any(), any()) -> string().
 xar_sw_render_impl_env(F, Lvl, InMod, Env, Stbl) ->
-    {values, Traw, Ty} = xar_impl_hdr(F),
-    Pad = xar_sw_indent(Lvl),
-    Hdr = (Pad ++ "// impl (" ++ xar_sanitize_comment((Traw ++ " " ++ xar_ty_expr_label(Ty)), nil) ++ ")\n"),
-    Ds = xar_impl_members(F),
-    (Hdr ++ xar_sw_render_impl_bodies(Ds, Lvl, InMod, Env, Stbl, nil)).
+    case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
+        true -> xar_t15_sw_render_impl(F, Lvl, Env, Stbl);
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(F),
+            Pad = xar_sw_indent(Lvl),
+            Hdr = (Pad ++ "// impl (" ++ xar_sanitize_comment((Traw ++ " " ++ xar_ty_expr_label(Ty)), nil) ++ ")\n"),
+            Ds = xar_impl_members(F),
+            (Hdr ++ xar_sw_render_impl_bodies(Ds, Lvl, InMod, Env, Stbl, nil))
+    end.
 
 %% Render each method of an `(impl ...)` block as a Swift function.
 % local
@@ -2216,7 +2235,11 @@ xar_sw_prescan_extras(Forms, ModPfx, Kw, Stbl) ->
                                 true -> xar_sw_put_in(Stbl, "__sw_bfns", Fkey, true);
                                 false -> Stbl
                             end,
-                            xar_sw_prescan_extras(Rem, ModPfx, Kw, S1_1);
+                            S2 = case al_truthy(HasRet) of
+                                true -> al_put(S1_1, ("__t15_ret_" ++ Fkey), RawRet);
+                                false -> S1_1
+                            end,
+                            xar_sw_prescan_extras(Rem, ModPfx, Kw, S2);
                             false -> case (al_truthy(xar_str_eq2(Hn, "struct", "defstruct")) andalso
                                 (Flen >= 2) andalso
                                 (is_atom(al_car(al_cdr(F))) orelse

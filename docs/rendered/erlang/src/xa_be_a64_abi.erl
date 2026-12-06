@@ -2122,7 +2122,7 @@ xa_be_a64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                         case al_truthy(xa_be_a64_fixnum_fits(A1)) of
                             true -> xa_be_a64_emit_imm64(Reg, (A1 * 8), St);
                             false ->
-                                Pair = xa_cmod_intern_big(number_to_string(A1), al_nth(2, St)),
+                                Pair = xa_cmod_intern_big(al_str(A1), al_nth(2, St)),
                                 Lbl = xa_obj_sym("xbig_", al_car(Pair), al_cdr(Pair)),
                                 St1 = [al_nth(0, St), al_nth(1, St), al_cdr(Pair)],
                                 xa_be_a64_emit(['adr-ldr-x', Reg, Lbl], St1)
@@ -2234,7 +2234,7 @@ xa_be_a64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                                                         false -> case (Kind =:= "bigint") of
                                                             true -> Dec = case is_list(Payload) of
                                                                 true -> Payload;
-                                                                false -> number_to_string(Payload)
+                                                                false -> al_str(Payload)
                                                             end,
                                                             Pair_3 = xa_cmod_intern_big(Dec, al_nth(2, St)),
                                                             Lbl_6 = xa_obj_sym("xbig_", al_car(Pair_3), al_cdr(Pair_3)),

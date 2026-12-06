@@ -2713,7 +2713,7 @@ function xavPolFuzzLoop(i: bigint, s: bigint, rtA: readonly unknown[], rtB: read
       }
     } else if ((i < 80n)) {
       const c = xavFuzzGenSymNeg(i, s);
-      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(tail(c), (al_truthy(head(c)) ? rtB : rtA));
+      const [ok, _m, _a, _f, _i] = xavVerifyAirFormRt(c[1], (al_truthy(c[0]) ? rtB : rtA));
       if (al_truthy(ok)) {
         return [null, i, ("V2 fuzz Family B unexpectedly passed seed=" + al_str(i))];
       } else {

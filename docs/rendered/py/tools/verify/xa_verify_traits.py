@@ -3421,7 +3421,8 @@ def xan_prepare_forms(raw_forms0):
         ))(
             flat(xan_flatten_modules(nforms)),
             threaded(xan_expand_thread_forms(flat)),
-            forms(xan_t9c_desugar(threaded)),
+            t15f(xan_t15_desugar(threaded)),
+            forms(xan_t9c_desugar(t15f)),
             tav(xan_collect_type_arities(forms, {}, {}, None, {})),
             rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), {})),
             rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), tail(rr), head(rr))),

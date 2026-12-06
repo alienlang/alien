@@ -901,7 +901,7 @@ export function xalPackImportsLoop(keys: XalStrlist, selfMods: XalStrset, acc: X
  * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
 export function xalSigScannerVer(): string {
-  return "xsg8-scan-v5";
+  return "xsg8-scan-v7";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */
@@ -943,7 +943,7 @@ export function xalEncSigEntries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrl
     return bytesConcat(reverse(acc));
   } else {
     const p = head(keys);
-    const ent = cmap.get(p);
+    const ent = (cmap.get(p) ?? null);
     const sz = al_at(ent, 0n);
     const mt = al_at(ent, 1n);
     const h16 = al_at(ent, 2n);
@@ -1155,8 +1155,8 @@ export function xalDupScanFiles(paths: XalStrlist, seen: ReadonlyMap<string, [st
   } else {
     const pr = xalDupParse(readFile(head(paths)));
     const r = (
-      al_truthy(head(pr))
-        ? xalDupMergeOne(xalDupExtractDefs(tail(pr), null), head(paths), seen, strict)
+      al_truthy(pr[0])
+        ? xalDupMergeOne(xalDupExtractDefs(pr[1], null), head(paths), seen, strict)
         : seen
     );
     if (stringp(r)) {
@@ -1343,8 +1343,8 @@ export function xalDupDefsForSrc(src: unknown): unknown {
     return tail(fr);
   } else {
     const pr = xalDupParse(src);
-    if (al_truthy(head(pr))) {
-      return xalDupExtractDefs(tail(pr), null);
+    if (al_truthy(pr[0])) {
+      return xalDupExtractDefs(pr[1], null);
     } else {
       return null;
     }
@@ -1438,7 +1438,7 @@ export function xalDupMergeOne(defs: unknown, path: unknown, seen: unknown, stri
   } else {
     const d = head(defs);
     const nm = head(d);
-    const prev = seen.get(nm);
+    const prev = (seen.get(nm) ?? null);
     const pubPath = (al_truthy(prev) ? tail(prev) : null);
     if ((stringFind(stringDowncase(nm), "__xat_", 0n) >= 0n)) {
       return ("Link error: forbidden internal compiler name " + stringDowncase(nm) + " in " + path + ": the __xat_ prefix is reserved for trait lowering");
@@ -1460,7 +1460,7 @@ export function xalDupMergeAll(paths: unknown, idx: unknown, resMap: unknown, se
   if ((paths === null)) {
     return null;
   } else {
-    const r = xalDupMergeOne(resMap.get(idx), head(paths), seen, strict);
+    const r = xalDupMergeOne((resMap.get(idx) ?? null), head(paths), seen, strict);
     if (stringp(r)) {
       return r;
     } else {
@@ -1476,7 +1476,7 @@ export function xalDupScanSrcsSeq(paths: unknown, idx: unknown, srcMap: unknown,
     return null;
   } else {
     const p = head(paths);
-    const cached = (al_truthy(srcMap) ? srcMap.get(idx) : null);
+    const cached = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
     const src = (al_truthy(cached) ? cached : xalReadInput(p));
     if ((src === null)) {
       return ("Cannot read source during duplicate check: " + p);
@@ -1655,7 +1655,7 @@ export function xalCollectTopSyms(initSyms: unknown, symVa: unknown, acc: unknow
     const n = al_len(isym);
     if (((n >= 8n) && al_truthy(stringEqAt(isym, 0n, "xa_init_")))) {
       const tsym = ("xa_top_" + al_sub(isym, 8n, n));
-      return xalCollectTopSyms(tail(initSyms), symVa, (al_truthy(symVa.get(tsym)) ? cons(tsym, acc) : acc));
+      return xalCollectTopSyms(tail(initSyms), symVa, (al_truthy((symVa.get(tsym) ?? null)) ? cons(tsym, acc) : acc));
     } else {
       return xalCollectTopSyms(tail(initSyms), symVa, acc);
     }
@@ -1669,7 +1669,7 @@ export function xalP1Text(iobjs: readonly XalIdxobjpair[], curOff: bigint, symVa
     const initOff = al_wrap((curOff + pad));
     const baseInitSyms = reverse(initSymsRev);
     const topSyms = xalCollectTopSyms(baseInitSyms, symVa, null);
-    const initSyms = ((topSyms === null) ? baseInitSyms : (al_truthy(symVa.get("rt_freeze_const_globals")) ? append(baseInitSyms, cons("rt_freeze_const_globals", topSyms)) : append(baseInitSyms, topSyms)));
+    const initSyms = ((topSyms === null) ? baseInitSyms : (al_truthy((symVa.get("rt_freeze_const_globals") ?? null)) ? append(baseInitSyms, cons("rt_freeze_const_globals", topSyms)) : append(baseInitSyms, topSyms)));
     const nInit = xalListLen(initSyms);
     const symVa2 = mapPut(symVa, "xa_init_program", al_wrap((4194304n + initOff)));
     const initEnd = (
@@ -1762,7 +1762,7 @@ export function xalP1TextStart(iobjs: readonly XalIdxobjpair[], isA64: boolean, 
  * Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
  */
 export function xalA64AddVeneer(tva: bigint, vmap: XalIdxintmap, vlistRev: XalIntlist, nextVoff: bigint): unknown {
-  if (al_truthy(vmap.get(tva))) {
+  if (al_truthy((vmap.get(tva) ?? null))) {
     return [vmap, vlistRev, nextVoff];
   } else {
     const vva = al_wrap((4194304n + nextVoff));
@@ -1781,7 +1781,7 @@ export function xalA64TextVasLoop(bin: string, pos: bigint, n: bigint, symVa: Xa
     return bytesConcat(reverse(chunks));
   } else {
     const [sym_2, next] = xalReadStrAt(bin, pos);
-    const va = symVa.get(sym_2);
+    const va = (symVa.get(sym_2) ?? null);
     return xalA64TextVasLoop(bin, next, n, symVa, cons(bytesU64((al_truthy(va) ? va : 0n)), chunks));
   }
 }
@@ -1823,7 +1823,7 @@ export function xalA64ScanObjs(iobjs: readonly XalIdxobjpair[], toffsMap: XalIdx
     } else {
       const rs = al_at(obj, 13n);
       const textVas = xalA64TextVasLoop(rs, 0n, al_len(rs), symVa, null);
-      const objOff = toffsMap.get(idx);
+      const objOff = (toffsMap.get(idx) ?? null);
       const venStart = al_wrap((objOff + al_len(al_at(obj, 3n))));
       const [vm2, vlRev, _nv2] = xalA64ScanObjRels(tr, 0n, rlen, al_wrap((4194304n + objOff)), textVas, thresh, new Map(), null, venStart);
       if ((vlRev === null)) {
@@ -1841,7 +1841,7 @@ export function xalA64ScanInits(initSyms: XalStrlist, curOff: bigint, symVa: Xal
   if ((initSyms === null)) {
     return [vmap, vlistRev, nextVoff];
   } else {
-    const tva = symVa.get(head(initSyms));
+    const tva = (symVa.get(head(initSyms)) ?? null);
     const pc = al_wrap((4194304n + curOff));
     if ((al_truthy(tva) && al_truthy(xalA64OutsideThresh(al_wrap((tva - pc)), thresh)))) {
       const [vm2, vl2, nv2] = xalA64AddVeneer(tva, vmap, vlistRev, nextVoff);
@@ -1867,7 +1867,7 @@ export function xalMapFxKeysEq(ks: XalIntlist, m1: XalIdxintmap, m2: XalIdxintma
     return true;
   } else {
     const k = head(ks);
-    if (al_equal(m1.get(k), m2.get(k))) {
+    if (al_equal((m1.get(k) ?? null), (m2.get(k) ?? null))) {
       return xalMapFxKeysEq(tail(ks), m1, m2);
     } else {
       return null;
@@ -2065,7 +2065,7 @@ export function xalCollectExpsObj(bin: string, pos: bigint, n: bigint, cinfo: Xa
         const ar = xalU32ToI32(xalReadU32At(bin, p3));
         const np = al_wrap((p3 + 4n));
         const extNow = (al_truthy(hasExt) ? hasExt : (stringp(cloV) || stringp(cstrV)));
-        if (al_truthy(seen.get(fn))) {
+        if (al_truthy((seen.get(fn) ?? null))) {
           return xalCollectExpsObj(bin, np, n, cinfo, seen, mapPut(dups, fn, [cloV, cstrV, ar]), extNow, nExps, null);
         } else {
           const nseen = mapPut(seen, fn, true);
@@ -2084,7 +2084,7 @@ export function xalCollectExpsObj(bin: string, pos: bigint, n: bigint, cinfo: Xa
 /** Pair an object's resolved .cdata base VA with its .cdata length for packed-table field decoding. */
 // local
 function xalObjCinfo(cvaMap: XalIdxintmap, idx: bigint, obj: readonly unknown[]): XalIntpair {
-  return cons(cvaMap.get(idx), al_len(al_at(obj, 6n)));
+  return cons((cvaMap.get(idx) ?? null), al_len(al_at(obj, 6n)));
 }
 
 /** Return an object's packed BTBL section (slot 23), or "" for objects decoded from formats without one. */
@@ -2145,7 +2145,7 @@ export function xalReadBtblVaOrSym(bin: string, pos: bigint, cdataVa: bigint, cd
 // local
 function xalFieldVa(v: unknown, symVa: XalIntmap): unknown {
   if (stringp(v)) {
-    return symVa.get(v);
+    return (symVa.get(v) ?? null);
   } else {
     return v;
   }
@@ -2154,7 +2154,7 @@ function xalFieldVa(v: unknown, symVa: XalIntmap): unknown {
 /** Record v as a missing symbol (once, in first-seen order) when its resolved va is nil. */
 // local
 function xalNoteMissing(v: unknown, va: unknown, mm: XalStrset, mr: XalStrlist): unknown {
-  if ((al_truthy(va) || al_truthy(mm.get(v)))) {
+  if ((al_truthy(va) || al_truthy((mm.get(v) ?? null)))) {
     return [mm, mr];
   } else {
     return [mapPut(mm, v, true), cons(v, mr)];
@@ -2191,13 +2191,13 @@ function xalSlowRow(tag: bigint, cv: unknown, sv: unknown, symVa: XalIntmap, mm:
 /** Compute the non-user code barrier VA for one object (covering runtime, init/top/hooks, and veneers), or nil if none. */
 export function xalObjBarrierVa(obj: readonly unknown[], idx: bigint, toffsMap: XalIdxintmap, isA64: boolean, objVlists: unknown): unknown {
   const tlen = al_len(al_at(obj, 3n));
-  const vlist = ((al_truthy(isA64) && al_truthy(objVlists)) ? objVlists.get(idx) : null);
+  const vlist = ((al_truthy(isA64) && al_truthy(objVlists)) ? (objVlists.get(idx) ?? null) : null);
   const vbytes = ((vlist === null) ? 0n : al_wrap((xalListLen(vlist) * 16n)));
   const totTlen = al_wrap((tlen + vbytes));
   const ute = ((al_len(obj) > 24n) ? al_at(obj, 24n) : null);
   const effUte = ((!(ute === null)) ? ute : (al_truthy(al_at(obj, 2n)) ? 0n : ((vbytes > 0n) ? tlen : null)));
   if (((!(effUte === null)) && (effUte < totTlen))) {
-    return al_wrap((4194304n + al_wrap((toffsMap.get(idx) + effUte))));
+    return al_wrap((4194304n + al_wrap(((toffsMap.get(idx) ?? null) + effUte))));
   } else {
     return null;
   }
@@ -2303,10 +2303,10 @@ export function xalResolveObjSymsLoop(bin: string, pos: bigint, n: bigint, symVa
     return [((vasRev === null) ? "" : bytesConcat(reverse(vasRev))), missMap, missRev, hadMiss];
   } else {
     const [sym_2, npos] = xalReadStrAt(bin, pos);
-    const va = symVa.get(sym_2);
+    const va = (symVa.get(sym_2) ?? null);
     if (al_truthy(va)) {
       return xalResolveObjSymsLoop(bin, npos, n, symVa, missMap, missRev, cons(bytesU64(va), vasRev), hadMiss);
-    } else if (al_truthy(missMap.get(sym_2))) {
+    } else if (al_truthy((missMap.get(sym_2) ?? null))) {
       return xalResolveObjSymsLoop(bin, npos, n, symVa, missMap, missRev, cons(bytesU64(0n), vasRev), true);
     } else {
       return xalResolveObjSymsLoop(bin, npos, n, symVa, mapPut(missMap, sym_2, true), cons(sym_2, missRev), cons(bytesU64(0n), vasRev), true);
@@ -2372,7 +2372,8 @@ export function xalScanXcloDefsLoop(xbin: string, pos: bigint, n: bigint, cva: b
     const s1 = al_wrap((s0 + slen));
     if (((off < 0n) || (al_wrap((off + 16n)) > cdataLen))) {
       throw new Error("xclo def offset out of range");
-    } else if ((al_truthy(needMap.get(sym_2)) && (!(al_truthy(xalComdatSymP(sym_2)) && symVa.has(sym_2))))) {
+    } else if ((al_truthy((needMap.get(sym_2) ?? null)) &&
+      (!(al_truthy(xalComdatSymP(sym_2)) && symVa.has(sym_2))))) {
       return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, mapPut(symVa, sym_2, al_wrap((cva + off))));
     } else {
       return xalScanXcloDefsLoop(xbin, s1, n, cva, cdataLen, needMap, symVa);
@@ -2393,7 +2394,7 @@ export function xalResolveLazyXclo(iobjs: readonly XalIdxobjpair[], cvaMap: XalI
     if ((xlen === 0n)) {
       return xalResolveLazyXclo(tail(iobjs), cvaMap, needMap, symVa);
     } else {
-      return xalResolveLazyXclo(tail(iobjs), cvaMap, needMap, xalScanXcloDefsLoop(xbin, 0n, xlen, cvaMap.get(idx), al_len(al_at(obj, 6n)), needMap, symVa));
+      return xalResolveLazyXclo(tail(iobjs), cvaMap, needMap, xalScanXcloDefsLoop(xbin, 0n, xlen, (cvaMap.get(idx) ?? null), al_len(al_at(obj, 6n)), needMap, symVa));
     }
   }
 }
@@ -2417,7 +2418,7 @@ export function xalCheckSymList(syms: XalStrlist, symVa: XalIntmap, missMap: Xal
     return [missMap, missRev];
   } else {
     const s = head(syms);
-    if ((al_truthy(symVa.get(s)) || al_truthy(missMap.get(s)))) {
+    if ((al_truthy((symVa.get(s) ?? null)) || al_truthy((missMap.get(s) ?? null)))) {
       return xalCheckSymList(tail(syms), symVa, missMap, missRev);
     } else {
       return xalCheckSymList(tail(syms), symVa, mapPut(missMap, s, true), cons(s, missRev));
@@ -2483,8 +2484,8 @@ export function xalBuildExpsSlowObj(bin: string, pos: bigint, n: bigint, cinfo: 
       (() => {
         const ar = xalU32ToI32(xalReadU32At(bin, p3));
         const np = al_wrap((p3 + 4n));
-        const drec = dups.get(fn);
-        if ((al_truthy(drec) && al_truthy(dupDone.get(fn)))) {
+        const drec = (dups.get(fn) ?? null);
+        if ((al_truthy(drec) && al_truthy((dupDone.get(fn) ?? null)))) {
           return xalBuildExpsSlowObj(bin, np, n, cinfo, dups, dupDone, symVa, mm, mr, chunks);
         } else {
           const ndone = (al_truthy(drec) ? mapPut(dupDone, fn, true) : dupDone);
@@ -2731,7 +2732,7 @@ export function xalPatchTextA64Loop(tbytes: string, tlim: bigint, textVa: bigint
         if ((kind < 2n)) {
           const rawD = al_wrap((tva - pc));
           const useV = xalA64OutsideThresh(rawD, thresh);
-          const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
+          const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? (veneerMap.get(tva) ?? null) : null) : tva);
           if ((effTva === null)) {
             return [null, ("Object " + objId + ": missing AArch64 veneer for target")];
           } else {
@@ -2985,13 +2986,18 @@ export function xalBuildPatchJobs(iobjs: readonly XalIdxobjpair[], toffsMap: Xal
     if ((work === 0n)) {
       return xalBuildPatchJobs(tail(iobjs), toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, acc);
     } else {
-      const bvas = [al_wrap((4194304n + toffsMap.get(idx))), gvaMap.get(idx), mvaMap.get(idx), cvaMap.get(idx)];
+      const bvas = [
+        al_wrap((4194304n + (toffsMap.get(idx) ?? null))),
+        (gvaMap.get(idx) ?? null),
+        (mvaMap.get(idx) ?? null),
+        (cvaMap.get(idx) ?? null)
+      ];
       const tb = al_at(obj, 3n);
       const cb = al_at(obj, 6n);
-      const vbin = vasMap.get(idx);
+      const vbin = (vasMap.get(idx) ?? null);
       const oid = al_at(obj, 0n);
       const basek = al_wrap((idx << 3n));
-      const jobA64 = (al_truthy(a64Cfg) ? [(al_at(a64Cfg, 0n)).get(idx), al_at(a64Cfg, 1n)] : null);
+      const jobA64 = (al_truthy(a64Cfg) ? [((al_at(a64Cfg, 0n)).get(idx) ?? null), al_at(a64Cfg, 1n)] : null);
       if (((workers > 1n) && (trlen >= 32768n))) {
         const tlen = al_len(tb);
         const q1 = ((trlen >> 2n) & -8n);
@@ -3086,22 +3092,22 @@ export function xalEmitTextsPatched(iobjs: readonly XalIdxobjpair[], toffsMap: X
     const pair = head(iobjs);
     const idx = head(pair);
     const obj = tail(pair);
-    const objOff = toffsMap.get(idx);
+    const objOff = (toffsMap.get(idx) ?? null);
     const pad = al_wrap((objOff - curOff));
     const c0 = ((pad > 0n) ? cons((al_truthy(isA64) ? xalA64Nops(pad) : xalNops(pad)), chunks) : chunks);
     const basek = al_wrap((idx << 3n));
-    const s0 = pmap.get(al_wrap((basek + 1n)));
+    const s0 = (pmap.get(al_wrap((basek + 1n))) ?? null);
     const tlen = al_len(al_at(obj, 3n));
     const c1 = (
       al_truthy(s0)
         ? (() => {
-          const s1 = pmap.get(al_wrap((basek + 2n)));
-          const s2 = pmap.get(al_wrap((basek + 3n)));
-          const s3 = pmap.get(al_wrap((basek + 4n)));
+          const s1 = (pmap.get(al_wrap((basek + 2n))) ?? null);
+          const s2 = (pmap.get(al_wrap((basek + 3n))) ?? null);
+          const s3 = (pmap.get(al_wrap((basek + 4n))) ?? null);
           return cons(s3, cons(s2, cons(s1, cons(s0, c0))));
         })()
         : (() => {
-          const pr = pmap.get(basek);
+          const pr = (pmap.get(basek) ?? null);
           const tb = (al_truthy(pr) ? head(pr) : al_at(obj, 3n));
           if ((tlen > 0n)) {
             return cons(tb, c0);
@@ -3111,7 +3117,7 @@ export function xalEmitTextsPatched(iobjs: readonly XalIdxobjpair[], toffsMap: X
         })()
     );
     const endOff = al_wrap((objOff + tlen));
-    const vlist = (al_truthy(isA64) ? (al_truthy(objVlists) ? objVlists.get(idx) : null) : null);
+    const vlist = (al_truthy(isA64) ? (al_truthy(objVlists) ? (objVlists.get(idx) ?? null) : null) : null);
     if (al_truthy(vlist)) {
       const [toffV, c2] = xalEmitA64Veneers(vlist, endOff, c1);
       return xalEmitTextsPatched(tail(iobjs), toffsMap, toffV, pmap, isA64, objVlists, c2);
@@ -3127,7 +3133,7 @@ export function xalEmitInitCalls(initSyms: XalStrlist, curOff: bigint, symVa: Xa
     return [al_wrap((curOff + 2n)), cons(xalBytesOf([201n, 195n]), chunks), null];
   } else {
     const isym = head(initSyms);
-    const tva = symVa.get(isym);
+    const tva = (symVa.get(isym) ?? null);
     const rel = al_wrap((tva - al_wrap((4194304n + al_wrap((curOff + 5n))))));
     if (((rel < -2147483648n) || (rel > 2147483647n))) {
       return [0n, null, ("xa_init_program TEXT_REL32 overflow for " + isym)];
@@ -3144,12 +3150,12 @@ export function xalEmitInitCallsA64(initSyms: XalStrlist, curOff: bigint, symVa:
     return [al_wrap((curOff + 12n)), c1, null];
   } else {
     const isym = head(initSyms);
-    const tva = symVa.get(isym);
+    const tva = (symVa.get(isym) ?? null);
     const pc = al_wrap((4194304n + curOff));
     const rawD = al_wrap((tva - pc));
     const absD = ((rawD < 0n) ? al_wrap((0n - rawD)) : rawD);
     const useV = al_bool((absD >= veneerThresh));
-    const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
+    const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? (veneerMap.get(tva) ?? null) : null) : tva);
     if ((effTva === null)) {
       return [0n, null, ("xa_init_program AArch64 veneer missing for " + isym)];
     } else {
@@ -3188,8 +3194,8 @@ export function xalEmitCdatasPatched(iobjs: readonly XalIdxobjpair[], curDlen: b
     const idx = head(pair);
     const obj = tail(pair);
     const basek = al_wrap((idx << 3n));
-    const cOnly = pmap.get(al_wrap((basek + 5n)));
-    const pr = (al_truthy(cOnly) ? null : pmap.get(basek));
+    const cOnly = (pmap.get(al_wrap((basek + 5n))) ?? null);
+    const pr = (al_truthy(cOnly) ? null : (pmap.get(basek) ?? null));
     const cb = (al_truthy(cOnly) ? cOnly : (al_truthy(pr) ? tail(pr) : al_at(obj, 6n)));
     const clen = al_len(cb);
     const cdefs = al_at(obj, 10n);
@@ -3289,7 +3295,7 @@ export function xalParseRelSym(sym_2: string): unknown {
 
 /** Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set. */
 export function xalCheckOneUniq(kind: string, fn: string, oi: bigint, objUchk: XalIntmap, allUexp: XalOwnermaskmap, ownUexp: XalIntmap): unknown {
-  const exp = allUexp.get(fn);
+  const exp = (allUexp.get(fn) ?? null);
   if ((exp === null)) {
     return null;
   } else if (((stringFind(fn, "__xat_", 0n) >= 0n) && ownUexp.has(fn) && (!(al_eq(kind, sym("clo")))))) {
@@ -3298,7 +3304,7 @@ export function xalCheckOneUniq(kind: string, fn: string, oi: bigint, objUchk: X
     return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2");
   } else if ((!(head(exp) === oi))) {
     const want = tail(exp);
-    const got = objUchk.get(fn);
+    const got = (objUchk.get(fn) ?? null);
     if ((al_truthy(got) && (got === want))) {
       return null;
     } else {
@@ -3402,8 +3408,8 @@ export function xalCollectCapInfo(iobjs: readonly XalIdxobjpair[], allCexp: XalU
  * escape and fails closed.
  */
 export function xalCheckOneCap(kind: string, fn: string, oi: bigint, objEe: boolean, objCchk: XalIntmap, allCexp: XalOwnermaskmap, ownCexp: XalIntmap): unknown {
-  const exp = allCexp.get(fn);
-  const raw = objCchk.get(fn);
+  const exp = (allCexp.get(fn) ?? null);
+  const raw = (objCchk.get(fn) ?? null);
   if (((!(raw === null)) && (!al_truthy(xalCchkMaskValidP(raw))))) {
     return ("Link error: invalid CAP_CHECKED mask for " + fn);
   } else if (((exp === null) || (head(exp) === oi))) {
@@ -3567,13 +3573,13 @@ export function xalLinkXaoObjectsWithThreshStaged(objs: XalVeclist, outElf: stri
         expTblBytes(al_wrap((al_wrap((al_wrap((nExps + 1n)) * 24n)) + (al_truthy(hasBtbl) ? al_wrap((al_wrap((nBtbl + 1n)) * 24n)) : 0n)))),
         d5(al_wrap((d4a + expTblBytes))),
         d5a(al_wrap((d5 + xalAlignPad(d5, 8n)))),
-        needProf(al_bool((!al_truthy(sv5b.get("xa_prof_table"))))),
+        needProf(al_bool((!(al_truthy((sv5b.get("xa_prof_table") ?? null)))))),
         sv5c((al_truthy(needProf) ? mapPut(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) : sv5b)),
         datasz((al_truthy(needProf) ? al_wrap((d5a + 8n)) : d5a)),
         bsspad(xalAlignPad(datasz, 8n)),
         symVa0(mapPut(sv5c, "xa_bss_base", al_wrap((datavaddr + al_wrap((datasz + bsspad)))))),
         dmemsz(al_wrap((datasz + al_wrap((bsspad + bssSize))))),
-        startVa(symVa0.get("_start")),
+        startVa((symVa0.get("_start") ?? null)),
         failWhen(al_bool((startVa === null)), "Missing entry symbol '_start'"),
         (() => {
           const [vasMap0, mm1, mr1, missIobjs] = xalResolveAllObjs(iobjs, symVa0);

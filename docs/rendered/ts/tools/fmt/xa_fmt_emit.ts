@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
@@ -623,6 +625,10 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
       } else {
         return xafEmitClose(("(" + hdS + "\n" + xafEmitLinesLoop(src, args, al_wrap((col + 2n)), null)), trail, al_wrap((col + 2n)));
       }
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("type-rec"))) {
+      return xafT15EmitRecord(src, nd, hdS, args, trail, col);
+    } else if (al_eq(al_vec_get_or(nd, 6n, null), sym("t15-where-hdr"))) {
+      return xafT15EmitWhereHdr(src, nd, col);
     } else {
       return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }

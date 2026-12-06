@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 246 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -262,9 +262,29 @@ def xa_tr_ty_show(ty):
         return format_sexp(ty)
 
 # Case-insensitive structural key of a type expression, the comparison used by every signature check. A
-# `(struct X)` reference left by alias expansion keys as `x`, the type it names.
+# `(struct X)` reference left by alias expansion keys as `x`, the type it names, and every structural record keys
+# in its canonical field order, so two spellings of one record type share one key.
 def xa_tr_ty_key(ty):
-    return string_downcase(xa_tr_ty_show(xa_tr_unstruct(ty, None)))
+    return string_downcase(xa_tr_ty_show(xa_tr_unstruct(xa_tr_rec_canon(ty), None)))
+
+# Canonical spelling of a type expression: every `(record ...)` inside it with its fields sorted by key label
+# (`&open`, its row variable and `!record` kept, via Feature B's `xa-rec-sort-raw`); the identity when none.
+def xa_tr_rec_canon(ty):
+    if al_truthy(xa_tr_has_rec_p([ty])):
+        return xa_rec_sort_raw(ty)
+    else:
+        return ty
+
+# Explicit-stack test for a `record` / `!record` head anywhere inside a type expression.
+def xa_tr_has_rec_p(stk):
+    if (stk is None):
+        return None
+    elif (pairp(head(stk)) is None):
+        return xa_tr_has_rec_p(tail(stk))
+    elif al_truthy(xa_rec_type_p(head(stk))):
+        return True
+    else:
+        return xa_tr_has_rec_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))))
 
 # Replaces every `(struct X)` reference inside a type expression with `X` itself, unless `X` is one of the type
 # variables `tvs` in scope (there the reference is what keeps the struct apart from the variable).
@@ -305,11 +325,18 @@ def xa_tr_ty_ident(ty):
 # `(pair i64 str)` reads `pair_i64_str`. A `_` separator is the one byte a component may contain that a
 # z-encoded name may not, so two types of different nesting could in principle share a component;
 # `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
-# which keeps one generated helper from silently answering two targets. nil for a non-type shape.
+# which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
+# and the empty closed record `(record)` reads `record`. nil for a non-type shape.
 def xa_tr_ty_comp(ty):
+    return xa_tr_ty_comp_1(xa_tr_rec_canon(ty))
+
+# Worker of `xa-tr-ty-comp` over an already canonical type expression.
+def xa_tr_ty_comp_1(ty):
     nm = xa_tr_tyname(ty)
     if (not (nm is None)):
         return xa_tr_zenc(nm)
+    elif (al_truthy(xa_rec_type_p(ty)) and (tail(ty) is None)):
+        return xa_tr_zenc(string_downcase(str(head(ty))))
     elif (pairp(ty) and
         al_truthy(xa_proper_list_p(ty)) and
         symbolp(head(ty)) and
@@ -326,7 +353,7 @@ def xa_tr_ty_comp_args(xs, acc):
     elif ((pairp(xs) is None) or (acc is None)):
         return None
     else:
-        return xa_tr_ty_comp_args(tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_comp(head(xs))))
+        return xa_tr_ty_comp_args(tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_comp_1(head(xs))))
 
 # Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
 def xa_tr_ty_comp_join(acc, c):
@@ -399,7 +426,17 @@ def xa_tr_exp_seeded(ks, ctx):
             if (hit is None)
             else (
                 lambda rec:
-                    xa_avl_put(k, [nth(0, rec), nth(1, rec), xa_tr_exp_recs(nth(2, rec), nth(1, rec), ctx, None)], ctx)
+                    xa_avl_put(
+                        k,
+                        cons(
+                            nth(0, rec),
+                            cons(
+                                nth(1, rec),
+                                cons(xa_tr_exp_recs(nth(2, rec), xa_trmp_trec_tps(rec), ctx, None), tail(tail(tail(rec))))
+                            )
+                        ),
+                        ctx
+                    )
             )(tail(hit))
         ))
 
@@ -431,16 +468,18 @@ def xa_tr_exp_recs(recs, tp, ctx, acc):
         return reverse(acc)
     else:
         r = head(recs)
+        tvs = (tp if pairp(tp) else [tp])
         return xa_tr_exp_recs(tail(recs), tp, ctx, cons(
             [
                 nth(0, r),
                 nth(1, r),
-                xa_tr_exp_params(nth(2, r), [tp], ctx, None),
-                xa_tr_exp_ty(nth(3, r), [tp], ctx),
+                xa_tr_exp_params(nth(2, r), tvs, ctx, None),
+                xa_tr_exp_ty(nth(3, r), tvs, ctx),
                 nth(4, r),
                 nth(5, r),
                 xa_nth_safe(6, r),
-                xa_nth_safe(7, r)
+                xa_nth_safe(7, r),
+                xa_nth_safe(8, r)
             ],
             acc
         ))
@@ -479,7 +518,9 @@ def xa_tr_has_bang_p(x):
 
 # Substitutes one type-parameter name with a concrete type inside a declared type expression.
 def xa_tr_subst_tp(ty, tp, tysym):
-    if (ty is None):
+    if (tp is None):
+        return xa_trmp_subst_mode(ty, tysym)
+    elif (ty is None):
         return ty
     elif symbolp(ty):
         if al_equal(string_downcase(str(ty)), tp):
@@ -705,7 +746,7 @@ def xa_tr_parse_method(m, tdisp, tp):
     idx = xa_tr_disp_idx(params, tp, 0)
     _idx = (
         raise_err(("Trait error: method " + (mdisp + (" of trait " + (tdisp + (" must take a parameter of type " + tp))))))
-        if (idx < 0)
+        if (al_truthy(tp) and (idx < 0))
         else True
     )
     return [mlow, mdisp, params, ret, effs, idx, ctrs]
@@ -816,7 +857,11 @@ def xa_tr_parse_methods(ms, tdisp, tp, ctx, seen, acc):
             if al_truthy(xa_sb_has_p(mlow, seen))
             else True
         )
-        hit = xa_avl_get(("m:" + mlow), ctx)
+        hit = (
+            xa_avl_get(("at:" + mlow), ctx)
+            if al_truthy(xa_sb_has_p(("at:" + mlow), ctx))
+            else xa_avl_get(("m:" + mlow), ctx)
+        )
         _col = (
             True
             if (hit is None)
@@ -956,6 +1001,13 @@ def xa_tr_trait_disp(tlow, ctx):
 
 # Validates one `(trait (Name a) [:super ...] (method ...) ...)` declaration into the shared trait table.
 def xa_tr_add_trait(f, ctx):
+    if al_truthy(xa_trmp_trait_form_p(f)):
+        return xa_trmp_add_trait(f, ctx)
+    else:
+        return xa_tr_add_trait_1(f, ctx)
+
+# The Wave-T11 single-parameter path of `xa-tr-add-trait`.
+def xa_tr_add_trait_1(f, ctx):
     hdr = (nth(1, f) if pairp(tail(f)) else None)
     _sh = (
         True
@@ -967,6 +1019,7 @@ def xa_tr_add_trait(f, ctx):
     )
     disp = str(head(hdr))
     low = string_downcase(disp)
+    _sp = xa_rec_chk_decl_name(disp)
     tps = tail(hdr)
     _np = (
         True
@@ -987,7 +1040,9 @@ def xa_tr_add_trait(f, ctx):
     )
     _nmok = (
         raise_err(("Trait error: invalid trait name " + disp))
-        if (al_truthy(xa_builtin_type_name_p(xa_tr_base_name(low))) or (xa_tr_qual_name_ok_p(low) is None))
+        if (al_truthy(xa_builtin_type_name_p(xa_tr_base_name(low))) or
+            (xa_tr_qual_name_ok_p(low) is None) or
+            al_truthy(xa_decl_name_bad_p(head(hdr))))
         else True
     )
     _dup = (
@@ -1024,7 +1079,11 @@ def xa_tr_add_variants(tlow, vars, tvs, ctx):
         v = head(vars)
         vlow = (string_downcase(str(v)) if symbolp(v) else (string_downcase(str(head(v))) if (pairp(v) and symbolp(head(v))) else None))
         ctx1 = (ctx if (vlow is None) else xa_avl_put(("var:" + vlow), tlow, ctx))
-        ctx2 = (xa_tr_add_fields(vlow, tail(v), tvs, ctx1) if (al_truthy(vlow) and pairp(v)) else ctx1)
+        ctx2 = (
+            xa_trmp_note_fields(("vf:" + vlow), tlow, tvs, tail(v), xa_tr_add_fields(vlow, tail(v), tvs, ctx1))
+            if (al_truthy(vlow) and pairp(v))
+            else ctx1
+        )
         return xa_tr_add_variants(tlow, tail(vars), tvs, ctx2)
 
 # Display name of a user type header, or nil when the header is malformed.
@@ -1052,7 +1111,13 @@ def xa_tr_collect_types(forms, ctx):
                 tvs = xa_tr_hdr_tvs((tail(nth(1, f)) if pairp(nth(1, f)) else None), None)
                 c1 = xa_avl_put(("ty:" + low), disp, ctx)
                 c2 = xa_avl_put(("tyn:" + low), xa_list_len(tvs), xa_avl_put(("mk:make-" + low), low, c1))
-                return xa_tr_collect_types(tail(forms), xa_tr_add_fields(low, tail(tail(f)), tvs, c2))
+                return xa_tr_collect_types(tail(forms), xa_trmp_note_fields(
+                    ("mkf:make-" + low),
+                    low,
+                    tvs,
+                    tail(tail(f)),
+                    xa_tr_add_fields(low, tail(tail(f)), tvs, c2)
+                ))
             elif (al_truthy(disp) and al_equal(hn, "data")):
                 low = string_downcase(disp)
                 tvs = xa_tr_hdr_tvs((tail(nth(1, f)) if pairp(nth(1, f)) else None), None)
@@ -1064,6 +1129,8 @@ def xa_tr_collect_types(forms, ctx):
             elif (al_equal(hn, "__xa_data_meta") and stringp(nth(1, f))):
                 low = string_downcase(nth(1, f))
                 return xa_tr_collect_types(tail(forms), xa_avl_put(("ty:" + low), low, ctx))
+            elif (al_truthy(disp) and al_equal(hn, "type")):
+                return xa_tr_collect_types(tail(forms), xa_trat_note_alias(f, disp, ctx))
             else:
                 return xa_tr_collect_types(tail(forms), ctx)
         else:
@@ -1148,7 +1215,7 @@ def xa_tr_lower_method(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen, c
         if (pairp(d) and
             symbolp(head(d)) and
             al_truthy(xa_proper_list_p(d)) and
-            al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun")) and
+            al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun", "def-", "defun-local")) and
             pairp(tail(d)) and
             symbolp(nth(1, d)) and
             pairp(tail(tail(d))))
@@ -1507,25 +1574,7 @@ def xa_tr_lower_impl(f, ctx):
 # Tests whether an `(impl ...)` form is parameterized: its second element is the trait application and its
 # first the type-parameter list, where a concrete impl already holds a method definition.
 def xa_tr_pimpl_form_p(f):
-    return (
-        pairp(tail(f)) and
-        (
-            pairp(tail(tail(f))) and
-            (
-                pairp(nth(1, f)) and
-                (
-                    pairp(nth(2, f)) and
-                    (
-                        symbolp(head(nth(2, f))) and
-                        (
-                            al_bool((not (head(nth(2, f)) is None))) and
-                            al_bool((xa_str_in(string_downcase(str(head(nth(2, f)))), "def", "defun") is None))
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_trmp_pimpl_form_p(f)
 
 # Parses the type-parameter list of a parameterized impl into `((name Trait ...) ...)` in declaration order,
 # accepting a bare `a` for an unconstrained parameter and `(a Ord ...)` for a constrained one.
@@ -1835,7 +1884,13 @@ def xa_tr_ifm_needs_p(ifm):
         f = head(ifm)
         if (pairp(f) and
             symbolp(head(f)) and
-            al_truthy(xa_str_in(string_downcase(str(head(f))), "__xa_trait_meta", "__xa_impl_meta"))):
+            al_truthy(xa_str_in(
+                string_downcase(str(head(f))),
+                "__xa_trait_meta",
+                "__xa_impl_meta",
+                "__xa_trait_meta2",
+                "__xa_impl_meta2"
+            ))):
             return True
         else:
             return xa_tr_ifm_needs_p(tail(ifm))
@@ -1854,7 +1909,7 @@ def xa_tr_impl_owner_loop(xs):
     elif (pairp(head(xs)) and
         symbolp(head(head(xs))) and
         (not (head(head(xs)) is None)) and
-        al_truthy(xa_str_in(string_downcase(str(head(head(xs)))), "def", "defun")) and
+        al_truthy(xa_str_in(string_downcase(str(head(head(xs)))), "def", "defun", "def-", "defun-local")) and
         pairp(tail(head(xs))) and
         symbolp(nth(1, head(xs))) and
         (not (nth(1, head(xs)) is None))):
@@ -1898,7 +1953,8 @@ def xa_tr_lower_loop(forms, ctx, acc):
             if al_equal(hn, "trait"):
                 return xa_tr_lower_loop(tail(forms), ctx, acc)
             elif al_equal(hn, "impl"):
-                r = (xa_tr_lower_pimpl(f, ctx) if al_truthy(xa_tr_pimpl_form_p(f)) else xa_tr_lower_impl(f, ctx))
+                _rt = xa_trmp_chk_rec_targets(f, ctx)
+                r = (xa_trmp_lower_impl(f, ctx) if al_truthy(xa_trmp_impl_form_p(f, ctx)) else (xa_tr_lower_pimpl(f, ctx) if al_truthy(xa_tr_pimpl_form_p(f)) else xa_tr_lower_impl(f, ctx)))
                 own = xa_tr_impl_owner(f)
                 ctx1 = (tail(r) if (own is None) else xa_tr_note_owners(head(r), own, tail(r)))
                 return xa_tr_lower_loop(tail(forms), ctx1, xa_append_fast(reverse(head(r)), acc))
@@ -2011,6 +2067,7 @@ def xa_tr_pass_a(forms, seedctx):
     ctx0 = xa_tr_alias_env(forms, seedctx)
     r = xa_tr_lower_loop(forms, xa_tr_collect_traits(forms, xa_tr_collect_types(forms, ctx0)), None)
     _sup = xa_tr_chk_supers(xa_tr_impl_notes(tail(r)), tail(r))
+    _msup = xa_trmp_chk_supers(xa_trmp_notes(tail(r)), tail(r))
     return r
 
 # Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
@@ -2084,7 +2141,7 @@ def xa_tr_impl_meta_methods(ds, tlow, tylow, bp, acc):
                 symbolp(head(d)) and
                 pairp(tail(d)) and
                 symbolp(nth(1, d)) and
-                al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun")))
+                al_truthy(xa_str_in(string_downcase(str(head(d))), "def", "defun", "def-", "defun-local")))
             else None
         )
         return xa_tr_impl_meta_methods(tail(ds), tlow, tylow, bp, (
@@ -2116,9 +2173,9 @@ def xa_tr_metas_loop(forms, ctx, acc):
             hdr = nth(1, f)
             hok = (pairp(hdr) and symbolp(head(hdr)))
             if (al_equal(hn, "trait") and al_truthy(hok)):
-                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_trait_meta(string_downcase(str(head(hdr))), ctx), acc))
+                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_trmp_trait_meta_any(string_downcase(str(head(hdr))), ctx), acc))
             elif al_equal(hn, "impl"):
-                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_tr_impl_any_meta(f, hdr), acc))
+                return xa_tr_metas_loop(tail(forms), ctx, xa_tr_cons_meta(xa_trmp_impl_meta_any(f, hdr, ctx), acc))
             else:
                 return xa_tr_metas_loop(tail(forms), ctx, acc)
         else:
@@ -2138,7 +2195,7 @@ def xa_tr_metas(forms):
     if (xa_tr_decl_p(forms) is None):
         return None
     else:
-        return xa_tr_metas_loop(forms, xa_tr_collect_traits(forms, xa_tr_alias_env(forms, None)), None)
+        return xa_tr_metas_loop(forms, xa_tr_collect_traits(forms, xa_avl_put(" ?iface", True, xa_tr_alias_env(forms, None))), None)
 
 # Cheap gate: does the unit declare any `trait` or `impl` of its own?
 def xa_tr_decl_p(forms):
@@ -2199,7 +2256,11 @@ def xa_tr_seed_impl(f, ctx):
     if ((trhit is None) or al_equal(xa_list_len(f), 5)):
         return ctx
     else:
-        return xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(("i:" + (nth(1, f) + ("|" + nth(2, f)))), nth(2, f), ctx))
+        return xa_trmp_seed_note_old(
+            f,
+            tail(trhit),
+            xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(("i:" + (nth(1, f) + ("|" + nth(2, f)))), nth(2, f), ctx))
+        )
 
 # Tests whether a metadata slot holds a non-empty string, the shape every name slot of a trait or impl record
 # must take before it may seed this unit's trait table.
@@ -2300,7 +2361,9 @@ def xa_tr_valid_impl_methods_p(ms):
 # `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
 def xa_tr_valid_meta_p(m):
     h = string_downcase(str(head(m)))
-    if al_equal(h, "__xa_trait_meta"):
+    if al_truthy(xa_str_in(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat")):
+        return xa_trmp_valid_meta_p(m)
+    elif al_equal(h, "__xa_trait_meta"):
         return (
             (
                 (
@@ -2382,7 +2445,7 @@ def xa_tr_valid_meta_p(m):
 # Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit, stashing the
 # interface forms themselves so `xa-tr-alias-env` can read the type aliases they export.
 def xa_tr_seed_ctx(forms, ctx):
-    return xa_tr_seed_loop(forms, xa_avl_put(" ?ifm", forms, ctx))
+    return xa_tr_seed_loop(xa_trmp_impls_last(forms, None, None), xa_avl_put(" ?ifm", forms, ctx))
 
 # Records the variant constructors of a sibling ADT (`(("<variant>" tag (field ...) ...) ...)` of its
 # `__xa_data_meta`) so a constructor call there infers the data type, as for a local `data` declaration.
@@ -2407,6 +2470,10 @@ def xa_tr_seed_loop(forms, ctx):
                 return xa_tr_seed_loop(tail(forms), xa_tr_seed_trait(f, ctx))
             elif al_equal(hn, "__xa_impl_meta"):
                 return xa_tr_seed_loop(tail(forms), xa_tr_seed_impl(f, ctx))
+            elif al_equal(hn, "__xa_trait_meta2"):
+                return xa_tr_seed_loop(tail(forms), xa_trmp_seed_trait2(f, ctx))
+            elif al_equal(hn, "__xa_impl_meta2"):
+                return xa_tr_seed_loop(tail(forms), xa_trmp_seed_impl2(f, ctx))
             elif (al_equal(hn, "__xa_struct_meta") and stringp(nth(1, f))):
                 low = string_downcase(nth(1, f))
                 return xa_tr_seed_loop(tail(forms), xa_avl_put(("mk:make-" + low), low, xa_avl_put(("ty:" + low), low, ctx)))
@@ -3066,6 +3133,8 @@ def xa_tgx_all_syms_p(xs):
 def xa_tgx_valid_tps_p(xs):
     if (xs is None):
         return True
+    elif (pairp(xs) and al_truthy(xa_trmp_kw_p(head(xs)))):
+        return xa_trmp_tgx_where_p(head(xs), tail(xs))
     elif (pairp(xs) and al_truthy(xa_tgx_valid_tp_p(head(xs)))):
         return xa_tgx_valid_tps_p(tail(xs))
     else:
@@ -3380,23 +3449,24 @@ def xa_tgx_chk_stubs_loop(defs, used, ctx, acc):
             else xa_avl_get(("g:" + nm), ctx)
         )
         return xa_tgx_chk_stubs_loop(tail(defs), used, ctx, (
-            cons(xa_tgx_chk_stub(nm, tail(hit)), acc)
+            cons(xa_tgx_chk_stub(nm, tail(hit), ctx), acc)
             if (al_truthy(hit) and al_truthy(xa_sb_has_p(xa_tr_chk_name(nm), used)))
             else acc
         ))
 
 # The check-copy stub of one imported template from its Pass B signature record `g`.
-def xa_tgx_chk_stub(nm, g):
-    hps = xa_append_fast(xa_tr_syms(nth(10, g), None), xa_tr_eff_syms(nth(11, g), None))
+def xa_tgx_chk_stub(nm, g, ctx):
+    ab = xa_trmp_chk_tps(nm, g, xa_avl_put(" ?abs", True, xa_tr_abs_tps(nth(10, g), nth(8, g), None)), ctx)
+    hps = xa_append_fast(
+        xa_tr_syms(nth(10, g), None),
+        xa_append_fast(tail(ab), xa_tr_eff_syms(nth(11, g), None))
+    )
     nhdr = cons(string_to_symbol(xa_tr_chk_name(nm)), hps)
     body = [[sym("error"), "unreachable: cross-unit template check stub"]]
     tail_2 = (cons(nth(6, g), body) if al_truthy(nth(5, g)) else body)
-    full = (
-        cons(sym("->"), cons(head(xa_tr_split_ret(nth(4, g))), tail_2))
-        if al_truthy(nth(3, g))
-        else tail_2
-    )
-    return cons(sym("defun-local"), cons(nhdr, cons(nth(2, g), full)))
+    ret = xa_trat_fix_ty(nth(4, g), head(ab), ctx)
+    full = (cons(sym("->"), cons(head(xa_tr_split_ret(ret)), tail_2)) if al_truthy(nth(3, g)) else tail_2)
+    return cons(sym("defun-local"), cons(nhdr, cons(xa_trmp_fix_params(nth(2, g), head(ab), ctx, None), full)))
 
 # Interface items of a unit compile extended with one `(xif-sig "<fn>" <arity> <stub>)` item per function the link
 # lists of its imported templates name that no sibling `S` line already covers, so a linked private helper's unique

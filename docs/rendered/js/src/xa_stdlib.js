@@ -1752,7 +1752,7 @@ function xaStdMapVals(m, ks, acc) {
   if ((ks === null)) {
     return reverse(acc);
   } else {
-    return xaStdMapVals(m, tail(ks), cons(m.get(head(ks)), acc));
+    return xaStdMapVals(m, tail(ks), cons((m.get(head(ks)) ?? null), acc));
   }
 }
 

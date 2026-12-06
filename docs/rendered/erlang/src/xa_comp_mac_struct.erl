@@ -485,7 +485,9 @@ xa_ret_or_type_args_loop(Stk, Ctx) ->
                                             "!f64-vec",
                                             "!f32-vec",
                                             "!i32-vec",
-                                            "!u8-vec"
+                                            "!u8-vec",
+                                            "record",
+                                            "!record"
                                         ))) of
                                         true -> xa_ret_or_type_args_loop(Rem, Ctx);
                                         false -> nil
@@ -548,7 +550,9 @@ xa_split_ret_refinement_tp(Rawret, Stbl, Isstypes, Tpset) ->
                         (Ts =:= "fn") orelse
                         (Ts =:= "struct") orelse
                         (Ts =:= "?") orelse
-                        (Ts =:= "tuple")) of
+                        (Ts =:= "tuple") orelse
+                        (Ts =:= "record") orelse
+                        (Ts =:= "!record")) of
                         true -> [Rawret];
                         false ->
                             Td = xa_lookup_tdecl_info(Ts, Stbl, Isstypes),
@@ -1702,7 +1706,7 @@ xa_mac_data_put_vars(Vmeta, Tname, Base, Allv, Stbl) ->
 xa_chk_user_type_name(Nm, Pfx) ->
     case ((al_len(Nm) =:= 0) orelse (al_at(Nm, 0) =:= 33) orelse al_truthy(xa_builtin_type_name_p(Nm))) of
         true -> error((Pfx ++ (": cannot redefine builtin type " ++ Nm)));
-        false -> true
+        false -> xa_rec_chk_decl_name(Nm)
     end.
 
 %% Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.

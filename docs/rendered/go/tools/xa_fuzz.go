@@ -143,7 +143,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -166,7 +190,7 @@ func alListHeadOr(xs any, d any) any {
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -186,10 +210,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
@@ -197,6 +223,33 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // List of string tokens (argument vectors, generator pools, variable names, lines).
 type XafzStrList = []string
@@ -412,7 +465,7 @@ func xafNthList[A any](xs []A, idx int64) *A {
 	if (xs == nil) {
 		return nil
 	} else if (idx <= 0) {
-		return alHead(xs)
+		return alSliceHeadOpt(xs)
 	} else {
 		return xafNthList(alTail(xs), alWrap((idx - 1)))
 	}
@@ -694,7 +747,7 @@ func xafGenIntProg(seed int64) (int64, string) {
 	s4, v1, hbody := xafGenIntExpr(s3, 2, hvars, 0, nil)
 	s5, v2, arg1 := xafGenIntExpr(s4, 2, nil, v1, true)
 	s6, v3, arg2 := xafGenIntExpr(s5, 2, nil, v2, true)
-	s7, v4, mbody := xafGenIntExpr(s6, 3, nil, v3, nil)
+	s7, _, mbody := xafGenIntExpr(s6, 3, nil, v3, nil)
 	rn := alWrap((rnRaw + 1))
 	src := stringJoin(
 		[]any{
@@ -1602,7 +1655,7 @@ func xafPrepareLeanPrelude(leanTool string, td string) *string {
 		if (!(vecp(w1) && alEq(alAt(w1, 0), alSym("ok")))) {
 			return nil
 		} else {
-			okEx, _msgEx := xafRunCmd(
+			okEx, _ := xafRunCmd(
 	[]any{leanTool, "--file", probeAln, "--module", "FuzzCheck", "--out", probeLean},
 	"lean prelude probe",
 )
@@ -2242,7 +2295,7 @@ func xafVerifyPureCaseEx(cfg XafzCfg, td string, caseId string, mode int64, lp s
 // Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
 // !caps: (!fs !exec !try)
 func xafVerifyPureCase(cfg XafzCfg, td string, caseId string, mode int64, lp string) *string {
-	err, _lo := xafVerifyPureCaseEx(cfg, td, caseId, mode, lp)
+	err, _ := xafVerifyPureCaseEx(cfg, td, caseId, mode, lp)
 	return err
 }
 
@@ -2262,7 +2315,7 @@ func xafRunCaseEx(cfg XafzCfg, td string, caseId string, mode int64, src string)
 // Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 // !caps: (!fs !exec !try)
 func xafRunCase(cfg XafzCfg, td string, caseId string, mode int64, src string) *string {
-	err, _lo := xafRunCaseEx(cfg, td, caseId, mode, src)
+	err, _ := xafRunCaseEx(cfg, td, caseId, mode, src)
 	return err
 }
 
@@ -2804,7 +2857,7 @@ func xafRunJitShard(cfg XafzCfg, td string, drvLp string, shardId int64, startI 
 			if (ok2 == nil) {
 				return out2, 0, 0
 			} else {
-				pok2, resMap2, _t22, perr2 := xafParseBatchOutLoop(out2, 0, alLen(out2), shardN, 0, map[any]any{}, nil, 0)
+				pok2, resMap2, _, perr2 := xafParseBatchOutLoop(out2, 0, alLen(out2), shardN, 0, map[any]any{}, nil, 0)
 				if (pok2 == nil) {
 					return alCat("jit-batch Run 2 failed: ", alOr(perr2, func() any { return "unknown" })), 0, 0
 				} else {
@@ -2848,7 +2901,7 @@ func xafRunJitBatch(cfg XafzCfg, td string, jitN int64, seed int64) (*string, in
 		return nil, 0, 0
 	} else {
 		drvLp := xafPathJoin(td, "jit_batch_drv.aln")
-		_s2, dataSrc, evalCases, t2Cases := xafGenJitBatchLoop(0, jitN, (seed ^ 1659781337), nil, nil, nil)
+		_, dataSrc, evalCases, t2Cases := xafGenJitBatchLoop(0, jitN, (seed ^ 1659781337), nil, nil, nil)
 		writeFile(drvLp, xafJitBatchDriverSrc())
 		return xafRunJitShard(cfg, td, drvLp, 0, 0, jitN, dataSrc, evalCases, t2Cases)
 	}
@@ -3512,7 +3565,7 @@ func xafDefaultPath(dir *string, name string) string {
 // Populate an unset tool-path config key with its default sibling executable path.
 func xafFillDefault(cfg XafzCfg, key string, name string, dir *string) XafzCfg {
 	if (alMapGetOr(cfg, key, nil) == nil) {
-		return alPut(cfg, key, xafDefaultPath(dir, name))
+		return alNarrow[XafzCfg](alPut(cfg, key, xafDefaultPath(dir, name)))
 	} else {
 		return cfg
 	}

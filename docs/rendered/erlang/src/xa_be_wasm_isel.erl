@@ -127,7 +127,7 @@ xa_be_wasm_int_val(N, Mc, Acc) ->
     case al_truthy(xa_be_a64_fixnum_fits(N)) of
         true -> al_cons(xa_obj_wasm_i64_const((N * 8), Acc), Mc);
         false ->
-            Pr = xa_cmod_intern_big(number_to_string(N), maps:get("cmod", Mc, nil)),
+            Pr = xa_cmod_intern_big(al_str(N), maps:get("cmod", Mc, nil)),
             Cm = al_cdr(Pr),
             Lbl = xa_obj_sym("xbig_", al_car(Pr), Cm),
             al_cons(xa_be_wasm_load_cell(Lbl, Acc), al_put(Mc, "cmod", Cm))
@@ -223,7 +223,7 @@ xa_be_wasm_data_const(Lbl, Boxed, Fx, Mc, Acc) ->
                             false -> case (Kind =:= "bigint") of
                                 true -> Dec = case is_list(Payload) of
                                     true -> Payload;
-                                    false -> number_to_string(Payload)
+                                    false -> al_str(Payload)
                                 end,
                                 Pr = xa_cmod_intern_big(Dec, maps:get("cmod", Mc, nil)),
                                 Cm_2 = al_cdr(Pr),

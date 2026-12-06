@@ -497,6 +497,7 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
         const vnm = al_vec_ref(fr, 1n);
         const vexp = al_vec_ref(fr, 2n);
         const oenv = al_vec_ref(fr, 3n);
+        const _bc = (al_equal(val, "__err__") ? true : xaGtrecChkBinderCast(val, vexp, head(dyn), "setq"));
         if ((al_equal(val, "__err__") || ((val === null) && (xaGtypEffCastBadP(vexp, head(dyn)) === null)))) {
           return xaGtypCont(val, oenv, rem, state, dyn);
         } else {
@@ -705,6 +706,7 @@ function xaGtypContAt11(val, fr, rem, state, dyn) {
   } else if (al_equal(cval, "__err__")) {
     return xaGtypCont(declt, oenv, rem, state, dyn);
   } else {
+    const _bc = xaGtrecChkBinderCast(cval, declt, head(dyn), "let binder");
     const ur0 = xaGtypCompatOne(cval, declt, dyn);
     const ur = (al_truthy(head(ur0)) ? ur0 : xaGtypLitFit(al_vec_ref(fr, 3n), cval, declt, oenv, state, dyn));
     if (al_truthy(head(ur))) {
@@ -725,6 +727,7 @@ function xaGtypContAt11(val, fr, rem, state, dyn) {
         (!(al_truthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk))))))) {
         throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": function effect " + (xaGtypFmtEff(xaGtypFnEff(da)) + (" exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dk))))))));
       } else {
+        const _w = xaGtrecRaiseWhy(state, cval, declt, head(dyn));
         throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": let binding expected " + (xaGtypFmtEval(declt, head(dyn), null) + (", got " + xaGtypFmtEval(cval, head(dyn), null)))))));
       }
     }
@@ -766,6 +769,7 @@ function xaGtypChkRet(expr, env, exp, state, dyn) {
       (!(al_truthy(xaGtypEffSubP(xaGtypFnEff(dtr), xaGtypFnEff(dexp))))))) {
       throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": function effect " + (xaGtypFmtEff(xaGtypFnEff(dtr)) + (" exceeds expected " + xaGtypFmtEff(xaGtypFnEff(dexp))))))));
     } else {
+      const _w = xaGtrecRaiseWhy(state, tr, exp, head(dyn1));
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": return expected " + (xaGtypFmtEval(exp, head(dyn1), null) + (", got " + xaGtypFmtEval(tr, head(dyn1), null)))))));
     }
   }
@@ -1267,7 +1271,7 @@ function xaGtypStaleP(cs, ctm, s) {
   } else if ((cs === null)) {
     return null;
   } else {
-    const c = ctm.get(head(cs));
+    const c = (ctm.get(head(cs)) ?? null);
     if (((!(c === null)) && (c > s))) {
       return true;
     } else {
@@ -1293,19 +1297,19 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
     const fn = head(names);
     const old = xaSbGetVal(fn, grtbl);
     if ((al_truthy(xaGtypWidenedP(old)) ||
-      ((full === null) && (xaGtypStaleP(deps.get(fn), ctm, itm.get(fn)) === null)))) {
+      ((full === null) && (xaGtypStaleP((deps.get(fn) ?? null), ctm, (itm.get(fn) ?? null)) === null)))) {
       return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, chg, full, deps, clk, itm, ctm);
     } else {
-      const frec = funs.get(fn);
+      const frec = (funs.get(fn) ?? null);
       const params = nth(2n, frec);
       const body = nth(3n, frec);
       const midx = (al_truthy(hasGen) ? xaSbGetVal(" ?gfn-mono", st0) : null);
-      const mono = ((midx === null) ? null : midx.get(fn));
+      const mono = ((midx === null) ? null : (midx.get(fn) ?? null));
       const fnidx = ((mono === null) ? xaSbGetVal(" ?ft2-norm", st0) : null);
-      const fnent = ((fnidx === null) ? null : fnidx.get(fn));
+      const fnent = ((fnidx === null) ? null : (fnidx.get(fn) ?? null));
       const sktmap = ((!(mono === null)) ? null : ((hasGen === null) ? null : (() => {
         const tpidx = xaSbGetVal(" ?gfntp-index", st0);
-        const fntps = ((tpidx === null) ? null : tpidx.get(fn));
+        const fntps = ((tpidx === null) ? null : (tpidx.get(fn) ?? null));
         if ((fntps === null)) {
           return null;
         } else {
@@ -1314,7 +1318,7 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
       })()));
       const ptypes0 = ((!(mono === null)) ? al_at(mono, 1n) : ((!(fnent === null)) ? al_at(fnent, 1n) : (() => {
         const gidx = (al_truthy(hasGen) ? xaSbGetVal(" ?gfn-index", st0) : null);
-        const ghit = ((gidx === null) ? null : gidx.get(fn));
+        const ghit = ((gidx === null) ? null : (gidx.get(fn) ?? null));
         if ((ghit === null)) {
           const fhit = xaSbGetVal(fn, ft2);
           if ((fhit === null)) {
@@ -1327,7 +1331,7 @@ function xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wl
         }
       })()));
       const ptypes = xaRestFixPtypes(fn, st0, ptypes0);
-      const mset = msets.get(fn);
+      const mset = (msets.get(fn) ?? null);
       const r1 = xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w);
       const inf1 = head(r1);
       const good = (al_bool((!(inf1 === null))) && al_bool((!(al_equal(inf1, "__err__")))));
@@ -1391,7 +1395,7 @@ function xaGtypNameSymSet(names, nset, acc) {
   } else {
     const fn = head(names);
     const low = stringDowncase(al_str(fn));
-    const canon = nset.get(low);
+    const canon = (nset.get(low) ?? null);
     const a1 = mapPut(acc, stringToSymbol(fn), canon);
     const a2 = (al_equal(low, fn) ? a1 : mapPut(a1, stringToSymbol(low), canon));
     return xaGtypNameSymSet(tail(names), nset, a2);
@@ -1418,7 +1422,7 @@ function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, s
         return xaGtypBodyCallees(head(stk), tail(stk), nset, nsym, self, selfS, selfLs, seen, acc, true);
       }
     } else {
-      const r0 = nsym.get(hd);
+      const r0 = (nsym.get(hd) ?? null);
       if ((!(r0 === null))) {
         const add = al_bool((!(al_truthy(xaSbHasP(r0, seen)))));
         const a1 = (al_truthy(add) ? cons(r0, acc) : acc);
@@ -1436,7 +1440,7 @@ function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, s
         if (al_truthy(xaStrHasUpperP(s, 0n, slen))) {
           const k = stringDowncase(s);
           const isSelf = al_equal(k, self);
-          const r = ((!al_truthy(isSelf)) ? nset.get(k) : null);
+          const r = ((!al_truthy(isSelf)) ? (nset.get(k) ?? null) : null);
           const add = (al_truthy(r) ? al_bool((!(al_truthy(xaSbHasP(r, seen))))) : null);
           const a1 = (al_truthy(add) ? cons(r, acc) : acc);
           const sn1 = (al_truthy(add) ? xaSbPut(r, true, seen) : seen);
@@ -1486,8 +1490,8 @@ function xaGtypInferNamesIdx(names, funs, gidx, acc) {
     return reverse(acc);
   } else {
     const fn = head(names);
-    const body = nth(3n, funs.get(fn));
-    const rawret = ((gidx === null) ? null : tail(gidx.get(fn)));
+    const body = nth(3n, (funs.get(fn) ?? null));
+    const rawret = ((gidx === null) ? null : tail((gidx.get(fn) ?? null)));
     return xaGtypInferNamesIdx(tail(names), funs, gidx, ((al_truthy(body) && (rawret === null)) ? cons(fn, acc) : acc));
   }
 }
@@ -1502,7 +1506,7 @@ function xaGtypCallGraph(ns, nset, nsym, funs, deps, selfs) {
     return cons(deps, selfs);
   } else {
     const fn = head(ns);
-    const body = nth(3n, funs.get(fn));
+    const body = nth(3n, (funs.get(fn) ?? null));
     const low = stringDowncase(fn);
     const rel = (
       al_truthy(body)
@@ -1531,7 +1535,7 @@ function xaGtypRdepsLoop(ns, deps, rdeps) {
   if ((ns === null)) {
     return rdeps;
   } else {
-    return xaGtypRdepsLoop(tail(ns), deps, xaGtypAddCallers(deps.get(head(ns)), head(ns), rdeps));
+    return xaGtypRdepsLoop(tail(ns), deps, xaGtypAddCallers((deps.get(head(ns)) ?? null), head(ns), rdeps));
   }
 }
 
@@ -1557,14 +1561,14 @@ function xaGtypTopoLoop(todo, stk, deps, seen, active, acc) {
       return xaGtypTopoLoop(todo, cons(cons(fn, tail(rem)), rest), deps, seen, active, acc);
     } else {
       const c = head(rem);
-      return xaGtypTopoLoop(todo, cons(cons(c, deps.get(c)), cons(cons(fn, tail(rem)), rest)), deps, mapPut(seen, c, true), active, acc);
+      return xaGtypTopoLoop(todo, cons(cons(c, (deps.get(c) ?? null)), cons(cons(fn, tail(rem)), rest)), deps, mapPut(seen, c, true), active, acc);
     }
   } else if ((todo === null)) {
     return reverse(acc);
   } else if (seen.has(head(todo))) {
     return xaGtypTopoLoop(tail(todo), stk, deps, seen, active, acc);
   } else {
-    return xaGtypTopoLoop(tail(todo), [cons(head(todo), deps.get(head(todo)))], deps, mapPut(seen, head(todo), true), active, acc);
+    return xaGtypTopoLoop(tail(todo), [cons(head(todo), (deps.get(head(todo)) ?? null))], deps, mapPut(seen, head(todo), true), active, acc);
   }
 }
 
@@ -1628,18 +1632,18 @@ function xaGtypChkDefunsIdx(names, funs, ft2, st0, hasGen, gidx, midx, tpidx, ef
     return w;
   } else {
     const fn = head(names);
-    const frec = funs.get(fn);
+    const frec = (funs.get(fn) ?? null);
     const params = nth(2n, frec);
     const body = nth(3n, frec);
     if ((body === null)) {
       return xaGtypChkDefunsIdx(tail(names), funs, ft2, st0, hasGen, gidx, midx, tpidx, efidx, fnidx, msets, grtbl, wlim, w);
     } else {
-      const mono = ((midx === null) ? null : midx.get(fn));
-      const fnent = (((mono === null) && (!(fnidx === null))) ? fnidx.get(fn) : null);
-      const ghit = (((!(mono === null)) || (gidx === null)) ? null : gidx.get(fn));
+      const mono = ((midx === null) ? null : (midx.get(fn) ?? null));
+      const fnent = (((mono === null) && (!(fnidx === null))) ? (fnidx.get(fn) ?? null) : null);
+      const ghit = (((!(mono === null)) || (gidx === null)) ? null : (gidx.get(fn) ?? null));
       const rawps = ((ghit === null) ? null : head(ghit));
       const rawret = ((ghit === null) ? null : tail(ghit));
-      const fntps = (((!(mono === null)) || (tpidx === null)) ? null : tpidx.get(fn));
+      const fntps = (((!(mono === null)) || (tpidx === null)) ? null : (tpidx.get(fn) ?? null));
       const sktmap0 = ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null));
       const sktmap = (
         ((mono === null) && (!(efidx === null)) && efidx.has(fn))
@@ -1669,7 +1673,7 @@ function xaGtypChkDefunsIdx(names, funs, ft2, st0, hasGen, gidx, midx, tpidx, ef
           return rbase;
         }
       })())));
-      const mset = msets.get(fn);
+      const mset = (msets.get(fn) ?? null);
       const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
       const state = xaGtypMakeState(fn, funs, ft2, st0, mset, grtbl, null, sktmap, wlim);
       const dyn0 = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, xaGtypInitDyn(st0, wlim, w));
@@ -1690,11 +1694,11 @@ function xaGtypIndexAll(keys, st0, gidx, tpidx, efidx, hasUstd, hasSd) {
     const k = head(keys);
     const n = al_len(k);
     if (((n >= 6n) && al_truthy(stringEqAt(k, 0n, " ?gfn:")))) {
-      return xaGtypIndexAll(tail(keys), st0, mapPut(gidx, al_sub(k, 6n, n), st0.get(k)), tpidx, efidx, hasUstd, hasSd);
+      return xaGtypIndexAll(tail(keys), st0, mapPut(gidx, al_sub(k, 6n, n), (st0.get(k) ?? null)), tpidx, efidx, hasUstd, hasSd);
     } else if (((n >= 8n) && al_truthy(stringEqAt(k, 0n, " ?gfntp:")))) {
-      return xaGtypIndexAll(tail(keys), st0, gidx, mapPut(tpidx, al_sub(k, 8n, n), st0.get(k)), efidx, hasUstd, hasSd);
+      return xaGtypIndexAll(tail(keys), st0, gidx, mapPut(tpidx, al_sub(k, 8n, n), (st0.get(k) ?? null)), efidx, hasUstd, hasSd);
     } else if (((n >= 9n) && al_truthy(stringEqAt(k, 0n, " ?gfneff:")))) {
-      return xaGtypIndexAll(tail(keys), st0, gidx, tpidx, mapPut(efidx, al_sub(k, 9n, n), st0.get(k)), hasUstd, hasSd);
+      return xaGtypIndexAll(tail(keys), st0, gidx, tpidx, mapPut(efidx, al_sub(k, 9n, n), (st0.get(k) ?? null)), hasUstd, hasSd);
     } else if (((hasUstd === null) && (n >= 11n) && al_truthy(stringEqAt(k, 0n, " ?user_std:")))) {
       return xaGtypIndexAll(tail(keys), st0, gidx, tpidx, efidx, true, hasSd);
     } else if (((hasSd === null) &&
@@ -1716,7 +1720,7 @@ function xaGtypBuildMono(ks, gidx, tpidx, efidx, alltp, st0, acc) {
     return acc;
   } else {
     const fn = head(ks);
-    const ghit = gidx.get(fn);
+    const ghit = (gidx.get(fn) ?? null);
     const rawps = head(ghit);
     const rawret = tail(ghit);
     if (((al_truthy(tpidx) && tpidx.has(fn)) || (al_truthy(efidx) && efidx.has(fn)))) {
@@ -1755,7 +1759,7 @@ function xaGtypBuildFt2Norm(ks, ft2, gidx, hasGen, st0, acc) {
     if ((al_truthy(gidx) && gidx.has(fn))) {
       return xaGtypBuildFt2Norm(tail(ks), ft2, gidx, hasGen, st0, acc);
     } else {
-      const fhit = ft2.get(fn);
+      const fhit = (ft2.get(fn) ?? null);
       const ptypes = xaGtypNormList(head(fhit), null);
       const rbase = xaGtypNormBase(tail(fhit));
       const rt = ((al_truthy(hasGen) && al_truthy(xaTypStypesGenericP(rbase, st0))) ? null : rbase);
@@ -1775,7 +1779,7 @@ function xaGtypIndexRaws(keys, st0, acc) {
     const n = al_len(k);
     const a1 = (
       ((n >= 6n) && al_truthy(stringEqAt(k, 0n, " ?gfn:")))
-        ? xaSbPut(al_sub(k, 6n, n), st0.get(k), acc)
+        ? xaSbPut(al_sub(k, 6n, n), (st0.get(k) ?? null), acc)
         : acc
     );
     return xaGtypIndexRaws(tail(keys), st0, a1);
@@ -1937,7 +1941,7 @@ function xaTypChkDefuns(names, funs, ftypes, stypes, msets) {
       const fhit = xaSbGetVal(fn, ftypes);
       const ptypes = ((fhit === null) ? null : head(fhit));
       const ret = ((fhit === null) ? 0n : tail(fhit));
-      const mset = msets.get(fn);
+      const mset = (msets.get(fn) ?? null);
       const env0 = xaTypEnvBindParams(params, ptypes, null);
       const state = [fn, ftypes, stypes, mset, null, funs];
       if (al_truthy(xaTypChkLoop(xaTypChkPushSeq(body, env0, ret, null), state))) {
@@ -2008,6 +2012,8 @@ function xaInlineTypeGuardBase(vsym, pt, st0) {
     return [sym("__xa_b_vecp"), vsym];
   } else if (al_equal(pt, "map")) {
     return [sym("__xa_b_mapp"), vsym];
+  } else if (al_truthy(xaTypRecCodeP(pt))) {
+    return xaRecGuardAst(vsym, pt, sym("inline"), st0);
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), vsym];
   } else if (al_equal(pt, "strbuf")) {

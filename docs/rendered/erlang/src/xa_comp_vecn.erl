@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_vec_make/4, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
+-export([xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_vecn_desc_suffix/1, xa_typ_vecn_len/1, xa_vecn_sym_mark/0, xa_vecn_sym_suffix/1, xa_vecn_sym_suffix_p/1, xa_vecn_desc_sym_name/1, xa_vecn_len_sym_name/1, xa_vecn_len_sym_p/1, xa_vecn_len_arg_p/1, xa_vecn_len_declared_p/5, xa_vecn_len_arg_ok_p/5, xa_vecn_norm_len/6, xa_vecn_int_lit_p/1, xa_vecn_parse/1, xa_vecn_check_len/2, xa_vecn_roles_push/2, xa_vecn_roles_push_args/2, xa_vecn_roles_loop/4, xa_vecn_roles_clash/2, xa_vecn_sig_param_types/2, xa_vecn_sig_ret_types/2, xa_vecn_chk_sig_roles/2, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_vecn_len_var_p/1, xa_vecn_len_rigid_p/1, xa_vecn_deref_len/2, xa_vecn_fmt_len/2, xa_vecn_resolve_len/2, xa_vecn_bind_len/3, xa_vecn_unify_len/3, xa_vecn_len_mismatch_msg/3, xa_vecn_arg_len_note/3, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_vec_make/4, xa_gtyp_eval_packed_vecn_ext/7, xa_vecn_fresh_len/4, xa_vecn_raw_len/4, xa_vecn_guard_and_len/3, xa_vecn_ptype_sym/1, xa_vecn_len_eq_guard/2, xa_vecn_ptype_opt_p/1, xa_vecn_len_peers/4, xa_vecn_peers_any_opt_p/2, xa_vecn_len_pair_guard/4, xa_vecn_conj_list/1, xa_vecn_len_conj/4, xa_vecn_len_guard_of/3, xa_vecn_len_guard_opt/3, xa_vecn_occs_of/2, xa_vecn_prefix_occs/3, xa_vecn_occ_peers/4, xa_vecn_occs_guards/3, xa_vecn_param_len_guard/4, xa_vecn_drop_self/3, xa_vecn_join_guard/2, xa_vecn_cw_drop_types/3, xa_vecn_ret_len_guard/4, xa_vecn_wrap_ret_len/4, xa_vecn_wrap_ret_guards/6]).
 
 %% Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
 %% itself so `(f64-vec N)` takes only the compile-time length.
@@ -242,13 +242,16 @@ xa_vecn_roles_push(Typ, Rem) ->
         end;
         false -> case al_null(case (is_list(Typ) andalso Typ =/= []) of true -> xa_proper_list_p(Typ); false -> nil end) of
             true -> Rem;
-            false -> case (is_atom(al_car(Typ)) andalso
-                (string:lowercase(al_str(al_car(Typ))) =:= "fn") andalso
-                al_pairp(al_cdr(Typ))) of
-                true -> xa_vecn_roles_push_args(xa_nth_safe(1, Typ), xa_vecn_roles_push_args(al_cdr(al_cdr(Typ)), Rem));
-                false -> case is_atom(al_car(Typ)) of
-                    true -> xa_vecn_roles_push_args(al_cdr(Typ), Rem);
-                    false -> xa_vecn_roles_push_args(Typ, Rem)
+            false -> case al_truthy(xa_rec_type_p(Typ)) of
+                true -> xa_rec_roles_push(al_cdr(Typ), Rem);
+                false -> case (is_atom(al_car(Typ)) andalso
+                    (string:lowercase(al_str(al_car(Typ))) =:= "fn") andalso
+                    al_pairp(al_cdr(Typ))) of
+                    true -> xa_vecn_roles_push_args(xa_nth_safe(1, Typ), xa_vecn_roles_push_args(al_cdr(al_cdr(Typ)), Rem));
+                    false -> case is_atom(al_car(Typ)) of
+                        true -> xa_vecn_roles_push_args(al_cdr(Typ), Rem);
+                        false -> xa_vecn_roles_push_args(Typ, Rem)
+                    end
                 end
             end
         end
@@ -271,21 +274,33 @@ xa_vecn_roles_loop(Stk, Tpset, Lens, Vals) ->
             Typ = al_car(It),
             Islen = al_cdr(It),
             Rem = al_cdr(Stk),
-            case (al_truthy(Islen) andalso is_atom(Typ)) of
-                true -> Nm = xa_vecn_len_sym_name(Typ),
-                case ((not (Nm =:= nil orelse Nm =:= [])) andalso (not al_null(xa_sb_has_p(Nm, Tpset)))) of
-                    true -> xa_vecn_roles_loop(Rem, Tpset, xa_avl_put(Nm, true, Lens), Vals);
-                    false -> xa_vecn_roles_loop(Rem, Tpset, Lens, Vals)
-                end;
-                false -> case is_atom(Typ) of
-                    true -> S = string:lowercase(al_str(Typ)),
-                    case (not al_null(xa_sb_has_p(S, Tpset))) of
-                        true -> xa_vecn_roles_loop(Rem, Tpset, Lens, xa_avl_put(S, true, Vals));
+            case ((Islen =:= row) andalso is_atom(Typ)) of
+                true -> S = string:lowercase(al_str(Typ)),
+                xa_vecn_roles_loop(
+                    Rem,
+                    Tpset,
+                    case al_truthy(xa_sb_has_p(S, Tpset)) of
+                        true -> xa_avl_put((" row:" ++ S), true, Lens);
+                        false -> Lens
+                    end,
+                    Vals
+                );
+                false -> case (al_truthy(Islen) andalso is_atom(Typ)) of
+                    true -> Nm = xa_vecn_len_sym_name(Typ),
+                    case ((not (Nm =:= nil orelse Nm =:= [])) andalso (not al_null(xa_sb_has_p(Nm, Tpset)))) of
+                        true -> xa_vecn_roles_loop(Rem, Tpset, xa_avl_put(Nm, true, Lens), Vals);
                         false -> xa_vecn_roles_loop(Rem, Tpset, Lens, Vals)
                     end;
-                    false -> case ((is_list(Typ) andalso Typ =/= []) andalso al_truthy(xa_proper_list_p(Typ))) of
-                        true -> xa_vecn_roles_loop(xa_vecn_roles_push(Typ, Rem), Tpset, Lens, Vals);
-                        false -> xa_vecn_roles_loop(Rem, Tpset, Lens, Vals)
+                    false -> case is_atom(Typ) of
+                        true -> S_1 = string:lowercase(al_str(Typ)),
+                        case (not al_null(xa_sb_has_p(S_1, Tpset))) of
+                            true -> xa_vecn_roles_loop(Rem, Tpset, Lens, xa_avl_put(S_1, true, Vals));
+                            false -> xa_vecn_roles_loop(Rem, Tpset, Lens, Vals)
+                        end;
+                        false -> case ((is_list(Typ) andalso Typ =/= []) andalso al_truthy(xa_proper_list_p(Typ))) of
+                            true -> xa_vecn_roles_loop(xa_vecn_roles_push(Typ, Rem), Tpset, Lens, Vals);
+                            false -> xa_vecn_roles_loop(Rem, Tpset, Lens, Vals)
+                        end
                     end
                 end
             end
@@ -335,6 +350,7 @@ xa_vecn_chk_sig_roles(Hi, Args) ->
             Stk = xa_vecn_sig_ret_types(al_cdr(al_cdr(Args)), xa_vecn_sig_param_types(al_nth(1, Args), nil)),
             Rr = xa_vecn_roles_loop(Stk, Tpset, nil, nil),
             Bad = xa_vecn_roles_clash(xa_avl_keys_stk([al_car(Rr)], nil), al_cdr(Rr)),
+            _Rw = xa_rec_chk_row_roles(xa_avl_keys_stk([al_car(Rr)], nil), al_car(Rr), al_cdr(Rr), al_nth(0, Hi)),
             case (Bad =:= nil orelse Bad =:= []) of
                 true -> true;
                 false -> error(("Type error in " ++ (al_nth(0, Hi) ++ (": parameter " ++ (Bad ++ " is used both as a vector length and as a value type; use two separate parameters")))))
@@ -855,7 +871,11 @@ xa_vecn_len_conj(Psym, Popt, Peers, Acc) ->
 %% the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
 %% emitted), and the nil-tolerant pairwise conjunction otherwise.
 xa_vecn_len_guard_of(Psym, Pt, Peers) ->
-    Popt = xa_vecn_ptype_opt_p(Pt),
+    xa_vecn_len_guard_opt(Psym, xa_vecn_ptype_opt_p(Pt), Peers).
+
+%% `xa-vecn-len-guard-of` for a value (a parameter symbol or a pure record field read) whose nullability `popt`
+%% the caller already knows.
+xa_vecn_len_guard_opt(Psym, Popt, Peers) ->
     case (Peers =:= nil orelse Peers =:= []) of
         true -> nil;
         false -> case al_truthy(xa_vecn_peers_any_opt_p(Popt, Peers)) of
@@ -864,18 +884,73 @@ xa_vecn_len_guard_of(Psym, Pt, Peers) ->
         end
     end.
 
-%% Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
-%% walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
-xa_vecn_param_len_guard(Psym, Pt, Rparams, Rptypes) ->
+%% Symbolic-length occurrences `(expr name nullable)` of one parameter or result: the value itself when its type
+%% has a symbolic length, then every record field (Wave-T15) with one, read through `__xa_b_map-get`.
+xa_vecn_occs_of(Psym, Pt) ->
     Nm = xa_vecn_ptype_sym(Pt),
+    Rs = xa_rec_len_occs(Psym, Pt),
     case (Nm =:= nil orelse Nm =:= []) of
-        true -> nil;
+        true -> Rs;
+        false -> al_cons([Psym, Nm, xa_vecn_ptype_opt_p(Pt)], Rs)
+    end.
+
+%% Every occurrence of the parameters of a reversed prefix, in source order.
+xa_vecn_prefix_occs(Rparams, Rptypes, Acc) ->
+    case ((Rparams =:= nil orelse Rparams =:= []) orelse (Rptypes =:= nil orelse Rptypes =:= [])) of
+        true -> Acc;
         false ->
-            xa_vecn_len_guard_of(
-                Psym,
-                Pt,
-                xa_vecn_drop_self(xa_vecn_len_peers(Rparams, Rptypes, Nm, nil), Psym, nil)
+            xa_vecn_prefix_occs(
+                al_cdr(Rparams),
+                al_cdr(Rptypes),
+                xa_append_fast(xa_vecn_occs_of(al_car(Rparams), al_car(Rptypes)), Acc)
             )
+    end.
+
+%% Peer cells `(expr . nullable)` of the earlier occurrences sharing name `nm`, in source order, without `self`.
+xa_vecn_occ_peers(Occs, Nm, Self, Acc) ->
+    case (Occs =:= nil orelse Occs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((al_nth(1, al_car(Occs)) =:= Nm) andalso (not (al_nth(0, al_car(Occs)) =:= Self))) of
+            true -> xa_vecn_occ_peers(
+                al_cdr(Occs),
+                Nm,
+                Self,
+                al_cons(al_cons(al_nth(0, al_car(Occs)), al_nth(2, al_car(Occs))), Acc)
+            );
+            false -> xa_vecn_occ_peers(al_cdr(Occs), Nm, Self, Acc)
+        end
+    end.
+
+%% Conjoined length guards of the occurrences `own` against all earlier occurrences (`prior`, then the earlier
+%% ones of `own` itself).
+xa_vecn_occs_guards(Own, Prior, Acc) ->
+    case (Own =:= nil orelse Own =:= []) of
+        true -> xa_vecn_conj_list(lists:reverse(Acc));
+        false ->
+            O = al_car(Own),
+            G = xa_vecn_len_guard_opt(
+                al_nth(0, O),
+                al_nth(2, O),
+                xa_vecn_occ_peers(Prior, al_nth(1, O), al_nth(0, O), nil)
+            ),
+            xa_vecn_occs_guards(
+                al_cdr(Own),
+                xa_append_fast(Prior, [O]),
+                case (G =:= nil orelse G =:= []) of
+                    true -> Acc;
+                    false -> al_cons(G, Acc)
+                end
+            )
+    end.
+
+%% Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
+%% walked before it, or `nil` when no length of it is symbolic and shared. Record parameters contribute their
+%% fields' lengths (Wave-T15), nil-tolerant below an optional key.
+xa_vecn_param_len_guard(Psym, Pt, Rparams, Rptypes) ->
+    Own = xa_vecn_occs_of(Psym, Pt),
+    case (Own =:= nil orelse Own =:= []) of
+        true -> nil;
+        false -> xa_vecn_occs_guards(Own, xa_vecn_prefix_occs(Rparams, Rptypes, nil), nil)
     end.
 
 %% Removes the parameter itself from its own peer group, so a repeated binder name never compares a value
@@ -917,7 +992,7 @@ xa_vecn_cw_drop_types(Pts, Drops, Acc) ->
                 end,
                 al_cons(case ((is_list(Drops) andalso Drops =/= []) andalso
                     al_truthy(al_car(Drops)) andalso
-                    al_null(xa_vecn_ptype_sym(al_car(Pts)))) of
+                    al_null(xa_vecn_occs_of(x, al_car(Pts)))) of
                     true -> 0;
                     false -> al_car(Pts)
                 end, Acc)
@@ -929,12 +1004,12 @@ xa_vecn_cw_drop_types(Pts, Drops, Acc) ->
 %% reads as `n`, and without this check a body may return a vector of any length, which later indexes and
 %% `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
 xa_vecn_ret_len_guard(Rsym, Rtype, Params, Ptypes) ->
-    Nm = xa_vecn_ptype_sym(Rtype),
-    case (Nm =:= nil orelse Nm =:= []) of
+    Own = xa_vecn_occs_of(Rsym, Rtype),
+    case (Own =:= nil orelse Own =:= []) of
         true -> nil;
         false ->
             Rp = xa_air_l_cmod_rev_param_types(Params, Ptypes, nil, nil),
-            xa_vecn_len_guard_of(Rsym, Rtype, xa_vecn_len_peers(al_car(Rp), al_cdr(Rp), Nm, nil))
+            xa_vecn_occs_guards(Own, xa_vecn_prefix_occs(al_car(Rp), al_cdr(Rp), nil), nil)
     end.
 
 %% Wraps a definition body in its symbolic-length return check, binding the result once so the body is

@@ -246,12 +246,12 @@ export namespace acr_redis {
       return ok(acc);
     } else {
       const kv = head(xs);
-      const __xar_m = encodeDepthAcc(head(kv), depth, acc);
+      const __xar_m = encodeDepthAcc(kv[0], depth, acc);
       if (false) {
         return err(e);
       }
       if (false) {
-        const __xar_m_2 = encodeDepthAcc(tail(kv), depth, acc1);
+        const __xar_m_2 = encodeDepthAcc(kv[1], depth, acc1);
         if (false) {
           return err(e);
         }
@@ -1032,7 +1032,7 @@ export namespace acr_redis {
             return err("limit: RESP frame buffer exceeded 16 MiB");
           } else {
             const np = respNeed(joined);
-            return respFill(fd, [joined], total, total, head(np), tail(np), deadline, true);
+            return respFill(fd, [joined], total, total, np[0], np[1], deadline, true);
           }
         } else {
           return err(e);
@@ -1094,8 +1094,8 @@ export namespace acr_redis {
   // local
   /** @caps !io */
   function readOneResp(fd: bigint, cur: [string, bigint], deadline: bigint): Result<[RespVal, [string, bigint]], string> {
-    const buf = head(cur);
-    const pos = tail(cur);
+    const buf = cur[0];
+    const pos = cur[1];
     const __xar_m = respDecodeAt(buf, pos);
     if (false) {
       return ok(cons(head(p), cons(buf, tail(p))));
@@ -1104,7 +1104,7 @@ export namespace acr_redis {
       if (al_truthy(errIncompleteP(e))) {
         const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
         const np = respNeed(rest);
-        return respFill(fd, [rest], al_len(rest), al_len(rest), head(np), tail(np), deadline, true);
+        return respFill(fd, [rest], al_len(rest), al_len(rest), np[0], np[1], deadline, true);
       } else {
         return err(e);
       }
@@ -1158,8 +1158,8 @@ export namespace acr_redis {
   /** Compact a cursor to its unread tail, copying at most once per request. */
   // local
   function curRest(cur: [string, bigint]): string {
-    const buf = head(cur);
-    const pos = tail(cur);
+    const buf = cur[0];
+    const pos = cur[1];
     if ((pos === 0n)) {
       return buf;
     } else if ((pos >= al_len(buf))) {
@@ -1779,8 +1779,8 @@ export namespace acr_redis {
     const st1 = makePoolst(
       poolstIdle(st),
       waitersWithout(poolstWaiters(st), p, null),
-      head(reaped),
-      al_wrap((poolstOpen(st) - tail(reaped))),
+      reaped[0],
+      al_wrap((poolstOpen(st) - reaped[1])),
       poolstPending(st),
       pidRemove(poolstMons(st), p, null),
       poolstStopping(st)

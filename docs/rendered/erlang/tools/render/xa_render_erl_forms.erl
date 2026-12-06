@@ -46,7 +46,7 @@ xar_erl_render_defun(Form, IsLocal, IsMacro, Env0, Stbl, Doc, Annotate) ->
     {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
     Lenvs = xar_t12_len_tparams(Form, TparamsAll),
     Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
-    Params = al_car(al_cdr(al_cdr(Form))),
+    Params = xar_append_fast(xar_t15_erl_where_params(al_car(al_cdr(Form))), al_car(al_cdr(al_cdr(Form)))),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_erl_env_kw(Env0),
     Cm = xar_erl_env_curmod(Env0),
@@ -107,14 +107,14 @@ end ++ ".\n");
     end,
     Bounds = xar_tparam_bounds(Tparams, xar_hdr_constraints(al_car(al_cdr(Form))), nil),
     Benv = al_vec([#{}, #{}, Kw, Cm, xar_erl_env_aliases(Env0), xar_erl_env_unqual(Env0)]),
-    ReqCmt = case al_truthy(xar_any_bounds_p(Bounds)) of
-        true ->
-            ("% requires: " ++ xar_sanitize_comment(
+    ReqCmt = (case al_truthy(xar_any_bounds_p(Bounds)) of
+    true ->
+        ("% requires: " ++ xar_sanitize_comment(
     xar_bounds_note_in(xar_pascal_tparams(Tparams, Kw, nil), Bounds, Benv, Stbl, Kw, "py", nil),
     nil
 ) ++ "\n");
-        false -> ""
-    end,
+    false -> ""
+end ++ xar_t15_erl_where_comment(al_car(al_cdr(Form)), Env1, StblTp)),
     LocCmt = case al_truthy(IsMacro) of
         true -> "% @macro\n";
         false -> case al_truthy(IsLocal) of
@@ -489,84 +489,87 @@ xar_erl_tvar_used_list_p(Tp, Xs) ->
 
 %% Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
 xar_erl_tvar_used_p(Tp, Ty) ->
-    case is_atom(Ty) of
-        true -> {values, _Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        (Nm =:= Tp);
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> {values, _Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = al_cdr(Ty),
-            case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec") orelse (Hn =:= "?")) of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true ->
-                        xar_erl_tvar_used_p(Tp, al_car(Args));
-                    false -> nil
-                end;
-                false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
-                    true -> case case (is_list(Args) andalso Args =/= []) of
+    case al_truthy(xar_t15_record_p(Ty)) of
+        true -> xar_t15_erl_record_tvar_used_p(Tp, Ty);
+        false -> case is_atom(Ty) of
+            true -> {values, _Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+            (Nm =:= Tp);
+            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                true -> {values, _Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                Args = al_cdr(Ty),
+                case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec") orelse (Hn =:= "?")) of
+                    true -> case (is_list(Args) andalso Args =/= []) of
                         true ->
                             xar_erl_tvar_used_p(Tp, al_car(Args));
                         false -> nil
-                    end of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case (is_list(Args) andalso Args =/= []) of
-                                true ->
-                                    case al_pairp(al_cdr(Args)) of
-                                        true ->
-                                            xar_erl_tvar_used_p(Tp, al_car(al_cdr(Args)));
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end
                     end;
-                    false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
-                        true -> case al_truthy(xar_proper_list_p(Args)) of
+                    false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
+                        true -> case case (is_list(Args) andalso Args =/= []) of
                             true ->
-                                xar_erl_tvar_used_list_p(Tp, Args);
+                                xar_erl_tvar_used_p(Tp, al_car(Args));
                             false -> nil
-                        end;
-                        false -> case (Hn =:= "future") of
-                            true -> nil;
-                            false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                true -> case case (is_list(Args) andalso Args =/= []) of
+                        end of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (is_list(Args) andalso Args =/= []) of
                                     true ->
-                                        case al_truthy(xar_proper_list_p(al_car(Args))) of
+                                        case al_pairp(al_cdr(Args)) of
                                             true ->
-                                                xar_erl_tvar_used_list_p(Tp, al_car(Args));
+                                                xar_erl_tvar_used_p(Tp, al_car(al_cdr(Args)));
                                             false -> nil
                                         end;
                                     false -> nil
-                                end of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                    _ ->
-                                        case (is_list(Args) andalso Args =/= []) of
-                                            true ->
-                                                case al_pairp(al_cdr(Args)) of
-                                                    true ->
-                                                        xar_erl_tvar_used_p(Tp, al_car(al_cdr(Args)));
-                                                    false -> nil
-                                                end;
-                                            false -> nil
-                                        end
-                                end;
-                                false -> case (Hn =:= "struct") of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                end
+                        end;
+                        false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
+                            true -> case al_truthy(xar_proper_list_p(Args)) of
+                                true ->
+                                    xar_erl_tvar_used_list_p(Tp, Args);
+                                false -> nil
+                            end;
+                            false -> case (Hn =:= "future") of
+                                true -> nil;
+                                false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                    true -> case case (is_list(Args) andalso Args =/= []) of
                                         true ->
-                                            case al_null(al_cdr(Args)) of true -> xar_erl_tvar_used_p(Tp, al_car(Args)); false -> nil end;
+                                            case al_truthy(xar_proper_list_p(al_car(Args))) of
+                                                true ->
+                                                    xar_erl_tvar_used_list_p(Tp, al_car(Args));
+                                                false -> nil
+                                            end;
                                         false -> nil
+                                    end of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            case (is_list(Args) andalso Args =/= []) of
+                                                true ->
+                                                    case al_pairp(al_cdr(Args)) of
+                                                        true ->
+                                                            xar_erl_tvar_used_p(Tp, al_car(al_cdr(Args)));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end
                                     end;
-                                    false -> case (Hn =:= "or") of
-                                        true -> case al_truthy(xar_proper_list_p(Args)) of
+                                    false -> case (Hn =:= "struct") of
+                                        true -> case (is_list(Args) andalso Args =/= []) of
                                             true ->
-                                                xar_erl_tvar_used_list_p(Tp, Args);
+                                                case al_null(al_cdr(Args)) of true -> xar_erl_tvar_used_p(Tp, al_car(Args)); false -> nil end;
                                             false -> nil
                                         end;
-                                        false -> case (Hn =:= "pid") of
-                                            true -> nil;
-                                            false -> case al_truthy(xar_proper_list_p(Args)) of
+                                        false -> case (Hn =:= "or") of
+                                            true -> case al_truthy(xar_proper_list_p(Args)) of
                                                 true ->
                                                     xar_erl_tvar_used_list_p(Tp, Args);
                                                 false -> nil
+                                            end;
+                                            false -> case (Hn =:= "pid") of
+                                                true -> nil;
+                                                false -> case al_truthy(xar_proper_list_p(Args)) of
+                                                    true ->
+                                                        xar_erl_tvar_used_list_p(Tp, Args);
+                                                    false -> nil
+                                                end
                                             end
                                         end
                                     end
@@ -574,9 +577,9 @@ xar_erl_tvar_used_p(Tp, Ty) ->
                             end
                         end
                     end
-                end
-            end;
-            false -> nil
+                end;
+                false -> nil
+            end
         end
     end.
 
@@ -609,94 +612,100 @@ xar_erl_type_safe_list_p(Xs, Env, Stbl, Tpset, SafeSet) ->
 
 %% Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
 xar_erl_type_safe_p(Ty, Env, Stbl, Tpset, SafeSet) ->
-    case is_atom(Ty) of
-        true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        RawSym = case al_truthy(Isb) of
-            true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
-            false -> al_str(Ty)
-        end,
-        case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+    case al_truthy(xar_t15_record_p(Ty)) of
+        true -> xar_t15_erl_record_safe_p(Ty, Env, Stbl, Tpset, SafeSet);
+        false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
             true -> true;
-            false -> case al_truthy(xar_erl_prim_type_p(Nm)) of
-                true -> true;
-                false -> {values, Tatom, IsRem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
-                ((not al_truthy(IsRem)) andalso maps:is_key((Tatom ++ "/0"), SafeSet))
-            end
-        end;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = al_cdr(Ty),
-            RawHd = case al_truthy(Isb_1) of
-                true -> al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))));
-                false -> al_str(al_car(Ty))
-            end,
-            case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec") orelse (Hn =:= "?")) of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
-                    false -> true
+            false -> case is_atom(Ty) of
+                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                RawSym = case al_truthy(Isb) of
+                    true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
+                    false -> al_str(Ty)
+                end,
+                case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+                    true -> true;
+                    false -> case al_truthy(xar_erl_prim_type_p(Nm)) of
+                        true -> true;
+                        false -> {values, Tatom, IsRem} = xar_erl_resolve_type_atom(RawSym, Env, Stbl),
+                        ((not al_truthy(IsRem)) andalso maps:is_key((Tatom ++ "/0"), SafeSet))
+                    end
                 end;
-                false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
-                    true -> case al_truthy(case (is_list(Args) andalso Args =/= []) of
-                        true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
-                        false -> true
-                    end) of
-                        true ->
-                            case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                true -> xar_erl_type_safe_p(al_car(al_cdr(Args)), Env, Stbl, Tpset, SafeSet);
-                                false -> true
-                            end;
-                        false -> nil
-                    end;
-                    false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
-                        true -> case al_truthy(xar_proper_list_p(Args)) of
-                            true ->
-                                xar_erl_type_safe_list_p(Args, Env, Stbl, Tpset, SafeSet);
-                            false -> nil
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                    true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                    Args = al_cdr(Ty),
+                    RawHd = case al_truthy(Isb_1) of
+                        true -> al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))));
+                        false -> al_str(al_car(Ty))
+                    end,
+                    case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec") orelse (Hn =:= "?")) of
+                        true -> case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
+                            false -> true
                         end;
-                        false -> case (Hn =:= "future") of
-                            true -> true;
-                            false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                true -> case al_truthy(case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
-                                    true -> xar_erl_type_safe_list_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
-                                    false -> true
-                                end) of
-                                    true ->
-                                        case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                            true -> xar_erl_type_safe_p(al_car(al_cdr(Args)), Env, Stbl, Tpset, SafeSet);
-                                            false -> true
-                                        end;
-                                    false -> nil
-                                end;
-                                false -> case (Hn =:= "struct") of
-                                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                        true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
+                        false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
+                            true -> case al_truthy(case (is_list(Args) andalso Args =/= []) of
+                                true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
+                                false -> true
+                            end) of
+                                true ->
+                                    case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                        true -> xar_erl_type_safe_p(al_car(al_cdr(Args)), Env, Stbl, Tpset, SafeSet);
                                         false -> true
                                     end;
-                                    false -> case (Hn =:= "or") of
-                                        true -> case al_truthy(xar_proper_list_p(Args)) of
+                                false -> nil
+                            end;
+                            false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
+                                true -> case al_truthy(xar_proper_list_p(Args)) of
+                                    true ->
+                                        xar_erl_type_safe_list_p(Args, Env, Stbl, Tpset, SafeSet);
+                                    false -> nil
+                                end;
+                                false -> case (Hn =:= "future") of
+                                    true -> true;
+                                    false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                        true -> case al_truthy(case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
+                                            true -> xar_erl_type_safe_list_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
+                                            false -> true
+                                        end) of
                                             true ->
-                                                xar_erl_type_safe_list_p(Args, Env, Stbl, Tpset, SafeSet);
+                                                case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                    true -> xar_erl_type_safe_p(al_car(al_cdr(Args)), Env, Stbl, Tpset, SafeSet);
+                                                    false -> true
+                                                end;
                                             false -> nil
                                         end;
-                                        false -> case (Hn =:= "pid") of
-                                            true -> true;
-                                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                                true -> (xar_prim_vec_len(Args) >= 0);
-                                                false -> {values, Tatom_1, IsRem_1} = xar_erl_resolve_type_atom(RawHd, Env, Stbl),
-                                                Vargs = xar_strip_eff_type_args(Args, string:lowercase(al_str(al_car(Ty))), Stbl, xar_env_to_mod_ctx(Env)),
-                                                N = xar_proper_list_len(Vargs),
-                                                case (not al_truthy(IsRem_1)) of
+                                        false -> case (Hn =:= "struct") of
+                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                                true -> xar_erl_type_safe_p(al_car(Args), Env, Stbl, Tpset, SafeSet);
+                                                false -> true
+                                            end;
+                                            false -> case (Hn =:= "or") of
+                                                true -> case al_truthy(xar_proper_list_p(Args)) of
                                                     true ->
-                                                        case (N >= 0) of
+                                                        xar_erl_type_safe_list_p(Args, Env, Stbl, Tpset, SafeSet);
+                                                    false -> nil
+                                                end;
+                                                false -> case (Hn =:= "pid") of
+                                                    true -> true;
+                                                    false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                                        true -> (xar_prim_vec_len(Args) >= 0);
+                                                        false -> {values, Tatom_1, IsRem_1} = xar_erl_resolve_type_atom(RawHd, Env, Stbl),
+                                                        Vargs = xar_strip_eff_type_args(Args, string:lowercase(al_str(al_car(Ty))), Stbl, xar_env_to_mod_ctx(Env)),
+                                                        N = xar_proper_list_len(Vargs),
+                                                        case (not al_truthy(IsRem_1)) of
                                                             true ->
-                                                                case maps:is_key((Tatom_1 ++ "/" ++ al_str(N)), SafeSet) of
+                                                                case (N >= 0) of
                                                                     true ->
-                                                                        xar_erl_type_safe_list_p(Vargs, Env, Stbl, Tpset, SafeSet);
+                                                                        case maps:is_key((Tatom_1 ++ "/" ++ al_str(N)), SafeSet) of
+                                                                            true ->
+                                                                                xar_erl_type_safe_list_p(Vargs, Env, Stbl, Tpset, SafeSet);
+                                                                            false -> nil
+                                                                        end;
                                                                     false -> nil
                                                                 end;
                                                             false -> nil
-                                                        end;
-                                                    false -> nil
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -704,10 +713,10 @@ xar_erl_type_safe_p(Ty, Env, Stbl, Tpset, SafeSet) ->
                                 end
                             end
                         end
-                    end
+                    end;
+                    false -> true
                 end
-            end;
-            false -> true
+            end
         end
     end.
 
@@ -1325,25 +1334,29 @@ xar_erl_trait_callbacks(Ms, Env, Stbl, Kw, Tpset, Acc) ->
 %% Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
 %% since the dispatch itself is resolved before any Erlang code exists.
 xar_erl_render_trait(F, Env, Stbl, Doc, Annotate) ->
-    {values, Traw, Tyvar} = xar_trait_hdr(F),
-    Kw = xar_erl_env_kw(Env),
-    Cm = xar_erl_env_curmod(Env),
-    Tkey = xar_resolve_trait_key_raw(Traw, Cm, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env), Stbl),
-    Tbase = al_map_get_or(Stbl, ("__trait_pascal_" ++ Tkey), xar_key_base(Tkey)),
-    Tname = case ((not (Cm =:= nil orelse Cm =:= [])) andalso (not al_truthy(xar_erl_is_single_mod_p(Cm, Stbl)))) of
-        true -> (xar_erl_mod_atom(Cm, Kw) ++ "__" ++ Tbase);
-        false -> Tbase
-    end,
-    Tpset = case (Tyvar =:= "") of
-        true -> nil;
-        false -> xar_tparam_strs_to_set([Tyvar], #{})
-    end,
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
-    Ann = case al_truthy(Annotate) of
-        true -> xar_erl_annotate_line(F);
-        false -> ""
-    end,
-    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_erl_trait_supers_note(F, Tname, Stbl) ++ xar_erl_trait_callbacks(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil) ++ xar_erl_trait_defaults_note(F, Kw, Stbl) ++ "\n").
+    case al_truthy(xar_t15_trait_p(F)) of
+        true -> xar_t15_erl_render_trait(F, Env, Stbl, Doc, Annotate);
+        false ->
+            {values, Traw, Tyvar} = xar_trait_hdr(F),
+            Kw = xar_erl_env_kw(Env),
+            Cm = xar_erl_env_curmod(Env),
+            Tkey = xar_resolve_trait_key_raw(Traw, Cm, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env), Stbl),
+            Tbase = al_map_get_or(Stbl, ("__trait_pascal_" ++ Tkey), xar_key_base(Tkey)),
+            Tname = case ((not (Cm =:= nil orelse Cm =:= [])) andalso (not al_truthy(xar_erl_is_single_mod_p(Cm, Stbl)))) of
+                true -> (xar_erl_mod_atom(Cm, Kw) ++ "__" ++ Tbase);
+                false -> Tbase
+            end,
+            Tpset = case (Tyvar =:= "") of
+                true -> nil;
+                false -> xar_tparam_strs_to_set([Tyvar], #{})
+            end,
+            StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+            Ann = case al_truthy(Annotate) of
+                true -> xar_erl_annotate_line(F);
+                false -> ""
+            end,
+            (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(xar_trait_note(Tname), nil) ++ "\n" ++ xar_erl_trait_supers_note(F, Tname, Stbl) ++ xar_erl_trait_callbacks(xar_trait_methods(F), Env, StblTp, Kw, Tpset, nil) ++ xar_erl_trait_defaults_note(F, Kw, Stbl) ++ "\n")
+    end.
 
 %% Comment recording a trait's supertraits: every impl of the trait also implements each of them.
 % -spec xar_erl_trait_supers_note(any(), string(), any()) -> string().
@@ -1740,43 +1753,47 @@ end, ("__stub_def_" ++ Nm), nil).
 %% Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 %% last impl, the monomorphic forwarders under the trait's declaring module.
 xar_erl_render_impl(F, Env, Stbl, Doc, Annotate) ->
-    {values, Traw, Ty} = xar_impl_hdr(F),
-    Cm = xar_erl_env_curmod(Env),
-    Kw = xar_erl_env_kw(Env),
-    Tkey = xar_resolve_trait_key_raw(Traw, Cm, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env), Stbl),
-    Tmod = xar_key_mod(Tkey),
-    Tbase = al_map_get_or(Stbl, ("__trait_pascal_" ++ Tkey), xar_key_base(Tkey)),
-    Tname = case ((not (Tmod =:= nil orelse Tmod =:= [])) andalso
-        (not al_truthy(xar_erl_is_single_mod_p(Tmod, Stbl)))) of
-        true -> (xar_erl_mod_atom(Tmod, Kw) ++ "__" ++ Tbase);
-        false -> Tbase
-    end,
-    Recs = xar_trait_impl_recs(Tkey, Stbl),
-    Impls = xar_trait_impls(Tkey, Stbl),
-    IsLast = xar_impl_is_last_rec_p(F, Cm, Recs),
-    Ann = case al_truthy(Annotate) of
-        true -> xar_erl_annotate_line(F);
-        false -> ""
-    end,
-    Mems = xar_impl_renamed_members_in(F, Tkey, Cm),
-    Fwds = case al_truthy(IsLast) of
-        true -> xar_trait_forwarder_defs(Tkey, Stbl);
-        false -> nil
-    end,
-    FwdEnv = xar_erl_env_with_mod(Env, Tmod, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env)),
-    Disp = case al_truthy(IsLast) of
-        true ->
-            xar_erl_trait_dispatchers(
-                xar_trait_method_lows(xar_trait_form_of(Tkey, Stbl), Impls),
-                Tkey,
-                Recs,
-                Env,
-                Stbl,
-                nil
-            );
-        false -> ""
-    end,
-    (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ xar_erl_render_impl_defs(Mems, Env, Stbl, Annotate, nil) ++ xar_erl_render_impl_defs(Fwds, FwdEnv, Stbl, Annotate, nil) ++ Disp).
+    case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
+        true -> xar_t15_erl_render_impl(F, Env, Stbl, Doc, Annotate);
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(F),
+            Cm = xar_erl_env_curmod(Env),
+            Kw = xar_erl_env_kw(Env),
+            Tkey = xar_resolve_trait_key_raw(Traw, Cm, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env), Stbl),
+            Tmod = xar_key_mod(Tkey),
+            Tbase = al_map_get_or(Stbl, ("__trait_pascal_" ++ Tkey), xar_key_base(Tkey)),
+            Tname = case ((not (Tmod =:= nil orelse Tmod =:= [])) andalso
+                (not al_truthy(xar_erl_is_single_mod_p(Tmod, Stbl)))) of
+                true -> (xar_erl_mod_atom(Tmod, Kw) ++ "__" ++ Tbase);
+                false -> Tbase
+            end,
+            Recs = xar_trait_impl_recs(Tkey, Stbl),
+            Impls = xar_trait_impls(Tkey, Stbl),
+            IsLast = xar_impl_is_last_rec_p(F, Cm, Recs),
+            Ann = case al_truthy(Annotate) of
+                true -> xar_erl_annotate_line(F);
+                false -> ""
+            end,
+            Mems = xar_impl_renamed_members_in(F, Tkey, Cm),
+            Fwds = case al_truthy(IsLast) of
+                true -> xar_trait_forwarder_defs(Tkey, Stbl);
+                false -> nil
+            end,
+            FwdEnv = xar_erl_env_with_mod(Env, Tmod, xar_erl_env_aliases(Env), xar_erl_env_unqual(Env)),
+            Disp = case al_truthy(IsLast) of
+                true ->
+                    xar_erl_trait_dispatchers(
+                        xar_trait_method_lows(xar_trait_form_of(Tkey, Stbl), Impls),
+                        Tkey,
+                        Recs,
+                        Env,
+                        Stbl,
+                        nil
+                    );
+                false -> ""
+            end,
+            (Doc ++ Ann ++ "% " ++ xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), nil) ++ "\n" ++ xar_erl_render_impl_defs(Mems, Env, Stbl, Annotate, nil) ++ xar_erl_render_impl_defs(Fwds, FwdEnv, Stbl, Annotate, nil) ++ Disp)
+    end.
 
 %% Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
 %% single-module naming, records, functions, `al_toplevel/0`, and selective (and checked `num`) helpers.

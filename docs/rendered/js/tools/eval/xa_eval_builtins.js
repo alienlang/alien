@@ -518,7 +518,7 @@ function xaeHasNanP(v) {
 function xaeHostMapValsHaveNanP(m, ks) {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaeHasNanP(m.get(head(ks))))) {
+  } else if (al_truthy(xaeHasNanP((m.get(head(ks)) ?? null)))) {
     return true;
   } else {
     return xaeHostMapValsHaveNanP(m, tail(ks));
@@ -543,7 +543,7 @@ function xaeHostMapGetEq(m, k, default_, plain) {
   } else if ((vecp(k) || pairp(k) || mapp(k))) {
     const found = xaeMapFindEqKey(m, k, mapKeys(m));
     if (al_truthy(found)) {
-      return m.get(tail(found));
+      return (m.get(tail(found)) ?? null);
     } else {
       return default_;
     }
@@ -715,7 +715,7 @@ function xaeEqualMapEntries(ma, mb, ks, nd, undec, okSelf, okCnt, plain) {
     if ((hit === null)) {
       return [null, okSelf, okCnt];
     } else {
-      const [r, ok2, cnt2] = xaeEqualLoop([cons(nd, cons(ma.get(k), head(hit)))], okSelf, okCnt, true, plain);
+      const [r, ok2, cnt2] = xaeEqualLoop([cons(nd, cons((ma.get(k) ?? null), head(hit)))], okSelf, okCnt, true, plain);
       if ((r === null)) {
         return [null, ok2, cnt2];
       } else if (al_eq(r, true)) {
@@ -1544,7 +1544,7 @@ function xaeUnwrapRawMap(m, ks, acc, memo) {
   } else {
     const k = head(ks);
     const [uk, m1] = xaeUnwrapRawGo(k, memo);
-    const [uv, m2] = xaeUnwrapRawGo(m.get(k), m1);
+    const [uv, m2] = xaeUnwrapRawGo((m.get(k) ?? null), m1);
     return xaeUnwrapRawMap(m, tail(ks), mapPut(acc, uk, uv), m2);
   }
 }
@@ -2274,7 +2274,7 @@ function xaeModFilterExpTypes(ks, typmap, expset, acc) {
   } else {
     const k = head(ks);
     if (expset.has(k)) {
-      return xaeModFilterExpTypes(tail(ks), typmap, expset, mapPut(acc, k, typmap.get(k)));
+      return xaeModFilterExpTypes(tail(ks), typmap, expset, mapPut(acc, k, (typmap.get(k) ?? null)));
     } else {
       return xaeModFilterExpTypes(tail(ks), typmap, expset, acc);
     }
@@ -2347,7 +2347,7 @@ function xaeModPutImpTypes(ks, exptyps, hasonly, onlyset, acc) {
     if ((al_truthy(hasonly) && (!onlyset.has(k)))) {
       return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, acc);
     } else {
-      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, mapPut(acc, k, exptyps.get(k)));
+      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, mapPut(acc, k, (exptyps.get(k) ?? null)));
     }
   }
 }
@@ -2363,7 +2363,7 @@ function xaeModScanImpTypes(impform, modExptyps, fieldTypes) {
       const hasas = al_at(opts, 0n);
       const hasonly = al_at(opts, 1n);
       const onlyset = al_at(opts, 2n);
-      const exptyps = modExptyps.get(tname);
+      const exptyps = (modExptyps.get(tname) ?? null);
       if (al_truthy(hasas)) {
         return fieldTypes;
       } else {
@@ -2447,7 +2447,7 @@ function xaeModScanBody(fieldTypes, modExptyps, body, mname, exps, defmap, typma
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if (al_equal(hn, "trait")) {
-        return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, xaeModAddTraitDefs(cons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(tail(tail(f)), mname, null)), defmap), typmap, adtset);
+        return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, xaeModAddTraitDefs(cons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(tail(tail(f)), mname, null)), defmap), xaeT15ModAddTraitAssocs(f, typmap), adtset);
       } else if (al_equal(hn, "impl")) {
         return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
@@ -2571,7 +2571,7 @@ function xaeModAddTraitExports(exps, tmap, acc) {
     return reverse(acc);
   } else {
     const e = head(exps);
-    const ms = tmap.get(e);
+    const ms = (tmap.get(e) ?? null);
     return xaeModAddTraitExports(tail(exps), tmap, ((ms === null) ? cons(e, acc) : xaeRevOnto(reverse(ms), cons(e, acc))));
   }
 }
@@ -2773,7 +2773,7 @@ function xaeModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, macset) {
     if (((!(curmod === null)) && localdefs.has(k))) {
       return xaeRaise(("Module error: ambiguous import of " + k + " conflicts with local definition in " + curmod));
     } else {
-      const prev = unqual.get(k);
+      const prev = (unqual.get(k) ?? null);
       const nq = (tname + "/" + k);
       if (((curmod === null) && localdefs.has(k))) {
         if (macset.has(k)) {
@@ -2804,7 +2804,7 @@ function xaeModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap
     } else if (((!(curmod === null)) && al_equal(tname, curmod))) {
       return xaeRaise(("Module error: module cannot import itself: " + curmod));
     } else {
-      const mrec = modmap.get(tname);
+      const mrec = (modmap.get(tname) ?? null);
       if ((mrec === null)) {
         return xaeRaise(("Module error: unknown module " + tname));
       } else {
@@ -2816,7 +2816,7 @@ function xaeModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap
         const allowed = (al_truthy(hasonly) ? onlyset : expmap);
         const qallowed = ((alias === null) ? expmap : allowed);
         const apfx = ((alias === null) ? tname : alias);
-        const aprev = aliases.get(apfx);
+        const aprev = (aliases.get(apfx) ?? null);
         if (((!(aprev === null)) && (!(al_equal(al_at(aprev, 0n), tname))))) {
           return xaeRaise(("Module error: duplicate import alias " + apfx));
         } else {
@@ -2836,7 +2836,7 @@ function xaeModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap
 /** Checks whether a symbol is both exported and declared as a struct/data type by a given module. */
 /** @param {string} tmod @param {string} nm @param {ReadonlyMap<string, readonly unknown[]>} modmap @returns {boolean} */
 function xaeModIsExportedTypeP(tmod, nm, modmap) {
-  const mrec = modmap.get(tmod);
+  const mrec = (modmap.get(tmod) ?? null);
   if ((mrec === null)) {
     return null;
   } else {
@@ -2849,18 +2849,21 @@ function xaeModIsAdtCtorP(nm, unqual, env) {
   const curmod = al_at(env, 0n);
   const adtset = al_at(env, 3n);
   const modmap = al_at(env, 6n);
-  if (((!(curmod === null)) && al_eq(adtset.get(nm), sym("nullary")))) {
+  if (((!(curmod === null)) && al_eq((adtset.get(nm) ?? null), sym("nullary")))) {
     return true;
   } else {
-    const uhit = unqual.get(nm);
+    const uhit = (unqual.get(nm) ?? null);
     if ((uhit === null)) {
       return null;
     } else {
-      const mrec = modmap.get(head(uhit));
+      const mrec = (modmap.get(head(uhit)) ?? null);
       if ((mrec === null)) {
         return null;
       } else {
-        return (al_bool((al_at(mrec, 0n)).has(nm)) && al_eq((al_at(mrec, 3n)).get(nm), sym("nullary")));
+        return (
+          al_bool((al_at(mrec, 0n)).has(nm)) &&
+          al_eq(((al_at(mrec, 3n)).get(nm) ?? null), sym("nullary"))
+        );
       }
     }
   }
@@ -2888,9 +2891,9 @@ function xaeModRwSym(s, lex, istype, env) {
         if (((al_len(pfx) === 0n) || (al_len(mem) === 0n))) {
           return xaeRaise(("Module error: invalid qualified symbol " + nm));
         } else {
-          const ahit = aliases.get(pfx);
+          const ahit = (aliases.get(pfx) ?? null);
           if ((ahit === null)) {
-            const mrec = modmap.get(pfx);
+            const mrec = (modmap.get(pfx) ?? null);
             if ((mrec === null)) {
               return xaeRaise(("Module error: undefined alias " + pfx + " in " + nm));
             } else if ((!(al_at(mrec, 0n)).has(mem))) {
@@ -2913,7 +2916,7 @@ function xaeModRwSym(s, lex, istype, env) {
         if (((!(curmod === null)) && typmap.has(nm))) {
           return stringToSymbol((curmod + "/" + nm));
         } else {
-          const uhit = unqual.get(nm);
+          const uhit = (unqual.get(nm) ?? null);
           if (((!(uhit === null)) && al_truthy(xaeModIsExportedTypeP(head(uhit), nm, modmap)))) {
             return stringToSymbol(tail(uhit));
           } else {
@@ -2923,7 +2926,7 @@ function xaeModRwSym(s, lex, istype, env) {
       } else if (((!(curmod === null)) && defmap.has(nm))) {
         return stringToSymbol((curmod + "/" + nm));
       } else {
-        const uhit = unqual.get(nm);
+        const uhit = (unqual.get(nm) ?? null);
         if ((!(uhit === null))) {
           return stringToSymbol(tail(uhit));
         } else {
@@ -2975,6 +2978,8 @@ function xaeModRwType(texpr, tpset, env) {
     }
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return texpr;
+  } else if (al_truthy(xaeT15RecordFormP(texpr))) {
+    return xaeT15ModRwRecord(texpr, tpset, env);
   } else if ((al_truthy(xaeT12RefineShapeP(texpr)) &&
     al_truthy(xaeT12ModRefineBaseP(head(texpr), tpset, env)))) {
     return cons(xaeModRwType(head(texpr), tpset, env), tail(texpr));

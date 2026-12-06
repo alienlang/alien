@@ -113,7 +113,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -263,6 +287,8 @@ func xaRefParamHeadP(s any) any {
 		"nil",
 		"_",
 		"any",
+		"record",
+		"!record",
 	)
 }
 
@@ -721,7 +747,9 @@ func xaRefRewrapOpt(base any, depth any) any {
 // Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
 // name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
 func xaRefTypePredBase(rawt any, to any, rtab any, tnames any, tpset any, ctx any) any {
-	if (symbolp(rawt) && (!(rawt == nil))) {
+	if (!(xaRecRefineTarget(rawt, xaSbGetVal(" ?recalias", rtab)) == nil)) {
+		return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))
+	} else if (symbolp(rawt) && (!(rawt == nil))) {
 		p := xaRefAliasPred(xaRefLow(rawt), to, rtab)
 		if (p == nil) {
 			return nil
@@ -799,7 +827,20 @@ func xaRefRwBinders(ps any, rtab any, tnames any, tpset any, ctx any, acc any) a
 // `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 func xaRefRwRet(rawret any, rtab any, tnames any, tpset any, ctx any) any {
 	if (symbolp(rawret) && (!(rawret == nil))) {
-		p := xaRefAliasPred(xaRefLow(rawret), alSym("result"), rtab)
+		p := alOr(
+			xaRefAliasPred(xaRefLow(rawret), alSym("result"), rtab),
+			func() any {
+				return alTail(xaRecRefinePred(
+					rawret,
+					alSym("result"),
+					rtab,
+					tnames,
+					tpset,
+					ctx,
+					xaSbGetVal(" ?recalias", rtab),
+				))
+			},
+		)
 		if (p == nil) {
 			return rawret
 		} else {
@@ -951,16 +992,20 @@ func xaRefRwData(f any, rtab any, tnames any) any {
 }
 
 // Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
-// existing expander validates and expands; the predicate lives on in the refinement table.
+// existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
+// keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
 func xaRefRwTypeForm(f any, tnames any) any {
 	if ((xaProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
 		return f
 	} else {
 		hdr := nth(1, f)
 		tgt := nth(2, f)
-		kind := xaRefSpecKind(tgt, tnames, xaRefHdrTpset(hdr))
+		tpset := xaRefHdrTpset(hdr)
+		kind := xaRefSpecKind(tgt, tnames, tpset)
 		if alEqual(kind, 2) {
 			return []any{alHead(f), hdr, alHead(tgt)}
+		} else if alTruthy(xaRecTypeP(tgt)) {
+			return []any{alHead(f), hdr, xaRecStripRef(tgt, tnames, tpset)}
 		} else {
 			return f
 		}
@@ -1348,7 +1393,7 @@ func xaRefBindersRefinedP(ps any) any {
 		pairp(alTail(alHead(ps))) &&
 		pairp(nth(1, alHead(ps))) &&
 		alTruthy(xaProperListP(nth(1, alHead(ps)))) &&
-		(xaListLen(nth(1, alHead(ps))) >= 3)) {
+		((xaListLen(nth(1, alHead(ps))) >= 3) || alTruthy(xaRecRefScanP(nth(1, alHead(ps)))))) {
 		return true
 	} else {
 		return xaRefBindersRefinedP(alTail(ps))
@@ -1366,7 +1411,7 @@ func xaRefVarsRefinedP(vs any) any {
 	}
 }
 
-// True when a definition's `->` return annotation nests an inline refinement spec.
+// True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 func xaRefRetRefinedP(rest any) any {
 	sig := xaSplitDefunSig(rest)
 	return alAnd(
@@ -1375,7 +1420,12 @@ func xaRefRetRefinedP(rest any) any {
 			return alAnd(
 				pairp(nth(1, sig)),
 				func() any {
-					return alAnd(xaProperListP(nth(1, sig)), func() any { return (xaListLen(nth(1, sig)) >= 3) })
+					return alAnd(
+						xaProperListP(nth(1, sig)),
+						func() any {
+							return alOr((xaListLen(nth(1, sig)) >= 3), func() any { return xaRecRefScanP(nth(1, sig)) })
+						},
+					)
 				},
 			)
 		},
@@ -1398,7 +1448,7 @@ func xaRefNeedsTopP(forms any) any {
 				alEqual(xaListLen(f), 3) &&
 				pairp(nth(2, f)) &&
 				alTruthy(xaProperListP(nth(2, f))) &&
-				(xaListLen(nth(2, f)) >= 3)) {
+				((xaListLen(nth(2, f)) >= 3) || alTruthy(xaRecRefScanP(nth(2, f))))) {
 				return true
 			} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) &&
 				alTruthy(xaRefBindersRefinedP(alTail(alTail(f))))) {
@@ -1663,7 +1713,9 @@ func xaRefDesugar(forms any) any {
 	} else {
 		tnames := xaRefCollectTnames(forms, nil)
 		col := xaRefCollectRefs(forms, tnames, nil, nil, nil)
-		rtab := xaRefResolveAll(nth(2, col), nth(0, col), nth(1, col), nil)
+		rtab0 := xaRefResolveAll(nth(2, col), nth(0, col), nth(1, col), nil)
+		ratab := xaRecCollectAliases(forms, nil)
+		rtab := func() any { if (ratab == nil) { return rtab0 }; return xaAvlPut(" ?recalias", ratab, rtab0) }()
 		_self := xaRefChkNoSelf(nth(2, col), rtab)
 		top := xaRefRwTop(forms, rtab, tnames, nil)
 		return xaRefRwLams(top, rtab, tnames, nil)

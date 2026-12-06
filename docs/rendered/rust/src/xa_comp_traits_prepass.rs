@@ -48,6 +48,8 @@ pub fn xa_raw_type_has_param_loop(stk: Val) -> Val {
                 (hs == "tuple") ||
                 (hs == "pid") ||
                 (hs == "or") ||
+                (hs == "record") ||
+                (hs == "!record") ||
                 al_truthy(&(xa_vecn_packed_head_p(hs))) ||
                 (hs == "future")) {
                 true
@@ -228,6 +230,8 @@ pub fn xa_scan_pre_has_typed_p(stk: Val) -> Val {
                 let hn = xa_bi_name(hd.to_string());
                 if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                     xa_scan_pre_has_typed_p(rem)
+                } else if al_truthy(&(xa_rec_kw_put_p(hn, args))) {
+                    true
                 } else if ((hn == "lambda") && pairp(args)) {
                     let lh = xa_parse_lambda_hdr(args);
                     if (al_truthy(&(xa_pure_typed_binder_p(nth(0, lh)))) || al_truthy(&(nth(2, lh)))) {
@@ -271,6 +275,8 @@ pub fn xa_scan_pre_ho_loop(stk: Val, best: Val) -> Val {
                 let hn = xa_bi_name(hd.to_string());
                 if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                     xa_scan_pre_ho_loop(rem, best)
+                } else if al_truthy(&(xa_rec_kw_put_p(hn, args))) {
+                    3
                 } else if (hn == "xa-try") {
                     if al_truthy(&(xa_scan_pre_has_typed_p(args))) {
                         3

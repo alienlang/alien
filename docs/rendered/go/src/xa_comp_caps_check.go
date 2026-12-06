@@ -119,7 +119,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -133,7 +157,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 // (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
@@ -1072,14 +1096,16 @@ func xaUqRo2argP(hn any) any {
 	)
 }
 
-// Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
-// to their `!T` base type.
+// Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+// `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
 func xaUqFreshProdType(hn any, argc any) any {
 	if (alEqual(argc, 1) && alEqual(hn, "strbuf-new")) {
 		return "strbuf"
 	} else if alTruthy(xaStrIn(hn, "vec", "__xa_par_vec")) {
 		return "vec"
-	} else if (alTruthy(xaStrIn(hn, "make-map", "map")) && alEqual(argc, 0)) {
+	} else if (alEqual(hn, "make-map") && alEqual(argc, 0)) {
+		return "map"
+	} else if (alEqual(hn, "map") && alEqual(alMod(argc, 2), 0)) {
 		return "map"
 	} else if ((alEqual(argc, 2) && alTruthy(xaStrIn(hn, "i64-vec-make", "ffi-read-i64-vec"))) ||
 		(alEqual(argc, 1) && alEqual(hn, "i64-vec-from-list"))) {

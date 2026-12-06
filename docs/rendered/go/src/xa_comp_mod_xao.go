@@ -117,12 +117,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -493,7 +517,7 @@ func xaXaoFmtUniqExports(names any, utbl any, acc any) any {
 
 // Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
 func xaXaoInsPairLoop[V any](p struct{ Head string; Tail V }, xs XaCompStrAlist[V], revpfx XaCompStrAlist[V]) XaCompStrAlist[V] {
-	if ((xs == nil) || (xaStrCmp(alHead(p), alHead(alHead(xs))) <= 0)) {
+	if ((xs == nil) || (xaStrCmp(p.Head, alHead(alHead(xs))) <= 0)) {
 		return xaRevPrepend(revpfx, alCons(p, xs))
 	} else {
 		return xaXaoInsPairLoop(p, alTail(xs), alCons(alHead(xs), revpfx))
@@ -690,7 +714,7 @@ func xaXaoFormat(objid any, initsym any, tres any, gres any, mres any, cres any,
 	__th_1 := a13d
 	__th_2 := xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1)
 	__th_3 := xaXaoFmtUniqChecked(mod, __th_2)
-	__th_4 := xaXaoFmtCapExports(pubs, mod, __th_3)
+	__th_4 := xaTrmpFmtCapGid(pubs, mod, objid, __th_3)
 	__th_5 := xaXaoFmtCapChecked(mod, __th_4)
 	__th_6 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
 	__th_7 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)
@@ -1463,7 +1487,7 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 	pubs := xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), nil)
 	ueBin := xaXao6PackU64Map(xaXao6CollectUexp(pubs, xaCmodUtbl(mod), map[any]any{}))
 	ucBin := xaXao6PackU64Map(xaXao6CollectUchk(mod))
-	ceBin := xaXao6PackU64Map(xaXao6CollectCexp(pubs, mod, map[any]any{}))
+	ceBin := xaXao6PackU64Map(xaTrmpCexpGid(pubs, mod, objid))
 	ccBin := xaXao6PackU64Map(xaXao6CollectCchk(mod))
 	effEsc := xaXao6GlobFlagP(mod, " ?xe ")
 	pureInd := xaXao6GlobFlagP(mod, " ?xi ")
@@ -2281,12 +2305,17 @@ func xaXaoChkIfitems(xs any) any {
 																			alAnd(alEqual(mh, "__xa_mod_meta"), func() any { return xaModValidMetaP(m) }),
 																			func() any {
 																				return alOr(
-																					alAnd(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta"), func() any { return xaTrValidMetaP(m) }),
+																					alAnd(xaTrmpTraitMetaHeadP(mh), func() any { return xaTrValidMetaP(m) }),
 																					func() any {
 																						return alOr(
 																							alAnd(alEqual(mh, "__xa_tgen_meta"), func() any { return xaTgxValidMetaP(m) }),
 																							func() any {
-																								return alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) })
+																								return alOr(
+																									alAnd(alEqual(mh, "__xa_tgen_none"), func() any { return xaTgxValidNoneP(m) }),
+																									func() any {
+																										return (alEqual(mh, "__xa_xif_feat") && alEqual(alTail(m), []any{"t15"}))
+																									},
+																								)
 																							},
 																						)
 																					},
@@ -2428,7 +2457,7 @@ func xaXaoFormatA64(objid any, initsym any, tres any, gres any, mres any, cres a
 	__th_1 := a13d
 	__th_2 := xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1)
 	__th_3 := xaXaoFmtUniqChecked(mod, __th_2)
-	__th_4 := xaXaoFmtCapExports(pubs, mod, __th_3)
+	__th_4 := xaTrmpFmtCapGid(pubs, mod, objid, __th_3)
 	__th_5 := xaXaoFmtCapChecked(mod, __th_4)
 	__th_6 := xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5)
 	__th_7 := xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6)

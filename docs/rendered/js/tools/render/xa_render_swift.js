@@ -227,7 +227,7 @@ function xarSkSymMutP(sym_2, scopeForms, key, stbl) {
   if ((!symbolp(sym_2))) {
     return null;
   } else {
-    const m = ((stbl === null) ? null : stbl.get(key));
+    const m = ((stbl === null) ? null : (stbl.get(key) ?? null));
     if ((m === null)) {
       return al_bool((xarSkCollectMuts(scopeForms, new Map())).has(al_str(sym_2)));
     } else {
@@ -368,12 +368,12 @@ function xarSwSanitizeIdent(raw, kw) {
   if (al_equal(raw, "_")) {
     return "_";
   } else {
-    const sc = kw.get(sym("scache"));
-    const hit = ((sc === null) ? null : sc.get(raw));
+    const sc = (kw.get(sym("scache")) ?? null);
+    const hit = ((sc === null) ? null : (sc.get(raw) ?? null));
     if ((!(hit === null))) {
       return hit;
     } else {
-      const mg = kw.get(("mg: " + raw));
+      const mg = (kw.get(("mg: " + raw)) ?? null);
       if ((!(mg === null))) {
         return mg;
       } else {
@@ -427,7 +427,7 @@ function xarSwMangleAssign(names, kw, bases, bmap, taken, ov, scache) {
     return [taken, ov, scache];
   } else {
     const raw = head(names);
-    const b = bmap.get(raw);
+    const b = (bmap.get(raw) ?? null);
     const cacheable = al_bool((bytesFindByte(raw, 0n, 47n) < 0n));
     if ((al_equal(raw, "_") || (!taken.has(b)))) {
       return xarSwMangleAssign(tail(names), kw, bases, bmap, mapPut(taken, b, raw), ov, (al_truthy(cacheable) ? mapPut(scache, raw, b) : scache));
@@ -454,7 +454,7 @@ function xarSwBuildMangle(forms, stbl) {
 /** Fetch the prebuilt Swift mangling/keyword table from `stbl`, falling back to the base keyword set. */
 /** @returns {ReadonlyMap<unknown, unknown>} */
 function xarSwStblKw(stbl) {
-  const k = ((stbl === null) ? null : stbl.get("__kw_swift"));
+  const k = ((stbl === null) ? null : (stbl.get("__kw_swift") ?? null));
   if ((k === null)) {
     return xarSwKwMap();
   } else {
@@ -519,12 +519,12 @@ function xarSwEnvApplyImport(env, f, stbl) {
       }
     })();
     const uq1 = ((al_truthy(hasOn) && al_truthy(xarProperListP(onlys))) ? xarEnvAddOnly(uq0, tm, onlys) : (al_truthy(hasAl) ? uq0 : (() => {
-      const expAll = ((stbl === null) ? null : stbl.get(("__mod_exp_all_" + tm)));
-      const exps = ((stbl === null) ? null : stbl.get(("__mod_exps_" + tm)));
+      const expAll = ((stbl === null) ? null : (stbl.get(("__mod_exp_all_" + tm)) ?? null));
+      const exps = ((stbl === null) ? null : (stbl.get(("__mod_exps_" + tm)) ?? null));
       if (((!al_truthy(expAll)) && (!(exps === null)))) {
         return xarEnvAddKeys(uq0, tm, mapKeys(exps));
       } else {
-        const defs = ((stbl === null) ? null : stbl.get(("__mod_defs_" + tm)));
+        const defs = ((stbl === null) ? null : (stbl.get(("__mod_defs_" + tm)) ?? null));
         if ((defs === null)) {
           return uq0;
         } else {
@@ -575,7 +575,7 @@ function xarSwLookupPascal(raw, env, stbl, kw) {
   const [tmod, mem] = xarResolveModSym(raw, true, env, stbl);
   if ((!(tmod === null))) {
     const qlow = (tmod + "/" + stringDowncase(mem));
-    const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + qlow)));
+    const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + qlow)) ?? null));
     const mbase = xarSwFixHead(((hit === null) ? xarPascalLoop(mem, 0n, al_len(mem), true, null) : hit), kw);
     const cm = xarEnvCurmod(env);
     if (((!(cm === null)) && al_equal(cm, tmod))) {
@@ -596,12 +596,12 @@ function xarSwLookupPascal(raw, env, stbl, kw) {
       (!(al_truthy(xarTopTypeP(raw, stbl)))))) {
       const pfx = al_sub(raw, 0n, sl);
       const mem_2 = al_sub(raw, al_wrap((sl + 1n)), n);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + stringDowncase(raw))));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + stringDowncase(raw))) ?? null));
       const mbase = xarSwFixHead(((hit === null) ? xarPascalLoop(mem_2, 0n, al_len(mem_2), true, null) : hit), kw);
       return (xarSwModNs(stringDowncase(pfx), kw) + "." + mbase);
     } else {
       const low = stringDowncase(raw);
-      const hit = ((stbl === null) ? null : stbl.get(("__pascal_" + low)));
+      const hit = ((stbl === null) ? null : (stbl.get(("__pascal_" + low)) ?? null));
       const base = ((hit === null) ? xarPascalLoop(raw, 0n, al_len(raw), true, null) : hit);
       return xarSwFixHead(base, kw);
     }
@@ -611,7 +611,7 @@ function xarSwLookupPascal(raw, env, stbl, kw) {
 /** Resolve a value/function symbol reference in Swift, honoring locals, module qualifiers, and mangling. */
 /** @param {string} raw @returns {string} */
 function xarSwEnvLookup(raw, env, stbl) {
-  const hit = xarEnvRmap(env).get(raw);
+  const hit = (xarEnvRmap(env).get(raw) ?? null);
   if (al_truthy(hit)) {
     return hit;
   } else {
@@ -665,7 +665,7 @@ function xarSwRenderAtomType(ty, kw, env, stbl, effTp) {
   const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
   const rawSym = (al_truthy(isb) ? al_sub(al_str(ty), 1n, al_len(al_str(ty))) : al_str(ty));
   if (((!(effTp === null)) && effTp.has(nm))) {
-    const hit = effTp.get(nm);
+    const hit = (effTp.get(nm) ?? null);
     if (stringp(hit)) {
       return hit;
     } else {
@@ -825,12 +825,16 @@ function xarSwRenderCompoundType(ty, kw, env, stbl, tpset, effTp) {
   }
 }
 
-/** Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12 refinements and singletons. */
+/** Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections. */
 /** @returns {string} */
 function xarSwRenderTypeTp(ty0, kw, env, stbl, tpset) {
   const ty = xarCanonOrNilTy(ty0);
   const effTp = xarEffTpset(tpset, stbl);
-  if (al_truthy(xarT12SymLitP(ty))) {
+  if (al_truthy(xarT15RecordP(ty))) {
+    return xarT15RenderRecord(ty, "swift", kw, env, stbl, effTp);
+  } else if (al_truthy(xarT15ProjectionTrait(ty, stbl))) {
+    return xarT15SwRenderProjection(ty, kw, env, stbl, effTp);
+  } else if (al_truthy(xarT12SymLitP(ty))) {
     return ("String" + xarSkSymCmt([xarT12SymLitName(ty)]));
   } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
     return (xarSwRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */");
@@ -976,7 +980,7 @@ function xarSwBoolExprP(expr, env, stbl) {
     return (
       (!(stbl === null))
         ? (() => {
-          const bm = stbl.get("__sw_lbools");
+          const bm = (stbl.get("__sw_lbools") ?? null);
           return (al_bool((!(bm === null))) && al_bool(bm.has(xarSwEnvLookup(al_str(expr), env, stbl))));
         })()
         : null
@@ -984,7 +988,12 @@ function xarSwBoolExprP(expr, env, stbl) {
   } else if ((pairp(expr) && symbolp(head(expr)))) {
     const hn = al_str(head(expr));
     const args = tail(expr);
-    if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
+    if ((al_equal(hn, "__xar_t15_call") && pairp(args))) {
+      const rt = nth(5n, head(args));
+      return (symbolp(rt) ? xarStrEq2(stringDowncase(al_str(rt)), "bool", "boolean") : null);
+    } else if ((al_truthy(xarStrEq2(hn, "has", "map-has")) && (xarProperListLen(args) === 2n))) {
+      return true;
+    } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
       return (pairp(args) ? xarSwBoolExprP(xarListLast(args), env, stbl) : null);
     } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
       pairp(args) &&
@@ -1018,7 +1027,7 @@ function xarSwBoolExprP(expr, env, stbl) {
 /** @returns {string} */
 function xarSwRenderCond(expr, env, stbl) {
   const hn = ((pairp(expr) && symbolp(head(expr))) ? al_str(head(expr)) : "");
-  const local = al_bool((!(xarEnvRmap(env).get(hn) === null)));
+  const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
   if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
@@ -1027,7 +1036,7 @@ function xarSwRenderCond(expr, env, stbl) {
       symbolp(head(inner)) &&
       al_equal(al_str(head(inner)), "null") &&
       (xarProperListLen(tail(inner)) === 1n) &&
-      (xarEnvRmap(env).get("null") === null))) {
+      ((xarEnvRmap(env).get("null") ?? null) === null))) {
       return (xarSwWrapRecv(xarSwRenderExpr(head(tail(inner)), env, stbl)) + " != nil");
     } else {
       return ("!" + xarSwWrapRecv(xarSwRenderCond(inner, env, stbl)));
@@ -1180,14 +1189,15 @@ function xarSwRenderInfix(hn, args, env, stbl) {
   }
 }
 
-/** Pair alternating key/value expressions into Swift `k: v` dictionary literal entries. */
+/** Pair alternating key/value expressions into Swift `k: v` dictionary literal entries, boxing `nil` for `[AnyHashable: Any]`. */
 // local
 function xarSwMapPairs(vals, acc) {
   if ((vals === null)) {
     return reverse(acc);
   } else {
     const k = head(vals);
-    const v = al_list_head_or(tail(vals), "nil");
+    const v0 = al_list_head_or(tail(vals), "nil");
+    const v = (al_equal(v0, "nil") ? "Optional<Any>.none as Any" : v0);
     const rem = (pairp(tail(vals)) ? tail(tail(vals)) : null);
     return xarSwMapPairs(rem, cons((k + ": " + v), acc));
   }
@@ -1241,22 +1251,22 @@ function xarSwPrescanLookup(tbl, hn, env, stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    const m = stbl.get(tbl);
+    const m = (stbl.get(tbl) ?? null);
     if ((m === null)) {
       return null;
     } else {
       const [tmod, mem] = xarResolveModSym(hn, null, env, stbl);
       const k1 = ((tmod === null) ? stringDowncase(hn) : (tmod + "/" + stringDowncase(mem)));
-      const h1 = m.get(k1);
+      const h1 = (m.get(k1) ?? null);
       if ((!(h1 === null))) {
         return h1;
       } else {
         const cm = xarEnvCurmod(env);
-        const h2 = ((cm === null) ? null : m.get((cm + "/" + stringDowncase(hn))));
+        const h2 = ((cm === null) ? null : (m.get((cm + "/" + stringDowncase(hn))) ?? null));
         if ((!(h2 === null))) {
           return h2;
         } else {
-          return m.get(stringDowncase(hn));
+          return (m.get(stringDowncase(hn)) ?? null);
         }
       }
     }
@@ -1476,8 +1486,11 @@ function xarSwRenderStdBuiltin(hn, args, n, env, stbl) {
     } else {
       return stringJoin(vals, " + ");
     }
-  } else if ((al_truthy(xarStrEq2(hn, "str", "int->str")) && (n === 1n))) {
+  } else if (((al_equal(hn, "str") || al_equal(hn, "int->str") || al_equal(hn, "number-to-string")) &&
+    (n === 1n))) {
     return ("String(" + xarSwRenderExpr(head(args), env, stbl) + ")");
+  } else if ((al_equal(hn, "string-to-number") && (n === 1n))) {
+    return ("(Int64(" + xarSwRenderExpr(head(args), env, stbl) + ") ?? 0)");
   } else if ((al_equal(hn, "int") && (n === 1n))) {
     return ("Int64(" + xarSwRenderExpr(head(args), env, stbl) + ")");
   } else if ((al_equal(hn, "f64") && (n === 1n))) {
@@ -1506,9 +1519,23 @@ function xarSwRenderStdBuiltin(hn, args, n, env, stbl) {
     (n === 2n))) {
     return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + "[" + xarSwRenderExpr(head(tail(args)), env, stbl) + "]");
   } else if (((al_equal(hn, "map-get") || al_equal(hn, "get")) && (n === 2n))) {
-    return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + "[" + xarSwRenderExpr(head(tail(args)), env, stbl) + "]");
+    return al_or(
+      xarT15SwRecordGet(head(args), head(tail(args)), env, stbl),
+      () => (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + "[" + xarSwRenderExpr(head(tail(args)), env, stbl) + "]")
+    );
   } else if (((al_equal(hn, "map-get-or") || al_equal(hn, "get-or")) && (n === 3n))) {
-    return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + "[" + xarSwRenderExpr(head(tail(args)), env, stbl) + ", default: " + xarSwRenderExpr(head(tail(tail(args))), env, stbl) + "]");
+    return al_or(
+      xarT15SwRecordGetOr(head(args), head(tail(args)), head(tail(tail(args))), env, stbl),
+      () => (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + "[" + xarSwRenderExpr(head(tail(args)), env, stbl) + ", default: " + xarSwRenderExpr(head(tail(tail(args))), env, stbl) + "]")
+    );
+  } else if ((al_truthy(xarStrEq2(hn, "has", "map-has")) && (n === 2n))) {
+    return ("(" + xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".index(forKey: " + xarSwRenderExpr(head(tail(args)), env, stbl) + ") != nil)");
+  } else if ((al_truthy(xarStrEq2(hn, "put", "map-put")) && (n === 3n))) {
+    const v0 = xarSwRenderExpr(head(tail(tail(args))), env, stbl);
+    const v = (al_equal(v0, "nil") ? "Optional<Any>.none as Any" : v0);
+    return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".merging([" + xarSwRenderExpr(head(tail(args)), env, stbl) + ": " + v + "]) { _, new in new }");
+  } else if ((al_truthy(xarStrEq2(hn, "del", "map-del")) && (n === 2n))) {
+    return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".filter { $0.key != " + xarSwRenderExpr(head(tail(args)), env, stbl) + " }");
   } else if (((al_equal(hn, "string-length") ||
       al_equal(hn, "vec-len") ||
       al_equal(hn, "map-len") ||
@@ -1520,7 +1547,7 @@ function xarSwRenderStdBuiltin(hn, args, n, env, stbl) {
       al_equal(hn, "u8-vec-len") ||
       al_equal(hn, "len")) &&
     (n === 1n))) {
-    return (xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".count");
+    return ("Int64(" + xarSwWrapRecv(xarSwRenderExpr(head(args), env, stbl)) + ".count)");
   } else if ((al_equal(hn, "print") && (n >= 1n))) {
     return ("print(" + stringJoin(xarSwRenderExprList(args, env, stbl, null), ", ") + ")");
   } else {
@@ -1536,7 +1563,11 @@ function xarSwRenderBuiltinExpr(expr, env, stbl) {
   const args = tail(expr);
   const hn = al_str(hd);
   const n = xarProperListLen(args);
-  if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!(xarEnvRmap(env).get(hn) === null)))) {
+  if (al_equal(hn, "__xar_t15_call")) {
+    return xarT15SwRenderCall(args, env, stbl);
+  } else if (al_equal(hn, "__xar_t15_generic")) {
+    return xarT15SwRenderGenericCall(args, env, stbl);
+  } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
     return xarFmtDelim(
       (xarSwEnvLookup(hn, env, stbl) + "("),
       ")",
@@ -1641,7 +1672,7 @@ function xarSwRenderBuiltinExpr(expr, env, stbl) {
 function xarSwRenderExpr(expr, env, stbl) {
   if ((expr === null)) {
     return "nil";
-  } else if ((al_eq(expr, true) && (xarEnvRmap(env).get("t") === null))) {
+  } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";
   } else if (numberp(expr)) {
     return xarSwIntLit(expr);
@@ -1651,7 +1682,7 @@ function xarSwRenderExpr(expr, env, stbl) {
     return xarSwEscapeStr(expr);
   } else if (symbolp(expr)) {
     const raw = al_str(expr);
-    if ((xarEnvRmap(env).get(raw) === null)) {
+    if (((xarEnvRmap(env).get(raw) ?? null) === null)) {
       const vinfo = xarSwPrescanLookup("__sw_adts", raw, env, stbl);
       if (((!(vinfo === null)) && al_truthy(al_at(vinfo, 3n)))) {
         return (xarSwQualType(al_at(vinfo, 0n), al_at(vinfo, 1n), env, xarEnvKw(env)) + "." + al_at(vinfo, 2n));

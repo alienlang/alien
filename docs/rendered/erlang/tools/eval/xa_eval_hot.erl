@@ -317,7 +317,10 @@ xae_xat_audit_top_def(F, Smap) ->
             Decs = al_at(Cinfo, 2),
             Body = al_at(Cinfo, 3),
             Sh0 = xae_xat_shadow_params(Params, #{}, Tpset, Smap),
-            xae_tcall_chk_body(Body, Params, Tpset, al_at(Hinfo, 5), Smap),
+            case al_null(al_vec_get_or(Hinfo, 6, nil)) of
+                true -> xae_tcall_chk_body(Body, Params, Tpset, al_at(Hinfo, 5), Smap);
+                false -> true
+            end,
             xae_xat_audit_def_parts(Body, Reqs, Ens, Decs, Sh0, Rty, Smap, true),
             case (not al_null(maps:get('__xat_any_gen', Smap, nil))) of
                 true -> xae_xat_roots(xae_xat_heads_all(Body), #{}, Smap, nil);
@@ -840,7 +843,9 @@ xae_eval_def_form(Args, Lenv, Genv) ->
             Smap = xae_genv_structs(Genv),
             _Trm = xae_chk_not_trait_method(Fname, Smap),
             Cns = al_at(Hinfo, 5),
+            Wcons = al_vec_get_or(Hinfo, 6, nil),
             _Cns = xae_validate_constraints(Cns, al_str(Fname), Smap),
+            _Wcns = xae_t15_validate_where_cons(Wcons, al_str(Fname), al_at(Hinfo, 2), Smap),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
                 false -> al_map_get_or(Smap, '__all_tparams', #{})
@@ -883,7 +888,21 @@ xae_eval_def_form(Args, Lenv, Genv) ->
             _Qchk = xae_validate_exprs_types(Reqs, Smap, Tpset, Effset),
             _Echk = xae_validate_exprs_types(Ens, Smap, Tpset, Effset),
             _Dchk = xae_validate_exprs_types(Decs, Smap, Tpset, Effset),
-            _Tcall = xae_tcall_chk_body(Body, al_car(al_cdr(Args)), Tpset, Cns, Smap),
+            _Tcall = case (Wcons =:= nil orelse Wcons =:= []) of
+                true -> xae_tcall_chk_body(Body, al_car(al_cdr(Args)), Tpset, Cns, Smap);
+                false ->
+                    xae_t15_chk_def_hdr_and_body(
+                        al_str(Fname),
+                        al_at(Hinfo, 1),
+                        Cns,
+                        Wcons,
+                        al_car(al_cdr(Args)),
+                        HasRet,
+                        al_car(Rpair),
+                        Body,
+                        Smap
+                    )
+            end,
             Cbody = xae_tcon_wrap_body(Body, xae_tcon_spec(Cns, al_car(al_cdr(Args)), nil)),
             Clenv = case ((not (al_len(Tpset) =:= 0)) orelse (not (al_len(Effset) =:= 0))) of
                 true -> al_cons(['__xa_tscope' | al_cons(Tpset, Effset)], Lenv);
@@ -1918,6 +1937,15 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

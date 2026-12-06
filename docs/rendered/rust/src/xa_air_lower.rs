@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3789,6 +3789,8 @@ pub fn xa_air_l_emit_one_retguard_nonopt(v: Val, gk0: Val, st: Val) -> Val {
         xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), None, None, st)
     } else if al_truthy(&(xa_air_l_gk_symlit_p(gk))) {
         xa_air_l_emit_symlit_retguard(v, nth(1, gk), None, None, st)
+    } else if al_truthy(&(xa_air_l_gk_rec_p(gk))) {
+        xa_air_l_emit_rec_retguard(v, nth(2, gk), None, None, st)
     } else {
         cons(v, st)
     }
@@ -3811,6 +3813,33 @@ pub fn xa_air_l_emit_symlit_retguard(v: Val, nm: Val, bok0: Val, bfail: Val, st:
     let sr = xa_air_l_emit_sym(nm, tail(trr));
     let ck = xa_air_l_emit1("ylk", "b1", "h.eq", vec![vec![sym("var"), v], vec![sym("var"), head(sr)]], tail(sr));
     let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(ck), bok, btr), tail(ck));
+    let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
+    cons(v, __th_2)
+}
+
+/// True for a Wave-T15 record guard descriptor `(rec "<canon>" "<predicate>")`. Equality of two descriptors compares
+/// the full canonical shape, so a self or same-record tail call stays a direct tail call.
+pub fn xa_air_l_gk_rec_p(gk: Val) -> Val {
+    (
+        pairp(gk) &&
+        (
+            al_eq(head(gk), sym("rec")) &&
+            (pairp(tail(gk)) && (stringp(nth(1, gk)) && (pairp(tail(tail(gk))) && stringp(nth(2, gk)))))
+        )
+    )
+}
+
+/// Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
+/// field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
+/// guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
+pub fn xa_air_l_emit_rec_retguard(v: Val, pname: Val, bok0: Val, bfail: Val, st: Val) -> Val {
+    let okr = xa_air_l_guard_ok_blk("rcok_", bok0, st);
+    let trr = xa_air_l_guard_fail_blk("rctr_", bfail, tail(okr));
+    let bok = head(okr);
+    let btr = head(trr);
+    let cr = xa_air_l_emit1("rcc", "val", "call", vec![vec![sym("imm-sym"), pname], vec![sym("var"), v]], tail(trr));
+    let nr = xa_air_l_emit1("rcn", "b1", "h.null?", vec![vec![sym("var"), head(cr)]], tail(cr));
+    let __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(nr), btr, bok), tail(nr));
     let __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1);
     cons(v, __th_2)
 }
@@ -3865,8 +3894,11 @@ pub fn xa_air_l_gk_head_p(h: Val) -> Val {
                             (
                                 al_eq(h, sym("symlit")) ||
                                 (
-                                    al_eq(h, sym("struct")) ||
-                                    (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                                    al_eq(h, sym("rec")) ||
+                                    (
+                                        al_eq(h, sym("struct")) ||
+                                        (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                                    )
                                 )
                             )
                         )
@@ -3952,6 +3984,8 @@ pub fn xa_air_l_emit_guard_test_br(v: Val, gk0: Val, bok: Val, bfail: Val, st: V
         xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
     } else if al_truthy(&(xa_air_l_gk_symlit_p(gk))) {
         xa_air_l_emit_symlit_retguard(v, nth(1, gk), bok, bfail, st)
+    } else if al_truthy(&(xa_air_l_gk_rec_p(gk))) {
+        xa_air_l_emit_rec_retguard(v, nth(2, gk), bok, bfail, st)
     } else {
         xa_air_l_emit_guard_jump(v, bok, st)
     }

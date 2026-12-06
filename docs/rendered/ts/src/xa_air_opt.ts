@@ -1,6 +1,9 @@
 // [Alien pure view (ts) | 136 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -224,7 +227,7 @@ export function xaAirOptFmapEmpty(): readonly unknown[] {
 
 /** Looks up the proven fact list recorded for an SSA value name in a fact-map. */
 export function xaAirOptFmapGet(fm: readonly unknown[], vn: string): readonly unknown[] {
-  return (al_vec_ref(fm, 0n)).get(vn);
+  return ((al_vec_ref(fm, 0n)).get(vn) ?? null);
 }
 
 /** Stores a non-empty fact list in a fact-map while maintaining deterministic key order. */
@@ -292,8 +295,8 @@ export function xaAirOptFmapInterLoop(keys: XaAirOptStrList, m1: ReadonlyMap<unk
     return acc;
   } else {
     const vn = head(keys);
-    const fl1 = m1.get(vn);
-    const fl2 = m2.get(vn);
+    const fl1 = (m1.get(vn) ?? null);
+    const fl2 = (m2.get(vn) ?? null);
     if (((fl1 === null) || (fl2 === null))) {
       return xaAirOptFmapInterLoop(tail(keys), m1, m2, acc);
     } else {
@@ -328,8 +331,8 @@ export function xaAirOptFmapInterDelta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet
       return xaAirOptFmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
       const nseen = mapPut(seen, vn, true);
-      const fl1 = m1.get(vn);
-      const fl2 = m2.get(vn);
+      const fl1 = (m1.get(vn) ?? null);
+      const fl2 = (m2.get(vn) ?? null);
       if (((fl1 === null) || (fl2 === null))) {
         return xaAirOptFmapInterDelta(tail(k1s), k2m, nseen, m1, m2, acc);
       } else {
@@ -512,7 +515,7 @@ export function xaAirOptSubstResolve(opnd: unknown, subst: unknown, steps: unkno
   if (((steps >= 64n) || (!pairp(opnd)) || (!(al_eq(head(opnd), sym("var")))))) {
     return opnd;
   } else {
-    const rep = subst.get(nth(1n, opnd));
+    const rep = (subst.get(nth(1n, opnd)) ?? null);
     if ((rep === null)) {
       return opnd;
     } else {
@@ -988,10 +991,10 @@ export function xaAirOptBlkSuccsArgs(args: unknown, blkidx: unknown, acc: unknow
   } else {
     const a = head(args);
     const tag = (pairp(a) ? head(a) : null);
-    const bid = (al_eq(tag, sym("blk-ref")) ? blkidx.get(nth(1n, a)) : (al_eq(tag, sym("sw-arm")) ? (() => {
+    const bid = (al_eq(tag, sym("blk-ref")) ? (blkidx.get(nth(1n, a)) ?? null) : (al_eq(tag, sym("sw-arm")) ? (() => {
       const bref = nth(2n, a);
       if ((pairp(bref) && al_eq(head(bref), sym("blk-ref")))) {
-        return blkidx.get(nth(1n, bref));
+        return (blkidx.get(nth(1n, bref)) ?? null);
       } else {
         return null;
       }
@@ -1101,7 +1104,7 @@ export function xaAirOptBlkSuccs2(args: unknown, blkidx: unknown, s1: unknown, s
     const a = head(args);
     const tag = (pairp(a) ? head(a) : null);
     if (al_eq(tag, sym("blk-ref"))) {
-      const bid = blkidx.get(nth(1n, a));
+      const bid = (blkidx.get(nth(1n, a)) ?? null);
       if ((bid === null)) {
         return xaAirOptBlkSuccs2(tail(args), blkidx, s1, s2);
       } else if ((s1 === null)) {
@@ -1218,7 +1221,7 @@ export function xaAirOptRnGet(rn: unknown, b: unknown): unknown {
       return null;
     }
   } else {
-    return rn.get(b);
+    return (rn.get(b) ?? null);
   }
 }
 
@@ -1259,7 +1262,7 @@ export function xaAirOptSuccsAt(succs: unknown, s: unknown, blocks: unknown, blk
   } else if (vecp(succs)) {
     return al_vec_ref(succs, s);
   } else {
-    return succs.get(s);
+    return (succs.get(s) ?? null);
   }
 }
 
@@ -1358,7 +1361,7 @@ export function xaAirOptBlksCfgRpo(blocks: unknown, blkidx: unknown): unknown {
   const cfg = xaAirVBuildCfgLoop(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), new Map(), new Map());
   const succsM = nth(1n, cfg);
   const predsM = nth(2n, cfg);
-  const s0 = succsM.get(0n);
+  const s0 = (succsM.get(0n) ?? null);
   const rpo = xaAirVDfsRpoLoop([cons(0n, s0)], mapPut(new Map(), 0n, true), null, succsM);
   const rpoNum = xaAirOptBuildRpoNum(rpo, 0n, new Map());
   const idom = xaAirVComputeIdomLoop(rpo, predsM, mapPut(new Map(), 0n, 0n), rpoNum);
@@ -1423,7 +1426,7 @@ export function xaAirOptRemapRpo(rpo: unknown, idMap: unknown, acc: unknown): un
     const nid = al_vec_ref(idMap, head(rpo));
     return xaAirOptRemapRpo(tail(rpo), idMap, ((nid < 0n) ? acc : cons(nid, acc)));
   } else {
-    const nid = idMap.get(head(rpo));
+    const nid = (idMap.get(head(rpo)) ?? null);
     return xaAirOptRemapRpo(tail(rpo), idMap, ((nid === null) ? acc : cons(nid, acc)));
   }
 }
@@ -1702,7 +1705,7 @@ export function xaAirOptCountUsesOps(wl: readonly unknown[], usesM: XaAirOptUseM
       const tag = head(op);
       if (al_eq(tag, sym("var"))) {
         const v = head(tail(op));
-        const c0 = usesM.get(v);
+        const c0 = (usesM.get(v) ?? null);
         return xaAirOptCountUsesOps(rem, mapPut(usesM, v, ((c0 === null) ? 1n : al_wrap((c0 + 1n)))));
       } else if (al_eq(tag, sym("blk-ref"))) {
         const args = nth(2n, op);
@@ -1728,7 +1731,7 @@ export function xaAirOptIncVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap
     return usesM;
   } else {
     const v = head(vars);
-    const c0 = usesM.get(v);
+    const c0 = (usesM.get(v) ?? null);
     const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
     return xaAirOptIncVarsUses(tail(vars), mapPut(usesM, v, c));
   }
@@ -1743,7 +1746,7 @@ export function xaAirOptDecVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap
     return usesM;
   } else {
     const v = head(vars);
-    const c = usesM.get(v);
+    const c = (usesM.get(v) ?? null);
     if ((c === null)) {
       return xaAirOptDecVarsUses(tail(vars), usesM);
     } else {
@@ -1796,7 +1799,7 @@ export function xaAirOptDecUsesOps(wl: readonly unknown[], usesM: XaAirOptUseMap
       const tag = head(op);
       if (al_eq(tag, sym("var"))) {
         const v = head(tail(op));
-        const c = usesM.get(v);
+        const c = (usesM.get(v) ?? null);
         if ((c === null)) {
           return xaAirOptDecUsesOps(rem, usesM);
         } else {

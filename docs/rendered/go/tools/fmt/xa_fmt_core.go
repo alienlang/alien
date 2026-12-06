@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -136,7 +160,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -156,11 +180,33 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Rebuild CST item replacing its node while preserving lead-triv & eol-cmt (single-eval).
 // macro
@@ -984,14 +1030,14 @@ func xafHasMacP(name string, bound map[any]any) bool {
 // local
 func xafPutMac(bmap map[any]any, name string) map[any]any {
 	ms := alGet(bmap, "__xaf_mac_set__")
-	return alPut(bmap, "__xaf_mac_set__", alPut(func() any { if (ms == nil) { return map[any]any{} }; return ms }(), name, true))
+	return alNarrow[map[any]any](alPut(bmap, "__xaf_mac_set__", alPut(func() any { if (ms == nil) { return map[any]any{} }; return ms }(), name, true)))
 }
 
 // Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
 // local
 func xafPutLdef(bmap map[any]any, name string) map[any]any {
 	ls := alGet(bmap, "__xaf_ldef_set__")
-	return alPut(bmap, "__xaf_ldef_set__", alPut(func() any { if (ls == nil) { return map[any]any{} }; return ls }(), name, true))
+	return alNarrow[map[any]any](alPut(bmap, "__xaf_ldef_set__", alPut(func() any { if (ls == nil) { return map[any]any{} }; return ls }(), name, true)))
 }
 
 // Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
@@ -1366,7 +1412,7 @@ func xafApplyTypeImports(items any, rawMtypes any, mexports any, tmap any) any {
 				if ((modn == nil) || (!(alHas(rawMtypes, modn)))) {
 					return xafApplyTypeImports(alTail(items), rawMtypes, mexports, tmap)
 				} else {
-					ok, alias, onlymap, onlykeys, hasOnly := xafParseMacrosImpOpts(alTail(alTail(xs)), nil, map[any]any{}, nil, nil)
+					ok, alias, onlymap, _, hasOnly := xafParseMacrosImpOpts(alTail(alTail(xs)), nil, map[any]any{}, nil, nil)
 					if (ok == nil) {
 						return xafApplyTypeImports(alTail(items), rawMtypes, mexports, tmap)
 					} else {
@@ -1512,13 +1558,13 @@ func xafCollectMacrosWithMods(items any, acc any) (any, any, any) {
 
 // Convenience wrapper returning the collected macro map and per-module macro table.
 func xafCollectMacrosWithMmods(items any, acc any) (any, any) {
-	b2, mmods, mexports := xafCollectMacrosWithMods(items, acc)
+	b2, mmods, _ := xafCollectMacrosWithMods(items, acc)
 	return b2, mmods
 }
 
 // Convenience wrapper returning only the collected macro/def visibility map.
 func xafCollectMacrosLoop(items any, acc any) any {
-	b2, mmods, mexports := xafCollectMacrosWithMods(items, acc)
+	b2, _, _ := xafCollectMacrosWithMods(items, acc)
 	return b2
 }
 
@@ -1964,6 +2010,7 @@ func xafIsBuiltinTypeNameP(s any) any {
 		alEqual(s, "vector") ||
 		alEqual(s, "pvec") ||
 		alEqual(s, "map") ||
+		alEqual(s, "record") ||
 		alEqual(s, "pid") ||
 		alEqual(s, "pair") ||
 		alEqual(s, "list") ||
@@ -2077,6 +2124,8 @@ func xafIsTypeCtorHeadP(s any) any {
 		alEqual(s, "vector") ||
 		alEqual(s, "pvec") ||
 		alEqual(s, "map") ||
+		alEqual(s, "record") ||
+		alEqual(s, "!record") ||
 		alEqual(s, "pair") ||
 		alEqual(s, "tuple") ||
 		alEqual(s, "future") ||

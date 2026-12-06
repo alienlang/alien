@@ -429,7 +429,7 @@ function xaGtypProbeBody(fn, funs, ft2, st0, msets, grtbl, tmap, wlim, w) {
   const ptmap = xaGtypTmapMerge(xaGtypTmapNames(tmap), tmap, sktmap);
   const ptypes = xaGtypRawList(rawps, ptmap, st0, null);
   const env0 = xaGtypEnvBindParams(nth(2n, frec), ptypes, cons(null, null));
-  const state = xaGtypMakeState(fn, funs, ft2, st0, msets.get(fn), grtbl, true, sktmap, wlim);
+  const state = xaGtypMakeState(fn, funs, ft2, st0, (msets.get(fn) ?? null), grtbl, true, sktmap, wlim);
   const d0 = xaGtypInitDyn(st0, wlim, w);
   const er = xaGtypEval(
     xaTypLastExpr(body),
@@ -544,11 +544,11 @@ function xaGtypFlagCandsIdx(names, funs, st0, gidx, grtbl, decl, acc) {
     return reverse(acc);
   } else {
     const fn = head(names);
-    const ghit = ((gidx === null) ? xaSbGetVal((" ?gfn:" + fn), st0) : gidx.get(fn));
+    const ghit = ((gidx === null) ? xaSbGetVal((" ?gfn:" + fn), st0) : (gidx.get(fn) ?? null));
     const rawret = ((ghit === null) ? null : tail(ghit));
     const inf = ((al_truthy(decl) || al_truthy(rawret)) ? null : xaSbGetVal(fn, grtbl));
     const raw = (al_truthy(decl) ? rawret : (al_truthy(inf) ? head(ghit) : null));
-    if (((ghit === null) || (raw === null) || (nth(3n, funs.get(fn)) === null))) {
+    if (((ghit === null) || (raw === null) || (nth(3n, (funs.get(fn) ?? null)) === null))) {
       return xaGtypFlagCandsIdx(tail(names), funs, st0, gidx, grtbl, decl, acc);
     } else {
       const alltp = xaGtypFnTparamSet(fn, st0);
@@ -899,7 +899,24 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
       const st0 = al_vec_ref(state, 3n);
       const isinf = al_vec_ref(state, 6n);
       const ghit = xaGtypRawSignature(hn, state);
-      if ((al_truthy(xaGtypStdPolyP(hn)) &&
+      if (al_truthy(xaGtrecOpSiteP(
+        hn,
+        argc,
+        args_orig,
+        arg_vals,
+        (
+          al_truthy(xaGtypStdPolyP(hn))
+            ? (
+              al_bool((!(al_vec_ref(state, 13n) === null))) &&
+              al_bool((!(xaSbGetVal((" ?user_std:" + hn), st0) === null)))
+            )
+            : (al_truthy(ghit) ? ghit : xaSbHasP(hn, funs))
+        ),
+        head(dyn)
+      ))) {
+        const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
+        return xaGtrecOp(hn, args_orig, arg_vals, state, dyn);
+      } else if ((al_truthy(xaGtypStdPolyP(hn)) &&
         ((al_vec_ref(state, 13n) === null) || (xaSbGetVal((" ?user_std:" + hn), st0) === null)) &&
         al_truthy(xaGtypRawsigUntypedP(ghit)))) {
         const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
@@ -991,7 +1008,7 @@ function xaGtypApcvUser(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, cu
   const grhit = xaSbGetVal(hn, al_vec_ref(state, 5n));
   const _ph = xaGtypChkPureHoArgs(hn, arg_vals, state, dyn);
   const midx = al_vec_ref(state, 11n);
-  const mono = ((al_truthy(ghit) && al_truthy(midx)) ? midx.get(hn) : null);
+  const mono = ((al_truthy(ghit) && al_truthy(midx)) ? (midx.get(hn) ?? null) : null);
   if ((!(mono === null))) {
     return xaGtypApcvMono(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, curfn, ft2, st0, isinf, mono);
   } else if ((ghit === null)) {
@@ -1071,7 +1088,7 @@ function xaGtypApcvMono(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, c
 // local
 function xaGtypApcvPlain(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, curfn, ft2, st0, isinf) {
   const fnidx = al_vec_ref(state, 12n);
-  const fnent = ((fnidx === null) ? null : fnidx.get(hn));
+  const fnent = ((fnidx === null) ? null : (fnidx.get(hn) ?? null));
   const fhit = ((!(fnent === null)) ? null : xaSbGetVal(hn, ft2));
   const ptypes = ((!(fnent === null)) ? al_at(fnent, 1n) : ((fhit === null) ? null : xaGtypNormList(head(fhit), null)));
   const hasf = (al_bool((!(fnent === null))) || al_bool((!(fhit === null))));
@@ -1812,6 +1829,7 @@ function xaGtypEvalUniq(args, env, kstk, state, dyn) {
     } else if (((!(declt === null)) &&
       pairp(rhs) &&
       symbolp(head(rhs)) &&
+      (xaGtrecTopRecP(declt, head(dyn)) === null) &&
       (al_truthy(xaStrIn(al_str(head(rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) ||
         (al_equal(al_str(head(rhs)), "lambda") &&
           al_truthy((() => {

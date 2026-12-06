@@ -992,7 +992,7 @@ def xal_builtin_arity_range(op):
 
 # Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
 def xal_arity_error_text(name: str, rng: tuple[int, int], argc: int) -> str:
-    return ("Arity mismatch: " + name + " expects " + ((str(head(rng)) + (" argument" if al_num_eq(head(rng), 1) else " arguments")) if al_num_eq(head(rng), tail(rng)) else (("at least " + str(head(rng)) + (" argument" if al_num_eq(head(rng), 1) else " arguments")) if (tail(rng) < 0) else (str(head(rng)) + " to " + str(tail(rng)) + " arguments"))) + ", got " + str(argc))
+    return ("Arity mismatch: " + name + " expects " + ((str(rng[0]) + (" argument" if al_num_eq(rng[0], 1) else " arguments")) if al_num_eq(rng[0], rng[1]) else (("at least " + str(rng[0]) + (" argument" if al_num_eq(rng[0], 1) else " arguments")) if (rng[1] < 0) else (str(rng[0]) + " to " + str(rng[1]) + " arguments"))) + ", got " + str(argc))
 
 # nil when the call is fine (or not a checked builtin), else the compiler's error text
 def xal_builtin_arity_problem(hd, args):
@@ -2025,66 +2025,104 @@ def xal_known_type_sym_p(sym_2):
     else:
         s = xal_unbang_type_str(sym_2)
         return (
-            al_equal(s, "i64") or
-            (
-                al_equal(s, "int") or
-                (
-                    al_equal(s, "integer") or
-                    (
-                        al_equal(s, "fixnum") or
-                        (
-                            al_equal(s, "num") or
-                            (
-                                al_equal(s, "number") or
-                                (
-                                    al_equal(s, "f64") or
-                                    (
-                                        al_equal(s, "float") or
-                                        (
-                                            al_equal(s, "bool") or
-                                            (
-                                                al_equal(s, "boolean") or
-                                                (
-                                                    al_equal(s, "str") or
-                                                    (
-                                                        al_equal(s, "string") or
-                                                        (
-                                                            al_equal(s, "sym") or
-                                                            (
-                                                                al_equal(s, "symbol") or
-                                                                (
-                                                                    al_equal(s, "slice") or
-                                                                    (
-                                                                        al_equal(s, "f64-vec") or
-                                                                        (
-                                                                            al_equal(s, "i64-vec") or
-                                                                            (
-                                                                                al_equal(s, "f32-vec") or
-                                                                                (
-                                                                                    al_equal(s, "i32-vec") or
-                                                                                    (
-                                                                                        al_equal(s, "u8-vec") or
-                                                                                        (
-                                                                                            al_equal(s, "vec") or
-                                                                                            (
-                                                                                                al_equal(s, "vector") or
-                                                                                                (
-                                                                                                    al_equal(s, "pvec") or
-                                                                                                    (
-                                                                                                        al_equal(s, "map") or
-                                                                                                        (
-                                                                                                            al_equal(s, "pid") or
-                                                                                                            (
-                                                                                                                al_equal(s, "any") or
-                                                                                                                (
-                                                                                                                    al_equal(s, "val") or
-                                                                                                                    (
-                                                                                                                        al_equal(s, "strbuf") or
-                                                                                                                        (
-                                                                                                                            al_equal(s, "list") or
-                                                                                                                            (
-                                                                                                                                al_equal(s, "pair") or
-                                                                                                                                (al_equal(s, "fn") or (al_equal(s, "function") or al_equal(s, "future")))
+            True
+            if al_equal(s, "i64")
+            else (
+                True
+                if al_equal(s, "int")
+                else (
+                    True
+                    if al_equal(s, "integer")
+                    else (
+                        True
+                        if al_equal(s, "fixnum")
+                        else (
+                            True
+                            if al_equal(s, "num")
+                            else (
+                                True
+                                if al_equal(s, "number")
+                                else (
+                                    True
+                                    if al_equal(s, "f64")
+                                    else (
+                                        True
+                                        if al_equal(s, "float")
+                                        else (
+                                            True
+                                            if al_equal(s, "bool")
+                                            else (
+                                                True
+                                                if al_equal(s, "boolean")
+                                                else (
+                                                    True
+                                                    if al_equal(s, "str")
+                                                    else (
+                                                        True
+                                                        if al_equal(s, "string")
+                                                        else (
+                                                            True
+                                                            if al_equal(s, "sym")
+                                                            else (
+                                                                True
+                                                                if al_equal(s, "symbol")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(s, "slice")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(s, "f64-vec")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(s, "i64-vec")
+                                                                            else (
+                                                                                True
+                                                                                if al_equal(s, "f32-vec")
+                                                                                else (
+                                                                                    True
+                                                                                    if al_equal(s, "i32-vec")
+                                                                                    else (
+                                                                                        True
+                                                                                        if al_equal(s, "u8-vec")
+                                                                                        else (
+                                                                                            True
+                                                                                            if al_equal(s, "vec")
+                                                                                            else (
+                                                                                                True
+                                                                                                if al_equal(s, "vector")
+                                                                                                else (
+                                                                                                    True
+                                                                                                    if al_equal(s, "pvec")
+                                                                                                    else (
+                                                                                                        True
+                                                                                                        if al_equal(s, "map")
+                                                                                                        else (
+                                                                                                            True
+                                                                                                            if al_equal(s, "pid")
+                                                                                                            else (
+                                                                                                                True
+                                                                                                                if al_equal(s, "any")
+                                                                                                                else (
+                                                                                                                    True
+                                                                                                                    if al_equal(s, "val")
+                                                                                                                    else (
+                                                                                                                        True
+                                                                                                                        if al_equal(s, "strbuf")
+                                                                                                                        else (
+                                                                                                                            True
+                                                                                                                            if al_equal(s, "list")
+                                                                                                                            else (
+                                                                                                                                True
+                                                                                                                                if al_equal(s, "pair")
+                                                                                                                                else (
+                                                                                                                                    True
+                                                                                                                                    if al_equal(s, "fn")
+                                                                                                                                    else (
+                                                                                                                                        True
+                                                                                                                                        if al_equal(s, "function")
+                                                                                                                                        else (True if al_equal(s, "future") else xal_t15_rec_sym_ok_p(s))
+                                                                                                                                    )
+                                                                                                                                )
                                                                                                                             )
                                                                                                                         )
                                                                                                                     )

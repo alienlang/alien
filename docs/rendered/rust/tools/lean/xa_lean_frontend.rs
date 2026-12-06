@@ -3,6 +3,8 @@
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
 
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1080,7 +1082,7 @@ pub fn xal_builtin_arity_range(op: Val) -> Val {
 
 /// Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range.
 pub fn xal_arity_error_text(name: String, rng: (i64, i64), argc: i64) -> String {
-    concat("Arity mismatch: ", name, " expects ", (if (head(rng) == tail(rng)) { concat(head(rng).to_string(), (if (head(rng) == 1) { " argument" } else { " arguments" })) } else { (if (tail(rng) < 0) { concat("at least ", head(rng).to_string(), (if (head(rng) == 1) { " argument" } else { " arguments" })) } else { concat(head(rng).to_string(), " to ", tail(rng).to_string(), " arguments") }) }), ", got ", argc.to_string())
+    concat("Arity mismatch: ", name, " expects ", (if (rng.0 == rng.1) { concat(rng.0.to_string(), (if (rng.0 == 1) { " argument" } else { " arguments" })) } else { (if (rng.1 < 0) { concat("at least ", rng.0.to_string(), (if (rng.0 == 1) { " argument" } else { " arguments" })) } else { concat(rng.0.to_string(), " to ", rng.1.to_string(), " arguments") }) }), ", got ", argc.to_string())
 }
 
 /// nil when the call is fine (or not a checked builtin), else the compiler's error text
@@ -2248,91 +2250,135 @@ pub fn xal_known_type_sym_p(sym_2: Val) -> Val {
         None
     } else {
         let s = xal_unbang_type_str(sym_2);
-        (
-            (s == "i64") ||
-            (
-                (s == "int") ||
-                (
-                    (s == "integer") ||
-                    (
-                        (s == "fixnum") ||
-                        (
-                            (s == "num") ||
-                            (
-                                (s == "number") ||
-                                (
-                                    (s == "f64") ||
-                                    (
-                                        (s == "float") ||
-                                        (
-                                            (s == "bool") ||
-                                            (
-                                                (s == "boolean") ||
-                                                (
-                                                    (s == "str") ||
-                                                    (
-                                                        (s == "string") ||
-                                                        (
-                                                            (s == "sym") ||
-                                                            (
-                                                                (s == "symbol") ||
-                                                                (
-                                                                    (s == "slice") ||
-                                                                    (
-                                                                        (s == "f64-vec") ||
-                                                                        (
-                                                                            (s == "i64-vec") ||
-                                                                            (
-                                                                                (s == "f32-vec") ||
-                                                                                (
-                                                                                    (s == "i32-vec") ||
-                                                                                    (
-                                                                                        (s == "u8-vec") ||
-                                                                                        (
-                                                                                            (s == "vec") ||
-                                                                                            (
-                                                                                                (s == "vector") ||
-                                                                                                (
-                                                                                                    (s == "pvec") ||
-                                                                                                    (
-                                                                                                        (s == "map") ||
-                                                                                                        (
-                                                                                                            (s == "pid") ||
-                                                                                                            (
-                                                                                                                (s == "any") ||
-                                                                                                                (
-                                                                                                                    (s == "val") ||
-                                                                                                                    (
-                                                                                                                        (s == "strbuf") ||
-                                                                                                                        ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || (s == "future")))))
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        if (s == "i64") {
+            true
+        } else {
+            if (s == "int") {
+                true
+            } else {
+                if (s == "integer") {
+                    true
+                } else {
+                    if (s == "fixnum") {
+                        true
+                    } else {
+                        if (s == "num") {
+                            true
+                        } else {
+                            if (s == "number") {
+                                true
+                            } else {
+                                if (s == "f64") {
+                                    true
+                                } else {
+                                    if (s == "float") {
+                                        true
+                                    } else {
+                                        if (s == "bool") {
+                                            true
+                                        } else {
+                                            if (s == "boolean") {
+                                                true
+                                            } else {
+                                                if (s == "str") {
+                                                    true
+                                                } else {
+                                                    if (s == "string") {
+                                                        true
+                                                    } else {
+                                                        if (s == "sym") {
+                                                            true
+                                                        } else {
+                                                            if (s == "symbol") {
+                                                                true
+                                                            } else {
+                                                                if (s == "slice") {
+                                                                    true
+                                                                } else {
+                                                                    if (s == "f64-vec") {
+                                                                        true
+                                                                    } else {
+                                                                        if (s == "i64-vec") {
+                                                                            true
+                                                                        } else {
+                                                                            if (s == "f32-vec") {
+                                                                                true
+                                                                            } else {
+                                                                                if (s == "i32-vec") {
+                                                                                    true
+                                                                                } else {
+                                                                                    if (s == "u8-vec") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        if (s == "vec") {
+                                                                                            true
+                                                                                        } else {
+                                                                                            if (s == "vector") {
+                                                                                                true
+                                                                                            } else {
+                                                                                                if (s == "pvec") {
+                                                                                                    true
+                                                                                                } else {
+                                                                                                    if (s == "map") {
+                                                                                                        true
+                                                                                                    } else {
+                                                                                                        if (s == "pid") {
+                                                                                                            true
+                                                                                                        } else {
+                                                                                                            if (s == "any") {
+                                                                                                                true
+                                                                                                            } else {
+                                                                                                                if (s == "val") {
+                                                                                                                    true
+                                                                                                                } else {
+                                                                                                                    if (s == "strbuf") {
+                                                                                                                        true
+                                                                                                                    } else {
+                                                                                                                        if (s == "list") {
+                                                                                                                            true
+                                                                                                                        } else {
+                                                                                                                            if (s == "pair") {
+                                                                                                                                true
+                                                                                                                            } else {
+                                                                                                                                if (s == "fn") {
+                                                                                                                                    true
+                                                                                                                                } else {
+                                                                                                                                    if (s == "function") {
+                                                                                                                                        true
+                                                                                                                                    } else {
+                                                                                                                                        (if (s == "future") { true } else { xal_t15_rec_sym_ok_p(s) })
+                                                                                                                                    }
+                                                                                                                                }
+                                                                                                                            }
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

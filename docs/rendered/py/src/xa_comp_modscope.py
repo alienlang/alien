@@ -442,7 +442,11 @@ def xa_mod_trait_forms(forms, acc):
         return reverse(acc)
     else:
         hn = xa_mpm_head(head(forms))
-        return xa_mod_trait_forms(tail(forms), (cons(head(forms), acc) if (al_equal(hn, "trait") or al_equal(hn, "__xa_trait_meta")) else acc))
+        return xa_mod_trait_forms(tail(forms), (
+            cons(head(forms), acc)
+            if al_truthy(xa_str_in(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2"))
+            else acc
+        ))
 
 # Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
 def xa_mod_unit_privmap(forms, ifm, xme):

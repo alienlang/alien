@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -653,6 +653,62 @@ pub fn xar_t12_prescan_flags(forms: Val, stbl: Val) -> Val {
         map_put(s1, "__has_refine", true)
     } else {
         s1
+    }
+}
+
+/// True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+pub fn xar_t15_kstem_coll_p(fields: Val, klow: String, kstem: String, kw: Val) -> bool {
+    if (!pairp(fields)) {
+        None
+    } else if al_truthy(&({
+        let k2 = head(head(fields)).to_string();
+        (
+            (!(string_downcase(k2) == klow)) &&
+            (xar_pascal_ident(
+                (&k2[1..k2.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                kw
+            ) == kstem)
+        )
+    })) {
+        true
+    } else {
+        xar_t15_kstem_coll_p(tail(fields), klow, kstem, kw)
+    }
+}
+
+/// Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+pub fn xar_t15_match_pat_st(pat: Val, st: Val) -> Val {
+    if (symbolp(pat) && (!pat.is_none()) && (!(al_eq(pat, true)))) {
+        let low = string_downcase(pat.to_string());
+        if ((low == "_") || (low == "else")) {
+            st
+        } else {
+            xar_t15_var(st, pat, None)
+        }
+    } else if (pairp(pat) && symbolp(head(pat)) && (!head(pat).is_none())) {
+        let sig = xar_t15_find(st.get("registry"), "sig/", head(pat), st.get("scope"), st.get("imports"));
+        xar_t15_match_pat_fields(tail(pat), (if al_truthy(&(sig)) { head(tail(sig)) } else { None }), st)
+    } else {
+        st
+    }
+}
+
+/// Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+// local
+fn xar_t15_match_pat_fields(ps: Val, ftys: Val, st: Val) -> Val {
+    if (!pairp(ps)) {
+        st
+    } else {
+        let p = head(ps);
+        let ft = (if pairp(ftys) { head(ftys) } else { None });
+        xar_t15_match_pat_fields(tail(ps), (if pairp(ftys) { tail(ftys) } else { None }), if (symbolp(p) &&
+                (!p.is_none()) &&
+                (!(al_eq(p, true))) &&
+                (!(string_downcase(p.to_string()) == "_"))) {
+            xar_t15_var(st, p, ft)
+        } else {
+            xar_t15_match_pat_st(p, st)
+        })
     }
 }
 

@@ -23,8 +23,8 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 /** @caps (!io !fs !exec) */
 export function xatSecSandboxRun(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   const lp = xatPutFile(td, "sec_sb.aln", xatSecSandboxSrc());
   const lpTry = xatPutFile(td, "sec_try.aln", "(def f () !try (xa-try (lambda () (+ 1 2))))\n");
   const lpJit = xatPutFile(td, "sec_jit.aln", "(def f () !jit (xa-jit-call (quote ((def h () 1))) \"h\" nil))\n");
@@ -98,7 +98,7 @@ export function xatSecSandboxRun(cfg: unknown, td: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase13Core(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   return xatBindErr(
     e13a(gcA),
     xatRunP13a(comp, td),
@@ -764,8 +764,8 @@ export function xatSecToolchainA16(cli: unknown, comp: unknown, evalBin: unknown
 /** @caps (!io !fs !exec) */
 export function xatRunSecToolchain(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cli = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cli = (cfg.get("cli") ?? null);
   return al_or(
     xatFirstErr(
       [
@@ -782,10 +782,10 @@ export function xatRunSecToolchain(cfg: unknown, td: unknown): unknown {
         xatSecToolchainA11(cli, td),
         xatSecToolchainA12(cli, td),
         xatSecToolchainA13(cli, td),
-        xatSecToolchainA14(cfg.get("linker"), comp, td),
-        xatSecToolchainA15(cli, comp, td, cfg.get("linker")),
-        xatSecPgFixtures(cfg.get("linker"), cli, td),
-        xatSecToolchainA16(cli, comp, cfg.get("eval"), td, cfg.get("linker"))
+        xatSecToolchainA14((cfg.get("linker") ?? null), comp, td),
+        xatSecToolchainA15(cli, comp, td, (cfg.get("linker") ?? null)),
+        xatSecPgFixtures((cfg.get("linker") ?? null), cli, td),
+        xatSecToolchainA16(cli, comp, (cfg.get("eval") ?? null), td, (cfg.get("linker") ?? null))
       ]
     ),
     () => (() => {
@@ -1403,7 +1403,7 @@ export function xatP14dPmapTrySrc(): unknown {
 /** Locate `bench/mini_alien.aln` relative to CWD or the source directory for Phase 14D `parse-audit` testing. */
 /** @caps !fs-ro */
 export function xatFindMiniAlien(cfg: unknown): unknown {
-  const dir = cfg.get("dir");
+  const dir = (cfg.get("dir") ?? null);
   const p1 = "bench/mini_alien.aln";
   const p2 = xatPathJoin(xatDirname(dir), "bench/mini_alien.aln");
   if (al_truthy(xatStatExists(p1))) {
@@ -1448,7 +1448,7 @@ export function xatCheckP14dMiniAlien(cfg: unknown, td: unknown): unknown {
   if ((maSrc === null)) {
     return ["Phase14D-mini-alien could not locate bench/mini_alien.aln", 0n];
   } else {
-    const comp = cfg.get("compiler");
+    const comp = (cfg.get("compiler") ?? null);
     const bp1 = xatPathJoin(td, "p14d_ma_o1");
     const bp2 = xatPathJoin(td, "p14d_ma_o2");
     const okLp = xatPutFile(
@@ -1947,7 +1947,7 @@ export function xatCheckP14e(comp: unknown, td: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase14(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
+  const comp = (cfg.get("compiler") ?? null);
   const exp14a = "(t t t t t t t t t t)";
   const exp14b = xatP14bExp();
   const exp14cAx = xatP14AxpyExp();
@@ -2799,8 +2799,8 @@ export function xatCheckP15F1(comp: unknown, td: unknown): unknown {
 /** @caps (!io !fs !exec) */
 export function xatRunPhase15(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   const lp1 = xatPutFile(td, "p15_tier1.aln", xatP15Tier1Src());
   const lp2 = xatPutFile(td, "p15_tier2.aln", xatP15Tier2Src());
   const lp3 = xatPutFile(td, "p15_iso_64m.aln", xatP15Iso64mSrc());

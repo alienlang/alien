@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 113 fns, 0 structs | 11 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -423,6 +425,8 @@ pub fn xao_fn_hdr_params_valid_loop(xs: Val, seen: Val) -> bool {
             let low = string_downcase(p.to_string());
             if (low.len() == 0) {
                 None
+            } else if (al_at(low, 0) == 58) {
+                None
             } else if al_truthy(&(xao_str_has_slash(low))) {
                 None
             } else if seen.contains_key(low) {
@@ -455,7 +459,7 @@ pub fn xao_fn_hdr_filter_params_loop(xs: Val, want_eff: bool, acc: Val) -> Val {
 }
 
 /// Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
-/// `(tyvar TraitName)`, and effect params.
+/// `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
 pub fn xao_fn_hdr_valid_p(hdr: Val) -> Val {
     if (al_truthy(&(xao_non_nil_sym_p(hdr))) && (hdr.to_string().len() > 0)) {
         true
@@ -464,7 +468,9 @@ pub fn xao_fn_hdr_valid_p(hdr: Val) -> Val {
         al_truthy(&(xao_non_nil_sym_p(head(hdr)))) &&
         (head(hdr).to_string().len() > 0) &&
         pairp(tail(hdr)) &&
-        al_truthy(&(xao_fn_hdr_params_valid_loop(tail(hdr), HashMap::new())))) {
+        pairp(xao_t15_hdr_pre(tail(hdr))) &&
+        al_truthy(&(xao_fn_hdr_params_valid_loop(xao_t15_hdr_pre(tail(hdr)), HashMap::new()))) &&
+        al_truthy(&(xao_t15_hdr_where_ok_p(tail(hdr))))) {
         true
     } else {
         None
@@ -488,7 +494,7 @@ pub fn xao_fn_hdr_name(hdr: Val) -> Val {
 /// parameterized function header, or nil.
 pub fn xao_fn_hdr_tparams(hdr: Val) -> Val {
     if (pairp(hdr) && al_truthy(&(xao_fn_hdr_valid_p(hdr)))) {
-        xao_fn_hdr_filter_params_loop(tail(hdr), None, None)
+        xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(tail(hdr)), None, None)
     } else {
         None
     }
@@ -497,7 +503,7 @@ pub fn xao_fn_hdr_tparams(hdr: Val) -> Val {
 /// Extract !e effect parameters from a parameterized function header, or nil.
 pub fn xao_fn_hdr_eparams(hdr: Val) -> Val {
     if (pairp(hdr) && al_truthy(&(xao_fn_hdr_valid_p(hdr)))) {
-        xao_fn_hdr_filter_params_loop(tail(hdr), true, None)
+        xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(tail(hdr)), true, None)
     } else {
         None
     }

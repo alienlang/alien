@@ -243,7 +243,7 @@ function xaBeX64PeepLocalLblP(lbl) {
 /** Record a predecessor fact once. Any disagreement (including an unknown input) is absorbing. */
 // local
 function xaBeX64PeepNotePred(m, lbl, fact) {
-  const old = m.get(lbl);
+  const old = (m.get(lbl) ?? null);
   if (al_eq(old, sym("bad"))) {
     return m;
   } else if ((old === null)) {
@@ -1317,7 +1317,7 @@ function xaBeX64PeepRecordEdgeEx(tgt, copyM, slotM, constM, backM, edgeCm) {
   if (((bm === null) || (!al_truthy(xaBeX64PeepLocalLblP(tgt))) || bm.has(tgt))) {
     return edgeCm;
   } else {
-    const prev = edgeCm.get(tgt);
+    const prev = (edgeCm.get(tgt) ?? null);
     if ((prev === null)) {
       return mapPut(edgeCm, tgt, [copyM, slotM, constM]);
     } else if (((head(prev) === null) && (head(tail(prev)) === null) && (nth(2n, prev) === null))) {
@@ -2055,7 +2055,7 @@ function xaBeX64PeepArm0(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slot
   if (((!al_truthy(hasJtblP)) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!head(refM).has(lbl)))) {
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, cons(ins, acc1));
   } else if (((!(bm === null)) && (!bm.has(lbl)) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && edgeCm.has(lbl))) {
-    const ec = edgeCm.get(lbl);
+    const ec = (edgeCm.get(lbl) ?? null);
     const ecCm = nth(0n, ec);
     const ecSm = nth(1n, ec);
     const ecKm = nth(2n, ec);
@@ -2064,7 +2064,7 @@ function xaBeX64PeepArm0(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slot
     const kmIn = (al_truthy(fallP) ? xaBeX64PeepAlIsect(constM, ecKm, null) : ecKm);
     return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, cmIn, null, smIn, kmIn, null, backM, edgeCm, cons(ins, acc1));
   } else if ((vecp(backM) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!(al_vec_ref(backM, 2n)).has(lbl)))) {
-    const fact = (al_vec_ref(backM, 1n)).get(lbl);
+    const fact = ((al_vec_ref(backM, 1n)).get(lbl) ?? null);
     const ps = ((pairp(fact) && al_eq(head(fact), sym("slot"))) ? tail(fact) : null);
     const smIn = (
       (pairp(ps) &&
@@ -2595,7 +2595,7 @@ function xaBeX64CollectBlkArities(insts, i, n, fnLblMap, m) {
       (al_at(op, 0n) === 99n) &&
       (al_equal(op, "call") || al_equal(op, "call.u")))) {
       const cname = xaAirVCalleeName(xaAirInstArgs(ins));
-      const h = (((cname === null) || (fnLblMap === null)) ? null : fnLblMap.get(cname));
+      const h = (((cname === null) || (fnLblMap === null)) ? null : (fnLblMap.get(cname) ?? null));
       if (((!(h === null)) && numberp(nth(2n, h)) && (nth(2n, h) >= 0n) && (nth(2n, h) <= 5n))) {
         return xaBeX64CollectBlkArities(insts, al_wrap((i + 1n)), n, fnLblMap, mapPut(m, nth(0n, h), nth(2n, h)));
       } else {
@@ -2625,7 +2625,7 @@ function xaBeX64CollectFnArities(blks, i, n, fnLblMap, m) {
         (al_at(top, 0n) === 116n) &&
         (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")))) {
         const cname = xaAirVCalleeName(xaAirTermArgs(tm));
-        const h = ((cname === null) ? null : fnLblMap.get(cname));
+        const h = ((cname === null) ? null : (fnLblMap.get(cname) ?? null));
         if (((!(h === null)) && numberp(nth(2n, h)) && (nth(2n, h) >= 0n) && (nth(2n, h) <= 5n))) {
           return xaBeX64CollectFnArities(blks, al_wrap((i + 1n)), n, fnLblMap, mapPut(m1, nth(0n, h), nth(2n, h)));
         } else {

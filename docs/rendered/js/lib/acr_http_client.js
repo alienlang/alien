@@ -135,7 +135,7 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
       const headers0 = httpParseHeaders(hdrBlock, hdrStart, hblen);
       const headers = ((headers0 === null) ? new Map() : headers0);
       const hasTe = al_bool(headers.has("transfer-encoding"));
-      const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+      const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
       const hasCl = al_bool(headers.has("content-length"));
       const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
       const upgrade = (
@@ -169,7 +169,7 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
       } else if ((al_truthy(hasTe) && al_truthy(hasCl))) {
         return cons(null, null);
       } else {
-        const cl = (al_truthy(hasCl) ? httpParseNonnegInt(headers.get("content-length")) : -1n);
+        const cl = (al_truthy(hasCl) ? httpParseNonnegInt((headers.get("content-length") ?? null)) : -1n);
         const br = (al_truthy(hasTe) ? (
           al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
             ? httpReadChunked(fd, rest0, 16777216n, timeoutMs)
@@ -282,7 +282,7 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       const headers0 = httpParseHeaders(hdrBlock, hdrStart, hblen);
       const headers = ((headers0 === null) ? new Map() : headers0);
       const hasTe = al_bool(headers.has("transfer-encoding"));
-      const te = (al_truthy(hasTe) ? headers.get("transfer-encoding") : "");
+      const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
       const hasCl = al_bool(headers.has("content-length"));
       const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
       const upgrade = (
@@ -345,7 +345,7 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
           return null;
         }
       } else if (al_truthy(hasCl)) {
-        const cl = httpParseNonnegInt(headers.get("content-length"));
+        const cl = httpParseNonnegInt((headers.get("content-length") ?? null));
         if (((cl < 0n) || (cl > 16777216n))) {
           return [sym("err"), null, "", c1];
         } else {

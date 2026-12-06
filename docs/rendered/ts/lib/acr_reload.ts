@@ -2267,8 +2267,8 @@ export namespace acr_reload {
     if (false) {
       if ((al_truthy(canary) && (!(snap === null)))) {
         const sh = srvShadow(st, snap, item, al_wrap((ref + 1n)), deadline);
-        const why = tail(sh);
-        return srvAccept(((why === null) ? st : srvDiverged(st, why)), item, value, head(sh));
+        const why = sh[1];
+        return srvAccept(((why === null) ? st : srvDiverged(st, why)), item, value, sh[0]);
       } else {
         return srvAccept(st, item, value, snap);
       }
@@ -2543,8 +2543,8 @@ export namespace acr_reload {
         const owner = __xar_m.owner;
         const down = __xar_m.downgrade;
         const tr = srvRunTransition(st, target, extra, deadline, canary, owner, down, al_wrap((ref + 1n)));
-        srvSend(from, SrvUpgradeReply(ticket, tail(tr)));
-        return srvLoop(head(tr), next);
+        srvSend(from, SrvUpgradeReply(ticket, tr[1]));
+        return srvLoop(tr[0], next);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvSuspend")) {
         const ticket = __xar_m.ref;

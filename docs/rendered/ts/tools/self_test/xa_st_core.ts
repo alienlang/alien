@@ -1138,6 +1138,8 @@ export function xatCompilerModules(): unknown {
     "xa_comp_traits",
     "xa_comp_traits_mono",
     "xa_comp_traits_prepass",
+    "xa_comp_traits_mp",
+    "xa_comp_traits_at",
     "xa_comp_types",
     "xa_comp_types_unify",
     "xa_comp_types_join",
@@ -1154,6 +1156,8 @@ export function xatCompilerModules(): unknown {
     "xa_comp_sym",
     "xa_comp_vecn",
     "xa_comp_refine",
+    "xa_comp_rec",
+    "xa_comp_rec_ty",
     "xa_comp_mod",
     "xa_comp_mod_xao",
     "xa_comp_mod_iface",
@@ -1792,7 +1796,7 @@ export function xatVarfnKey(nm: unknown): unknown {
  * its fixed leading parameters plus any number of rest arguments, a fixed callee an exact match.
  */
 export function xatArityCallOkP(nm: unknown, got: unknown, arities: unknown): unknown {
-  const exp = arities.get(nm);
+  const exp = (arities.get(nm) ?? null);
   if (arities.has(xatVarfnKey(nm))) {
     return al_bool((got >= exp));
   } else {
@@ -2561,7 +2565,7 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
         } else if (specials.has(h)) {
           return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, issues);
         } else {
-          const arity = arities.get(h);
+          const arity = (arities.get(h) ?? null);
           const iss1 = (bound.has(h) ? cons((fn + ":call_local:" + h), issues) : ((!(arity === null)) ? (
             al_truthy(xatArityCallOkP(h, xatListLen(args), arities))
               ? issues
@@ -3127,7 +3131,7 @@ export function xatFindCollisionsLoop(names: unknown, sibMap: unknown, acc: unkn
   } else {
     const d = head(names);
     if (sibMap.has(d)) {
-      return xatFindCollisionsLoop(tail(names), sibMap, cons((d + "@" + sibMap.get(d)), acc));
+      return xatFindCollisionsLoop(tail(names), sibMap, cons((d + "@" + (sibMap.get(d) ?? null)), acc));
     } else {
       return xatFindCollisionsLoop(tail(names), sibMap, acc);
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,8 +62,12 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 export function xaeParseTypeAliasHdr(hdr: unknown): unknown {
   if ((symbolp(hdr) && (!(hdr === null)))) {
     const raw = al_str(hdr);
+    const _sp = xaeT15ChkNoLeadSpace(raw);
     const low = stringDowncase(raw);
-    if (((al_len(raw) === 0n) || al_truthy(xaeSymBangP(hdr)) || al_truthy(xaeUserTypeNameClashP(hdr)))) {
+    if (((al_len(raw) === 0n) ||
+      al_truthy(xaeSymBangP(hdr)) ||
+      al_truthy(xaeUserTypeNameClashP(hdr)) ||
+      al_truthy(xaeT15KwSymP(low)))) {
       return xaeRaise(("Type error: invalid type alias name " + raw));
     } else {
       return [low, 0n, null];
@@ -75,10 +79,12 @@ export function xaeParseTypeAliasHdr(hdr: unknown): unknown {
       return xaeRaise("Type error: invalid type alias header");
     } else {
       const raw = al_str(head(hdr));
+      const _sp = xaeT15ChkNoLeadSpace(raw);
       const low = stringDowncase(raw);
       if (((al_len(raw) === 0n) ||
         al_truthy(xaeSymBangP(head(hdr))) ||
-        al_truthy(xaeUserTypeNameClashP(head(hdr))))) {
+        al_truthy(xaeUserTypeNameClashP(head(hdr))) ||
+        al_truthy(xaeT15KwSymP(low)))) {
         return xaeRaise(("Type error: invalid type alias name " + raw));
       } else if ((!pairp(tail(hdr)))) {
         return xaeRaise(("Type error: generic " + low + " expects at least 1 type parameter"));
@@ -112,7 +118,7 @@ export function xaeSplitModPrefix(s: string): XaeStrPair {
 
 /** Queries the registered generic type-parameter arity for a declared struct, data type, or type alias. */
 export function xaeLookupTdeclArity(nm: string, smap: XaeSymMap): unknown {
-  const hit = smap.get(stringToSymbol(("__typ_decl:" + nm)));
+  const hit = (smap.get(stringToSymbol(("__typ_decl:" + nm))) ?? null);
   if ((!(hit === null))) {
     return hit;
   } else {
@@ -122,12 +128,12 @@ export function xaeLookupTdeclArity(nm: string, smap: XaeSymMap): unknown {
 
 /** Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type. */
 export function xaeLookupTdeclParams(nm: string, smap: XaeSymMap): unknown {
-  return smap.get(stringToSymbol(("__typ_params:" + nm)));
+  return (smap.get(stringToSymbol(("__typ_params:" + nm))) ?? null);
 }
 
 /** Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent. */
 export function xaeLookupAlias(nm: string, smap: XaeSymMap): unknown {
-  return smap.get(stringToSymbol(("__typ_alias:" + nm)));
+  return (smap.get(stringToSymbol(("__typ_alias:" + nm))) ?? null);
 }
 
 /** Collects all alias names referenced across a list of type expressions for cycle detection. */
@@ -160,6 +166,8 @@ export function xaeAliasRefsLoop(texpr: unknown, tpset: XaeStrSet, smap: XaeSymM
     }
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return acc;
+  } else if (al_truthy(xaeT15RecordFormP(texpr))) {
+    return xaeT15AliasRefsRecord(texpr, tpset, smap, acc);
   } else if (al_truthy(xaeT12RefineP(texpr, smap, tpset))) {
     return xaeAliasRefsLoop(head(texpr), tpset, smap, acc);
   } else if ((pairp(texpr) &&
@@ -311,6 +319,8 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
     if (al_truthy(xaeSymBangP(texpr))) {
       if (al_truthy(intarg)) {
         return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
+      } else if (al_equal(s, "!record")) {
+        return xaeRaise("Type error: !record must be applied as (!record (:k T) ...)");
       } else {
         xaeCheckBangType(texpr);
         return true;
@@ -347,6 +357,8 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
       if (al_truthy(xaeT12QuoteTypeP(texpr))) {
         xaeT12ChkSingleton(texpr);
         return true;
+      } else if (al_truthy(xaeT15RecordHeadP(s))) {
+        return xaeT15ValidateRecord(texpr, smap, tpset, effset, intarg, isb, 0n);
       } else if (al_truthy(xaeT12RefineP(texpr, smap, tpset))) {
         return xaeT12ValidateRefine(texpr, smap, tpset, effset);
       } else if ((al_truthy(isb) && al_truthy(intarg))) {
@@ -463,6 +475,8 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
               effset
             );
           }
+        } else if (al_truthy(xaeT15AssocProjValidP(s, args, smap, tpset, effset))) {
+          return true;
         } else if (al_truthy(xaeKnownTypeSymP(hd))) {
           return xaeRaise(("Type error: type " + s + " expects 0 type arguments, got " + al_str(n)));
         } else {
@@ -524,7 +538,7 @@ export function xaeSubstEff(eff: unknown, submap: unknown): unknown {
   } else if ((symbolp(eff) && al_truthy(xaeSymBangP(eff)))) {
     const s = stringDowncase(al_str(eff));
     if (submap.has(s)) {
-      return head(submap.get(s));
+      return head((submap.get(s) ?? null));
     } else {
       return eff;
     }
@@ -622,7 +636,7 @@ export function xaeSubstEffElems(xs: unknown, submap: unknown, acc: unknown): un
   } else {
     const x = head(xs);
     const k = ((symbolp(x) && (!(x === null)) && al_truthy(xaeSymBangP(x))) ? stringDowncase(al_str(x)) : "");
-    return xaeSubstEffElems(tail(xs), submap, cons((((al_len(k) > 0n) && submap.has(k)) ? head(submap.get(k)) : x), acc));
+    return xaeSubstEffElems(tail(xs), submap, cons((((al_len(k) > 0n) && submap.has(k)) ? head((submap.get(k) ?? null)) : x), acc));
   }
 }
 
@@ -642,7 +656,7 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
       if (al_truthy(xaeSymBangP(texpr))) {
         const bs = stringDowncase(al_str(texpr));
         if (submap.has(bs)) {
-          const ent = submap.get(bs);
+          const ent = (submap.get(bs) ?? null);
           const sz = tail(ent);
           if ((budget < sz)) {
             return xaeRaise("Type error: type alias expansion limit exceeded");
@@ -655,7 +669,7 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
       } else {
         const s = stringDowncase(al_str(texpr));
         if (submap.has(s)) {
-          const ent = submap.get(s);
+          const ent = (submap.get(s) ?? null);
           const sz = tail(ent);
           if ((budget < sz)) {
             return xaeRaise("Type error: type alias expansion limit exceeded");
@@ -690,6 +704,8 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
         return [texpr, 1n, b0];
       } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
         return [texpr, 1n, b0];
+      } else if (al_truthy(xaeT15RecordFormP(texpr))) {
+        return xaeT15ExpandRecordIn(texpr, smap, tpset, submap, visiting, b0);
       } else if (al_truthy(xaeT12RefineP(texpr, smap, tpset))) {
         const [eb, bsz, b1] = xaeExpandTypeIn(head(texpr), smap, tpset, submap, visiting, b0);
         return [xaeT12RefineMerge(eb, head(tail(texpr)), tail(tail(texpr)), smap, tpset), al_wrap((bsz + 1n)), b1];
@@ -1130,6 +1146,8 @@ export function xaeTypeExprP(expr: unknown, smap: unknown, tpset: unknown): unkn
     const n = xaeProperListLenLoop(args, 0n);
     if (al_truthy(xaeT12QuoteTypeP(expr))) {
       return al_bool((!(xaeT12SingletonName(expr) === null)));
+    } else if (al_truthy(xaeT15RecordHeadP(s))) {
+      return xaeT15RecordTypeExprP(expr, smap, tpset);
     } else if (al_truthy(xaeT12RefineP(expr, smap, tpset))) {
       return xaeTypeExprP(head(expr), smap, tpset);
     } else if ((al_truthy(isBang) && al_equal(s, "vec"))) {
@@ -1188,10 +1206,13 @@ export function xaeTypeExprP(expr: unknown, smap: unknown, tpset: unknown): unkn
       );
     } else {
       const ar = xaeLookupTdeclArity(rawS, smap);
-      return (
-        (!(ar === null))
-          ? ((ar > 0n) ? ((n === ar) ? xaeTargListP(args, smap, tpset) : null) : null)
-          : null
+      return al_or(
+        (
+          (!(ar === null))
+            ? ((ar > 0n) ? ((n === ar) ? xaeTargListP(args, smap, tpset) : null) : null)
+            : null
+        ),
+        () => xaeT15AssocProjShapeP(rawS, args, smap, tpset)
       );
     }
   } else {
@@ -1868,7 +1889,7 @@ export function xaeNormSymType(s: unknown): unknown {
  */
 export function xaeNormSymTypeIn(s: string, smap: unknown): unknown {
   if (((al_equal(s, "num") || al_equal(s, "number")) &&
-    (!(smap.get(stringToSymbol(("__typ_decl:" + s))) === null)))) {
+    (!((smap.get(stringToSymbol(("__typ_decl:" + s))) ?? null) === null)))) {
     return xaeStructPt(s);
   } else {
     return xaeNormSymType(s);
@@ -2021,6 +2042,8 @@ export function xaeNormType(typ0: unknown, tpset: unknown, smap: unknown): unkno
     const hs = xaeUnbangTypeStr(head(typ));
     if (al_truthy(xaeT12QuoteTypeP(typ))) {
       return xaeT12SingletonPt(typ);
+    } else if (al_equal(hs, "record")) {
+      return xaeT15NormRecord(typ, tpset, smap);
     } else if (al_truthy(xaeT12RefineP(typ, smap, tpset))) {
       return xaeNormType(head(typ), tpset, smap);
     } else if (al_equal(hs, "vec")) {
@@ -2180,7 +2203,7 @@ export function xaeParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): 
 /** Returns the raw-struct kind ('raw-i64 or 'raw-f64) for a struct tag symbol in smap, or nil for boxed structs and other values. */
 export function xaeRawStructKind(tag: unknown, smap: unknown): unknown {
   if (symbolp(tag)) {
-    return smap.get(stringToSymbol(("__raw_tag:" + al_str(tag))));
+    return (smap.get(stringToSymbol(("__raw_tag:" + al_str(tag)))) ?? null);
   } else {
     return null;
   }
@@ -2258,6 +2281,8 @@ export function xaeTypeExpectedName(pt: unknown): string {
     return ("(tuple " + al_sub(pt, 4n, al_len(pt)) + ")");
   } else if (al_truthy(xaeStrPfxP(pt, "sym:"))) {
     return ("'" + al_sub(pt, 4n, al_len(pt)));
+  } else if (al_truthy(xaeStrPfxP(pt, "rec:"))) {
+    return al_sub(pt, 4n, al_len(pt));
   } else if (al_truthy(xaeT12LenvarPtP(pt))) {
     return xaeT12LenvarName(pt);
   } else if (stringp(pt)) {
@@ -2284,7 +2309,7 @@ export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
   } else if (al_truthy(xaeOptPtP(pt))) {
     return ((v === null) ? true : xaeTypeOkP(tail(pt), v, smap));
   } else if (pairp(pt)) {
-    const st = smap.get(head(pt));
+    const st = (smap.get(head(pt)) ?? null);
     if (((!(st === null)) && symbolp(head(st)))) {
       const rk = xaeRawStructKind(head(st), smap);
       if ((rk === null)) {
@@ -2312,7 +2337,7 @@ export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
         );
       }
     } else {
-      const dt = smap.get(tail(pt));
+      const dt = (smap.get(tail(pt)) ?? null);
       if ((dt === null)) {
         return true;
       } else {
@@ -2398,6 +2423,8 @@ export function xaeTypeOkP(pt: unknown, v: unknown, smap: unknown): unknown {
     return (al_bool((n >= 0n)) && (al_bool((v instanceof Uint8Array)) && al_bool((al_len(v) === n))));
   } else if (al_truthy(xaeStrPfxP(pt, "sym:"))) {
     return xaeT12SingletonOkP(pt, v);
+  } else if (al_truthy(xaeStrPfxP(pt, "rec:"))) {
+    return xaeT15RecOkP(pt, v, smap);
   } else if (al_truthy(xaeT12LenvarPtP(pt))) {
     return xaeTypeOkP(xaeT12LenvarHead(pt), v, smap);
   } else if ((stringp(pt) && (al_len(pt) > 4n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
@@ -2674,10 +2701,10 @@ export function xaeFieldTexprP(texpr: unknown, tpset: unknown, smap: unknown): u
       (
         al_bool(tpset.has(low)) ||
         (
-          al_bool((!(smap.get(texpr) === null))) ||
+          al_bool((!((smap.get(texpr) ?? null) === null))) ||
           (
-            al_bool((!(smap.get(stringToSymbol(low)) === null))) ||
-            al_bool((!(smap.get(stringToSymbol(("__typ_decl:" + low))) === null)))
+            al_bool((!((smap.get(stringToSymbol(low)) ?? null) === null))) ||
+            al_bool((!((smap.get(stringToSymbol(("__typ_decl:" + low))) ?? null) === null)))
           )
         )
       )
@@ -2912,9 +2939,9 @@ export function xaeValidateFields(fields: unknown, pfx: string, ctx: string, see
  * struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
  */
 export function xaeChkStructRedecl(nstr: string, smap: unknown): boolean {
-  if ((!(smap.get(stringToSymbol(("__dtype:" + nstr))) === null))) {
+  if ((!((smap.get(stringToSymbol(("__dtype:" + nstr))) ?? null) === null))) {
     return xaeRaise(("Struct error: type " + nstr + " conflicts with existing data type"));
-  } else if ((!(smap.get(stringToSymbol(("__stype:" + nstr))) === null))) {
+  } else if ((!((smap.get(stringToSymbol(("__stype:" + nstr))) ?? null) === null))) {
     return xaeRaise(("Struct error: duplicate struct type " + nstr));
   } else {
     return true;
@@ -3133,7 +3160,7 @@ export function xaeDataAllocBaseLoop(h: unknown, cnt: unknown, smap: unknown): u
     return xaeRaise("Data error: exhausted ADT tag space");
   } else {
     const base = (1000n + (h * 64n));
-    if ((smap.get(stringToSymbol(("__data_base:" + al_str(base)))) === null)) {
+    if (((smap.get(stringToSymbol(("__data_base:" + al_str(base)))) ?? null) === null)) {
       return base;
     } else {
       return xaeDataAllocBaseLoop(al_mod((h + 1n), 100000n), al_wrap((cnt + 1n)), smap);
@@ -3224,7 +3251,7 @@ export function xaeDataValidateLoop(tstr: unknown, variants: unknown, k: unknown
       const vsymRaw = (symbolp(v) ? v : head(v));
       const vlow = stringDowncase(al_str(vsymRaw));
       const vsym = stringToSymbol(vlow);
-      if ((seen.has(vlow) || (!(smap.get(stringToSymbol(("__dvar:" + vlow))) === null)))) {
+      if ((seen.has(vlow) || (!((smap.get(stringToSymbol(("__dvar:" + vlow))) ?? null) === null)))) {
         return xaeRaise(("Data error: duplicate variant name " + vlow));
       } else {
         const rawFields = (pairp(v) ? tail(v) : null);
@@ -3305,12 +3332,12 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
     const smap = xaeGenvStructs(genv);
     const baseTag = xaeDataBaseTag(tlow, smap);
     const bkey = stringToSymbol(("__data_base:" + al_str(baseTag)));
-    const bhit = smap.get(stringToSymbol(("__dtype:" + tlow)));
+    const bhit = (smap.get(stringToSymbol(("__dtype:" + tlow))) ?? null);
     if ((!(bhit === null))) {
       return xaeRaise(("Data error: duplicate data type " + tlow));
     } else {
       const _sclash = (
-        (smap.get(stringToSymbol(("__stype:" + tlow))) === null)
+        ((smap.get(stringToSymbol(("__stype:" + tlow))) ?? null) === null)
           ? true
           : xaeRaise(("Data error: type " + tlow + " conflicts with existing struct type"))
       );
@@ -3402,6 +3429,585 @@ export function xaeEvalType(args: unknown, genv: unknown): unknown {
       const _val = xaeValidateAndExpandRetType(rhs, smap1, xaeTparamSet(tparams, new Map()), xaeTparamSet(tparams, new Map()));
       return [null, xaeGenvWithStructs(genv, smap1)];
     }
+  }
+}
+
+/** Substitutes type variables in `submap` and reduces concrete associated-type projections `(Assoc T ...)`. */
+export function xaeT15SubstAndProj(texpr: unknown, submap: unknown, ctx: unknown, depth: bigint): unknown {
+  if ((depth > 16n)) {
+    return texpr;
+  } else if ((symbolp(texpr) && (!(texpr === null)))) {
+    const low = stringDowncase(al_str(texpr));
+    if (submap.has(low)) {
+      return (submap.get(low) ?? null);
+    } else {
+      return texpr;
+    }
+  } else if ((pairp(texpr) &&
+    al_truthy(xaeProperListP(texpr)) &&
+    symbolp(head(texpr)) &&
+    (!(head(texpr) === null)))) {
+    const h = stringDowncase(al_str(head(texpr)));
+    if (al_equal(h, "quote")) {
+      return texpr;
+    } else if (al_truthy(xaeT15RecordHeadP(h))) {
+      return cons(head(texpr), xaeT15SubstProjRecArgs(tail(texpr), submap, ctx, depth, null));
+    } else if ((!(xaeT15LookupAssoc(h, al_at(ctx, 0n)) === null))) {
+      const sargs = xaeT15SubstProjList(tail(texpr), submap, ctx, depth, null);
+      const res = xaeT15EvalAssocProj(h, sargs, ctx);
+      if ((res === null)) {
+        return cons(head(texpr), sargs);
+      } else {
+        return xaeT15SubstAndProj(res, new Map(), ctx, al_wrap((depth + 1n)));
+      }
+    } else {
+      return cons(head(texpr), xaeT15SubstProjList(tail(texpr), submap, ctx, depth, null));
+    }
+  } else if (pairp(texpr)) {
+    return cons(
+      xaeT15SubstAndProj(head(texpr), submap, ctx, depth),
+      xaeT15SubstAndProj(tail(texpr), submap, ctx, depth)
+    );
+  } else {
+    return texpr;
+  }
+}
+
+/** Applies `xae-t15-subst-and-proj` element-wise over a list of type expressions. */
+export function xaeT15SubstProjList(xs: unknown, submap: unknown, ctx: unknown, depth: bigint, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT15SubstProjList(tail(xs), submap, ctx, depth, cons(xaeT15SubstAndProj(head(xs), submap, ctx, depth), acc));
+  }
+}
+
+/** Applies `xae-t15-subst-and-proj` to field types of `(record ...)` / `(!record ...)` while keeping keys and `&open`. */
+// local
+function xaeT15SubstProjRecArgs(args: unknown, submap: unknown, ctx: unknown, depth: bigint, acc: unknown): unknown {
+  if ((!pairp(args))) {
+    return reverse(acc);
+  } else {
+    const a = head(args);
+    if ((pairp(a) &&
+      al_truthy(xaeProperListP(a)) &&
+      symbolp(head(a)) &&
+      (!(head(a) === null)) &&
+      al_truthy(xaeT15KwSymP(stringDowncase(al_str(head(a))))))) {
+      const n = xaeProperListLenLoop(a, 0n);
+      if ((n === 2n)) {
+        return xaeT15SubstProjRecArgs(tail(args), submap, ctx, depth, cons([head(a), xaeT15SubstAndProj(head(tail(a)), submap, ctx, depth)], acc));
+      } else if (((n === 3n) &&
+        symbolp(head(tail(a))) &&
+        al_equal(stringDowncase(al_str(head(tail(a)))), ":opt"))) {
+        return xaeT15SubstProjRecArgs(tail(args), submap, ctx, depth, cons([head(a), head(tail(a)), xaeT15SubstAndProj(nth(2n, a), submap, ctx, depth)], acc));
+      } else {
+        return xaeT15SubstProjRecArgs(tail(args), submap, ctx, depth, cons(a, acc));
+      }
+    } else {
+      return xaeT15SubstProjRecArgs(tail(args), submap, ctx, depth, cons(a, acc));
+    }
+  }
+}
+
+/** Raw surface type of a quoted datum, matching the native monomorphizer (`xa-tr-quote-ty`). */
+// local
+function xaeT15QuoteRawTy(args: unknown): unknown {
+  if ((!pairp(args))) {
+    return null;
+  } else {
+    const q = head(args);
+    if ((q === null)) {
+      return null;
+    } else if (al_eq(q, true)) {
+      return sym("bool");
+    } else if (stringp(q)) {
+      return sym("str");
+    } else if (f64p(q)) {
+      return sym("f64");
+    } else if (numberp(q)) {
+      if (al_truthy(xaeFix61p(q))) {
+        return sym("i64");
+      } else {
+        return null;
+      }
+    } else if (symbolp(q)) {
+      return sym("sym");
+    } else {
+      return null;
+    }
+  }
+}
+
+/** The shared non-nil raw type of every element in `args`, or nil when empty, any element is untyped, or two disagree. */
+// local
+function xaeT15UniformRawTy(args: unknown, env: unknown, ctx: unknown, first: unknown): unknown {
+  if ((!pairp(args))) {
+    return first;
+  } else {
+    const ty = xaeT15InferRawTy(head(args), env, ctx);
+    if ((ty === null)) {
+      return null;
+    } else if ((first === null)) {
+      return xaeT15UniformRawTy(tail(args), env, ctx, ty);
+    } else if (al_equal(xaeT15TyNormStr(ty), xaeT15TyNormStr(first))) {
+      return xaeT15UniformRawTy(tail(args), env, ctx, first);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every argument in a non-empty list infers the scalar raw type `want`. */
+// local
+function xaeT15AllRawTyP(args: unknown, env: unknown, ctx: unknown, want: string): boolean {
+  if ((!pairp(args))) {
+    return true;
+  } else {
+    const ty = xaeT15InferRawTy(head(args), env, ctx);
+    if (((!(ty === null)) && al_equal(xaeT15TyNormStr(ty), want))) {
+      return xaeT15AllRawTyP(tail(args), env, ctx, want);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Extends raw-type `env` across `let`/`let*`/`par-let` bindings for expression type inference. */
+// local
+function xaeT15InferLetEnv(bnds: unknown, outer: unknown, cur: unknown, isStar: boolean, ctx: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return cur;
+  } else {
+    const b = head(bnds);
+    const rhsEnv = (al_truthy(isStar) ? cur : outer);
+    if ((!(pairp(b) && pairp(tail(b))))) {
+      return xaeT15InferLetEnv(tail(bnds), outer, cur, isStar, ctx);
+    } else {
+      const lhs = head(b);
+      const rhs = head(tail(b));
+      if ((pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs)))) {
+        return xaeT15InferLetEnv(tail(bnds), outer, mapPut(cur, stringDowncase(al_str(head(lhs))), head(tail(lhs))), isStar, ctx);
+      } else {
+        const vn = ((symbolp(lhs) && (!(lhs === null))) ? stringDowncase(al_str(lhs)) : "");
+        return xaeT15InferLetEnv(tail(bnds), outer, (al_equal(vn, "") ? cur : mapPut(cur, vn, xaeT15InferRawTy(rhs, rhsEnv, ctx))), isStar, ctx);
+      }
+    }
+  }
+}
+
+/** Infers the raw surface type of the last expression in a non-empty sequence. */
+// local
+function xaeT15InferSeqRawTy(es: unknown, env: unknown, ctx: unknown): unknown {
+  if ((!pairp(es))) {
+    return null;
+  } else if ((tail(es) === null)) {
+    return xaeT15InferRawTy(head(es), env, ctx);
+  } else {
+    return xaeT15InferSeqRawTy(tail(es), env, ctx);
+  }
+}
+
+/** Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`). */
+// local
+function xaeT15InferCallRawTy(h: string, args: unknown, env: unknown, ctx: unknown): unknown {
+  if (al_equal(h, "quote")) {
+    return xaeT15QuoteRawTy(args);
+  } else if (al_equal(h, "__xa_vec_lit")) {
+    return sym("vec");
+  } else if ((al_equal(h, "let") || al_equal(h, "let*") || al_equal(h, "par-let"))) {
+    if (pairp(args)) {
+      return xaeT15InferSeqRawTy(tail(args), xaeT15InferLetEnv(head(args), env, env, al_equal(h, "let*"), ctx), ctx);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(h, "progn") || al_equal(h, "with-arena") || al_equal(h, "catch-return"))) {
+    return xaeT15InferSeqRawTy(args, env, ctx);
+  } else if (al_equal(h, "if")) {
+    if ((xaeProperListLenLoop(args, 0n) === 3n)) {
+      const t1 = xaeT15InferRawTy(head(tail(args)), env, ctx);
+      const t2 = xaeT15InferRawTy(nth(2n, args), env, ctx);
+      if (((!(t1 === null)) && (!(t2 === null)) && al_equal(xaeT15TyNormStr(t1), xaeT15TyNormStr(t2)))) {
+        return t1;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((al_equal(h, "funcall") &&
+    pairp(args) &&
+    pairp(head(args)) &&
+    symbolp(head(head(args))) &&
+    al_equal(stringDowncase(al_str(head(head(args)))), "lambda") &&
+    pairp(tail(head(args))) &&
+    al_truthy(xaeReturnArrowP(tail(tail(head(args))))))) {
+    return head(tail(tail(tail(head(args)))));
+  } else if (env.has(h)) {
+    return null;
+  } else {
+    const smap = al_at(ctx, 0n);
+    const sig = ((al_at(ctx, 4n)).get(h) ?? null);
+    const msig = ((sig === null) ? ((al_at(ctx, 3n)).get(h) ?? null) : null);
+    if ((!(sig === null))) {
+      if ((al_at(sig, 1n) === null)) {
+        return al_at(sig, 3n);
+      } else {
+        const tps = al_at(sig, 1n);
+        const tpset = xaeTparamSet(tps, new Map());
+        const atys = xaeT15InferArgTys(args, env, ctx, null);
+        const [ok, b1] = xaeT15MatchTyList(al_at(sig, 2n), atys, tpset, smap, new Map());
+        if ((al_truthy(ok) && (!(al_at(sig, 3n) === null)) && al_truthy(xaeT15AllTpsBoundP(tps, b1)))) {
+          return xaeT15SubstAndProj(al_at(sig, 3n), b1, ctx, 0n);
+        } else {
+          return null;
+        }
+      }
+    } else if ((!(msig === null))) {
+      const trec = ((al_at(ctx, 1n)).get(al_at(msig, 0n)) ?? null);
+      const tps = ((trec === null) ? null : al_at(trec, 1n));
+      const tpset = xaeTparamSet(tps, new Map());
+      const atys = xaeT15InferArgTys(args, env, ctx, null);
+      const [ok, b1] = xaeT15MatchTyList(al_at(msig, 2n), atys, tpset, smap, new Map());
+      if ((al_truthy(ok) && (!(al_at(msig, 3n) === null)) && al_truthy(xaeT15AllTpsBoundP(tps, b1)))) {
+        return xaeT15SubstAndProj(al_at(msig, 3n), b1, ctx, 0n);
+      } else {
+        return null;
+      }
+    } else if ((!((smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null) === null))) {
+      return (smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null);
+    } else if (((al_len(h) > 5n) &&
+      al_equal(al_sub(h, 0n, 5n), "make-") &&
+      (!((smap.get(stringToSymbol(("__stype:" + al_sub(h, 5n, al_len(h))))) ?? null) === null)) &&
+      al_equal((smap.get(stringToSymbol(("__typ_decl:" + al_sub(h, 5n, al_len(h))))) ?? null), 0n))) {
+      return stringToSymbol(al_sub(h, 5n, al_len(h)));
+    } else if (al_truthy((() => {
+      const own = xaeXatDvarOwner(stringToSymbol(h), smap);
+      return (
+        al_bool((!(al_equal(own, "")))) &&
+        al_equal((smap.get(stringToSymbol(("__typ_decl:" + own))) ?? null), 0n)
+      );
+    })())) {
+      return stringToSymbol(xaeXatDvarOwner(stringToSymbol(h), smap));
+    } else if (al_equal(h, "list")) {
+      const u = xaeT15UniformRawTy(args, env, ctx, null);
+      if ((u === null)) {
+        return null;
+      } else {
+        return [sym("list"), u];
+      }
+    } else if ((al_equal(h, "len") ||
+      al_equal(h, "fx+") ||
+      al_equal(h, "fx-") ||
+      al_equal(h, "fx*") ||
+      al_equal(h, "fx/") ||
+      al_equal(h, "string-find") ||
+      al_equal(h, "int") ||
+      al_equal(h, "byte"))) {
+      return sym("i64");
+    } else if ((al_equal(h, "cat") ||
+      al_equal(h, "str") ||
+      al_equal(h, "sub") ||
+      al_equal(h, "string-downcase") ||
+      al_equal(h, "string-upcase") ||
+      al_equal(h, "format-sexp"))) {
+      return sym("str");
+    } else if (al_equal(h, "sym")) {
+      return sym("sym");
+    } else if ((al_equal(h, "f64+") ||
+      al_equal(h, "f64-") ||
+      al_equal(h, "f64*") ||
+      al_equal(h, "f64/") ||
+      al_equal(h, "float"))) {
+      return sym("f64");
+    } else if ((al_equal(h, "null") ||
+      al_equal(h, "pairp") ||
+      al_equal(h, "vecp") ||
+      al_equal(h, "mapp") ||
+      al_equal(h, "numberp") ||
+      al_equal(h, "stringp") ||
+      al_equal(h, "symbolp") ||
+      al_equal(h, "f64p") ||
+      al_equal(h, "not") ||
+      al_equal(h, "equal") ||
+      al_equal(h, "eq") ||
+      al_equal(h, "<") ||
+      al_equal(h, ">") ||
+      al_equal(h, "<=") ||
+      al_equal(h, ">=") ||
+      al_equal(h, "=") ||
+      al_equal(h, "fx<") ||
+      al_equal(h, "fx>") ||
+      al_equal(h, "fx<=") ||
+      al_equal(h, "fx>=") ||
+      al_equal(h, "fx=") ||
+      al_equal(h, "f64<") ||
+      al_equal(h, "f64>") ||
+      al_equal(h, "f64="))) {
+      return sym("bool");
+    } else if (((al_equal(h, "+") || al_equal(h, "-") || al_equal(h, "*")) && pairp(args))) {
+      if (al_truthy(xaeT15AllRawTyP(args, env, ctx, "i64"))) {
+        return sym("i64");
+      } else if (al_truthy(xaeT15AllRawTyP(args, env, ctx, "f64"))) {
+        return sym("f64");
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Infers a conservative raw surface type for an expression during trait and generic resolution. */
+export function xaeT15InferRawTy(e: unknown, env: unknown, ctx: unknown): unknown {
+  if ((e === null)) {
+    return null;
+  } else if (al_eq(e, true)) {
+    return sym("bool");
+  } else if (stringp(e)) {
+    return sym("str");
+  } else if (f64p(e)) {
+    return sym("f64");
+  } else if (numberp(e)) {
+    if (al_truthy(xaeFix61p(e))) {
+      return sym("i64");
+    } else if (((e >= -9223372036854775808n) && (e <= 9223372036854775807n))) {
+      return null;
+    } else {
+      return sym("int");
+    }
+  } else if (symbolp(e)) {
+    return al_map_get_or(env, stringDowncase(al_str(e)), null);
+  } else if ((pairp(e) && al_truthy(xaeProperListP(e)) && symbolp(head(e)) && (!(head(e) === null)))) {
+    return xaeT15InferCallRawTy(stringDowncase(al_str(head(e))), tail(e), env, ctx);
+  } else {
+    return null;
+  }
+}
+
+/** Builds a lowercase key -> field-type map from parsed record fields for order-independent matching. */
+// local
+function xaeT15RecFmapRaw(flds: unknown, acc: unknown): unknown {
+  if ((!pairp(flds))) {
+    return acc;
+  } else {
+    return xaeT15RecFmapRaw(tail(flds), mapPut(acc, al_at(head(flds), 0n), al_at(head(flds), 2n)));
+  }
+}
+
+/** Matches each field of parsed pattern record `pfs` against actual record field map `afm`. */
+// local
+function xaeT15MatchRecFields(pfs: unknown, afm: unknown, tpset: unknown, smap: unknown, binds: unknown): unknown {
+  if ((!pairp(pfs))) {
+    return [true, binds];
+  } else {
+    const pf = head(pfs);
+    const k = al_at(pf, 0n);
+    const pt = al_at(pf, 2n);
+    if (afm.has(k)) {
+      const [ok, b2] = xaeT15MatchTy(pt, (afm.get(k) ?? null), tpset, smap, binds);
+      if (al_truthy(ok)) {
+        return xaeT15MatchRecFields(tail(pfs), afm, tpset, smap, b2);
+      } else {
+        return [null, binds];
+      }
+    } else if (al_truthy(al_at(pf, 1n))) {
+      return xaeT15MatchRecFields(tail(pfs), afm, tpset, smap, binds);
+    } else {
+      return [null, binds];
+    }
+  }
+}
+
+/** Expands non-variable, non-projection surface types for matching (stripping refinement wrappers to their base). */
+// local
+function xaeT15MatchNorm(ty: unknown, tpset: unknown, smap: unknown): unknown {
+  const et = (
+    ((ty === null) ||
+      (symbolp(ty) && (!(ty === null)) && tpset.has(stringDowncase(al_str(ty)))) ||
+      (pairp(ty) &&
+        symbolp(head(ty)) &&
+        (!(head(ty) === null)) &&
+        (!(xaeT15LookupAssoc(stringDowncase(al_str(head(ty))), smap) === null))))
+      ? ty
+      : xaeExpandType(ty, smap, tpset, new Map(), new Map())
+  );
+  if (al_truthy(xaeT12RefineP(et, smap, tpset))) {
+    return head(et);
+  } else {
+    return et;
+  }
+}
+
+/** Checked type-pattern matcher binding variables in `tpset` (skipping projections and matching records by key). */
+export function xaeT15MatchTy(pat: unknown, act: unknown, tpset: unknown, smap: unknown, binds: unknown): unknown {
+  if (((act === null) || (symbolp(act) && al_equal(stringDowncase(al_str(act)), "any")))) {
+    return [true, binds];
+  } else if ((pairp(pat) &&
+    symbolp(head(pat)) &&
+    (!(head(pat) === null)) &&
+    (!(xaeT15LookupAssoc(stringDowncase(al_str(head(pat))), smap) === null)))) {
+    return [true, binds];
+  } else if ((symbolp(pat) && (!(pat === null)) && tpset.has(stringDowncase(al_str(pat))))) {
+    const pl = stringDowncase(al_str(pat));
+    if (binds.has(pl)) {
+      if (al_equal(xaeT15TyNormStr((binds.get(pl) ?? null)), xaeT15TyNormStr(act))) {
+        return [true, binds];
+      } else {
+        return [null, binds];
+      }
+    } else {
+      return [true, mapPut(binds, pl, act)];
+    }
+  } else {
+    const p = xaeT15MatchNorm(pat, tpset, smap);
+    const a = xaeT15MatchNorm(act, new Map(), smap);
+    if ((symbolp(p) && (!(p === null)))) {
+      const pl = stringDowncase(al_str(p));
+      if ((al_equal(pl, "any") || (symbolp(a) && al_equal(pl, stringDowncase(al_str(a)))))) {
+        return [true, binds];
+      } else {
+        return [null, binds];
+      }
+    } else if ((al_truthy(xaeT15RecordFormP(p)) && al_truthy(xaeT15RecordFormP(a)))) {
+      const pr = xaeT15ParseRecord(p);
+      const ar = xaeT15ParseRecord(a);
+      return xaeT15MatchRecFields(al_at(pr, 1n), xaeT15RecFmapRaw(al_at(ar, 1n), new Map()), tpset, smap, binds);
+    } else if ((pairp(p) &&
+      pairp(a) &&
+      al_truthy(xaeProperListP(p)) &&
+      al_truthy(xaeProperListP(a)) &&
+      (xaeProperListLenLoop(p, 0n) === xaeProperListLenLoop(a, 0n)) &&
+      symbolp(head(p)) &&
+      symbolp(head(a)) &&
+      al_equal(stringDowncase(al_str(head(p))), stringDowncase(al_str(head(a)))))) {
+      return xaeT15MatchTyList(tail(p), tail(a), tpset, smap, binds);
+    } else {
+      return [null, binds];
+    }
+  }
+}
+
+/** Matches two lists of surface types element-wise. */
+export function xaeT15MatchTyList(ps: unknown, as: unknown, tpset: unknown, smap: unknown, binds: unknown): unknown {
+  if ((!pairp(ps))) {
+    return [true, binds];
+  } else {
+    const [ok, b2] = xaeT15MatchTy(head(ps), head(as), tpset, smap, binds);
+    if (al_truthy(ok)) {
+      return xaeT15MatchTyList(tail(ps), tail(as), tpset, smap, b2);
+    } else {
+      return [null, binds];
+    }
+  }
+}
+
+/** Strips `!` uniqueness annotations from a surface type so a runtime guard lambda passes validation cleanly. */
+export function xaeT15StripBangTy(texpr: unknown): unknown {
+  if ((symbolp(texpr) && (!(texpr === null)) && al_truthy(xaeSymBangP(texpr)))) {
+    const s = stringDowncase(al_str(texpr));
+    if ((al_truthy(xaeCapNameValidP(al_sub(s, 1n, al_len(s)))) || al_equal(s, "!pure"))) {
+      return texpr;
+    } else {
+      return stringToSymbol(al_sub(s, 1n, al_len(s)));
+    }
+  } else if ((pairp(texpr) && symbolp(head(texpr)) && (!(head(texpr) === null)))) {
+    const h = stringDowncase(al_str(head(texpr)));
+    if (al_equal(h, "quote")) {
+      return texpr;
+    } else if (al_equal(h, "!")) {
+      if (pairp(tail(texpr))) {
+        return xaeT15StripBangTy(head(tail(texpr)));
+      } else {
+        return texpr;
+      }
+    } else {
+      return cons(xaeT15StripBangTy(head(texpr)), xaeT15StripBangList(tail(texpr), null));
+    }
+  } else if (pairp(texpr)) {
+    return cons(xaeT15StripBangTy(head(texpr)), xaeT15StripBangTy(tail(texpr)));
+  } else {
+    return texpr;
+  }
+}
+
+/** Maps `xae-t15-strip-bang-ty` over a list. */
+// local
+function xaeT15StripBangList(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT15StripBangList(tail(xs), cons(xaeT15StripBangTy(head(xs)), acc));
+  }
+}
+
+/** True when `texpr` still mentions an unbound variable of `tpset` or an unreduced associated-type projection. */
+export function xaeT15HasOpenTyP(texpr: unknown, tpset: unknown, smap: unknown): boolean {
+  if ((symbolp(texpr) && (!(texpr === null)))) {
+    return al_bool(tpset.has(stringDowncase(al_str(texpr))));
+  } else if ((pairp(texpr) && symbolp(head(texpr)) && (!(head(texpr) === null)))) {
+    const h = stringDowncase(al_str(head(texpr)));
+    if (al_equal(h, "quote")) {
+      return null;
+    } else if ((!(xaeT15LookupAssoc(h, smap) === null))) {
+      return true;
+    } else {
+      return xaeT15ListHasOpenTyP(tail(texpr), tpset, smap);
+    }
+  } else if (pairp(texpr)) {
+    return al_or(
+      xaeT15HasOpenTyP(head(texpr), tpset, smap),
+      () => xaeT15HasOpenTyP(tail(texpr), tpset, smap)
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Checks `xae-t15-has-open-ty-p` across a list of type expressions. */
+// local
+function xaeT15ListHasOpenTyP(xs: unknown, tpset: unknown, smap: unknown): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xaeT15HasOpenTyP(head(xs), tpset, smap))) {
+    return true;
+  } else {
+    return xaeT15ListHasOpenTyP(tail(xs), tpset, smap);
+  }
+}
+
+/** True when `texpr` contains an associated-type projection or a record referencing a type variable in `tpset`. */
+export function xaeT15NeedsGuardTyP(texpr: unknown, tpset: unknown, smap: unknown): boolean {
+  if ((pairp(texpr) && symbolp(head(texpr)) && (!(head(texpr) === null)))) {
+    const h = stringDowncase(al_str(head(texpr)));
+    if (al_equal(h, "quote")) {
+      return null;
+    } else if ((!(xaeT15LookupAssoc(h, smap) === null))) {
+      return true;
+    } else if (al_truthy(xaeT15RecordHeadP(h))) {
+      return xaeT15HasOpenTyP(texpr, tpset, smap);
+    } else {
+      return xaeT15ListNeedsGuardP(tail(texpr), tpset, smap);
+    }
+  } else if (pairp(texpr)) {
+    return al_or(
+      xaeT15NeedsGuardTyP(head(texpr), tpset, smap),
+      () => xaeT15NeedsGuardTyP(tail(texpr), tpset, smap)
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Checks `xae-t15-needs-guard-ty-p` across a list of parameter types. */
+export function xaeT15ListNeedsGuardP(xs: unknown, tpset: unknown, smap: unknown): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xaeT15NeedsGuardTyP(head(xs), tpset, smap))) {
+    return true;
+  } else {
+    return xaeT15ListNeedsGuardP(tail(xs), tpset, smap);
   }
 }
 

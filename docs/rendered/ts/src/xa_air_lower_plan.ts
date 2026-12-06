@@ -1459,6 +1459,8 @@ export function xaAirLRetguardFact(rg0: unknown): unknown {
       return ["kind", "vec"];
     } else if (al_eq(head(rg0), sym("tvec"))) {
       return ["kind", nth(1n, rg0)];
+    } else if (al_truthy(xaAirLGkRecP(rg0))) {
+      return ["kind", "map"];
     } else if (al_eq(head(rg0), sym("raw-f64-struct"))) {
       return ["kind", "raw-f64-struct"];
     } else if (al_eq(head(rg0), sym("raw-i64-struct"))) {

@@ -468,6 +468,10 @@ xa_gtyp_cont_at(Val, Env, Kstk, State, Dyn) ->
                 10 -> Vnm = al_at(Fr, 1),
                 Vexp = al_at(Fr, 2),
                 Oenv_4 = al_at(Fr, 3),
+                _Bc = case (Val =:= "__err__") of
+                    true -> true;
+                    false -> xa_gtrec_chk_binder_cast(Val, Vexp, al_car(Dyn), "setq")
+                end,
                 case ((Val =:= "__err__") orelse
                     ((Val =:= nil orelse Val =:= []) andalso al_null(xa_gtyp_eff_cast_bad_p(Vexp, al_car(Dyn))))) of
                     true -> xa_gtyp_cont(Val, Oenv_4, Rem, State, Dyn);
@@ -722,7 +726,8 @@ xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn) ->
         true -> xa_gtyp_cont(Cval, Oenv, Rem, State, Dyn);
         false -> case (Cval =:= "__err__") of
             true -> xa_gtyp_cont(Declt, Oenv, Rem, State, Dyn);
-            false -> Ur0 = xa_gtyp_compat_one(Cval, Declt, Dyn),
+            false -> _Bc = xa_gtrec_chk_binder_cast(Cval, Declt, al_car(Dyn), "let binder"),
+            Ur0 = xa_gtyp_compat_one(Cval, Declt, Dyn),
             Ur = case al_truthy(al_car(Ur0)) of
                 true -> Ur0;
                 false -> xa_gtyp_lit_fit(al_at(Fr, 3), Cval, Declt, Oenv, State, Dyn)
@@ -750,7 +755,9 @@ xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn) ->
                         (xa_list_len(al_nth(1, Da)) =:= xa_list_len(al_nth(1, Dk))) andalso
                         (not al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(Da), xa_gtyp_fn_eff(Dk))))) of
                         true -> error(("Capability error in " ++ (al_at(State, 0) ++ (": function effect " ++ (xa_gtyp_fmt_eff(xa_gtyp_fn_eff(Da)) ++ (" exceeds expected " ++ xa_gtyp_fmt_eff(xa_gtyp_fn_eff(Dk))))))));
-                        false -> error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Cval, al_car(Dyn), nil)))))))
+                        false ->
+                            _W = xa_gtrec_raise_why(State, Cval, Declt, al_car(Dyn)),
+                            error(("Type error in " ++ (al_at(State, 0) ++ (": let binding expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Cval, al_car(Dyn), nil)))))))
                     end
             end
         end
@@ -794,7 +801,8 @@ xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn) ->
                     (xa_list_len(al_nth(1, Dtr)) =:= xa_list_len(al_nth(1, Dexp))) andalso
                     (not al_truthy(xa_gtyp_eff_sub_p(xa_gtyp_fn_eff(Dtr), xa_gtyp_fn_eff(Dexp))))) of
                     true -> error(("Capability error in " ++ (al_at(State, 0) ++ (": function effect " ++ (xa_gtyp_fmt_eff(xa_gtyp_fn_eff(Dtr)) ++ (" exceeds expected " ++ xa_gtyp_fmt_eff(xa_gtyp_fn_eff(Dexp))))))));
-                    false -> error(("Type error in " ++ (al_at(State, 0) ++ (": return expected " ++ (xa_gtyp_fmt_eval(Exp, al_car(Dyn1), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Tr, al_car(Dyn1), nil)))))))
+                    false -> _W = xa_gtrec_raise_why(State, Tr, Exp, al_car(Dyn1)),
+                    error(("Type error in " ++ (al_at(State, 0) ++ (": return expected " ++ (xa_gtyp_fmt_eval(Exp, al_car(Dyn1), nil) ++ (", got " ++ xa_gtyp_fmt_eval(Tr, al_car(Dyn1), nil)))))))
                 end
             end
     end.
@@ -2592,138 +2600,141 @@ xa_inline_type_guard_base(Vsym, Pt, St0) ->
                                                         true -> ['__xa_b_vecp', Vsym];
                                                         false -> case (Pt =:= "map") of
                                                             true -> ['__xa_b_mapp', Vsym];
-                                                            false -> case (Pt =:= "slice") of
-                                                                true -> ['__xa_b_slicep', Vsym];
-                                                                false -> case (Pt =:= "strbuf") of
-                                                                    true -> ['__xa_b_strbufp', Vsym];
-                                                                    false -> case (Pt =:= "pid") of
-                                                                        true -> ['__xa_b_pidp', Vsym];
-                                                                        false -> case (Pt =:= "future") of
-                                                                            true -> ['__xa_b_futurep', Vsym];
-                                                                            false -> case (Pt =:= "i64-vec") of
-                                                                                true -> ['__xa_b_i64-vecp', Vsym];
-                                                                                false -> case (Pt =:= "f64-vec") of
-                                                                                    true -> ['__xa_b_f64-vecp', Vsym];
-                                                                                    false -> case (Pt =:= "f32-vec") of
-                                                                                        true -> ['__xa_b_f32-vecp', Vsym];
-                                                                                        false -> case (Pt =:= "i32-vec") of
-                                                                                            true -> ['__xa_b_i32-vecp', Vsym];
-                                                                                            false -> case (Pt =:= "u8-vec") of
-                                                                                                true -> ['__xa_b_u8-vecp', Vsym];
-                                                                                                false -> case (Pt =:= "pvec") of
-                                                                                                    true -> [
-                                                                                                        'and',
-                                                                                                        ['__xa_plain_vec_p', Vsym],
-                                                                                                        ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], 5],
-                                                                                                        ['__xa_b_symbolp', ['__xa_b_vec-ref', Vsym, 0]],
-                                                                                                        ['__xa_b_equal', ['__xa_b_str', ['__xa_b_vec-ref', Vsym, 0]], "__pvec"],
-                                                                                                        [
-                                                                                                            'let',
+                                                            false -> case al_truthy(xa_typ_rec_code_p(Pt)) of
+                                                                true -> xa_rec_guard_ast(Vsym, Pt, inline, St0);
+                                                                false -> case (Pt =:= "slice") of
+                                                                    true -> ['__xa_b_slicep', Vsym];
+                                                                    false -> case (Pt =:= "strbuf") of
+                                                                        true -> ['__xa_b_strbufp', Vsym];
+                                                                        false -> case (Pt =:= "pid") of
+                                                                            true -> ['__xa_b_pidp', Vsym];
+                                                                            false -> case (Pt =:= "future") of
+                                                                                true -> ['__xa_b_futurep', Vsym];
+                                                                                false -> case (Pt =:= "i64-vec") of
+                                                                                    true -> ['__xa_b_i64-vecp', Vsym];
+                                                                                    false -> case (Pt =:= "f64-vec") of
+                                                                                        true -> ['__xa_b_f64-vecp', Vsym];
+                                                                                        false -> case (Pt =:= "f32-vec") of
+                                                                                            true -> ['__xa_b_f32-vecp', Vsym];
+                                                                                            false -> case (Pt =:= "i32-vec") of
+                                                                                                true -> ['__xa_b_i32-vecp', Vsym];
+                                                                                                false -> case (Pt =:= "u8-vec") of
+                                                                                                    true -> ['__xa_b_u8-vecp', Vsym];
+                                                                                                    false -> case (Pt =:= "pvec") of
+                                                                                                        true -> [
+                                                                                                            'and',
+                                                                                                            ['__xa_plain_vec_p', Vsym],
+                                                                                                            ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], 5],
+                                                                                                            ['__xa_b_symbolp', ['__xa_b_vec-ref', Vsym, 0]],
+                                                                                                            ['__xa_b_equal', ['__xa_b_str', ['__xa_b_vec-ref', Vsym, 0]], "__pvec"],
                                                                                                             [
-                                                                                                                ['__xa_pv_c', ['__xa_b_vec-ref', Vsym, 1]],
-                                                                                                                ['__xa_pv_s', ['__xa_b_vec-ref', Vsym, 2]],
-                                                                                                                ['__xa_pv_r', ['__xa_b_vec-ref', Vsym, 3]],
-                                                                                                                ['__xa_pv_t', ['__xa_b_vec-ref', Vsym, 4]]
-                                                                                                            ],
-                                                                                                            [
-                                                                                                                'and',
-                                                                                                                ['__xa_b_numberp', '__xa_pv_c'],
-                                                                                                                ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_c']],
-                                                                                                                ['__xa_b_>=', '__xa_pv_c', 0],
-                                                                                                                ['__xa_b_<=', '__xa_pv_c', 1152921504606846975],
-                                                                                                                ['__xa_b_numberp', '__xa_pv_s'],
-                                                                                                                ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_s']],
-                                                                                                                ['__xa_b_>=', '__xa_pv_s', 5],
-                                                                                                                ['__xa_b_<=', '__xa_pv_s', 60],
-                                                                                                                ['__xa_b_fx=', ['__xa_b_fxmod', '__xa_pv_s', 5], 0],
-                                                                                                                ['__xa_plain_vec_p', '__xa_pv_t'],
-                                                                                                                ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_t'], 32],
+                                                                                                                'let',
                                                                                                                 [
-                                                                                                                    'or',
-                                                                                                                    ['__xa_b_null', '__xa_pv_r'],
-                                                                                                                    ['and', ['__xa_plain_vec_p', '__xa_pv_r'], ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_r'], 32]]
+                                                                                                                    ['__xa_pv_c', ['__xa_b_vec-ref', Vsym, 1]],
+                                                                                                                    ['__xa_pv_s', ['__xa_b_vec-ref', Vsym, 2]],
+                                                                                                                    ['__xa_pv_r', ['__xa_b_vec-ref', Vsym, 3]],
+                                                                                                                    ['__xa_pv_t', ['__xa_b_vec-ref', Vsym, 4]]
+                                                                                                                ],
+                                                                                                                [
+                                                                                                                    'and',
+                                                                                                                    ['__xa_b_numberp', '__xa_pv_c'],
+                                                                                                                    ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_c']],
+                                                                                                                    ['__xa_b_>=', '__xa_pv_c', 0],
+                                                                                                                    ['__xa_b_<=', '__xa_pv_c', 1152921504606846975],
+                                                                                                                    ['__xa_b_numberp', '__xa_pv_s'],
+                                                                                                                    ['__xa_b_not', ['__xa_b_f64p', '__xa_pv_s']],
+                                                                                                                    ['__xa_b_>=', '__xa_pv_s', 5],
+                                                                                                                    ['__xa_b_<=', '__xa_pv_s', 60],
+                                                                                                                    ['__xa_b_fx=', ['__xa_b_fxmod', '__xa_pv_s', 5], 0],
+                                                                                                                    ['__xa_plain_vec_p', '__xa_pv_t'],
+                                                                                                                    ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_t'], 32],
+                                                                                                                    [
+                                                                                                                        'or',
+                                                                                                                        ['__xa_b_null', '__xa_pv_r'],
+                                                                                                                        ['and', ['__xa_plain_vec_p', '__xa_pv_r'], ['__xa_b_fx=', ['__xa_b_vec-len', '__xa_pv_r'], 32]]
+                                                                                                                    ]
                                                                                                                 ]
                                                                                                             ]
-                                                                                                        ]
-                                                                                                    ];
-                                                                                                    false -> case al_truthy(xa_typ_is_vecn_p(Pt)) of
-                                                                                                        true -> K = xa_typ_vecn_kind(Pt),
-                                                                                                        N = xa_typ_vecn_len(Pt),
-                                                                                                        case (K =:= "vec") of
-                                                                                                            true -> xa_vecn_guard_and_len(['__xa_plain_vec_p', Vsym], ['__xa_b_vec-len', Vsym], N);
-                                                                                                            false -> case (K =:= "f64-vec") of
-                                                                                                                true -> xa_vecn_guard_and_len(['__xa_b_f64-vecp', Vsym], ['__xa_b_f64-vec-len', Vsym], N);
-                                                                                                                false -> case (K =:= "i64-vec") of
-                                                                                                                    true -> xa_vecn_guard_and_len(['__xa_b_i64-vecp', Vsym], ['__xa_b_i64-vec-len', Vsym], N);
-                                                                                                                    false -> case (K =:= "f32-vec") of
-                                                                                                                        true -> xa_vecn_guard_and_len(['__xa_b_f32-vecp', Vsym], ['__xa_b_f32-vec-len', Vsym], N);
-                                                                                                                        false -> case (K =:= "i32-vec") of
-                                                                                                                            true -> xa_vecn_guard_and_len(['__xa_b_i32-vecp', Vsym], ['__xa_b_i32-vec-len', Vsym], N);
-                                                                                                                            false -> xa_vecn_guard_and_len(['__xa_b_u8-vecp', Vsym], ['__xa_b_u8-vec-len', Vsym], N)
+                                                                                                        ];
+                                                                                                        false -> case al_truthy(xa_typ_is_vecn_p(Pt)) of
+                                                                                                            true -> K = xa_typ_vecn_kind(Pt),
+                                                                                                            N = xa_typ_vecn_len(Pt),
+                                                                                                            case (K =:= "vec") of
+                                                                                                                true -> xa_vecn_guard_and_len(['__xa_plain_vec_p', Vsym], ['__xa_b_vec-len', Vsym], N);
+                                                                                                                false -> case (K =:= "f64-vec") of
+                                                                                                                    true -> xa_vecn_guard_and_len(['__xa_b_f64-vecp', Vsym], ['__xa_b_f64-vec-len', Vsym], N);
+                                                                                                                    false -> case (K =:= "i64-vec") of
+                                                                                                                        true -> xa_vecn_guard_and_len(['__xa_b_i64-vecp', Vsym], ['__xa_b_i64-vec-len', Vsym], N);
+                                                                                                                        false -> case (K =:= "f32-vec") of
+                                                                                                                            true -> xa_vecn_guard_and_len(['__xa_b_f32-vecp', Vsym], ['__xa_b_f32-vec-len', Vsym], N);
+                                                                                                                            false -> case (K =:= "i32-vec") of
+                                                                                                                                true -> xa_vecn_guard_and_len(['__xa_b_i32-vecp', Vsym], ['__xa_b_i32-vec-len', Vsym], N);
+                                                                                                                                false -> xa_vecn_guard_and_len(['__xa_b_u8-vecp', Vsym], ['__xa_b_u8-vec-len', Vsym], N)
+                                                                                                                            end
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end
-                                                                                                            end
-                                                                                                        end;
-                                                                                                        false -> case al_truthy(xa_typ_is_tup_p(Pt)) of
-                                                                                                            true -> N_1 = xa_parse_uint_str(al_sub(Pt, 4, al_len(Pt)), 0, 0),
-                                                                                                            ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N_1]];
-                                                                                                            false -> case (is_list(Pt) andalso
-                                                                                                                al_truthy(xa_typ_is_struct_p(Pt)) andalso
-                                                                                                                (not (St0 =:= nil orelse St0 =:= []))) of
-                                                                                                                true -> Srec = xa_sb_get_val(Pt, St0),
-                                                                                                                case (Srec =:= nil orelse Srec =:= []) of
-                                                                                                                    true -> nil;
-                                                                                                                    false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) >= 0)) of
-                                                                                                                        true -> Sn = al_sub(Pt, 7, al_len(Pt)),
-                                                                                                                        Tsym = al_sym(("__struct_" ++ Sn)),
-                                                                                                                        Tm = xa_sb_get_val((" ?typmeta:" ++ Sn), St0),
-                                                                                                                        Ntp = case (Tm =:= nil orelse Tm =:= []) of
-                                                                                                                            true -> 0;
-                                                                                                                            false -> al_nth(0, Tm)
-                                                                                                                        end,
-                                                                                                                        Isf64 = case (Ntp =:= 0) of true -> xa_typ_all_f64_fields_p(al_cdr(Srec)); false -> nil end,
-                                                                                                                        Isi64 = case al_truthy(Isf64) of
-                                                                                                                            true -> nil;
-                                                                                                                            false -> case (Ntp =:= 0) of true -> xa_typ_all_i64_fields_p(al_cdr(Srec)); false -> nil end
-                                                                                                                        end,
-                                                                                                                        case al_truthy(Isf64) of
-                                                                                                                            true -> ['__xa_raw_f64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
-                                                                                                                            false -> case al_truthy(Isi64) of
-                                                                                                                                true -> ['__xa_raw_i64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
-                                                                                                                                false -> [
+                                                                                                            end;
+                                                                                                            false -> case al_truthy(xa_typ_is_tup_p(Pt)) of
+                                                                                                                true -> N_1 = xa_parse_uint_str(al_sub(Pt, 4, al_len(Pt)), 0, 0),
+                                                                                                                ['and', ['__xa_plain_vec_p', Vsym], ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], N_1]];
+                                                                                                                false -> case (is_list(Pt) andalso
+                                                                                                                    al_truthy(xa_typ_is_struct_p(Pt)) andalso
+                                                                                                                    (not (St0 =:= nil orelse St0 =:= []))) of
+                                                                                                                    true -> Srec = xa_sb_get_val(Pt, St0),
+                                                                                                                    case (Srec =:= nil orelse Srec =:= []) of
+                                                                                                                        true -> nil;
+                                                                                                                        false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) >= 0)) of
+                                                                                                                            true -> Sn = al_sub(Pt, 7, al_len(Pt)),
+                                                                                                                            Tsym = al_sym(("__struct_" ++ Sn)),
+                                                                                                                            Tm = xa_sb_get_val((" ?typmeta:" ++ Sn), St0),
+                                                                                                                            Ntp = case (Tm =:= nil orelse Tm =:= []) of
+                                                                                                                                true -> 0;
+                                                                                                                                false -> al_nth(0, Tm)
+                                                                                                                            end,
+                                                                                                                            Isf64 = case (Ntp =:= 0) of true -> xa_typ_all_f64_fields_p(al_cdr(Srec)); false -> nil end,
+                                                                                                                            Isi64 = case al_truthy(Isf64) of
+                                                                                                                                true -> nil;
+                                                                                                                                false -> case (Ntp =:= 0) of true -> xa_typ_all_i64_fields_p(al_cdr(Srec)); false -> nil end
+                                                                                                                            end,
+                                                                                                                            case al_truthy(Isf64) of
+                                                                                                                                true -> ['__xa_raw_f64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
+                                                                                                                                false -> case al_truthy(Isi64) of
+                                                                                                                                    true -> ['__xa_raw_i64_struct_p', Vsym, al_car(Srec), [quote, Tsym]];
+                                                                                                                                    false -> [
+                                                                                                                                        'and',
+                                                                                                                                        ['__xa_plain_vec_p', Vsym],
+                                                                                                                                        ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], (al_car(Srec) + 1)],
+                                                                                                                                        ['__xa_b_eq', ['__xa_b_vec-ref', Vsym, 0], [quote, Tsym]]
+                                                                                                                                    ]
+                                                                                                                                end
+                                                                                                                            end;
+                                                                                                                            false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) =:= -1) andalso al_pairp(al_cdr(Srec))) of
+                                                                                                                                true -> Drec = al_cdr(Srec),
+                                                                                                                                Base = al_car(Drec),
+                                                                                                                                Nvars = xa_list_len(al_nth(1, Drec)),
+                                                                                                                                [
                                                                                                                                     'and',
                                                                                                                                     ['__xa_plain_vec_p', Vsym],
-                                                                                                                                    ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], (al_car(Srec) + 1)],
-                                                                                                                                    ['__xa_b_eq', ['__xa_b_vec-ref', Vsym, 0], [quote, Tsym]]
-                                                                                                                                ]
-                                                                                                                            end
-                                                                                                                        end;
-                                                                                                                        false -> case (is_number(al_car(Srec)) andalso (al_car(Srec) =:= -1) andalso al_pairp(al_cdr(Srec))) of
-                                                                                                                            true -> Drec = al_cdr(Srec),
-                                                                                                                            Base = al_car(Drec),
-                                                                                                                            Nvars = xa_list_len(al_nth(1, Drec)),
-                                                                                                                            [
-                                                                                                                                'and',
-                                                                                                                                ['__xa_plain_vec_p', Vsym],
-                                                                                                                                ['__xa_b_>=', ['__xa_b_vec-len', Vsym], 1],
-                                                                                                                                [
-                                                                                                                                    'let',
-                                                                                                                                    [['__xa_adt_t', ['__xa_b_vec-ref', Vsym, 0]]],
+                                                                                                                                    ['__xa_b_>=', ['__xa_b_vec-len', Vsym], 1],
                                                                                                                                     [
-                                                                                                                                        'and',
-                                                                                                                                        ['__xa_b_numberp', '__xa_adt_t'],
-                                                                                                                                        ['__xa_b_not', ['__xa_b_f64p', '__xa_adt_t']],
-                                                                                                                                        ['__xa_b_>=', '__xa_adt_t', Base],
-                                                                                                                                        ['__xa_b_<', '__xa_adt_t', (Base + Nvars)]
+                                                                                                                                        'let',
+                                                                                                                                        [['__xa_adt_t', ['__xa_b_vec-ref', Vsym, 0]]],
+                                                                                                                                        [
+                                                                                                                                            'and',
+                                                                                                                                            ['__xa_b_numberp', '__xa_adt_t'],
+                                                                                                                                            ['__xa_b_not', ['__xa_b_f64p', '__xa_adt_t']],
+                                                                                                                                            ['__xa_b_>=', '__xa_adt_t', Base],
+                                                                                                                                            ['__xa_b_<', '__xa_adt_t', (Base + Nvars)]
+                                                                                                                                        ]
                                                                                                                                     ]
-                                                                                                                                ]
-                                                                                                                            ];
-                                                                                                                            false -> nil
+                                                                                                                                ];
+                                                                                                                                false -> nil
+                                                                                                                            end
                                                                                                                         end
-                                                                                                                    end
-                                                                                                                end;
-                                                                                                                false -> nil
+                                                                                                                    end;
+                                                                                                                    false -> nil
+                                                                                                                end
                                                                                                             end
                                                                                                         end
                                                                                                     end

@@ -1,6 +1,8 @@
 // [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -519,6 +521,8 @@ export function xarCompactTopFormCtxB(f: unknown, topBound: unknown, stbl: unkno
       return cons(nhd, cons(fname, cons(params2, rest2)));
     } else if (al_truthy(xarTraitFormP(f))) {
       return f;
+    } else if (al_truthy(xarT15AssocP(f))) {
+      return f;
     } else if ((al_truthy(xarImplFormP(f)) && al_truthy(xarImplParamP(f)))) {
       return cons(
         head(f),
@@ -1027,6 +1031,10 @@ export function xarFmtCompactNode(node: unknown, col: unknown): unknown {
         } else if (((al_equal(hn, "trait") && al_truthy(xarTraitFormP(node))) ||
           (al_equal(hn, "impl") && al_truthy(xarImplFormP(node))))) {
           return xarFmtCompactTraitImpl(node, col);
+        } else if (al_truthy(xarT15RecordP(node))) {
+          const bcol = al_wrap((col + 2n));
+          const sep = ("\n" + xarSpacesLoop(bcol, null));
+          return ("(" + hn + xarT15CompactRecordItems(tail(node), bcol, sep, null) + ")");
         } else if ((al_truthy(xarStrEq2(hn, "fn", "function")) &&
           (((len_2 === 3n) && (head(tail(node)) === null)) ||
             ((len_2 === 4n) &&
@@ -1131,7 +1139,7 @@ export function xarRenderCompact(forms: unknown, _path: unknown, opts: unknown):
   const df = al_at(stats, 0n);
   const st = al_at(stats, 1n);
   const ef = al_at(stats, 2n);
-  const annotate = ((opts === null) ? null : opts.get("annotate"));
+  const annotate = ((opts === null) ? null : (opts.get("annotate") ?? null));
   const cforms = xarCompactFormsCtx(forms, al_at(stats, 7n), new Map(), null);
   const out = xarFmtCompactTopLoop(forms, cforms, annotate, null);
   const lines = xarCountLines(out);
@@ -1637,7 +1645,7 @@ export function xarCsHandleAtom(src: unknown, i: unknown, end: unknown, n: unkno
       } else if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
         const hn = xarCsDecodeSym(src, i, end);
         const isBar = xarCsBarTokP(src, i, end);
-        if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import"))) {
+        if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import", ":type"))) {
           return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
         } else if (al_equal(hn, "quasiquote")) {
           return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
@@ -1805,7 +1813,7 @@ export function xarCompactSrcRewrite(src: unknown, forms: unknown): unknown {
  * inside a temporary arena, honoring `--annotate`.
  */
 export function xarRenderCompactSrc(src: unknown, forms: unknown, opts: unknown): unknown {
-  const annotate = ((!(opts === null)) ? opts.get("annotate") : null);
+  const annotate = ((!(opts === null)) ? (opts.get("annotate") ?? null) : null);
   const r = (() => {
     const stats = xarPrescan(forms);
     const out = xarCompactSrcRewriteOpts(src, forms, annotate);

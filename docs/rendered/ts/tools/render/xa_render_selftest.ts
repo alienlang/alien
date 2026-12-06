@@ -567,32 +567,44 @@ export function xarOkstr(ok: unknown, err: unknown): unknown {
   }
 }
 
-/** Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers. */
+/** Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers. */
 /** @caps (!io !fs !exec) */
 export function xarPreflightTd(td: unknown): unknown {
-  print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---");
+  print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---");
   {
     const py = xarWhich("python3");
     const nd = xarWhich("node");
+    const tsc = xarWhich("tsc");
     const gf = xarWhich("gofmt");
     const el = xarWhich("erlc");
+    const erl = xarWhich("erl");
     const rs = xarWhich("rustc");
     const gp = xarWhich("g++");
     const go = xarWhich("go");
+    const sw = xarWhich("swiftc");
+    const kt = xarWhich("kotlinc");
     xarWriteToolCache(td, "go", go);
     xarWriteToolCache(td, "python3", py);
     xarWriteToolCache(td, "node", nd);
+    xarWriteToolCache(td, "tsc", tsc);
     xarWriteToolCache(td, "gofmt", gf);
     xarWriteToolCache(td, "erlc", el);
+    xarWriteToolCache(td, "erl", erl);
     xarWriteToolCache(td, "rustc", rs);
     xarWriteToolCache(td, "g++", gp);
+    xarWriteToolCache(td, "swiftc", sw);
+    xarWriteToolCache(td, "kotlinc", kt);
     print(("  python3: " + (al_equal(py, "") ? "MISSING" : py)));
     print(("  node: " + (al_equal(nd, "") ? "MISSING" : nd)));
+    print(("  tsc: " + (al_equal(tsc, "") ? "MISSING" : tsc)));
     print(("  gofmt: " + (al_equal(gf, "") ? "MISSING" : gf)));
     print(("  erlc: " + (al_equal(el, "") ? "MISSING" : el)));
+    print(("  erl: " + (al_equal(erl, "") ? "MISSING" : erl)));
     print(("  rustc: " + (al_equal(rs, "") ? "MISSING" : rs)));
     print(("  g++: " + (al_equal(gp, "") ? "MISSING" : gp)));
     print(("  go: " + (al_equal(go, "") ? "MISSING" : go)));
+    print(("  swiftc: " + (al_equal(sw, "") ? "MISSING" : sw)));
+    print(("  kotlinc: " + (al_equal(kt, "") ? "MISSING" : kt)));
   }
   return print("--- end preflight ---");
 }
@@ -603,18 +615,26 @@ export function xarPreflightTd(td: unknown): unknown {
  */
 /** @caps (!io !fs-ro !exec) */
 export function xarPreflight(): unknown {
-  print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---");
+  print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---");
   {
     const py = xarWhich("python3");
     const nd = xarWhich("node");
+    const tsc = xarWhich("tsc");
     const gf = xarWhich("gofmt");
     const el = xarWhich("erlc");
+    const erl = xarWhich("erl");
     const gp = xarWhich("g++");
+    const sw = xarWhich("swiftc");
+    const kt = xarWhich("kotlinc");
     print(("  python3: " + (al_equal(py, "") ? "MISSING" : py)));
     print(("  node: " + (al_equal(nd, "") ? "MISSING" : nd)));
+    print(("  tsc: " + (al_equal(tsc, "") ? "MISSING" : tsc)));
     print(("  gofmt: " + (al_equal(gf, "") ? "MISSING" : gf)));
     print(("  erlc: " + (al_equal(el, "") ? "MISSING" : el)));
+    print(("  erl: " + (al_equal(erl, "") ? "MISSING" : erl)));
     print(("  g++: " + (al_equal(gp, "") ? "MISSING" : gp)));
+    print(("  swiftc: " + (al_equal(sw, "") ? "MISSING" : sw)));
+    print(("  kotlinc: " + (al_equal(kt, "") ? "MISSING" : kt)));
   }
   return print("--- end preflight ---");
 }
@@ -3034,9 +3054,9 @@ export function xarStCompactShadowKeptP(src: string): boolean {
 /**
  * Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
  * container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
- * and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
+ * compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
  */
-/** @caps (!io !fs !exec) */
+/** @caps (!io !fs !exec !try) */
 export function xarStContainersAndHelpers(td: unknown): unknown {
   const src = ("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n" + "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n" + "  (let* (((u (!vec i64)) v)\n" + "         (a (map-get-or m \"a\" 99))\n" + "         (b (get-or m \"nilk\" 99))\n" + "         (c (map-get-or m \"missing\" 7))\n" + "         (d (vec-get-or u -1 -1))\n" + "         (e (vec-get-or u 9 -5))\n" + "         (f (pvec-get-or p 0 -2))\n" + "         (g (pvec-get-or p -9 -3))\n" + "         (h (list-head-or xs 11))\n" + "         (k (list-head-or nil 13)))\n" + "    (list a b c d e f g h k)))\n" + "(def parse-demo ((s str)) (try-parse-lisp s))\n" + "(def run-demo ()\n" + "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n");
   const pres = xarParseLisp(src);
@@ -3186,11 +3206,13 @@ export function xarStContainersAndHelpers(td: unknown): unknown {
             )
             : null
         );
-        return xarStReport("containers-and-helpers", ok, (
+        const okOrig = xarStReport("containers-and-helpers", ok, (
           al_truthy(ok)
             ? "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
             : ("py=" + al_str(pyOk) + ":" + xarTrim(head(tail(pr))) + " " + xarTrim(nth(2n, pr)) + " js=" + al_str(jsOk) + ":" + xarTrim(head(tail(jr))) + " " + xarTrim(nth(2n, jr)) + " ts=" + al_str(tsOk) + " rs=" + al_str(rsOk) + " go=" + al_str(goOk) + ":" + goFmtErr + " erl=" + al_str(erlOk) + ":" + erlcErr + " cmp=" + al_str(cmpOk) + " sh=" + al_str(shOk))
         ));
+        const okT15 = xarT15TestRun(td);
+        return (al_truthy(okOrig) ? okT15 : null);
       })());
     })());
   }

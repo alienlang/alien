@@ -215,7 +215,7 @@ export function xaeMflMemq<A>(x: A, xs: readonly A[]): boolean {
 export function xaeMflNameInP(v: unknown, fv: unknown): unknown {
   return (
     symbolp(v) &&
-    (al_bool((!(v === null))) && al_bool((!(fv.get(stringDowncase(al_str(v))) === null))))
+    (al_bool((!(v === null))) && al_bool((!((fv.get(stringDowncase(al_str(v))) ?? null) === null))))
   );
 }
 
@@ -616,7 +616,7 @@ export function xaeMflPass(specs: unknown, fv: unknown, acc: unknown): unknown {
   } else {
     const sp = head(specs);
     return xaeMflPass(tail(specs), fv, (
-      (al_truthy(nth(0n, sp)) || (!(fv.get(nth(1n, sp)) === null)))
+      (al_truthy(nth(0n, sp)) || (!((fv.get(nth(1n, sp)) ?? null) === null)))
         ? xaeMflBodyLoop(nth(2n, sp), fv, acc)
         : acc
     ));
@@ -627,7 +627,7 @@ export function xaeMflPass(specs: unknown, fv: unknown, acc: unknown): unknown {
 export function xaeMflGrow(acc: unknown, fv: unknown): unknown {
   if ((acc === null)) {
     return fv;
-  } else if ((stringp(head(acc)) && (fv.get(head(acc)) === null))) {
+  } else if ((stringp(head(acc)) && ((fv.get(head(acc)) ?? null) === null))) {
     return xaeMflGrow(tail(acc), mapPut(fv, head(acc), true));
   } else {
     return xaeMflGrow(tail(acc), fv);
@@ -707,7 +707,7 @@ export function xaeMtpOpaque(f: unknown, mlex: unknown, env: unknown): unknown {
 export function xaeMtpSym(s: unknown, sc: unknown, env: unknown): unknown {
   const nm = stringDowncase(al_str(s));
   const sl = xaeModLastSlash(nm, 0n, -1n);
-  if (((sl >= 0n) && ((sl <= 0n) || ((al_at(env, 5n)).get(al_sub(nm, 0n, sl)) === null)))) {
+  if (((sl >= 0n) && ((sl <= 0n) || (((al_at(env, 5n)).get(al_sub(nm, 0n, sl)) ?? null) === null)))) {
     return s;
   } else {
     return xaeModRwSym(s, sc, null, env);
@@ -1721,10 +1721,10 @@ export function xaeModCollectTypsUnqual(ks: XaeStrList, unqual: ReadonlyMap<stri
     return acc;
   } else {
     const k = head(ks);
-    const tmod = head(unqual.get(k));
+    const tmod = head((unqual.get(k) ?? null));
     if (al_truthy(xaeModIsExportedTypeP(tmod, k, modmap))) {
-      const mrec = modmap.get(tmod);
-      const ar0 = ((mrec === null) ? 0n : (al_at(mrec, 2n)).get(k));
+      const mrec = (modmap.get(tmod) ?? null);
+      const ar0 = ((mrec === null) ? 0n : ((al_at(mrec, 2n)).get(k) ?? null));
       const ar = (numberp(ar0) ? ar0 : 0n);
       return xaeModCollectTypsUnqual(tail(ks), unqual, modmap, mapPut(acc, k, ar));
     } else {
@@ -1739,16 +1739,16 @@ export function xaeModLookupTypeArity(hs: unknown, typs: unknown, aliases: unkno
   if (((sl > 0n) && (al_wrap((sl + 1n)) < al_len(hs)))) {
     const pfx = al_sub(hs, 0n, sl);
     const mem = al_sub(hs, al_wrap((sl + 1n)), al_len(hs));
-    const ah = ((aliases === null) ? null : aliases.get(pfx));
+    const ah = ((aliases === null) ? null : (aliases.get(pfx) ?? null));
     const tm = ((ah === null) ? pfx : al_at(ah, 0n));
-    const mrec = ((modmap === null) ? null : modmap.get(tm));
+    const mrec = ((modmap === null) ? null : (modmap.get(tm) ?? null));
     if ((mrec === null)) {
       return null;
     } else {
-      return (al_at(mrec, 2n)).get(mem);
+      return ((al_at(mrec, 2n)).get(mem) ?? null);
     }
   } else {
-    return typs.get(hs);
+    return (typs.get(hs) ?? null);
   }
 }
 
@@ -1797,7 +1797,9 @@ export function xaeModTypeExprP(expr: unknown, typs: unknown, aliases: unknown, 
     const isBang = xaeSymBangP(hd);
     const s = xaeUnbangTypeStr(hd);
     const n = xaeProperListLenLoop(args, 0n);
-    if ((al_truthy(isBang) && al_equal(s, "vec"))) {
+    if (al_truthy(xaeT15RecordHeadP(s))) {
+      return true;
+    } else if ((al_truthy(isBang) && al_equal(s, "vec"))) {
       return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
     } else if ((al_truthy(isBang) && al_equal(s, "map"))) {
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
@@ -2195,7 +2197,9 @@ export function xaeModRwTraitMsig(rest: unknown, lex: unknown, tpset: unknown, e
  * is qualified like an impl method, with the trait's type parameter kept unqualified.
  */
 export function xaeModRwTraitMethod(m: unknown, curmod: unknown, tpset: unknown, env: unknown, tdisp: string): unknown {
-  if ((pairp(m) && al_truthy(xaeImplDefHeadP(head(m))))) {
+  if (al_truthy(xaeT15AssocFormP(m))) {
+    return xaeT15ModRwAssocDecl(m, curmod, env, tdisp);
+  } else if ((pairp(m) && al_truthy(xaeImplDefHeadP(head(m))))) {
     return xaeModRwImplMethod(m, curmod, xaeModEnvWithTpset(env, tpset), tdisp);
   } else if ((!(pairp(m) &&
     symbolp(head(m)) &&
@@ -2295,7 +2299,9 @@ export function xaeModTpSet(ps: unknown, acc: XaeStrSet): XaeStrSet {
  * module writing the impl, and its signature, contracts and body are resolved in that module's scope.
  */
 export function xaeModRwImplMethod(d: unknown, curmod: unknown, env: unknown, tdisp: string): unknown {
-  if ((!(pairp(d) &&
+  if (al_truthy(xaeT15AssocFormP(d))) {
+    return xaeT15ModRwAssocBind(d, env);
+  } else if ((!(pairp(d) &&
     symbolp(head(d)) &&
     al_truthy(xaeProperListP(d)) &&
     al_truthy(xaeImplDefHeadP(head(d))) &&
@@ -2373,27 +2379,27 @@ export function xaeModRwImplParForm(f: unknown, env: unknown): unknown {
   const env1 = xaeModEnvWithTpset(env, tpset);
   const ncs = xaeModRwHdrTcons(cs, env, null);
   const ntr = xaeModRwSym(head(h), new Map(), null, env);
-  const nty = xaeModRwType(head(tail(h)), tpset, env1);
+  const ntys = xaeModRwTypeList(tail(h), tpset, env1, null);
   const nds = xaeModRwImplMethods(tail(tail(tail(f))), curmod, env1, tdisp, null);
-  return cons(head(f), cons(ncs, cons([ntr, nty], nds)));
+  return cons(head(f), cons(ncs, cons(cons(ntr, ntys), nds)));
 }
 
-/** Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form). */
+/** Qualifies a plain `(impl (Trait Type ...) defs ...)` (see xae-mod-rw-impl-form). */
 export function xaeModRwImplPlainForm(f: unknown, env: unknown): unknown {
   const curmod = al_at(env, 0n);
   const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
   if ((!(al_truthy(xaeProperListP(f)) &&
     pairp(hdr) &&
-    (xaeProperListLenLoop(hdr, 0n) === 2n) &&
+    (xaeProperListLenLoop(hdr, 0n) >= 2n) &&
     symbolp(head(hdr)) &&
     (!(head(hdr) === null))))) {
     return xaeRaise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
   } else {
     const tdisp = stringDowncase(al_str(head(hdr)));
     const ntr = xaeModRwSym(head(hdr), new Map(), null, env);
-    const nty = xaeModRwType(head(tail(hdr)), new Map(), env);
+    const ntys = xaeModRwTypeList(tail(hdr), new Map(), env, null);
     const nds = xaeModRwImplMethods(tail(tail(f)), curmod, env, tdisp, null);
-    return cons(head(f), cons([ntr, nty], nds));
+    return cons(head(f), cons(cons(ntr, ntys), nds));
   }
 }
 
@@ -2437,6 +2443,10 @@ export function xaeModRwHdrTcons(ps: unknown, env: unknown, acc: unknown): unkno
     return reverse(acc);
   } else if ((!pairp(ps))) {
     return xaeRevOnto(acc, ps);
+  } else if ((symbolp(head(ps)) &&
+    (!(head(ps) === null)) &&
+    al_equal(stringDowncase(al_str(head(ps))), ":where"))) {
+    return append(reverse(acc), cons(head(ps), xaeT15ModRwWhereList(tail(ps), env, null)));
   } else {
     return xaeModRwHdrTcons(tail(ps), env, cons(xaeModRwHdrTcon(head(ps), env), acc));
   }
@@ -2470,7 +2480,7 @@ export function xaeModRwTopListU(outerTypes: unknown, forms: unknown, env: unkno
       const hn = stringDowncase(al_str(head(f)));
       if (al_equal(hn, "module")) {
         const mname = stringDowncase(al_str(head(tail(f))));
-        const mrec = (al_at(env, 6n)).get(mname);
+        const mrec = ((al_at(env, 6n)).get(mname) ?? null);
         const mfl = xaeMflModule(tail(tail(f)));
         const menv = [
           mname,
@@ -2710,7 +2720,7 @@ export function xaeModBuildPrivmapLoop(mns: XaeStrList, modmap: ReadonlyMap<stri
     return acc;
   } else {
     const mn = head(mns);
-    const mrec = modmap.get(mn);
+    const mrec = (modmap.get(mn) ?? null);
     const expmap = al_at(mrec, 0n);
     const defmap = al_at(mrec, 1n);
     return xaeModBuildPrivmapLoop(tail(mns), modmap, xaeModAddPrivsFor(mn, mapKeys(defmap), expmap, acc));
@@ -3040,7 +3050,7 @@ export function xaeMresDefMod(own: unknown, hdr: unknown): unknown {
  */
 export function xaeMresCtx(m: unknown, cmap: unknown): unknown {
   if ((stringp(m) && cmap.has(m))) {
-    return mapPut(new Map(), 0n, cons(m, cmap.get(m)));
+    return mapPut(new Map(), 0n, cons(m, (cmap.get(m) ?? null)));
   } else {
     return new Map();
   }
@@ -3588,7 +3598,7 @@ export function xaeModImpAddTypes(ks: unknown, expmap: unknown, typmap: unknown,
   } else {
     const k = head(ks);
     if ((expmap.has(k) && ((hasonly === null) || onlyset.has(k)))) {
-      const ar0 = typmap.get(k);
+      const ar0 = (typmap.get(k) ?? null);
       const ar = (numberp(ar0) ? ar0 : 0n);
       return xaeModImpAddTypes(tail(ks), expmap, typmap, hasonly, onlyset, mapPut(acc, k, ar));
     } else {
@@ -3604,7 +3614,7 @@ export function xaeModImpTypesStep(impform: unknown, modmap: unknown, typs: unkn
     (!symbolp(head(tail(impform)))))) {
     return typs;
   } else {
-    const mrec = modmap.get(stringDowncase(al_str(head(tail(impform)))));
+    const mrec = (modmap.get(stringDowncase(al_str(head(tail(impform))))) ?? null);
     if ((mrec === null)) {
       return typs;
     } else {

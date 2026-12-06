@@ -133,7 +133,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -158,9 +182,31 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_reload
 
@@ -724,7 +770,7 @@ func xao1RefOffset(name string, sizes map[string]int64) int64 {
 			return parseNonnegDec(name, 7, 0, 268435456)
 		}
 	} else {
-		return alMapGetOr(sizes, alCat("CDATA_DEF:", name), -2)
+		return alNarrow[int64](alMapGetOr(sizes, alCat("CDATA_DEF:", name), -2))
 	}
 }
 
@@ -755,7 +801,7 @@ func xao1Mark(sizes map[string]int64, key *string) map[string]int64 {
 	if (key == nil) {
 		return sizes
 	} else {
-		return alPut(sizes, key, 1)
+		return alNarrow[map[string]int64](alPut(sizes, key, 1))
 	}
 }
 
@@ -1881,18 +1927,18 @@ func regHandleCall[S any, Q any, R any, K any, X any](st RegState[S, Q, R, K, X]
 		_ = detail
 		vsn := regmodentryVersion(entry)
 		if alHas(regstateEntries(st), vsn) {
-			return alCons(st, RegErr{Reason: "reload: version already registered"})
+			return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegErr{Reason: "reload: version already registered"}}
 		} else {
 			entries := alPut(regstateEntries(st), vsn, entry)
 			cur := func() any { if (regstateCurrent(st) == nil) { return vsn }; return regstateCurrent(st) }()
 			next := makeRegstate(entries, cur, regstateHistoryRev(st), regstateNextSeq(st), regstateCommitted(st))
-			return alCons(regAppendAudit(next, action, regstateCurrent(st), vsn, alSym("ok"), detail), RegOk{Vsn: vsn})
+			return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: regAppendAudit(next, action, regstateCurrent(st), vsn, alSym("ok"), detail), Tail: RegOk{Vsn: vsn}}
 		}
 	}
 	if __xar_v, ok := __xar_m.(RegGetEntry[S, Q, R, K, X]); ok {
 		vsn := __xar_v.Vsn
 		_ = vsn
-		return alCons(st, RegEntry{Entry: alMapGetOr(regstateEntries(st), vsn, nil)})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegEntry{Entry: alMapGetOr(regstateEntries(st), vsn, nil)}}
 	}
 	if __xar_v, ok := __xar_m.(RegSetCurrent[S, Q, R, K, X]); ok {
 		vsn := __xar_v.Vsn
@@ -1913,21 +1959,21 @@ func regHandleCall[S any, Q any, R any, K any, X any](st RegState[S, Q, R, K, X]
 	if __xar_v, ok := __xar_m.(RegFleetCommitted[S, Q, R, K, X]); ok {
 		owner := __xar_v.Owner
 		_ = owner
-		return alCons(st, func() any { if alTruthy(member(owner, regstateCommitted(st))) { return RegOk{Vsn: alSym("committed")} }; return RegErr{Reason: "not committed"} }())
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: func() any { if alTruthy(member(owner, regstateCommitted(st))) { return RegOk{Vsn: alSym("committed")} }; return RegErr{Reason: "not committed"} }()}
 	}
 	if __xar_v, ok := __xar_m.(RegForgetFleet[S, Q, R, K, X]); ok {
 		owner := __xar_v.Owner
 		_ = owner
-		return alCons(makeRegstate(
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: makeRegstate(
 			regstateEntries(st),
 			regstateCurrent(st),
 			regstateHistoryRev(st),
 			regstateNextSeq(st),
 			forgetFleet(regstateCommitted(st), owner, nil),
-		), RegOk{Vsn: alSym("forgotten")})
+		), Tail: RegOk{Vsn: alSym("forgotten")}}
 	}
 	if _, ok := __xar_m.(RegGetCurrent[S, Q, R, K, X]); ok {
-		return alCons(st, RegCurrent{Vsn: regstateCurrent(st)})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegCurrent{Vsn: regstateCurrent(st)}}
 	}
 	if __xar_v, ok := __xar_m.(RegRecordAudit[S, Q, R, K, X]); ok {
 		action := __xar_v.Action
@@ -1941,14 +1987,14 @@ func regHandleCall[S any, Q any, R any, K any, X any](st RegState[S, Q, R, K, X]
 		detail := __xar_v.Detail
 		_ = detail
 		st2 := regAppendAudit(st, action, fromVsn, toVsn, outcome, detail)
-		return alCons(st2, RegOk{Vsn: toVsn})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st2, Tail: RegOk{Vsn: toVsn}}
 	}
 	if _, ok := __xar_m.(RegGetHistory[S, Q, R, K, X]); ok {
-		return alCons(st, RegHistory{Entries: reverse(regstateHistoryRev(st))})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegHistory{Entries: reverse(regstateHistoryRev(st))}}
 	}
 	if _, ok := __xar_m.(RegShutdownMods[S, Q, R, K, X]); ok {
 		regStopModsLoop(mapKeys(regstateEntries(st)), regstateEntries(st))
-		return alCons(st, RegOk{Vsn: alSym("stopped")})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegOk{Vsn: alSym("stopped")}}
 	}
 	panic("non-exhaustive")
 }
@@ -1970,11 +2016,11 @@ func forgetFleet(xs []AlPid[AlSym], owner AlPid[AlSym], rev []AlPid[AlSym]) []Al
 // !caps: !io
 func regPublish[S any, Q any, R any, K any, X any](st RegState[S, Q, R, K, X], vsn AlSym, deadline int64, owners []AlPid[AlSym]) struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] } {
 	if ((deadline > 0) && (remainingMs(deadline) == 0)) {
-		return alCons(st, RegErr{Reason: "registry deadline expired"})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegErr{Reason: "registry deadline expired"}}
 	} else if (!(alHas(regstateEntries(st), vsn))) {
-		return alCons(st, RegErr{Reason: "unknown version"})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: st, Tail: RegErr{Reason: "unknown version"}}
 	} else {
-		return alCons(makeRegstate(regstateEntries(st), vsn, regstateHistoryRev(st), regstateNextSeq(st), owners), RegOk{Vsn: vsn})
+		return struct{ Head RegState[S, Q, R, K, X]; Tail ReloadRegResp[S, Q, R, K, X] }{Head: makeRegstate(regstateEntries(st), vsn, regstateHistoryRev(st), regstateNextSeq(st), owners), Tail: RegOk{Vsn: vsn}}
 	}
 }
 
@@ -2633,19 +2679,19 @@ func srvShadow[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K, X], sn
 	shadow := srvWork(st, rollbacksnapOldEntry(snap), ref, oldOp, deadline, "canary replay", nil)
 	_ = shadow
 	if false {
-		return alCons(srvReplayed(snap, v), nil)
+		return struct{ Head RollbackSnap[S, Q, R, K, X]; Tail *string }{Head: srvReplayed(snap, v), Tail: nil}
 	}
 	if false {
-		return alCons(srvReplayed(snap, v), nil)
+		return struct{ Head RollbackSnap[S, Q, R, K, X]; Tail *string }{Head: srvReplayed(snap, v), Tail: nil}
 	}
 	if false {
-		return alCons(snap, why)
+		return struct{ Head RollbackSnap[S, Q, R, K, X]; Tail *string }{Head: snap, Tail: why}
 	}
 	if false {
-		return alCons(snap, "unexpected replay reply")
+		return struct{ Head RollbackSnap[S, Q, R, K, X]; Tail *string }{Head: snap, Tail: "unexpected replay reply"}
 	}
 	if false {
-		return alCons(snap, why)
+		return struct{ Head RollbackSnap[S, Q, R, K, X]; Tail *string }{Head: snap, Tail: why}
 	}
 	panic("non-exhaustive")
 }
@@ -2785,7 +2831,7 @@ func srvTransitionError[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, 
 		alSym("rolled-back"),
 		reason,
 	)
-	return alCons(updSrvstate(st, _rollbacks(alWrap((srvstateRollbacks(st) + 1))), _lastError(reason)), res.err(reason))
+	return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: updSrvstate(st, _rollbacks(alWrap((srvstateRollbacks(st) + 1))), _lastError(reason)), Tail: res.err(reason)}
 }
 
 // Registry lookup, migration and health check all share the caller's absolute deadline.
@@ -2799,15 +2845,15 @@ func srvRunTransition[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K,
 	app := srvstateApp(st)
 	reg := srvstateReg(st)
 	if (!(alEqual(owner, srvOwner(st)))) {
-		return alCons(st, res.err("reload: another fleet owns the server"))
+		return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: st, Tail: res.err("reload: another fleet owns the server")}
 	} else if (remainingMs(limit) == 0) {
-		return alCons(st, res.err("reload: upgrade deadline expired"))
+		return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: st, Tail: res.err("reload: upgrade deadline expired")}
 	} else if (alTruthy(owner) && alTruthy(srvstateSnap(st))) {
-		return alCons(st, res.err("reload: fleet already upgraded this server"))
+		return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: st, Tail: res.err("reload: fleet already upgraded this server")}
 	} else {
 		ent := regGetBefore(reg, target, limit)
 		if (ent == nil) {
-			return alCons(st, res.err(alCat("reload: target version unavailable: ", alStr(target))))
+			return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: st, Tail: res.err(alCat("reload: target version unavailable: ", alStr(target)))}
 		} else {
 			_ = srvWork(
 				st,
@@ -2819,7 +2865,7 @@ func srvRunTransition[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K,
 				nil,
 			)
 			if false {
-				return alCons(st, res.err(why))
+				return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: st, Tail: res.err(why)}
 			}
 			if false {
 				return srvTransitionError(st, target, err)
@@ -2865,7 +2911,7 @@ func srvRunTransition[S any, Q any, R any, K any, X any](st SrvState[S, Q, R, K,
 							alSym("ok"),
 							"transition committed",
 						)
-						return alCons(next, res.ok(target))
+						return struct{ Head SrvState[S, Q, R, K, X]; Tail res.Result[AlSym, string] }{Head: next, Tail: res.ok(target)}
 					}
 				}
 				return srvTransitionError(st, target, "invalid health reply")

@@ -403,7 +403,7 @@ def xar_num_impls_last(xs, label_of):
 def xar_t11_prepare(forms, lang: str):
     norms = xar_user_norms(forms)
     ui, un = xar_num_type_uses(forms)
-    out = xar_t11_num_pass(xar_t11_desugar(forms, lang), lang)
+    out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(forms, lang), lang), lang)
     return (out, map_put(map_put(map_put(map_put({}, "norms", norms), "ui", ui), "un", un), "helpers", xar_t11_helper_uses(out, {})))
 
 # Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
@@ -1035,7 +1035,9 @@ def xar_is_type_expr_list_ctx_p(xs, stbl, tpset, mod_ctx):
 # Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 # compound, or user type).
 def xar_is_type_expr_ctx_p(ty, stbl, tpset, mod_ctx):
-    if al_truthy(xar_t12_sym_lit_p(ty)):
+    if (al_truthy(xar_t15_record_p(ty)) or al_truthy(xar_t15_projection_trait(ty, stbl))):
+        return True
+    elif al_truthy(xar_t12_sym_lit_p(ty)):
         return True
     elif al_truthy(xar_t12_refine_p(ty, stbl, mod_ctx)):
         return True
@@ -1633,7 +1635,11 @@ def xar_render_type_application(ty, lang: str, kw, env, stbl) -> str:
 # Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 def xar_render_type_in(ty0, lang, kw, env, stbl):
     ty = xar_canon_or_nil_ty(ty0)
-    if al_truthy(xar_t12_sym_lit_p(ty)):
+    if al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, lang, kw, env, stbl, None)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return xar_t15_render_projection(ty, lang, kw, env, stbl)
+    elif al_truthy(xar_t12_sym_lit_p(ty)):
         return xar_t12_sym_union_str([xar_t12_sym_lit_name(ty)], lang)
     elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
         return xar_t12_refine_decorate(
@@ -2729,7 +2735,7 @@ def xar_prescan_trait(f, stbl, cases, mod_pfx):
         if (syn is None)
         else map_put(s0, "__synth_defs", xar_rev_set_add(syn, al_map_get_or(s0, "__synth_defs", {})))
     )
-    return xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), s1, None)
+    return xar_prescan_trait_methods(tkey, mod_pfx, xar_trait_methods(f), xar_t15_register_projections(f, tkey, s1), None)
 
 # Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
 # local
@@ -3157,7 +3163,7 @@ def xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases,
                     all_e = (cons(rpred, e0) if al_truthy(hrp) else e0)
                     is_eff = (al_bool((not al_truthy(xar_cap_spec_pure_p(cs)))) if al_truthy(hc) else None)
                     nsx, njt, nsp, npm, nio = xar_prescan_expr_loop(all_e, sx, jt, sp, pm, io)
-                    return xar_prescan_top_loop_mod(rem, al_wrap((df + 1)), st, (al_wrap((ef + 1)) if al_truthy(is_eff) else ef), nsx, njt, nsp, npm, nio, stbl, cases, mod_ctx, mod_pfx)
+                    return xar_prescan_top_loop_mod(rem, al_wrap((df + 1)), st, (al_wrap((ef + 1)) if al_truthy(is_eff) else ef), nsx, njt, nsp, npm, nio, xar_t15_register_record_return(f, rty, stbl), cases, mod_ctx, mod_pfx)
                 elif (al_equal(hn, "type") and pairp(tail(f)) and pairp(tail(tail(f)))):
                     return xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 elif (al_equal(hn, "defstruct") or al_equal(hn, "struct") or al_equal(hn, "data")):

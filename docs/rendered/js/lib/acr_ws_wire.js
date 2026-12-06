@@ -618,7 +618,7 @@ function acr_ws_wire__parseHeadersLoop(raw, pos, n, acc) {
     } else {
       const k = acr_ws_wire__asciiLower(al_sub(raw, pos, colon));
       const v = acr_ws_wire__trimOws(al_sub(raw, al_wrap((colon + 1n)), eol));
-      const v1 = (acc.has(k) ? (acc.get(k) + ", " + v) : v);
+      const v1 = (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v);
       return acr_ws_wire__parseHeadersLoop(raw, nextPos, n, mapPut(acc, k, v1));
     }
   }

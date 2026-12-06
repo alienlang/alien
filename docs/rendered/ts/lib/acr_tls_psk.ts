@@ -119,7 +119,7 @@ export namespace acr_tls_psk {
     const hs = hkdfExtractImpl(derived, shared);
     const cHs = hkdfExpandLabelImpl(hs, "c hs traffic", chShHash, 32n);
     const sHs = hkdfExpandLabelImpl(hs, "s hs traffic", chShHash, 32n);
-    return new Map([
+    return new Map<any, any>([
       [sym("hs-secret"), hs],
       [sym("c-hs"), cHs],
       [sym("s-hs"), sHs],
@@ -482,11 +482,11 @@ export namespace acr_tls_psk {
     if (((ids === null) || (binders === null))) {
       return null;
     } else {
-      const blob = head(head(ids));
+      const blob = head(ids)[0];
       const binder = head(binders);
       const tkt = tlsPskOpenServerTicket(ticketKey, blob, nowSec);
       if (((!(tkt === null)) &&
-        al_truthy(tlsPskAgeOk(tkt, tail(head(ids)), nowSec)) &&
+        al_truthy(tlsPskAgeOk(tkt, head(ids)[1], nowSec)) &&
         (tlsserverticketCipher(tkt) === cipher) &&
         al_equal(tlsserverticketAlpn(tkt), alpn) &&
         ((!al_truthy(requireClient)) || (!(al_equal(tlsserverticketPeerCert(tkt), "")))))) {

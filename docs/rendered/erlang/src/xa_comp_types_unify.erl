@@ -167,7 +167,15 @@ xa_gtyp_eff_claim_pol_p(Stk, Subst, N) ->
 xa_gtyp_eff_cast_bad_p(T2, Subst) ->
     case (not (T2 =:= nil orelse T2 =:= [])) of
         true ->
-            case (not (T2 =:= "__err__")) of true -> xa_gtyp_claim_bot_p([T2], Subst); false -> nil end;
+            case (not (T2 =:= "__err__")) of
+                true ->
+                    case xa_gtyp_claim_bot_p([T2], Subst) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_gtrec_cast_bad_p(T2, Subst)
+                    end;
+                false -> nil
+            end;
         false -> nil
     end.
 
@@ -689,13 +697,29 @@ end), Rem)
                                                 true -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_map(Args, Pol, Rem), Tps, Tbl, Vmap, (N + 1));
                                                 false -> case al_truthy(xa_str_in(Hs, "vec", "list", "pvec", "?", "or", "values")) of
                                                     true -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(Args, Pol, Rem), Tps, Tbl, Vmap, (N + 1));
-                                                    false -> case (Hs =:= "struct") of
-                                                        true -> xa_gtyp_tvar_walk(Rem, Tps, Tbl, Vmap, (N + 1));
-                                                        false -> Hit_1 = xa_avl_get(Hs, Tbl),
-                                                        case ((not (Hit_1 =:= nil orelse Hit_1 =:= [])) andalso
-                                                            (xa_list_len(al_cdr(Hit_1)) =:= xa_list_len(Args))) of
-                                                            true -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_nom(Args, al_cdr(Hit_1), Pol, Rem), Tps, Tbl, Vmap, (N + 1));
-                                                            false -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(Args, inv, Rem), Tps, Tbl, Vmap, (N + 1))
+                                                    false -> case al_truthy(xa_str_in(Hs, "record", "!record")) of
+                                                        true -> xa_gtyp_tvar_walk(
+                                                            xa_gtyp_tvar_push_pol(
+                                                                xa_rec_raw_field_types(X),
+                                                                case (Hs =:= "record") of
+                                                                    true -> Pol;
+                                                                    false -> inv
+                                                                end,
+                                                                Rem
+                                                            ),
+                                                            Tps,
+                                                            Tbl,
+                                                            Vmap,
+                                                            (N + 1)
+                                                        );
+                                                        false -> case (Hs =:= "struct") of
+                                                            true -> xa_gtyp_tvar_walk(Rem, Tps, Tbl, Vmap, (N + 1));
+                                                            false -> Hit_1 = xa_avl_get(Hs, Tbl),
+                                                            case ((not (Hit_1 =:= nil orelse Hit_1 =:= [])) andalso
+                                                                (xa_list_len(al_cdr(Hit_1)) =:= xa_list_len(Args))) of
+                                                                true -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_nom(Args, al_cdr(Hit_1), Pol, Rem), Tps, Tbl, Vmap, (N + 1));
+                                                                false -> xa_gtyp_tvar_walk(xa_gtyp_tvar_push_pol(Args, inv, Rem), Tps, Tbl, Vmap, (N + 1))
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -1902,132 +1926,138 @@ xa_gtyp_unify_loop_n(Stk, Subst, N0) ->
                                             true -> al_cons(nil, Subst);
                                             false -> case ((T2 =:= nil orelse T2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(T1, Subst))) of
                                                 true -> al_cons(nil, Subst);
-                                                false -> case ((T1 =:= nil orelse T1 =:= []) andalso
-                                                    (is_list(T2) andalso T2 =/= []) andalso
-                                                    (not (al_car(T2) =:= "eff"))) of
-                                                    true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst), N);
-                                                    false -> case ((T2 =:= "__err__") andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
-                                                        true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), "__err__", Subst), N);
-                                                        false -> case ((T1 =:= nil orelse T1 =:= []) orelse
-                                                            (T2 =:= nil orelse T2 =:= []) orelse
-                                                            (T1 =:= "__err__") orelse
-                                                            (T2 =:= "__err__")) of
-                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
-                                                                true -> xa_gtyp_unify_uv_t1(T1, T2, Rem, Subst, N);
-                                                                false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "uv")) of
-                                                                    true -> xa_gtyp_unify_uv_t2(T1, T2, Rem, Subst, N);
-                                                                    false -> case (T1 =:= "nil") of
-                                                                        true -> xa_gtyp_unify_nil_t1(T2, Rem, Subst, N);
-                                                                        false -> case (T2 =:= "nil") of
-                                                                            true -> al_cons(nil, Subst);
-                                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
-                                                                                true -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
-                                                                                    true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_nth(1, T1), al_nth(1, T2)), Rem), Subst, N);
-                                                                                    false -> xa_gtyp_unify_loop_n(al_cons(al_cons(T1, al_nth(1, T2)), Rem), Subst, N)
-                                                                                end;
-                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
-                                                                                    true -> al_cons(nil, Subst);
-                                                                                    false -> case al_truthy(xa_gtyp_or_p(T1)) of
-                                                                                        true -> xa_gtyp_unify_or_t1(T1, T2, Rem, Subst, N);
-                                                                                        false -> case al_truthy(xa_gtyp_or_p(T2)) of
-                                                                                            true -> xa_gtyp_unify_or_t2(T1, T2, Rem, Subst, N);
-                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                (al_car(T1) =:= "eff") andalso
-                                                                                                (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                (al_car(T2) =:= "eff")) of
-                                                                                                true -> case (al_truthy(xa_gtyp_eff_sub_p(T1, T2)) andalso al_truthy(xa_gtyp_eff_sub_p(T2, T1))) of
-                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                end;
-                                                                                                false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "eff")) orelse
-                                                                                                    ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) of
-                                                                                                    true -> al_cons(nil, Subst);
-                                                                                                    false -> case (al_truthy(xa_gtyp_vn_p(T1)) orelse al_truthy(xa_gtyp_vn_p(T2))) of
-                                                                                                        true -> R = xa_gtyp_unify_vn(T1, T2, Rem, Subst, N),
-                                                                                                        case al_truthy(al_car(R)) of
-                                                                                                            true -> R;
-                                                                                                            false -> al_cons(nil, Subst)
-                                                                                                        end;
-                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                            (al_car(T1) =:= "values") andalso
-                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                            (al_car(T2) =:= "values")) of
-                                                                                                            true -> case (xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) of
-                                                                                                                true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(al_nth(1, T1), al_nth(1, T2), Rem), Subst, N);
+                                                false -> case ((T1 =:= nil orelse T1 =:= []) andalso al_truthy(xa_gtrec_top_rec_p(T2, Subst))) of
+                                                    true -> al_cons(nil, Subst);
+                                                    false -> case ((T1 =:= nil orelse T1 =:= []) andalso
+                                                        (is_list(T2) andalso T2 =/= []) andalso
+                                                        (not (al_car(T2) =:= "eff"))) of
+                                                        true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(al_cdr(Pr), Subst), N);
+                                                        false -> case ((T2 =:= "__err__") andalso (is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
+                                                            true -> xa_gtyp_unify_loop_n(Rem, xa_avl_put(xa_gtyp_uv_key(al_nth(1, T1)), "__err__", Subst), N);
+                                                            false -> case ((T1 =:= nil orelse T1 =:= []) orelse
+                                                                (T2 =:= nil orelse T2 =:= []) orelse
+                                                                (T1 =:= "__err__") orelse
+                                                                (T2 =:= "__err__")) of
+                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "uv")) of
+                                                                    true -> xa_gtyp_unify_uv_t1(T1, T2, Rem, Subst, N);
+                                                                    false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "uv")) of
+                                                                        true -> xa_gtyp_unify_uv_t2(T1, T2, Rem, Subst, N);
+                                                                        false -> case (T1 =:= "nil") of
+                                                                            true -> xa_gtyp_unify_nil_t1(T2, Rem, Subst, N);
+                                                                            false -> case (T2 =:= "nil") of
+                                                                                true -> al_cons(nil, Subst);
+                                                                                false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "?")) of
+                                                                                    true -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
+                                                                                        true -> xa_gtyp_unify_loop_n(al_cons(al_cons(al_nth(1, T1), al_nth(1, T2)), Rem), Subst, N);
+                                                                                        false -> xa_gtyp_unify_loop_n(al_cons(al_cons(T1, al_nth(1, T2)), Rem), Subst, N)
+                                                                                    end;
+                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "?")) of
+                                                                                        true -> al_cons(nil, Subst);
+                                                                                        false -> case al_truthy(xa_gtyp_or_p(T1)) of
+                                                                                            true -> xa_gtyp_unify_or_t1(T1, T2, Rem, Subst, N);
+                                                                                            false -> case al_truthy(xa_gtyp_or_p(T2)) of
+                                                                                                true -> xa_gtyp_unify_or_t2(T1, T2, Rem, Subst, N);
+                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                    (al_car(T1) =:= "eff") andalso
+                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                    (al_car(T2) =:= "eff")) of
+                                                                                                    true -> case (al_truthy(xa_gtyp_eff_sub_p(T1, T2)) andalso al_truthy(xa_gtyp_eff_sub_p(T2, T1))) of
+                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                    end;
+                                                                                                    false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "eff")) orelse
+                                                                                                        ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "eff"))) of
+                                                                                                        true -> al_cons(nil, Subst);
+                                                                                                        false -> case (al_truthy(xa_gtyp_vn_p(T1)) orelse al_truthy(xa_gtyp_vn_p(T2))) of
+                                                                                                            true -> R = xa_gtyp_unify_vn(T1, T2, Rem, Subst, N),
+                                                                                                            case al_truthy(al_car(R)) of
+                                                                                                                true -> R;
                                                                                                                 false -> al_cons(nil, Subst)
                                                                                                             end;
-                                                                                                            false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "values")) orelse
-                                                                                                                ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "values"))) of
-                                                                                                                true -> al_cons(nil, Subst);
-                                                                                                                false -> case (is_list(T1) andalso is_list(T2)) of
-                                                                                                                    true -> xa_gtyp_unify_strs(T1, T2, Rem, Subst, N);
-                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                        (al_car(T1) =:= "h") andalso
-                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                        (al_car(T2) =:= "h")) of
-                                                                                                                        true -> xa_gtyp_unify_h_h(T1, T2, Rem, Subst, N);
-                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "h") andalso is_list(T2)) of
-                                                                                                                            true -> case (al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) andalso
-                                                                                                                                al_null(xa_gtyp_eff_claim_neg_p(T1, Subst))) of
-                                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                                false -> al_cons(nil, Subst)
-                                                                                                                            end;
-                                                                                                                            false -> case (is_list(T1) andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "h")) of
-                                                                                                                                true -> xa_gtyp_unify_str_h(T1, T2, Rem, Subst, N);
-                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                    (al_car(T1) =:= "h") andalso
-                                                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                    (al_car(T2) =:= "g")) of
-                                                                                                                                    true -> xa_gtyp_unify_h_g(T1, T2, Rem, Subst, N);
-                                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                        (al_car(T1) =:= "g") andalso
-                                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                        (al_car(T2) =:= "h")) of
-                                                                                                                                        true -> xa_gtyp_unify_g_h(T1, T2, Rem, Subst, N);
+                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                (al_car(T1) =:= "values") andalso
+                                                                                                                (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                (al_car(T2) =:= "values")) of
+                                                                                                                true -> case (xa_list_len(al_nth(1, T1)) =:= xa_list_len(al_nth(1, T2))) of
+                                                                                                                    true -> xa_gtyp_unify_loop_n(xa_gtyp_push_pairs(al_nth(1, T1), al_nth(1, T2), Rem), Subst, N);
+                                                                                                                    false -> al_cons(nil, Subst)
+                                                                                                                end;
+                                                                                                                false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "values")) orelse
+                                                                                                                    ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "values"))) of
+                                                                                                                    true -> al_cons(nil, Subst);
+                                                                                                                    false -> case (al_truthy(xa_gtrec_term_p(T1)) orelse al_truthy(xa_gtrec_term_p(T2))) of
+                                                                                                                        true -> xa_gtrec_unify(T1, T2, Rem, Subst, N);
+                                                                                                                        false -> case (is_list(T1) andalso is_list(T2)) of
+                                                                                                                            true -> xa_gtyp_unify_strs(T1, T2, Rem, Subst, N);
+                                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                (al_car(T1) =:= "h") andalso
+                                                                                                                                (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                (al_car(T2) =:= "h")) of
+                                                                                                                                true -> xa_gtyp_unify_h_h(T1, T2, Rem, Subst, N);
+                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "h") andalso is_list(T2)) of
+                                                                                                                                    true -> case (al_truthy(xa_gtyp_het_compat_str_p(T1, T2)) andalso
+                                                                                                                                        al_null(xa_gtyp_eff_claim_neg_p(T1, Subst))) of
+                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                    end;
+                                                                                                                                    false -> case (is_list(T1) andalso (is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "h")) of
+                                                                                                                                        true -> xa_gtyp_unify_str_h(T1, T2, Rem, Subst, N);
                                                                                                                                         false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                            ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
-                                                                                                                                            is_list(T2)) of
-                                                                                                                                            true -> case (al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) andalso al_null(xa_gtyp_erase_neg_p(T1, Subst))) of
-                                                                                                                                                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                                                false -> al_cons(nil, Subst)
-                                                                                                                                            end;
-                                                                                                                                            false -> case (is_list(T1) andalso
+                                                                                                                                            (al_car(T1) =:= "h") andalso
+                                                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                            (al_car(T2) =:= "g")) of
+                                                                                                                                            true -> xa_gtyp_unify_h_g(T1, T2, Rem, Subst, N);
+                                                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                (al_car(T1) =:= "g") andalso
                                                                                                                                                 (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
-                                                                                                                                                true -> case (al_truthy(xa_gtyp_gradual_compat_p(T2, T1)) andalso al_null(xa_gtyp_eff_cast_bad_p(T2, Subst))) of
-                                                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N);
-                                                                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                                                                end;
-                                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "u")) of
-                                                                                                                                                    true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                        [al_cons(al_nth(1, T1), T2) | al_cons(al_cons(al_nth(2, T1), T2), Rem)],
-                                                                                                                                                        Subst,
-                                                                                                                                                        N
-                                                                                                                                                    );
-                                                                                                                                                    false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
-                                                                                                                                                        true -> xa_gtyp_unify_loop_n(
-                                                                                                                                                            [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
-                                                                                                                                                            Subst,
-                                                                                                                                                            N
-                                                                                                                                                        );
-                                                                                                                                                        false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "fn")) orelse
-                                                                                                                                                            ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "fn"))) of
-                                                                                                                                                            true -> xa_gtyp_unify_fn(T1, T2, Rem, Subst, N);
-                                                                                                                                                            false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                                                (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                                (al_car(T1) =:= "tp") andalso
-                                                                                                                                                                (al_car(T2) =:= "tp")) of
-                                                                                                                                                                true -> case (al_nth(1, T1) =:= al_nth(1, T2)) of
-                                                                                                                                                                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
-                                                                                                                                                                    false -> al_cons(nil, Subst)
-                                                                                                                                                                end;
-                                                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
-                                                                                                                                                                    (is_list(T2) andalso T2 =/= []) andalso
-                                                                                                                                                                    ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
-                                                                                                                                                                    ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
-                                                                                                                                                                    true -> xa_gtyp_unify_gm_gm(T1, T2, Rem, Subst, N);
-                                                                                                                                                                    false -> al_cons(nil, Subst)
+                                                                                                                                                (al_car(T2) =:= "h")) of
+                                                                                                                                                true -> xa_gtyp_unify_g_h(T1, T2, Rem, Subst, N);
+                                                                                                                                                false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                    ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
+                                                                                                                                                    is_list(T2)) of
+                                                                                                                                                    true -> case (al_truthy(xa_gtyp_gradual_compat_p(T1, T2)) andalso al_null(xa_gtyp_erase_neg_p(T1, Subst))) of
+                                                                                                                                                        true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                                        false -> al_cons(nil, Subst)
+                                                                                                                                                    end;
+                                                                                                                                                    false -> case (is_list(T1) andalso
+                                                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                                        ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
+                                                                                                                                                        true -> case (al_truthy(xa_gtyp_gradual_compat_p(T2, T1)) andalso al_null(xa_gtyp_eff_cast_bad_p(T2, Subst))) of
+                                                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, xa_gtyp_absorb_unk_deep(T2, Subst), N);
+                                                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                                                        end;
+                                                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "u")) of
+                                                                                                                                                            true -> xa_gtyp_unify_loop_n(
+                                                                                                                                                                [al_cons(al_nth(1, T1), T2) | al_cons(al_cons(al_nth(2, T1), T2), Rem)],
+                                                                                                                                                                Subst,
+                                                                                                                                                                N
+                                                                                                                                                            );
+                                                                                                                                                            false -> case ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "u")) of
+                                                                                                                                                                true -> xa_gtyp_unify_loop_n(
+                                                                                                                                                                    [al_cons(T1, al_nth(1, T2)) | al_cons(al_cons(T1, al_nth(2, T2)), Rem)],
+                                                                                                                                                                    Subst,
+                                                                                                                                                                    N
+                                                                                                                                                                );
+                                                                                                                                                                false -> case (((is_list(T1) andalso T1 =/= []) andalso (al_car(T1) =:= "fn")) orelse
+                                                                                                                                                                    ((is_list(T2) andalso T2 =/= []) andalso (al_car(T2) =:= "fn"))) of
+                                                                                                                                                                    true -> xa_gtyp_unify_fn(T1, T2, Rem, Subst, N);
+                                                                                                                                                                    false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                                        (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                                                        (al_car(T1) =:= "tp") andalso
+                                                                                                                                                                        (al_car(T2) =:= "tp")) of
+                                                                                                                                                                        true -> case (al_nth(1, T1) =:= al_nth(1, T2)) of
+                                                                                                                                                                            true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                                                                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                                                                        end;
+                                                                                                                                                                        false -> case ((is_list(T1) andalso T1 =/= []) andalso
+                                                                                                                                                                            (is_list(T2) andalso T2 =/= []) andalso
+                                                                                                                                                                            ((al_car(T1) =:= "g") orelse (al_car(T1) =:= "m")) andalso
+                                                                                                                                                                            ((al_car(T2) =:= "g") orelse (al_car(T2) =:= "m"))) of
+                                                                                                                                                                            true -> xa_gtyp_unify_gm_gm(T1, T2, Rem, Subst, N);
+                                                                                                                                                                            false -> al_cons(nil, Subst)
+                                                                                                                                                                        end
+                                                                                                                                                                    end
                                                                                                                                                                 end
                                                                                                                                                             end
                                                                                                                                                         end
@@ -2102,7 +2132,11 @@ xa_gtyp_unify_uv_t2(T1, T2, Rem, Subst, N) ->
             true -> al_cons(nil, Subst);
             false -> xa_gtyp_unify_loop_n(
                 Rem,
-                xa_avl_put(xa_gtyp_uv_key(al_nth(1, T2)), xa_sym_widen_elem(xa_gtyp_strip_vec_tp(T1)), Subst),
+                xa_avl_put(
+                    xa_gtyp_uv_key(al_nth(1, T2)),
+                    xa_gtrec_bind_widen(xa_sym_widen_elem(xa_gtyp_strip_vec_tp(T1)), Subst),
+                    Subst
+                ),
                 N
             )
         end
@@ -2954,59 +2988,66 @@ xa_gtyp_inv_eq_loop(Stk, Subst) ->
                                     true -> xa_gtyp_inv_eq_loop(Rem, Subst);
                                     false -> nil
                                 end;
-                                false -> case al_null((al_car(A) =:= al_car(B))) of
-                                    true -> nil;
-                                    false -> case al_truthy(xa_gtyp_or_p(A)) of
-                                        true -> case (al_truthy(xa_gtyp_or_p(B)) andalso al_truthy(xa_gtyp_or_set_eq_p(al_nth(1, A), al_nth(1, B)))) of
-                                            true -> xa_gtyp_inv_eq_loop(Rem, Subst);
-                                            false -> nil
-                                        end;
-                                        false -> case (al_car(A) =:= "?") of
-                                            true -> xa_gtyp_inv_eq_loop(al_cons(al_cons(al_nth(1, A), al_nth(1, B)), Rem), Subst);
-                                            false -> case (al_car(A) =:= "u") of
-                                                true -> xa_gtyp_inv_eq_loop(
-                                                    [al_cons(al_nth(1, A), al_nth(1, B)) | al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)],
-                                                    Subst
-                                                );
-                                                false -> case (al_car(A) =:= "tp") of
-                                                    true -> case (al_nth(1, A) =:= al_nth(1, B)) of
-                                                        true -> xa_gtyp_inv_eq_loop(Rem, Subst);
-                                                        false -> nil
-                                                    end;
-                                                    false -> case (al_car(A) =:= "eff") of
-                                                        true -> case al_truthy(xa_gtyp_eff_eq_p(A, B)) of
+                                false -> case (al_truthy(xa_gtrec_term_p(A)) andalso al_truthy(xa_gtrec_term_p(B))) of
+                                    true -> R = xa_gtrec_inv_eq_push(A, B, Subst, Rem),
+                                    case (R =:= fail) of
+                                        true -> nil;
+                                        false -> xa_gtyp_inv_eq_loop(R, Subst)
+                                    end;
+                                    false -> case al_null((al_car(A) =:= al_car(B))) of
+                                        true -> nil;
+                                        false -> case al_truthy(xa_gtyp_or_p(A)) of
+                                            true -> case (al_truthy(xa_gtyp_or_p(B)) andalso al_truthy(xa_gtyp_or_set_eq_p(al_nth(1, A), al_nth(1, B)))) of
+                                                true -> xa_gtyp_inv_eq_loop(Rem, Subst);
+                                                false -> nil
+                                            end;
+                                            false -> case (al_car(A) =:= "?") of
+                                                true -> xa_gtyp_inv_eq_loop(al_cons(al_cons(al_nth(1, A), al_nth(1, B)), Rem), Subst);
+                                                false -> case (al_car(A) =:= "u") of
+                                                    true -> xa_gtyp_inv_eq_loop(
+                                                        [al_cons(al_nth(1, A), al_nth(1, B)) | al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)],
+                                                        Subst
+                                                    );
+                                                    false -> case (al_car(A) =:= "tp") of
+                                                        true -> case (al_nth(1, A) =:= al_nth(1, B)) of
                                                             true -> xa_gtyp_inv_eq_loop(Rem, Subst);
                                                             false -> nil
                                                         end;
-                                                        false -> case (al_car(A) =:= "fn") of
-                                                            true -> case ((xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B))) andalso
-                                                                al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(A), xa_gtyp_fn_eff(B)))) of
-                                                                true ->
-                                                                    xa_gtyp_inv_eq_loop(
-                                                                        xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)),
-                                                                        Subst
-                                                                    );
+                                                        false -> case (al_car(A) =:= "eff") of
+                                                            true -> case al_truthy(xa_gtyp_eff_eq_p(A, B)) of
+                                                                true -> xa_gtyp_inv_eq_loop(Rem, Subst);
                                                                 false -> nil
                                                             end;
-                                                            false -> case (al_car(A) =:= "values") of
-                                                                true -> case (xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B))) of
-                                                                    true -> xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), Rem), Subst);
+                                                            false -> case (al_car(A) =:= "fn") of
+                                                                true -> case ((xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B))) andalso
+                                                                    al_truthy(xa_gtyp_eff_eq_p(xa_gtyp_fn_eff(A), xa_gtyp_fn_eff(B)))) of
+                                                                    true ->
+                                                                        xa_gtyp_inv_eq_loop(
+                                                                            xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)),
+                                                                            Subst
+                                                                        );
                                                                     false -> nil
                                                                 end;
-                                                                false -> case (al_car(A) =:= "vn") of
-                                                                    true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso (al_nth(3, A) =:= al_nth(3, B))) of
-                                                                        true -> xa_gtyp_inv_eq_loop(al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem), Subst);
+                                                                false -> case (al_car(A) =:= "values") of
+                                                                    true -> case (xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B))) of
+                                                                        true -> xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), Rem), Subst);
                                                                         false -> nil
                                                                     end;
-                                                                    false -> case ((al_car(A) =:= "g") orelse (al_car(A) =:= "m")) of
-                                                                        true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso
-                                                                            (xa_list_len(al_nth(2, A)) =:= xa_list_len(al_nth(2, B)))) of
-                                                                            true -> xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(al_nth(2, A), al_nth(2, B), Rem), Subst);
+                                                                    false -> case (al_car(A) =:= "vn") of
+                                                                        true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso (al_nth(3, A) =:= al_nth(3, B))) of
+                                                                            true -> xa_gtyp_inv_eq_loop(al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem), Subst);
                                                                             false -> nil
                                                                         end;
-                                                                        false -> case (A =:= B) of
-                                                                            true -> xa_gtyp_inv_eq_loop(Rem, Subst);
-                                                                            false -> nil
+                                                                        false -> case ((al_car(A) =:= "g") orelse (al_car(A) =:= "m")) of
+                                                                            true -> case ((al_nth(1, A) =:= al_nth(1, B)) andalso
+                                                                                (xa_list_len(al_nth(2, A)) =:= xa_list_len(al_nth(2, B)))) of
+                                                                                true -> xa_gtyp_inv_eq_loop(xa_gtyp_push_pairs(al_nth(2, A), al_nth(2, B), Rem), Subst);
+                                                                                false -> nil
+                                                                            end;
+                                                                            false -> case (A =:= B) of
+                                                                                true -> xa_gtyp_inv_eq_loop(Rem, Subst);
+                                                                                false -> nil
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -3285,11 +3326,14 @@ xa_gtyp_join_ev_args(Name, Xs, Ys, Idx, Subst, Acc) ->
 %% Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
 %% `cov` for immutable `list`/`vec`/`pvec` elements, and the closed-union guard for every other container.
 xa_gtyp_inv_mode(Name) ->
-    case (Name =:= "pid") of
-        true -> strict;
-        false -> case ((Name =:= "list") orelse (Name =:= "vec") orelse (Name =:= "pvec")) of
-            true -> cov;
-            false -> inv
+    case al_truthy(xa_gtrec_name_p(Name)) of
+        true -> cov;
+        false -> case (Name =:= "pid") of
+            true -> strict;
+            false -> case ((Name =:= "list") orelse (Name =:= "vec") orelse (Name =:= "pvec")) of
+                true -> cov;
+                false -> inv
+            end
         end
     end.
 
@@ -3297,43 +3341,46 @@ xa_gtyp_inv_mode(Name) ->
 %% `'cov`, every other builtin `'inv` (read like `'strict` by `xa-gtyp-claim-any-args-bad-p`), a user generic its
 %% `" ?tvar"` variance.
 xa_gtyp_inv_mode_at(Name, Mode, Idx, Subst) ->
-    case (Name =:= "pid") of
-        true -> strict;
-        false -> case al_truthy(xa_str_in(Name, "list", "vec", "pvec")) of
-            true -> cov;
-            false -> case (Name =:= "map") of
-                true -> case (Idx =:= 1) of
-                    true -> cov;
-                    false -> inv
-                end;
-                false -> case al_truthy(xa_str_in(Name, "pair", "tuple", "future")) of
-                    true -> inv;
-                    false -> Tvtbl = case (Subst =:= nil orelse Subst =:= []) of
-                        true -> nil;
-                        false -> xa_sb_get_val(" ?tvar", Subst)
-                    end,
-                    case (Tvtbl =:= nil orelse Tvtbl =:= []) of
-                        true -> Mode;
-                        false ->
-                            Vs = xa_sb_get_val(Name, Tvtbl),
-                            case (Vs =:= nil orelse Vs =:= []) of
-                                true -> Mode;
-                                false ->
-                                    V = xa_nth_safe(Idx, Vs),
-                                    case (V =:= inv) of
-                                        true -> strict;
-                                        false -> case (V =:= contra) of
-                                            true -> contra;
-                                            false -> case (V =:= cov) of
-                                                true -> cov;
-                                                false -> case (V =:= none) of
-                                                    true -> inv;
-                                                    false -> strict
+    case al_truthy(xa_gtrec_name_p(Name)) of
+        true -> cov;
+        false -> case (Name =:= "pid") of
+            true -> strict;
+            false -> case al_truthy(xa_str_in(Name, "list", "vec", "pvec")) of
+                true -> cov;
+                false -> case (Name =:= "map") of
+                    true -> case (Idx =:= 1) of
+                        true -> cov;
+                        false -> inv
+                    end;
+                    false -> case al_truthy(xa_str_in(Name, "pair", "tuple", "future")) of
+                        true -> inv;
+                        false -> Tvtbl = case (Subst =:= nil orelse Subst =:= []) of
+                            true -> nil;
+                            false -> xa_sb_get_val(" ?tvar", Subst)
+                        end,
+                        case (Tvtbl =:= nil orelse Tvtbl =:= []) of
+                            true -> Mode;
+                            false ->
+                                Vs = xa_sb_get_val(Name, Tvtbl),
+                                case (Vs =:= nil orelse Vs =:= []) of
+                                    true -> Mode;
+                                    false ->
+                                        V = xa_nth_safe(Idx, Vs),
+                                        case (V =:= inv) of
+                                            true -> strict;
+                                            false -> case (V =:= contra) of
+                                                true -> contra;
+                                                false -> case (V =:= cov) of
+                                                    true -> cov;
+                                                    false -> case (V =:= none) of
+                                                        true -> inv;
+                                                        false -> strict
+                                                    end
                                                 end
                                             end
                                         end
-                                    end
-                            end
+                                end
+                        end
                     end
                 end
             end
@@ -3504,15 +3551,18 @@ xa_gtyp_unify_one(T1, T2, Dyn) ->
         true -> al_cons(nil, Dyn);
         false -> case (T1 =:= nil orelse T1 =:= []) of
             true -> [true | al_cons(xa_gtyp_absorb_unk_deep(T2, al_car(Dyn)), al_cdr(Dyn))];
-            false -> case ((T2 =:= nil orelse T2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(T1, al_car(Dyn)))) of
-                true -> al_cons(nil, Dyn);
-                false -> case ((T2 =:= nil orelse T2 =:= []) orelse
-                    (T1 =:= "__err__") orelse
-                    (T2 =:= "__err__") orelse
-                    (is_list(T1) andalso (T1 =:= T2))) of
-                    true -> al_cons(true, Dyn);
-                    false -> Res = xa_gtyp_unify_loop([al_cons(T1, T2)], al_car(Dyn)),
-                    [al_car(Res) | al_cons(al_cdr(Res), al_cdr(Dyn))]
+            false -> case al_truthy(xa_gtrec_map_boundary_p(T1, T2, al_car(Dyn))) of
+                true -> [true | al_cons(xa_gtyp_absorb_unk_deep(T2, al_car(Dyn)), al_cdr(Dyn))];
+                false -> case ((T2 =:= nil orelse T2 =:= []) andalso al_truthy(xa_gtyp_eff_claim_neg_p(T1, al_car(Dyn)))) of
+                    true -> al_cons(nil, Dyn);
+                    false -> case ((T2 =:= nil orelse T2 =:= []) orelse
+                        (T1 =:= "__err__") orelse
+                        (T2 =:= "__err__") orelse
+                        (is_list(T1) andalso (T1 =:= T2))) of
+                        true -> al_cons(true, Dyn);
+                        false -> Res = xa_gtyp_unify_loop([al_cons(T1, T2)], al_car(Dyn)),
+                        [al_car(Res) | al_cons(al_cdr(Res), al_cdr(Dyn))]
+                    end
                 end
             end
         end

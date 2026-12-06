@@ -1982,7 +1982,7 @@ export function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: u
                 if ((epm === null)) {
                   return null;
                 } else {
-                  return epm.get(hn);
+                  return (epm.get(hn) ?? null);
                 }
               })()
               : xaFncapCalleeEffParams(hn, nth(0n, effctx))
@@ -2877,11 +2877,11 @@ export function xaFncapIndexStypes(ks: unknown, stypes: unknown, gfn: unknown, f
     const n = al_len(k);
     if (((n >= 6n) && al_truthy(stringEqAt(k, 0n, " ?gfn:")))) {
       const fn = al_sub(k, 6n, n);
-      const g = stypes.get(k);
+      const g = (stypes.get(k) ?? null);
       const nretp = ((al_truthy(retp) || (tail(g) === null)) ? retp : xaFncapRawtHasEvarP([tail(g)]));
       return xaFncapIndexStypes(tail(ks), stypes, mapPut(gfn, fn, g), fneff, nretp);
     } else if (((n >= 12n) && al_truthy(stringEqAt(k, 0n, " ?fneffdecl:")))) {
-      return xaFncapIndexStypes(tail(ks), stypes, gfn, mapPut(fneff, al_sub(k, 12n, n), stypes.get(k)), retp);
+      return xaFncapIndexStypes(tail(ks), stypes, gfn, mapPut(fneff, al_sub(k, 12n, n), (stypes.get(k) ?? null)), retp);
     } else {
       return xaFncapIndexStypes(tail(ks), stypes, gfn, fneff, retp);
     }
@@ -2894,9 +2894,9 @@ export function xaFncapBuildEpm(ks: unknown, gfn: unknown, fneff: unknown, acc: 
     return acc;
   } else {
     const fn = head(ks);
-    const rawps = head(gfn.get(fn));
+    const rawps = head((gfn.get(fn) ?? null));
     if (al_truthy(xaFncapRawpsHasPairP(rawps))) {
-      const eps = xaFncapEffParamsLoop(rawps, 0n, ((fneff === null) ? null : fneff.get(fn)), null);
+      const eps = xaFncapEffParamsLoop(rawps, 0n, ((fneff === null) ? null : (fneff.get(fn) ?? null)), null);
       return xaFncapBuildEpm(tail(ks), gfn, fneff, ((eps === null) ? acc : mapPut(acc, fn, eps)));
     } else {
       return xaFncapBuildEpm(tail(ks), gfn, fneff, acc);
@@ -2932,10 +2932,10 @@ export function xaFncapInitOne(fn: unknown, fncaps: unknown, funs: unknown, glob
     const body = nth(3n, frec);
     const gfn = ((fidx === null) ? null : al_at(fidx, 0n));
     const fneff = ((fidx === null) ? null : al_at(fidx, 1n));
-    const ghit = ((!(fidx === null)) ? ((gfn === null) ? null : gfn.get(fn)) : ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes)));
+    const ghit = ((!(fidx === null)) ? ((gfn === null) ? null : (gfn.get(fn) ?? null)) : ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes)));
     const rawps = ((ghit === null) ? null : head(ghit));
     const bnd0 = xaFncapInitBnd(params, rawps, null);
-    const efdecl = ((!(fidx === null)) ? ((fneff === null) ? null : fneff.get(fn)) : (((stypes === null) || (xaSbHasP(" ?has_fneffdecl", stypes) === null)) ? null : xaSbGetVal((" ?fneffdecl:" + fn), stypes)));
+    const efdecl = ((!(fidx === null)) ? ((fneff === null) ? null : (fneff.get(fn) ?? null)) : (((stypes === null) || (xaSbHasP(" ?has_fneffdecl", stypes) === null)) ? null : xaSbGetVal((" ?fneffdecl:" + fn), stypes)));
     const efset = ((efdecl === null) ? null : xaStrListToAvl(efdecl, null));
     const retefs = (
       ((ghit === null) || (tail(ghit) === null) || ((!(fidx === null)) && (al_at(fidx, 3n) === null)))

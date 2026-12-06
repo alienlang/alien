@@ -118,7 +118,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -140,7 +164,7 @@ func alListHeadOr(xs any, d any) any {
 }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -163,6 +187,28 @@ func alPut(m any, k, v any) any {
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Short-circuiting Result binder: (cons t val) binds val, (cons nil err) returns early.
 // macro
@@ -2061,7 +2107,7 @@ func xacTakeAcrWorkers(rest XacStrList, opts XacOpts) XacResult[any] {
 
 // Return the canonical target triple selected in opts (defaulting to x86-64-linux).
 func xacTargetName(opts XacOpts) string {
-	return alMapGetOr(opts, "target", "x86-64-linux")
+	return alNarrow[string](alMapGetOr(opts, "target", "x86-64-linux"))
 }
 
 // Check whether the parsed CLI options target aarch64-linux.
@@ -2182,7 +2228,7 @@ func xacTakeAndroidApi(rest XacStrList, opts XacOpts) XacResult[any] {
 
 // Return the selected Android API level string (default 26, Android 8.0).
 func xacAndroidApi(opts XacOpts) string {
-	return alMapGetOr(opts, "android-api", "26")
+	return alNarrow[string](alMapGetOr(opts, "android-api", "26"))
 }
 
 // Check whether the parsed CLI options target Android (aarch64-linux-android or x86-64-linux-android).

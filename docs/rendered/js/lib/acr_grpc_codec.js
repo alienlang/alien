@@ -497,7 +497,7 @@ function acr_grpc_codec__mdToWire(md, keys, acc) {
   } else {
     const k0 = head(keys);
     const k = stringDowncase(k0);
-    const v0 = md.get(k0);
+    const v0 = (md.get(k0) ?? null);
     const start = acr_grpc_codec__mdLeft(v0, 0n, al_len(v0));
     const v = (
       al_truthy(acr_grpc_codec__endsWith(k, "-bin"))
@@ -571,9 +571,9 @@ function acr_grpc_codec__mdBinKey(k) {
 function acr_grpc_codec__grpcBinaryMetadataValues(md, k) {
   const multi = acr_grpc_codec__mdBinKey(k);
   if (md.has(multi)) {
-    return acr_grpc_codec__mdBinDecode(md.get(multi), 0n, null);
+    return acr_grpc_codec__mdBinDecode((md.get(multi) ?? null), 0n, null);
   } else if ((al_truthy(acr_grpc_codec__endsWith(k, "-bin")) && md.has(k))) {
-    return [md.get(k)];
+    return [(md.get(k) ?? null)];
   } else {
     return null;
   }
@@ -587,7 +587,7 @@ function acr_grpc_codec__mdFromWire(hdrs, keys, acc) {
     return acc;
   } else {
     const k = head(keys);
-    const v = hdrs.get(k);
+    const v = (hdrs.get(k) ?? null);
     if (al_truthy(acr_grpc_codec__endsWith(k, "-bin"))) {
       const ds = acr_grpc_codec__mdBinDecode(v, 0n, null);
       return acr_grpc_codec__mdFromWire(hdrs, tail(keys), ((ds === null) ? acc : ((tail(ds) === null) ? mapPut(acc, k, head(ds)) : mapPut(mapPut(acc, k, head(ds)), acr_grpc_codec__mdBinKey(k), v))));
@@ -728,7 +728,7 @@ function acr_grpc_codec__gsJoinHdrs(frags, ks, out) {
     return out;
   } else {
     const k = head(ks);
-    const parts = frags.get(k);
+    const parts = (frags.get(k) ?? null);
     return acr_grpc_codec__gsJoinHdrs(frags, tail(ks), mapPut(out, k, bytesConcat(reverse(parts))));
   }
 }
@@ -792,9 +792,9 @@ function acr_grpc_codec__gsReqHdrs(pairs) {
     return r;
   } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
     return acr_grpc_codec__gsreqhdrsWithErr(r, "missing required pseudo-header");
-  } else if (((al_len(ps.get(":method")) === 0n) ||
-    (al_len(ps.get(":scheme")) === 0n) ||
-    (al_len(ps.get(":path")) === 0n))) {
+  } else if (((al_len((ps.get(":method") ?? null)) === 0n) ||
+    (al_len((ps.get(":scheme") ?? null)) === 0n) ||
+    (al_len((ps.get(":path") ?? null)) === 0n))) {
     return acr_grpc_codec__gsreqhdrsWithErr(r, "empty required pseudo-header");
   } else {
     return r;
