@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 12 fns, 0 structs | 0 effectful]
 
 /// Classifies an ASCII byte as S-expression whitespace (2), delimiter (1), or atom byte (0).
 pub fn xa_air_rt_w1s_delim_code(b: Val) -> Val {
@@ -25354,12 +25354,72 @@ pub fn xa_air_rt_w1s_proc_routines() -> Val {
     ]
 }
 
+/// Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
+pub fn xa_air_rt_w1s_entropy_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_b_sys_random_bytes",
+            vec![vec![sym("nv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 2],
+            vec![
+                sym("let"),
+                vec![vec![sym("n"), sym("i64"), vec![sym("call"), "rt_val_to_raw_i64", sym("nv")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("u>"), sym("n"), 256],
+                    vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("n"), 0], vec![sym("ret"), vec![sym("data"), "rt_d_empty"]]],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("buf"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 256]]],
+                        vec![sym("off"), sym("i64"), 0]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("off"), sym("n")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("got"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("sys"),
+                                        sym("getrandom"),
+                                        vec![sym("+"), sym("buf"), sym("off")],
+                                        vec![sym("-"), sym("n"), sym("off")],
+                                        0
+                                    ]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("=="), sym("got"), -4], vec![sym("continue")]],
+                            vec![
+                                sym("if"),
+                                vec![sym("<="), sym("got"), 0],
+                                vec![sym("progn"), vec![sym("call-void"), "rt_w1s_io_err"], vec![sym("ret"), vec![None]]]
+                            ],
+                            vec![sym("set!"), sym("off"), vec![sym("+"), sym("off"), sym("got")]]
+                        ]
+                    ],
+                    vec![sym("ret"), vec![sym("call"), "rt_w1s_str_from_buf", sym("buf"), sym("n")]]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 pub fn xa_air_rt_w1s_routines() -> Val {
     append(
         xa_air_rt_w1s_hof_routines(),
         xa_air_rt_w1s_gc_arena_routines(),
         xa_air_rt_w1s_os_io_routines(),
+        xa_air_rt_w1s_entropy_routines(),
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),

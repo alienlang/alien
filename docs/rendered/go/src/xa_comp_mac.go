@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 890 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 889 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1251,8 +1251,16 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"}
 	} else if alEqual(name, "ffi-memcpy") {
 		return []any{3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"}
+	} else if alEqual(name, "ffi-find-json-special") {
+		return []any{3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"}
+	} else if alEqual(name, "ffi-skip-json-ws") {
+		return []any{3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"}
 	} else if alEqual(name, "ffi-memset") {
 		return []any{3, "rt_ffi_memset", "rt_clo_ffi_memset"}
+	} else if alEqual(name, "ffi-span-eq") {
+		return []any{3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"}
+	} else if alEqual(name, "ffi-copy-at") {
+		return []any{5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -3997,6 +4005,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"ffi-write-bytes",
 			"bytes-find-json-special",
 			"bytes-skip-json-ws",
+			"ffi-find-json-special",
+			"ffi-skip-json-ws",
 			"sys-fd-read-ptr",
 			"sys-fd-read-exact-ptr",
 			"sys-fd-write-ptr",
@@ -4015,6 +4025,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 		} else {
 			return 0
 		}
+	} else if (alEqual(argc, 5) && alEqual(hname, "ffi-copy-at")) {
+		return 1
 	} else {
 		return 0
 	}
@@ -4022,7 +4034,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
-	if (alEqual(argc, 3) && alEqual(hname, "bytes-span-eq")) {
+	if (alEqual(argc, 3) && alTruthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq"))) {
 		return "bool"
 	} else if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(
@@ -17503,9 +17515,9 @@ func xaModImpTypesStep(impform any, modmap any, stbl any) any {
 	}
 }
 
-// Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
-// accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
-// single-field structs referencing imported types parse accurately before collision checks.
+// Adds the names a top-level `struct`/`data`/`type`/`trait` declaration defines (type or trait name, constructor,
+// predicate, field accessors and updaters) to the top-level definition set, tracking unqualified imported types in
+// source order so single-field structs referencing imported types parse accurately before collision checks.
 func xaModTopDeclDefs(forms any, modmap any, stbl any, defs any) any {
 	if (forms == nil) {
 		return defs
@@ -17547,6 +17559,16 @@ func xaModTopDeclDefs(forms any, modmap any, stbl any, defs any) any {
 			} else if alEqual(hn, "type") {
 				tname := nth(0, xaParseTypeHdr(nth(1, f), "Type error"))
 				return xaModTopDeclDefs(alTail(forms), modmap, stbl, xaAvlPut(tname, true, defs))
+			} else if (alEqual(hn, "trait") &&
+				pairp(nth(1, f)) &&
+				symbolp(alHead(nth(1, f))) &&
+				(!(alHead(nth(1, f)) == nil))) {
+				return xaModTopDeclDefs(
+					alTail(forms),
+					modmap,
+					stbl,
+					xaAvlPut(stringDowncase(alStr(alHead(nth(1, f)))), true, defs),
+				)
 			} else {
 				return xaModTopDeclDefs(alTail(forms), modmap, stbl, defs)
 			}
@@ -17803,7 +17825,8 @@ func xaModUnitIface(forms any, ifm any) any {
 	return alCons(alHead(ex), privmap)
 }
 
-// Rewrites generated `defun`/`def` forms whose names appear in `privmap` to `defun-local` so private module struct/data helpers stay unexported in XAO.
+// Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
+// module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.
 func xaModLocalizePrivDefs(forms any, privmap any, acc any) any {
 	if (privmap == nil) {
 		return forms
@@ -17820,7 +17843,7 @@ func xaModLocalizePrivDefs(forms any, privmap any, acc any) any {
 					return (alEqual(hn, "defun") || alEqual(hn, "def"))
 				}())) {
 				fn0 := xaDefHdrName(nth(1, f))
-				if ((!(fn0 == nil)) && (!(xaSbHasP(stringDowncase(alStr(fn0)), privmap) == nil))) {
+				if ((!(fn0 == nil)) && (!(xaModPrivHit(stringDowncase(alStr(fn0)), privmap) == nil))) {
 					return alCons(alSym("defun-local"), alTail(f))
 				} else {
 					return f
@@ -17833,7 +17856,9 @@ func xaModLocalizePrivDefs(forms any, privmap any, acc any) any {
 	}
 }
 
-// Filters a list of generated `defun` forms to only those not listed as module-private in `privmap`, returning `(pub-defs . pub-name-set)`.
+// Filters a list of generated `defun` forms to only those `xa-mod-priv-hit` does not find module-private in
+// `privmap` (impl helpers of private traits and specializations of private generics included), returning
+// `(pub-defs . pub-name-set)`.
 func xaModFilterPubDefs(defs any, privmap any, dacc any, nset any) any {
 	if (defs == nil) {
 		return alCons(reverse(dacc), nset)
@@ -17841,7 +17866,7 @@ func xaModFilterPubDefs(defs any, privmap any, dacc any, nset any) any {
 		f := alHead(defs)
 		fn0 := func() any { if (pairp(f) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
 		low := func() any { if (fn0 == nil) { return "" }; return stringDowncase(alStr(fn0)) }()
-		if ((!(privmap == nil)) && (!(fn0 == nil)) && (!(xaSbHasP(low, privmap) == nil))) {
+		if ((!(privmap == nil)) && (!(fn0 == nil)) && (!(xaModPrivHit(low, privmap) == nil))) {
 			return xaModFilterPubDefs(alTail(defs), privmap, dacc, nset)
 		} else {
 			return xaModFilterPubDefs(
@@ -17989,8 +18014,9 @@ func xaExpandModulesIf(forms any, ifm any) any {
 	return xaExpandModulesIfOpt(forms, ifm, nil)
 }
 
-// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports that collide with
-// trait methods in `forms` or `tr-ifm`; returns `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
+// Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
+// bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
+// `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
 func xaExpandModulesWithModsExt(forms any, outerTypes any, seedMods any, trIfm any, partial any) any {
 	globalTypes := xaModPrescanTypes(forms, outerTypes)
 	globalDecls := xaModPutTdecls(xaAvlKeysStk([]any{globalTypes}, nil), globalTypes, nil)
@@ -18022,6 +18048,7 @@ func xaExpandModulesWithModsExt(forms any, outerTypes any, seedMods any, trIfm a
 	rws := alHead(rwp)
 	topUnqual := alTail(rwp)
 	_tic := xaTrChkUnqualImports(forms, trIfm, topUnqual)
+	_msc := xaModChkScopeTraits(forms, trIfm, modmap)
 	out := func() any {
 		if (modmap == nil) {
 			return rws
@@ -18299,30 +18326,6 @@ func xaModPrivOfFn(fnm any) any {
 	}
 }
 
-// Checks a symbol against `privmap` and raises a privacy error if referenced from outside its owning module. A
-// reference to an impl helper is checked as the trait it implements (`xa-tr-helper-trait`): the helper of a module
-// trait is one of that trait's methods, so outside the module it is exactly as private as the trait.
-func xaModPrivFail(low any, privmap any, ownmod any) any {
-	hit := xaAvlGet(low, privmap)
-	if (hit == nil) {
-		tr := xaTrHelperTrait(low)
-		if ((tr == nil) || (stringFind(tr, "/", 0) < 0)) {
-			return true
-		} else {
-			return xaModPrivFail(tr, privmap, ownmod)
-		}
-	} else {
-		pmod := alTail(hit)
-		if ((ownmod == nil) || (!(alEqual(pmod, ownmod)))) {
-			sl := xaModLastSlash(low, 0, -1)
-			mem := func() any { if (sl < 0) { return low }; return alSub(low, (sl + 1), alLen(low)) }()
-			panic(alCat("Module error: symbol ", alCat(mem, alCat(" is not exported by module ", pmod))))
-		} else {
-			return true
-		}
-	}
-}
-
 // Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules.
 func xaModChkPrivQuote(stk any, privmap any, ownmod any) any {
 	if (stk == nil) {
@@ -18443,7 +18446,8 @@ func xaModChkPrivLoop(stk any, privmap any, ownmod any) any {
 	return xaModChkPrivLoopEx(stk, privmap, ownmod, true)
 }
 
-// Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol.
+// Rejects top-level `(export ...)` declarations that try to re-export a private module-qualified symbol (impl helpers
+// and specializations included, through `xa-mod-priv-hit`).
 func xaModChkExportPriv(syms any, privmap any) any {
 	if (syms == nil) {
 		return true
@@ -18452,7 +18456,7 @@ func xaModChkExportPriv(syms any, privmap any) any {
 		_ok := func() any {
 			if symbolp(s) {
 				low := stringDowncase(alStr(s))
-				if (!(xaSbHasP(low, privmap) == nil)) {
+				if (!(xaModPrivHit(low, privmap) == nil)) {
 					panic(alCat("Module error: cannot export private module symbol ", alStr(s)))
 				} else {
 					return true
@@ -18648,7 +18652,7 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 					_auth := func() any { if (alHead(cr) == nil) { return func() any { panic(alCat("Module error: identifier cannot contain '/': ", alStr(fn0))) }() }; return true }()
 					ownmod := xaModOwnOfDef(lowfn, hassl, privmap)
 					_ok := xaModChkDefunPrivInEx(f, privmap, ownmod, chkTypesP)
-					nf := func() any { if ((alEqual(hn, "defun") || alEqual(hn, "def")) && (!(xaSbHasP(lowfn, privmap) == nil))) { return alCons(alSym("defun-local"), alTail(f)) }; return f }()
+					nf := func() any { if ((alEqual(hn, "defun") || alEqual(hn, "def")) && (!(xaModPrivHit(lowfn, privmap) == nil))) { return alCons(alSym("defun-local"), alTail(f)) }; return f }()
 					return xaModEnforceLoop(alTail(forms), privmap, hasauth, alTail(cr), chkTypesP, alCons(nf, acc))
 				} else {
 					_ok := xaModChkPrivLoopEx([]any{f}, privmap, nil, chkTypesP)

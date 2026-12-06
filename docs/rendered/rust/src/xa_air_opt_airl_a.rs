@@ -283,7 +283,7 @@ pub fn xa_air_opt_l_b1_fold_inst(dsts: Val, src: Val, attrs: Val, truth_p: Val) 
     xa_air_mk_inst(dsts, "l.eq", rhs, None, src, attrs)
 }
 
-/// Checks whether a val operand carries the "fix" fact, fast-pathing direct valtbl entries without map allocation.
+/// Recognizes values that have a fixnum fact or are made by l.fix.word, which masks off the tag bits.
 pub fn xa_air_opt_l_val_has_fix_p(opnd: Val, valtbl: Val, blocks: Val) -> Val {
     if (!(al_eq(xa_air_v_op_tag(opnd), sym("var")))) {
         None
@@ -297,10 +297,14 @@ pub fn xa_air_opt_l_val_has_fix_p(opnd: Val, valtbl: Val, blocks: Val) -> Val {
         } else {
             let op0 = nth(5, ent);
             let op = (if stringp(op0) { op0 } else { op0.to_string() });
-            if ((op == "h.refine") || (op == "h.check")) {
-                xa_air_v_chain_has_fact_loop(vn, "fix", valtbl, blocks, HashMap::new(), 0)
+            if (op == "l.fix.word") {
+                true
             } else {
-                None
+                if ((op == "h.refine") || (op == "h.check")) {
+                    xa_air_v_chain_has_fact_loop(vn, "fix", valtbl, blocks, HashMap::new(), 0)
+                } else {
+                    None
+                }
             }
         }
     }
@@ -1295,7 +1299,7 @@ fn xa_air_opt_l_sr_val_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks
             let next = vec![nth(4, cr), alloc_m, fstore1];
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), next, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, true), true)
         } else {
-            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, map_put(tag0_m, d0, true), ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, vec![sym("val-bits"), a0]), subst, ext1, tmp_id, acc_keep, nchg_keep)
         }
     } else if ((!d.is_none()) && al_eq(head(d), sym("const-fix"))) {
         let w = (nth(1, d) * 8);
@@ -1497,23 +1501,20 @@ fn xa_air_opt_l_sr_binop_facts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
             None
         },
         || xa_air_opt_l_op_tag0_p(a0, tag0_m)
-    ) } else { (if (opstr == "l.mul") { al_or(xa_air_opt_l_op_tag0_p(a0, tag0_m), || xa_air_opt_l_op_tag0_p(a1, tag0_m)) } else { (if (opstr == "l.and") { if ((!ca.is_none()) && (al_mod(tail(ca), 8) == 0)) {
-        true
-    } else {
-        if ((!cb.is_none()) && (al_mod(tail(cb), 8) == 0)) {
-            true
-        } else {
-            if al_truthy(&(xa_air_opt_l_op_tag0_p(a0, tag0_m))) {
-                xa_air_opt_l_op_tag0_p(a1, tag0_m)
-            } else {
-                None
-            }
-        }
-    } } else { (if ((opstr == "l.add") || (opstr == "l.sub") || (opstr == "l.or") || (opstr == "l.xor")) { if al_truthy(&(xa_air_opt_l_op_tag0_p(a0, tag0_m))) {
+    ) } else { (if ((opstr == "l.mul") || (opstr == "l.and")) { al_or(
+        xa_air_opt_l_op_tag0_p(a0, tag0_m),
+        || al_or(
+            xa_air_opt_l_op_tag0_p(a1, tag0_m),
+            || (
+                ((!ca.is_none()) && (al_mod(tail(ca), 8) == 0)) ||
+                ((!cb.is_none()) && (al_mod(tail(cb), 8) == 0))
+            )
+        )
+    ) } else { (if ((opstr == "l.add") || (opstr == "l.sub") || (opstr == "l.or") || (opstr == "l.xor")) { if al_truthy(&(xa_air_opt_l_op_tag0_p(a0, tag0_m))) {
         xa_air_opt_l_op_tag0_p(a1, tag0_m)
     } else {
         None
-    } } else { None }) }) }) });
+    } } else { None }) }) });
     let ntag0 = (if al_truthy(&(is_t0)) { map_put(tag0_m, d0, true) } else { tag0_m });
     let ndef = (if ((opstr == "l.shl") && (!cb.is_none()) && al_truthy(&(xa_air_l_fixnum_fits(tail(cb))))) { map_put(def_m, d0, vec![sym("shl"), a0, (tail(cb) & 63)]) } else { (if ((opstr == "l.add") &&
         al_eq(xa_air_v_op_tag(a0), sym("var")) &&
