@@ -539,7 +539,19 @@ pub fn xa_air_rt_parse_routine_hdr(form: Val) -> Val {
 
 /// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
-    ((fnm == "rt_sha256_blocks_shani") || (fnm == "rt_crc32c_hw"))
+    (
+        (fnm == "rt_sha256_blocks_shani") ||
+        (
+            (fnm == "rt_crc32c_hw") ||
+            (
+                (fnm == "rt_aead_hw_probe") ||
+                (
+                    (fnm == "rt_aead_aes128_ecb_hw") ||
+                    ((fnm == "rt_aead_aes128_gcm_hw") || (fnm == "rt_aead_chacha20_avx2"))
+                )
+            )
+        )
+    )
 }
 
 /// Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
@@ -555,12 +567,16 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_9 = xa_sb_put("rt_sb_longjmp", None, m_8);
     let m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9);
     let m_11 = xa_sb_put("rt_crc32c_hw", vec!["i64"], m_10);
-    let m_12 = xa_sb_put("rt_b_xa_try", vec!["val"], m_11);
-    let m_13 = xa_sb_put("rt_unwind_return", None, m_12);
-    let m_14 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_13);
-    let m_15 = xa_sb_put("rt_restore_heap_regs", None, m_14);
-    let m_16 = xa_sb_put("xa_init_program", None, m_15);
-    m_16
+    let m_12 = xa_sb_put("rt_aead_hw_probe", vec!["i64"], m_11);
+    let m_13 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["i64"], m_12);
+    let m_14 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["i64"], m_13);
+    let m_15 = xa_sb_put("rt_aead_chacha20_avx2", vec!["i64"], m_14);
+    let m_16 = xa_sb_put("rt_b_xa_try", vec!["val"], m_15);
+    let m_17 = xa_sb_put("rt_unwind_return", None, m_16);
+    let m_18 = xa_sb_put("rt_lib_run_init_on_tc", vec!["i64"], m_17);
+    let m_19 = xa_sb_put("rt_restore_heap_regs", None, m_18);
+    let m_20 = xa_sb_put("xa_init_program", None, m_19);
+    m_20
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1497,7 +1513,11 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
             panic!("{}", concat("xa-air-rt: void/unknown call in expr: ", fnm))
         };
         let ops = xa_air_rt_collect_ops(vals, None);
-        xa_air_rt_emit1("cr_", rty, "call", cons(vec![sym("imm-sym"), fnm], ops), st)
+        if al_truthy(&(xa_air_rt_nogc_ext_p(fnm))) {
+            xa_air_rt_emit1_attrs("cr_", rty, "call.rt", cons(vec![sym("imm-sym"), fnm], ops), vec![vec!["nogc", true], vec!["eff", 3]], st)
+        } else {
+            xa_air_rt_emit1("cr_", rty, "call", cons(vec![sym("imm-sym"), fnm], ops), st)
+        }
     } else if (kind == sym("call-clo-expr")) {
         let ops = xa_air_rt_collect_ops(vals, None);
         xa_air_rt_emit1("cc_", "val", "call.clo", ops, st)

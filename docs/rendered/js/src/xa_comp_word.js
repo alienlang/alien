@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,6 +67,16 @@ function xaWordBuiltinInfo(name) {
     return [2n, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"];
   } else if (al_equal(name, "strbuf-push-f32!")) {
     return [2n, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"];
+  } else if (al_equal(name, "bytes-aes128-ecb-block")) {
+    return [2n, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block"];
+  } else if (al_equal(name, "bytes-aes128-gcm-seal")) {
+    return [4n, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"];
+  } else if (al_equal(name, "bytes-aes128-gcm-open")) {
+    return [4n, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"];
+  } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
+    return [4n, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
+  } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
+    return [4n, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
   } else {
     return null;
   }
@@ -116,9 +126,21 @@ function xaWordXxhP(hn) {
   return xaStrIn(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low");
 }
 
+/** The 4-argument AEAD seal/open builtins `(key nonce aad data)`. */
+function xaWordAead4P(hn) {
+  return xaStrIn(
+    hn,
+    "bytes-aes128-gcm-seal",
+    "bytes-aes128-gcm-open",
+    "bytes-chacha20-poly1305-seal",
+    "bytes-chacha20-poly1305-open"
+  );
+}
+
 /**
  * Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
- * f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+ * f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+ * XXH64 low word, an int for XXH64.
  */
 function xaWordRetType(hn, argc) {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -127,6 +149,8 @@ function xaWordRetType(hn, argc) {
     return "f64-vec";
   } else if ((al_equal(argc, 2n) && al_equal(hn, "vec-make"))) {
     return "vec";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "bytes-aes128-ecb-block"))) {
+    return "str";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordXxhP(hn)))) {
@@ -135,6 +159,9 @@ function xaWordRetType(hn, argc) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 4n) &&
+    al_truthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+    return "str";
   } else {
     return 0n;
   }
@@ -142,8 +169,8 @@ function xaWordRetType(hn, argc) {
 
 /**
  * Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
- * offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
- * two fixnum bounds and an exact integer seed.
+ * offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+ * and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
  */
 function xaWordArgType(hn, argc, idx) {
   if ((al_equal(argc, 2n) && al_truthy(xaWordF64loadP(hn)))) {
@@ -158,6 +185,8 @@ function xaWordArgType(hn, argc, idx) {
     } else {
       return 0n;
     }
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "bytes-aes128-ecb-block"))) {
+    return "str";
   } else if ((al_equal(argc, 1n) && al_truthy(xaWordCaseP(hn)))) {
     return "str";
   } else if ((al_equal(argc, 4n) && al_truthy(xaWordXxhP(hn)))) {
@@ -168,6 +197,8 @@ function xaWordArgType(hn, argc, idx) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 4n) && al_truthy(xaWordAead4P(hn)))) {
+    return "str";
   } else {
     return 0n;
   }
@@ -189,7 +220,14 @@ function xaWordRtKind(rtn) {
     return "f64-vec";
   } else if (al_equal(rtn, "rt_b_vec_make")) {
     return "vec";
-  } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
+  } else if (al_truthy(xaStrIn(
+    rtn,
+    "rt_b_bytes_ascii_upcase",
+    "rt_b_bytes_ascii_downcase",
+    "rt_b_bytes_aes128_ecb_block",
+    "rt_b_bytes_aes128_gcm_seal",
+    "rt_b_bytes_chacha20_poly1305_seal"
+  ))) {
     return "string";
   } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
     return "fix";
@@ -232,16 +270,26 @@ function xaWordRtFixresP(rtn) {
 }
 
 /**
- * Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
- * in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+ * Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+ * in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
  */
 function xaWordRtNogcP(rtn) {
-  return al_or(xaWordRtFixP(rtn), () => al_equal(rtn, "rt_w1d_strbuf_writable"));
+  return al_or(
+    xaWordRtFixP(rtn),
+    () => xaStrIn(
+      rtn,
+      "rt_w1d_strbuf_writable",
+      "rt_aead_hw_probe",
+      "rt_aead_aes128_ecb_hw",
+      "rt_aead_aes128_gcm_hw",
+      "rt_aead_chacha20_avx2"
+    )
+  );
 }
 
 /**
- * Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
- * all of fixed arity two (backend ABI descriptors).
+ * Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+ * AES-ECB, all of fixed arity two (backend ABI descriptors).
  */
 function xaWordRtArity2P(rtn) {
   return al_or(
@@ -254,7 +302,7 @@ function xaWordRtArity2P(rtn) {
             ? true
             : al_or(
               xaWordRtF64P(rtn),
-              () => (al_equal(rtn, "rt_b_f64_vec_make") || al_equal(rtn, "rt_b_vec_make"))
+              () => xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
             )
         )
     )
@@ -262,9 +310,9 @@ function xaWordRtArity2P(rtn) {
 }
 
 /**
- * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
- * FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
- * x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+ * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
+ * FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
+ * and the AEAD hardware leaf entrypoints.
  */
 function xaWordRtArity1P(rtn) {
   return xaStrIn(
@@ -273,16 +321,26 @@ function xaWordRtArity1P(rtn) {
     "rt_b_bytes_ascii_downcase",
     "rt_w1d_strbuf_writable",
     "rt_w1d_vec_writable",
-    "rt_w1d_in_nursery"
+    "rt_w1d_in_nursery",
+    "rt_aead_hw_probe",
+    "rt_aead_aes128_ecb_hw",
+    "rt_aead_aes128_gcm_hw",
+    "rt_aead_chacha20_avx2"
   );
 }
 
-/**
- * Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
- * keeps only the first four argument registers.
- */
+/** Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open. */
 function xaWordRtArity4P(rtn) {
-  return xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low");
+  return xaStrIn(
+    rtn,
+    "rt_b_bytes_xxh32",
+    "rt_b_bytes_xxh64",
+    "rt_b_bytes_xxh64_low",
+    "rt_b_bytes_aes128_gcm_seal",
+    "rt_b_bytes_aes128_gcm_open",
+    "rt_b_bytes_chacha20_poly1305_seal",
+    "rt_b_bytes_chacha20_poly1305_open"
+  );
 }
 
 /** True when both backend kits give runtime label `rtn` the fixed arity `n`. */

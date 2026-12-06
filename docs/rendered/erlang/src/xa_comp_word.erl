@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 48 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/6, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/6, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -47,7 +47,22 @@ xa_word_builtin_info(Name) ->
                                                                                     true -> [2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"];
                                                                                     false -> case (Name =:= "strbuf-push-f32!") of
                                                                                         true -> [2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"];
-                                                                                        false -> nil
+                                                                                        false -> case (Name =:= "bytes-aes128-ecb-block") of
+                                                                                            true -> [2, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block"];
+                                                                                            false -> case (Name =:= "bytes-aes128-gcm-seal") of
+                                                                                                true -> [4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"];
+                                                                                                false -> case (Name =:= "bytes-aes128-gcm-open") of
+                                                                                                    true -> [4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"];
+                                                                                                    false -> case (Name =:= "bytes-chacha20-poly1305-seal") of
+                                                                                                        true -> [4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"];
+                                                                                                        false -> case (Name =:= "bytes-chacha20-poly1305-open") of
+                                                                                                            true -> [4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"];
+                                                                                                            false -> nil
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -104,8 +119,19 @@ xa_word_case_p(Hn) ->
 xa_word_xxh_p(Hn) ->
     xa_str_in(Hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low").
 
+%% The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
+xa_word_aead4_p(Hn) ->
+    xa_str_in(
+        Hn,
+        "bytes-aes128-gcm-seal",
+        "bytes-aes128-gcm-open",
+        "bytes-chacha20-poly1305-seal",
+        "bytes-chacha20-poly1305-open"
+    ).
+
 %% Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-%% f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+%% f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+%% XXH64 low word, an int for XXH64.
 xa_word_ret_type(Hn, Argc) ->
     case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
         true -> "f64";
@@ -113,14 +139,21 @@ xa_word_ret_type(Hn, Argc) ->
             true -> "f64-vec";
             false -> case ((Argc =:= 2) andalso (Hn =:= "vec-make")) of
                 true -> "vec";
-                false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                false -> case ((Argc =:= 2) andalso (Hn =:= "bytes-aes128-ecb-block")) of
                     true -> "str";
-                    false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
-                        true -> case (Hn =:= "bytes-xxh64") of
-                            true -> "int";
-                            false -> 1
-                        end;
-                        false -> 0
+                    false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                        true -> "str";
+                        false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
+                            true -> case (Hn =:= "bytes-xxh64") of
+                                true -> "int";
+                                false -> 1
+                            end;
+                            false -> case ((Argc =:= 4) andalso
+                                al_truthy(xa_str_in(Hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal"))) of
+                                true -> "str";
+                                false -> 0
+                            end
+                        end
                     end
                 end
             end
@@ -128,8 +161,8 @@ xa_word_ret_type(Hn, Argc) ->
     end.
 
 %% Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-%% offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
-%% two fixnum bounds and an exact integer seed.
+%% offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+%% and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
 xa_word_arg_type(Hn, Argc, Idx) ->
     case ((Argc =:= 2) andalso al_truthy(xa_word_f64load_p(Hn))) of
         true -> case (Idx =:= 0) of
@@ -141,17 +174,23 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                 true -> 1;
                 false -> 0
             end;
-            false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+            false -> case ((Argc =:= 2) andalso (Hn =:= "bytes-aes128-ecb-block")) of
                 true -> "str";
-                false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
-                    true -> case (Idx =:= 0) of
-                        true -> "str";
-                        false -> case (Idx =:= 3) of
-                            true -> "int";
-                            false -> 1
+                false -> case ((Argc =:= 1) andalso al_truthy(xa_word_case_p(Hn))) of
+                    true -> "str";
+                    false -> case ((Argc =:= 4) andalso al_truthy(xa_word_xxh_p(Hn))) of
+                        true -> case (Idx =:= 0) of
+                            true -> "str";
+                            false -> case (Idx =:= 3) of
+                                true -> "int";
+                                false -> 1
+                            end
+                        end;
+                        false -> case ((Argc =:= 4) andalso al_truthy(xa_word_aead4_p(Hn))) of
+                            true -> "str";
+                            false -> 0
                         end
-                    end;
-                    false -> 0
+                    end
                 end
             end
         end
@@ -170,7 +209,14 @@ xa_word_rt_kind(Rtn) ->
             true -> "f64-vec";
             false -> case (Rtn =:= "rt_b_vec_make") of
                 true -> "vec";
-                false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase")) of
+                false -> case al_truthy(xa_str_in(
+                    Rtn,
+                    "rt_b_bytes_ascii_upcase",
+                    "rt_b_bytes_ascii_downcase",
+                    "rt_b_bytes_aes128_ecb_block",
+                    "rt_b_bytes_aes128_gcm_seal",
+                    "rt_b_bytes_chacha20_poly1305_seal"
+                )) of
                     true -> "string";
                     false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) of
                         true -> "fix";
@@ -210,17 +256,24 @@ xa_word_rt_fixres_p(Rtn) ->
             (xa_word_rt_kind(Rtn) =:= "fix")
     end.
 
-%% Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
-%% in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+%% Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+%% in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 xa_word_rt_nogc_p(Rtn) ->
     case xa_word_rt_fix_p(Rtn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (Rtn =:= "rt_w1d_strbuf_writable")
+            xa_str_in(
+                Rtn,
+                "rt_w1d_strbuf_writable",
+                "rt_aead_hw_probe",
+                "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes128_gcm_hw",
+                "rt_aead_chacha20_avx2"
+            )
     end.
 
-%% Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-%% all of fixed arity two (backend ABI descriptors).
+%% Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+%% AES-ECB, all of fixed arity two (backend ABI descriptors).
 xa_word_rt_arity2_p(Rtn) ->
     case xa_word_rt_fix_p(Rtn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -234,15 +287,15 @@ xa_word_rt_arity2_p(Rtn) ->
                             case xa_word_rt_f64_p(Rtn) of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    ((Rtn =:= "rt_b_f64_vec_make") orelse (Rtn =:= "rt_b_vec_make"))
+                                    xa_str_in(Rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
                             end
                     end
             end
     end.
 
-%% Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
-%% FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
-%% x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+%% Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
+%% FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
+%% and the AEAD hardware leaf entrypoints.
 xa_word_rt_arity1_p(Rtn) ->
     xa_str_in(
         Rtn,
@@ -250,13 +303,25 @@ xa_word_rt_arity1_p(Rtn) ->
         "rt_b_bytes_ascii_downcase",
         "rt_w1d_strbuf_writable",
         "rt_w1d_vec_writable",
-        "rt_w1d_in_nursery"
+        "rt_w1d_in_nursery",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2"
     ).
 
-%% Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
-%% keeps only the first four argument registers.
+%% Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 xa_word_rt_arity4_p(Rtn) ->
-    xa_str_in(Rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low").
+    xa_str_in(
+        Rtn,
+        "rt_b_bytes_xxh32",
+        "rt_b_bytes_xxh64",
+        "rt_b_bytes_xxh64_low",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_chacha20_poly1305_open"
+    ).
 
 %% True when both backend kits give runtime label `rtn` the fixed arity `n`.
 xa_word_abi_arity_ok_p(Rtn, N) ->

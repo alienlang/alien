@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -60,6 +60,16 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![2, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64"]
     } else if (name == "strbuf-push-f32!") {
         vec![2, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32"]
+    } else if (name == "bytes-aes128-ecb-block") {
+        vec![2, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block"]
+    } else if (name == "bytes-aes128-gcm-seal") {
+        vec![4, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal"]
+    } else if (name == "bytes-aes128-gcm-open") {
+        vec![4, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open"]
+    } else if (name == "bytes-chacha20-poly1305-seal") {
+        vec![4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"]
+    } else if (name == "bytes-chacha20-poly1305-open") {
+        vec![4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"]
     } else {
         None
     }
@@ -105,8 +115,20 @@ pub fn xa_word_xxh_p(hn: Val) -> Val {
     xa_str_in(hn, "bytes-xxh32", "bytes-xxh64", "bytes-xxh64-low")
 }
 
+/// The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
+pub fn xa_word_aead4_p(hn: Val) -> Val {
+    xa_str_in(
+        hn,
+        "bytes-aes128-gcm-seal",
+        "bytes-aes128-gcm-open",
+        "bytes-chacha20-poly1305-seal",
+        "bytes-chacha20-poly1305-open"
+    )
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-/// f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+/// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+/// XXH64 low word, an int for XXH64.
 pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     if ((argc == 2) && al_truthy(&(xa_word_f64load_p(hn)))) {
         "f64"
@@ -114,6 +136,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "f64-vec"
     } else if ((argc == 2) && (hn == "vec-make")) {
         "vec"
+    } else if ((argc == 2) && (hn == "bytes-aes128-ecb-block")) {
+        "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_case_p(hn)))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_word_xxh_p(hn)))) {
@@ -122,14 +146,17 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 4) &&
+        al_truthy(&(xa_str_in(hn, "bytes-aes128-gcm-seal", "bytes-chacha20-poly1305-seal")))) {
+        "str"
     } else {
         0
     }
 }
 
 /// Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-/// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
-/// two fixnum bounds and an exact integer seed.
+/// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+/// and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
 pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     if ((argc == 2) && al_truthy(&(xa_word_f64load_p(hn)))) {
         if (idx == 0) {
@@ -143,6 +170,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             0
         }
+    } else if ((argc == 2) && (hn == "bytes-aes128-ecb-block")) {
+        "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_case_p(hn)))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_word_xxh_p(hn)))) {
@@ -153,6 +182,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 4) && al_truthy(&(xa_word_aead4_p(hn)))) {
+        "str"
     } else {
         0
     }
@@ -172,7 +203,14 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "f64-vec"
     } else if (rtn == "rt_b_vec_make") {
         "vec"
-    } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
+    } else if al_truthy(&(xa_str_in(
+        rtn,
+        "rt_b_bytes_ascii_upcase",
+        "rt_b_bytes_ascii_downcase",
+        "rt_b_bytes_aes128_ecb_block",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_chacha20_poly1305_seal"
+    ))) {
         "string"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
         "fix"
@@ -210,14 +248,24 @@ pub fn xa_word_rt_fixres_p(rtn: Val) -> Val {
     al_or(xa_word_rt_fix_p(rtn), || (xa_word_rt_kind(rtn) == "fix"))
 }
 
-/// Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
-/// in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+/// Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+/// in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
-    al_or(xa_word_rt_fix_p(rtn), || (rtn == "rt_w1d_strbuf_writable"))
+    al_or(
+        xa_word_rt_fix_p(rtn),
+        || xa_str_in(
+            rtn,
+            "rt_w1d_strbuf_writable",
+            "rt_aead_hw_probe",
+            "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes128_gcm_hw",
+            "rt_aead_chacha20_avx2"
+        )
+    )
 }
 
-/// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-/// all of fixed arity two (backend ABI descriptors).
+/// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+/// AES-ECB, all of fixed arity two (backend ABI descriptors).
 pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
     al_or(
         xa_word_rt_fix_p(rtn),
@@ -227,15 +275,18 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
             if (xa_word_pushf_rt_width(rtn) > 0) {
                 true
             } else {
-                al_or(xa_word_rt_f64_p(rtn), || ((rtn == "rt_b_f64_vec_make") || (rtn == "rt_b_vec_make")))
+                al_or(
+                    xa_word_rt_f64_p(rtn),
+                    || xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+                )
             }
         }
     )
 }
 
-/// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
-/// FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
-/// x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+/// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
+/// FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
+/// and the AEAD hardware leaf entrypoints.
 pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -243,14 +294,26 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
         "rt_b_bytes_ascii_downcase",
         "rt_w1d_strbuf_writable",
         "rt_w1d_vec_writable",
-        "rt_w1d_in_nursery"
+        "rt_w1d_in_nursery",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2"
     )
 }
 
-/// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
-/// keeps only the first four argument registers.
+/// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
-    xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64", "rt_b_bytes_xxh64_low")
+    xa_str_in(
+        rtn,
+        "rt_b_bytes_xxh32",
+        "rt_b_bytes_xxh64",
+        "rt_b_bytes_xxh64_low",
+        "rt_b_bytes_aes128_gcm_seal",
+        "rt_b_bytes_aes128_gcm_open",
+        "rt_b_bytes_chacha20_poly1305_seal",
+        "rt_b_bytes_chacha20_poly1305_open"
+    )
 }
 
 /// True when both backend kits give runtime label `rtn` the fixed arity `n`.
