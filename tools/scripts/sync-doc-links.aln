@@ -10,6 +10,7 @@
 (import exp.fs_safe :as fs)
 (import exp.path :as path)
 (import exp.cli :as cli)
+(import sync_doc_hygiene :as hyg)
 
 ;; ===========================================================================
 ;; Type Aliases
@@ -1841,58 +1842,9 @@
        (cons 'err (cat "refusing documentation path traversing symlink: " doc-rel)))
       (t (cons 'ok raw-path)))))
 
-;; Filters a sys-readdir listing of docs/ to sorted regular *.md paths, failing closed on any symlink.
-(def- collect-docs-md-loop ((root str) (ents StrList) (docs-dir str) (acc StrList)) -> (vec any) (!fs-ro !try)
-  (if (null ents)
-    (vec 'ok (s/sort-strings acc))
-    (let ((e (car ents)))
-      (if (and (s/ends-with e ".md") (not (s/starts-with e ".")))
-        (let* ((rel (cat "docs/" e))
-               (raw-p (sh/path-join docs-dir e)))
-          (cond
-            ((fs/symlink-p raw-p)
-             (vec 'err (cat "refusing symlinked documentation file: " rel)))
-            ((sh/file-p raw-p)
-             (let ((vr (verify-direct-doc root rel)))
-               (if (eq (car vr) 'ok)
-                 (collect-docs-md-loop root (cdr ents) docs-dir (cons rel acc))
-                 (vec 'err (cdr vr)))))
-            (t (collect-docs-md-loop root (cdr ents) docs-dir acc))))
-        (collect-docs-md-loop root (cdr ents) docs-dir acc)))))
-
-;; Appends an optional top-level doc file if present on disk, failing closed if it is a symlink.
-(def- maybe-add-doc ((root str) (rel str) (docs StrList)) -> (vec any) (!fs-ro !try)
-  (let ((raw-p (path/normalize-lexical (sh/path-join root rel))))
-    (cond
-      ((fs/symlink-p raw-p) (vec 'err (cat "refusing symlinked documentation file: " rel)))
-      ((sh/file-p raw-p)
-       (let ((vr (verify-direct-doc root rel)))
-         (if (eq (car vr) 'ok) (vec 'ok (cons rel docs)) (vec 'err (cdr vr)))))
-      (t (vec 'ok docs)))))
-
-;; Discovers all target documentation files under root in deterministic order, refusing symlinks.
+;; Discovers all non-rendered Markdown documentation files under root in deterministic order, refusing symlinks.
 (def- discover-doc-files ((root str)) -> (vec any) (!fs-ro !try)
-  (let* ((docs-dir (path/normalize-lexical (sh/path-join root "docs")))
-         (docs-cr (fs/resolve-canonical root "docs")))
-    (cond
-      ((fs/symlink-p docs-dir) (vec 'err "refusing symlinked docs/ directory"))
-      ((and (sh/dir-p docs-dir) (or (null (car docs-cr)) (not (equal (cdr docs-cr) docs-dir))))
-       (vec 'err "refusing docs/ directory traversing symlink"))
-      (t
-       (let* ((doc-ents (if (sh/dir-p docs-dir) (sys-readdir docs-dir) nil))
-              (dr (if (null doc-ents) (vec 'ok nil) (collect-docs-md-loop root doc-ents docs-dir nil))))
-         (if (not (eq (at dr 0) 'ok))
-           dr
-           (let* ((sr-dir (path/normalize-lexical (sh/path-join root "docs/rendered")))
-                  (r3 (if (fs/symlink-p sr-dir)
-                        dr
-                        (maybe-add-doc root "docs/rendered/README.md" (at dr 1)))))
-             (if (not (eq (at r3 0) 'ok))
-               r3
-               (let ((r2 (maybe-add-doc root "AGENTS.md" (at r3 1))))
-                 (if (not (eq (at r2 0) 'ok))
-                   r2
-                   (maybe-add-doc root "README.md" (at r2 1))))))))))))
+  (hyg/sdh-discover-doc-files root))
 
 ;; Reads a verified regular file via exact-sized mmap-file with fallback to sh/read-file-or, returning nil on failure.
 (def- read-regular-fast ((abs-path str)) -> (? str) (!fs-ro !try)
@@ -2313,6 +2265,62 @@
            (verify-all-scanned-docs root (cdr sdocs) aliases move-map (at res 0) (at res 1) (at res 2)
              upd2 (at res 5) (at res 6) (at res 7) (at res 8))))))))
 
+;; Resolves all non-external link targets on one line of docs/README.md into the indexed-target set.
+(def- collect-line-targets-loop ((links LinkList) (acc (map str bool))) -> (map str bool)
+  (if (null links)
+    acc
+    (let ((tgt (at (car links) 1)))
+      (if (external-url-p tgt)
+        (collect-line-targets-loop (cdr links) acc)
+        (let* ((fp-raw (car (split-target tgt)))
+               (fp-clean (percent-decode (unescape-md-path (car (split-query fp-raw)))))
+               (rel-r (resolve-doc-rel "docs/README.md" fp-clean))
+               (acc2 (if (eq (car rel-r) 'ok) (put acc (cdr rel-r) t) acc)))
+          (collect-line-targets-loop (cdr links) acc2))))))
+
+;; Extracts the set of repo-relative paths linked from pre-scanned lines of docs/README.md.
+(def- collect-docs-readme-targets-loop ((slines (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null slines)
+    acc
+    (let ((links (at (car slines) 2)))
+      (collect-docs-readme-targets-loop (cdr slines)
+        (if (null links) acc (collect-line-targets-loop links acc))))))
+
+;; Finds docs/README.md in sdocs and returns (found-p . resolved-target-set).
+(def- find-docs-readme-targets ((sdocs (list any))) -> (pair bool (map str bool))
+  (if (null sdocs)
+    (cons nil (map))
+    (let ((sd (car sdocs)))
+      (if (and (eq (at sd 0) 'ok) (equal (at sd 1) "docs/README.md"))
+        (cons t (collect-docs-readme-targets-loop (at sd 5) (map)))
+        (find-docs-readme-targets (cdr sdocs))))))
+
+;; Extracts raw line strings from one pre-scanned document's sline vector list.
+(def- extract-scanned-lines ((slines (list any)) (acc StrList)) -> StrList
+  (if (null slines)
+    (reverse acc)
+    (extract-scanned-lines (cdr slines) (cons (at (car slines) 0) acc))))
+
+;; Runs prose em-dash, OSS IP, and pre-migration path guards over all successfully read docs.
+(def- collect-md-hygiene-loop ((sdocs (list any)) (errs-rev StrList)) -> StrList
+  (if (null sdocs)
+    (reverse errs-rev)
+    (let ((sd (car sdocs)))
+      (if (not (eq (at sd 0) 'ok))
+        (collect-md-hygiene-loop (cdr sdocs) errs-rev)
+        (let* ((doc-rel (at sd 1))
+               (lines (extract-scanned-lines (at sd 5) nil))
+               (derrs (hyg/sdh-check-md-hygiene doc-rel lines)))
+          (collect-md-hygiene-loop (cdr sdocs) (append (reverse derrs) errs-rev)))))))
+
+;; Aggregates orphan-doc, Markdown hygiene, and benchmark-JSON OSS IP diagnostics across root.
+(def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any))) -> StrList (!fs-ro !try)
+  (let* ((idx-r (find-docs-readme-targets sdocs))
+         (orphan-errs (hyg/sdh-check-orphan-docs docs (cdr idx-r) (car idx-r)))
+         (md-errs (collect-md-hygiene-loop sdocs nil))
+         (json-errs (hyg/sdh-check-bench-jsons root)))
+    (append orphan-errs (append md-errs json-errs))))
+
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap)) -> (vec any) (!fs-ro !try)
   (let* ((pre (prescan-all-docs root docs (map) (map) (map) (map) nil))
@@ -2321,8 +2329,10 @@
          (doc-raws (at pre 2))
          (need-md (at pre 3))
          (need-src (at pre 4))
-         (caches (build-parallel-caches need-md need-src doc-raws)))
-    (verify-all-scanned-docs root sdocs aliases move-map (car caches) (cdr caches) path-cache nil nil nil nil 0)))
+         (caches (build-parallel-caches need-md need-src doc-raws))
+         (vres (verify-all-scanned-docs root sdocs aliases move-map (car caches) (cdr caches) path-cache nil nil nil nil 0))
+         (hyg-errs (collect-hygiene-errors root docs sdocs)))
+    (vec (at vres 0) (append (at vres 1) hyg-errs) (at vres 2) (at vres 3) (at vres 4))))
 
 ;; Prints every diagnostic line in xs to stderr.
 (def- print-err-lines ((xs StrList)) !io

@@ -1,9 +1,33 @@
-// [Alien pure view (js) | 8 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 9 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`. */
@@ -647,8 +671,118 @@ function xavPolNegCallCases() {
         [47n, "xfn_other_unit"]
       ]),
       "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit"
+    ],
+    [
+      "v1-neg-ubnd-post-call",
+      null,
+      xavPolJtblDump("xfn_v1n25", 0n, [
+        [0n, "xfn_v1n25"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 0n, 0n],
+        [4n, 7n, 7n],
+        [9n, "rt_b_car"],
+        [15n, 11n, "xjtbl_v1n25"],
+        [44n, 11n, 11n, 0n],
+        [60n, 11n],
+        [0n, "xjta_v1n25"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, "xjtd_v1n25"],
+        [4n, 0n, 15n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ], [["xjtbl_v1n25", "xjta_v1n25", "xjtd_v1n25"]]),
+      "not proven in [0, 2)"
+    ],
+    [
+      "v1-neg-escape-xchg-rbp",
+      null,
+      xavPolDump("xfn_v1n26", 0n, [
+        [0n, "xfn_v1n26"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [73n, 7n, 0n, 5n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "frame-derived address escapes through a memory store"
     ]
   ];
+}
+
+/**
+ * Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
+ * and standalone `xav-amir-step-inst` call ubnd clearing.
+ */
+// local
+/** @param {readonly unknown[]} rtA */
+function xavRunRslotsUbndUnitTests(rtA) {
+  const a18 = xavRsPut(0n, -160n, sym("alloc"));
+  const a19 = xavRsPut(0n, -168n, sym("alloc"));
+  const f19 = xavRsPut(0n, -168n, sym("fx"));
+  const a37 = xavRsPut(0n, -312n, sym("alloc"));
+  const a38 = xavRsPut(0n, -320n, sym("alloc"));
+  const a39 = xavRsPut(0n, -328n, sym("alloc"));
+  const f39 = xavRsPut(0n, -328n, sym("fx"));
+  const c0 = xavRsPut(0n, -16n, sym("custom"));
+  const c39 = xavRsPut(0n, -328n, sym("custom"));
+  const stPre = xavAmirMkSt(
+    -16n,
+    0n,
+    3n,
+    4096n,
+    0n,
+    1515543125n,
+    0n,
+    null,
+    0n,
+    0n,
+    new Map(),
+    mapPut(new Map(), 0n, 2n),
+    1n
+  );
+  const [okc, stPost, _errc] = xavAmirStepInst(
+  [9n, "rt_b_car"],
+  null,
+  1515543125n,
+  0n,
+  0n,
+  stPre,
+  "u_call",
+  0n,
+  0n,
+  null,
+  new Map(),
+  rtA,
+  new Map()
+);
+  if ((!(al_eq(xavRsGet(xavRslotsMerge(a18, 0n), -160n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a19, 0n), -168n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a19, f19), -168n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a19, a19), -168n), sym("alloc")) &&
+    al_eq(xavRsGet(xavRslotsMerge(a37, 0n), -312n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a38, 0n), -320n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a39, 0n), -328n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a39, f39), -328n), true) &&
+    al_eq(xavRsGet(xavRslotsMerge(a39, a39), -328n), sym("alloc"))))) {
+    return [null, "rslots unit failed: slot 18/19/39 'alloc merge mismatch"];
+  } else if ((!(al_eq(xavRsGet(c0, -16n), sym("custom")) &&
+    al_truthy(xavAmirRslotsHasGcP(c0, true, true, 1n)) &&
+    (xavRsGet(xavRslotsMerge(f39, c39), -328n) === null) &&
+    (xavRsGet(xavRslotsDropFx(f19), -168n) === null)))) {
+    return [null, "rslots unit failed: unknown tag overflow or drop-fx mismatch"];
+  } else if ((!(al_truthy(okc) && (al_at(stPost, 12n) === 0n) && (al_len(al_at(stPost, 11n)) === 0n)))) {
+    return [null, "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call"];
+  } else {
+    return [true, null];
+  }
 }
 
 /** Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables. */
@@ -702,20 +836,25 @@ function xavRunPolNegLoop(cases, rtA, rtB, cnt) {
   }
 }
 
-/** Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives). */
+/** Execute the complete Phase V1 MIR soundness policy self-test suite (positives + negatives + rslots/ubnd units). */
 /** @param {readonly unknown[]} rtA */
 function xavRunV1PolicyTests(rtA) {
   const rtB = xavMakeRtTablesOpts(true);
   const negs = append(xavPolNegJtblCases(), xavPolNegCallCases());
-  const [okp, np, errp] = xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0n);
-  if ((okp === null)) {
-    return [null, 0n, 0n, errp];
+  const [oku, erru] = xavRunRslotsUbndUnitTests(rtA);
+  if ((oku === null)) {
+    return [null, 0n, 0n, erru];
   } else {
-    const [okn, nn, errn] = xavRunPolNegLoop(negs, rtA, rtB, 0n);
-    if ((okn === null)) {
-      return [null, np, nn, errn];
+    const [okp, np, errp] = xavRunPolPosLoop(xavPolPosCases(), rtA, rtB, 0n);
+    if ((okp === null)) {
+      return [null, 0n, 0n, errp];
     } else {
-      return [true, np, nn, null];
+      const [okn, nn, errn] = xavRunPolNegLoop(negs, rtA, rtB, 0n);
+      if ((okn === null)) {
+        return [null, np, nn, errn];
+      } else {
+        return [true, np, nn, null];
+      }
     }
   }
 }

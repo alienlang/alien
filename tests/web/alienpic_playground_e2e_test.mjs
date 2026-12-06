@@ -122,7 +122,8 @@ const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 // 1. Verify static bundle files & Profile B CSP hygiene (zero inline JS/CSS, zero innerHTML).
 const requiredFiles = [
   "index.html", "playground.css", "playground_engine.mjs", "playground_editor.mjs", "playground_app.mjs",
-  "alien_mobile_vm_dev.wasm", "alien_mobile_compiler.wasm", "alienpic_backend.wasm",
+  "playground_os_host.mjs", "playground_os_ui.mjs",
+  "alien_mobile_vm_dev.wasm", "alien_mobile_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
   "alienpic_live.ambc", "alienpic_live.aln", "backend_default.aln",
   "am_web_host.mjs", "am_web_dev_client.mjs", "assets/photo_0.jpg", "assets/photo_23.jpg",
 ];
@@ -802,6 +803,7 @@ const bdl = await sharedStore.get("db_bundle");
 await sharedStore.set("db_bundle", { ...bdl, tx_id: (bdl.tx_id | 0) + 1 });
 const execStale = await engine.executeConfirmedLike(tok3.nonce, { postId: 24, llmGenId: 8 });
 assert.equal(execStale.ok, false, "executeConfirmedLike must reject when sibling tab advanced durable tx_id");
+await sharedStore.set("db_bundle", bdl); // Restore un-tampered bundle for subsequent groups
 console.log(`[PASS] 12. Mini-GPT Agentic LLM (Gate A=${gateA.max_abs_diff.toExponential(2)}, OOD=${pHit}/20 paraphrases + ${aHit}/10 abstentions, Confirm token security)`);
 
 // 13. Alien Brand Assets, Dual Theme Tokens, SVG Chart DOM Hygiene, Worker CSP & Framed Read-Only Lockout.
@@ -813,6 +815,7 @@ const requiredBrandSvgs = [
   "alien-warehouse-icon.svg", "alien-warehouse-icon-dark.svg",
   "alien-ml-icon.svg", "alien-ml-icon-dark.svg",
   "alien-mobile-icon.svg", "alien-mobile-icon-dark.svg",
+  "alien-os-icon.svg", "alien-os-icon-dark.svg",
 ];
 for (const svg of requiredBrandSvgs) {
   assert(fs.existsSync(path.join(DIST, "assets/brand", svg)), `missing Alien brand SVG: ${svg}`);
@@ -820,7 +823,7 @@ for (const svg of requiredBrandSvgs) {
 for (const jsFile of [
   "playground_packs.mjs", "playground_wh_worker.mjs", "playground_ml_worker.mjs",
   "playground_llm_worker.mjs", "playground_wh_client.mjs", "playground_engine.mjs",
-  "playground_editor.mjs", "playground_app.mjs",
+  "playground_editor.mjs", "playground_app.mjs", "playground_os_host.mjs", "playground_os_ui.mjs",
 ]) {
   const src = fs.readFileSync(path.join(DIST, jsFile), "utf8");
   assert(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `${jsFile} must never use DOM HTML sink APIs`);
@@ -864,7 +867,316 @@ await assert.rejects(() => framedPacks.loadPack("engagement_events_40k", { optio
 framedEngine.close();
 console.log("[PASS] 13. Alien brand SVGs, dual themes, SVG charts, Worker CSP & framed read-only lockout verified");
 
+// 14. AlienOS Stateful Kernel Governance, CAS VFS, AI One-Shot Security, Framed RO Sticky Reboot & Paginated Snapshots.
+const { createAlienOsHost, OS_R, OS_W, OS_G } = await import(pathToFileURL(path.join(DIST, "playground_os_host.mjs")).href);
+const { createAlienOsUi, formatRightsMask } = await import(pathToFileURL(path.join(DIST, "playground_os_ui.mjs")).href);
+const osWasmBytes = fs.readFileSync(path.join(DIST, "alien_os.wasm"));
+
+// Verify alien_os.wasm exports stateful os_k_* ONLY (never caller-forged os_step_json / os_boot_json!)
+const osModCheck = await WebAssembly.compile(osWasmBytes);
+const osExportNames = new Set(WebAssembly.Module.exports(osModCheck).map((e) => e.name));
+assert(osExportNames.has("os_k_boot"), "alien_os.wasm must export os_k_boot");
+assert(osExportNames.has("os_k_exec"), "alien_os.wasm must export os_k_exec");
+assert(osExportNames.has("os_k_read"), "alien_os.wasm must export os_k_read");
+assert(!osExportNames.has("os_step_json"), "alien_os.wasm must NEVER export caller-forged os_step_json");
+assert(!osExportNames.has("os_boot_json"), "alien_os.wasm must NEVER export legacy os_boot_json");
+
+const osHost = await createAlienOsHost({
+  osWasmBytes,
+  framedReadOnly: false,
+  initialFiles: {
+    "/apps/alienpic/ui.aln": uiSrc,
+    "/apps/alienpic/backend.aln": backendSrc,
+    "/data/packs/manifest.json": JSON.stringify(manifest),
+  },
+});
+const snap0 = osHost.getSnapshot();
+assert.equal(snap0.boot_id, 1);
+assert.equal(Object.keys(snap0.domains).length, 10, "All 10 AlienOS Playground domains must be registered");
+assert.equal(snap0.domains.aliendb.state, "RUNNING");
+assert.equal(snap0.domains.alienai.state, "RUNNING");
+assert.equal(snap0.objects.o_db.epoch, 1);
+assert(snap0.vfs_files.some((f) => f.path === "/apps/alienpic/ui.aln"), "Canonical VFS must contain ui.aln");
+assert.equal(formatRightsMask(OS_R | OS_W | OS_G), "RW---G-- (35)");
+
+// Canonical CAS VFS: path traversal rejected, immutable /etc & /data/packs rejected, CAS conflict enforced!
+assert.equal(osHost.vfsRead("shell", "/etc/../etc/motd").ok, false, "Path traversal must be rejected (ERR_PATH)");
+assert.equal(osHost.vfsWrite("workbench", "/etc/motd", "hack").ok, false, "Immutable /etc must fail ERR_RO");
+assert.equal(osHost.vfsWrite("workbench", "/data/packs/manifest.json", "{}").ok, false, "Immutable /data/packs must fail ERR_RO");
+const uiStat = osHost.vfsStat("workbench", "/apps/alienpic/ui.aln");
+assert.equal(uiStat.ok, true);
+const casConflict = osHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", ";; stale", { expectedRev: uiStat.stat.rev + 99 });
+assert.equal(casConflict.ok, false, "Stale expected_rev must fail ERR_CAS");
+assert(String(casConflict.error).startsWith("ERR_CAS"), `Expected ERR_CAS, got ${casConflict.error}`);
+const casOk = osHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", `${uiSrc}\n;; vfs-cas-ok\n`, { expectedRev: uiStat.stat.rev });
+assert.equal(casOk.ok, true, "Matching (boot_id, expected_rev) CAS write must succeed");
+assert(osHost.vfsRead("shell", "/apps/alienpic/ui.aln").content.includes("vfs-cas-ok"));
+
+// Wire Playground engine to live AlienOS osGate & verify capability revocation isolation!
+const osEngine = await createPlaygroundEngine({
+  compilerWasmBytes: compBytes,
+  backendWasmBytes: backBytes,
+  storage: sharedStore,
+  osGate: {
+    checkDbRead: (l) => osHost.checkDbRead(l),
+    checkDbWrite: (l) => osHost.checkDbWrite(l),
+    authorizeConfirmedLike: (rec) => osHost.authorizeConfirmedLike(rec),
+    authorizeConfirmedDraft: (rec) => osHost.authorizeConfirmedDraft(rec),
+  },
+});
+await osEngine.init(backendSrc);
+
+// Untrusted alienai security proof: direct write fails, one-shot like_post succeeds ONCE + replay fails, draft_caption uses o_ui ONLY!
+const aiSec = osHost.runAiSecurityDemo();
+assert.equal(aiSec.ok, true, `runAiSecurityDemo must pass all 6 proofs:\n${aiSec.output}`);
+
+const likeTok = osEngine.createPendingConfirmToken({
+  action: "like_post",
+  normalizedArgs: { post_id: 24 },
+  llmGenId: 42,
+  aiGen: osHost.getDomainGen("alienai"),
+});
+const likeExec = await osEngine.executeConfirmedLike(likeTok.nonce, {
+  postId: 24,
+  llmGenId: 42,
+  liveAiGen: osHost.getDomainGen("alienai"),
+  liveLlmGenId: 42,
+});
+assert.equal(likeExec.ok, true, "Confirmed like_post must succeed via AlienOS one-shot o_db W cap");
+assert.equal(likeExec.response.status, 200);
+const likeReplay = await osEngine.executeConfirmedLike(likeTok.nonce, {
+  postId: 24,
+  llmGenId: 42,
+  liveAiGen: osHost.getDomainGen("alienai"),
+  liveLlmGenId: 42,
+});
+assert.equal(likeReplay.ok, false, "Replay of confirmed like_post must fail");
+
+const draftTok = osEngine.createPendingConfirmToken({
+  action: "draft_caption",
+  normalizedArgs: { world: "Europa", caption: "AlienOS one-shot composer!" },
+  llmGenId: 43,
+  aiGen: osHost.getDomainGen("alienai"),
+  uiGen: osHost.getDomainGen("alienpic-ui"),
+});
+const draftExec = osEngine.executeConfirmedDraft(draftTok.nonce, {
+  world: "Europa",
+  caption: "AlienOS one-shot composer!",
+  llmGenId: 43,
+  liveAiGen: osHost.getDomainGen("alienai"),
+  liveUiGen: osHost.getDomainGen("alienpic-ui"),
+});
+assert.equal(draftExec.ok, true, "Confirmed draft_caption must consume one-shot o_ui W cap (never touching o_db)");
+
+// Operator O(1) revocation of o_db immediately blocks DB requests, resetDb, AND setBackendSrc while o_vfs & o_dw keep working!
+const revDb = osHost.revokeObj("o_db");
+assert.equal(revDb.ok, true);
+assert.equal((await osEngine.request({ method: "POST", path: "/api/posts/24/like" })).status, 403, "Revoked o_db must return 403");
+await assert.rejects(() => osEngine.resetDb(), /ERR_|CAP_DENIED/i, "resetDb must fail when o_db is revoked");
+assert.equal(osEngine.setBackendSrc(backendSrc).ok, false, "setBackendSrc must fail when o_db is revoked");
+assert.equal(osHost.vfsRead("shell", "/etc/motd").ok, true, "Revoking o_db must NOT break o_vfs");
+assert.equal(osHost.checkDwRead("probe").ok, true, "Revoking o_db must NOT break o_dw");
+
+// Crashing aliendb while o_db is operator-revoked MUST NOT bypass op_revoked!
+const crashWhileRevoked = await osHost.crashDomain("aliendb");
+assert.equal(crashWhileRevoked.ok, true);
+assert.equal((await osEngine.request({ method: "POST", path: "/api/posts/24/like" })).status, 403, "Crashing aliendb must NOT bypass operator revocation");
+
+// Restore Defaults cleanly recovers via init (rebooting to boot_id=2 when an object was op_revoked)!
+const restored = osHost.restoreDefaults();
+assert.equal(restored.ok, true);
+assert.equal(osHost.getBootId(), 2);
+assert.equal((await osEngine.request({ method: "POST", path: "/api/posts/24/like" })).status, 200, "DB writes must work again after restoreDefaults");
+
+// Single-slot revocation + restoreDefaults re-derives slot via init WITHOUT rebooting!
+const wbVfsSlot = osHost.findSlot("workbench", "o_vfs", OS_W);
+assert(wbVfsSlot.length > 0);
+assert.equal(osHost.revokeSlot(wbVfsSlot).ok, true);
+assert.equal(osHost.findSlot("workbench", "o_vfs", OS_W), "", "findSlot must never return revoked slots");
+assert.equal(osHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", ";; denied").ok, false);
+const slotRestored = osHost.restoreDefaults();
+assert.equal(slotRestored.ok, true);
+assert.equal(osHost.getBootId(), 2, "Single-slot restoreDefaults must re-derive without rebooting");
+assert(osHost.findSlot("workbench", "o_vfs", OS_W).length > 0, "workbench o_vfs W slot must be restored");
+
+// Cancel token + SQL read-only lexer edge cases
+const cancelTok = osEngine.createPendingConfirmToken({
+  action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 50, aiGen: osHost.getDomainGen("alienai"),
+});
+assert.equal(osEngine.cancelConfirmToken(cancelTok.nonce), true);
+assert.equal((await osEngine.executeConfirmedLike(cancelTok.nonce, { postId: 24, llmGenId: 50, liveAiGen: osHost.getDomainGen("alienai"), liveLlmGenId: 50 })).ok, false);
+assert.equal(osEngine.isReadOnlySql("SELECT 'a;b' FROM posts"), true, "Semicolon inside SQL string literal must be allowed");
+assert.equal(osEngine.isReadOnlySql("SELECT1 FROM posts"), false, "SELECT1 identifier must NOT match SELECT");
+
+// Framed Read-Only double-latch inside AlienOS: sticky across reboot + shell mutating commands blocked!
+const framedOsHost = await createAlienOsHost({ osWasmBytes, framedReadOnly: true });
+assert.equal(framedOsHost.isFramedReadOnly(), true);
+assert.equal(framedOsHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", ";; blocked").ok, false, "framed_ro must block VFS writes (ERR_RO)");
+assert.equal(framedOsHost.execAs("shell", "yield", [1]).ok, false, "framed_ro must block yield (ERR_RO)");
+assert.equal((await framedOsHost.execShellCommand("crash aliendb")).ok, false, "framed_ro shell must block crash");
+assert.equal((await framedOsHost.execShellCommand("reboot")).ok, false, "framed_ro shell must block reboot");
+assert.equal((await framedOsHost.execShellCommand("restore-defaults")).ok, false, "framed_ro shell must block restore-defaults");
+const rbFramed = framedOsHost.rebootOs();
+assert.equal(rbFramed.ok, true);
+assert.equal(framedOsHost.isFramedReadOnly(), true, "framed_ro MUST remain sticky across reboot");
+assert.equal(framedOsHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", ";; still blocked").ok, false, "framed_ro must still block writes after reboot");
+
+// Zero-innerHTML AlienOS UI renderer smoke test on fake DOM
+const fakeOsIds = new Map();
+const fakeOsDoc = {
+  body: new FakeEl("body", doc),
+  createElement: (t) => {
+    const el = new FakeEl(t, doc);
+    el.classList = { toggle() {}, add() {}, remove() {} };
+    return el;
+  },
+  createDocumentFragment: () => ({ isFrag: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+  getElementById: (id) => {
+    if (!fakeOsIds.has(id)) {
+      const el = new FakeEl("div", doc);
+      el.classList = { toggle() {}, add() {}, remove() {} };
+      fakeOsIds.set(id, el);
+    }
+    return fakeOsIds.get(id);
+  },
+  querySelectorAll: () => [],
+};
+const osUiTest = createAlienOsUi({ doc: fakeOsDoc, osHost });
+osUiTest.setWorkspaceMode("split");
+osUiTest.refresh();
+assert(fakeOsIds.get("pg-os-tick-badge").textContent.includes("AlienOS b2"), "AlienOS top bar badge must render live boot_id");
+assert.equal(fakeOsIds.get("pg-os-health-strip").children.length, 5, "Domain health strip must render all 5 live pills");
+console.log("[PASS] 14. AlienOS stateful kernel governance, CAS VFS, AI one-shot caps, op_revoked, framed_ro sticky reboot & UI verified");
+
+// 15. AlienOS 2-Phase Staged Linear IPC (ERR_MOVED) & Live Multi-Domain Crash/Supervisor Respawn.
+// 15a. Built-in use-after-move proof inside alien_os.wasm
+const uam = osHost.runUseAfterMoveDemo();
+assert.equal(uam.ok, true, `test-uam must trap sender with ERR_MOVED:\n${uam.output}`);
+assert(uam.output.includes("ERR_MOVED"));
+
+// 15b. 2-phase staged transferLinearBuffer: pre-detach throw aborts cleanly, real move commits & tombstones sender handle!
+let abortTriggered = false;
+await assert.rejects(() => osHost.transferLinearBuffer({
+  src: "workbench",
+  dst: "aliendw",
+  label: "abort_test",
+  byteLen: 128,
+  onDetachPost: async () => { abortTriggered = true; throw new Error("simulated pre-detach throw"); },
+  onRelease: async () => ({ ok: true }),
+}), /simulated pre-detach throw/);
+assert.equal(abortTriggered, true);
+
+const payloadBuf = new Uint8Array([65, 76, 78, 68, 87, 49, 0, 1]).buffer;
+let capturedSrcHandle = "";
+let stagedBytes = 0;
+let releasedOk = false;
+const xferRes = await osHost.transferLinearBuffer({
+  src: "workbench",
+  dst: "aliendw",
+  label: "engagement_pack",
+  byteLen: payloadBuf.byteLength,
+  onDetachPost: async (_xferId, srcHandle) => {
+    capturedSrcHandle = srcHandle;
+    // Simulate transferable ArrayBuffer detach via structuredClone(..., { transfer: [payloadBuf] })!
+    const moved = structuredClone(payloadBuf, { transfer: [payloadBuf] });
+    stagedBytes = moved.byteLength;
+  },
+  onRelease: async () => {
+    releasedOk = true;
+    return { ok: true, stagedBytes };
+  },
+});
+assert.equal(xferRes.ok, true);
+assert.equal(payloadBuf.byteLength, 0, "Sender ArrayBuffer must be detached (byteLength === 0) after linear transfer");
+assert.equal(stagedBytes, 8);
+assert.equal(releasedOk, true);
+const postMoveRead = osHost.execAs("workbench", "frame_read", [capturedSrcHandle]);
+assert.equal(postMoveRead.ok, false, "Sender reading moved frame handle must trap ERR_MOVED");
+assert(String(postMoveRead.error).startsWith("ERR_MOVED"), `Expected ERR_MOVED, got ${postMoveRead.error}`);
+
+// 15b2. Quarantine path: crashing dst between STAGE_TRANSFER and ipc_commit_detach triggers onDiscard + quarantine!
+let discardCalled = false;
+await assert.rejects(() => osHost.transferLinearBuffer({
+  src: "workbench",
+  dst: "alienml",
+  label: "quarantine_test",
+  byteLen: 64,
+  onDetachPost: async () => {
+    // Crash alienml right after staging so dst_gen changes before ipc_commit_detach!
+    await osHost.crashDomain("alienml");
+  },
+  onDiscard: async () => { discardCalled = true; },
+  onRelease: async () => ({ ok: true }),
+}), /ERR_STALE|ERR_QUARANTINED/i);
+assert.equal(discardCalled, true, "Quarantined transfer must invoke onDiscard and never release");
+
+// 15b3. Verify createWarehouseClient enforces osCheckOp (revoking o_dw blocks Warehouse ops!)
+const osWhClient = createWarehouseClient({
+  wasmUrl: "./alienpic_warehouse.wasm",
+  osCheckOp: (op) => (["wh_load_packs", "wh_import", "wh_delta_write", "wh_reset"].includes(op)
+    ? osHost.checkDwWrite(op) : osHost.checkDwRead(op)),
+});
+const wbDwSlot = osHost.findSlot("workbench", "o_dw", OS_R);
+assert.equal(osHost.revokeSlot(wbDwSlot).ok, true);
+await assert.rejects(() => osWhClient.querySql("SELECT 1"), /ERR_REVOKED|CAP_DENIED/i, "Revoking o_dw must block Warehouse querySql");
+osWhClient.close();
+assert.equal(osHost.restoreDefaults().ok, true);
+
+// 15b4. Verify alienml crashDomain callback receives incremented newGen during phase === "recover"
+let observedMlNewGen = 0;
+const mlCrashBefore = osHost.getDomainGen("alienml");
+const mlCrashRes = await osHost.crashDomain("alienml", async ({ phase, newGen }) => {
+  if (phase === "recover") observedMlNewGen = newGen;
+});
+assert.equal(mlCrashRes.ok, true);
+assert.equal(observedMlNewGen, mlCrashBefore + 1, "hostRespawnFn recover phase must receive incremented newGen");
+
+// 15c. Live Multi-Domain Crash & Supervisor Respawn (non-crashable rejection + aliendb WAL+media durability + alienai Confirm invalidation)
+for (const prot of ["kernel", "init", "vfs", "workbench", "shell"]) {
+  const r = await osHost.crashDomain(prot);
+  assert.equal(r.ok, false, `Protected domain ${prot} must reject crash`);
+  assert(String(r.error).startsWith("ERR_NOT_CRASHABLE"), `Expected ERR_NOT_CRASHABLE for ${prot}`);
+}
+
+const dbGenBefore = osHost.getDomainGen("aliendb");
+const statsBeforeCrash = osEngine.getStorageStats();
+const dbCrash = await osHost.crashDomain("aliendb", async ({ phase }) => {
+  if (phase === "recover") {
+    await osEngine.crashAndRespawnBackend({
+      onReloadBackendSrc: () => backendSrc,
+    });
+  }
+});
+assert.equal(dbCrash.ok, true, `aliendb crash & respawn failed: ${dbCrash.error}`);
+assert.equal(osHost.getDomainGen("aliendb"), dbGenBefore + 1, "aliendb domain_gen must increment on crash/respawn");
+const statsAfterCrash = osEngine.getStorageStats();
+assert.equal(statsAfterCrash.txId, statsBeforeCrash.txId, "aliendb respawn must replay exact durable WAL tx_id");
+assert(statsAfterCrash.uploadedPhotos >= 1, "aliendb respawn must replay durable uploaded media from storage");
+const feedAfterCrash = await osEngine.request({ method: "GET", path: "/api/feed" });
+assert.equal(feedAfterCrash.status, 200);
+assert(JSON.parse(feedAfterCrash.body).posts.some((p) => p.id === 25), "Uploaded post #25 must survive aliendb Wasm crash & respawn");
+
+// Crash alienai -> bumps alienai gen & invalidates pending AI Confirm tokens bound to old aiGen!
+const staleAiTok = osEngine.createPendingConfirmToken({
+  action: "like_post",
+  normalizedArgs: { post_id: 24 },
+  llmGenId: 99,
+  aiGen: osHost.getDomainGen("alienai"),
+});
+const aiCrash = await osHost.crashDomain("alienai");
+assert.equal(aiCrash.ok, true);
+assert.equal(osHost.getDomainGen("alienai"), 2);
+const staleAiExec = await osEngine.executeConfirmedLike(staleAiTok.nonce, {
+  postId: 24,
+  llmGenId: 99,
+  liveAiGen: osHost.getDomainGen("alienai"),
+  liveLlmGenId: 99,
+});
+assert.equal(staleAiExec.ok, false, "Pending AI Confirm token bound to pre-crash alienai gen must be rejected");
+osEngine.close();
+console.log("[PASS] 15. AlienOS 2-phase linear IPC (ERR_MOVED + detached ArrayBuffer) & live multi-domain crash/respawn verified");
+
 host.destroy();
 engine.close();
 engine2.close();
-console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground v2 E2E suite passed (13/13 groups)!");
+console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (15/15 groups)!");

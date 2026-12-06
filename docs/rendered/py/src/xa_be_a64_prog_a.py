@@ -296,6 +296,8 @@ def xa_be_a64_rt_data_globals_base_core():
         [sym("u64"), 7],
         [sym("lbl"), "rt_cli_call_args"],
         [sym("u64"), 7],
+        [sym("lbl"), "rt_ffi_state_root"],
+        [sym("u64"), 7],
         [sym("lbl"), "rt_static_roots_end"],
         [sym("lbl"), "rt_cli_argc"],
         [sym("u64"), 0],

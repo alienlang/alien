@@ -621,7 +621,9 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             else:
                 return -1
         elif al_equal(__xar_case_k, 16):
-            if (al_equal(rt_name, "rt_arena_exit_mv") or al_equal(rt_name, "rt_b_sys_time_ns")):
+            if (al_equal(rt_name, "rt_arena_exit_mv") or
+                al_equal(rt_name, "rt_b_sys_time_ns") or
+                al_equal(rt_name, "rt_ffi_state_get")):
                 return 0
             elif (al_equal(rt_name, "rt_b_f32_vec_len") or
                 al_equal(rt_name, "rt_b_f32_vec_sum") or
@@ -635,6 +637,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_sys_readdir") or
                 al_equal(rt_name, "rt_b_unix_accept") or
                 al_equal(rt_name, "rt_b_unix_listen") or
+                al_equal(rt_name, "rt_ffi_state_set") or
                 al_equal(rt_name, "rt_unwind_return")):
                 return 1
             elif (al_equal(rt_name, "rt_b_append_file") or

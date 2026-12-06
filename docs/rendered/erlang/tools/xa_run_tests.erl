@@ -2769,7 +2769,15 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/peg/peg_alien.aln",
         "bench/peg/run.aln",
         "bench/scicomp/run.aln",
-        "bench/scicomp/bench_scicomp.aln"
+        "bench/scicomp/bench_scicomp.aln",
+        "bench/raytrace/run.aln",
+        "bench/raytrace/raytrace_alien.aln",
+        "bench/vision/vision_alien.aln",
+        "bench/vision/run.aln",
+        "bench/pathfind/driver.aln",
+        "bench/pathfind/run.aln",
+        "bench/cas/run.aln",
+        "bench/cas/bench_cas.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2966,7 +2974,20 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_scicomp_test.aln",
         "tests/exp_scicomp_oracle_test.aln",
         "tests/exp_scicomp_fuzz_test.aln",
-        "tests/exp_scicomp_regress_test.aln"
+        "tests/exp_scicomp_regress_test.aln",
+        "tests/exp_raytrace_test.aln",
+        "tests/exp_raytrace_hostile_test.aln",
+        "tests/exp_raytrace_regress_test.aln",
+        "tests/exp_vision_test.aln",
+        "tests/exp_vision_regress_test.aln",
+        "tests/exp_vision_hostile_test.aln",
+        "tests/exp_vision_oracle_test.aln",
+        "tests/exp_pathfind_test.aln",
+        "tests/exp_pathfind_hostile_test.aln",
+        "tests/exp_cas_test.aln",
+        "tests/exp_cas_hostile_test.aln",
+        "tests/exp_cas_oracle_test.aln",
+        "tests/exp_cas_regress_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3645,6 +3666,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-cp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-timeseries-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["timeseries"]),
@@ -3771,6 +3800,38 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             EnvS,
             Wd,
             nil
+        ),
+        xrt_cmd_job(
+            "exp-raytrace-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raytrace"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-vision-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["vision"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-pathfind-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pathfind"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cas-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cas"]),
+            EnvS,
+            Wd,
+            nil
         )
     ].
 
@@ -3850,6 +3911,14 @@ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, Fm
             "sync-doc-links --check",
             "",
             xrt_aln_script(Repo, "tools/scripts/sync-doc-links.aln", ["--check"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "update-bench-docs --check",
+            "",
+            xrt_aln_script(Repo, "tools/scripts/update-bench-docs.aln", ["--check"]),
             EnvS,
             Wd,
             nil
@@ -3961,6 +4030,14 @@ xrt_darwin_test_body(St, Cfg) ->
                 "sync-doc-links --check",
                 "",
                 xrt_aln_script(Repo, "tools/scripts/sync-doc-links.aln", ["--check"]),
+                Envp,
+                Wd,
+                nil
+            ),
+            xrt_cmd_job(
+                "update-bench-docs --check",
+                "",
+                xrt_aln_script(Repo, "tools/scripts/update-bench-docs.aln", ["--check"]),
                 Envp,
                 Wd,
                 nil

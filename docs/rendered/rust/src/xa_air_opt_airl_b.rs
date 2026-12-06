@@ -4177,27 +4177,72 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     } else {
         xa_air_opt_l_sb_pos_core(head(tr), blkidx0, rr0, has_hnd, has_hcase)
     };
-    let tr0 = if al_truthy(&(tail(sp))) {
-        xa_air_opt_l_jump_thread_core_opt(head(sp), has_hcase)
+    let sp_blks = head(sp);
+    let sp_nb = sp_blks.len();
+    let sp_grown = (!(sp_nb == nb));
+    let blkidx1 = if al_truthy(&(sp_grown)) {
+        xa_air_opt_l_build_blkidx(sp_blks, 0, sp_nb, HashMap::new())
     } else {
-        cons(head(sp), None)
+        blkidx0
     };
-    let rr1 = (if al_truthy(&(tail(sp))) { None } else { rr0 });
-    let sc = if (nb <= 1) {
+    let valtbl1 = if al_truthy(&(sp_grown)) {
+        {
+            let vr1 = xa_air_opt_rebuild_vt_loop(sp_blks, 0, sp_nb, HashMap::new(), None, 0);
+            if vr1.is_none() {
+                valtbl0
+            } else {
+                nth(0, vr1)
+            }
+        }
+    } else {
+        valtbl0
+    };
+    let sp2 = if al_truthy(&(tail(sp))) {
+        xa_air_opt_l_sb_pos_core(sp_blks, blkidx1, None, has_hnd, has_hcase)
+    } else {
+        cons(sp_blks, None)
+    };
+    let sp_blks2 = head(sp2);
+    let sp2_nb = sp_blks2.len();
+    let sp2_grown = (!(sp2_nb == sp_nb));
+    let blkidx2 = if al_truthy(&(sp2_grown)) {
+        xa_air_opt_l_build_blkidx(sp_blks2, 0, sp2_nb, HashMap::new())
+    } else {
+        blkidx1
+    };
+    let valtbl2 = if al_truthy(&(sp2_grown)) {
+        {
+            let vr2 = xa_air_opt_rebuild_vt_loop(sp_blks2, 0, sp2_nb, HashMap::new(), None, 0);
+            if vr2.is_none() {
+                valtbl1
+            } else {
+                nth(0, vr2)
+            }
+        }
+    } else {
+        valtbl1
+    };
+    let tr0 = if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2)))) {
+        xa_air_opt_l_jump_thread_core_opt(sp_blks2, has_hcase)
+    } else {
+        cons(sp_blks2, None)
+    };
+    let rr1 = (if (al_truthy(&(tail(sp))) || al_truthy(&(tail(sp2)))) { None } else { rr0 });
+    let sc = if (sp2_nb <= 1) {
         vec![
             head(tr0),
-            blkidx0,
+            blkidx2,
             None,
-            (if (nb == 1) { cons(vec![0], map_put(HashMap::new(), 0, 0)) } else { None })
+            (if (sp2_nb == 1) { cons(vec![0], map_put(HashMap::new(), 0, 0)) } else { None })
         ]
     } else {
-        xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx0, valtbl0, rr1, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }), has_hcase)
+        xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx2, valtbl2, rr1, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }), has_hcase)
     };
     let sc_blks = nth(0, sc);
     let sc_blkidx = nth(1, sc);
     let sc_chg = nth(2, sc);
     let sc_rr = nth(3, sc);
-    let gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl0, has_hnd, has_hcase);
+    let gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase);
     let tr1 = if al_truthy(&(nth(2, gv))) {
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
     } else {

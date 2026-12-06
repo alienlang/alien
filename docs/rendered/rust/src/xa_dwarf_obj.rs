@@ -634,7 +634,7 @@ pub fn xa_dwo_add_checked(b: Val, hs: Val, dbg: Val, a64: Val) -> Val {
         xa_dw_lam_owners(xa_dwo_sym_names(syms, None), HashMap::new()),
         al_at(sc, 0),
         al_at(sc, 1),
-        xa_dw_scan_rt_sources(rsrcs, 1, HashMap::new()),
+        xa_dw_scan_rt_sources(rsrcs, 1, HashMap::new(), a64),
         al_wrap((rsrcs.len() + 1))
     ];
     let fs = xa_dw_fill_lines(

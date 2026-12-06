@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 14 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 14 effectful]
 -module(alien_mod).
 -export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -200,18 +200,51 @@ xa_acr_p_val_rets_p(Rets) ->
         false -> nil
     end.
 
-%% Fail closed unless a direct call/tailcall of hook hk passes exactly hk's arity of `val` operands and (for
-%% a call) binds at most one `val` (for a tailcall dsts-ok-p says the caller returns one `val`), so the
-%% rt_acr_* routine never reads an unset argument register or returns into the wrong register class.
+%% Runtime capabilities required by hook triple hk under a module `--caps` allowlist: TCP/TCP6/UDP hooks
+%% perform socket I/O and require `net` in addition to the stub's declared `!io` / `!fs-ro` capabilities.
+% local
+xa_acr_p_hook_mod_caps(Hk) ->
+    Rt = al_nth(0, Hk),
+    Sc = al_nth(1, Hk),
+    case (Rt =:= "rt_acr_tcp_sendfile") of
+        true -> ["io", "net", "fs-ro"];
+        false -> case (al_truthy(xa_acr_p_starts_with_p(Rt, "rt_acr_tcp")) orelse
+            al_truthy(xa_acr_p_starts_with_p(Rt, "rt_acr_udp"))) of
+            true -> ["io", "net"];
+            false -> case (is_list(Sc) andalso Sc =/= []) of
+                true -> Sc;
+                false -> [Sc]
+            end
+        end
+    end.
+
+%% First capability in cs not permitted by `--caps` allowlist allowed, or nil when every capability holds.
+% local
+xa_acr_p_first_missing_cap(Cs, Allowed) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> nil;
+        false -> case al_null(xa_cap_allowed_p(al_car(Cs), Allowed)) of
+            true -> al_car(Cs);
+            false -> xa_acr_p_first_missing_cap(al_cdr(Cs), Allowed)
+        end
+    end.
+
+%% Fail closed unless a direct call/tailcall of hook hk passes the module `--caps` allowlist, passes exactly
+%% hk's arity of `val` operands and (for a call) binds at most one `val` (for a tailcall dsts-ok-p says the
+%% caller returns one `val`), so the rt_acr_* routine never bypasses `--caps`, reads an unset argument register,
+%% or returns into the wrong register class.
 % local
 xa_acr_p_check_hook_site(Hk, Tgt, Ops, DstsOkP, Valtbl, FnName, Opstr) ->
-    case (not (xa_list_len(Ops) =:= al_nth(2, Hk))) of
-        true -> error(("acr-pass: hook stub " ++ Tgt ++ " called with " ++ al_str(xa_list_len(Ops)) ++ " argument(s) in " ++ FnName ++ " (" ++ Opstr ++ "), expected " ++ al_str(al_nth(2, Hk))));
-        false -> case (not al_truthy(xa_acr_p_all_val_ops_p(Ops, Valtbl))) of
-            true -> error(("acr-pass: hook stub " ++ Tgt ++ " called with a non-val argument in " ++ FnName ++ " (" ++ Opstr ++ ")"));
-            false -> case (not al_truthy(DstsOkP)) of
-                true -> error(("acr-pass: hook stub " ++ Tgt ++ " result is not a single val in " ++ FnName ++ " (" ++ Opstr ++ ")"));
-                false -> true
+    case al_pairp(al_cdr(al_cdr(al_cdr(Hk)))) of
+        true -> error(("Capability error in " ++ FnName ++ ": " ++ Tgt ++ " requires capability " ++ al_nth(3, Hk)));
+        false -> case (not (xa_list_len(Ops) =:= al_nth(2, Hk))) of
+            true -> error(("acr-pass: hook stub " ++ Tgt ++ " called with " ++ al_str(xa_list_len(Ops)) ++ " argument(s) in " ++ FnName ++ " (" ++ Opstr ++ "), expected " ++ al_str(al_nth(2, Hk))));
+            false -> case (not al_truthy(xa_acr_p_all_val_ops_p(Ops, Valtbl))) of
+                true -> error(("acr-pass: hook stub " ++ Tgt ++ " called with a non-val argument in " ++ FnName ++ " (" ++ Opstr ++ ")"));
+                false -> case (not al_truthy(DstsOkP)) of
+                    true -> error(("acr-pass: hook stub " ++ Tgt ++ " result is not a single val in " ++ FnName ++ " (" ++ Opstr ++ ")"));
+                    false -> true
+                end
             end
         end
     end.
@@ -312,7 +345,7 @@ xa_acr_p_forbidden_sym_p(Nm) ->
         false -> nil
     end.
 
-%% Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+%% Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 % local
 xa_acr_p_rewrite_actor_rt(Nm) ->
     case (Nm =:= "rt_b_self") of
@@ -325,81 +358,87 @@ xa_acr_p_rewrite_actor_rt(Nm) ->
                     true -> "rt_acr_recv";
                     false -> case (Nm =:= "rt_b_recv_timeout") of
                         true -> "rt_acr_recv_timeout";
-                        false -> case (Nm =:= "rt_b_recv_mbox_raw") of
-                            true -> "rt_acr_recv_mbox_raw";
-                            false -> case (Nm =:= "rt_b_monitor") of
-                                true -> "rt_acr_monitor";
-                                false -> case (Nm =:= "rt_b_read_file") of
-                                    true -> "rt_acr_io_read_file";
-                                    false -> case (Nm =:= "rt_b_write_file") of
-                                        true -> "rt_acr_io_write_file";
-                                        false -> case (Nm =:= "rt_b_append_file") of
-                                            true -> "rt_acr_io_append_file";
-                                            false -> case (Nm =:= "rt_b_bytes_write_file") of
-                                                true -> "rt_acr_io_bytes_write_file";
-                                                false -> case (Nm =:= "rt_b_sys_stat") of
-                                                    true -> "rt_acr_io_sys_stat";
-                                                    false -> case (Nm =:= "rt_b_sys_mkdir") of
-                                                        true -> "rt_acr_io_sys_mkdir";
-                                                        false -> case (Nm =:= "rt_b_sys_rename") of
-                                                            true -> "rt_acr_io_sys_rename";
-                                                            false -> case (Nm =:= "rt_b_sys_unlink") of
-                                                                true -> "rt_acr_io_sys_unlink";
-                                                                false -> case (Nm =:= "rt_b_read_line") of
-                                                                    true -> "rt_acr_io_read_line";
-                                                                    false -> case (Nm =:= "rt_b_sys_exec") of
-                                                                        true -> "rt_acr_io_sys_exec";
-                                                                        false -> case (Nm =:= "rt_b_proc_spawn") of
-                                                                            true -> "rt_acr_io_proc_spawn";
-                                                                            false -> case (Nm =:= "rt_b_proc_write") of
-                                                                                true -> "rt_acr_io_proc_write";
-                                                                                false -> case (Nm =:= "rt_b_proc_read_line") of
-                                                                                    true -> "rt_acr_io_proc_read_line";
-                                                                                    false -> case (Nm =:= "rt_b_proc_wait") of
-                                                                                        true -> "rt_acr_io_proc_wait";
-                                                                                        false -> case (Nm =:= "rt_b_sys_lstat") of
-                                                                                            true -> "rt_acr_io_sys_lstat";
-                                                                                            false -> case (Nm =:= "rt_b_sys_readlink") of
-                                                                                                true -> "rt_acr_io_sys_readlink";
-                                                                                                false -> case (Nm =:= "rt_b_sys_getcwd") of
-                                                                                                    true -> "rt_acr_io_sys_getcwd";
-                                                                                                    false -> case (Nm =:= "rt_b_sys_readdir") of
-                                                                                                        true -> "rt_acr_io_sys_readdir";
-                                                                                                        false -> case (Nm =:= "rt_b_unix_listen") of
-                                                                                                            true -> "rt_acr_unix_listen";
-                                                                                                            false -> case (Nm =:= "rt_b_unix_connect") of
-                                                                                                                true -> "rt_acr_unix_connect";
-                                                                                                                false -> case (Nm =:= "rt_b_unix_accept") of
-                                                                                                                    true -> "rt_acr_unix_accept";
-                                                                                                                    false -> case (Nm =:= "rt_b_unix_read_line") of
-                                                                                                                        true -> "rt_acr_unix_read_line";
-                                                                                                                        false -> case (Nm =:= "rt_b_unix_read_line_bounded") of
-                                                                                                                            true -> "rt_acr_unix_read_line_bounded";
-                                                                                                                            false -> case (Nm =:= "rt_b_unix_write") of
-                                                                                                                                true -> "rt_acr_unix_write";
-                                                                                                                                false -> case (Nm =:= "rt_b_unix_write_bounded") of
-                                                                                                                                    true -> "rt_acr_unix_write_bounded";
-                                                                                                                                    false -> case (Nm =:= "rt_b_unix_close") of
-                                                                                                                                        true -> "rt_acr_unix_close";
-                                                                                                                                        false -> case (Nm =:= "rt_b_future") of
-                                                                                                                                            true -> "rt_acr_future";
-                                                                                                                                            false -> case (Nm =:= "rt_b_force") of
-                                                                                                                                                true -> "rt_acr_force";
-                                                                                                                                                false -> case (Nm =:= "rt_b_pmap") of
-                                                                                                                                                    true -> "rt_acr_pmap";
-                                                                                                                                                    false -> case (Nm =:= "rt_b_pmap_vec") of
-                                                                                                                                                        true -> "rt_acr_pmap_vec";
-                                                                                                                                                        false -> case (Nm =:= "rt_b_pfold") of
-                                                                                                                                                            true -> "rt_acr_pfold";
-                                                                                                                                                            false -> case (Nm =:= "rt_b_par_run") of
-                                                                                                                                                                true -> "rt_acr_par_run";
-                                                                                                                                                                false -> case (Nm =:= "rt_b_node_listen") of
-                                                                                                                                                                    true -> "rt_acr_node_listen";
-                                                                                                                                                                    false -> case (Nm =:= "rt_b_node_connect") of
-                                                                                                                                                                        true -> "rt_acr_node_connect";
-                                                                                                                                                                        false -> case (Nm =:= "rt_b_shm_ring_call") of
-                                                                                                                                                                            true -> "rt_acr_io_shm_ring_call";
-                                                                                                                                                                            false -> nil
+                        false -> case (Nm =:= "rt_b_recv_deadline") of
+                            true -> "rt_acr_recv_deadline";
+                            false -> case (Nm =:= "rt_b_recv_mbox_raw") of
+                                true -> "rt_acr_recv_mbox_raw";
+                                false -> case (Nm =:= "rt_b_monitor") of
+                                    true -> "rt_acr_monitor";
+                                    false -> case (Nm =:= "rt_b_read_file") of
+                                        true -> "rt_acr_io_read_file";
+                                        false -> case (Nm =:= "rt_b_write_file") of
+                                            true -> "rt_acr_io_write_file";
+                                            false -> case (Nm =:= "rt_b_append_file") of
+                                                true -> "rt_acr_io_append_file";
+                                                false -> case (Nm =:= "rt_b_bytes_write_file") of
+                                                    true -> "rt_acr_io_bytes_write_file";
+                                                    false -> case (Nm =:= "rt_b_sys_stat") of
+                                                        true -> "rt_acr_io_sys_stat";
+                                                        false -> case (Nm =:= "rt_b_sys_mkdir") of
+                                                            true -> "rt_acr_io_sys_mkdir";
+                                                            false -> case (Nm =:= "rt_b_sys_rename") of
+                                                                true -> "rt_acr_io_sys_rename";
+                                                                false -> case (Nm =:= "rt_b_sys_unlink") of
+                                                                    true -> "rt_acr_io_sys_unlink";
+                                                                    false -> case (Nm =:= "rt_b_read_line") of
+                                                                        true -> "rt_acr_io_read_line";
+                                                                        false -> case (Nm =:= "rt_b_sys_exec") of
+                                                                            true -> "rt_acr_io_sys_exec";
+                                                                            false -> case (Nm =:= "rt_b_proc_spawn") of
+                                                                                true -> "rt_acr_io_proc_spawn";
+                                                                                false -> case (Nm =:= "rt_b_proc_write") of
+                                                                                    true -> "rt_acr_io_proc_write";
+                                                                                    false -> case (Nm =:= "rt_b_proc_read_line") of
+                                                                                        true -> "rt_acr_io_proc_read_line";
+                                                                                        false -> case (Nm =:= "rt_b_proc_wait") of
+                                                                                            true -> "rt_acr_io_proc_wait";
+                                                                                            false -> case (Nm =:= "rt_b_sys_lstat") of
+                                                                                                true -> "rt_acr_io_sys_lstat";
+                                                                                                false -> case (Nm =:= "rt_b_sys_readlink") of
+                                                                                                    true -> "rt_acr_io_sys_readlink";
+                                                                                                    false -> case (Nm =:= "rt_b_sys_getcwd") of
+                                                                                                        true -> "rt_acr_io_sys_getcwd";
+                                                                                                        false -> case (Nm =:= "rt_b_sys_readdir") of
+                                                                                                            true -> "rt_acr_io_sys_readdir";
+                                                                                                            false -> case (Nm =:= "rt_b_unix_listen") of
+                                                                                                                true -> "rt_acr_unix_listen";
+                                                                                                                false -> case (Nm =:= "rt_b_unix_connect") of
+                                                                                                                    true -> "rt_acr_unix_connect";
+                                                                                                                    false -> case (Nm =:= "rt_b_unix_accept") of
+                                                                                                                        true -> "rt_acr_unix_accept";
+                                                                                                                        false -> case (Nm =:= "rt_b_unix_read_line") of
+                                                                                                                            true -> "rt_acr_unix_read_line";
+                                                                                                                            false -> case (Nm =:= "rt_b_unix_read_line_bounded") of
+                                                                                                                                true -> "rt_acr_unix_read_line_bounded";
+                                                                                                                                false -> case (Nm =:= "rt_b_unix_write") of
+                                                                                                                                    true -> "rt_acr_unix_write";
+                                                                                                                                    false -> case (Nm =:= "rt_b_unix_write_bounded") of
+                                                                                                                                        true -> "rt_acr_unix_write_bounded";
+                                                                                                                                        false -> case (Nm =:= "rt_b_unix_close") of
+                                                                                                                                            true -> "rt_acr_unix_close";
+                                                                                                                                            false -> case (Nm =:= "rt_b_future") of
+                                                                                                                                                true -> "rt_acr_future";
+                                                                                                                                                false -> case (Nm =:= "rt_b_force") of
+                                                                                                                                                    true -> "rt_acr_force";
+                                                                                                                                                    false -> case (Nm =:= "rt_b_pmap") of
+                                                                                                                                                        true -> "rt_acr_pmap";
+                                                                                                                                                        false -> case (Nm =:= "rt_b_pmap_vec") of
+                                                                                                                                                            true -> "rt_acr_pmap_vec";
+                                                                                                                                                            false -> case (Nm =:= "rt_b_pfold") of
+                                                                                                                                                                true -> "rt_acr_pfold";
+                                                                                                                                                                false -> case (Nm =:= "rt_b_par_run") of
+                                                                                                                                                                    true -> "rt_acr_par_run";
+                                                                                                                                                                    false -> case (Nm =:= "rt_b_node_listen") of
+                                                                                                                                                                        true -> "rt_acr_node_listen";
+                                                                                                                                                                        false -> case (Nm =:= "rt_b_node_connect") of
+                                                                                                                                                                            true -> "rt_acr_node_connect";
+                                                                                                                                                                            false -> case (Nm =:= "rt_b_shm_ring_call") of
+                                                                                                                                                                                true -> "rt_acr_io_shm_ring_call";
+                                                                                                                                                                                false -> case (Nm =:= "rt_b_sys_time_ns") of
+                                                                                                                                                                                    true -> "rt_acr_sys_time_ns";
+                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                end
+                                                                                                                                                                            end
                                                                                                                                                                         end
                                                                                                                                                                     end
                                                                                                                                                                 end
@@ -864,10 +903,10 @@ xa_acr_p_check_hook_stub(Fn, Hk) ->
     end.
 
 %% Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
-%% supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity) triple once
+%% supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once
 %% xa-acr-p-check-hook-stub approves it (a malformed stub fails closed); every other function maps to t.
 % local
-xa_acr_p_fn_name_set(Fns, Acc) ->
+xa_acr_p_fn_name_set(Fns, ModCaps, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> Acc;
         false ->
@@ -875,10 +914,18 @@ xa_acr_p_fn_name_set(Fns, Acc) ->
             Nm = xa_air_fn_name(Fn),
             Hk = xa_acr_p_hook_info(Nm),
             case (Hk =:= nil orelse Hk =:= []) of
-                true -> xa_acr_p_fn_name_set(al_cdr(Fns), xa_sb_put(Nm, true, Acc));
+                true -> xa_acr_p_fn_name_set(al_cdr(Fns), ModCaps, xa_sb_put(Nm, true, Acc));
                 false ->
                     _Ok = xa_acr_p_check_hook_stub(Fn, Hk),
-                    xa_acr_p_fn_name_set(al_cdr(Fns), xa_sb_put(Nm, Hk, Acc))
+                    Miss = case (ModCaps =:= nil orelse ModCaps =:= []) of
+                        true -> nil;
+                        false -> xa_acr_p_first_missing_cap(xa_acr_p_hook_mod_caps(Hk), al_cdr(ModCaps))
+                    end,
+                    Entry = case (Miss =:= nil orelse Miss =:= []) of
+                        true -> Hk;
+                        false -> [al_nth(0, Hk), al_nth(1, Hk), al_nth(2, Hk), Miss]
+                    end,
+                    xa_acr_p_fn_name_set(al_cdr(Fns), ModCaps, xa_sb_put(Nm, Entry, Acc))
             end
     end.
 
@@ -1620,7 +1667,11 @@ xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
     end,
     BcloNew = xa_acr_p_filter_bclo_refs(BcloRefs0, nil),
     Fns0 = xa_air_mod_funcs(Lmod),
-    UserFns = xa_acr_p_fn_name_set(Fns0, #{}),
+    ModCaps = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
+        true -> nil;
+        false -> xa_cmod_caps(Cmod0b)
+    end,
+    UserFns = xa_acr_p_fn_name_set(Fns0, ModCaps, #{}),
     PollInst = xa_acr_p_mk_poll_inst(),
     Pr = xa_acr_p_proc_fns_par(Fns0, UserFns, PreemptP, PollInst),
     Fns1 = xa_air_l_fix_effects_opts(al_nth(0, Pr), nil),

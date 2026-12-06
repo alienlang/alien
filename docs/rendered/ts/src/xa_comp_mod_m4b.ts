@@ -801,10 +801,11 @@ export function xaAirM4bNonjitStubsIr(rtNames: unknown): unknown {
       : a2
   );
   const base = reverse(xaAirM4bStandaloneJitStubs(xaAirRtStandaloneJitAlts(), rtNames, a3));
-  if (al_truthy(xaRtAeadNeededP(rtNames))) {
-    return xaAppendFast(base, xaRtAeadX64Ir());
+  const withAead = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(base, xaRtAeadX64Ir()) : base);
+  if (al_truthy(xaRtFfiBmi2NeededP(rtNames))) {
+    return xaAppendFast(withAead, xaRtFfiBmi2X64Ir());
   } else {
-    return base;
+    return withAead;
   }
 }
 
@@ -844,7 +845,7 @@ export function xaAirM4bJitCompatIr(): unknown {
         jmp("rt_i64_to_val")
       ))
     ),
-    xaRtAeadX64Ir()
+    xaAppendFast(xaRtAeadX64Ir(), xaRtFfiBmi2X64Ir())
   );
 }
 

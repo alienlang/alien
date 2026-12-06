@@ -731,7 +731,9 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
       }
       case 16n:
       {
-        if ((al_equal(rtName, "rt_arena_exit_mv") || al_equal(rtName, "rt_b_sys_time_ns"))) {
+        if ((al_equal(rtName, "rt_arena_exit_mv") ||
+          al_equal(rtName, "rt_b_sys_time_ns") ||
+          al_equal(rtName, "rt_ffi_state_get"))) {
           return 0n;
         } else if ((al_equal(rtName, "rt_b_f32_vec_len") ||
           al_equal(rtName, "rt_b_f32_vec_sum") ||
@@ -745,6 +747,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
           al_equal(rtName, "rt_b_sys_readdir") ||
           al_equal(rtName, "rt_b_unix_accept") ||
           al_equal(rtName, "rt_b_unix_listen") ||
+          al_equal(rtName, "rt_ffi_state_set") ||
           al_equal(rtName, "rt_unwind_return"))) {
           return 1n;
         } else if ((al_equal(rtName, "rt_b_append_file") ||

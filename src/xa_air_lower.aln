@@ -1815,6 +1815,8 @@
     ((equal hn "ffi-write-f64")    (list 3 3  "rt_ffi_write_f64" "ffi"))
     ((equal hn "ffi-alloc-buf")    (list 1 1  "rt_ffi_alloc_buf" "ffi"))
     ((equal hn "ffi-free-buf")     (list 2 2  "rt_ffi_free_buf" "ffi"))
+    ((equal hn "ffi-state-get")    (list 0 0  "rt_ffi_state_get" "ffi"))
+    ((equal hn "ffi-state-set")    (list 1 1  "rt_ffi_state_set" "ffi"))
     ((equal hn "ffi-secret-alloc") (list 1 1  "rt_ffi_secret_alloc" "ffi"))
     ((equal hn "ffi-zeroize!")     (list 2 2  "rt_ffi_zeroize" "ffi"))
     ((equal hn "ffi-read-u8")      (list 2 2  "rt_ffi_read_u8" "ffi"))
