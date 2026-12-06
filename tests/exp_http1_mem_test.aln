@@ -56,6 +56,21 @@
                   (cat "10\r\n" (rep "a" 16) "\r\n") 500000 "0\r\nX-A: 1\r\nX-B: two\r\n\r\n")
            "chunk size 16 with trailers"))
 
+;; Builds n copies of trailer ("X" . "1").
+(def- mk-trailers ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (mk-trailers (fx- n 1) (cons (cons "X" "1") acc))))
+
+;; 500k trailers formatted via http-format-response-obj into one exact-size buffer.
+(def h1-fmt-trailers () -> str !fs-ro
+  (let* ((resp (h1/make-httpresponse "HTTP/1.1" 200 "OK" (list (cons "Transfer-Encoding" "chunked")) "hi"
+                 (mk-trailers 500000 nil) 0 t))
+         (ok (match (h1/http-format-response-obj resp)
+               ((r/Ok s)
+                (and (fx= (len s) 3000059) (string-eq-at s 0 "HTTP/1.1 200 OK\r\n")
+                     (string-eq-at s (fx- (len s) 8) "X: 1\r\n\r\n")))
+               ((r/Err _) nil))))
+    (verdict ok "format-response-obj 500k trailers")))
+
 ;; The first failing case's message among results, or H1_MEM_OK when every case passed.
 (def- first-fail ((results (list str))) -> str
   (cond
@@ -65,4 +80,4 @@
 
 ;; Runs every case in one process (bounds are checked per case by tests/run_exp_pkg_test.aln).
 (def main () -> str !fs-ro
-  (first-fail (list (h1-chunk-1) (h1-chunk-16-trailers))))
+  (first-fail (list (h1-chunk-1) (h1-chunk-16-trailers) (h1-fmt-trailers))))
