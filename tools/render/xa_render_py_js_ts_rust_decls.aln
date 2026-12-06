@@ -138,7 +138,9 @@
 ;; Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 ;; TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 (def xar-render-trait-env (f env stbl lang)
-  (bind (traw tyvar) (xar-trait-hdr f)
+  (if (xar-t15-trait-p f)
+    (xar-t15-pjtr-trait f env stbl lang)
+    (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -182,7 +184,7 @@
                            "")))
                (cat "// " note "\n"
                  "pub trait " tname (if (null sups) "" (cat ": " (string-join sups " + "))) " {\n"
-                 body "}\n\n" fwd)))))))))
+                 body "}\n\n" fwd))))))))))
 
 ;; Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
 ;; keeping impl-record labels distinct across modules that implement one trait for same-named types.
@@ -1017,7 +1019,9 @@
 ;; `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 ;; constrained generic classes, factories or `impl<...>` blocks.
 (def xar-render-impl-env (f env stbl lang)
-  (bind (traw ty) (xar-impl-hdr f)
+  (if (xar-t15-impl-p f env stbl)
+    (xar-t15-pjtr-impl f env stbl lang)
+    (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -1071,7 +1075,7 @@
                (xar-trim-trailing-blank (xar-render-impl-rust-items-of f env stbl)) "}\n\n" fwd))
             (t
              (cat "// " note " (trait " tname " not declared in this unit)\n"
-               (xar-render-impl-bodies renamed env stbl "rust" nil) fwd))))))))
+               (xar-render-impl-bodies renamed env stbl "rust" nil) fwd)))))))))
 
 ;; Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 (def xar-js-struct-assigns (fs acc)
@@ -2131,4 +2135,12 @@
 ;; Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
 ;; `--annotate` comments.
 (def xar-render-top-loop-env (forms stbl lang annotate env docmap doc-pfx idx acc)
-  (xar-render-top-loop-env-seen forms stbl lang annotate env docmap doc-pfx idx (map) acc))
+  (cond
+    ((and (equal lang "ts") (null (xar-env-curmod env)))
+     (let* ((stbl2 (xar-t15-pjtr-seed-ts-stbl forms stbl))
+            (body (xar-render-top-loop-env-seen forms stbl2 lang annotate env docmap doc-pfx idx (map) acc))
+            (accs (xar-t15-pjtr-ts-accessors forms env stbl2)))
+       (cat body accs)))
+    ((and (equal lang "rust") (null (xar-env-curmod env)))
+     (xar-render-top-loop-env-seen forms (xar-t15-pjtr-seed-rust-stbl forms stbl) lang annotate env docmap doc-pfx idx (map) acc))
+    (t (xar-render-top-loop-env-seen forms stbl lang annotate env docmap doc-pfx idx (map) acc))))

@@ -166,7 +166,7 @@
   (list "alSym" "alTruthy" "alAnd" "alOr" "alEq" "alEqual" "alDiv" "alMod" "alWrap" "alShl" "alShr"
         "alAt" "alVecRef" "alVecGetOr" "alVecFromList" "alVecSum" "alLen" "alSub" "alInt" "alStr" "alCat"
         "alCons" "alHead" "alListHeadOr" "alTail" "alIsPair" "alIsVec" "alList"
-        "alGet" "alMapGetOr" "alPut" "alHas" "alDel" "alApply" "alAssert"
+        "alGet" "alMapGetOr" "alPut" "alHas" "alDel" "alNarrow" "alSliceHeadOpt" "alApply" "alAssert"
         "alBigInt" "alNaN" "alInf" "alCatchReturn" "alReturnVal"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
@@ -629,6 +629,8 @@
       ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
        (xar-t12-refine-decorate (xar-go-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
          (xar-t12-refine-note ty) "go"))
+      ((xar-t15-record-p ty) (xar-t15-render-record ty "go" kw env stbl eff-tp))
+      ((xar-t15-projection-trait ty stbl) (xar-t15-go-proj-type ty kw env stbl eff-tp))
       ((symbolp ty)
        (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
          (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
@@ -1206,6 +1208,9 @@
             (xar-proper-list-p (cdr expr)) (fx>= (xar-proper-list-len (cdr expr)) 2)
             (not (xar-all-static-bool-p (cdr expr) env)))
        (xar-go-render-cond expr env stbl))
+      ((and (stringp rty) (fx> (len rty) 0))
+       (let ((t15-hit (xar-t15-go-render-ret-hook expr rty env stbl)))
+         (if (not (null t15-hit)) t15-hit (xar-go-render-expr expr env stbl))))
       (t (xar-go-render-expr expr env stbl)))))
 
 ;; Render a user function call in Go, passing any prescanned parameter types so direct generic ADT
@@ -1235,6 +1240,10 @@
          (hn (str hd))
          (n (xar-proper-list-len args)))
     (xar-cge-m-cond hn n (xar-go-m-call args env stbl)
+      ((equal hn "__xar_t15_call")
+       (xar-t15-go-render-call args env stbl))
+      ((equal hn "__xar_t15_generic")
+       (xar-t15-go-render-generic args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-go-render-user-call hn args env stbl))
       ((equal hn "quote")
@@ -1274,8 +1283,10 @@
       ("alVecRef" 2 "vec-ref" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref" "i32-vec-ref" "u8-vec-ref")
       ("alVecFromList" 1 "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
       ("alVecSum" 1 "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
-      ("alGet" 2 "map-get" "get")
-      ("alMapGetOr" 3 "map-get-or" "get-or")
+      ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
+       (xar-t15-go-render-map-read hn args env stbl))
+      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
+       (xar-t15-go-render-map-read hn args env stbl))
       ("alVecGetOr" 3 "vec-get-or" "pvec-get-or")
       ("alListHeadOr" 2 "list-head-or")
       ("alHas" 2 "map-has" "has")
@@ -1289,12 +1300,16 @@
            ((null vals) "\"\"")
            ((null (cdr vals)) (car vals))
            (t (cat "alCat(" (string-join vals ", ") ")")))))
-      ("alStr" 1 "str")
+      ("alStr" 1 "str" "number-to-string" "symbol-to-string" "f64->str")
       ("alSym" 1 "string-to-symbol" "sym")
-      ("alInt" 1 "int")
+      ("alInt" 1 "int" "string-to-number" "f64->int")
       ("alCons" 2 "cons")
-      ("alHead" 1 "car")
-      ("alTail" 1 "cdr")
+      ((and (equal hn "car") (fx= n 1))
+       (let ((pacc (xar-t15-go-pair-field-access hn (car args) env stbl)))
+         (if (not (null pacc)) pacc (cat "alHead(" (xar-go-render-expr (car args) env stbl) ")"))))
+      ((and (equal hn "cdr") (fx= n 1))
+       (let ((pacc (xar-t15-go-pair-field-access hn (car args) env stbl)))
+         (if (not (null pacc)) pacc (cat "alTail(" (xar-go-render-expr (car args) env stbl) ")"))))
       (("alHead(alTail(" "))") 1 "cadr")
       (("alTail(alTail(" "))") 1 "cddr")
       ((and (equal hn "list") (fx= n 0)) "nil")

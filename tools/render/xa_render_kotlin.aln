@@ -400,11 +400,13 @@
                 (ts (xar-kt-render-type-list args kw env stbl eff-tp nil)))
            (if (null ts) cname (cat cname "<" (string-join ts ", ") ">"))))))))
 
-;; Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12 refinements and singletons.
+;; Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 (def xar-kt-render-type-tp (ty0 kw env stbl tpset) -> str
   (let ((ty (xar-canon-or-nil-ty ty0))
         (eff-tp (xar-eff-tpset tpset stbl)))
     (cond
+      ((xar-t15-record-p ty) (xar-t15-render-record ty "kotlin" kw env stbl eff-tp))
+      ((xar-t15-projection-trait ty stbl) (xar-t15-kt-render-projection ty kw env stbl eff-tp))
       ((xar-t12-sym-lit-p ty) (cat "String" (xar-sk-sym-cmt (list (xar-t12-sym-lit-name ty)))))
       ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
        (cat (xar-kt-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
@@ -505,6 +507,10 @@
      (let ((hn (str (car expr)))
            (args (cdr expr)))
        (cond
+         ((and (equal hn "__xar_t15_call") (pairp args))
+          (let ((rt (nth 5 (car args))))
+            (and (symbolp rt) (xar-str-eq2 (string-downcase (str rt)) "bool" "boolean"))))
+         ((and (xar-str-eq2 hn "has" "map-has") (fx= (xar-proper-list-len args) 2)) t)
          ((or (equal hn "progn") (equal hn "with-arena"))
           (and (pairp args) (xar-kt-bool-expr-p (xar-list-last args) env stbl)))
          ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp args) (pairp (cdr args)))
@@ -531,7 +537,7 @@
   (or (equal hn "cat") (equal hn "string-append") (equal hn "str-cat")
       (equal hn "str") (equal hn "sub") (equal hn "substring") (equal hn "slice")
       (equal hn "string-downcase") (equal hn "string-upcase")
-      (equal hn "int->str") (equal hn "f64->str") (equal hn "sym->str")
+      (equal hn "int->str") (equal hn "f64->str") (equal hn "sym->str") (equal hn "number-to-string")
       (equal hn "string-join") (equal hn "bytes-concat") (equal hn "string-trim")
       (equal hn "string-replace") (equal hn "format-sexp") (equal hn "char->str")
       (equal hn "read-file") (equal hn "read-line")))
@@ -548,6 +554,11 @@
      (let ((hn (str (car expr)))
            (args (cdr expr)))
        (cond
+         ((and (equal hn "__xar_t15_call") (pairp args)) (xar-kt-alien-str-ty-p (nth 5 (car args))))
+         ((and (or (equal hn "get") (equal hn "map-get") (equal hn "get-or") (equal hn "map-get-or"))
+               (pairp args) (pairp (cdr args)))
+          (let ((fld (xar-t15-sk-record-field-for (car args) (cadr args) env stbl)))
+            (and (not (null fld)) (xar-kt-alien-str-ty-p (xar-t15-record-field-type fld)))))
          ((and (null (get (xar-env-rmap env) hn)) (xar-kt-str-builtin-p hn)) t)
          ((and (equal hn "quote") (pairp args))
           (or (stringp (car args)) (symbolp (car args))))
@@ -825,8 +836,10 @@
        ((null args) "\"\"")
        ((null (cdr args)) (xar-kt-render-expr (car args) env stbl))
        (t (string-join (xar-kt-render-infix-args args env stbl nil) " + "))))
-    ((and (xar-str-eq2 hn "str" "int->str") (fx= n 1))
+    ((and (or (equal hn "str") (equal hn "int->str") (equal hn "number-to-string")) (fx= n 1))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toString()"))
+    ((and (equal hn "string-to-number") (fx= n 1))
+     (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toLong()"))
     ((and (equal hn "int") (fx= n 1))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toLong()"))
     ((and (equal hn "f64") (fx= n 1))
@@ -845,10 +858,21 @@
           (fx= n 2))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) "[" (xar-kt-render-idx-expr (cadr args) env stbl) "]"))
     ((and (or (equal hn "map-get") (equal hn "get")) (fx= n 2))
-     (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) "[" (xar-kt-render-expr (cadr args) env stbl) "]"))
+     (or (xar-t15-kt-record-get (car args) (cadr args) env stbl)
+         (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) "[" (xar-kt-render-expr (cadr args) env stbl) "]")))
     ((and (or (equal hn "map-get-or") (equal hn "get-or")) (fx= n 3))
-     (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".getOrDefault("
-          (xar-kt-render-expr (cadr args) env stbl) ", " (xar-kt-render-expr (car (cddr args)) env stbl) ")"))
+     (or (xar-t15-kt-record-get-or (car args) (cadr args) (car (cddr args)) env stbl)
+         (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".getOrDefault("
+              (xar-kt-render-expr (cadr args) env stbl) ", " (xar-kt-render-expr (car (cddr args)) env stbl) ")")))
+    ((and (xar-str-eq2 hn "has" "map-has") (fx= n 2))
+     (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".containsKey("
+          (xar-kt-render-expr (cadr args) env stbl) ")"))
+    ((and (xar-str-eq2 hn "put" "map-put") (fx= n 3))
+     (cat "(" (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) " + ("
+          (xar-kt-render-expr (cadr args) env stbl) " to " (xar-kt-render-expr (car (cddr args)) env stbl) "))"))
+    ((and (xar-str-eq2 hn "del" "map-del") (fx= n 2))
+     (cat "(" (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) " - "
+          (xar-kt-render-expr (cadr args) env stbl) ")"))
     ((and (equal hn "string-length") (fx= n 1))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".length"))
     ((and (equal hn "len") (fx= n 1))
@@ -872,6 +896,8 @@
          (hn (str hd))
          (n (xar-proper-list-len args)))
     (cond
+      ((equal hn "__xar_t15_call") (xar-t15-kt-render-call args env stbl))
+      ((equal hn "__xar_t15_generic") (xar-t15-kt-render-generic-call args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-fmt-delim (cat (xar-kt-env-lookup hn env stbl) "(") ")" (xar-kt-render-expr-list args env stbl nil) "    " nil 96))
       ((equal hn "quote") (if (pairp args) (xar-kt-render-quote (car args)) "null"))
