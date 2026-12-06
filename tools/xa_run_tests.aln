@@ -1803,7 +1803,8 @@
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
                         "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
                         "tests/exp_tsdb_test.aln" "tests/exp_tsdb_hostile_test.aln" "tests/exp_tsdb_regress_test.aln"
-                        "tests/exp_search_test.aln" "tests/exp_search_hostile_test.aln")))
+                        "tests/exp_search_test.aln" "tests/exp_search_hostile_test.aln"
+                        "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1994,7 +1995,8 @@
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
     (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
-    (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)))
+    (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
+    (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
