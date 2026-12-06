@@ -3075,7 +3075,7 @@ function xarStT12SymVecnRefine(td) {
   );
 }
 
-/** Dispatch one numbered self-test case (1..49) in an isolated temp directory for `--st-case` worker subprocesses. */
+/** Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses. */
 /** @caps (!io !fs !exec !try) */
 function xarStRunOne(idx, td) {
   switch (idx) {
@@ -3275,6 +3275,14 @@ function xarStRunOne(idx, td) {
     {
       return xarStT12SymVecnRefine(td);
     }
+    case 50n:
+    {
+      return xarStSwift(td);
+    }
+    case 51n:
+    {
+      return xarStKotlin(td);
+    }
     default:
     {
       return null;
@@ -3408,7 +3416,7 @@ function xarStCollect(i, n, td, rmap, allOk, nskip) {
 }
 
 /**
- * Orchestrate all 49 built-in `--self-test` cases (53 reported checks), report optional-tool skip counts and elapsed
+ * Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
  * time, clean up the temp dir, and return exit code 0 or 1.
  */
 /** @caps (!io !fs !exec !actors !try) */
@@ -3472,12 +3480,14 @@ function xarRunSelfTest() {
       26n,
       27n,
       5n,
-      11n
+      11n,
+      50n,
+      51n
     ];
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk, nskip] = xarStCollect(1n, 49n, td, rmap, true, 0n);
+    const [allOk, nskip] = xarStCollect(1n, 51n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + al_str(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);

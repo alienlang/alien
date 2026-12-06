@@ -2513,7 +2513,7 @@ func xarRenderProgramWithCases(forms0 any, lang any, annotate any, cases any, do
 	return xarRenderProgramDispatch(forms, lang, annotate, cases, docmap)
 }
 
-// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
+// Dispatches a (normalized) program to the compact, Go, Erlang, C++20, Swift, Kotlin, or shared py/js/ts/rust renderer.
 func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docmap any) any {
 	if alEqual(lang, "compact") {
 		return xarRenderCompact(
@@ -2527,6 +2527,10 @@ func xarRenderProgramDispatch(forms any, lang any, annotate any, cases any, docm
 		return xarRenderErlProgramDocs(forms, annotate, cases, docmap)
 	} else if alEqual(lang, "cpp") {
 		return xarRenderCppProgramFull(forms, annotate, cases, docmap)
+	} else if alEqual(lang, "swift") {
+		return xarRenderSwiftProgramFull(forms, annotate, cases, docmap)
+	} else if alEqual(lang, "kotlin") {
+		return xarRenderKotlinProgramFull(forms, annotate, cases, docmap)
 	} else {
 		r := func() any {
 			// with-arena
