@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 72" width="168" height="69" role="img" aria-label="AlienDB: AQL · Vector">
+  <defs>
+    <linearGradient id="alien-tile-db-dark-o" x1="64" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="alien-tile-db-dark-i" x1="64" y1="26" x2="64" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99f6e4"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="174.5" height="70.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.15"/>
+  <g transform="translate(10.0, 16.0) scale(0.31250)">
+    <path d="M 64 22 C 86 22 104 27 104 34 C 104 41 86 46 64 46 C 42 46 24 41 24 34 C 24 27 42 22 64 22 Z" fill="none" stroke="url(#alien-tile-db-dark-o)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 24 34 L 24 90 C 24 100 40 106 57 107" fill="none" stroke="url(#alien-tile-db-dark-o)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 104 34 L 104 90 C 104 100 88 106 71 107" fill="none" stroke="url(#alien-tile-db-dark-o)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 33 56 C 38 62 46 65 56 66" fill="none" stroke="url(#alien-tile-db-dark-i)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 95 56 C 90 62 82 65 72 66" fill="none" stroke="url(#alien-tile-db-dark-i)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 33 76 C 38 82 46 85 56 86" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 95 76 C 90 82 82 85 72 86" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 64 65 L 64 67" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 64 85 L 64 87" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="58" y="33" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienDB</text>
+  <text x="58" y="52" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" fill="#8b949e">AQL · Vector</text>
+</svg>
