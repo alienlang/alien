@@ -554,7 +554,12 @@ pub fn xcb_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         let (r0, src) = xcb_alu(op, a, b);
         let r = (if (op == 11) { xcb_so_imm(r0, a, nth(2, ins)) } else { (if (op == 12) { xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) } else { r0 }) });
-        let st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), al_or(xct_s(a), || xct_s(b)), src);
+        let fs = if (op == 37) {
+            al_or(al_at(xcb_flags(st), 0), || al_or(xct_s(a), || xct_s(b)))
+        } else {
+            al_or(xct_s(a), || xct_s(b))
+        };
+        let st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), fs, src);
         (c, st2, 0, None)
     }
 }
@@ -579,7 +584,7 @@ pub fn xcb_step_shift_k(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         st1
     };
-    (c, (if (k == 0) { st2 } else { xcb_set_flags(st2, xct_s(a), xcb_arith_src(r)) }), 0, None)
+    (c, (if (k == 0) { st2 } else { (if (k > 1) { xcb_set_flags(st2, al_or(al_at(xcb_flags(st), 0), || xct_s(a)), None) } else { xcb_set_flags(st2, xct_s(a), xcb_arith_src(r)) }) }), 0, None)
 }
 
 /// Variable shifts by cl: a secret count is a sink.
@@ -706,7 +711,7 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let b = xcb_reg(st, nth(1, ins));
         let lo = xct_mul(a, b);
         let hi = xct_data(vec![a, b]);
-        (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), xct_s(hi), None), 0, None)
+        (c, xcb_set_flags(xcb_set(xcb_set(st, 0, lo), 2, hi), al_or(al_at(xcb_flags(st), 0), || xct_s(hi)), None), 0, None)
     } else if ((op == 65) || (op == 66)) {
         let avs = vec![xcb_reg(st, 0), xcb_reg(st, 2), xcb_reg(st, nth(1, ins))];
         let r = xct_data(avs);
@@ -718,11 +723,11 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         } else {
             c
         };
-        (c1, xcb_set_flags(xcb_set(xcb_set(st, 0, r), 2, r), xct_s(r), None), 0, None)
+        (c1, xcb_set_flags(xcb_set(xcb_set(st, 0, r), 2, r), al_or(al_at(xcb_flags(st), 0), || xct_s(r)), None), 0, None)
     } else if (op == 52) {
         (c, xcb_set(st, 2, xct_mk(xct_s(xcb_reg(st, 0)), 0, 0, None, true, None, None)), 0, None)
     } else if (op == 77) {
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), xct_s(xcb_reg(st, nth(2, ins))), None), 0, None)
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mul(xcb_reg(st, nth(2, ins)), xct_const(nth(3, ins)))), al_or(al_at(xcb_flags(st), 0), || xct_s(xcb_reg(st, nth(2, ins)))), None), 0, None)
     } else if (op == 69) {
         let a = xcb_reg(st, nth(2, ins));
         (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, true, true, None, None)), xct_s(a), None), 0, None)
@@ -734,7 +739,7 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         } else {
             xct_mk(xct_s(a), 65408, 0, true, true, None, None)
         };
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_with_s(r, al_or(xct_s(r), || xct_s(a)))), xct_s(a), None), 0, None)
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_with_s(r, al_or(xct_s(r), || xct_s(a)))), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), None), 0, None)
     } else {
         xcb_step_rot(c, st, ins, idx)
     }
@@ -894,7 +899,7 @@ pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             c,
             vec![concat("g:", (nth(1, ins)).to_string())],
             None,
-            xct_s(xcb_reg(st, nth(2, ins))),
+            xct_store_taint(c, xcb_reg(st, nth(2, ins))),
             None
         ), st, 0, None)
     }
