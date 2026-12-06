@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 26 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 29 fns, 0 structs | 18 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 from typing import Annotated
@@ -1115,15 +1115,57 @@ def xao_st_test_t12_review_b(laws, tmp_dir) -> bool:
             )), tmp_dir)
     )
 
+# Wave-T14 match-binder taint part 1: direct int/num/i64 ADT & struct fields, aliases, refinements, and generic ADTs.
+# local
+# !caps: !io
+def xao_st_test_t14_match_basic(claws) -> bool:
+    return xao_all_pass(
+        xao_st_t12_prog_laws("t14-match-int-num-i64-fields", ("(data Box (Wrap (val int))) (data NBox (NWrap (val num))) (data IBox (IWrap (val i64)))\n" + "(struct S (a int) (b i64) (c num))\n" + "(def f1 ((b Box)) (match b ((Wrap v) (fx* v 8))))\n" + "(def f2 ((b NBox)) (match b ((NWrap v) (fx* v 8))))\n" + "(def f3 ((b IBox)) (match b ((IWrap v) (fx* v 8))))\n" + "(def f4 ((s S)) (match s ((S x y z) (list (fx* x 8) (fx* y 8) (fx* z 8)))))\n"), ("(data box (wrap (val int)))\n\n(data nbox (nwrap (val num)))\n\n(data ibox (iwrap (val i64)))\n\n" + "(struct s (a int) (b i64) (c num))\n\n" + "(def f1 ((b box)) (match b ((wrap v) (fx* v 8))))\n\n" + "(def f2 ((b nbox)) (match b ((nwrap v) (fx* v 8))))\n\n" + "(def f3 ((b ibox)) (match b ((iwrap v) (fxshl v 3))))\n\n" + "(def f4 ((s s)) (match s ((s x y z) (list (fx* x 8) (fxshl y 3) (fx* z 8)))))\n"), claws),
+        xao_st_t12_prog_laws("t14-match-alias-refined-fields", ("(type MyInt int) (type PosInt (int p (>= p 0))) (type (Id a) a) (type PosI64 (i64 p (>= p 0)))\n" + "(data ABox (A1 (v MyInt)) (A2 (v PosInt)) (A3 (v (Id num))) (A4 (v PosI64)))\n" + "(def f ((b ABox)) (match b ((A1 v) (fx* v 8)) ((A2 v) (fx* v 8)) ((A3 v) (fx* v 8)) ((A4 v) (fx* v 8))))\n"), ("(type myint int)\n\n(type posint (int p (>= p 0)))\n\n(type (id a) a)\n\n(type posi64 (i64 p (>= p 0)))\n\n" + "(data abox (a1 (v myint)) (a2 (v posint)) (a3 (v (id num))) (a4 (v posi64)))\n\n" + "(def f ((b abox)) (match b ((a1 v) (fx* v 8)) ((a2 v) (fx* v 8)) ((a3 v) (fx* v 8)) ((a4 v) (fxshl v 3))))\n"), claws),
+        xao_st_t12_prog_laws("t14-match-generic-adt-and-unknown", ("(data (GBox a) (GWrap (val a))) (data UBox (UWrap val))\n" + "(data (Tagged a) (Tag (id i64) (val a)))\n" + "(type GBoxInt (GBox int)) (type GBoxI64 (GBox i64))\n" + "(def f1 ((b (GBox int))) (match b ((GWrap v) (fx* v 8))))\n" + "(def f2 ((b (GBox num))) (match b ((GWrap v) (fx* v 8))))\n" + "(def f3 ((b (GBox any))) (match b ((GWrap v) (fx* v 8))))\n" + "(def (f4 a) ((b (GBox a))) (match b ((GWrap v) (fx* v 8))))\n" + "(def f5 (b) (match b ((GWrap v) (fx* v 8))))\n" + "(def f6 ((b (GBox i64))) (match b ((GWrap v) (fx* v 8))))\n" + "(def f7 ((b GBoxInt)) (match b ((GWrap v) (fx* v 8))))\n" + "(def f8 ((b GBoxI64)) (match b ((GWrap v) (fx* v 8))))\n" + "(def f9 ((b UBox)) (match b ((UWrap v) (fx* v 8))))\n" + "(def f10 ((t (Tagged i64))) (match t ((Tag id v) (list (fx* id 8) (fx* v 8)))))\n"), ("(data (gbox a) (gwrap (val a)))\n\n(data ubox (uwrap val))\n\n" + "(data (tagged a) (tag (id i64) (val a)))\n\n" + "(type gboxint (gbox int))\n\n(type gboxi64 (gbox i64))\n\n" + "(def f1 ((b (gbox int))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f2 ((b (gbox num))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f3 ((b (gbox any))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def (f4 a) ((b (gbox a))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f5 (b) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f6 ((b (gbox i64))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f7 ((b gboxint)) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f8 ((b gboxi64)) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def f9 ((b ubox)) (match b ((uwrap v) (fx* v 8))))\n\n" + "(def f10 ((t (tagged i64))) (match t ((tag id v) (list (fxshl id 3) (fx* v 8)))))\n"), claws)
+    )
+
+# Wave-T14 match-binder taint part 2: nested patterns, wildcards, or-patterns, module-qualified variants,
+# shadowing/non-leakage, escape through match return values, and review triggers (alias shadowing tparam,
+# unchecked generic type arguments and list/vec elements, and recv-match top-level binders).
+# local
+# !caps: !io
+def xao_st_test_t14_match_advanced(claws) -> bool:
+    return xao_all_pass(
+        xao_st_t12_prog_laws("t14-match-nested-or-wildcard", ("(data (GBox a) (GWrap (val a))) (data IBox (IWrap (val i64))) (data Pair2 (MkP (a int) (b i64)))\n" + "(data Mix (MInt (x int)) (MI64 (y i64)) (MI64B (z i64)))\n" + "(def n1 ((bb (GBox (GBox int)))) (match bb ((GWrap (GWrap v)) (fx* v 8))))\n" + "(def n2 ((bb (GBox IBox))) (match bb ((GWrap (IWrap v)) (fx* v 8))))\n" + "(def n3 ((xs (list int)) (ys (list i64))) (list (match xs ((cons h _) (fx* h 8)) (_ 0)) (match ys ((cons h _) (fx* h 8)) (_ 0))))\n" + "(def n4 ((p Pair2)) (match p ((MkP _ y) (fx* y 8))))\n" + "(def o1 ((m Mix)) (match m ((or (MInt v) (MI64 v)) (fx* v 8)) (_ 0)))\n" + "(def o2 ((m Mix)) (match m ((or (MI64 v) (MInt v)) (fx* v 8)) (_ 0)))\n" + "(def o3 ((m Mix)) (match m ((or (MI64 v) (MI64B v)) (fx* v 8)) (_ 0)))\n"), ("(data (gbox a) (gwrap (val a)))\n\n(data ibox (iwrap (val i64)))\n\n(data pair2 (mkp (a int) (b i64)))\n\n" + "(data mix (mint (x int)) (mi64 (y i64)) (mi64b (z i64)))\n\n" + "(def n1 ((bb (gbox (gbox int)))) (match bb ((gwrap (gwrap v)) (fx* v 8))))\n\n" + "(def n2 ((bb (gbox ibox))) (match bb ((gwrap (iwrap v)) (fxshl v 3))))\n\n" + "(def n3 ((xs (list int)) (ys (list i64))) (list (match xs ((cons h _) (fx* h 8)) (_ 0)) (match ys ((cons h _) (fx* h 8)) (_ 0))))\n\n" + "(def n4 ((p pair2)) (match p ((mkp _ y) (fxshl y 3))))\n\n" + "(def o1 ((m mix)) (match m ((or (mint v) (mi64 v)) (fx* v 8)) (_ 0)))\n\n" + "(def o2 ((m mix)) (match m ((or (mi64 v) (mint v)) (fx* v 8)) (_ 0)))\n\n" + "(def o3 ((m mix)) (match m ((or (mi64 v) (mi64b v)) (fxshl v 3)) (_ 0)))\n"), claws),
+        xao_st_t12_prog_laws("t14-match-module-qualified", ("(module m (export Box Wrap IBox IWrap GBox GWrap) (type PrivInt int)\n" + "  (data Box (Wrap (val PrivInt))) (data IBox (IWrap (val i64))) (data (GBox a) (GWrap (val a)))\n" + "  (def inside ((b Box)) (match b ((Wrap v) (fx* v 8)))))\n" + "(import m :as mm)\n" + "(def q1 ((b m/Box)) (match b ((m/Wrap v) (fx* v 8))))\n" + "(def q2 ((b mm/Box)) (match b ((mm/Wrap v) (fx* v 8))))\n" + "(def q3 ((b m/IBox)) (match b ((m/IWrap v) (fx* v 8))))\n" + "(def q4 ((b (m/GBox int))) (match b ((mm/GWrap v) (fx* v 8))))\n" + "(def q5 ((b (m/GBox i64))) (match b ((mm/GWrap v) (fx* v 8))))\n"), ("(module m (export box wrap ibox iwrap gbox gwrap) (type privint int) " + "(data box (wrap (val privint))) (data ibox (iwrap (val i64))) (data (gbox a) (gwrap (val a))) " + "(def inside ((b box)) (match b ((wrap v) (fx* v 8)))))\n\n" + "(import m :as mm)\n\n" + "(def q1 ((b m/box)) (match b ((m/wrap v) (fx* v 8))))\n\n" + "(def q2 ((b mm/box)) (match b ((mm/wrap v) (fx* v 8))))\n\n" + "(def q3 ((b m/ibox)) (match b ((m/iwrap v) (fxshl v 3))))\n\n" + "(def q4 ((b (m/gbox int))) (match b ((mm/gwrap v) (fx* v 8))))\n\n" + "(def q5 ((b (m/gbox i64))) (match b ((mm/gwrap v) (fx* v 8))))\n"), claws),
+        xao_st_t12_prog_laws("t14-match-review-tparam-shadow-and-unchecked", ("(type a i64)\n" + "(type MyI i64)\n" + "(data Mono (MkMono (x MyI)))\n" + "(data (GBox a) (GWrap (val a)))\n" + "(def o7 ((b (GBox int))) -> int (match (if (null b) b b) ((GWrap v) (fx* v 8))))\n" + "(def o10 ((b any)) (match b ((GWrap v) (fx* v 8)) (_ 0)))\n" + "(def o11 (b) (match b ((GWrap v) (fx* v 8)) (_ 0)))\n" + "(def o16 ((b (GBox i64))) (match b ((GWrap v) (fx* v 8))))\n" + "(def o19 ((xs (list i64))) (match xs ((cons h _) (fx* h 8)) (_ 0)))\n" + "(def (f MyI) ((m Mono) (b (GBox MyI))) (list (match m ((MkMono x) (fx* x 8))) (match b ((GWrap v) (fx* v 8)))))\n" + "(def rv () !actors (recv-match (m (fx* m 8))))\n"), ("(type a i64)\n\n(type myi i64)\n\n(data mono (mkmono (x myi)))\n\n(data (gbox a) (gwrap (val a)))\n\n" + "(def o7 ((b (gbox int))) -> int (match b ((gwrap v) (fx* v 8))))\n\n" + "(def o10 ((b any)) (match b ((gwrap v) (fx* v 8)) (_ 0)))\n\n" + "(def o11 (b) (match b ((gwrap v) (fx* v 8)) (_ 0)))\n\n" + "(def o16 ((b (gbox i64))) (match b ((gwrap v) (fx* v 8))))\n\n" + "(def o19 ((xs (list i64))) (match xs ((cons h _) (fx* h 8)) (_ 0)))\n\n" + "(def (f myi) ((m mono) (b (gbox myi))) (list (match m ((mkmono x) (fxshl x 3))) (match b ((gwrap v) (fx* v 8)))))\n\n" + "(def rv nil !actors (recv-match (m (fx* m 8))))\n"), claws),
+        xao_st_t12_prog_laws("t14-match-shadowing-and-escape", ("(data Box (Wrap (val int)) (Plain (n i64)))\n" + "(def s1 ((b Box) (v i64)) (list (match b ((Wrap v) (list (let ((v 5)) (fx* v 8)) (fx* v 8))) ((Plain _) (fx* v 8))) (fx* v 8)))\n" + "(def s2 ((b Box)) (fx* (match b ((Wrap v) v) ((Plain n) n)) 8))\n" + "(def s3 ((b Box)) (let ((x (match b ((Wrap v) v) ((Plain n) n)))) (fx* x 8)))\n" + "(def s4 ((b Box)) (match b ((Wrap v) :when (> (fx* v 8) 0) 1) (_ 0)))\n"), ("(data box (wrap (val int)) (plain (n i64)))\n\n" + "(def s1 ((b box) (v i64)) (list (match b ((wrap v) (list (let ((v 5)) (fxshl v 3)) (fx* v 8))) ((plain _) (fxshl v 3))) (fxshl v 3)))\n\n" + "(def s2 ((b box)) (fx* (match b ((wrap v) v) ((plain n) n)) 8))\n\n" + "(def s3 ((b box)) (let ((x (match b ((wrap v) v) ((plain n) n)))) (fx* x 8)))\n\n" + "(def s4 ((b box)) (match b ((wrap v) :when (> (fx* v 8) 0) 1) (_ 0)))\n"), claws)
+    )
+
+# Wave-T14 live BigInt parity tests: verify original and custom-law-optimized binaries produce identical results
+# across monomorphic int, generic (Box int)/(Box i64) with alias shadowing and untyped construction, and list cons.
+# local
+# !caps: (!io !fs !exec !try)
+def xao_st_test_t14_match_live(laws, tmp_dir) -> bool:
+    blaws = (
+        lambda r:
+            (laws if (head(r) is None) else xao_append_fast(laws, tail(r)))
+    )(xao_parse_law_forms([[sym("law"), sym("t14-big"), [sym("x")], [sym("*"), sym("x"), 8], [sym("fxshl"), sym("x"), 3]]]))
+    return xao_all_pass(
+        xao_st_t12_live_parity("t14-live-match-bigint-parity", ("(data MBox (MWrap (val int)))\n" + "(data (GBox a) (GWrap (val a)))\n" + "(def f1 ((b MBox)) -> int (match b ((MWrap v) (* v 8))))\n" + "(def f2 ((b (GBox int))) -> int (match b ((GWrap v) (* v 8))))\n" + "(def f3 ((bb (GBox (GBox int)))) -> int (match bb ((GWrap (GWrap v)) (* v 8))))\n" + "(def xa-cli-main () !io\n" + "  (let ((big 1000000000000000000000))\n" + "    (print (f1 (MWrap big)))\n" + "    (print (f2 (GWrap big)))\n" + "    (print (f3 (GWrap (GWrap big))))\n" + "    0))\n"), blaws, tmp_dir),
+        xao_st_t12_live_parity("t14-live-review-triggers-parity", ("(type a i64)\n" + "(data (GBox a) (GWrap (val a)))\n" + "(data IBox (IWrap (val i64)))\n" + "(def o7 ((b (GBox int))) -> int (match (if (null b) b b) ((GWrap v) (* v 8))))\n" + "(def o10 ((b any)) (match b ((GWrap v) (* v 8)) (_ 0)))\n" + "(def o11 (b) (match b ((GWrap v) (* v 8)) (_ 0)))\n" + "(def o16 ((b (GBox i64))) (match b ((GWrap v) (* v 8))))\n" + "(def o18 ((b IBox)) (match b ((IWrap v) (* v 8))))\n" + "(def o19 ((xs (list i64))) (match xs ((cons h _) (* h 8)) (_ 0)))\n" + "(def wrap (x) (GWrap x))\n" + "(def mkl (x) (list x))\n" + "(def xa-cli-main () !io\n" + "  (let ((big 1000000000000000000000))\n" + "    (print (o7 (GWrap big)))\n" + "    (print (o10 (GWrap big)))\n" + "    (print (o11 (GWrap big)))\n" + "    (print (o16 (wrap big)))\n" + "    (print (o18 (IWrap 5)))\n" + "    (print (o19 (mkl big)))\n" + "    0))\n"), blaws, tmp_dir),
+        xao_st_t12_live_parity("t14-live-raw-struct-and-generic-accessor-parity", ("(struct S (x i64))\n" + "(data (GBox a) (GWrap (val a)))\n" + "(data OuterG (OGWrap (inner (GBox int))))\n" + "(def f ((s S)) (match s ((S x) (* x 8))))\n" + "(def g ((s S)) (* (S-x s) 8))\n" + "(def param-gbox ((b (GBox int))) (* (GWrap-val b) 8))\n" + "(def match-gacc ((o OuterG)) (match o ((OGWrap b) (* (GWrap-val b) 8))))\n" + "(def xa-cli-main () !io\n" + "  (let ((s (make-S 2000000000000000000)) (big 1000000000000000000000))\n" + "    (print (f s))\n" + "    (print (g s))\n" + "    (print (param-gbox (GWrap big)))\n" + "    (print (match-gacc (OGWrap (GWrap big))))\n" + "    0))\n"), blaws, tmp_dir)
+    )
+
 # Wave-T12 acceptance and preservation gate: alien-opt must never corrupt the three new surface forms while it
 # keeps optimizing the rest of the same program.
 # !caps: (!io !fs !exec !try)
 def xao_st_test_t12(laws, tmp_dir) -> bool:
+    claws = xao_st_t12_custom_laws(laws)
     return xao_all_pass(
         xao_st_test_t12_symbol_types(laws),
         xao_st_test_t12_length_vars(laws),
         xao_st_test_t12_refinements(laws),
         xao_st_test_t12_review(laws),
-        xao_st_test_t12_review_b(laws, tmp_dir)
+        xao_st_test_t12_review_b(laws, tmp_dir),
+        xao_st_test_t14_match_basic(claws),
+        xao_st_test_t14_match_advanced(claws),
+        xao_st_test_t14_match_live(laws, tmp_dir)
     )
 

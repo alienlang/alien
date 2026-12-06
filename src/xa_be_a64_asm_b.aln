@@ -1183,7 +1183,7 @@
       and-r bic-r orr-r eor-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       smulh umulh sdiv udiv madd msub
       orr-bm orr-bm0 eor-bm eor-bm0
-      lslv lsrv asrv rorv rorv32 ror-i32 ror-i64 rbit clz rev rev32 neg-r mvn-r
+      lslv lsrv asrv rorv rorv32 ror-i32 rbit clz rev rev32 neg-r mvn-r
       cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x fmov-xd fmov-xs fcvtzs-xd
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
       ldr-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -1399,7 +1399,7 @@
        (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
       (movk
        (xa-be-a64-peep-gbit (cadr ins)))
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
         ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -1472,7 +1472,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-        mul smulh umulh madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
+        mul smulh umulh madd msub lslv lsrv asrv rorv rorv32 ror-i32
         ubfm sbfm rbit clz rev rev32 neg-r mvn-r
         cset csel csinc csinv csneg adr-lbl adr-lbl-add
         fmov-xd fmov-xs fcvtzs-xd
@@ -1490,7 +1490,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-        mul smulh umulh sdiv udiv madd msub lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
+        mul smulh umulh sdiv udiv madd msub lslv lsrv asrv rorv rorv32 ror-i32
         ubfm sbfm rbit clz rev rev32 neg-r mvn-r
         cset csel csinc csinv csneg adr-lbl adr-lbl-add adr-ldr-x
         fmov-xd fmov-xs fcvtzs-xd

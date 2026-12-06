@@ -784,7 +784,7 @@ function xavAmirRtDataLblP(lbl) {
 
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
- * FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
+ * FSGSBASE 177..178, paddb 179);
  * `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
  */
 /** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls */
@@ -794,14 +794,8 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) ||
-      (op < 0n) ||
-      (op > 183n) ||
-      (op === 146n) ||
-      (op === 147n) ||
-      (op === 149n) ||
-      (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..183: " + al_str(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 181n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..181: " + al_str(op));
     } else if (((op === 177n) || (op === 178n))) {
       if ((!((alen === 2n) && al_truthy(xavRegOkP(nth(1n, ins)))))) {
         return (fnName + "@" + al_str(idx) + ": invalid FSGSBASE reg operand in op " + al_str(op));
@@ -976,16 +970,6 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         return null;
       } else {
         return (fnName + "@" + al_str(idx) + ": invalid xor-rr32 operands");
-      }
-    } else if ((op === 183n)) {
-      if (((alen === 3n) &&
-        al_truthy(xavRegOkP(nth(1n, ins))) &&
-        numberp(nth(2n, ins)) &&
-        (nth(2n, ins) >= 0n) &&
-        (nth(2n, ins) <= 63n))) {
-        return null;
-      } else {
-        return (fnName + "@" + al_str(idx) + ": rotate immediate out of 0..63 in op 183");
       }
     } else {
       return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, op, alen);

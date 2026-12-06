@@ -1118,7 +1118,11 @@ func xalAvalWrapValGuard(ty any, valExpr any, bodyExpr any, tenv any, allowBig a
 	tps := func() any { if ((!(tenv == nil)) && (alLen(tenv) >= 5)) { return alAt(tenv, 4) }; return nil }()
 	u := xalUnwrapOptType(ty, nil)
 	isOpt := alHead(u)
-	inner := xalUnwrapStructType(alTail(u), tenv)
+	raw := alTail(u)
+	inner := xalUnwrapStructType(
+		func() any { if alTruthy(xalT14RefTypeP(raw)) { return alHead(alTail(raw)) }; return raw }(),
+		tenv,
+	)
 	unmFn := func() any { if alTruthy(isOpt) { return "aGuardOptUnmodelled" }; return "aGuardUnmodelled" }()
 	if (inner == nil) {
 		return bodyExpr
@@ -2139,7 +2143,14 @@ func xalDarecAllParams(darec any) any {
 
 // Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
-	if (ty == nil) {
+	if alTruthy(xalT14RefTypeP(ty)) {
+		return alOr(
+			xalT14RefKind(ty, tpEnv, smap, dmap),
+			func() any {
+				return xalTypeKindIn(alHead(alTail(ty)), tpEnv, smap, dmap, allowAval)
+			},
+		)
+	} else if (ty == nil) {
 		if alTruthy(allowAval) {
 			return alSym("aval")
 		} else {
@@ -2302,7 +2313,14 @@ func xalFieldTypeKindIn(ty any, tpEnv any, smap any, dmap any) any {
 
 // Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 func xalAvalFieldGuardedP(ty any, tps any, tpEnv any, smap any, dmap any) any {
-	if (ty == nil) {
+	if alTruthy(xalT14RefTypeP(ty)) {
+		return alAnd(
+			(xalT14RefKind(ty, tpEnv, smap, dmap) == nil),
+			func() any {
+				return xalAvalFieldGuardedP(alHead(alTail(ty)), tps, tpEnv, smap, dmap)
+			},
+		)
+	} else if (ty == nil) {
 		return nil
 	} else if (!(xalVecTypeLen(ty) == nil)) {
 		return true
@@ -2351,6 +2369,8 @@ func xalKindLeanArgs(ks any, acc any) any {
 func xalKindLeanTypeInner(k any, topP any) any {
 	if (pairp(k) && alTruthy(xalnTagP(k, alSym("utd")))) {
 		return xalKindLeanTypeInner(alTail(k), topP)
+	} else if alTruthy(xalT14RefKindP(k)) {
+		return alCat("(Subtype (α := ", xalKindLeanType(alHead(alTail(k))), ") ", alHead(alTail(alTail(k))), ")")
 	} else if alEq(k, alSym("int")) {
 		return "Int"
 	} else if alEq(k, alSym("float")) {
@@ -2437,7 +2457,14 @@ func xalTypeToLeanArgs(tys any, tpset any, smap any, dmap any, acc any) any {
 
 // Translates an Alien type expression (with generic type variables in scope) into Lean 4 type syntax.
 func xalTypeToLeanInner(ty any, tpset any, smap any, dmap any, topP any) any {
-	if (ty == nil) {
+	if alTruthy(xalT14RefTypeP(ty)) {
+		k := xalT14RefKind(ty, nil, smap, dmap)
+		if (k == nil) {
+			return xalTypeToLeanInner(alHead(alTail(ty)), tpset, smap, dmap, topP)
+		} else {
+			return xalKindLeanType(k)
+		}
+	} else if (ty == nil) {
 		return "AVal"
 	} else if symbolp(ty) {
 		if ((!(tpset == nil)) && (!(member(ty, tpset) == nil))) {

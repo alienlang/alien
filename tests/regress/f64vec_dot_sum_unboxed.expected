@@ -1,1 +1,0 @@
-(9000.0 120000.0 0.0 0.0 3.7416573867739413 nil nil nil t 10.0 7.5 20.0 9.0 (6.0 14.0) "f64-vec operation expects an f64-vec, got pair\n" "f64-vec operation expects an f64-vec, got integer\n" "Index out of bounds\n" "f64-vec operation expects an f64-vec, got string\n" "f64-vec operation expects an f64-vec, got i64-vec\n")

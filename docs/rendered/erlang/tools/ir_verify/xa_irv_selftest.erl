@@ -594,7 +594,7 @@ xav_air_mir_pos_group_02() ->
         )
     ].
 
-%% Positive MIR fixtures 03, entries 32-46 of xav-air-mir-positive-tests, in original suite order.
+%% Positive MIR fixtures 03, entries 32-45 of xav-air-mir-positive-tests, in original suite order.
 % local
 % -spec xav_air_mir_pos_group_03() -> list().
 xav_air_mir_pos_group_03() ->
@@ -768,13 +768,6 @@ xav_air_mir_pos_group_03() ->
             0,
             true,
             [[0, "xfn_o2r37_pos_4"], [18, 5], [1, 5, 4], [20, 0], [15, 11, "xfn:foo_xjtbl_1"], [59, 11], [15, 11, "std_xfn:foo_xclo_1"], [59, 11], [1, 4, 5], [19, 5], [21]]
-        ),
-        xav_amir_pos(
-            "air-mir-pos-r16-ror64-op183",
-            "xfn_r16r_pos_1",
-            0,
-            true,
-            [[0, "xfn_r16r_pos_1"], [1, 0, 7], [183, 0, 33], [1, 1, 6], [183, 1, 1], [183, 1, 63], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-o2r37-quad-label-lrip-classes",
@@ -1565,9 +1558,7 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"),
         al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182")
+        al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ].
 
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative

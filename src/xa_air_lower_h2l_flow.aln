@@ -342,8 +342,8 @@
          (t nil))))
     (t nil)))
 
-;; Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
-;; typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
+;; Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, or a
+;; typed `f64-vec` element read) eligible for box elision.
 (def xa-air-h2l-is-f64-box-cand-p (op args orig-args dsts attrs valtbl blocks kmap)
   (if (not (and (pairp dsts) (null (cdr dsts))))
     nil
@@ -374,7 +374,6 @@
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
               t)
              ((xa-air-h2l-tvec-float-p (xa-air-h2l-tvec-ref-kind cname args orig-args dsts attrs kmap valtbl)) t)
-             ((xa-air-h2l-f64v-red-p cname args (nth 0 (car dsts)) valtbl) t)
              ((xa-air-h2l-word-f64-p cname args valtbl) t)
              (t nil))))
         (t nil)))))

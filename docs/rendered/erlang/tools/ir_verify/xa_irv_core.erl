@@ -1189,8 +1189,8 @@ xav_rt_xmm_partial_map() ->
         15,
         M1
     ),
-    M3 = al_put(al_put(M2, "rt_b_f64_vec_sum", 31), "rt_b_f64_vec_sum_u", 31),
-    M4 = al_put(al_put(M3, "rt_b_f64_vec_dot", 63), "rt_b_f64_vec_dot_u", 63),
+    M3 = al_put(M2, "rt_b_f64_vec_sum", 31),
+    M4 = al_put(M3, "rt_b_f64_vec_dot", 63),
     M5 = al_put(M4, "rt_b_bytes_skip_ws", 255),
     M6 = al_put(M5, "rt_b_f64_vec_axpy", 511),
     M7 = al_put(M6, "rt_fbip_f64_vec_axpy", 511),

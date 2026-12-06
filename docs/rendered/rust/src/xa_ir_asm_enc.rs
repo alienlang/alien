@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -94,9 +94,6 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
             } else {
                 3
             }
-        }
-        183 => {
-            4
         }
         138 => {
             if (nth(1, ins) >= 8) {
@@ -941,12 +938,6 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         137 => {
             xa_enc_ror32_raw(nth(1, ins), nth(2, ins), acc)
         }
-        183 => {
-            xa_enc_ror64_raw(nth(1, ins), nth(2, ins), acc)
-        }
-        182 => {
-            panic!("{}", "xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
-        }
         138 => {
             xa_enc_bswap32_raw(nth(1, ins), acc)
         }
@@ -1200,17 +1191,6 @@ pub fn xa_enc_ror32_raw(dst: Val, cnt: Val, acc: Val) -> Val {
         cons(xa_pk4(65, 193, mrm, c), acc)
     } else {
         cons(xa_pk3(193, mrm, c), acc)
-    }
-}
-
-/// Encode the 64-bit rotate `ror r64, imm8` (REX.W 0xC1 /1 ib, always 4 bytes) emitted for the AIR-L rotate idiom.
-pub fn xa_enc_ror64_raw(dst: Val, cnt: Val, acc: Val) -> Val {
-    let d = xa_chk_reg16(dst, "ror-ri64");
-    let mrm = xa_modrm(3, 1, xa_reg_lo(d));
-    if ((cnt >= 0) && (cnt <= 63)) {
-        cons(xa_pk4(xa_rex(1, 0, 0, xa_reg_hi(d)), 193, mrm, cnt), acc)
-    } else {
-        panic!("{}", concat("ror-ri64: rotate count out of range 0..63: ", cnt.to_string()));
     }
 }
 
@@ -4077,7 +4057,7 @@ pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
         19 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 145 | 148 | 163 | 183 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 138 | 139 | 141 | 143 | 145 | 148 | 163 => {
             let d = nth(1, ins);
             (!((d == 4) || (d == 5)))
         }

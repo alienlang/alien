@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 188 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -980,7 +980,7 @@ function xaoVarIsNumTypedP(s, intVars) {
 /** Return true if a variable is statically known to hold a proper list. */
 /** @param {string} s @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoVarIsListP(s, intVars) {
-  return al_eq(al_map_get_or(intVars, s, null), sym("list"));
+  return xaoIvkListP(al_map_get_or(intVars, s, null));
 }
 
 /** Return the final element of a non-empty proper list. */
@@ -1392,7 +1392,7 @@ function xaoTotalExprCtxP(expr, shadow, intVars, tctx) {
       const ivk = al_map_get_or(intVars, expr, null);
       return (
         al_eq(al_map_get_or(shadow, expr, null), true) ||
-        (al_bool((!(ivk === null))) && al_bool((!(al_eq(ivk, sym("non-int"))))))
+        (al_bool((!(ivk === null))) && al_bool((!al_truthy(xaoIvkNonIntP(ivk)))))
       );
     } else {
       return true;
@@ -1929,43 +1929,827 @@ function xaoExactIntSafeLawP(rname) {
   );
 }
 
+/** Unwrap nested `#(ty-in inner-ty inner-al)` scope wrappers so a substituted type argument resolves in its defining alias map. */
+// local
+function xaoUnwrapTyEnv(ty, al) {
+  if ((vecp(ty) && (al_len(ty) === 3n) && al_eq(al_at(ty, 0n), sym("ty-in")))) {
+    return xaoUnwrapTyEnv(al_at(ty, 1n), al_at(ty, 2n));
+  } else {
+    return [ty, al];
+  }
+}
+
 /**
- * Iterative scan for a variable of declared `int` or `num` type anywhere inside an expression, vectors and quoted
- * subforms included, so the fail-closed fixnum guard never misses an operand buried in a nested form; `num-only`
- * narrows the scan to the numeric kind alone.
+ * Bind every type parameter of a generic ADT/struct declaration to an opaque `#(ty-unknown)` sentinel so
+ * declaration type parameters shadow same-named aliases and never trust unchecked generic type arguments.
  */
 // local
-/** @param {readonly unknown[]} stk @param {XaoSymAnyMap} intVars @param {boolean} numOnly @returns {boolean} */
-function xaoExprHasKindLoop(stk, intVars, numOnly) {
+function xaoBindTyUnknown(tparams, acc) {
+  if ((tparams === null)) {
+    return acc;
+  } else {
+    return xaoBindTyUnknown(tail(tparams), mapPut(acc, head(tparams), [sym("ty-unknown")]));
+  }
+}
+
+/** Bind generic type parameter names to `(vec 'ty-in arg-ty arg-al)` entries for positional instantiation. */
+// local
+function xaoBindTySubst(tparams, args, argAl, acc) {
+  if (((tparams === null) || (args === null))) {
+    return acc;
+  } else {
+    return xaoBindTySubst(tail(tparams), tail(args), argAl, mapPut(acc, head(tparams), [sym("ty-in"), head(args), argAl]));
+  }
+}
+
+/** Map `xao-subst-ty-vars` over a list of type argument expressions. */
+// local
+/** @param {bigint} depth */
+function xaoSubstTyList(xs, subst, depth, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaoSubstTyList(tail(xs), subst, depth, cons(xaoSubstTyVars(head(xs), subst, depth), acc));
+  }
+}
+
+/** Substitute generic type parameters in a field or alias body type expression, preserving each argument's defining alias scope. */
+// local
+/** @param {bigint} depth */
+function xaoSubstTyVars(ty, subst, depth) {
+  if (((subst === null) || (depth >= 24n))) {
+    return ty;
+  } else if ((vecp(ty) &&
+    (al_len(ty) >= 1n) &&
+    (al_eq(al_at(ty, 0n), sym("ty-in")) || al_eq(al_at(ty, 0n), sym("ty-unknown"))))) {
+    return ty;
+  } else {
+    const base = xaoDeclTypeBase(ty, 0n);
+    if (al_truthy(xaoNonNilSymP(base))) {
+      const s = stringDowncase(al_str(base));
+      if (subst.has(s)) {
+        return subst.get(s);
+      } else {
+        return base;
+      }
+    } else if ((pairp(base) && al_truthy(xaoProperListP(base)))) {
+      if (al_eq(head(base), sym("quote"))) {
+        return base;
+      } else {
+        return cons(head(base), xaoSubstTyList(tail(base), subst, al_wrap((depth + 1n)), null));
+      }
+    } else {
+      return base;
+    }
+  }
+}
+
+/**
+ * Resolve a type expression through `#(ty-in ...)` wrappers, Wave-T12 refinements, and `(type ...)` aliases (plain and generic)
+ * until reaching a non-alias head, returning `(values resolved-ty resolved-al)` or `(values nil al)` on cycle/overflow.
+ */
+// local
+/** @param {bigint} depth */
+function xaoResolveTypeHead(ty, al, visiting, depth) {
+  const [ty1, al1] = xaoUnwrapTyEnv(ty, al);
+  const base = xaoDeclTypeBase(ty1, 0n);
+  if ((depth >= 24n)) {
+    return [null, al1];
+  } else if (al_truthy(xaoNonNilSymP(base))) {
+    const s = stringDowncase(al_str(base));
+    if (((!(al1 === null)) && (!visiting.has(s)) && al1.has(s))) {
+      const entry = al1.get(s);
+      if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
+        const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
+        return xaoResolveTypeHead(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
+      } else {
+        return [base, al1];
+      }
+    } else {
+      return [base, al1];
+    }
+  } else if ((pairp(base) && al_truthy(xaoProperListP(base)) && al_truthy(xaoNonNilSymP(head(base))))) {
+    const hs = stringDowncase(al_str(head(base)));
+    const args = tail(base);
+    if (((!(al1 === null)) && (!visiting.has(hs)) && al1.has(hs))) {
+      const entry = al1.get(hs);
+      if ((vecp(entry) &&
+        al_eq(al_at(entry, 0n), sym("alias")) &&
+        (!(al_at(entry, 1n) === null)) &&
+        (xaoProperListLen(args) === xaoProperListLen(al_at(entry, 1n))))) {
+        const subst = xaoBindTySubst(al_at(entry, 1n), args, al1, new Map());
+        const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
+        const inst = xaoSubstTyVars(al_at(entry, 2n), subst, 0n);
+        return xaoResolveTypeHead(inst, eal, mapPut(visiting, hs, true), al_wrap((depth + 1n)));
+      } else {
+        return [base, al1];
+      }
+    } else {
+      return [base, al1];
+    }
+  } else {
+    return [base, al1];
+  }
+}
+
+/** Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`. */
+// local
+/** @returns {boolean} */
+function xaoTypeIsI64P(ty, al) {
+  const [rty, _ral] = xaoResolveTypeHead(ty, al, new Map(), 0n);
+  return xaoI64TypeP(rty);
+}
+
+/**
+ * True when 1..6 field types all resolve to `i64`: the compiler stores such a monomorphic struct's fields as raw 64-bit
+ * integers, so a field read may exceed the fix61 range and must be treated as an exact `int`.
+ */
+/** @param {readonly unknown[]} ftys @returns {boolean} */
+function xaoRawI64FtysP(ftys, al) {
+  const n = xaoProperListLen(ftys);
+  return ((n >= 1n) ? ((n <= 6n) ? xaoAllI64TysP(ftys, al) : null) : null);
+}
+
+/** True when every type in the list resolves to `i64`. */
+// local
+/** @param {readonly unknown[]} ftys @returns {boolean} */
+function xaoAllI64TysP(ftys, al) {
+  if ((ftys === null)) {
+    return true;
+  } else if (al_truthy(xaoTypeIsI64P(head(ftys), al))) {
+    return xaoAllI64TysP(tail(ftys), al);
+  } else {
+    return null;
+  }
+}
+
+/** One `int` type per field, the binder typing of a raw all-`i64` struct. */
+// local
+/** @param {readonly unknown[]} ftys @returns {readonly unknown[]} */
+function xaoIntFtys(ftys, acc) {
+  if ((ftys === null)) {
+    return acc;
+  } else {
+    return xaoIntFtys(tail(ftys), cons(sym("int"), acc));
+  }
+}
+
+/** Recognize built-in non-exact-int, non-num primitive and container type names that cannot hold a BigInt directly. */
+// local
+/** @param {string} s @returns {boolean} */
+function xaoKnownNonNumPrimP(s) {
+  return (
+    al_equal(s, "str")
+      ? true
+      : (
+        al_equal(s, "string")
+          ? true
+          : (
+            al_equal(s, "bool")
+              ? true
+              : (
+                al_equal(s, "boolean")
+                  ? true
+                  : (
+                    al_equal(s, "sym")
+                      ? true
+                      : (
+                        al_equal(s, "symbol")
+                          ? true
+                          : (
+                            al_equal(s, "f64")
+                              ? true
+                              : (
+                                al_equal(s, "float")
+                                  ? true
+                                  : (
+                                    al_equal(s, "pid")
+                                      ? true
+                                      : (
+                                        al_equal(s, "slice")
+                                          ? true
+                                          : (
+                                            al_equal(s, "nil")
+                                              ? true
+                                              : (
+                                                al_equal(s, "fn")
+                                                  ? true
+                                                  : (
+                                                    al_equal(s, "function")
+                                                      ? true
+                                                      : (
+                                                        al_equal(s, "vec")
+                                                          ? true
+                                                          : (
+                                                            al_equal(s, "!vec")
+                                                              ? true
+                                                              : (
+                                                                al_equal(s, "list")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(s, "pvec")
+                                                                      ? true
+                                                                      : (
+                                                                        al_equal(s, "map")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(s, "!map")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(s, "pair")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(s, "tuple")
+                                                                                      ? true
+                                                                                      : (al_equal(s, "future") ? true : al_or(xaoTypedVecCtorP(s), () => xaoUniqTypedVecCtorP(s)))
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
+      )
+  );
+}
+
+/** Scan members of an `(or ...)` union type for `int`/`num`/unknown taint, returning `'num`, `'exact-int`, or nil. */
+// local
+/** @param {bigint} depth @param {boolean} hasExact @param {boolean} hasOther */
+function xaoUnionTaintLoop(ms, al, visiting, depth, hasExact, hasOther) {
+  if ((ms === null)) {
+    if ((!al_truthy(hasExact))) {
+      return null;
+    } else if (al_truthy(hasOther)) {
+      return sym("num");
+    } else {
+      return sym("exact-int");
+    }
+  } else {
+    const m = head(ms);
+    const tk = xaoTypeTaintKind(m, al, visiting, depth);
+    if (al_eq(tk, sym("num"))) {
+      return sym("num");
+    } else if (al_eq(tk, sym("exact-int"))) {
+      return xaoUnionTaintLoop(tail(ms), al, visiting, depth, true, hasOther);
+    } else {
+      return xaoUnionTaintLoop(tail(ms), al, visiting, depth, hasExact, (al_truthy(hasOther) ? hasOther : al_bool((!(al_truthy(xaoTypeIsI64P(m, al)))))));
+    }
+  }
+}
+
+/**
+ * Classify a type expression for fail-closed match-binder taint: `'exact-int` for `int`/`integer`, `'num` for `num`/`number`,
+ * `any`, uninstantiated type params, or unknown/cyclic types, and nil only for proven fixnum or non-numeric types.
+ */
+// local
+/** @param {bigint} depth */
+function xaoTypeTaintKind(ty, al, visiting, depth) {
+  const [ty1, al1] = xaoUnwrapTyEnv(ty, al);
+  const base = xaoDeclTypeBase(ty1, 0n);
+  if ((base === null)) {
+    return null;
+  } else if ((depth >= 24n)) {
+    return sym("num");
+  } else if (al_truthy(xaoNonNilSymP(base))) {
+    const s = stringDowncase(al_str(base));
+    if (al_truthy(xaoExactIntTypeP(base))) {
+      return sym("exact-int");
+    } else if (al_truthy(xaoNumTypeP(base))) {
+      return sym("num");
+    } else if (al_truthy(xaoI64TypeP(base))) {
+      return null;
+    } else if ((al_equal(s, "any") || al_equal(s, "val"))) {
+      return sym("num");
+    } else if (al_truthy(xaoKnownNonNumPrimP(s))) {
+      return null;
+    } else if (((!(al1 === null)) && al1.has(s))) {
+      if (visiting.has(s)) {
+        return sym("num");
+      } else {
+        const entry = al1.get(s);
+        if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("alias")) && (al_at(entry, 1n) === null))) {
+          const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
+          return xaoTypeTaintKind(al_at(entry, 2n), eal, mapPut(visiting, s, true), al_wrap((depth + 1n)));
+        } else if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("nominal")))) {
+          return null;
+        } else {
+          return sym("num");
+        }
+      }
+    } else {
+      return sym("num");
+    }
+  } else if ((pairp(base) && al_truthy(xaoProperListP(base)) && al_truthy(xaoNonNilSymP(head(base))))) {
+    const hs = stringDowncase(al_str(head(base)));
+    const args = tail(base);
+    if (al_equal(hs, "quote")) {
+      return null;
+    } else if (al_equal(hs, "?")) {
+      if ((al_truthy(xaoListLenEq(args, 1n)) &&
+        (xaoTypeTaintKind(head(args), al1, visiting, al_wrap((depth + 1n))) === null))) {
+        return null;
+      } else {
+        return sym("num");
+      }
+    } else if (al_equal(hs, "or")) {
+      if ((args === null)) {
+        return sym("num");
+      } else {
+        return xaoUnionTaintLoop(args, al1, visiting, al_wrap((depth + 1n)), null, null);
+      }
+    } else if (al_truthy(xaoKnownNonNumPrimP(hs))) {
+      return null;
+    } else if (((!(al1 === null)) && al1.has(hs))) {
+      if (visiting.has(hs)) {
+        return sym("num");
+      } else {
+        const entry = al1.get(hs);
+        if ((vecp(entry) &&
+          al_eq(al_at(entry, 0n), sym("alias")) &&
+          (!(al_at(entry, 1n) === null)) &&
+          (xaoProperListLen(args) === xaoProperListLen(al_at(entry, 1n))))) {
+          const subst = xaoBindTySubst(al_at(entry, 1n), args, al1, new Map());
+          const eal = (((al_len(entry) > 3n) && (!(al_at(entry, 3n) === null))) ? al_at(entry, 3n) : al1);
+          const inst = xaoSubstTyVars(al_at(entry, 2n), subst, 0n);
+          return xaoTypeTaintKind(inst, eal, mapPut(visiting, hs, true), al_wrap((depth + 1n)));
+        } else if ((vecp(entry) && al_eq(al_at(entry, 0n), sym("nominal")))) {
+          return null;
+        } else {
+          return sym("num");
+        }
+      }
+    } else {
+      return sym("num");
+    }
+  } else {
+    return sym("num");
+  }
+}
+
+/** Infer the declared static type and its alias scope for a match scrutinee expression when known, else `(values nil aliases)`. */
+// local
+/** @param {XaoSymAnyMap} iv */
+function xaoExprStaticType(e, shadow, iv, aliases) {
+  if (al_truthy(xaoIntLitP(e))) {
+    return [(al_truthy(xaoFixnumFits(e)) ? sym("i64") : sym("int")), aliases];
+  } else if (symbolp(e)) {
+    const k = al_map_get_or(iv, e, null);
+    if ((al_eq(k, sym("fix")) || al_eq(k, true))) {
+      return [sym("i64"), aliases];
+    } else if (al_eq(k, sym("exact-int"))) {
+      return [sym("int"), aliases];
+    } else if (al_eq(k, sym("num"))) {
+      return [sym("num"), aliases];
+    } else {
+      const te = xaoIvkTypeEnv(k);
+      if ((!(te === null))) {
+        return [head(te), tail(te)];
+      } else {
+        return [null, aliases];
+      }
+    }
+  } else if ((al_truthy(xaoFixResultP(e, shadow, iv)) && (!(al_truthy(xaoExprHasNonfixTypedP(e, iv)))))) {
+    return [sym("i64"), aliases];
+  } else {
+    return [null, aliases];
+  }
+}
+
+/**
+ * Join two match-binder type-env entries for the same variable (across `or`-pattern alternatives or repeated binders),
+ * always preferring the stricter fail-closed taint.
+ */
+// local
+function xaoPatJoinIvEntry(old, new_) {
+  if ((old === null)) {
+    return new_;
+  } else if ((al_eq(old, sym("num")) || al_eq(new_, sym("num")))) {
+    return sym("num");
+  } else if ((al_eq(old, sym("exact-int")) || al_eq(new_, sym("exact-int")))) {
+    if (((al_eq(old, sym("exact-int")) && (al_eq(new_, sym("exact-int")) || al_eq(new_, sym("clear")))) ||
+      (al_eq(new_, sym("exact-int")) && (al_eq(old, sym("exact-int")) || al_eq(old, sym("clear")))))) {
+      return sym("exact-int");
+    } else {
+      return sym("num");
+    }
+  } else if (al_equal(old, new_)) {
+    return old;
+  } else {
+    return sym("non-int");
+  }
+}
+
+/** Record a joined type-env entry for a pattern variable symbol in `acc`. */
+// local
+/** @param {string} v */
+function xaoPatAccPut(acc, v, ent) {
+  return mapPut(acc, v, xaoPatJoinIvEntry(al_map_get_or(acc, v, null), ent));
+}
+
+/** Fail-closed helper marking every variable bound inside `pat` as `'num`. */
+// local
+function xaoPatTaintVarsLoop(vs, acc) {
+  if ((vs === null)) {
+    return acc;
+  } else {
+    const v = head(vs);
+    return xaoPatTaintVarsLoop(tail(vs), (symbolp(v) ? xaoPatAccPut(acc, v, sym("num")) : acc));
+  }
+}
+
+/** Mark every variable occurring in a subpattern as `'num` when constructor or arity resolution fails. */
+// local
+function xaoPatTaintAllVars(pat, acc) {
+  return xaoPatTaintVarsLoop(xaoCollectMatchSubpatVars(pat, null), acc);
+}
+
+/** Mark every variable occurring in a list of subpatterns as `'num`. */
+// local
+function xaoPatTaintAllList(pats, acc) {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    return xaoPatTaintAllList(tail(pats), xaoPatTaintAllVars(head(pats), acc));
+  }
+}
+
+/** Compute the type-env entry for a bare pattern variable `v` given its expected type, top-level flag, and scrutinee kind. */
+// local
+/** @param {boolean} isTop */
+function xaoPatVarEntry(expTy, expAl, isTop, scrutK) {
+  if (al_truthy(isTop)) {
+    if ((al_eq(scrutK, sym("num")) || al_eq(scrutK, sym("exact-int")))) {
+      if ((expTy === null)) {
+        return scrutK;
+      } else {
+        const tk = xaoTypeTaintKind(expTy, expAl, new Map(), 0n);
+        if (al_eq(tk, sym("num"))) {
+          return sym("num");
+        } else {
+          return scrutK;
+        }
+      }
+    } else if ((!(expTy === null))) {
+      const tk = xaoTypeTaintKind(expTy, expAl, new Map(), 0n);
+      if ((!(tk === null))) {
+        return tk;
+      } else if (al_truthy(xaoTypeIsI64P(expTy, expAl))) {
+        if ((scrutK === null)) {
+          return sym("clear");
+        } else {
+          return sym("non-int");
+        }
+      } else {
+        return xaoMkNonIntIv(expTy, expAl);
+      }
+    } else {
+      if ((scrutK === null)) {
+        return sym("clear");
+      } else {
+        return scrutK;
+      }
+    }
+  } else if ((expTy === null)) {
+    return sym("num");
+  } else {
+    const tk = xaoTypeTaintKind(expTy, expAl, new Map(), 0n);
+    if ((!(tk === null))) {
+      return tk;
+    } else if (al_truthy(xaoTypeIsI64P(expTy, expAl))) {
+      return sym("non-int");
+    } else {
+      return xaoMkNonIntIv(expTy, expAl);
+    }
+  }
+}
+
+/** Walk every alternative of an `or`-pattern under the same expected type and join variable entries across branches. */
+// local
+/** @param {boolean} isTop */
+function xaoPatWalkOr(alts, expTy, expAl, isTop, scrutK, ctors, aliases, acc) {
+  if ((alts === null)) {
+    return acc;
+  } else {
+    return xaoPatWalkOr(tail(alts), expTy, expAl, isTop, scrutK, ctors, aliases, xaoPatWalk(head(alts), expTy, expAl, isTop, scrutK, ctors, aliases, acc));
+  }
+}
+
+/** Walk a list of subpatterns that all share one expected element type (for `list` and homogeneous `vec` patterns). */
+// local
+function xaoPatWalkHomog(pats, elemTy, elemAl, ctors, aliases, acc) {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    return xaoPatWalkHomog(tail(pats), elemTy, elemAl, ctors, aliases, xaoPatWalk(head(pats), elemTy, elemAl, null, null, ctors, aliases, acc));
+  }
+}
+
+/** Walk positional subpatterns against parallel field/tuple type expressions under `subst` and `field-al`. */
+// local
+function xaoPatWalkFields(pats, ftys, subst, fieldAl, ctors, aliases, acc) {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    const fty = ((subst === null) ? head(ftys) : xaoSubstTyVars(head(ftys), subst, 0n));
+    return xaoPatWalkFields(tail(pats), tail(ftys), subst, fieldAl, ctors, aliases, xaoPatWalk(head(pats), fty, fieldAl, null, null, ctors, aliases, acc));
+  }
+}
+
+/**
+ * Walk a struct or ADT variant constructor pattern `(Ctor p1 ... pn)`: only concrete field types checked by the
+ * constructor at runtime can be fixnum-safe; declaration type parameters shadow aliases and map to `#(ty-unknown)`,
+ * and a raw all-`i64` struct binds every field as an exact `int` (its 64-bit slots exceed fix61).
+ */
+// local
+/** @param {string} hn */
+function xaoPatWalkCtor(hn, args, ctors, aliases, acc) {
+  const ci = ((ctors === null) ? null : al_map_get_or(ctors, hn, null));
+  if (((ci === null) ||
+    al_eq(ci, sym("ambiguous")) ||
+    (!vecp(ci)) ||
+    (!(xaoProperListLen(args) === xaoProperListLen(al_at(ci, 2n)))))) {
+    return xaoPatTaintAllList(args, acc);
+  } else {
+    const tparams = al_at(ci, 1n);
+    const defAl = al_at(ci, 3n);
+    const ftys0 = al_at(ci, 2n);
+    const ftys = (
+      (al_eq(al_at(ci, 4n), true) && (tparams === null) && al_truthy(xaoRawI64FtysP(ftys0, defAl)))
+        ? xaoIntFtys(ftys0, null)
+        : ftys0
+    );
+    const subst = ((tparams === null) ? null : xaoBindTyUnknown(tparams, new Map()));
+    return xaoPatWalkFields(args, ftys, subst, defAl, ctors, aliases, acc);
+  }
+}
+
+/**
+ * Walk a `match` or `recv-match` pattern propagating runtime-checked field types top-down and collecting per-binder entries.
+ * List/pair/vec elements are not range-checked at runtime, so `cons`/`list`/`vec` subpatterns walk with unknown element type.
+ */
+// local
+/** @param {boolean} isTop */
+function xaoPatWalk(pat, expTy, expAl, isTop, scrutK, ctors, aliases, acc) {
+  if (((pat === null) ||
+    al_eq(pat, true) ||
+    numberp(pat) ||
+    stringp(pat) ||
+    al_truthy(xaoFlFormP(pat)))) {
+    return acc;
+  } else if (symbolp(pat)) {
+    const low = stringDowncase(al_str(pat));
+    if ((al_equal(low, "_") || (al_truthy(isTop) && al_equal(low, "else")))) {
+      return acc;
+    } else if (((!(ctors === null)) &&
+      ctors.has(low) &&
+      al_truthy((() => {
+        const ci = ctors.get(low);
+        return (vecp(ci) && (al_bool((al_at(ci, 4n) === null)) && al_bool((al_at(ci, 2n) === null))));
+      })()))) {
+      return acc;
+    } else {
+      return xaoPatAccPut(acc, pat, xaoPatVarEntry(expTy, expAl, isTop, scrutK));
+    }
+  } else if ((!(pairp(pat) && al_truthy(xaoProperListP(pat)) && symbolp(head(pat))))) {
+    return xaoPatTaintAllVars(pat, acc);
+  } else {
+    const hn = stringDowncase(al_str(head(pat)));
+    const args = tail(pat);
+    if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+      return acc;
+    } else if (al_equal(hn, "or")) {
+      return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc);
+    } else if (al_equal(hn, "cons")) {
+      if ((!(al_truthy(xaoListLenEq(args, 2n))))) {
+        return xaoPatTaintAllList(args, acc);
+      } else {
+        return xaoPatWalkHomog(args, null, null, ctors, aliases, acc);
+      }
+    } else if ((al_equal(hn, "list") || al_equal(hn, "vec"))) {
+      return xaoPatWalkHomog(args, null, null, ctors, aliases, acc);
+    } else {
+      return xaoPatWalkCtor(hn, args, ctors, aliases, acc);
+    }
+  }
+}
+
+/** Apply per-variable match-binder entries from `acc` onto `iv` (`'clear` drops any outer fact). */
+// local
+/** @param {readonly unknown[]} ks @param {XaoSymAnyMap} iv @returns {XaoSymAnyMap} */
+function xaoApplyPatEntries(ks, acc, iv) {
+  if ((ks === null)) {
+    return iv;
+  } else {
+    const v = head(ks);
+    const ent = acc.get(v);
+    return xaoApplyPatEntries(tail(ks), acc, (al_eq(ent, sym("clear")) ? mapDel(iv, v) : mapPut(iv, v, ent)));
+  }
+}
+
+/** Update `iv` for one `match` or `recv-match` clause pattern using declared ADT/struct field types and fail-closed taint. */
+/** @param {XaoSymAnyMap} iv @returns {XaoSymAnyMap} */
+function xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv, tctx) {
+  const aliases = xaoTctxCallerAliases(tctx);
+  const ctors = xaoTctxCtors(tctx);
+  const [scrutTy, scrutAl] = ((scrut === null) ? [null, aliases] : xaoExprStaticType(scrut, shadow, iv, aliases));
+  const acc = xaoPatWalk(pat, scrutTy, scrutAl, true, scrutK, ctors, aliases, new Map());
+  return xaoApplyPatEntries(mapKeys(acc), acc, iv);
+}
+
+/** Push a list of expressions paired with a shared type environment `iv` onto the context-aware taint worklist. */
+// local
+function xaoTaintPushList(xs, iv, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaoTaintPushList(tail(xs), iv, cons(cons(head(xs), iv), stk));
+  }
+}
+
+/** Push vector elements paired with `iv` onto the context-aware taint worklist. */
+// local
+/** @param {bigint} idx */
+function xaoTaintPushVec(v, idx, iv, stk) {
+  if ((idx < 0n)) {
+    return stk;
+  } else {
+    return xaoTaintPushVec(v, al_wrap((idx - 1n)), iv, cons(cons(al_at(v, idx), iv), stk));
+  }
+}
+
+/** Push `let`/`par-let` binding RHSes paired with outer `iv` onto the context-aware taint worklist. */
+// local
+function xaoTaintPushBindRhses(bnds, iv, stk) {
+  if ((bnds === null)) {
+    return stk;
+  } else {
+    const b = head(bnds);
+    return xaoTaintPushBindRhses(tail(bnds), iv, ((pairp(b) && pairp(tail(b))) ? cons(cons(head(tail(b)), iv), stk) : stk));
+  }
+}
+
+/** Push `match` or `recv-match` clause guards and bodies with each clause's pattern-bound `civ` onto the taint worklist. */
+// local
+/** @param {boolean} recv */
+function xaoTaintPushMatchClauses(clauses, scrut, scrutK, recv, shadow, iv0, tctx, stk) {
+  if ((clauses === null)) {
+    return stk;
+  } else {
+    const cl = head(clauses);
+    if ((!(pairp(cl) && al_truthy(xaoProperListP(cl)) && pairp(tail(cl))))) {
+      return xaoTaintPushMatchClauses(tail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, cons(cons(cl, iv0), stk));
+    } else if ((al_truthy(recv) &&
+      pairp(head(cl)) &&
+      symbolp(head(head(cl))) &&
+      al_equal(stringDowncase(al_str(head(head(cl)))), ":after"))) {
+      const a0 = head(cl);
+      const s1 = xaoTaintPushList(tail(cl), iv0, stk);
+      const s2 = (pairp(tail(a0)) ? cons(cons(head(tail(a0)), iv0), s1) : s1);
+      return xaoTaintPushMatchClauses(tail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2);
+    } else {
+      const [pat, hasG, guard, body, _wkw] = xaoSplitMatchClause(cl);
+      const civ = xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv0, tctx);
+      const civ1 = (al_truthy(hasG) ? xaoIntvarsDelMutSyms(xaoCollectSetqVars(guard, null), civ) : civ);
+      const s1 = xaoTaintPushList(body, civ1, stk);
+      const s2 = (al_truthy(hasG) ? cons(cons(guard, civ), s1) : s1);
+      return xaoTaintPushMatchClauses(tail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2);
+    }
+  }
+}
+
+/** Step `let*` bindings sequentially for the context-aware taint scan, pushing each RHS under its prefix `iv` and body under the final `iv`. */
+// local
+function xaoTaintPushLetstar(bnds, body, sh, iv, muts, tctx, stk) {
+  if ((bnds === null)) {
+    return xaoTaintPushList(body, iv, stk);
+  } else {
+    const b = head(bnds);
+    const vs = xaoBindVarSym(b);
+    const sh1 = ((vs === null) ? sh : mapPut(sh, vs, true));
+    const s1 = ((pairp(b) && pairp(tail(b))) ? cons(cons(head(tail(b)), iv), stk) : stk);
+    const iv0 = (
+      (pairp(b) && pairp(tail(b)))
+        ? xaoIntvarsDelMutSyms(xaoCollectSetqVars(head(tail(b)), null), iv)
+        : iv
+    );
+    const iv1 = xaoIntvarsDelMutSyms(muts, xaoBindUpdateIntvarsCtx(b, sh, iv0, tctx));
+    return xaoTaintPushLetstar(tail(bnds), body, sh1, iv1, muts, tctx, s1);
+  }
+}
+
+/**
+ * Context- and scope-aware scan for any `int` or `num` value inside an expression, tracking match pattern binders and
+ * inner `let`/`let*` rebindings so `(fx* (match b ((Wrap v) v)) 8)` fails closed while shadowed fixnum lets stay untainted.
+ */
+// local
+/** @param {readonly unknown[]} stk @param {boolean} numOnly @returns {boolean} */
+function xaoExprHasKindCtxLoop(stk, shadow, tctx, numOnly) {
   if ((stk === null)) {
     return null;
   } else {
-    const e = head(stk);
+    const it = head(stk);
+    const e = head(it);
+    const iv = tail(it);
     const rem = tail(stk);
-    if (pairp(e)) {
-      return xaoExprHasKindLoop(cons(head(e), cons(tail(e), rem)), intVars, numOnly);
+    if ((pairp(e) && al_truthy(xaoProperListP(e)) && symbolp(head(e)))) {
+      const hd = head(e);
+      if ((al_eq(hd, sym("match")) &&
+        (xaoProperListLen(e) >= 2n) &&
+        al_truthy(xaoValidMatchClausesP(tail(tail(e)))))) {
+        const scrut = head(tail(e));
+        const scrutK = xaoScrutineePvarKindCtx(scrut, xaoExprMayBeNonIntCtxP(scrut, shadow, iv, tctx), shadow, iv, tctx);
+        const iv0 = xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, null), iv);
+        const s1 = xaoTaintPushMatchClauses(tail(tail(e)), scrut, scrutK, null, shadow, iv0, tctx, rem);
+        return xaoExprHasKindCtxLoop(cons(cons(scrut, iv), s1), shadow, tctx, numOnly);
+      } else if ((al_eq(hd, sym("recv-match")) && (xaoProperListLen(e) >= 1n))) {
+        return xaoExprHasKindCtxLoop(xaoTaintPushMatchClauses(tail(e), null, sym("num"), true, shadow, iv, tctx, rem), shadow, tctx, numOnly);
+      } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
+        (xaoProperListLen(e) >= 3n) &&
+        al_truthy(xaoProperListP(head(tail(e)))) &&
+        al_truthy(xaoValidLetBindsWithP(head(tail(e)), null, tctx)))) {
+        const bnds = head(tail(e));
+        const body = tail(tail(e));
+        const muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null));
+        const iv0 = xaoIntvarsDelMutSyms(muts, iv);
+        const [_bsh, biv0] = xaoLetUpdateEnvsCtx(bnds, shadow, iv0, shadow, iv0, tctx);
+        const biv = xaoIntvarsDelMutSyms(muts, biv0);
+        const s1 = xaoTaintPushList(body, biv, rem);
+        const s2 = xaoTaintPushBindRhses(bnds, iv0, s1);
+        return xaoExprHasKindCtxLoop(s2, shadow, tctx, numOnly);
+      } else if ((al_eq(hd, sym("let*")) &&
+        (xaoProperListLen(e) >= 3n) &&
+        al_truthy(xaoProperListP(head(tail(e)))) &&
+        al_truthy(xaoValidLetBindsWithP(head(tail(e)), null, tctx)))) {
+        const bnds = head(tail(e));
+        const body = tail(tail(e));
+        const muts = xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, null));
+        const iv0 = xaoIntvarsDelMutSyms(muts, iv);
+        return xaoExprHasKindCtxLoop(xaoTaintPushLetstar(bnds, body, shadow, iv0, muts, tctx, rem), shadow, tctx, numOnly);
+      } else {
+        return xaoExprHasKindCtxLoop(cons(cons(head(e), iv), cons(cons(tail(e), iv), rem)), shadow, tctx, numOnly);
+      }
+    } else if (pairp(e)) {
+      return xaoExprHasKindCtxLoop(cons(cons(head(e), iv), cons(cons(tail(e), iv), rem)), shadow, tctx, numOnly);
     } else if (vecp(e)) {
-      return xaoExprHasKindLoop(xaoPushVecElems(e, al_wrap((al_len(e) - 1n)), rem), intVars, numOnly);
+      return xaoExprHasKindCtxLoop(xaoTaintPushVec(e, al_wrap((al_len(e) - 1n)), iv, rem), shadow, tctx, numOnly);
     } else if ((symbolp(e) &&
       (!(e === null)) &&
-      al_truthy((al_truthy(numOnly) ? xaoVarIsNumTypedP(e, intVars) : xaoVarIsNonfixTypedP(e, intVars))))) {
+      al_truthy((al_truthy(numOnly) ? xaoVarIsNumTypedP(e, iv) : xaoVarIsNonfixTypedP(e, iv))))) {
       return true;
     } else {
-      return xaoExprHasKindLoop(rem, intVars, numOnly);
+      return xaoExprHasKindCtxLoop(rem, shadow, tctx, numOnly);
     }
   }
+}
+
+/** Return true if an expression mentions any `int`/`num` value (including through nested match binders) under `shadow` and `tctx`. */
+/** @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoExprHasNonfixTypedCtxP(e, shadow, intVars, tctx) {
+  return xaoExprHasKindCtxLoop([cons(e, intVars)], shadow, tctx, null);
+}
+
+/** Return true if an expression mentions any `num` value (including through nested match binders) under `shadow` and `tctx`. */
+/** @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoExprHasNumTypedCtxP(e, shadow, intVars, tctx) {
+  return xaoExprHasKindCtxLoop([cons(e, intVars)], shadow, tctx, true);
 }
 
 /** Return true if an expression mentions any value of declared static type `int`/`integer` or `num`/`number`. */
 /** @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoExprHasNonfixTypedP(e, intVars) {
-  return xaoExprHasKindLoop([e], intVars, null);
+  return xaoExprHasNonfixTypedCtxP(e, new Map(), intVars, null);
 }
 
 /** Return true if an expression mentions any value of declared static type `num`/`number`. */
 /** @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoExprHasNumTypedP(e, intVars) {
-  return xaoExprHasKindLoop([e], intVars, true);
+  return xaoExprHasNumTypedCtxP(e, new Map(), intVars, null);
+}
+
+/** Context-aware taint kind an expression forces on a binder capturing its value, including nested match expressions. */
+/** @param {XaoSymAnyMap} intVars */
+function xaoExprTaintKindCtx(e, shadow, intVars, tctx) {
+  if ((!(al_truthy(xaoExprHasNonfixTypedCtxP(e, shadow, intVars, tctx))))) {
+    return null;
+  } else if (((!(al_truthy(xaoExprHasNumTypedCtxP(e, shadow, intVars, tctx)))) &&
+    al_truthy(xaoIntResultP(e, shadow, intVars)))) {
+    return sym("exact-int");
+  } else {
+    return sym("num");
+  }
 }
 
 /**
@@ -1976,13 +2760,19 @@ function xaoExprHasNumTypedP(e, intVars) {
  */
 /** @param {XaoSymAnyMap} intVars */
 function xaoExprTaintKind(e, shadow, intVars) {
-  if ((!(al_truthy(xaoExprHasNonfixTypedP(e, intVars))))) {
-    return null;
-  } else if (((!(al_truthy(xaoExprHasNumTypedP(e, intVars)))) &&
-    al_truthy(xaoIntResultP(e, shadow, intVars)))) {
-    return sym("exact-int");
+  return xaoExprTaintKindCtx(e, shadow, intVars, null);
+}
+
+/** Context-aware scrutinee kind forcing `int`/`num` taint (including from nested match expressions) before `'non-int`. */
+/** @param {boolean} mayBeNonInt @param {XaoSymAnyMap} intVars */
+function xaoScrutineePvarKindCtx(e, mayBeNonInt, shadow, intVars, tctx) {
+  const tk = xaoExprTaintKindCtx(e, shadow, intVars, tctx);
+  if ((!(tk === null))) {
+    return tk;
+  } else if (al_truthy(mayBeNonInt)) {
+    return sym("non-int");
   } else {
-    return sym("num");
+    return null;
   }
 }
 
@@ -1992,14 +2782,7 @@ function xaoExprTaintKind(e, shadow, intVars) {
  */
 /** @param {boolean} mayBeNonInt @param {XaoSymAnyMap} intVars */
 function xaoScrutineePvarKind(e, mayBeNonInt, shadow, intVars) {
-  const tk = xaoExprTaintKind(e, shadow, intVars);
-  if ((!(tk === null))) {
-    return tk;
-  } else if (al_truthy(mayBeNonInt)) {
-    return sym("non-int");
-  } else {
-    return null;
-  }
+  return xaoScrutineePvarKindCtx(e, mayBeNonInt, shadow, intVars, null);
 }
 
 /** Record one type-environment kind for a list of binder symbols. */
@@ -2032,16 +2815,32 @@ function xaoIntvarsBindPatVars(pvars, k, iv) {
   }
 }
 
+/** Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value under `shadow` and `tctx`. */
+/** @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoEnvHasNonfixTypedCtxP(ks, env, shadow, intVars, tctx) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xaoExprHasNonfixTypedCtxP(env.get(head(ks)), shadow, intVars, tctx))) {
+    return true;
+  } else {
+    return xaoEnvHasNonfixTypedCtxP(tail(ks), env, shadow, intVars, tctx);
+  }
+}
+
 /** Return true if any law-matched substitution entry mentions an `int`- or `num`-typed value. */
 /** @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoEnvHasNonfixTypedP(ks, env, intVars) {
-  if ((ks === null)) {
-    return null;
-  } else if (al_truthy(xaoExprHasNonfixTypedP(env.get(head(ks)), intVars))) {
-    return true;
-  } else {
-    return xaoEnvHasNonfixTypedP(tail(ks), env, intVars);
-  }
+  return xaoEnvHasNonfixTypedCtxP(ks, env, new Map(), intVars, null);
+}
+
+/** Context-aware T11 guard blocking non-exact-int-safe laws when any matched operand mentions an `int` or `num` value. */
+/** @param {XaoSymAnyMap} intVars @returns {boolean} */
+function xaoLawExactIntBlockedCtxP(rname, ks, env, shadow, intVars, tctx) {
+  return (
+    (!al_truthy(xaoExactIntSafeLawP(rname)))
+      ? xaoEnvHasNonfixTypedCtxP(ks, env, shadow, intVars, tctx)
+      : null
+  );
 }
 
 /**
@@ -2050,7 +2849,7 @@ function xaoEnvHasNonfixTypedP(ks, env, intVars) {
  */
 /** @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoLawExactIntBlockedP(rname, ks, env, intVars) {
-  return ((!al_truthy(xaoExactIntSafeLawP(rname))) ? xaoEnvHasNonfixTypedP(ks, env, intVars) : null);
+  return xaoLawExactIntBlockedCtxP(rname, ks, env, new Map(), intVars, null);
 }
 
 /** Push a list of expressions paired with a shared `(sh, iv)` environment onto the non-int analysis worklist. */
@@ -2097,11 +2896,8 @@ function xaoPushNiCase(clauses, sh, iv, stk, hasCa) {
   }
 }
 
-/**
- * Push result-position match clause tails onto the non-int worklist, binding pattern vars with the kind their
- * scrutinee forces (`'non-int`, or its fail-closed `int`/`num` taint).
- */
-function xaoPushNiMatch(clauses, sh, iv, scrutK, stk) {
+/** Push result-position match clause tails onto the non-int worklist, binding pattern vars with field-aware taint and types. */
+function xaoPushNiMatch(clauses, scrut, sh, iv, scrutK, tctx, stk) {
   if ((clauses === null)) {
     return cons(true, stk);
   } else {
@@ -2115,8 +2911,8 @@ function xaoPushNiMatch(clauses, sh, iv, scrutK, stk) {
       } else {
         const pvars = xaoCollectMatchPatVars(pat, null);
         const csh = xaoShadowAddSyms(pvars, sh);
-        const civ = xaoIntvarsBindPatVars(pvars, scrutK, iv);
-        return xaoPushNiMatch(tail(clauses), sh, iv, scrutK, cons([xaoLastElem(body), csh, civ], stk));
+        const civ = xaoMatchClauseIv(pat, scrut, scrutK, sh, iv, tctx);
+        return xaoPushNiMatch(tail(clauses), scrut, sh, iv, scrutK, tctx, cons([xaoLastElem(body), csh, civ], stk));
       }
     }
   }
@@ -2133,16 +2929,15 @@ function xaoBindMvValuesLoop(vars, vals, shadow, evalIv, targetIv, tctx) {
     const v = head(vars);
     const ps = xaoParamSym(v);
     const pt = xaoParamType(v);
-    const dk = xaoDeclaredTypeKindAl(pt, xaoTctxAliases(tctx));
+    const al = xaoTctxCallerAliases(tctx);
+    const dk = xaoDeclaredTypeKindAl(pt, al);
     const hasVal = pairp(vals);
-    const tk = (al_truthy(hasVal) ? xaoExprTaintKind(head(vals), shadow, evalIv) : null);
+    const tk = (al_truthy(hasVal) ? xaoExprTaintKindCtx(head(vals), shadow, evalIv, tctx) : null);
     const nvals = (al_truthy(hasVal) ? tail(vals) : null);
     if ((ps === null)) {
       return xaoBindMvValuesLoop(tail(vars), nvals, shadow, evalIv, targetIv, tctx);
     } else {
-      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(tk === null)) ? mapPut(targetIv, ps, tk) : ((al_truthy(xaoNonIntTypeP(pt)) ||
-        (!al_truthy(hasVal)) ||
-        al_truthy(xaoExprMayBeNonIntCtxP(head(vals), shadow, evalIv, tctx))) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps))));
+      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(tk === null)) ? mapPut(targetIv, ps, tk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(targetIv, ps, xaoMkNonIntIv(pt, al)) : ((!al_truthy(hasVal)) ? mapPut(targetIv, ps, sym("non-int")) : ((symbolp(head(vals)) && al_truthy(xaoIvkNonIntP(al_map_get_or(evalIv, head(vals), null)))) ? mapPut(targetIv, ps, evalIv.get(head(vals))) : (al_truthy(xaoExprMayBeNonIntCtxP(head(vals), shadow, evalIv, tctx)) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps)))))));
       return xaoBindMvValuesLoop(tail(vars), nvals, shadow, evalIv, iv1, tctx);
     }
   }
@@ -2164,7 +2959,7 @@ function xaoBindMvSingleLoop(vars, rhsNi, rhsTk, targetIv, aliases) {
     if ((ps === null)) {
       return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, targetIv, aliases);
     } else {
-      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(rhsTk === null)) ? mapPut(targetIv, ps, rhsTk) : ((al_truthy(rhsNi) || al_truthy(xaoNonIntTypeP(pt))) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps))));
+      const iv1 = ((!(dk === null)) ? mapPut(targetIv, ps, dk) : ((!(rhsTk === null)) ? mapPut(targetIv, ps, rhsTk) : (al_truthy(xaoNonIntTypeP(pt)) ? mapPut(targetIv, ps, xaoMkNonIntIv(pt, aliases)) : (al_truthy(rhsNi) ? mapPut(targetIv, ps, sym("non-int")) : mapDel(targetIv, ps)))));
       return xaoBindMvSingleLoop(tail(vars), rhsNi, rhsTk, iv1, aliases);
     }
   }
@@ -2178,7 +2973,7 @@ function xaoBindUpdateMvIntvars(vars, rhs, shadow, evalIv, targetIv, tctx) {
     (!shadow.has(sym("values"))))) {
     return xaoBindMvValuesLoop(vars, tail(rhs), shadow, evalIv, targetIv, tctx);
   } else {
-    return xaoBindMvSingleLoop(vars, xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx), xaoExprTaintKind(rhs, shadow, evalIv), targetIv, xaoTctxAliases(tctx));
+    return xaoBindMvSingleLoop(vars, xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx), xaoExprTaintKindCtx(rhs, shadow, evalIv, tctx), targetIv, xaoTctxCallerAliases(tctx));
   }
 }
 
@@ -2199,7 +2994,7 @@ function xaoExprMayBeNonIntLoopCtx(stk, tctx) {
       return true;
     } else if (symbolp(e)) {
       const k = al_map_get_or(iv, e, null);
-      if ((al_eq(k, sym("non-int")) || al_eq(k, sym("list")) || al_eq(k, sym("num")))) {
+      if ((al_truthy(xaoIvkNonIntP(k)) || al_truthy(xaoIvkListP(k)) || al_eq(k, sym("num")))) {
         return true;
       } else {
         return xaoExprMayBeNonIntLoopCtx(rem, tctx);
@@ -2280,9 +3075,9 @@ function xaoExprMayBeNonIntLoopCtx(stk, tctx) {
         }
       } else if ((al_eq(hd, sym("match")) && pairp(args) && pairp(tail(args)))) {
         const scrut = head(args);
-        const scrutK = xaoScrutineePvarKind(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv);
+        const scrutK = xaoScrutineePvarKindCtx(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv, tctx);
         const iv0 = xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, null), iv);
-        const r = xaoPushNiMatch(tail(args), sh, iv0, scrutK, rem);
+        const r = xaoPushNiMatch(tail(args), scrut, sh, iv0, scrutK, tctx, rem);
         if (al_truthy(head(r))) {
           return xaoExprMayBeNonIntLoopCtx(tail(r), tctx);
         } else {
@@ -2331,7 +3126,7 @@ function xaoEnvHasNonIntP(ks, env, shadow, intVars) {
  */
 /** @param {XaoSymAnyMap} intVars @returns {boolean} */
 function xaoLawTypeOkKCtxP(rname, env, res, shadow, intVars, k, tctx) {
-  if (al_truthy(xaoLawExactIntBlockedP(rname, mapKeys(env), env, intVars))) {
+  if (al_truthy(xaoLawExactIntBlockedCtxP(rname, mapKeys(env), env, shadow, intVars, tctx))) {
     return null;
   } else if ((al_truthy(xaoI64LawP(rname)) &&
     al_truthy(xaoEnvHasNonIntCtxP(mapKeys(env), env, shadow, intVars, tctx)))) {
@@ -2497,17 +3292,18 @@ function xaoBindUpdateIntvarsIntoCtx(b, shadow, evalIv, targetIv, tctx) {
   } else {
     const hasRhs = (pairp(b) ? xaoListLenEq(b, 2n) : null);
     const bt = xaoBindVarType(b);
-    const dk = xaoDeclaredTypeKindAl(bt, xaoTctxAliases(tctx));
-    const tk = (al_truthy(hasRhs) ? xaoExprTaintKind(head(tail(b)), shadow, evalIv) : null);
+    const al = xaoTctxCallerAliases(tctx);
+    const dk = xaoDeclaredTypeKindAl(bt, al);
+    const tk = (al_truthy(hasRhs) ? xaoExprTaintKindCtx(head(tail(b)), shadow, evalIv, tctx) : null);
     if ((!(dk === null))) {
       return mapPut(targetIv, vs, dk);
     } else if (al_truthy(xaoNonIntTypeP(bt))) {
       if ((al_truthy(hasRhs) &&
         al_truthy(xaoListTypeP(bt)) &&
         al_truthy(xaoListResultP(head(tail(b)), shadow, evalIv)))) {
-        return mapPut(targetIv, vs, sym("list"));
+        return mapPut(targetIv, vs, xaoMkListIv(bt, al));
       } else {
-        return mapPut(targetIv, vs, sym("non-int"));
+        return mapPut(targetIv, vs, xaoMkNonIntIv(bt, al));
       }
     } else if ((!(tk === null))) {
       return mapPut(targetIv, vs, tk);
@@ -2516,7 +3312,15 @@ function xaoBindUpdateIntvarsIntoCtx(b, shadow, evalIv, targetIv, tctx) {
     } else if ((al_truthy(hasRhs) && al_truthy(xaoIntResultP(head(tail(b)), shadow, evalIv)))) {
       return mapPut(targetIv, vs, sym("int"));
     } else if ((al_truthy(hasRhs) && al_truthy(xaoListResultP(head(tail(b)), shadow, evalIv)))) {
-      return mapPut(targetIv, vs, sym("list"));
+      if ((symbolp(head(tail(b))) && al_truthy(xaoIvkListP(al_map_get_or(evalIv, head(tail(b)), null))))) {
+        return mapPut(targetIv, vs, evalIv.get(head(tail(b))));
+      } else {
+        return mapPut(targetIv, vs, sym("list"));
+      }
+    } else if ((al_truthy(hasRhs) &&
+      symbolp(head(tail(b))) &&
+      al_truthy(xaoIvkNonIntP(al_map_get_or(evalIv, head(tail(b)), null))))) {
+      return mapPut(targetIv, vs, evalIv.get(head(tail(b))));
     } else if ((al_truthy(hasRhs) && al_truthy(xaoExprMayBeNonIntCtxP(head(tail(b)), shadow, evalIv, tctx)))) {
       return mapPut(targetIv, vs, sym("non-int"));
     } else {
@@ -2813,7 +3617,7 @@ function xaoVstepLambda(from, to_2, ruleName, dir, lawMap, impureFns, shadow, in
     } else {
       const psh = xaoShadowAddParams(ps1, shadow);
       const muts = xaoCollectSetqVarsList(body1, null);
-      const piv = xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxAliases(tctx)));
+      const piv = xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxCallerAliases(tctx)));
       const d = xaoFindSingleDiffPrefix(body1, body2, piv, null);
       return (
         (!(d === null))
@@ -2968,8 +3772,8 @@ function xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow,
         const csh = xaoShadowAddSyms(pvars, shadow);
         const scrutNi = ((!al_truthy(isM)) ? true : xaoExprMayBeNonIntCtxP(s1, shadow, intVars, tctx));
         const iv0 = (al_truthy(isM) ? xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, null), intVars) : intVars);
-        const scrutK = (al_truthy(isM) ? xaoScrutineePvarKind(s1, scrutNi, shadow, intVars) : sym("non-int"));
-        const civ = xaoIntvarsBindPatVars(pvars, scrutK, iv0);
+        const scrutK = (al_truthy(isM) ? xaoScrutineePvarKindCtx(s1, scrutNi, shadow, intVars, tctx) : sym("num"));
+        const civ = xaoMatchClauseIv(head(c1), (al_truthy(isM) ? s1 : null), scrutK, shadow, iv0, tctx);
         const db = xaoFindSingleDiffPrefix(tail(c1), tail(c2), civ, null);
         return (
           (!(db === null))

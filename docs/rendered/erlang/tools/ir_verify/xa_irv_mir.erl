@@ -748,7 +748,7 @@ xav_amir_rt_data_lbl_p(Lbl) ->
     end.
 
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
-%% FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
+%% FSGSBASE 177..178, paddb 179);
 %% `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set(), xai_str_set()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
@@ -759,12 +759,11 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 183) orelse
+                (Op > 181) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
-                (Op =:= 149) orelse
-                (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..183: " ++ al_str(Op));
+                (Op =:= 149)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..181: " ++ al_str(Op));
                 false -> case ((Op =:= 177) orelse (Op =:= 178)) of
                     true -> case (not ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))))) of
                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid FSGSBASE reg operand in op " ++ al_str(Op));
@@ -935,17 +934,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls) ->
                                                                                                 true -> nil;
                                                                                                 false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid xor-rr32 operands")
                                                                                             end;
-                                                                                            false -> case (Op =:= 183) of
-                                                                                                true -> case ((Alen =:= 3) andalso
-                                                                                                    al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
-                                                                                                    is_number(al_nth(2, Ins)) andalso
-                                                                                                    (al_nth(2, Ins) >= 0) andalso
-                                                                                                    (al_nth(2, Ins) =< 63)) of
-                                                                                                    true -> nil;
-                                                                                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rotate immediate out of 0..63 in op 183")
-                                                                                                end;
-                                                                                                false -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op, Alen)
-                                                                                            end
+                                                                                            false -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Op, Alen)
                                                                                         end
                                                                                     end
                                                                                 end

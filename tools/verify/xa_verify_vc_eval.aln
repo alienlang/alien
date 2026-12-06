@@ -1284,7 +1284,7 @@
            (cons (xan-st-add-eq-int st (xan-lin-add (xan-lin-var sv) (xan-lin-const (- 0 k)))) macc)
            (cons (xan-st-add-le st (xan-lin-add (xan-lin-var-c sv -1) (xan-lin-const (+ k 1))))
                  (cons (xan-st-add-le st (xan-lin-add (xan-lin-var sv) (xan-lin-const (+ 1 (- 0 k))))) facc))))
-        ((and (symbolp k) (eq (xan-t12-sym-view sk) 'sym))
+        ((and (symbolp k) (eq (xan-t12-sym-view (xan-strip-utd sk)) 'sym))
          (let ((lr (xan-st-lit st k 'sym)))
            (xan-vc-case-one-key k sv sk (cdr sts)
              (cons (xan-st-add-teq (cdr lr) sv (car lr)) macc)
@@ -1473,12 +1473,15 @@
                        ;; declared type is checked (`xan-field-guards`, concrete fields of a generic ADT included) is
                        ;; guarded at runtime, type-parameter payloads are unchecked. Inside a contract (mode 'off) no guard
                        ;; runs, so an unvalidated argument for a guarded field fails closed.
-                       (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off) (xan-vc-contract-guard-check aks (cdr fkr) gs cname) (cons t nil)))
+                       (xan-let-ok ((_ul (xan-t14-utd-inv-args aks aids st (cdr fkr) (xan-ge-smap genv) (xan-ge-dmap genv)
+                                           (cat "constructor " (str cname))))
+                                    (cchk (if (eq (xan-st-mode st) 'off) (xan-vc-contract-guard-check aks (cdr fkr) gs cname) (cons t nil)))
                                     (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'ctor (list cid)) (cons t (cdr ar))))
                                     (brng (xan-vc-guard-int-args aids aks (cdr fkr) gs
-                                            (xan-fx-min) (xan-fx-max) (xan-st-add-int-facts se aids aks)
+                                            (xan-fx-min) (xan-fx-max)
+                                            (xan-t12-add-utd-facts (xan-st-add-int-facts se aids aks) aids aks)
                                             (cat "ADT " (str cname) " i64 field fix61")))
-                                    (finv (xan-t12-prove-field-invs fspecs aids aks brng genv (str cname))))
+                                    (finv (xan-t12-prove-field-invs-in fspecs tp-bind aids aks brng genv (str cname))))
                          (let* ((sr (xan-st-sizeof finv cid))
                                 (s2 (xan-vc-add-adt-sizeof-eq (car sr) aids (xan-list-map (lambda (k) (xan-strip-utd k)) aks) (cdr sr))))
                            (xan-vc-eval-adt-ctor cname (cdr brs) genv exp-k (cons (vec cid rk s2) acc))))))))))))))))
@@ -1571,7 +1574,9 @@
                          ;; is checked (`xan-field-guards`, concrete fields of a generic struct included) is guarded at
                          ;; runtime, type-parameter fields are unchecked. Inside a contract (mode 'off) no guard runs, so an
                          ;; unvalidated argument for a guarded field fails closed.
-                         (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off)
+                         (xan-let-ok ((_ul (xan-t14-utd-inv-args aks aids st (cdr fkr) (xan-ge-smap genv) (xan-ge-dmap genv)
+                                             (cat "make-" (str sn))))
+                                      (cchk (if (eq (xan-st-mode st) 'off)
                                               (xan-vc-contract-guard-check aks (cdr fkr) gs (cat "make-" (str sn)))
                                               (cons t nil)))
                                       (se (if (xan-any-utd-p aks) (xan-st-event (cdr ar) 'make (list (car ar))) (cons t (cdr ar))))
@@ -1606,7 +1611,9 @@
                    (let* ((in-contract (eq (xan-st-mode st) 'off))
                           (checked (and (null tps) (not (xan-bool-or-opt-bool-p fk))
                                         (not (xan-opt-kind-p fk)) (not (xan-union-kind-p fk))
-                                        (not (xan-tuple-kind-p fk))))
+                                        (not (xan-tuple-kind-p fk))
+                                        (not (and (xan-utd-p (nth 0 aks))
+                                                  (xan-t12-kind-has-inv-p fk (xan-ge-smap genv) (xan-ge-dmap genv))))))
                           (field-guarded (xan-field-type-guarded-p fty tps))
                           (rk (if (and checked (not in-contract)) fk (xan-utd-kind fk)))
                           (ar (xan-st-app st (cat "sget:" (str sn) ":" (str fidx)) (cons 'sget (cons sn fidx)) (list sid) fk))
@@ -1633,48 +1640,55 @@
                            (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k
                              (xan-rev-append (xan-vc-sts-to-brs asts gid rk nil) acc))))))))))))
         ((eq kind 'with)
-         (if (not (fx= (xan-proper-list-len aids) 2))
-           (xan-err-cat "Struct updater expects 2 args for " (str sn))
-           (let ((sk (xan-strip-utd (nth 0 aks)))
-                 (sid (nth 0 aids))
-                 (vid (nth 1 aids))
-                 (vk (nth 1 aks))
-                 (fidx (at sinfo 3))
-                 (fty (at sinfo 4)))
-             (if (not (and (pairp sk) (eq (car sk) 'struct) (eq (cadr sk) sn)))
-               (xan-err-cat "Struct updater type mismatch for " (str sn))
-               (let* ((tp-bind (xan-bind-tparams tps (cddr sk) (map)))
-                      (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind))
-                      (fg (xan-field-type-guarded-p fty tps)))
-                 (if (or (null fk) (not (xan-kind-guard-compat-p vk fk t)))
-                   (xan-err-cat "Struct updater value type mismatch for "
-                     (str sn))
-                   ;; Trap event: the updater's guards on an unvalidated receiver or new value. Inside a contract
-                   ;; (mode 'off) neither the receiver's tag check nor a guarded field check runs: an unvalidated
-                   ;; receiver, or an unvalidated new value for a guarded field (`fg`, concrete fields of a generic
-                   ;; struct included), fails closed.
-                   (xan-let-ok ((cchk (if (eq (xan-st-mode st) 'off)
-                                        (xan-vc-contract-guard-check (list (nth 0 aks) vk) (list sk fk) (list t fg)
-                                          (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs)))))
-                                        (cons t nil)))
-                                (se (if (or (xan-utd-p (nth 0 aks)) (xan-utd-p vk))
-                                      (xan-st-event st (cons 'with (cat (str sn) ":" (str fidx))) (list sid vid))
-                                      (cons t st)))
-                                (brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list fg)
-                                        int-lo int-hi se
-                                        (cat (str sn) "-with i64" (if is-raw " raw64" " fix61"))))
-                                (finv (xan-t12-prove-field-invs (list (nth fidx fspecs)) (list vid) (list vk) brng genv
-                                        (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs))))))
-                                (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 finv genv nil)))
-                     ;; Lower S-with-f(s, v) to make-S(s.f0, ..., v, ..., s.fk) so all projections work automatically!
-                     ;; The updater copies every other field through unchecked, so an unvalidated receiver must
-                     ;; stay unvalidated: otherwise a forged struct would be laundered into a validated one and
-                     ;; an accessor on another refined field would assume an invariant nothing established.
-                     (let* ((fids (car fr)) (s1 (cdr fr))
-                            (rk2 (if (xan-utd-p (nth 0 aks)) (xan-utd-kind sk) sk))
-                            (ar (xan-st-app s1 (cat "smake:" (str sn)) (cons 'smake sn) fids sk)))
-                       (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk2 (cdr ar)) acc))))))))))
+         (xan-vc-eval-struct-with sinfo brs genv exp-k acc aids aks st sn tps fspecs is-raw int-lo int-hi))
         (t (cons nil "Unknown struct op"))))))
+
+;; Symbolically evaluates one `S-with-f` updater branch for `xan-vc-eval-struct-op`, lowering it to `make-S` over the
+;; projected fields so every accessor keeps working.
+(def xan-vc-eval-struct-with (sinfo brs genv exp-k acc aids aks st sn tps fspecs is-raw int-lo int-hi)
+  (if (not (fx= (xan-proper-list-len aids) 2))
+    (xan-err-cat "Struct updater expects 2 args for " (str sn))
+    (let ((sk (xan-strip-utd (nth 0 aks)))
+          (sid (nth 0 aids))
+          (vid (nth 1 aids))
+          (vk (nth 1 aks))
+          (fidx (at sinfo 3))
+          (fty (at sinfo 4)))
+      (if (not (and (pairp sk) (eq (car sk) 'struct) (eq (cadr sk) sn)))
+        (xan-err-cat "Struct updater type mismatch for " (str sn))
+        (let* ((tp-bind (xan-bind-tparams tps (cddr sk) (map)))
+               (fk (xan-type-kind fty (xan-ge-smap genv) (xan-ge-dmap genv) tp-bind))
+               (fg (xan-field-type-guarded-p fty tps)))
+          (if (or (null fk) (not (xan-kind-guard-compat-p vk fk t)))
+            (xan-err-cat "Struct updater value type mismatch for "
+              (str sn))
+            ;; Trap event: the updater's guards on an unvalidated receiver or new value. Inside a contract
+            ;; (mode 'off) neither the receiver's tag check nor a guarded field check runs: an unvalidated
+            ;; receiver, or an unvalidated new value for a guarded field (`fg`, concrete fields of a generic
+            ;; struct included), fails closed.
+            (xan-let-ok ((_ul (xan-t14-utd-inv-args (list vk) (list vid) st (list fk) (xan-ge-smap genv) (xan-ge-dmap genv)
+                                (cat (str sn) "-with")))
+                         (cchk (if (eq (xan-st-mode st) 'off)
+                                 (xan-vc-contract-guard-check (list (nth 0 aks) vk) (list sk fk) (list t fg)
+                                   (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs)))))
+                                 (cons t nil)))
+                         (se (if (or (xan-utd-p (nth 0 aks)) (xan-utd-p vk))
+                               (xan-st-event st (cons 'with (cat (str sn) ":" (str fidx))) (list sid vid))
+                               (cons t st)))
+                         (brng (xan-vc-guard-int-args (list vid) (list vk) (list fk) (list fg)
+                                 int-lo int-hi se
+                                 (cat (str sn) "-with i64" (if is-raw " raw64" " fix61"))))
+                         (finv (xan-t12-prove-field-invs (list (nth fidx fspecs)) (list vid) (list vk) brng genv
+                                 (cat (string-downcase (str sn)) "-with-" (str (car (nth fidx fspecs))))))
+                         (fr (xan-vc-build-updated-fields sn fspecs tp-bind sid fidx vid 0 finv genv nil)))
+              ;; Lower S-with-f(s, v) to make-S(s.f0, ..., v, ..., s.fk) so all projections work automatically!
+              ;; The updater copies every other field through unchecked, so an unvalidated receiver must
+              ;; stay unvalidated: otherwise a forged struct would be laundered into a validated one and
+              ;; an accessor on another refined field would assume an invariant nothing established.
+              (let* ((fids (car fr)) (s1 (cdr fr))
+                     (rk2 (if (xan-utd-p (nth 0 aks)) (xan-utd-kind sk) sk))
+                     (ar (xan-st-app s1 (cat "smake:" (str sn)) (cons 'smake sn) fids sk)))
+                (xan-vc-eval-struct-op sinfo (cdr brs) genv exp-k (cons (vec (car ar) rk2 (cdr ar)) acc))))))))))
 
 ;; Build the field-ID vector for S-with-f(s, v) by projecting unchanged fields via sget and substituting v at fidx.
 (def xan-vc-build-updated-fields (sn fspecs tp-bind sid fidx vid cur st genv acc)
@@ -1706,14 +1720,18 @@
             (if (null (car ur1))
               (xan-err-cat "Return type mismatch in polymorphic call to " (str fname))
               (let ((tr (xan-resolve-tp-args fn-tps (xan-t12-bind-length-tps ptypes ret-ty fn-tps (cdr ur1)) nil)))
-                (if (null (car tr))
-                  (xan-err-cat "Cannot infer type parameters in call to " (str fname))
-                  (let* ((tp-bind (xan-bind-tparams fn-tps (cdr tr) (map)))
-                         (pkr (xan-typed-param-kinds-in ptypes smap dmap tp-bind nil))
-                         (rk (xan-type-kind ret-ty smap dmap tp-bind)))
-                    (if (or (null (car pkr)) (null rk))
-                      (xan-err-cat "Could not instantiate polymorphic signature of " (str fname))
-                      (cons t (vec (cdr pkr) rk tp-bind)))))))))))))
+                (cond
+                  ((null (car tr))
+                   (xan-err-cat "Cannot infer type parameters in call to " (str fname)))
+                  ((xan-t12-kinds-have-ref-p (cdr tr))
+                   (xan-err-cat "Cannot instantiate polymorphic function with refined type argument: " (str fname)))
+                  (t
+                   (let* ((tp-bind (xan-bind-tparams fn-tps (cdr tr) (map)))
+                          (pkr (xan-typed-param-kinds-in ptypes smap dmap tp-bind nil))
+                          (rk (xan-type-kind ret-ty smap dmap tp-bind)))
+                     (if (or (null (car pkr)) (null rk))
+                       (xan-err-cat "Could not instantiate polymorphic signature of " (str fname))
+                       (cons t (vec (cdr pkr) rk tp-bind))))))))))))))
 
 ;; Contracts never run, so a call inside a requires/ensures/decreases/law predicate must not lean on its parameter guards:
 ;; an unvalidated argument for a runtime-guarded (non-bool, non-any) parameter fails closed instead of being assumed.
@@ -1767,9 +1785,14 @@
                ;; per slot by xan-vc-project-val-slots.
                (out-k (if (and in-contract (not (xan-values-kind-p res-k))) (xan-utd-kind res-k) res-k)))
           (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
+                       (_ul (xan-t14-utd-inv-args aks aids st0 pkinds (xan-ge-smap genv) (xan-ge-dmap genv)
+                              (cat "call to " (str fname))))
                        (cchk (if in-contract (xan-vc-contract-guard-check aks pkinds (xan-sig-param-guarded-p sig) fname) (cons t nil)))
-                       (st-a (xan-vc-guard-int-args aids aks pkinds gs (xan-fx-min) (xan-fx-max) st0
-                               (cat "call to " (str fname) " i64 arg fix61"))))
+                       (st-a0 (xan-vc-guard-int-args aids aks pkinds gs (xan-fx-min) (xan-fx-max) st0
+                                (cat "call to " (str fname) " i64 arg fix61")))
+                       (st-a (if (null inst-tp-bind)
+                               (cons t st-a0)
+                               (xan-t12-prove-symset-args aids aks pkinds st-a0 g-call fname))))
             (let ((cenv (xan-vc-bind-call-env pnames aids aks pkinds gs (map))))
               ;; 1. ALWAYS prove callee preconditions at call site! (a proof, never executed: no trap events)
               (xan-let-ok ((st1r (xan-vc-prove-preds-on-st reqs cenv (xan-st-ev-off st-a) g-call (cat "requires of " (str fname)))))

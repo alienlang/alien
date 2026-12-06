@@ -299,26 +299,29 @@
                      (format-sexp ty))))
       (t (vec 'ok ty nil nil)))))
 
-;; Rewrites a field specification list, returning the rewritten fields, the accessor-keyed
-;; invariant entries and the constructor-argument-indexed entries.
+;; Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
 (def- xal-t12-rw-fields ((fs any) (idx i64) (accfn (fn (any) any)) (amap (map any any)) (tmap any)
-                         (facc (list any)) (iacc (list any)) (cacc (list any))) -> (pair bool any)
+                         (adt bool) (facc (list any)) (iacc (list any)) (cacc (list any))) -> (pair bool any)
   (if (not (pairp fs))
     (cons t (vec (reverse facc) (reverse iacc) (reverse cacc)))
     (let ((fld (car fs)))
       (if (not (and (pairp fld) (xal-proper-list-p fld) (fx= (xal-proper-list-len fld) 2)
                     (symbolp (car fld)) (not (null (car fld)))))
-        (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap (cons fld facc) iacc cacc)
+        (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt (cons fld facc) iacc cacc)
         (let ((r (xal-t12-rw-field-type (cadr fld) amap tmap)))
           (cond
             ((null (at r 0)) (xal-t12-err (at r 1)))
             ((null (at r 2))
-             (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap (cons fld facc) iacc cacc))
+             (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt (cons fld facc) iacc cacc))
             (t
-             (let ((nf (list (car fld) (at r 1)))
-                   (ent (cons (funcall accfn (car fld)) (cons (at r 2) (at r 3))))
-                   (cent (cons idx (cons (at r 2) (at r 3)))))
-               (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap
+             (let* ((base (at r 1))
+                    (binder (at r 2))
+                    (preds (at r 3))
+                    (ty (if adt (xal-t14-ref-type base binder preds) base))
+                    (nf (list (car fld) ty))
+                    (ent (cons (funcall accfn (car fld)) (cons binder preds)))
+                    (cent (cons idx (cons binder preds))))
+               (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt
                  (cons nf facc) (cons ent iacc) (cons cent cacc))))))))))
 
 ;; Rewrites a `struct` declaration, recording its accessor invariants (for parameter and return
@@ -331,7 +334,7 @@
       (let* ((sn (at hdr 0))
              (fields (xal-defstruct-raw-fields-with (cddr f) tmap (at hdr 2)))
              (r (xal-t12-rw-fields fields 0 (lambda (fn) (xal-struct-op-sym-get sn fn))
-                                   amap tmap nil nil nil)))
+                                   (xal-t12-amap-minus-tparams amap (at hdr 1)) tmap nil nil nil nil)))
         (if (null (car r))
           r
           (let* ((info (cdr r))
@@ -349,6 +352,14 @@
               (cons t (vec nf (put srefs sn ents)
                            (xal-t12-add-setter-refs sn cents
                              (put crefs (xal-struct-op-sym-make sn) cents) nfs))))))))))
+
+;; A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
+;; `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
+(def- xal-t12-amap-minus-tparams ((amap (map any any)) (tps any)) -> (map any any)
+  (cond
+    ((not (pairp tps)) amap)
+    ((and (symbolp (car tps)) (has amap (car tps))) (xal-t12-amap-minus-tparams (del amap (car tps)) (cdr tps)))
+    (t (xal-t12-amap-minus-tparams amap (cdr tps)))))
 
 ;; Registers the `-with-<field>` obligation of every refined field: the setter takes the record
 ;; first, so the checked argument sits at index 1.
@@ -369,7 +380,7 @@
     (cons t (cons (cons v acc) crefs))
     (let* ((vn (car v))
            (r (xal-t12-rw-fields (cdr v) 0 (lambda (fn) (xal-sym-perm (cat (str vn) "-" (str fn))))
-                                 amap tmap nil nil nil)))
+                                 amap tmap t nil nil nil)))
       (if (null (car r))
         r
         (let* ((info (cdr r))
@@ -391,7 +402,9 @@
 ;; Rewrites a `data` declaration's refined variant fields and collects the constructor obligations.
 ;; The original form is kept untouched when no variant field carried a Wave-T12 annotation.
 (def- xal-t12-rw-data ((f any) (amap (map any any)) (tmap any) (crefs (map any any))) -> (pair bool any)
-  (let ((r (xal-t12-rw-variants (cddr f) amap tmap crefs nil)))
+  (let* ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil))
+         (r (xal-t12-rw-variants (cddr f) (xal-t12-amap-minus-tparams amap (if (null hdr) nil (at hdr 1)))
+              tmap crefs nil)))
     (cond
       ((null (car r)) r)
       ((equal (cdr (cdr r)) crefs) (cons t (cons f crefs)))
@@ -1221,7 +1234,11 @@
         ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
               (symbolp (cadr f)) (has amap (cadr f))
               (eq (car (get amap (cadr f))) 'refine))
-         (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs acc))
+          (let ((r (xal-t12-rw-field-type (cadr f) amap tmap)))
+            (if (null (at r 0))
+              (xal-t12-err (at r 1))
+              (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
+                (cons (list 'type (cadr f) (xal-t14-ref-type (at r 1) (at r 2) (at r 3))) acc)))))
         ((xal-t12-defun-form-p f)
          (let ((r (xal-t12-rw-defun f amap tmap srefs crefs decls lvsigs)))
            (if (null (car r))
@@ -1449,3 +1466,18 @@
       (if (null msg)
         (xal-t12-check-binders (cdr forms) tmap blocked)
         msg))))
+
+;; Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
+;; the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
+;; the main pass reports them.
+(def xal-t12-ctor-ref-names ((forms any)) -> (map any bool)
+  (let* ((tmap (xal-t12-add-alias-names forms (xal-collect-type-names-loop forms (map))))
+         (ar (xal-t12-collect-aliases forms tmap (map))))
+    (if (null (car ar))
+      (map)
+      (let ((d1 (xal-t12-pass-decls forms (xal-t12-forward-aliases forms (cdr ar) 8) tmap nil (map) (map))))
+        (if (null (car d1)) (map) (xal-t12-keys-set (map-keys (at (cdr d1) 2)) (map)))))))
+
+;; Folds a key list into a name set.
+(def- xal-t12-keys-set ((ks (list any)) (acc (map any bool))) -> (map any bool)
+  (if (null ks) acc (xal-t12-keys-set (cdr ks) (put acc (car ks) t))))

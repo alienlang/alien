@@ -672,7 +672,6 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -1605,7 +1604,6 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("adds-i12"):
     case sym("subs-i12"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("cmp-r-lsl"):
     case sym("cmp-r-lsr"):
     case sym("cmp-r-asr"):
@@ -2101,7 +2099,6 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("and-bm"):
     case sym("and-bm0"):
     case sym("orr-bm"):
@@ -2644,7 +2641,6 @@ export function xaBeA64SwPureInfo(ins: unknown): unknown {
       case sym("rev"):
       case sym("rev32"):
       case sym("ror-i32"):
-      case sym("ror-i64"):
       case sym("add-i"):
       case sym("sub-i"):
       case sym("add-i12"):
@@ -2864,7 +2860,6 @@ export function xaBeA64SwSubstR6(ins: unknown, csCopyM: unknown, renM: unknown, 
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
-    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):

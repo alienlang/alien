@@ -731,7 +731,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         10 | 13 => {
             (xav_bit(nth(1, ins)), 0, 0, 0)
         }
-        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 | 183 => {
+        11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 => {
             let b = xav_bit(nth(1, ins));
             (b, b, 0, 0)
         }
@@ -1223,7 +1223,7 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
 pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, rsp: i64, framed: bool, nslots: i64, vk: i64, rslots: XaiRslotsMap, r10_alloc: bool, nfx: i64, code_lbls: XaiStrSet, fpm: XaiFpMap) -> Val {
     let op = head(ins);
     match op {
-        38 | 40 | 42 | 56 | 69 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 183 => {
+        38 | 40 | 42 | 56 | 69 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 => {
             let d = nth(1, ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }

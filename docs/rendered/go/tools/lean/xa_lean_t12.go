@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1083,6 +1083,507 @@ func xalT12CaseExhaustiveElse(clauses any, sk any) any {
 			return xalT12LastAsElse(clauses, nil)
 		} else {
 			return clauses
+		}
+	}
+}
+
+// Private type node; the raw-source reserved-name check excludes it before desugaring.
+func xalT14RefType(base any, binder AlSym, preds []any) any {
+	return alCons(alSym("__xat_match_field"), alCons(base, alCons(binder, preds)))
+}
+
+// Recognizes proof-carrying type nodes produced by field and ADT argument lowering.
+func xalT14RefTypeP(ty any) bool {
+	return (pairp(ty) && alEq(alHead(ty), alSym("__xat_match_field")))
+}
+
+// Turns a closed union in a stored ADT position into a representation with a membership proof.
+func xalT14StoreSymset(ty any) any {
+	k := xalT12SymsetKind(ty)
+	b := alSym("__xal_t12_fv")
+	if (k == nil) {
+		return ty
+	} else {
+		return xalT14RefType(ty, b, []any{xalT14MemberProp(xalT12SymsetMembers(k), b, nil)})
+	}
+}
+
+// Builds the membership predicate in the existing contract expression language.
+// local
+func xalT14MemberProp(members []string, binder AlSym, acc []any) any {
+	if (members == nil) {
+		if (alTail(acc) == nil) {
+			return alHead(acc)
+		} else {
+			return alCons(alSym("or"), reverse(acc))
+		}
+	} else {
+		return xalT14MemberProp(
+			alTail(members),
+			binder,
+			alCons([]any{alSym("eq"), binder, []any{alSym("quote"), xalSymPerm(alHead(members))}}, acc),
+		)
+	}
+}
+
+// Identifies a Lean subtype kind, distinct from the kind of its underlying Alien value.
+func xalT14RefKindP(k any) bool {
+	return (pairp(k) && alEq(alHead(k), alSym("t14-ref")))
+}
+
+// Builds a subtype using the same kernel-level predicate as the ordinary requires emitter.
+func xalT14RefKind(ty any, tpEnv any, smap any, dmap any) any {
+	base := xalTypeKindIn(alHead(alTail(ty)), tpEnv, smap, dmap, nil)
+	binder := alHead(alTail(alTail(ty)))
+	vt := func() any { if (alEq(base, alSym("int")) || alEq(base, alSym("str")) || alTruthy(xalT12SymishP(base))) { return alPut(map[any]any{}, binder, base) }; return nil }()
+	pred := func() any {
+		if (vt == nil) {
+			return nil
+		} else {
+			return xalContractProp(
+				xalT12Conj(alTail(alTail(alTail(ty)))),
+				vt,
+				map[any]any{},
+				[]any{smap, dmap, nil, nil},
+			)
+		}
+	}()
+	if (pred == nil) {
+		return nil
+	} else {
+		return []any{alSym("t14-ref"), base, alCat("(fun ", xalLeanVar(binder), " => ", pred, ")")}
+	}
+}
+
+// Packages a constructor argument only after Lean proves the stored predicate at that value.
+func xalT14Pack(rk any, term string) string {
+	if alTruthy(xalT14RefKindP(rk)) {
+		return alCat("(⟨", term, ", by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega)⟩ : ", xalKindLeanType(rk), ")")
+	} else {
+		return term
+	}
+}
+
+// Unwraps stored values at source value positions, leaving compound type arguments intact.
+func xalT14ValueKind(k any) any {
+	if alTruthy(xalT14RefKindP(k)) {
+		return alHead(alTail(k))
+	} else {
+		return k
+	}
+}
+
+// Resolves a refined pattern into its value and an actual proof bound by the Lean subtype constructor.
+func xalT14Subpat(p any, fk any, vt any, tenv any) struct{ Head bool; Tail any } {
+	if (!alTruthy(xalT14RefKindP(fk))) {
+		return xalTypedMatchPat(p, xalUtdKind(fk), vt, tenv, nil, nil)
+	} else if alEq(p, alSym("_")) {
+		return alCons(true, []any{"_", vt})
+	} else if (symbolp(p) &&
+		(!(p == nil)) &&
+		(!(alEq(p, true))) &&
+		(!(alTruthy(xalT14NullaryCtorP(p, tenv))))) {
+		pstr := xalLeanVar(p)
+		return alCons(true, []any{alCat("⟨", pstr, ", _h_t14", pstr, "⟩"), xalVtPutVar(vt, p, xalT14ValueKind(fk))})
+	} else {
+		return alCons(nil, nil)
+	}
+}
+
+// A nullary constructor name is a literal pattern, not a refined scalar binder.
+// local
+func xalT14NullaryCtorP(p AlSym, tenv any) bool {
+	vmap := xalTenvVmap(tenv)
+	v := func() any { if (vmap == nil) { return nil }; return alGet(vmap, p) }()
+	return ((!(v == nil)) && (alAt(v, 2) == nil))
+}
+
+// Indexes already flattened ADT names to distinguish stored type args from ordinary containers.
+func xalT14DataNames(forms any, acc map[any]bool) map[any]bool {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		h := func() any { if (pairp(f) && alEq(alHead(f), alSym("data")) && pairp(alTail(f))) { return xalParseTypeHeader(alHead(alTail(f))) }; return nil }()
+		return xalT14DataNames(
+			alTail(forms),
+			func() any { if (h == nil) { return acc }; return alPut(acc, alAt(h, 0), true) }(),
+		)
+	}
+}
+
+// Only a resolved application of a declared ADT may turn a union type argument into stored evidence.
+func xalT14StoreAdtArgs(head AlSym, args []any, amap any) []any {
+	names := func() any { if (amap == nil) { return nil }; return alGet(amap, 0) }()
+	if ((!(names == nil)) && alHas(names, head)) {
+		return xalListMap(
+			func(ty any) any {
+				return xalT14StoreSymset(ty)
+			},
+			args,
+		)
+	} else {
+		return args
+	}
+}
+
+// Collects variant field types for the typed-only signature check.
+// local
+func xalT14FieldTypes(vs []any, work []any) []any {
+	if (vs == nil) {
+		return work
+	} else {
+		return xalT14FieldTypes(alTail(vs), xalRevAppend(alAt(alHead(vs), 2), work))
+	}
+}
+
+// Finds a stored proof in a type or any of its declared fields, following recursive types once.
+// local
+func xalT14TypeProofP(work []any, seen map[any]bool, tenv any) bool {
+	if (work == nil) {
+		return nil
+	} else {
+		ty := alHead(work)
+		rem := alTail(work)
+		name := func() any { if pairp(ty) { return alHead(ty) }; return ty }()
+		args := func() any { if (pairp(ty) && alTruthy(xalProperListP(ty))) { return alTail(ty) }; return nil }()
+		if alTruthy(xalT14RefTypeP(ty)) {
+			return true
+		} else if ((!symbolp(name)) || (name == nil) || alEq(name, true) || alHas(seen, name)) {
+			return xalT14TypeProofP(xalRevAppend(args, rem), seen, tenv)
+		} else {
+			s := alGet(xalTenvSmap(tenv), name)
+			d := alGet(xalTenvDmap(tenv), name)
+			fs := func() any {
+				if (!(d == nil)) {
+					return xalT14FieldTypes(alAt(d, 1), rem)
+				} else if (!(s == nil)) {
+					return xalRevAppend(alAt(s, 2), rem)
+				} else {
+					return rem
+				}
+			}()
+			visited := func() any { if ((!(d == nil)) || (!(s == nil))) { return alPut(seen, name, true) }; return seen }()
+			return xalT14TypeProofP(xalRevAppend(args, fs), visited, tenv)
+		}
+	}
+}
+
+// Proof-backed types cannot be consumed or produced through the untyped AVal companion.
+func xalT14SignatureProofP(d any, tenv any) bool {
+	return xalT14TypeProofP(alCons(alAt(d, 4), alAt(d, 3)), map[any]any{}, tenv)
+}
+
+// True when a declared field type stores a proof anywhere, including inside generic type arguments.
+// local
+func xalT14FtypesProofP(ftypes any) bool {
+	return xalHasSymLoop([]any{ftypes}, alSym("__xat_match_field"))
+}
+
+// Adds each constructor, struct maker or struct updater whose stored fields carry a proof.
+// local
+func xalT14CtorLoop(ks []any, m any, acc map[any]bool) map[any]bool {
+	if (ks == nil) {
+		return acc
+	} else {
+		e := alGet(m, alHead(ks))
+		hit := func() any {
+			if (!vecp(e)) {
+				return nil
+			} else if ((alLen(e) >= 4) && symbolp(alAt(e, 0)) && (!(alAt(e, 0) == nil))) {
+				if alEq(alAt(e, 0), alSym("make")) {
+					return xalT14FtypesProofP(alAt(e, 3))
+				} else if alEq(alAt(e, 0), alSym("set")) {
+					return xalT14FtypesProofP(alAt(e, 3))
+				} else if alEq(alAt(e, 0), alSym("get")) {
+					return nil
+				} else {
+					return xalT14FtypesProofP(alAt(e, 3))
+				}
+			} else {
+				return nil
+			}
+		}()
+		return xalT14CtorLoop(
+			alTail(ks),
+			m,
+			func() any { if alTruthy(hit) { return alPut(acc, alHead(ks), true) }; return acc }(),
+		)
+	}
+}
+
+// Names whose untyped use could build a value with a stored field invariant that no proof checked: constructors,
+// makers and updaters with proof-carrying fields, and every constructor of a generic ADT that some signature or
+// field instantiates with a proof-carrying type argument (`(Good (- 0 5))` for a `(Result Port str)` consumer).
+func xalT14ProofCtorNames(tenv any, defuns []any) map[any]bool {
+	vmap := xalTenvVmap(tenv)
+	sop := xalTenvSop(tenv)
+	a1 := func() any { if (vmap == nil) { return map[any]any{} }; return xalT14CtorLoop(mapKeys(vmap), vmap, map[any]any{}) }()
+	a2 := func() any { if (sop == nil) { return a1 }; return xalT14CtorLoop(mapKeys(sop), sop, a1) }()
+	gen := xalT14ProofGenericAdts(xalT14SigAndFieldTypes(defuns, vmap, sop), tenv, map[any]any{})
+	if ((vmap == nil) || (alLen(gen) == 0)) {
+		return a2
+	} else {
+		return xalT14GenericCtors(mapKeys(vmap), vmap, gen, a2)
+	}
+}
+
+// Every declared parameter and return type, constructor field type and struct-op field type of the program.
+// local
+func xalT14SigAndFieldTypes(defuns []any, vmap any, sop any) []any {
+	a0 := xalT14DefunTypes(defuns, nil)
+	return xalT14EntryTypes(
+		func() any { if (sop == nil) { return nil }; return mapKeys(sop) }(),
+		sop,
+		xalT14EntryTypes(
+			func() any { if (vmap == nil) { return nil }; return mapKeys(vmap) }(),
+			vmap,
+			a0,
+		),
+	)
+}
+
+// Signature types of each function record.
+// local
+func xalT14DefunTypes(defuns []any, acc []any) []any {
+	if (defuns == nil) {
+		return acc
+	} else {
+		return xalT14DefunTypes(
+			alTail(defuns),
+			alCons(alAt(alHead(defuns), 4), alCons(alAt(alHead(defuns), 3), acc)),
+		)
+	}
+}
+
+// Field types of each constructor or struct-op table entry.
+// local
+func xalT14EntryTypes(ks []any, m any, acc []any) []any {
+	if (ks == nil) {
+		return acc
+	} else {
+		e := alGet(m, alHead(ks))
+		return xalT14EntryTypes(
+			alTail(ks),
+			m,
+			func() any { if (vecp(e) && (alLen(e) >= 4)) { return alCons(alAt(e, 3), acc) }; return acc }(),
+		)
+	}
+}
+
+// Generic ADT names applied anywhere in the type worklist to an argument that stores a proof.
+// local
+func xalT14ProofGenericAdts(stk []any, tenv any, acc map[any]bool) map[any]bool {
+	if (stk == nil) {
+		return acc
+	} else {
+		ty := alHead(stk)
+		if (!pairp(ty)) {
+			return xalT14ProofGenericAdts(alTail(stk), tenv, acc)
+		} else if (symbolp(alHead(ty)) &&
+			(!(alHead(ty) == nil)) &&
+			(!(alGet(xalTenvDmap(tenv), alHead(ty)) == nil)) &&
+			alTruthy(xalProperListP(ty)) &&
+			alTruthy(xalHasSymLoop([]any{alTail(ty)}, alSym("__xat_match_field")))) {
+			return xalT14ProofGenericAdts(xalRevAppend(ty, alTail(stk)), tenv, alPut(acc, alHead(ty), true))
+		} else {
+			return xalT14ProofGenericAdts(alCons(alHead(ty), alCons(alTail(ty), alTail(stk))), tenv, acc)
+		}
+	}
+}
+
+// Adds every constructor of a flagged generic ADT.
+// local
+func xalT14GenericCtors(ks []any, vmap any, gen map[any]bool, acc map[any]bool) map[any]bool {
+	if (ks == nil) {
+		return acc
+	} else {
+		e := alGet(vmap, alHead(ks))
+		return xalT14GenericCtors(
+			alTail(ks),
+			vmap,
+			gen,
+			func() any { if (vecp(e) && alHas(gen, alAt(e, 0))) { return alPut(acc, alHead(ks), true) }; return acc }(),
+		)
+	}
+}
+
+// Functions whose signature carries a stored proof, so every caller must supply checked values.
+// local
+func xalT14ProofFnNames(defuns []any, tenv any, acc map[any]bool) map[any]bool {
+	if (defuns == nil) {
+		return acc
+	} else {
+		return xalT14ProofFnNames(
+			alTail(defuns),
+			tenv,
+			func() any { if alTruthy(xalT14SignatureProofP(alHead(defuns), tenv)) { return alPut(acc, alAt(alHead(defuns), 0), true) }; return acc }(),
+		)
+	}
+}
+
+// Merges the second name set into the first.
+func xalT14UnionNames(a map[any]bool, b map[any]bool) map[any]bool {
+	return xalT14UnionLoop(mapKeys(b), a)
+}
+
+// Folds a key list into a name set.
+// local
+func xalT14UnionLoop(ks []any, acc map[any]bool) map[any]bool {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xalT14UnionLoop(alTail(ks), alPut(acc, alHead(ks), true))
+	}
+}
+
+// Bodies the Lean model never extracts: top-level expressions and effectful functions.
+// local
+func xalT14Unextracted(parsed []any, topOther []any, acc []any) []any {
+	if (parsed == nil) {
+		return xalT14DropTypes(topOther, acc)
+	} else {
+		it := alHead(parsed)
+		return xalT14Unextracted(
+			alTail(parsed),
+			topOther,
+			func() any { if (alEq(alAt(it, 0), alSym("defun")) && alEq(alAt(alAt(it, 2), 9), alSym("effect"))) { return alCons(alAt(alAt(it, 2), 2), acc) }; return acc }(),
+		)
+	}
+}
+
+// Appends the top-level expressions to the worklist, skipping alias declarations, which name no values.
+// local
+func xalT14DropTypes(fs []any, acc []any) []any {
+	if (fs == nil) {
+		return acc
+	} else if (pairp(alHead(fs)) && alTruthy(xalnTagP(alHead(fs), alSym("type")))) {
+		return xalT14DropTypes(alTail(fs), acc)
+	} else {
+		return xalT14DropTypes(alTail(fs), alCons(alHead(fs), acc))
+	}
+}
+
+// First name from the set used as a value or call, skipping `match` patterns, which only inspect values.
+func xalT14FindMention(stk []any, names map[any]bool) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		if symbolp(e) {
+			if ((!(e == nil)) && alHas(names, e)) {
+				return e
+			} else {
+				return xalT14FindMention(alTail(stk), names)
+			}
+		} else if (pairp(e) &&
+			(alEq(alHead(e), alSym("match")) || alEq(alHead(e), alSym("recv-match"))) &&
+			pairp(alTail(e))) {
+			return xalT14FindMention(
+				alCons(alHead(alTail(e)), xalT14ClauseBodies(alTail(alTail(e)), alTail(stk))),
+				names,
+			)
+		} else if pairp(e) {
+			return xalT14FindMention(alCons(alHead(e), alCons(alTail(e), alTail(stk))), names)
+		} else {
+			return xalT14FindMention(alTail(stk), names)
+		}
+	}
+}
+
+// Pushes each match clause's guard and body, dropping its pattern; a malformed clause is scanned whole.
+// local
+func xalT14ClauseBodies(cls any, stk []any) []any {
+	if (!pairp(cls)) {
+		return alCons(cls, stk)
+	} else if (pairp(alHead(cls)) && alTruthy(xalT14AfterPatP(caar(cls)))) {
+		return xalT14ClauseBodies(alTail(cls), alCons(caar(cls), alCons(cdar(cls), stk)))
+	} else if pairp(alHead(cls)) {
+		return xalT14ClauseBodies(alTail(cls), alCons(cdar(cls), stk))
+	} else {
+		return xalT14ClauseBodies(alTail(cls), alCons(alHead(cls), stk))
+	}
+}
+
+// A `recv-match` timeout head `(:after expr)` is code, not a pattern: its expression runs when the clause fires.
+// local
+func xalT14AfterPatP(p any) bool {
+	return (pairp(p) &&
+		symbolp(alHead(p)) &&
+		(!(alHead(p) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(p))), ":after"))
+}
+
+// Rejects a top-level expression or an effectful function that names a proof-carrying constructor or
+// function: the Lean model never sees that code, so a value it builds could break a stored invariant.
+func xalT14CheckUnextracted(parsed []any, topOther []any, defuns []any, tenv any, crefs map[any]bool) struct{ Head bool; Tail any } {
+	ctors := xalT14UnionNames(xalT14ProofCtorNames(tenv, defuns), crefs)
+	fns := xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, map[any]any{}))
+	names := xalT14WithWrites(xalT14UnionNames(ctors, fns), ctors)
+	if (alLen(names) == 0) {
+		return alCons(true, nil)
+	} else {
+		hit := xalT14FindMention(xalT14Unextracted(parsed, topOther, nil), names)
+		if (hit == nil) {
+			return alCons(true, nil)
+		} else {
+			return alCons(nil, alCat("Lean verify error: a top-level expression or effectful function uses '", alStr(hit), "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition", " the Lean model assumes; move the code into a typed pure function so it is proved"))
+		}
+	}
+}
+
+// Adds the raw positional writes `vec-set` and `put` once any constructor stores a proof: applied to such a value
+// outside the typed model, either would forge a payload no constructor proof checked.
+func xalT14WithWrites(names map[any]bool, ctors map[any]bool) map[any]bool {
+	if (alLen(ctors) == 0) {
+		return names
+	} else {
+		return alPut(alPut(names, alSym("vec-set"), true), alSym("put"), true)
+	}
+}
+
+// Rejects an untyped function that builds a value with proof-carrying fields: its AVal model checks no
+// constructor argument, so the value could break the invariant that typed `match` binders assume.
+func xalT14CheckUntypedCtors(defuns []any, tsigs any, tenv any) struct{ Head bool; Tail any } {
+	ctors := xalT14ProofCtorNames(tenv, defuns)
+	names := xalT14WithWrites(ctors, ctors)
+	if (alLen(names) == 0) {
+		return xalT14CheckTypedProofSigs(defuns, tsigs, tenv)
+	} else {
+		return xalLetOk(
+			(_u(xalT14UntypedCtorLoop(defuns, tsigs, names)))(),
+			xalT14CheckTypedProofSigs(defuns, tsigs, tenv),
+		)
+	}
+}
+
+// Rejects a function whose return type carries a stored proof but whose typed model could not be extracted: its AVal
+// companion would build such a value unchecked while callers' theorems still assume the proof.
+// local
+func xalT14CheckTypedProofSigs(defuns []any, tsigs any, tenv any) struct{ Head bool; Tail any } {
+	if (defuns == nil) {
+		return alCons(true, nil)
+	} else if (alHas(tsigs, alAt(alHead(defuns), 0)) ||
+		(!(alTruthy(xalT14TypeProofP([]any{alAt(alHead(defuns), 4)}, map[any]any{}, tenv))))) {
+		return xalT14CheckTypedProofSigs(alTail(defuns), tsigs, tenv)
+	} else {
+		return alCons(nil, alCat("Lean verify error: function '", alStr(alAt(alHead(defuns), 0)), "' returns a type carrying a refined", " ADT payload but no typed Lean model could be extracted for its body; it fails closed", " instead of building that payload unchecked"))
+	}
+}
+
+// Scans each untyped function body for a proof-carrying constructor used as a value.
+// local
+func xalT14UntypedCtorLoop(defuns []any, tsigs any, names map[any]bool) struct{ Head bool; Tail any } {
+	if (defuns == nil) {
+		return alCons(true, nil)
+	} else if alHas(tsigs, alAt(alHead(defuns), 0)) {
+		return xalT14UntypedCtorLoop(alTail(defuns), tsigs, names)
+	} else {
+		hit := xalT14FindMention(alAt(alHead(defuns), 2), names)
+		if (hit == nil) {
+			return xalT14UntypedCtorLoop(alTail(defuns), tsigs, names)
+		} else {
+			return alCons(nil, alCat("Lean verify error: untyped function '", alStr(alAt(alHead(defuns), 0)), "' uses '", alStr(hit), "', which builds or rewrites a value whose fields carry a refinement the Lean model", " assumes; add type annotations so its constructor arguments are proved"))
 		}
 	}
 }

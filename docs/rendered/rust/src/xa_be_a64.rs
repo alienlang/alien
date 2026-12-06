@@ -1024,9 +1024,6 @@ pub fn xa_be_a64_inst_word(ins: Val, pc_vaddr: Val, lbls: Val) -> Val {
     } else if __xar_case_k == sym("ror-i32") {
         let sh = xa_be_a64_chk_u(a3, 31, "ror-i32");
         xa_be_a64_u32((327155712 | (al_wrap((xa_be_a64_chk_reg31(a2, "rn") << 16)) | (al_wrap((sh << 10)) | (al_wrap((a2 << 5)) | xa_be_a64_chk_reg31(a1, "rd"))))))
-    } else if __xar_case_k == sym("ror-i64") {
-        let sh = xa_be_a64_chk_u(a3, 63, "ror-i64");
-        xa_be_a64_u32((2478833664 | (al_wrap((xa_be_a64_chk_reg31(a2, "rn") << 16)) | (al_wrap((sh << 10)) | (al_wrap((a2 << 5)) | xa_be_a64_chk_reg31(a1, "rd"))))))
     } else if __xar_case_k == sym("ubfm") {
         xa_be_a64_bitm_word(3544186880, a1, a2, 1, a3, a4)
     } else if __xar_case_k == sym("sbfm") {

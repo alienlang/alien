@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -803,14 +803,14 @@ func xaoOptCaseClauses(clauses any, laws any, maxIters any, nodeCap any, impureF
 	}
 }
 
-// Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut-k`
-// is the kind the scrutinee forces on every variable the pattern binds.
+// Optimize a pattern clause without leaking pattern bindings or guard mutations into adjacent clauses; `scrut` and
+// `scrut-k` supply the scrutinee expression and kind used to taint pattern binders against declared ADT/struct fields.
 // local
-func xaoOptPatternClause(cl any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any, scrutK any) (any, any, any, any) {
+func xaoOptPatternClause(cl any, scrut any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any, scrutK any) (any, any, any, any) {
 	pat, hasG, guard, body, wkw := xaoSplitMatchClause(cl)
 	pvars := xaoCollectMatchPatVars(pat, nil)
 	csh := xaoShadowAddSyms(pvars, shadow)
-	civ := xaoIntvarsBindPatVars(pvars, scrutK, intVars)
+	civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, intVars, epset)
 	if alTruthy(hasG) {
 		og, _gs, ok1, chg1, gpc := xaoOptimizeExprRec(guard, laws, maxIters, nodeCap, impureFns, csh, civ, hasSetq, epset)
 		civ1 := xaoDropSetqIv(guard, hasSetq, civ)
@@ -908,7 +908,7 @@ func xaoOptTimeoutClause(cl any, laws any, maxIters int64, nodeCap int64, impure
 
 // Traverse match and receive clauses in source order, keeping opaque certificate order and malformed clauses intact.
 // local
-func xaoOptPatternClauses(clauses any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any, recv bool, scrutK any, acc any, certs any, allOk bool, anyChg bool) (any, any, any, any) {
+func xaoOptPatternClauses(clauses any, scrut any, laws any, maxIters int64, nodeCap int64, impureFns any, shadow any, intVars any, hasSetq bool, epset any, recv bool, scrutK any, acc any, certs any, allOk bool, anyChg bool) (any, any, any, any) {
 	if (clauses == nil) {
 		return reverse(acc), allOk, anyChg, []any{alSym("opaque"), certs}
 	} else {
@@ -924,6 +924,7 @@ func xaoOptPatternClauses(clauses any, laws any, maxIters int64, nodeCap int64, 
 	} else if pairp(alTail(cl)) {
 		return xaoOptPatternClause(
 			cl,
+			scrut,
 			laws,
 			maxIters,
 			nodeCap,
@@ -940,6 +941,7 @@ func xaoOptPatternClauses(clauses any, laws any, maxIters int64, nodeCap int64, 
 }()
 		return xaoOptPatternClauses(
 			alTail(clauses),
+			scrut,
 			laws,
 			maxIters,
 			nodeCap,
@@ -958,10 +960,11 @@ func xaoOptPatternClauses(clauses any, laws any, maxIters int64, nodeCap int64, 
 	}
 }
 
-// Match patterns inherit the caller's scrutinee classification.
-func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, scrutK any, acc any, certs any, allOk any, anyChg any) any {
+// Match patterns inherit the caller's scrutinee expression and classification.
+func xaoOptMatchClauses(clauses any, scrut any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, scrutK any, acc any, certs any, allOk any, anyChg any) any {
 	return xaoOptPatternClauses(
 		clauses,
+		scrut,
 		laws,
 		maxIters,
 		nodeCap,
@@ -979,10 +982,11 @@ func xaoOptMatchClauses(clauses any, laws any, maxIters any, nodeCap any, impure
 	)
 }
 
-// Actor messages may be non-integer, and only receive allows an `:after` timeout clause.
+// Actor messages may be any value including BigInts, and only receive allows an `:after` timeout clause.
 func xaoOptRecvClauses(clauses any, laws any, maxIters any, nodeCap any, impureFns any, shadow any, intVars any, hasSetq any, epset any, acc any, certs any, allOk any, anyChg any) any {
 	return xaoOptPatternClauses(
 		clauses,
+		nil,
 		laws,
 		maxIters,
 		nodeCap,
@@ -992,7 +996,7 @@ func xaoOptRecvClauses(clauses any, laws any, maxIters any, nodeCap any, impureF
 		hasSetq,
 		epset,
 		true,
-		alSym("non-int"),
+		alSym("num"),
 		acc,
 		certs,
 		allOk,
@@ -1206,15 +1210,17 @@ func xaoOptimizeExprRecK(expr any, laws any, maxIters any, nodeCap any, impureFn
 	hasSetq,
 	epset,
 )
-			scrutK := xaoScrutineePvarKind(
+			scrutK := xaoScrutineePvarKindCtx(
 				alHead(alTail(expr)),
 				xaoExprMayBeNonIntCtxP(alHead(alTail(expr)), shadow, intVars, epset),
 				shadow,
 				intVars,
+				epset,
 			)
 			iv0 := xaoDropSetqIv(alHead(alTail(expr)), hasSetq, intVars)
 			ocl, ok2, chg2, cpc := xaoOptMatchClauses(
 	alTail(alTail(expr)),
+	alHead(alTail(expr)),
 	laws,
 	maxIters,
 	nodeCap,
@@ -1464,7 +1470,7 @@ func xaoOptRecLambda(expr any, laws any, maxIters any, nodeCap any, impureFns an
 		return expr, nil, true, nil, nil
 	} else {
 		psh := xaoShadowAddParams(params, shadow)
-		piv0 := xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxAliases(epset))
+		piv0 := xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxCallerAliases(epset))
 		piv := xaoDropSetqIvList(body, hasSetq, piv0)
 		obody0, ok, chg0, certs0 := xaoOptExprList(
 	body,
@@ -1858,16 +1864,49 @@ func xaoDefunDeclRetType(f any) any {
 	}
 }
 
+// Lowercased names of a type header's type parameters.
+// local
+func xaoHdrTparamNames(hdr any) []string {
+	return xaoTparamNamesLoop(xaoTypeHdrTparams(hdr), nil)
+}
+
+// Lowercases each type parameter name, reading a constrained `(tyvar Trait)` binder as its tyvar.
+// local
+func xaoTparamNamesLoop(tps []any, acc []string) []string {
+	if (!pairp(tps)) {
+		return acc
+	} else {
+		tp := func() any { if pairp(alHead(tps)) { return alHead(alHead(tps)) }; return alHead(tps) }()
+		return xaoTparamNamesLoop(
+			alTail(tps),
+			func() any { if symbolp(tp) { return alCons(stringDowncase(alStr(tp)), acc) }; return acc }(),
+		)
+	}
+}
+
+// Result taint of one field read: an exact `int` for a raw all-`i64` struct slot, a fail-closed `num` for a field
+// typed by a declaration type parameter (its instantiation is unknown at the call site), else the declared type's.
+// local
+func xaoFieldReadTaint(fty any, tps []string, raw bool, aliases any) any {
+	if alTruthy(raw) {
+		return alSym("ret-exact-int")
+	} else if (symbolp(fty) && (!(fty == nil)) && (!(member(stringDowncase(alStr(fty)), tps) == nil))) {
+		return alSym("ret-num")
+	} else {
+		return xaoDeclResultTaintKindAl(fty, aliases)
+	}
+}
+
 // Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 // The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 // local
-func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
+func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap, aliases any, tps []string, raw bool) XaoSymAnyMap {
 	if (fields == nil) {
 		return acc
 	} else {
 		fld := alHead(fields)
 		if (!(pairp(fld) && symbolp(alHead(fld)) && pairp(alTail(fld)))) {
-			return xaoTaintsFields(pfx, alTail(fields), acc, aliases)
+			return xaoTaintsFields(pfx, alTail(fields), acc, aliases, tps, raw)
 		} else {
 			return xaoTaintsFields(
 				pfx,
@@ -1875,9 +1914,11 @@ func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap, aliases any) Xa
 				xaoTaintsPutSym(
 					acc,
 					alSym(alCat(pfx, "-", alStr(alHead(fld)))),
-					xaoDeclResultTaintKindAl(alHead(alTail(fld)), aliases),
+					xaoFieldReadTaint(alHead(alTail(fld)), tps, raw, aliases),
 				),
 				aliases,
+				tps,
+				raw,
 			)
 		}
 	}
@@ -1885,7 +1926,7 @@ func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap, aliases any) Xa
 
 // Record the field taints of every variant of an ADT declaration.
 // local
-func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
+func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap, aliases any, tps []string) XaoSymAnyMap {
 	if (vs == nil) {
 		return acc
 	} else {
@@ -1893,12 +1934,44 @@ func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap
 		if (pairp(v) && symbolp(alHead(v)) && alTruthy(xaoProperListP(alTail(v)))) {
 			return xaoTaintsDataVariants(
 				alTail(vs),
-				xaoTaintsFields(alStr(alHead(v)), alTail(v), acc, aliases),
+				xaoTaintsFields(alStr(alHead(v)), alTail(v), acc, aliases, tps, nil),
 				aliases,
+				tps,
 			)
 		} else {
-			return xaoTaintsDataVariants(alTail(vs), acc, aliases)
+			return xaoTaintsDataVariants(alTail(vs), acc, aliases, tps)
 		}
+	}
+}
+
+// True for a struct the compiler stores with raw 64-bit `i64` slots (monomorphic, 1..6 fields, all `i64`).
+// local
+func xaoRawI64StructFieldsP(tps []string, fields []any, aliases any) bool {
+	return ((tps == nil) &&
+		alTruthy(xaoProperListP(fields)) &&
+		alTruthy(xaoListAllPairsP(fields)) &&
+		alTruthy(xaoRawI64FtysP(xaoFieldTypesLoop(fields, nil), aliases)))
+}
+
+// True when every element is a `(name type)` field spec.
+// local
+func xaoListAllPairsP(xs []any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(alHead(xs)) && pairp(alTail(alHead(xs)))) {
+		return xaoListAllPairsP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Declared types of a `(name type)` field-spec list, in order.
+// local
+func xaoFieldTypesLoop(fs []any, acc []any) []any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		return xaoFieldTypesLoop(alTail(fs), alCons(alHead(alTail(alHead(fs))), acc))
 	}
 }
 
@@ -1991,11 +2064,13 @@ func xaoCollectTaintDeclsAl(forms []any, acc XaoSymAnyMap, aliases any) XaoSymAn
 					return xaoCollectTaintDeclsAl(alTail(forms), acc, aliases)
 				} else {
 					tpset := xaoTparamsSet(xaoTypeHdrTparams(alHead(alTail(f))), map[any]any{})
+					tps := xaoHdrTparamNames(alHead(alTail(f)))
 					fields := xaoExtractStructFieldsWith(alTail(alTail(f)), tpset)
-					acc1 := func() any { if (xaoStructAmbiguousExtra(alTail(alTail(f)), tpset) == nil) { return acc }; return xaoTaintsFields(alStr(snSym), alTail(alTail(f)), acc, aliases) }()
+					raw := xaoRawI64StructFieldsP(tps, fields, aliases)
+					acc1 := func() any { if (xaoStructAmbiguousExtra(alTail(alTail(f)), tpset) == nil) { return acc }; return xaoTaintsFields(alStr(snSym), alTail(alTail(f)), acc, aliases, tps, raw) }()
 					return xaoCollectTaintDeclsAl(
 						alTail(forms),
-						xaoTaintsFields(alStr(snSym), fields, acc1, aliases),
+						xaoTaintsFields(alStr(snSym), fields, acc1, aliases, tps, raw),
 						aliases,
 					)
 				}
@@ -2003,7 +2078,7 @@ func xaoCollectTaintDeclsAl(forms []any, acc XaoSymAnyMap, aliases any) XaoSymAn
 				if alTruthy(xaoProperListP(alTail(alTail(f)))) {
 					return xaoCollectTaintDeclsAl(
 						alTail(forms),
-						xaoTaintsDataVariants(alTail(alTail(f)), acc, aliases),
+						xaoTaintsDataVariants(alTail(alTail(f)), acc, aliases, xaoHdrTparamNames(alHead(alTail(f)))),
 						aliases,
 					)
 				} else {
@@ -2781,7 +2856,7 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 	fname := xaoFnHdrName(fhdr)
 	tpset := xaoTparamsSet(xaoFnHdrTparams(fhdr), map[any]any{})
 	epset := xaoEparamsSet(xaoFnHdrEparams(fhdr), map[any]any{})
-	tctx := xaoMakeTctxFull(epset, xaoEnvAl(aliases), tpset)
+	tctx := xaoMakeTctxFullCtors(epset, xaoEnvAl(aliases), tpset, xaoEnvCtors(aliases))
 	params := nth(2, f)
 	rest := alTail(alTail(alTail(f)))
 	pok, _fps, _rp := xaoParseParamsWith(params, true, true, tpset, tctx)
@@ -2811,7 +2886,13 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 			return f, 1, 0, 0, nil
 		} else {
 			allowBig := xaoUserStructBaseWithP(rbase, tpset)
-			psh, piv0 := xaoSplitParamInfoAl(params, topShadow, xaoEnvTaints(aliases), allowBig, xaoEnvAl(aliases))
+			psh, piv0 := xaoSplitParamInfoAl(
+	params,
+	topShadow,
+	xaoEnvTaints(aliases),
+	allowBig,
+	xaoAliasesWithoutTpset(xaoEnvAl(aliases), tpset),
+)
 			setqVars := xaoCollectSetqVarsList(body, nil)
 			hasSetq := (!(setqVars == nil))
 			piv := func() any { if alTruthy(hasSetq) { return xaoIntvarsDelMutSyms(setqVars, piv0) }; return piv0 }()

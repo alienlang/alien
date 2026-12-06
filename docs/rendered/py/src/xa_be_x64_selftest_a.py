@@ -1872,7 +1872,6 @@ def xa_be_x64_selftest():
     _jtbl_mask_check = xa_be_x64_jtbl_mask_selftest()
     _peep_sext_check = xa_be_x64_peep_sext_selftest()
     _peep_ctz_check = xa_be_x64_peep_ctz_selftest()
-    _rotate_check = xa_be_x64_rotate_selftest()
     _word_abi_check = xa_word_abi_selftest()
     abi_vec = xa_be_x64_rt_abi("rt_b_vec")
     abi_cons = xa_be_x64_rt_abi("rt_b_cons")

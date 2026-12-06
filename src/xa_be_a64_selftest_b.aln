@@ -800,7 +800,6 @@
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
          (_pc-mixed-check (if (xa-be-a64-parcopy-mixed-selftest) t (error "a64 mixed GPR/FP parcopy selftest failed")))
          (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
-         (_rotate-check (xa-be-a64-rotate-selftest))
          (_r11-peep-fail (xa-be-a64-r11-peep-edge-selftest))
          (_r11-peep-check (if (null _r11-peep-fail) t (error (cat "a64 R11 peephole edge selftest failed: " _r11-peep-fail))))
          (_r6-check (if (xa-be-a64-r6-codegen-selftest) t (error "a64 R6 codegen selftest failed")))
@@ -1653,40 +1652,3 @@
                       (xa-be-a64-ir-has-exact-op-p fl-peep (list 'cmp-i 0 0))
                       r15-ok)))
     (list r15-ok adv-ok)))
-
-;; Counts of the 64-bit rotates `(ror-i64 rd rn k)` in an AArch64 IR list, in order.
-(def- xa-be-a64-st-ror64-cnts (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((and (pairp (car ir)) (eq (car (car ir)) 'ror-i64)) (xa-be-a64-st-ror64-cnts (cdr ir) (cons (nth 3 (car ir)) acc)))
-    (t (xa-be-a64-st-ror64-cnts (cdr ir) acc))))
-
-;; The rotate idiom of `xa-be-x64-rot-selftest-src` lowers to one `ror xd, xn, #(64-k)` (EXTR, full and fast RA)
-;; and the near misses (BigInt shift counts included, Neon 98cef53d MEDIUM-1) get none; the EXTR words match GNU
-;; objdump and clang for sample registers and counts.
-(def xa-be-a64-rotate-selftest ()
-  (let* ((pr (xa-air-parse-str (xa-be-x64-rot-selftest-src)))
-         (full (if (car pr) (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t) (xa-air-err "rot parse")))
-         (fast (if (car pr) (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) t t) (xa-air-err "rot parse")))
-         (fi (if (xa-air-err-p full) nil (nth 0 (cdr full))))
-         (ai (if (xa-air-err-p fast) nil (nth 0 (cdr fast)))))
-    (if (and (not (xa-air-err-p full)) (not (xa-air-err-p fast))
-             (equal (xa-be-a64-st-ror64-cnts (nth 0 fi) nil) (list 33))
-             (equal (xa-be-a64-st-ror64-cnts (nth 1 fi) nil) (list 1))
-             (equal (xa-be-a64-st-ror64-cnts (nth 2 fi) nil) (list 57))
-             (equal (xa-be-a64-st-ror64-cnts (nth 0 ai) nil) (list 33))
-             (equal (xa-be-a64-st-ror64-cnts (nth 2 ai) nil) (list 57))
-             (null (xa-be-a64-st-ror64-cnts (nth 3 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 4 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 5 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 6 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 7 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 8 fi) nil)) (null (xa-be-a64-st-ror64-cnts (nth 9 fi) nil))
-             (null (xa-be-a64-st-ror64-cnts (nth 8 ai) nil)) (null (xa-be-a64-st-ror64-cnts (nth 9 ai) nil))
-             ;; ror x0, x1, #33 / ror x28, x28, #1 / ror x5, x30, #63 / ror x17, x16, #32
-             (= (xa-be-a64-inst-word (list 'ror-i64 0 1 33) 0 nil) 2478933024)
-             (= (xa-be-a64-inst-word (list 'ror-i64 28 28 1) 0 nil) 2480670620)
-             (= (xa-be-a64-inst-word (list 'ror-i64 5 30 63) 0 nil) 2480865221)
-             (= (xa-be-a64-inst-word (list 'ror-i64 17 16 32) 0 nil) 2479915537))
-      t
-      (error "a64 selftest: 64-bit rotate idiom (ror/EXTR) regression"))))

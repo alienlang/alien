@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1544,8 +1544,7 @@ def xa_be_x64_and_test_info(prev_ins, last_ins, use_cnt_m, loc_map, vmap, fr):
                 else:
                     return None
 
-# Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), 2 (2-insn l.and + l.eq/ne 0 + br) or 3 (2-insn inline TC-window
-# probe `call.rt rt_w1d_vec_writable|rt_w1d_in_nursery` + l.eq/ne 0 + br, `xa-be-x64-wr-test-info`).
+# Returns 0 (not fusible), 1 (1-insn cmp/fcmp/ovf+br), or 2 (2-insn l.and + l.eq/ne 0 + br)
 # When from-bjoin-p is true, tbref/fbref came from a bool-join block J (not exclusively this block),
 # so edge-arg substitution is disallowed and uc == 1 is required strictly.
 def xa_be_x64_fusible_br_kind(insts, ni, term, use_cnt_m, air_fn, ctx, from_bjoin_p):
@@ -1587,15 +1586,7 @@ def xa_be_x64_fusible_br_kind(insts, ni, term, use_cnt_m, air_fn, ctx, from_bjoi
                 lop0 = xa_air_inst_op(last_ins)
                 lop = (lop0 if stringp(lop0) else str(lop0))
                 ldsts = xa_air_inst_dsts(last_ins)
-                if ((ni >= 2) and
-                    (al_equal(lop, "l.ne") or al_equal(lop, "l.eq")) and
-                    (not al_equal(xa_air_v_op_arg1(tbref), xa_air_v_op_arg1(fbref))) and
-                    pairp(ldsts) and
-                    (tail(ldsts) is None) and
-                    al_equal(xa_air_v_dst_name(head(ldsts)), cname) and
-                    (not (xa_be_x64_wr_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m) is None))):
-                    return 3
-                elif (al_truthy(xa_be_x64_cmp_op_p(lop)) or al_equal(lop, "l.fcmp")):
+                if (al_truthy(xa_be_x64_cmp_op_p(lop)) or al_equal(lop, "l.fcmp")):
                     if (pairp(ldsts) and (tail(ldsts) is None) and al_equal(xa_air_v_dst_name(head(ldsts)), cname)):
                         if ((ni >= 2) and
                             (not (xa_be_x64_and_test_info(xa_air_v_inst_at(insts, al_wrap((ni - 2))), last_ins, use_cnt_m, al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4)) is None))):
@@ -1759,98 +1750,6 @@ def xa_be_x64_lower_fused_and_br(bid, prev_ins, last_ins, term, next_bid, air_fn
             )(xa_be_x64_emit([4, 11, nth(3, tinfo)], __th_1))
     )(st) if al_eq(kind, sym("imm64")) else xa_be_x64_emit([28, nth(2, tinfo), nth(3, tinfo)], st))))
     return xa_be_x64_emit_cc_br(cc, bid, tbref, fbref, next_bid, air_fn, ctx, st1)
-
-# Recognize the inline TC-window probe `w = call.rt rt_w1d_vec_writable|rt_w1d_in_nursery(obj)` (single use) tested
-# by `l.ne w 0` / `l.eq w 0` (either operand order) as the last two instructions of a block, so its `br` lowers to
-# direct jumps (`xa-be-x64-lower-fused-wr-br`). Returns `(list vw-p eq-p obj-op)` or nil.
-def xa_be_x64_wr_test_info(prev_ins, last_ins, use_cnt_m):
-    lop0 = xa_air_inst_op(last_ins)
-    lop = (lop0 if stringp(lop0) else str(lop0))
-    pop0 = xa_air_inst_op(prev_ins)
-    pop = (pop0 if stringp(pop0) else str(pop0))
-    if (not ((al_equal(lop, "l.eq") or al_equal(lop, "l.ne")) and al_equal(pop, "call.rt"))):
-        return None
-    else:
-        largs = xa_air_inst_args(last_ins)
-        la0 = nth(0, largs)
-        la1 = nth(1, largs)
-        wname = (xa_air_v_op_arg1(la0) if (al_eq(xa_air_v_op_tag(la0), sym("var")) and
-            al_eq(xa_air_v_op_tag(la1), sym("imm-i")) and
-            al_equal(xa_air_v_op_arg1(la1), 0)) else (xa_air_v_op_arg1(la1) if (al_eq(xa_air_v_op_tag(la1), sym("var")) and
-            al_eq(xa_air_v_op_tag(la0), sym("imm-i")) and
-            al_equal(xa_air_v_op_arg1(la0), 0)) else None))
-        pargs = xa_air_inst_args(prev_ins)
-        pdsts = xa_air_inst_dsts(prev_ins)
-        rtn = xa_air_v_callee_name(pargs)
-        if ((not (wname is None)) and
-            al_num_eq(xa_list_len(largs), 2) and
-            (al_equal(rtn, "rt_w1d_vec_writable") or al_equal(rtn, "rt_w1d_in_nursery")) and
-            al_num_eq(xa_list_len(pargs), 2) and
-            pairp(pdsts) and
-            (tail(pdsts) is None) and
-            al_equal(xa_air_v_dst_name(head(pdsts)), wname) and
-            al_equal(xa_be_x64_use_cnt(use_cnt_m, wname), 1)):
-            return [al_equal(rtn, "rt_w1d_vec_writable"), al_equal(lop, "l.eq"), nth(1, pargs)]
-        else:
-            return None
-
-# Lower a fused TC-window probe + `l.eq`/`l.ne 0` + `br` (fusible kind 3) as direct jumps: the probe's miss edge
-# (an out-of-line copy stub when the edge carries block arguments) and its writable edge (copies inline after the hot
-# nursery window), so neither the probe's 0/1 result nor the b1 compare is materialized.
-def xa_be_x64_lower_fused_wr_br(bid, prev_ins, last_ins, term, next_bid, air_fn, ctx, st):
-    targs = xa_air_term_args(term)
-    cname = xa_air_v_op_arg1(head(targs))
-    tbref0 = xa_be_x64_bref_subst(cname, 1, nth(1, targs))
-    fbref0 = xa_be_x64_bref_subst(cname, 0, nth(2, targs))
-    info = xa_be_x64_wr_test_info(prev_ins, last_ins, al_at(ctx, 8))
-    eq_p = nth(1, info)
-    bjoin_m = al_at(ctx, 9)
-    wbref1 = (fbref0 if al_truthy(eq_p) else tbref0)
-    nbref1 = (tbref0 if al_truthy(eq_p) else fbref0)
-    wbref = (wbref1 if (bjoin_m is None) else xa_be_x64_resolve_bref(wbref1, bjoin_m, 6))
-    nbref = (nbref1 if (bjoin_m is None) else xa_be_x64_resolve_bref(nbref1, bjoin_m, 6))
-    wbid = (al_at(ctx, 7)).get(xa_air_v_op_arg1(wbref))
-    nbid = (al_at(ctx, 7)).get(xa_air_v_op_arg1(nbref))
-    wlbl = xa_be_x64_block_label(al_at(ctx, 6), wbid)
-    nlbl = xa_be_x64_block_label(al_at(ctx, 6), nbid)
-    wmovs = xa_be_x64_bref_edge_movs(wbref, air_fn, ctx)
-    nmovs = xa_be_x64_bref_edge_movs(nbref, air_fn, ctx)
-    wec_p = al_or(xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(wbref)), lambda: pairp(wmovs))
-    nec_p = al_or(xa_be_x64_edge_has_const_p(xa_air_v_op_arg2(nbref)), lambda: pairp(nmovs))
-    nr = (xa_be_x64_new_lbl(".Lvwn_", st) if al_truthy(nec_p) else cons(nlbl, st))
-    st1 = (
-        xa_be_x64_emit_cold_edge_stub(head(nr), nmovs, nbref, nlbl, air_fn, ctx, tail(nr))
-        if al_truthy(nec_p)
-        else tail(nr)
-    )
-    wr = (xa_be_x64_new_lbl(".Lvww_", st1) if al_truthy(wec_p) else cons(wlbl, st1))
-    w_next_p = (al_bool((not (next_bid is None))) and al_bool(al_num_eq(wbid, next_bid)))
-    st2 = xa_be_x64_emit_wr_probe_br(
-        nth(0, info),
-        nth(2, info),
-        head(wr),
-        head(nr),
-        (wec_p if al_truthy(wec_p) else w_next_p),
-        al_at(ctx, 2),
-        al_at(ctx, 3),
-        al_at(ctx, 4),
-        al_at(ctx, 1),
-        tail(wr)
-    )
-    if al_truthy(wec_p):
-        st3 = (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_x64_emit_edge_copies_movs(wmovs, wbref, air_fn, ctx, __th_2)
-                )(xa_be_x64_emit([0, head(wr)], __th_1))
-        )(st2)
-        if al_truthy(w_next_p):
-            return st3
-        else:
-            return xa_be_x64_emit([7, wlbl], st3)
-    else:
-        return st2
 
 # Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean.
 def xa_be_x64_lower_fused_br(bid, last_ins, term, next_bid, air_fn, ctx, st):
@@ -2761,19 +2660,12 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             if (al_truthy(has_next) and al_num_eq(c0, 118))
             else None
         )
-        rot = (
-            xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st)
-            if (al_num_eq(c0, 108) and al_num_eq(c2, 115))
-            else None
-        )
         lek = (
             xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
             if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 108))
             else None
         )
-        if (not (rot is None)):
-            return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
-        elif (not (vfused is None)):
+        if (not (vfused is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
         elif (not (lek is None)):
             zd0 = head(xa_air_inst_dsts(ins1))
@@ -2887,33 +2779,6 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
                             else xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0, c2)
                         )
                         return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, st1)
-
-# Lower the 64-bit rotate idiom at index i (`xa-air-rotl-match`, both shift halves used only by the combine) as
-# one `ror r64, 64-k` in the destination's register (r11 when it is spilled). Returns the new state, or nil. The
-# rotate writes d two instructions early, which is safe: only x and the dead halves end their lives in the window.
-def xa_be_x64_try_rotate(insts, i, n, air_fn, ctx, st):
-    m = xa_air_rotl_match(insts, i, n, xa_air_fn_valtbl(air_fn))
-    if ((m is None) or
-        (not al_equal(xa_be_x64_use_cnt(al_at(ctx, 8), nth(3, m)), 1)) or
-        (not al_equal(xa_be_x64_use_cnt(al_at(ctx, 8), nth(4, m)), 1))):
-        return None
-    else:
-        d_xloc = xa_be_x64_vreg_loc(nth(2, m), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))
-        dg = xa_be_x64_op_gpr_id(d_xloc)
-        rd = (dg if (dg >= 0) else 11)
-        __th_1 = st
-        __th_2 = xa_be_x64_load_op_gpr(
-            [sym("var"), head(m)],
-            rd,
-            al_at(ctx, 2),
-            al_at(ctx, 3),
-            al_at(ctx, 4),
-            None,
-            al_at(ctx, 1),
-            __th_1
-        )
-        __th_3 = xa_be_x64_emit([183, rd, al_wrap((64 - nth(1, m)))], __th_2)
-        return xa_be_x64_store_gpr(d_xloc, rd, __th_3)
 
 # Fuse `t = v.load (vec f32 4)|(vec i32 4) base off` with a following `v.widen` to 32 bytes of t (t's only use)
 # into one widening load (vcvtps2pd / vpmovsxdq ymm, m128). Returns the new codegen state,
@@ -3177,9 +3042,9 @@ def xa_be_x64_lower_blks_loop(ord, air_fn, ctx, st):
         term = xa_be_x64_norm_term_bjoin(orig_term, al_at(ctx, 9))
         from_bjoin_p = al_bool((not al_eq(term, orig_term)))
         fkind = xa_be_x64_fusible_br_kind(insts, ni, term, al_at(ctx, 8), air_fn, ctx, from_bjoin_p)
-        emit_n = (al_wrap((ni - 2)) if (al_num_eq(fkind, 2) or al_num_eq(fkind, 3)) else (al_wrap((ni - 1)) if al_num_eq(fkind, 1) else ni))
+        emit_n = (al_wrap((ni - 2)) if al_num_eq(fkind, 2) else (al_wrap((ni - 1)) if al_num_eq(fkind, 1) else ni))
         st2 = xa_be_x64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1)
-        st3 = (xa_be_x64_lower_fused_wr_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 3) else (xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 2) else (xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 1) else xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2))))
+        st3 = (xa_be_x64_lower_fused_and_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 2))), xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 2) else (xa_be_x64_lower_fused_br(bid, xa_air_v_inst_at(insts, al_wrap((ni - 1))), term, next_bid, air_fn, ctx, st2) if al_num_eq(fkind, 1) else xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st2)))
         return xa_be_x64_lower_blks_loop(tail(ord), air_fn, ctx, st3)
 
 # Partition the RA block order so non-entry `cold` blocks are deferred after hot blocks to improve I-cache locality.
@@ -3273,13 +3138,8 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         op = head(ins)
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
-        elif ((op < 0) or
-            (op > 183) or
-            al_num_eq(op, 146) or
-            al_num_eq(op, 147) or
-            al_num_eq(op, 149) or
-            al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..183 at #" + str(idx)), errs)
+        elif ((op < 0) or (op > 181) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
+            return cons(("opcode out of range 0..181 at #" + str(idx)), errs)
         elif (al_num_eq(op, 177) or al_num_eq(op, 178)):
             if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))):
                 return errs
@@ -3318,11 +3178,7 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
                 return errs
             else:
                 return cons(("invalid reg-imm32 operand at #" + str(idx)), errs)
-        elif (al_num_eq(op, 34) or
-            al_num_eq(op, 35) or
-            al_num_eq(op, 36) or
-            al_num_eq(op, 137) or
-            al_num_eq(op, 183)):
+        elif (al_num_eq(op, 34) or al_num_eq(op, 35) or al_num_eq(op, 36) or al_num_eq(op, 137)):
             if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
                 numberp(nth(2, ins)) and
                 (nth(2, ins) >= 0) and

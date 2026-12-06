@@ -825,7 +825,8 @@ def xal_aval_wrap_val_guard(ty, val_expr, body_expr, tenv, allow_big):
     tps = (al_at(tenv, 4) if ((not (tenv is None)) and (al_len(tenv) >= 5)) else None)
     u = xal_unwrap_opt_type(ty, None)
     is_opt = head(u)
-    inner = xal_unwrap_struct_type(tail(u), tenv)
+    raw = tail(u)
+    inner = xal_unwrap_struct_type((head(tail(raw)) if al_truthy(xal_t14_ref_type_p(raw)) else raw), tenv)
     unm_fn = ("aGuardOptUnmodelled" if al_truthy(is_opt) else "aGuardUnmodelled")
     if (inner is None):
         return body_expr
@@ -1741,7 +1742,12 @@ def xal_darec_all_params(darec):
 
 # Resolves an Alien type expression under generic type-parameter bindings into an internal kind descriptor.
 def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
-    if (ty is None):
+    if al_truthy(xal_t14_ref_type_p(ty)):
+        return al_or(
+            xal_t14_ref_kind(ty, tp_env, smap, dmap),
+            lambda: xal_type_kind_in(head(tail(ty)), tp_env, smap, dmap, allow_aval)
+        )
+    elif (ty is None):
         if al_truthy(allow_aval):
             return sym("aval")
         else:
@@ -1886,7 +1892,13 @@ def xal_field_type_kind_in(ty, tp_env, smap, dmap):
 
 # Detects whether a struct/variant field type is erased to `AVal` or drops a length guard in `_typed` despite enforcing a runtime field guard.
 def xal_aval_field_guarded_p(ty, tps, tp_env, smap, dmap):
-    if (ty is None):
+    if al_truthy(xal_t14_ref_type_p(ty)):
+        return (
+            xal_aval_field_guarded_p(head(tail(ty)), tps, tp_env, smap, dmap)
+            if (xal_t14_ref_kind(ty, tp_env, smap, dmap) is None)
+            else None
+        )
+    elif (ty is None):
         return None
     elif (not (xal_vec_type_len(ty) is None)):
         return True
@@ -1926,6 +1938,8 @@ def xal_kind_lean_args(ks, acc):
 def xal_kind_lean_type_inner(k, top_p):
     if (pairp(k) and al_truthy(xaln_tag_p(k, sym("utd")))):
         return xal_kind_lean_type_inner(tail(k), top_p)
+    elif al_truthy(xal_t14_ref_kind_p(k)):
+        return ("(Subtype (α := " + xal_kind_lean_type(head(tail(k))) + ") " + head(tail(tail(k))) + ")")
     elif al_eq(k, sym("int")):
         return "Int"
     elif al_eq(k, sym("float")):
@@ -1994,7 +2008,13 @@ def xal_type_to_lean_args(tys, tpset, smap, dmap, acc):
 
 # Translates an Alien type expression (with generic type variables in scope) into Lean 4 type syntax.
 def xal_type_to_lean_inner(ty, tpset, smap, dmap, top_p):
-    if (ty is None):
+    if al_truthy(xal_t14_ref_type_p(ty)):
+        k = xal_t14_ref_kind(ty, None, smap, dmap)
+        if (k is None):
+            return xal_type_to_lean_inner(head(tail(ty)), tpset, smap, dmap, top_p)
+        else:
+            return xal_kind_lean_type(k)
+    elif (ty is None):
         return "AVal"
     elif symbolp(ty):
         if ((not (tpset is None)) and (not (member(ty, tpset) is None))):

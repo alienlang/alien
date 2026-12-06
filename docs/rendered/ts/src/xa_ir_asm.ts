@@ -635,8 +635,6 @@ export function xaOpId(op: unknown): bigint {
           return 68n;
         } else if (al_equal(op, "ror-ri32")) {
           return 137n;
-        } else if (al_equal(op, "ror-ri64")) {
-          return 183n;
         } else if (al_equal(op, "rdgsbase")) {
           return 177n;
         } else {
@@ -2625,7 +2623,6 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 132n:
     case 135n:
     case 137n:
-    case 183n:
     case 138n:
     case 139n:
     case 141n:
@@ -3822,7 +3819,6 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 93n:
     case 132n:
     case 137n:
-    case 183n:
     case 138n:
     case 141n:
     case 177n:
@@ -4307,7 +4303,6 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 20n:
       case 70n:
       case 137n:
-      case 183n:
       case 138n:
       {
         if ((al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
@@ -5441,10 +5436,6 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 137n:
     {
       return xaCat5("  ror ", xaReg32Name(nth(1n, ins)), ", ", al_str(nth(2n, ins)), "\n");
-    }
-    case 183n:
-    {
-      return xaCat5("  ror ", xaRegName(nth(1n, ins)), ", ", al_str(nth(2n, ins)), "\n");
     }
     case 138n:
     {

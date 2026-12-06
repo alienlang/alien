@@ -868,8 +868,6 @@ xa_be_a64_inst_word(Ins, PcVaddr, Lbls) ->
         rorv32 -> xa_be_a64_dproc2_word(448801792, A1, A2, A3);
         'ror-i32' -> Sh = xa_be_a64_chk_u(A3, 31, "ror-i32"),
         xa_be_a64_u32((327155712 bor (al_wrap((xa_be_a64_chk_reg31(A2, "rn") bsl 16)) bor (al_wrap((Sh bsl 10)) bor (al_wrap((A2 bsl 5)) bor xa_be_a64_chk_reg31(A1, "rd"))))));
-        'ror-i64' -> Sh_1 = xa_be_a64_chk_u(A3, 63, "ror-i64"),
-        xa_be_a64_u32((2478833664 bor (al_wrap((xa_be_a64_chk_reg31(A2, "rn") bsl 16)) bor (al_wrap((Sh_1 bsl 10)) bor (al_wrap((A2 bsl 5)) bor xa_be_a64_chk_reg31(A1, "rd"))))));
         ubfm -> xa_be_a64_bitm_word(3544186880, A1, A2, 1, A3, A4);
         sbfm -> xa_be_a64_bitm_word(2470445056, A1, A2, 1, A3, A4);
         clz -> xa_be_a64_dproc2_word(3670020096, A1, A2, 0);

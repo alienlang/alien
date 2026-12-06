@@ -2180,7 +2180,7 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_regreg(op, nth(1, ins), nth(1, ins), acc)
     elif al_equal(__xar_case_k, 20):
         return xa_lean_push_aluimm(20, 0, nth(1, ins), acc)
-    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183):
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 137):
         return xa_lean_push_shiftimm(op, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 40):
         return xa_lean_push_sib(40, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
