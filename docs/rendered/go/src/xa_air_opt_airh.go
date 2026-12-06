@@ -569,7 +569,8 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_i64_vec_set") ||
 		alEqual(rtn, "rt_b_bytes_to_i64_vec") ||
 		alEqual(rtn, "rt_fbip_i64_vec_set") ||
-		alEqual(rtn, "rt_b_i32_vec_hist")) {
+		alEqual(rtn, "rt_b_i32_vec_hist") ||
+		alTruthy(xaWordNttRtP(rtn))) {
 		return []any{"kind", "i64-vec"}
 	} else if (alEqual(rtn, "rt_b_i32_vec_make") ||
 		alEqual(rtn, "rt_b_i32_vec_from_list") ||

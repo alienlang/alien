@@ -1,9 +1,9 @@
 ;;; lib/exp/crypto_sha3.aln -- Pure zero-dependency NIST FIPS 202 SHA-3 and SHAKE
 ;;;
-;;; 100% pure (`--caps none --strict-types`), zero BigInts and branch-free on data. The Keccak-f[1600]
-;;; state is 25 lanes held as 50 split 32-bit halves in one affine `!i64-vec` (slot 2i is the low half of
-;;; lane i = x + 5y, slot 2i + 1 the high half). One round is unrolled at compile time by a private macro.
-;;; Provides SHA3-224/256/384/512, SHAKE128/SHAKE256 and the streaming XOF helpers used by ML-KEM / ML-DSA.
+;;; 100% pure (`--caps none --strict-types`), zero BigInts and branch-free on data. Keccak-f[1600] and the sponge
+;;; run in the constant-time runtime builtins `bytes-keccak-f1600`, `bytes-keccak-absorb` and `bytes-keccak-sponge`
+;;; over a 200-byte little-endian lane state. Provides SHA3-224/256/384/512, SHAKE128/SHAKE256 and the streaming XOF
+;;; helpers used by ML-KEM / ML-DSA / SLH-DSA.
 
 (module exp.crypto_sha3
   (export sha3-224 sha3-256 sha3-384 sha3-512
@@ -14,175 +14,38 @@
           keccak-f1600)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Keccak-f[1600] permutation over split 32-bit lane halves
+  ;; 1. Keccak-f[1600] on the split 32-bit lane-half view (KATs and tests)
   ;; ---------------------------------------------------------------------------
 
-  ;; Emit 2 Keccak rounds over local lane halves kk-al0..24 / kk-ah0..24, using pre-shift imm32 masks where
-  ;; 32 - s <= 28 (21 of 24 rotations) and reusing kk-tl / kk-th temporaries so the stack frame stays compact.
-  (defmacro keccak-round2-body (st r0 r1 h0 h1)
-    (let* ((m32 4294967295)
-           (nm (lambda (p i) (sym (cat "kk-" p (str i)))))
-           (rho '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14))
-           (iota (lambda (self i acc) (if (< i 0) acc (self self (fx- i 1) (cons i acc)))))
-           (lanes (iota iota 24 nil))
-           (five (iota iota 4 nil))
-           (lmap (lambda (self f xs) (if (null xs) nil (cons (funcall f (car xs)) (self self f (cdr xs))))))
-           (flat (lambda (f xs) (apply append (lmap lmap f xs))))
-           (xor-all (lambda (self xs) (if (null (cdr xs)) (car xs) (list 'fxxor (car xs) (self self (cdr xs))))))
-           (rot-half (lambda (a b s)
-                       (let ((lo-bits (- 32 s)))
-                         (if (<= lo-bits 28)
-                           (list 'fxor (list 'fxshl (list 'fxand a (- (fxshl 1 lo-bits) 1)) s) (list 'fxshr b lo-bits))
-                           (list 'fxand (list 'fxor (list 'fxshl a s) (list 'fxshr b lo-bits)) m32)))))
-           (rotl (lambda (l h n)
-                   (cond
-                     ((= n 0) (list l h))
-                     ((= n 32) (list h l))
-                     ((< n 32) (list (rot-half l h n) (rot-half h l n)))
-                     (t (let ((s (- n 32))) (list (rot-half h l s) (rot-half l h s)))))))
-           (loads (flat (lambda (i)
-                                (list (list (nm "al" i) (list 'i64-vec-ref st (* 2 i)))
-                                      (list (nm "ah" i) (list 'i64-vec-ref st (+ (* 2 i) 1)))))
-                              lanes))
-           (column (lambda (p x) (lmap lmap (lambda (y) (nm p (+ x (* 5 y)))) five)))
-           (chi (lambda (p i)
-                  (let* ((x (fxmod i 5))
-                         (row (- i x))
-                         (b1 (nm p (+ row (fxmod (fx+ x 1) 5))))
-                         (b2 (nm p (+ row (fxmod (fx+ x 2) 5)))))
-                    (list 'fxxor (nm p i) (list 'fxand (list 'fxxor b1 -1) b2)))))
-           (one-round
-             (lambda (rl rh)
-               (let* ((cols (flat (lambda (x)
-                                          (list (list (nm "cl" x) (xor-all xor-all (column "al" x)))
-                                                (list (nm "ch" x) (xor-all xor-all (column "ah" x)))))
-                                        five))
-                      (ds (flat (lambda (x)
-                                        (let* ((prev (fxmod (fx+ x 4) 5))
-                                               (next (fxmod (fx+ x 1) 5))
-                                               (r (rotl (nm "cl" next) (nm "ch" next) 1)))
-                                          (list (list (nm "dl" x) (list 'fxxor (nm "cl" prev) (car r)))
-                                                (list (nm "dh" x) (list 'fxxor (nm "ch" prev) (nth 1 r))))))
-                                      five))
-                      (bs (flat (lambda (i)
-                                        (let* ((x (fxmod i 5))
-                                               (y (fx/ (fx- i x) 5))
-                                               (dst (fx+ y (fx* 5 (fxmod (fx+ (fx* 2 x) (fx* 3 y)) 5))))
-                                               (r (rotl 'kk-tl 'kk-th (nth i rho))))
-                                          (list (list 'kk-tl (list 'fxxor (nm "al" i) (nm "dl" x)))
-                                                (list 'kk-th (list 'fxxor (nm "ah" i) (nm "dh" x)))
-                                                (list (nm "bl" dst) (car r))
-                                                (list (nm "bh" dst) (nth 1 r)))))
-                                      lanes))
-                      (outs (flat (lambda (i)
-                                          (let ((lo (chi "bl" i))
-                                                (hi (chi "bh" i)))
-                                            (list (list (nm "al" i) (if (= i 0) (list 'fxxor lo rl) lo))
-                                                  (list (nm "ah" i) (if (= i 0) (list 'fxxor hi rh) hi)))))
-                                        lanes)))
-                 (append cols ds bs outs))))
-           (puts (flat (lambda (i)
-                               (list (list (list st '!i64-vec) (list 'put st (* 2 i) (nm "al" i)))
-                                     (list (list st '!i64-vec) (list 'put st (+ (* 2 i) 1) (nm "ah" i)))))
-                             lanes)))
-      (list 'let* (append loads (one-round r0 h0) (one-round r1 h1) puts) st)))
+  ;; Serialize halves st[i..50) (slot 2k the low half of lane k) as little-endian 32-bit words into sb.
+  (def- halves-to-bytes ((st i64-vec) (sb !strbuf) (i i64)) -> !strbuf
+    (if (fx>= i 50)
+      sb
+      (halves-to-bytes st (strbuf-push-u32! sb (i64-vec-ref st i)) (fx+ i 1))))
 
-  ;; Apply 2 Keccak-f[1600] rounds in place with iota constant halves (r0, h0) and (r1, h1).
-  (def- keccak-round2 ((st !i64-vec) (r0 i64) (r1 i64) (h0 i64) (h1 i64)) -> !i64-vec
-    (keccak-round2-body st r0 r1 h0 h1))
-
-  ;; Apply the full 24-round Keccak-f[1600] permutation to a 50-half state in place (12 x 2-round blocks).
-  (def- keccak-p ((st !i64-vec)) -> !i64-vec
-    (let* (((st !i64-vec) (keccak-round2 st 1 32898 0 0))
-           ((st !i64-vec) (keccak-round2 st 32906 2147516416 2147483648 2147483648))
-           ((st !i64-vec) (keccak-round2 st 32907 2147483649 0 0))
-           ((st !i64-vec) (keccak-round2 st 2147516545 32777 2147483648 2147483648))
-           ((st !i64-vec) (keccak-round2 st 138 136 0 0))
-           ((st !i64-vec) (keccak-round2 st 2147516425 2147483658 0 0))
-           ((st !i64-vec) (keccak-round2 st 2147516555 139 0 2147483648))
-           ((st !i64-vec) (keccak-round2 st 32905 32771 2147483648 2147483648))
-           ((st !i64-vec) (keccak-round2 st 32770 128 2147483648 2147483648))
-           ((st !i64-vec) (keccak-round2 st 32778 2147483658 0 2147483648))
-           ((st !i64-vec) (keccak-round2 st 2147516545 32896 2147483648 2147483648))
-           ((st !i64-vec) (keccak-round2 st 2147483649 2147516424 0 2147483648)))
-      st))
-
-  ;; Copy halves src[i..50) into the fresh affine dst.
-  (def- copy-state ((src i64-vec) (dst !i64-vec) (i i64)) -> !i64-vec
+  ;; Read the 50 little-endian 32-bit words of the 200-byte state s back into the halves dst[i..50).
+  (def- bytes-to-halves ((s str) (dst !i64-vec) (i i64)) -> !i64-vec
     (if (fx>= i 50)
       dst
-      (copy-state src (put dst i (i64-vec-ref src i)) (fx+ i 1))))
+      (bytes-to-halves s (put dst i (bytes-u32-at s (fxshl i 2))) (fx+ i 1))))
 
   ;; Permute a copy of a 50-half state (FIPS 202 lane order), leaving the argument unchanged; for KATs and tests.
   ;; A vector whose length is not 50 is returned as is.
   (def keccak-f1600 ((st i64-vec)) -> i64-vec
     (if (not (fx= (len st) 50))
       st
-      (keccak-p (copy-state st (i64-vec-make 50 0) 0))))
+      (let ((p (bytes-keccak-f1600 (strbuf-to-str (halves-to-bytes st (strbuf-new 200) 0)))))
+        (bytes-to-halves p (i64-vec-make 50 0) 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Sponge construction (FIPS 202 Algorithm 8) with SHA-3 and SHAKE padding
   ;; ---------------------------------------------------------------------------
 
-  ;; XOR full 32-bit words w..nw of s[off..) directly into st[w..nw) in place.
-  (def- absorb-words ((st !i64-vec) (s str) (off i64) (w i64) (nw i64)) -> !i64-vec
-    (if (fx>= w nw)
-      st
-      (absorb-words (put st w (fxxor (i64-vec-ref st w) (bytes-u32-at s (fx+ off (fxshl w 2)))))
-                    s off (fx+ w 1) nw)))
-
-  ;; Absorb every full rate-byte block of s[off..n) and return the updated state.
-  (def- absorb-full ((st !i64-vec) (s str) (off i64) (n i64) (rate i64)) -> !i64-vec
-    (if (fx> (fx+ off rate) n)
-      st
-      (absorb-full (keccak-p (absorb-words st s off 0 (fxshr rate 2))) s (fx+ off rate) n rate)))
-
-  ;; XOR the trailing bytes s[off + 4*w .. n) plus the domain suffix byte ds into word st[w] in place.
-  (def- absorb-rem ((st !i64-vec) (s str) (p i64) (n i64) (w i64) (ds i64) (sh i64) (acc i64)) -> !i64-vec
-    (if (fx< p n)
-      (absorb-rem st s (fx+ p 1) n w ds (fx+ sh 8) (fxor acc (fxshl (byte s p) sh)))
-      (put st w (fxxor (i64-vec-ref st w) (fxor acc (fxshl ds sh))))))
-
-  ;; Absorb all of msg with domain byte ds into a fresh state with zero padding allocations and permute.
-  ;; Every FIPS 202 rate is a multiple of 8, so the closing 0x80 bit is always bit 31 of word (rate / 4) - 1.
-  (def- sponge-absorb ((msg str) (rate i64) (ds i64)) -> !i64-vec
-    (let* ((n (len msg))
-           (full (fx* (fx/ n rate) rate))
-           (rem (fx- n full))
-           (nw (fxshr rem 2))
-           (last-w (fx- (fxshr rate 2) 1))
-           ((st !i64-vec) (absorb-full (i64-vec-make 50 0) msg 0 n rate))
-           ((st !i64-vec) (absorb-words st msg full 0 nw))
-           ((st !i64-vec) (absorb-rem st msg (fx+ full (fxshl nw 2)) n nw ds 0 0))
-           ((st !i64-vec) (put st last-w (fxxor (i64-vec-ref st last-w) 2147483648))))
-      (keccak-p st)))
-
-  ;; Append the low k (0..3) bytes of word val into sb.
-  (def- push-tail-bytes ((sb !strbuf) (val i64) (k i64)) -> !strbuf
-    (if (fx<= k 0)
-      sb
-      (push-tail-bytes (strbuf-push-byte! sb (fxand val 255)) (fxshr val 8) (fx- k 1))))
-
-  ;; Squeeze exactly left bytes into sb: emit words w..nw of the current block, permute only between blocks,
-  ;; and emit any trailing 1..3 bytes on the final block without overshooting or allocating a slice copy.
-  (def- squeeze-exact ((st !i64-vec) (sb !strbuf) (rate i64) (left i64) (w i64) (nw i64)) -> !strbuf
-    (cond
-      ((fx< w nw)
-       (let (((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st w))))
-         (squeeze-exact st sb rate left (fx+ w 1) nw)))
-      ((fx> left rate)
-       (let ((rem (fx- left rate)))
-         (squeeze-exact (keccak-p st) sb rate rem 0 (fxshr (if (fx> rem rate) rate rem) 2))))
-      (t
-       (let ((tail (fxand left 3)))
-         (if (fx= tail 0) sb (push-tail-bytes sb (i64-vec-ref st nw) tail))))))
-
   ;; One-shot sponge: absorb msg under (rate, ds) and return exactly outlen output bytes ("" when outlen <= 0).
   (def- sponge ((msg str) (rate i64) (ds i64) (outlen i64)) -> str
     (if (fx<= outlen 0)
       ""
-      (let ((nw (fxshr (if (fx> outlen rate) rate outlen) 2)))
-        (strbuf-to-str (squeeze-exact (sponge-absorb msg rate ds) (strbuf-new outlen) rate outlen 0 nw)))))
+      (bytes-keccak-sponge msg rate ds outlen)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Public fixed-output hashes and extendable-output functions
@@ -216,41 +79,38 @@
   (def shake256-xof ((msg str) (outlen i64)) -> str
     (shake256 msg outlen))
 
-  ;; Streaming XOF handle: st is the sponge state, fresh is t while its rate bytes are still unread (right after
-  ;; absorbing) and nil once they were emitted, so the next squeeze permutes first; out holds the blocks returned by
-  ;; the latest squeeze ("" right after absorbing). Permuting lazily spares one Keccak-f call per squeeze.
-  (struct Xof (st i64-vec) (rate i64) (fresh bool) (out str))
+  ;; Streaming XOF handle: st is the 200-byte sponge state, fresh is t while its rate bytes are still unread (right
+  ;; after absorbing) and nil once they were emitted, so the next squeeze permutes first; out holds the blocks returned
+  ;; by the latest squeeze ("" right after absorbing). Permuting lazily spares one Keccak-f call per squeeze.
+  (struct Xof (st str) (rate i64) (fresh bool) (out str))
 
   ;; Absorb msg into a SHAKE128 XOF, ready for shake128-squeeze-blocks (ML-KEM SampleNTT).
   (def shake128-absorb ((msg str)) -> Xof
-    (make-xof (sponge-absorb msg 168 31) 168 t ""))
+    (make-xof (bytes-keccak-absorb msg 168 31) 168 t ""))
 
   ;; Absorb msg into a SHAKE256 XOF, ready for shake256-squeeze-blocks (ML-DSA ExpandMask / SampleInBall).
   (def shake256-absorb ((msg str)) -> Xof
-    (make-xof (sponge-absorb msg 136 31) 136 t ""))
+    (make-xof (bytes-keccak-absorb msg 136 31) 136 t ""))
 
-  ;; Emit left blocks of a streaming XOF without copying st; the returned handle holds the last emitted block.
-  (def- xof-blocks ((st !i64-vec) (sb !strbuf) (rate i64) (left i64) (w i64) (nw i64)) -> Xof
-    (cond
-      ((fx< w nw)
-       (let (((sb !strbuf) (strbuf-push-u32! sb (i64-vec-ref st w))))
-         (xof-blocks st sb rate left (fx+ w 1) nw)))
-      ((fx<= left 1) (make-xof st rate nil (strbuf-to-str sb)))
-      (t (xof-blocks (keccak-p st) sb rate (fx- left 1) 0 nw))))
+  ;; Append the rate-byte prefix of st to sb, then permute between blocks until left blocks are emitted; the result
+  ;; holds the state of the last emitted block.
+  (def- xof-blocks ((st str) (sb !strbuf) (rate i64) (left i64)) -> Xof
+    (let (((sb !strbuf) (strbuf-push-slice! sb st 0 rate)))
+      (if (fx<= left 1)
+        (make-xof st rate nil (strbuf-to-str sb))
+        (xof-blocks (bytes-keccak-f1600 st) sb rate (fx- left 1)))))
 
-  ;; Absorb msg into a SHAKE128 XOF and immediately squeeze n blocks without copying the state (ML-KEM SampleNTT).
+  ;; Absorb msg into a SHAKE128 XOF and immediately squeeze n blocks (ML-KEM SampleNTT).
   (def shake128-absorb-squeeze ((msg str) (n i64)) -> Xof
-    (if (fx<= n 0)
-      (shake128-absorb msg)
-      (xof-blocks (sponge-absorb msg 168 31) (strbuf-new (fx* n 168)) 168 n 0 42)))
+    (xof-squeeze-blocks (shake128-absorb msg) n))
 
   ;; Squeeze n more full rate blocks from x: the result's out holds n * rate bytes, its st continues the stream.
   (def xof-squeeze-blocks ((x Xof) (n i64)) -> Xof
-    (let ((rate (xof-rate x)))
+    (let ((rate (xof-rate x))
+          (st (xof-st x)))
       (if (fx<= n 0)
-        (make-xof (xof-st x) rate (xof-fresh x) "")
-        (let (((st !i64-vec) (copy-state (xof-st x) (i64-vec-make 50 0) 0)))
-          (xof-blocks (if (xof-fresh x) st (keccak-p st)) (strbuf-new (fx* n rate)) rate n 0 (fxshr rate 2))))))
+        (make-xof st rate (xof-fresh x) "")
+        (xof-blocks (if (xof-fresh x) st (bytes-keccak-f1600 st)) (strbuf-new (fx* n rate)) rate n))))
 
   ;; Squeeze n SHAKE128 blocks (168 bytes each) from x.
   (def shake128-squeeze-blocks ((x Xof) (n i64)) -> Xof
