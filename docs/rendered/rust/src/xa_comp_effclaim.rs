@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 12 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,15 +16,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 
 /// True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
 pub fn xa_gtyp_eff_claim_neg_p(t0: Val, subst: Val) -> Val {
-    if (!t0.is_none()) {
-        if (!(t0 == "__err__")) {
-            xa_gtyp_eff_claim_pol_p(vec![cons(t0, None)], subst, 0)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    (if pairp(t0) { xa_gtyp_eff_claim_pol_p(vec![cons(t0, None)], subst, 0) } else { None })
 }
 
 /// Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
@@ -174,6 +166,20 @@ pub fn xa_gtyp_or_refine_mem(bn: Val, m: Val) -> Val {
         "f64"
     } else {
         m
+    }
+}
+
+/// Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.
+pub fn xa_gtyp_chk_any_args(hn: Val, args: Val, state: Val, dyn_: Val) -> Val {
+    if args.is_none() {
+        dyn_
+    } else {
+        let ta = head(args);
+        if (pairp(ta) && al_truthy(&(xa_gtyp_eff_claim_neg_p(ta, head(dyn_))))) {
+            panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to ", concat(hn, concat(" expected any, got ", xa_gtyp_fmt_eval(ta, head(dyn_), None)))))));
+        } else {
+            xa_gtyp_chk_any_args(hn, tail(args), state, dyn_)
+        }
     }
 }
 

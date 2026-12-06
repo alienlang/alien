@@ -1006,12 +1006,13 @@ function xaGtypApcvMono(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, c
     const dyn2 = (
       al_truthy(al_at(mono, 5n))
         ? (() => {
+          const dyn2a = xaGtypChkAnyArgs(hn, arg_vals, state, dyn);
           const _sl = (
             al_truthy(al_vec_ref(state, 10n))
-              ? xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn)
+              ? xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a)
               : true
           );
-          return dyn;
+          return dyn2a;
         })()
         : (() => {
           const hasc = al_at(mono, 4n);
@@ -1071,18 +1072,14 @@ function xaGtypApcvPlain(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, 
       ? xaGtypChkStrictLamArgs(args_orig, ptypes, state, dyn)
       : true
   );
-  const dyn1 = (
-    (al_truthy(hasf) && (argc === par) && ((fnent === null) || (al_at(fnent, 4n) === null)))
-      ? (() => {
-        const la = (
-          ((fnent === null) || al_truthy(al_at(fnent, 3n)))
-            ? xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, null)
-            : cons(arg_vals, dyn)
-        );
-        return xaGtypChkArgPairs(hn, head(la), ptypes, state, tail(la));
-      })()
-      : dyn
-  );
+  const dyn1 = ((al_truthy(hasf) && (argc === par) && ((fnent === null) || (al_at(fnent, 4n) === null))) ? (() => {
+    const la = (
+      ((fnent === null) || al_truthy(al_at(fnent, 3n)))
+        ? xaGtypLitArgs(args_orig, arg_vals, ptypes, env, state, dyn, null)
+        : cons(arg_vals, dyn)
+    );
+    return xaGtypChkArgPairs(hn, head(la), ptypes, state, tail(la));
+  })() : (((hasf === null) || (argc === par)) ? xaGtypChkAnyArgs(hn, arg_vals, state, dyn) : dyn));
   if (al_truthy(xaGtypWidenedP(grhit))) {
     return cons(null, dyn1);
   } else if ((!(grhit === null))) {
