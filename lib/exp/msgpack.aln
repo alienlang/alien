@@ -337,8 +337,7 @@
     (map-check xs xs 0 0 1 0))
 
   ;; Loads a big-endian halfword whose caller checked both bytes.
-  (def- be16-at ((s str) (i i64)) -> i64
-    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+  (def- be16-at ((s str) (i i64)) -> i64 (bytes-u16be-at s i))
 
   ;; Swaps a 32-bit word for the little-endian byte primitives.
   (def- swap32 ((x i64)) -> i64
@@ -346,16 +345,15 @@
           (fxor (fxand (fxshl x 8) 16711680) (fxand (fxshl x 24) 4278190080))))
 
   ;; Loads a checked big-endian word using the unaligned byte primitive.
-  (def- be32-at ((s str) (i i64)) -> i64
-    (swap32 (bytes-u32-at s i)))
+  (def- be32-at ((s str) (i i64)) -> i64 (bytes-u32be-at s i))
 
-  ;; Writes a masked 16-bit word without allocating a temporary string.
+  ;; Appends the low 16 bits in network byte order without a temporary string.
   (def- put16 ((sb !strbuf) (x i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr x 8) 255)) (fxand x 255)))
+    (strbuf-push-u16! sb (fxor (fxshl (fxand x 255) 8) (fxand (fxshr x 8) 255))))
 
-  ;; Writes a masked 32-bit word in network order.
+  ;; Appends the low 32 bits in network byte order with one builder store.
   (def- put32 ((sb !strbuf) (x i64)) -> !strbuf
-    (put16 (put16 sb (fxshr x 16)) x))
+    (strbuf-push-u32! sb (swap32 x)))
 
   ;; Orders signed or unsigned limbs without subtraction overflow.
   (def- cmp ((a i64) (b i64)) -> i64

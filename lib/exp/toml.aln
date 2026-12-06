@@ -668,12 +668,13 @@
                      (t (values nil "toml: cannot redefine explicit table with dotted key" keys)))))
                 (_ (values nil "toml: cannot use dotted key through non-table value" keys)))))))))
 
-  ;; Converts non-dirty pairs directly into forward-order TomlVal pairs in one pass without HAMT lookups.
+  ;; Converts clean table entries into insertion order, unwrapping scalar leaves without a recursive call.
   (def- pairs->tomlvals ((ps (list (pair str Node))) (acc (list (pair str TomlVal)))) -> (list (pair str TomlVal))
     (if (null ps)
       acc
-      (let ((kv (car ps)))
-        (pairs->tomlvals (cdr ps) (cons (cons (car kv) (node->tomlval (cdr kv))) acc)))))
+      (let* ((kv (car ps)) (nd (cdr kv))
+             (v (match nd ((NScalar value) value) (_ (node->tomlval nd)))))
+        (pairs->tomlvals (cdr ps) (cons (cons (car kv) v) acc)))))
 
   ;; Converts dirty large-table entries in insertion order using the HAMT for updated values.
   (def- dirty-entries->list ((ents (map str Node)) (ps (list (pair str Node)))
