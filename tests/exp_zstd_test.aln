@@ -122,9 +122,33 @@
          (reject "grouped final lane must reach its own floor" (z/decompress (cat extra-bit full full full odd (bytes-byte 0)))
                  "zstd: invalid Huffman literals"))))
 
+;; Four-stream sections of 6 or 9 literals have a zero-symbol 4th stream (only marker byte 0x01 is valid).
+;; Exercises both the compact native-depth path (depth 1) and the 11-bit quad4-tails path (depth 11).
+(def- empty-fourth-stream () -> bool
+  (and (expect "n=6 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040100")) (hex "000101000000"))
+       (reject "n=6 corrupt 4th stream (02)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040200")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (03)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506040300")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (80)"
+               (z/decompress (hex "28b52ffd000085000066000380100100010001000506048000")) "zstd: invalid Huffman literals")
+       (reject "n=6 corrupt 4th stream (ff01)"
+               (z/decompress (hex "28b52ffd00008d00006640038010010001000100050604ff0100")) "zstd: invalid Huffman literals")
+       (expect "n=9 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd000085000096000380100100010001000b0d0f0100")) (hex "000101010001010101"))
+       (reject "n=9 corrupt 4th stream (05)"
+               (z/decompress (hex "28b52ffd000085000096000380100100010001000b0d0f0500")) "zstd: invalid Huffman literals")
+       (expect "n=6 depth=11 valid 4th stream (01)"
+               (z/decompress (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070100")) (hex "000000000000"))
+       (reject "n=6 depth=11 corrupt 4th stream (02)"
+               (z/decompress (hex "28b52ffd0000ad00006640048aba98765432100100010001000707070200")) "zstd: invalid Huffman literals")
+       (reject "n=6 depth=11 corrupt 4th stream (ff01)"
+               (z/decompress (hex "28b52ffd0000b500006680048aba9876543210010001000100070707ff0100")) "zstd: invalid Huffman literals")))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (paired-literals) (grouped-literals)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (paired-literals) (grouped-literals) (empty-fourth-stream)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
