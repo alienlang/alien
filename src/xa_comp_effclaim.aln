@@ -92,13 +92,15 @@
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
 
-;; Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
-;; under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
-(def xa-gtyp-or-refine-mem (bn m)
+;; Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
+;; `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
+;; `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+(def xa-gtyp-or-refine-mem (bn m truth)
   (cond
-    ((and (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
-    ((and (equal bn "integerp") (equal m "num")) "int")
-    ((and (equal bn "f64p") (equal m "num")) "f64")
+    ((and truth (equal bn "fixnump") (or (equal m "int") (equal m "num"))) "i64")
+    ((not (equal m "num")) m)
+    ((equal bn "f64p") (if truth "f64" "int"))
+    ((or (equal bn "integerp") (equal bn "numberp")) (if truth "int" "f64"))
     (t m)))
 
 ;; Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots.

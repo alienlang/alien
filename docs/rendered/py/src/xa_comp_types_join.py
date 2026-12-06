@@ -605,12 +605,13 @@ def xa_gtyp_or_filter_may(bn, ms, acc):
         return reverse(acc)
     else:
         return xa_gtyp_or_filter_may(bn, tail(ms), (
-            cons(xa_gtyp_or_refine_mem(bn, head(ms)), acc)
+            cons(xa_gtyp_or_refine_mem(bn, head(ms), True), acc)
             if al_truthy(xa_gtyp_pred_kind_may_p(bn, xa_gtyp_member_kind(head(ms))))
             else acc
         ))
 
-# Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+# Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+# `num` member to the half a failed numeric predicate leaves.
 def xa_gtyp_or_filter_keep(bn, ms, acc):
     if (ms is None):
         return reverse(acc)
@@ -618,7 +619,7 @@ def xa_gtyp_or_filter_keep(bn, ms, acc):
         return xa_gtyp_or_filter_keep(bn, tail(ms), (
             acc
             if al_truthy(xa_gtyp_pred_kind_must_p(bn, xa_gtyp_member_kind(head(ms))))
-            else cons(head(ms), acc)
+            else cons(xa_gtyp_or_refine_mem(bn, head(ms), None), acc)
         ))
 
 # Narrows a closed-union local through a 1-arg builtin predicate, returning `(t . narrowed)` or `nil` when
@@ -632,7 +633,7 @@ def xa_gtyp_narrow_or_pred(bn, ms, isopt, truth):
             return cons(True, xa_gtyp_mk_or(sel))
     else:
         sel = xa_gtyp_or_filter_keep(bn, ms, None)
-        if al_equal(xa_list_len(sel), xa_list_len(ms)):
+        if al_equal(sel, ms):
             return None
         elif ((sel is None) and (isopt is None)):
             return None
@@ -1263,7 +1264,7 @@ def xa_gtyp_narrow_env_loop(stk, env, state, dyn):
                             )
                         )
                         bi_res = (
-                            xa_gtyp_narrow_pred_type(bn, cur, truth)
+                            xa_gtyp_narrow_pred_num(bn, cur, truth)
                             if (al_truthy(xa_gtyp_unshadowed_bi_p(rhn, env, state)) or al_truthy(is_std_pvecp))
                             else None
                         )

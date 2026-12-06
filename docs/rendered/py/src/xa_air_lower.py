@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3216,8 +3216,29 @@ def xa_air_l_emit_one_retguard_nonopt(v, gk0, st):
         return xa_air_l_emit_tup_retguard(v, nth(1, gk), None, None, st)
     elif al_truthy(xa_air_l_gk_tvec_p(gk)):
         return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), None, None, st)
+    elif al_truthy(xa_air_l_gk_symlit_p(gk)):
+        return xa_air_l_emit_symlit_retguard(v, nth(1, gk), None, None, st)
     else:
         return cons(v, st)
+
+# True for a Wave-T12 singleton symbol guard descriptor `(symlit "<name>")`. Carrying it as a first-class return
+# guard (not a body-wrapping `let`) keeps self and same-guard tail calls in tail position.
+def xa_air_l_gk_symlit_p(gk):
+    return (pairp(gk) and (al_eq(head(gk), sym("symlit")) and (pairp(tail(gk)) and stringp(nth(1, gk)))))
+
+# Emit a singleton symbol guard: `v` must be `eq` to the interned symbol `nm`, so a wrong symbol and every
+# non-symbol fail. `bok0`/`bfail` are nil for a standalone trapping guard and name the chain's blocks when this
+# is one member of a `(or ...)` union guard.
+def xa_air_l_emit_symlit_retguard(v, nm, bok0, bfail, st):
+    okr = xa_air_l_guard_ok_blk("ylok_", bok0, st)
+    trr = xa_air_l_guard_fail_blk("yltr_", bfail, tail(okr))
+    bok = head(okr)
+    btr = head(trr)
+    sr = xa_air_l_emit_sym(nm, tail(trr))
+    ck = xa_air_l_emit1("ylk", "b1", "h.eq", [[sym("var"), v], [sym("var"), head(sr)]], tail(sr))
+    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(ck), bok, btr), tail(ck))
+    __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
+    return cons(v, __th_2)
 
 # True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
 def xa_air_l_gk_or_p(gk):
@@ -3262,8 +3283,11 @@ def xa_air_l_gk_head_p(h):
                         (
                             al_eq(h, sym("tvec")) or
                             (
-                                al_eq(h, sym("struct")) or
-                                (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
+                                al_eq(h, sym("symlit")) or
+                                (
+                                    al_eq(h, sym("struct")) or
+                                    (al_eq(h, sym("raw-f64-struct")) or al_eq(h, sym("raw-i64-struct")))
+                                )
                             )
                         )
                     )
@@ -3335,6 +3359,8 @@ def xa_air_l_emit_guard_test_br(v, gk0, bok, bfail, st):
         return xa_air_l_emit_tup_retguard(v, nth(1, gk), bok, bfail, st)
     elif al_eq(head(gk), sym("tvec")):
         return xa_air_l_emit_tvec_retguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
+    elif al_truthy(xa_air_l_gk_symlit_p(gk)):
+        return xa_air_l_emit_symlit_retguard(v, nth(1, gk), bok, bfail, st)
     else:
         return xa_air_l_emit_guard_jump(v, bok, st)
 

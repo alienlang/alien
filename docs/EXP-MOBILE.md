@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-mobile-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-mobile-icon.svg">
+    <img src="assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="44">
+  </picture>
+</p>
+
 # Alien-Mobile: Experimental Cross-Platform Native Mobile UI & Core Extension (`exp.mobile`)
 
 - **Status**: Approved v1.0 (Unanimously converged across Opus, Codex, and Neon in Round 68; 0 CRITICAL, 0 HIGH)

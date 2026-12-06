@@ -1,0 +1,1156 @@
+;;; lib/acr_http_parse.aln -- HTTP/1.1 wire codec for lib/acr_http.aln
+;;; Pure ASCII and framing helpers, request/status line and header parsers, request header serialization,
+;;; deadline-bounded body, chunked and header readers over plain sockets and TLS 1.3, and the strict server
+;;; request readers (plain TCP and TLS 1.3) behind the acr_http connection loops.
+;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
+
+(module acr_http_parse
+  (export TcpReq
+          RdRes
+          StatusLine
+          HdrState
+          TlsHdrRes
+          TlsHdrOk
+          TlsHdrErr
+          TlsBufRes
+          TlsBufOk
+          TlsBufTooLarge
+          TlsBufErr
+          format-status-line
+          int-to-hex
+          starts-with-p
+          wire-atom-p
+          sanitize-hdr-str
+          format-headers-tracked
+          parse-status-line
+          read-header-block
+          read-until-eof-loop
+          tls-read-header-block
+          tls-read-exact-body
+          tls-read-chunked-loop
+          tls-read-until-eof-loop
+          read-http-request
+          tls-read-http-request
+          http-ascii-lower
+          http-trim-ows
+          http-parse-nonneg-int
+          http-eq-ci-slice-p
+          http-token-range-p
+          http-header-has-token-ci-p
+          http-should-keep-alive-p
+          http-parse-headers
+          http-read-exact-body
+          http-read-chunked)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_http_tls_buf)
+
+  ;; Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+  ;; detail), and rest the bytes already buffered past them.
+  (type RdRes (tuple sym str str))
+
+  ;; Parsed request line #(tag method path query version); an 'err result carries its detail as method.
+  (type ReqLine (tuple sym str str str str))
+
+  ;; Parsed status line #(tag version status reason); an 'err result carries its detail as version.
+  (type StatusLine (tuple sym str i64 str))
+
+  ;; Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
+  (type HdrState (tuple (list str) bool bool bool bool))
+
+  ;; Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+  (data TlsHdrRes
+    (TlsHdrOk (conn tls/TLSConnection) (block str) (rest str))
+    (TlsHdrErr (conn tls/TLSConnection) (tag sym) (detail str)))
+
+  ;; Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
+  (data TlsBufRes
+    (TlsBufOk (conn tls/TLSConnection) (data str) (rest str))
+    (TlsBufTooLarge (conn tls/TLSConnection) (detail str))
+    (TlsBufErr (conn tls/TLSConnection) (detail str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal pure ASCII, parsing, formatting & HTTP framing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+  (def- ows-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
+  (def- find-upper-loop ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((let ((b (char-code-at s i)))
+         (and (fx>= b 65) (fx<= b 90)))
+       i)
+      (t (find-upper-loop s (fx+ i 1) n))))
+
+  ;; Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
+  (def- lower-chunks-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((u (find-upper-loop s i n)))
+        (if (fx>= u n)
+          (bytes-concat (reverse (if (fx> n i) (cons (sub s i n) acc) acc)))
+          (let* ((acc1 (if (fx> u i) (cons (sub s i u) acc) acc))
+                 (lb (bytes-byte (fx+ (char-code-at s u) 32))))
+            (lower-chunks-loop s (fx+ u 1) n (cons lb acc1)))))))
+
+  ;; Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+  (def- ascii-lower ((s str)) -> str
+    (let* ((n (len s))
+           (u (find-upper-loop s 0 n)))
+      (if (fx>= u n)
+        s
+        (lower-chunks-loop s 0 n nil))))
+
+  ;; Advances index i past leading HTTP optional whitespace.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ows-byte-p (char-code-at s i))))
+      i
+      (trim-left-idx s (fx+ i 1) n)))
+
+  ;; Retreats index hi past trailing HTTP optional whitespace.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (or (fx<= hi lo) (not (ows-byte-p (char-code-at s (fx- hi 1)))))
+      hi
+      (trim-right-idx s lo (fx- hi 1))))
+
+  ;; Trims leading and trailing HTTP optional whitespace from s.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (and (fx= lo 0) (fx= hi n))
+        s
+        (sub s lo hi))))
+
+  ;; Parses non-empty ASCII decimal digits into a non-negative i64, or returns -1 on error.
+  ;; Rejects any value above the 61-bit fixnum maximum 1152921504606846975 instead of wrapping.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (char-code-at s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              -1
+              (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parses a trimmed non-negative decimal integer string, returning -1 on invalid input.
+  (def- parse-nonneg-int ((raw str)) -> i64
+    (let* ((s (trim-ows raw))
+           (n (len s)))
+      (if (fx= n 0)
+        -1
+        (parse-uint-loop s 0 n 0))))
+
+  ;; Converts an ASCII hex digit byte to 0..15, or returns -1 if not a hex digit.
+  (def- hex-digit-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Returns t if byte b is a control byte other than HTAB (never valid in field values or chunk extensions).
+  (def- ctl-byte-p ((b i64)) -> bool
+    (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)))
+
+  ;; Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+  ;; With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+  ;; adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+  (def- visible-ascii-word-p ((w i64)) -> bool
+    (let ((high 2155905152))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 538976288) high) high)
+           (fx= (fxand (fx+ w 16843009) high) 0))))
+
+  ;; Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+  (def- no-ctl-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 4) n) (visible-ascii-word-p (bytes-u32-at s i)))
+       (no-ctl-loop s (fx+ i 4) n))
+      ((ctl-byte-p (char-code-at s i)) nil)
+      (t (no-ctl-loop s (fx+ i 1) n))))
+
+  ;; Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
+  ;; Trailing whitespace without an extension and any junk byte are rejected (RFC 9112 7.1).
+  (def- chunk-ext-ok-p ((s str) (i i64) (n i64) (saw-ws bool)) -> bool
+    (if (fx>= i n)
+      (not saw-ws)
+      (let ((b (char-code-at s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (chunk-ext-ok-p s (fx+ i 1) n t))
+          ((fx= b 59) (no-ctl-loop s (fx+ i 1) n))
+          (t nil)))))
+
+  ;; Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
+  ;; above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+  (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> digits 0) acc -1)
+      (let ((v (hex-digit-val (char-code-at s i))))
+        (cond
+          ((fx>= v 0)
+           (if (fx> acc 72057594037927935)
+             -1
+             (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) v) (fx+ digits 1))))
+          ((and (fx> digits 0) (chunk-ext-ok-p s i n nil)) acc)
+          (t -1)))))
+
+  ;; Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
+  (def- parse-hex-int ((s str)) -> i64
+    (let ((n (len s)))
+      (if (fx= n 0)
+        -1
+        (parse-hex-loop s 0 n 0 0))))
+
+  ;; Encodes a single 0..15 nibble into its lowercase ASCII hex byte string.
+  (def- nibble-to-hex ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Builds reversed lowercase hex digit chunks for positive integer n.
+  (def- int-to-hex-loop ((n i64) (acc (list str))) -> str
+    (if (fx= n 0)
+      (bytes-concat acc)
+      (int-to-hex-loop (/ n 16) (cons (nibble-to-hex (mod n 16)) acc))))
+
+  ;; Formats a non-negative integer as a lowercase hexadecimal string.
+  (def int-to-hex ((n i64)) -> str
+    (if (fx<= n 0)
+      "0"
+      (int-to-hex-loop n nil)))
+
+  ;; Returns t if string s begins with prefix.
+  (def starts-with-p ((s str) (prefix str)) -> bool
+    (let ((ns (len s))
+          (np (len prefix)))
+      (and (fx<= np ns) (string-eq-at s 0 prefix))))
+
+  ;; Returns the standard HTTP/1.1 reason phrase for status code.
+  (def- status-reason ((code i64)) -> str
+    (case code
+      (200 "OK")
+      (201 "Created")
+      (202 "Accepted")
+      (204 "No Content")
+      (301 "Moved Permanently")
+      (302 "Found")
+      (304 "Not Modified")
+      (307 "Temporary Redirect")
+      (308 "Permanent Redirect")
+      (400 "Bad Request")
+      (401 "Unauthorized")
+      (403 "Forbidden")
+      (404 "Not Found")
+      (405 "Method Not Allowed")
+      (408 "Request Timeout")
+      (409 "Conflict")
+      (413 "Content Too Large")
+      (422 "Unprocessable Content")
+      (429 "Too Many Requests")
+      (431 "Request Header Fields Too Large")
+      (500 "Internal Server Error")
+      (501 "Not Implemented")
+      (502 "Bad Gateway")
+      (503 "Service Unavailable")
+      (504 "Gateway Timeout")
+      (else "OK")))
+
+  ;; Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
+  (def format-status-line ((code i64)) -> str
+    (case code
+      (200 "HTTP/1.1 200 OK\r\n")
+      (201 "HTTP/1.1 201 Created\r\n")
+      (202 "HTTP/1.1 202 Accepted\r\n")
+      (204 "HTTP/1.1 204 No Content\r\n")
+      (301 "HTTP/1.1 301 Moved Permanently\r\n")
+      (302 "HTTP/1.1 302 Found\r\n")
+      (304 "HTTP/1.1 304 Not Modified\r\n")
+      (400 "HTTP/1.1 400 Bad Request\r\n")
+      (401 "HTTP/1.1 401 Unauthorized\r\n")
+      (403 "HTTP/1.1 403 Forbidden\r\n")
+      (404 "HTTP/1.1 404 Not Found\r\n")
+      (405 "HTTP/1.1 405 Method Not Allowed\r\n")
+      (413 "HTTP/1.1 413 Content Too Large\r\n")
+      (431 "HTTP/1.1 431 Request Header Fields Too Large\r\n")
+      (500 "HTTP/1.1 500 Internal Server Error\r\n")
+      (503 "HTTP/1.1 503 Service Unavailable\r\n")
+      (else (cat "HTTP/1.1 " (str code) " " (status-reason code) "\r\n"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP/1.1 Header & Framing Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+  (def- eq-ci-slice-loop ((raw str) (lo i64) (target str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((b0 (char-code-at raw (fx+ lo i)))
+             (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+        (if (fx= b (char-code-at target i))
+          (eq-ci-slice-loop raw lo target (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
+  (def- eq-ci-slice-p ((raw str) (lo i64) (hi i64) (target str)) -> bool
+    (let ((n (len target)))
+      (and (fx= (fx- hi lo) n)
+           (or (string-eq-at raw lo target) (eq-ci-slice-loop raw lo target 0 n)))))
+
+  ;; Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+  (def- intern-header-name ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((fx= n 4) (if (eq-ci-slice-p raw lo hi "host") "host" (ascii-lower (sub raw lo hi))))
+        ((fx= n 6) (if (eq-ci-slice-p raw lo hi "accept") "accept" (ascii-lower (sub raw lo hi))))
+        ((fx= n 10)
+         (cond
+           ((eq-ci-slice-p raw lo hi "connection") "connection")
+           ((eq-ci-slice-p raw lo hi "user-agent") "user-agent")
+           ((eq-ci-slice-p raw lo hi "set-cookie") "set-cookie")
+           (t (ascii-lower (sub raw lo hi)))))
+        ((fx= n 12) (if (eq-ci-slice-p raw lo hi "content-type") "content-type" (ascii-lower (sub raw lo hi))))
+        ((fx= n 14) (if (eq-ci-slice-p raw lo hi "content-length") "content-length" (ascii-lower (sub raw lo hi))))
+        ((fx= n 15) (if (eq-ci-slice-p raw lo hi "accept-encoding") "accept-encoding" (ascii-lower (sub raw lo hi))))
+        ((fx= n 17) (if (eq-ci-slice-p raw lo hi "transfer-encoding") "transfer-encoding" (ascii-lower (sub raw lo hi))))
+        (t (ascii-lower (sub raw lo hi))))))
+
+  ;; Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37)
+        (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 94) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; Returns t if every byte of s[i..n) is a tchar.
+  (def- token-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((tchar-p (char-code-at s i)) (token-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t if s[lo..hi) is a non-empty RFC 9110 token.
+  (def- token-range-p ((s str) (lo i64) (hi i64)) -> bool
+    (and (fx< lo hi) (token-loop s lo hi)))
+
+  ;; Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
+  (def- atom-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (char-code-at s i))) (or (fx<= b 32) (fx= b 127))) nil)
+      (t (atom-loop s (fx+ i 1) n))))
+
+  ;; Returns t if s is non-empty and safe to place between spaces of an HTTP request line or in Host.
+  (def wire-atom-p ((s str)) -> bool
+    (and (stringp s) (fx> (len s) 0) (atom-loop s 0 (len s))))
+
+  ;; Returns t if every LF found in s at or after pos is directly preceded by CR.
+  (def- lf-paired-loop ((s str) (pos i64)) -> bool
+    (let ((i (bytes-find-byte s pos 10)))
+      (cond
+        ((fx< i 0) t)
+        ((or (fx= i 0) (not (fx= (char-code-at s (fx- i 1)) 13))) nil)
+        (t (lf-paired-loop s (fx+ i 1))))))
+
+  ;; Returns t if every CR found in s[pos..n) is directly followed by LF.
+  (def- cr-paired-loop ((s str) (pos i64) (n i64)) -> bool
+    (let ((i (bytes-find-byte s pos 13)))
+      (cond
+        ((fx< i 0) t)
+        ((or (fx>= (fx+ i 1) n) (not (fx= (char-code-at s (fx+ i 1)) 10))) nil)
+        (t (cr-paired-loop s (fx+ i 1) n)))))
+
+  ;; Returns t if a request head has no NUL byte and no bare CR or bare LF, so every recipient that
+  ;; honors bare LF line ends or NUL truncation sees exactly the same field lines as this parser.
+  (def- head-framing-ok-p ((blk str)) -> bool
+    (and (fx< (bytes-find-byte blk 0 0) 0)
+         (cr-paired-loop blk 0 (len blk))
+         (lf-paired-loop blk 0)))
+
+  ;; Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
+  (def- dup-chunks-loop ((rev-extras (list str)) (acc (list str))) -> (list str)
+    (if (null rev-extras)
+      acc
+      (dup-chunks-loop (cdr rev-extras) (cons ", " (cons (car rev-extras) acc)))))
+
+  ;; Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+  ;; a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
+  (def- (merge-dups-loop v) ((acc0 (map str v)) (dups (map str (list str))) (keys (list str))) -> (map str v)
+    (let ((acc (if (fx= 0 1) 'acc acc0)))
+      (if (null keys)
+        acc
+        (let* ((k (car keys))
+               (nv (if (equal k "set-cookie")
+                     (cons (get acc k) (reverse (get dups k)))
+                     (bytes-concat (cons (get acc k) (dup-chunks-loop (get dups k) nil))))))
+          (merge-dups-loop (put acc k nv) dups (cdr keys))))))
+
+  ;; Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
+  ;; fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
+  ;; Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
+  ;; whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
+  ;; (client responses) skips lines without a colon and trims whitespace around names.
+  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str)) (dups (map str (list str)))
+                            (ndups i64) (strict bool)) -> (? (map str str))
+    (if (fx>= pos n)
+      (if (fx= ndups 0) acc (merge-dups-loop acc dups (map-keys dups)))
+      (let* ((crlf (string-find raw "\r\n" pos))
+             (eol (if (fx>= crlf 0) crlf n))
+             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n)))
+        (if (fx= eol pos)
+          (parse-headers-loop raw next-pos n acc dups ndups strict)
+          (let ((colon (bytes-find-byte raw pos 58)))
+            (cond
+              ((and strict
+                    (or (fx< colon 0) (fx>= colon eol)
+                        (not (token-range-p raw pos colon))
+                        (not (no-ctl-loop raw (fx+ colon 1) eol))))
+               nil)
+              ((or (fx< colon 0) (fx>= colon eol))
+               (parse-headers-loop raw next-pos n acc dups ndups strict))
+              (t
+               ;; Strict names have already passed tchar validation and cannot contain whitespace.
+               (let* ((klo (if strict pos (trim-left-idx raw pos colon)))
+                      (khi (if strict colon (trim-right-idx raw klo colon))))
+                 (if (fx<= khi klo)
+                   (parse-headers-loop raw next-pos n acc dups ndups strict)
+                   (let* ((k (intern-header-name raw klo khi))
+                          (vlo (trim-left-idx raw (fx+ colon 1) eol))
+                          (vhi (trim-right-idx raw vlo eol))
+                          (v (if (fx< vlo vhi) (sub raw vlo vhi) "")))
+                     (if (has acc k)
+                       (if (and strict (equal k "host"))
+                         nil
+                         (parse-headers-loop raw next-pos n acc
+                           (put dups k (cons v (if (has dups k) (get dups k) nil)))
+                           (fx+ ndups 1) strict))
+                       (parse-headers-loop raw next-pos n (put acc k v) dups ndups strict))))))))))))
+
+  ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
+  (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((and (fx= n 3) (string-eq-at raw lo "GET")) "GET")
+        ((and (fx= n 4) (string-eq-at raw lo "POST")) "POST")
+        ((and (fx= n 4) (string-eq-at raw lo "HEAD")) "HEAD")
+        ((and (fx= n 3) (string-eq-at raw lo "PUT")) "PUT")
+        ((and (fx= n 6) (string-eq-at raw lo "DELETE")) "DELETE")
+        (t (sub raw lo hi)))))
+
+  ;; Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+  (def- intern-version ((raw str) (lo i64) (hi i64)) -> str
+    (let ((n (fx- hi lo)))
+      (cond
+        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.1")) "HTTP/1.1")
+        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.0")) "HTTP/1.0")
+        (t (sub raw lo hi)))))
+
+  ;; Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
+  (def- http1-version-range-p ((raw str) (lo i64) (hi i64)) -> bool
+    (and (fx= (fx- hi lo) 8)
+         (string-eq-at raw lo "HTTP/1.")
+         (let ((d (char-code-at raw (fx+ lo 7))))
+           (and (fx>= d 48) (fx<= d 57)))))
+
+  ;; Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
+  ;; Other methods still require a token, and all targets and versions receive the same checks.
+  (def- parse-request-line-range ((raw str) (start i64) (n i64)) -> ReqLine
+    (let* ((known (cond ((string-eq-at raw start "GET ") "GET")
+                        ((string-eq-at raw start "HEAD ") "HEAD")
+                        (t nil)))
+           (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (len known)))))
+      (if (or (fx<= sp1 start) (fx>= sp1 n))
+        (vec 'err "bad request line" "" "" "")
+        (let ((sp2 (bytes-find-byte raw (fx+ sp1 1) 32)))
+          (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (fx+ sp2 1) n))
+            (vec 'err "bad request line" "" "" "")
+            (let ((tlo (fx+ sp1 1)))
+              (if (not (and (or (not (null known)) (token-range-p raw start sp1))
+                            (atom-loop raw tlo sp2)
+                            (http1-version-range-p raw (fx+ sp2 1) n)))
+                (vec 'err "bad request line" "" "" "")
+                (let* ((method (if (null known) (intern-method raw start sp1) known))
+                       (qidx (bytes-find-byte raw tlo 63))
+                       (has-q (and (fx>= qidx tlo) (fx< qidx sp2)))
+                       (path (if has-q (sub raw tlo qidx) (sub raw tlo sp2)))
+                       (query (if has-q (sub raw (fx+ qidx 1) sp2) ""))
+                       (version (intern-version raw (fx+ sp2 1) n)))
+                  (vec 'ok method path query version)))))))))
+
+  ;; Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
+  (def parse-status-line ((line str)) -> StatusLine
+    (let* ((n (len line))
+           (sp1 (bytes-find-byte line 0 32)))
+      (if (fx<= sp1 0)
+        (vec 'err "bad status line" 0 "")
+        (let* ((version (sub line 0 sp1))
+               (sp2 (bytes-find-byte line (fx+ sp1 1) 32))
+               (code-str (if (fx>= sp2 0)
+                           (sub line (fx+ sp1 1) sp2)
+                           (sub line (fx+ sp1 1) n)))
+               (reason (if (and (fx>= sp2 0) (fx< (fx+ sp2 1) n))
+                         (sub line (fx+ sp2 1) n)
+                         ""))
+               (code (parse-nonneg-int code-str)))
+          (if (or (fx< code 100) (fx> code 999))
+            (vec 'err "invalid status code" 0 "")
+            (vec 'ok version code reason))))))
+
+  ;; Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower.
+  (def- header-has-token-ci-loop ((val str) (pos i64) (n i64) (target-lower str)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((comma (bytes-find-byte val pos 44))
+             (seg-end (if (fx>= comma 0) comma n))
+             (lo (trim-left-idx val pos seg-end))
+             (hi (trim-right-idx val lo seg-end)))
+        (cond
+          ((eq-ci-slice-p val lo hi target-lower) t)
+          ((fx< comma 0) nil)
+          (t (header-has-token-ci-loop val (fx+ comma 1) n target-lower))))))
+
+  ;; Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive).
+  (def- header-has-token-ci-p ((val str) (target-lower str)) -> bool
+    (header-has-token-ci-loop val 0 (len val) target-lower))
+
+  ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+  (def- should-keep-alive-p ((version str) (headers (map str str))) -> bool
+    (let ((conn (if (has headers "connection") (get headers "connection") "")))
+      (cond
+        ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
+        ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
+        ((or (equal conn "close") (equal conn "Close")) nil)
+        ((header-has-token-ci-p conn "close") nil)
+        ((equal version "HTTP/1.0") (header-has-token-ci-p conn "keep-alive"))
+        (t t))))
+
+  ;; Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+  (def- host-name-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)
+        (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39) (fx= b 40) (fx= b 41)
+        (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59) (fx= b 61)))
+
+  ;; Validates a URI registered name in place, including well-formed percent escapes.
+  (def- host-name-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((host-name-byte-p b) (host-name-loop s (fx+ i 1) n))
+          ((fx= b 37)
+           (and (fx< (fx+ i 2) n) (fx>= (hex-digit-val (byte s (fx+ i 1))) 0)
+                (fx>= (hex-digit-val (byte s (fx+ i 2))) 0) (host-name-loop s (fx+ i 3) n)))
+          (t nil)))))
+
+  ;; Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
+  (def- host-port-loop ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte s i)))
+          (and (fx>= b 48) (fx<= b 57) (host-port-loop s (fx+ i 1) n)))))
+
+  ;; Checks the nonempty address suffix of an IPvFuture literal.
+  (def- host-future-address-loop ((s str) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+        (let ((b (byte s i)))
+          (and (or (host-name-byte-p b) (fx= b 58)) (host-future-address-loop s (fx+ i 1) end)))))
+
+  ;; Checks the hex version before the separating dot in a bracketed IPvFuture literal.
+  (def- host-future-version-loop ((s str) (i i64) (end i64)) -> bool
+    (and (fx< i end)
+         (let ((b (byte s i)))
+           (cond
+             ((fx>= (hex-digit-val b) 0) (host-future-version-loop s (fx+ i 1) end))
+             ((fx= b 46) (and (fx> i 2) (fx< (fx+ i 1) end) (host-future-address-loop s (fx+ i 1) end)))
+             (t nil)))))
+
+  ;; Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
+  (def- host-ip-literal-p ((s str) (end i64)) -> bool
+    (let ((first (byte s 1)))
+      (if (or (fx= first 86) (fx= first 118))
+        (host-future-version-loop s 2 end)
+        (let ((literal (sub s 0 (fx+ end 1))))
+          (and (fx>= (bytes-find-byte literal 1 58) 0)
+               (tls/acr-tls-hostname-match literal (list literal) "" t))))))
+
+  ;; Detects an explicit target authority, for which an empty Host field is not valid.
+  (def- target-authority-p ((method str) (path str)) -> bool
+    (or (equal method "CONNECT")
+        (and (not (starts-with-p path "/"))
+             (let* ((colon (bytes-find-byte path 0 58)) (first (fx+ colon 3)))
+               (and (fx> colon 0) (string-eq-at path colon "://") (fx< first (len path))
+                    (not (fx= (byte path first) 47)))))))
+
+  ;; Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
+  ;; may carry an explicitly empty value. The header parser has already removed outer OWS.
+  (def- request-host-ok-p ((version str) (method str) (path str) (headers (map str str))) -> bool
+    (let ((host (get headers "host")))
+      (if (null host)
+        (equal version "HTTP/1.0")
+        (let ((n (len host)))
+          (cond
+            ((fx= n 0) (not (target-authority-p method path)))
+            ((fx= (byte host 0) 91)
+             (let* ((end (bytes-find-byte host 1 93)) (after (fx+ end 1)))
+               (and (fx> end 1) (host-ip-literal-p host end)
+                    (or (fx= after n) (and (fx= (byte host after) 58) (host-port-loop host (fx+ after 1) n))))))
+            (t
+             (let* ((colon (bytes-find-byte host 0 58)) (end (if (fx< colon 0) n colon)))
+               (and (fx> end 0) (host-name-loop host 0 end)
+                    (or (fx= end n) (host-port-loop host (fx+ end 1) n))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Buffered TCP Framing Readers (!io)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
+  ;; to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+  (def- read-header-range ((fd i64) (buf str) (start i64) (max-bytes i64) (timeout-ms i64) (scan-from i64))
+                          -> (tuple sym str i64 i64) !io
+    (let* ((blen (len buf))
+           (pending (fx- blen start))
+           (idx (if (fx= pending 0) -1 (string-find buf "\r\n\r\n" scan-from))))
+      (cond
+        ((fx>= idx 0)
+         (if (fx> (fx- idx start) max-bytes)
+           (vec 'too-large "header too large" 0 0)
+           (vec 'ok buf idx start)))
+        ((fx>= pending (fx+ max-bytes 4))
+         (vec 'too-large "header too large" 0 0))
+        (t
+         (let* ((rem (fx- (fx+ max-bytes 4) pending))
+                (want (if (fx< rem 4096) rem 4096))
+                (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+           (cond
+             ((null chunk) (vec 'timeout "header read timeout" 0 0))
+             ((fx= (len chunk) 0)
+              (if (fx= pending 0) (vec 'eof "clean eof" 0 0)
+                (vec 'eof-partial "unexpected eof in headers" 0 0)))
+             ((fx= pending 0) (read-header-range fd chunk 0 max-bytes timeout-ms 0))
+             (t
+              (let ((next-buf (cat (if (fx= start 0) buf (sub buf start blen)) chunk))
+                    (next-scan (if (fx> pending 3) (fx- pending 3) 0)))
+                (read-header-range fd next-buf 0 max-bytes timeout-ms next-scan)))))))))
+
+  ;; Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
+  (def- after-header ((buf str) (idx i64)) -> str
+    (let ((start (fx+ idx 4)) (n (len buf)))
+      (if (fx= start n) "" (sub buf start n))))
+
+  ;; Materializes both parts for consumers that need an independent header string.
+  (def read-header-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
+    (let ((hr (read-header-range fd buf 0 max-bytes timeout-ms scan-from)))
+      (if (eq (at hr 0) 'ok)
+        (vec 'ok (sub (at hr 1) 0 (at hr 2)) (after-header (at hr 1) (at hr 2)))
+        (vec (at hr 0) (at hr 1) ""))))
+
+  ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
+  (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> RdRes !io
+    (if (fx>= got want)
+      (vec 'ok (bytes-concat (reverse chunks)) "")
+      (let* ((rem (fx- want got))
+             (ask (if (fx< rem 16384) rem 16384))
+             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (vec 'err "unexpected eof or timeout reading body" "")
+          (read-exact-loop fd want (fx+ got (len chunk)) timeout-ms (cons chunk chunks))))))
+
+  ;; Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail "").
+  (def- read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io
+    (let ((blen (len buf)))
+      (cond
+        ((fx<= want 0) (vec 'ok "" buf))
+        ((fx>= blen want)
+         (vec 'ok (sub buf 0 want) (sub buf want blen)))
+        ((fx= blen 0)
+         (read-exact-loop fd want 0 timeout-ms nil))
+        (t
+         (read-exact-loop fd want blen timeout-ms (list buf))))))
+
+  ;; Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
+  (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
+    (let ((idx (string-find buf "\r\n" scan-from)))
+      (if (fx>= idx 0)
+        (if (fx> idx max-line)
+          (vec 'err "line too long" "")
+          (vec 'ok (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
+        (let ((blen (len buf)))
+          (if (fx>= blen (fx+ max-line 2))
+            (vec 'err "line too long" "")
+            (let* ((rem (fx- (fx+ max-line 2) blen))
+                   (want (if (fx< rem 1024) rem 1024))
+                   (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+              (if (or (null chunk) (fx= (len chunk) 0))
+                (vec 'err "unexpected eof or timeout reading line" "")
+                (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
+                      (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
+                  (read-line-crlf fd next-buf max-line timeout-ms next-scan)))))))))
+
+  ;; Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
+  ;; Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
+  ;; cannot end at a different offset for a recipient that honors bare LF.
+  (def- consume-trailers ((fd i64) (buf str) (timeout-ms i64) (max-lines i64)) -> RdRes !io
+    (if (fx<= max-lines 0)
+      (vec 'err "too many trailer lines" "")
+      (let ((lr (read-line-crlf fd buf 8192 timeout-ms 0)))
+        (if (not (eq (at lr 0) 'ok))
+          lr
+          (let ((line (at lr 1))
+                (rest (at lr 2)))
+            (cond
+              ((fx= (len line) 0) (vec 'ok "" rest))
+              ((not (no-ctl-loop line 0 (len line))) (vec 'err "invalid trailer line" ""))
+              (t (consume-trailers fd rest timeout-ms (fx- max-lines 1)))))))))
+
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+  ;; #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+  (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
+    (let ((lr (read-line-crlf fd buf 1024 timeout-ms 0)))
+      (if (not (eq (at lr 0) 'ok))
+        lr
+        (let* ((sz-line (at lr 1))
+               (buf1 (at lr 2))
+               (sz (parse-hex-int sz-line)))
+          (cond
+            ((fx< sz 0) (vec 'err "invalid chunk size" ""))
+            ((fx= sz 0)
+             (let ((tr (consume-trailers fd buf1 timeout-ms 64)))
+               (if (not (eq (at tr 0) 'ok))
+                 tr
+                 (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
+            ((fx> sz (fx- 1152921504606846975 total))
+             (vec 'err "chunk size overflow" ""))
+            ((fx> sz (fx- max-body total))
+             (vec 'body-too-large "chunked body too large" ""))
+            (t
+             (let ((br (read-exact-body fd buf1 sz timeout-ms)))
+               (if (not (eq (at br 0) 'ok))
+                 br
+                 (let* ((chunk-data (at br 1))
+                        (buf2 (at br 2))
+                        (cr (read-exact-body fd buf2 2 timeout-ms)))
+                   (cond
+                     ((not (eq (at cr 0) 'ok)) cr)
+                     ((not (equal (at cr 1) "\r\n"))
+                      (vec 'err "missing chunk CRLF" ""))
+                     (t
+                      (read-chunked-loop fd (at cr 2) max-body timeout-ms
+                        (fx+ total sz) (cons chunk-data parts)))))))))))))
+
+  ;; Reads all remaining bytes from fd until clean EOF, bounded by max-body.
+  (def read-until-eof-loop ((fd i64) (max-body i64) (timeout-ms i64) (total i64) (chunks (list str))) -> RdRes !io
+    (if (fx>= total max-body)
+      (vec 'err "body too large" "")
+      (let* ((rem (fx- max-body total))
+             (ask (if (fx< rem 16384) rem 16384))
+             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
+        (cond
+          ((null chunk) (vec 'err "timeout reading body" ""))
+          ((fx= (len chunk) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
+          (t (read-until-eof-loop fd max-body timeout-ms (fx+ total (len chunk)) (cons chunk chunks)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Buffered TLS 1.3 Framing Readers (!io, threading latest TLSConnection; record reads: acr_http_tls_buf)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
+  (def- tls-header-split ((conn tls/TLSConnection) (buf str) (idx i64) (max-bytes i64)) -> TlsHdrRes
+    (if (fx> idx max-bytes)
+      (TlsHdrErr conn 'too-large "header too large")
+      (let ((after (fx+ idx 4)) (blen (len buf)))
+        (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+
+  ;; Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+  (def tls-read-header-block ((conn tls/TLSConnection) (buf str) (max-bytes i64)
+                               (timeout-ms i64) (scan-from i64)) -> TlsHdrRes !io
+    (let* ((blen (len buf))
+           (idx (if (fx= blen 0) -1 (string-find buf "\r\n\r\n" scan-from))))
+      (cond
+        ((fx>= idx 0) (tls-header-split conn buf idx max-bytes))
+        ((fx>= blen (fx+ max-bytes 4)) (TlsHdrErr conn 'too-large "header too large"))
+        (t
+         (let* ((g (tls-gather-delim conn (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 3) "\r\n\r\n"
+                     (fx+ max-bytes 4) timeout-ms))
+                (tag (at g 0))
+                (c1 (at g 1)))
+           (cond
+             ((eq tag 'ok) (tls-header-split c1 (at g 2) (at g 3) max-bytes))
+             ((eq tag 'cap) (TlsHdrErr c1 'too-large "header too large"))
+             ((eq tag 'timeout) (TlsHdrErr c1 'timeout "header read timeout"))
+             ((fx= (at g 3) 0) (TlsHdrErr c1 'eof "clean eof"))
+             (t (TlsHdrErr c1 'eof-partial "unexpected eof in headers"))))))))
+
+  ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+  (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
+                             (timeout-ms i64) (chunks (list str))) -> TlsBufRes !io
+    (if (fx>= got want)
+      (let* ((joined (bytes-concat (reverse chunks)))
+             (jlen (len joined)))
+        (TlsBufOk conn (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
+      (let ((rd (tls-read-chunk conn timeout-ms)))
+        (cond
+          ((null rd) (TlsBufErr conn "unexpected eof or timeout reading body"))
+          ((fx= (len (cdr rd)) 0) (TlsBufErr (car rd) "unexpected eof reading body"))
+          (t (tls-read-exact-loop (car rd) want (fx+ got (len (cdr rd))) timeout-ms (cons (cdr rd) chunks)))))))
+
+  ;; Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
+  (def tls-read-exact-body ((conn tls/TLSConnection) (buf str) (want i64) (timeout-ms i64)) -> TlsBufRes !io
+    (let ((blen (len buf)))
+      (cond
+        ((fx<= want 0) (TlsBufOk conn "" buf))
+        ((fx>= blen want)
+         (TlsBufOk conn (sub buf 0 want) (sub buf want blen)))
+        ((fx= blen 0)
+         (tls-read-exact-loop conn want 0 timeout-ms nil))
+        (t
+         (tls-read-exact-loop conn want blen timeout-ms (list buf))))))
+
+  ;; Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+  (def- tls-line-split ((conn tls/TLSConnection) (buf str) (idx i64) (max-line i64)) -> TlsBufRes
+    (if (fx> idx max-line)
+      (TlsBufErr conn "line too long")
+      (TlsBufOk conn (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf)))))
+
+  ;; Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+  (def- tls-read-line-crlf ((conn tls/TLSConnection) (buf str) (max-line i64)
+                            (timeout-ms i64) (scan-from i64)) -> TlsBufRes !io
+    (let ((idx (string-find buf "\r\n" scan-from))
+          (blen (len buf)))
+      (cond
+        ((fx>= idx 0) (tls-line-split conn buf idx max-line))
+        ((fx>= blen (fx+ max-line 2)) (TlsBufErr conn "line too long"))
+        (t
+         (let* ((g (tls-gather-delim conn (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 1) "\r\n"
+                     (fx+ max-line 2) timeout-ms))
+                (tag (at g 0))
+                (c1 (at g 1)))
+           (cond
+             ((eq tag 'ok) (tls-line-split c1 (at g 2) (at g 3) max-line))
+             ((eq tag 'cap) (TlsBufErr c1 "line too long"))
+             ((eq tag 'timeout) (TlsBufErr c1 "unexpected eof or timeout reading line"))
+             (t (TlsBufErr c1 "unexpected eof reading line"))))))))
+
+  ;; Consumes trailing chunked headers over TLS until an empty CRLF line.
+  (def- tls-consume-trailers ((conn tls/TLSConnection) (buf str) (timeout-ms i64) (max-lines i64)) -> TlsBufRes !io
+    (if (fx<= max-lines 0)
+      (TlsBufErr conn "too many trailer lines")
+      (match (tls-read-line-crlf conn buf 8192 timeout-ms 0)
+        ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
+        ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+        ((TlsBufOk c1 line rest)
+         (cond
+           ((fx= (len line) 0) (TlsBufOk c1 "" rest))
+           ((not (no-ctl-loop line 0 (len line))) (TlsBufErr c1 "invalid trailer line"))
+           (t (tls-consume-trailers c1 rest timeout-ms (fx- max-lines 1))))))))
+
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+  ;; Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+  (def tls-read-chunked-loop ((conn tls/TLSConnection) (buf str) (max-body i64)
+                               (timeout-ms i64) (total i64) (parts (list str))) -> TlsBufRes !io
+    (match (tls-read-line-crlf conn buf 1024 timeout-ms 0)
+      ((TlsBufErr c1 msg) (TlsBufErr c1 msg))
+      ((TlsBufTooLarge c1 msg) (TlsBufTooLarge c1 msg))
+      ((TlsBufOk c1 sz-line buf1)
+       (let ((sz (parse-hex-int sz-line)))
+         (cond
+           ((fx< sz 0) (TlsBufErr c1 "invalid chunk size"))
+           ((fx= sz 0)
+            (match (tls-consume-trailers c1 buf1 timeout-ms 64)
+              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
+           ((fx> sz (fx- 1152921504606846975 total))
+            (TlsBufErr c1 "chunk size overflow"))
+           ((fx> sz (fx- max-body total))
+            (TlsBufTooLarge c1 "chunked body too large"))
+           (t
+            (match (tls-read-exact-body c1 buf1 sz timeout-ms)
+              ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
+              ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
+              ((TlsBufOk c2 chunk-data buf2)
+               (match (tls-read-exact-body c2 buf2 2 timeout-ms)
+                 ((TlsBufErr c3 msg) (TlsBufErr c3 msg))
+                 ((TlsBufTooLarge c3 msg) (TlsBufTooLarge c3 msg))
+                 ((TlsBufOk c3 crlf buf3)
+                  (if (not (equal crlf "\r\n"))
+                    (TlsBufErr c3 "missing chunk CRLF")
+                    (tls-read-chunked-loop c3 buf3 max-body timeout-ms
+                      (fx+ total sz) (cons chunk-data parts)))))))))))))
+
+  ;; Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+  (def tls-read-until-eof-loop ((conn tls/TLSConnection) (max-body i64) (timeout-ms i64)
+                                 (total i64) (chunks (list str))) -> TlsBufRes !io
+    (if (fx>= total max-body)
+      (TlsBufTooLarge conn "body too large")
+      (let ((rd (tls-read-chunk conn timeout-ms)))
+        (cond
+          ((null rd) (TlsBufErr conn "timeout reading body"))
+          ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
+          (t
+           (let ((c1 (car rd))
+                 (d1 (cdr rd)))
+             (if (fx> (fx+ total (len d1)) max-body)
+               (TlsBufTooLarge c1 "body too large")
+               (tls-read-until-eof-loop c1 max-body timeout-ms (fx+ total (len d1)) (cons d1 chunks)))))))))
+
+  ;; Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
+  (def- strip-crlf-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (if (or (fx= c 13) (fx= c 10) (fx= c 0))
+          (strip-crlf-loop s (fx+ i 1) n acc)
+          (strip-crlf-loop s (fx+ i 1) n (cons (bytes-byte c) acc))))))
+
+  ;; Sanitize a header token or value string by removing any CR, LF, or NUL bytes (zero-copy when clean).
+  ;; bytes-find-byte takes (s start byte): each probe scans the whole string from index 0.
+  (def sanitize-hdr-str ((s str)) -> str
+    (if (and (fx< (bytes-find-byte s 0 13) 0)
+             (fx< (bytes-find-byte s 0 10) 0)
+             (fx< (bytes-find-byte s 0 0) 0))
+      s
+      (strip-crlf-loop s 0 (len s) nil)))
+
+  ;; Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+  ;; cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
+  (def- (format-cookies-loop c) ((ks str) (cookies0 c) (acc (list str))) -> (list str)
+    (let ((cookies (if (fx= 0 1) 'cs cookies0)))
+      (if (pairp cookies)
+        (format-cookies-loop ks (cdr cookies) (cons (cat ks ": " (sanitize-hdr-str (str (car cookies))) "\r\n") acc))
+        acc)))
+
+  ;; Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+  ;; Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
+  (def (format-headers-tracked k u) ((hdrs (map k u)) (keys (list k)) (acc (list str)) (has-cl bool) (has-conn bool)
+                                      (has-te bool) (has-host bool) (drop-cl bool) (drop-te bool)) -> HdrState
+    (if (null keys)
+      (vec acc has-cl has-conn has-te has-host)
+      (let* ((k0 (car keys))
+             (name (trim-ows (str k0)))
+             (n (len name))
+             (cl (and (fx= n 14) (eq-ci-slice-p name 0 14 "content-length")))
+             (te (and (fx= n 17) (eq-ci-slice-p name 0 17 "transfer-encoding"))))
+        (if (or (and cl (or drop-cl has-cl)) (and te drop-te)
+                (not (token-range-p name 0 n)))
+          (format-headers-tracked hdrs (cdr keys) acc has-cl has-conn has-te has-host drop-cl drop-te)
+          (let* ((v (if (fx= 0 1) 'v (get hdrs k0)))
+                 (lines (if (and (fx= n 10) (eq-ci-slice-p name 0 10 "set-cookie") (or (null v) (pairp v)))
+                          (format-cookies-loop name v acc)
+                          (cons (cat name ": " (sanitize-hdr-str (str v)) "\r\n") acc))))
+            (format-headers-tracked hdrs (cdr keys) lines
+              (or has-cl cl)
+              (or has-conn (and (fx= n 10) (eq-ci-slice-p name 0 10 "connection")))
+              (or has-te te)
+              (or has-host (and (fx= n 4) (eq-ci-slice-p name 0 4 "host")))
+              drop-cl drop-te))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sibling-Module Entry Points
+  ;; ---------------------------------------------------------------------------
+  ;; Thin exported entries for acr_http and acr_http_client. In-module callers on the per-request parse path keep
+  ;; calling the private helpers, so closed-world guard elision still applies to them.
+
+  ;; Lowercases ASCII letters of s (exported ascii-lower).
+  (def http-ascii-lower ((s str)) -> str
+    (ascii-lower s))
+
+  ;; Trims HTTP optional whitespace from both ends of s (exported trim-ows).
+  (def http-trim-ows ((s str)) -> str
+    (trim-ows s))
+
+  ;; Parses an OWS-trimmed non-negative decimal integer, returning -1 on invalid input (exported parse-nonneg-int).
+  (def http-parse-nonneg-int ((raw str)) -> i64
+    (parse-nonneg-int raw))
+
+  ;; Case-insensitive ASCII equality of raw[lo..hi) and lowercase target (exported eq-ci-slice-p).
+  (def http-eq-ci-slice-p ((raw str) (lo i64) (hi i64) (target str)) -> bool
+    (eq-ci-slice-p raw lo hi target))
+
+  ;; True when s[lo..hi) is a non-empty RFC 9110 token (exported token-range-p).
+  (def http-token-range-p ((s str) (lo i64) (hi i64)) -> bool
+    (token-range-p s lo hi))
+
+  ;; True when comma-separated header value val lists target-lower case-insensitively (exported header-has-token-ci-p).
+  (def http-header-has-token-ci-p ((val str) (target-lower str)) -> bool
+    (header-has-token-ci-p val target-lower))
+
+  ;; Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
+  (def http-should-keep-alive-p ((version str) (headers (map str str))) -> bool
+    (should-keep-alive-p version headers))
+
+  ;; Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails.
+  (def http-parse-headers ((raw str) (pos i64) (n i64)) -> (? (map str str))
+    (parse-headers-loop raw pos n (map) (map) 0 nil))
+
+  ;; Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
+  (def http-read-exact-body ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> RdRes !io
+    (read-exact-body fd buf want timeout-ms))
+
+  ;; Reads a chunked body of at most max-body bytes from buf then fd (exported read-chunked-loop from a fresh total).
+  (def http-read-chunked ((fd i64) (buf str) (max-body i64) (timeout-ms i64)) -> RdRes !io
+    (read-chunked-loop fd buf max-body timeout-ms 0 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Server Request Readers (plain TCP cursor reader and TLS 1.3 reader)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
+  ;; to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
+  (def- (hrec u v) ((m (map sym u))) -> (map sym v)
+    (let ((e (if (fx= 0 1) 'hrec m)))
+      e))
+
+  ;; Request result carries a cursor into the unread buffer and whether the complete head can be reused.
+  (type (TcpReq v) (tuple sym str (? (map sym v)) str i64 bool))
+
+  ;; Reports a framing failure without retaining the rejected input.
+  (def- (tcp-req-error v) ((tag sym) (detail str)) -> (TcpReq v)
+    (vec tag detail nil "" 0 nil))
+
+  ;; Resolves framing before reading a request body. An empty field still counts as present.
+  (def- read-tcp-request-body ((fd i64) (rest str) (te (? str)) (cl (? str))
+                               (max-body i64) (timeout-ms i64)) -> RdRes !io
+    (cond
+      ((and (not (null te)) (not (null cl)))
+       (vec 'bad-request "conflicting transfer-encoding and content-length" ""))
+      ((not (null te))
+       (if (equal (ascii-lower (trim-ows te)) "chunked")
+         (read-chunked-loop fd rest max-body timeout-ms 0 nil)
+         (vec 'bad-request "unsupported transfer-encoding" "")))
+      ((not (null cl))
+       (let ((size (parse-nonneg-int cl)))
+         (cond
+           ((fx< size 0) (vec 'bad-request "invalid content-length" ""))
+           ((fx> size max-body) (vec 'body-too-large "body too large" ""))
+           (t (read-exact-body fd rest size timeout-ms)))))
+      (t (vec 'ok "" rest))))
+
+  ;; Validates a delimited head and copies the unread suffix only for a framed body.
+  (def- (parse-tcp-request v) ((fd i64) (raw str) (base i64) (end i64)
+                              (rd-tmo i64) (cfg (map sym i64))) -> (TcpReq v) !io
+    (let* ((rline-end (string-find raw "\r\n" base))
+           (rl (parse-request-line-range raw base rline-end))
+           (headers (if (eq (at rl 0) 'ok)
+                      (parse-headers-loop raw (fx+ rline-end 2) end (map) (map) 0 t)
+                      nil)))
+      (cond
+        ((not (eq (at rl 0) 'ok)) (tcp-req-error 'bad-request (at rl 1)))
+        ((null headers) (tcp-req-error 'bad-request "invalid header field"))
+        ((not (request-host-ok-p (at rl 4) (at rl 1) (at rl 2) headers))
+         (tcp-req-error 'bad-request "missing or invalid Host"))
+        (t
+         (let* ((method (at rl 1))
+                (version (at rl 4))
+                (te (get headers "transfer-encoding"))
+                (has-te (not (null te)))
+                ;; RFC 9112 Section 6.1: an HTTP/1.0 request with Transfer-Encoding must close after responding.
+                (ka (if (and has-te (equal version "HTTP/1.0"))
+                      nil
+                      (should-keep-alive-p version headers)))
+                (cl (get headers "content-length"))
+                (framed (or has-te (not (null cl))))
+                (next (fx+ end 4))
+                (br (if framed
+                      (read-tcp-request-body fd (after-header raw end) te cl (get cfg ':max-body-bytes) rd-tmo)
+                      nil)))
+           (if (and (not (null br)) (not (eq (at br 0) 'ok)))
+             (tcp-req-error (if (eq (at br 0) 'body-too-large) 'body-too-large 'bad-request) (at br 1))
+             (vec 'ok ""
+                  (hrec (map ':method method ':path (at rl 2) ':query (at rl 3) ':version version
+                             ':headers headers ':body (if (null br) "" (at br 1)) ':fd fd
+                             ':keep-alive ka ':write-timeout-ms (get cfg ':write-timeout-ms)))
+                  (if (null br) raw (at br 2)) (if (null br) next 0)
+                  (and (not framed) ka (fx= base 0) (fx<= next 256) (fx= next (len raw))
+                       (equal version "HTTP/1.1") (or (equal method "GET") (equal method "HEAD"))))))))))
+
+  ;; Delimits the current request and dispatches it to the strict parser without copying the head.
+  (def (read-http-request v) ((fd i64) (buf str) (start i64) (cfg (map sym i64))) -> (TcpReq v) !io
+    (let* ((rd-tmo (get cfg ':read-timeout-ms))
+           (hr (read-header-range fd buf start (get cfg ':max-header-bytes) rd-tmo start)))
+      (if (eq (at hr 0) 'ok)
+        (parse-tcp-request fd (at hr 1) (at hr 3) (at hr 2) rd-tmo cfg)
+        (tcp-req-error (at hr 0) (at hr 1)))))
+
+  ;; Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+  ;; or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
+  (def (tls-read-http-request v) ((conn tls/TLSConnection) (buf str) (cfg (map sym i64)))
+                                  -> (tuple sym str (? (map sym v)) str tls/TLSConnection) !io
+    (let ((max-hdr (get cfg ':max-header-bytes))
+          (max-body (get cfg ':max-body-bytes))
+          (rd-tmo (get cfg ':read-timeout-ms))
+          (wr-tmo (get cfg ':write-timeout-ms)))
+      (match (tls-read-header-block conn buf max-hdr rd-tmo 0)
+        ((TlsHdrErr c1 tag detail) (vec tag detail nil "" c1))
+        ((TlsHdrOk c1 hdr-block rest0)
+         (let* ((hblen (len hdr-block))
+                (first-crlf (string-find hdr-block "\r\n" 0))
+                (rline-end (if (fx>= first-crlf 0) first-crlf hblen))
+                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) hblen))
+                (rl (if (head-framing-ok-p hdr-block)
+                      (parse-request-line-range hdr-block 0 rline-end)
+                      (vec 'err "invalid header framing" "" "" "")))
+                (headers (if (eq (at rl 0) 'ok)
+                           (parse-headers-loop hdr-block hdr-start hblen (map) (map) 0 t)
+                           nil)))
+           (cond
+             ((not (eq (at rl 0) 'ok))
+              (vec 'bad-request (at rl 1) nil "" c1))
+             ((null headers)
+              (vec 'bad-request "invalid header field" nil "" c1))
+             ((not (request-host-ok-p (at rl 4) (at rl 1) (at rl 2) headers))
+              (vec 'bad-request "missing or invalid Host" nil "" c1))
+             (t
+              (let* ((method (at rl 1))
+                     (path (at rl 2))
+                     (query (at rl 3))
+                     (version (at rl 4))
+                     (has-te (has headers "transfer-encoding"))
+                     ;; RFC 9112 Section 6.1: an HTTP/1.0 request with Transfer-Encoding must close after responding.
+                     (ka (if (and has-te (equal version "HTTP/1.0"))
+                           nil
+                           (should-keep-alive-p version headers)))
+                     (te (if has-te (get headers "transfer-encoding") ""))
+                     (has-cl (has headers "content-length")))
+                (cond
+                  ((and has-te has-cl)
+                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
+                  (has-te
+                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
+                     (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
+                     (match (tls-read-chunked-loop c1 rest0 max-body rd-tmo 0 nil)
+                       ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                       ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                       ((TlsBufOk c2 body rest1)
+                        (vec 'ok ""
+                             (hrec (map ':method method ':path path ':query query ':version version
+                                        ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
+                             rest1 c2)))))
+                  (has-cl
+                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
+                     (cond
+                       ((fx< cl 0) (vec 'bad-request "invalid content-length" nil "" c1))
+                       ((fx> cl max-body) (vec 'body-too-large "body too large" nil "" c1))
+                       (t
+                        (match (tls-read-exact-body c1 rest0 cl rd-tmo)
+                          ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
+                          ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                          ((TlsBufOk c2 body rest1)
+                           (vec 'ok ""
+                                (hrec (map ':method method ':path path ':query query ':version version
+                                           ':headers headers ':body body ':fd -1 ':tls-conn c2
+                                           ':keep-alive ka ':write-timeout-ms wr-tmo))
+                                rest1 c2)))))))
+                  (t
+                   (vec 'ok ""
+                        (hrec (map ':method method ':path path ':query query ':version version
+                                   ':headers headers ':body "" ':fd -1 ':tls-conn c1
+                                   ':keep-alive ka ':write-timeout-ms wr-tmo))
+                        rest0 c1))))))))))))
