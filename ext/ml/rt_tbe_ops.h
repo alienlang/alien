@@ -2853,6 +2853,16 @@ typedef struct {
     _Atomic bool sigbus_hit;
 } RtTbeQuantFwdCtx;
 
+/* Routes a row to the double-precision dequantize when its largest |q * scale| is not a finite f32 or its
+ * scale is NaN. Shared by every forward path so they stay bit-identical. The magnitude is taken in double
+ * (an f32 product of an extreme finite row raises FE_OVERFLOW), covers negative scales (q * scale -> -Inf
+ * while q * scale + bias is finite), and is tested with the quiet islessequal (an ordered `<=` raises
+ * FE_INVALID on a quiet-NaN scale). Either kills a daemon that traps FE_INVALID | FE_OVERFLOW. */
+static inline bool rt_tbe_quant_row_wide(int bits, float scale) {
+    double max_prod = fabs((bits == 8 ? 255.0 : 15.0) * (double)scale);
+    return !islessequal(max_prod, (double)FLT_MAX);
+}
+
 static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                                             const int64_t *idx64, const int32_t *idx32,
                                             int64_t row_base, int64_t s0, int64_t s1,
@@ -2892,11 +2902,7 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
             float scale = c->q_params[2 * row];
             float bias = c->q_params[2 * row + 1];
             float w = c->psw ? c->psw[k] : 1.0f;
-            /* In double: the f32 product itself overflows on an extreme finite row ([-3e38, 3e38]
-             * gives scale ~2.35e36), which raises FE_OVERFLOW before the guard can route the row to
-             * the double path and kills an FP-trapping daemon. */
-            double max_prod = (c->bits == 8 ? 255.0 : 15.0) * (double)scale;
-            if (!(max_prod <= (double)FLT_MAX)) {
+            if (rt_tbe_quant_row_wide(c->bits, scale)) {
                 /* Cold overflow path: flush acc to dst, finish this row in double, reload acc. */
                 for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]);
                 if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]);
@@ -3005,12 +3011,9 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
         float w = c->psw ? c->psw[k] : 1.0f;
         int64_t d = 0;
 
-        /* Avoid float32 overflow in q * scale before adding negative bias on extreme
-         * finite rows (e.g. [-3e38, 3e38]) while keeping AVX-512 and scalar bit-identical. */
-        /* In double, as in the register-tiled path above: the f32 product overflows before the
-         * guard runs on an extreme finite row. */
-        double max_prod = (c->bits == 8 ? 255.0 : 15.0) * (double)scale;
-        if (!(max_prod <= (double)FLT_MAX)) {
+        /* Avoid f32 overflow in q * scale on extreme finite rows of either sign (e.g. [-3e38, 3e38])
+         * while keeping AVX-512 and scalar bit-identical. */
+        if (rt_tbe_quant_row_wide(c->bits, scale)) {
             double sd = (double)scale, bd = (double)bias;
             if (c->bits == 8) {
                 for (; d < D; ++d) {
@@ -3169,7 +3172,7 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
                         const uint8_t *qrow = q_data + (row << 5);
                         float scale = q_params[row << 1];
                         float bias = q_params[(row << 1) + 1];
-                        if (__builtin_expect(!isfinite(255.0f * scale), 0)) {
+                        if (__builtin_expect(rt_tbe_quant_row_wide(8, scale), 0)) {
                             _mm512_storeu_ps(dst, acc0);
                             _mm512_storeu_ps(dst + 16, acc1);
                             double sd = (double)scale, bd = (double)bias;
@@ -3217,7 +3220,7 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
                         const uint8_t *qrow = q_data + (row << 4);
                         float scale = q_params[row << 1];
                         float bias = q_params[(row << 1) + 1];
-                        if (__builtin_expect(!isfinite(15.0f * scale), 0)) {
+                        if (__builtin_expect(rt_tbe_quant_row_wide(4, scale), 0)) {
                             _mm512_storeu_ps(dst, acc0);
                             _mm512_storeu_ps(dst + 16, acc1);
                             double sd = (double)scale, bd = (double)bias;
