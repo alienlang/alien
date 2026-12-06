@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 98 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9]).
+-export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/10, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9]).
 
 %% Save callee-saved root GPRs into counted GC slots, pairing adjacent slots into `stp-off` when in simm7 range.
 xa_be_a64_save_regs_onto_gc(Regs, Idx, St) ->
@@ -3947,6 +3947,51 @@ xa_be_a64_split_recv_dsts_ex(Dsts, LocMap, Vmap, Fr, UseCntM, Fidx, GprRa, GprXl
 %% Partition call return destinations into GPR return lanes and `d0..d7` FP/SIMD parcopy pairs.
 xa_be_a64_split_recv_dsts(Dsts, LocMap, Vmap, Fr, Fidx, GprRa, GprXl, GprLive, FpPairs) ->
     xa_be_a64_split_recv_dsts_ex(Dsts, LocMap, Vmap, Fr, nil, Fidx, GprRa, GprXl, GprLive, FpPairs).
+
+%% `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the select xa-air-opt-l-fminmax-fn fuses) as
+%% `fcmp a, b` + `fcsel d, a, b, mi|gt`: an unordered compare sets NZCV to 0011, so `mi` (N) is the ordered less-than
+%% and `gt` (Z=0 and N=V) the ordered greater-than, each picking `b` on NaN and on equal (signed-zero) operands
+%% exactly as x86-64 minsd/maxsd. Operands outside an FPR use the d30/d31 scratch pair.
+xa_be_a64_emit_fminmax(Opstr, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, St) ->
+    Dx = xa_be_a64_op_fpr_id(DstXloc),
+    Ax = xa_be_a64_op_fpr_reg(OpA, LocMap, Vmap, Fr),
+    Bx = xa_be_a64_op_fpr_reg(OpB, LocMap, Vmap, Fr),
+    RD = case (Dx >= 0) of
+        true -> Dx;
+        false -> 30
+    end,
+    Ra = case (Ax >= 0) of
+        true -> Ax;
+        false -> 30
+    end,
+    Rb = case (Bx >= 0) of
+        true -> Bx;
+        false -> 31
+    end,
+    S0 = case (Ax >= 0) of
+        true -> St;
+        false -> xa_be_a64_load_op_fpr_typed(OpA, "f64", Ra, LocMap, Vmap, Fr, DataMap, St)
+    end,
+    S1 = case (Bx >= 0) of
+        true -> S0;
+        false -> xa_be_a64_load_op_fpr_typed(OpB, "f64", Rb, LocMap, Vmap, Fr, DataMap, S0)
+    end,
+    _Th1 = S1,
+    _Th2 = xa_be_a64_emit(['fcmp-d', Ra, Rb], _Th1),
+    _Th3 = xa_be_a64_emit(
+        [
+            'fcsel-d',
+            RD,
+            Ra,
+            Rb,
+            case (Opstr =:= "l.fmin") of
+                true -> "mi";
+                false -> "gt"
+            end
+        ],
+        _Th2
+    ),
+    xa_be_a64_store_fpr(DstXloc, RD, Fr, _Th3).
 
 %% Alien semantics helpers
 

@@ -771,6 +771,12 @@
                       ("l.fmul" (f64* a b))
                       (else (f64/ a b)))))
              (values t (xaire-mk-f64 (if is-f32 (xaire-round-f32 r) r)))))))
+      ;; x86-64 minsd/maxsd semantics: the first operand when it compares ordered less (greater), else the second.
+      (("l.fmin" "l.fmax")
+       (xaire-req-min-arity 2 op args
+         (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op))
+                     (b (xaire-req-f64 (nth 1 args) op)))
+           (values t (xaire-mk-f64 (if (xaire-fcmp (if (equal op "l.fmin") "olt" "ogt") a b) a b))))))
       ("l.fsqrt"
        (xaire-req-min-arity 1 "l.fsqrt" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))

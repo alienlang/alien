@@ -13,7 +13,7 @@
           bytes->uint uint->bytes-be int-bit-len mod-pow mod-inv
           rsa-max-public-exponent rsa-max-modulus-bits rsa-public-exponent-ok? rsa-verify-work-units
           rsa-verify-pkcs1v15 rsa-verify-pss rsa-verify-pss-min
-          p256-public-key p256-sign-digest p256-sign p256-verify-digest p256-verify
+          p256-public-key p256-scalar-ok? p256-sign-digest p256-sign p256-verify-digest p256-verify
           ecdsa-verify-curve ecdsa-verify-digest
           ecdsa-sig-encode-der ecdsa-sig-decode-der
           ed25519-verify-msg)
@@ -1140,6 +1140,10 @@
       (if (or (scn-zero? r-l) (scn-zero? s-l))
         nil
         (cons (limbs-to-be32 r-l) (limbs-to-be32 s-l)))))
+
+  ;; Check that priv32 is exactly 32 bytes encoding 1 <= d < N, branch-free on fixed limbs (only the accept bit).
+  (def p256-scalar-ok? ((priv32 str)) -> bool
+    (and (fx= (len priv32) 32) (scn-in-range? (limbs-from-be32 priv32 0))))
 
   ;; Derive the 65-byte uncompressed SEC1 P-256 public key from a 32-byte private scalar (constant-time ladder).
   (def p256-public-key ((priv32 str)) -> (r/Result str str)

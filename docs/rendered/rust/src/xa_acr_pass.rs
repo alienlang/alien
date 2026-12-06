@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 15 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1325,11 +1325,16 @@ fn xa_acr_p_proc_blks(blocks: Val, i: Val, nb: Val, fn_name: Val, user_fns: Val,
 }
 
 /// Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-/// Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-/// safepoint, so no in-place proof may cross it.
+/// Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+/// writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+/// ownership proof made before it.
 // local
 fn xa_acr_p_proc_fn(fn0: Val, user_fns: Val, preempt_p: Val, poll_inst: Val) -> Val {
-    let fn_ = (if al_truthy(&(preempt_p)) { xa_air_pwf_uncarry_fn(fn0) } else { fn0 });
+    let fn_ = if al_truthy(&(preempt_p)) {
+        xa_air_pwf_uncarry_fn(xa_air_opt_loop_unforce_fn(fn0))
+    } else {
+        fn0
+    };
     let fname = xa_air_fn_name(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
@@ -1947,10 +1952,8 @@ fn xa_acr_cfg_step_jtbl(op: Val, ins: Val, jst: Val) -> Val {
         } else {
             None
         }
-    } else if (op == 2) {
-        let dst = nth(1, ins);
-        let base = nth(2, ins);
-        if (pairp(jst) && al_eq(head(jst), sym("loaded")) && (base == 5) && (!(nth(1, jst) == dst))) {
+    } else if ((op == 1) || ((op == 2) && (nth(2, ins) == 5))) {
+        if (pairp(jst) && al_eq(head(jst), sym("loaded")) && (!(nth(1, jst) == nth(1, ins)))) {
             jst
         } else {
             None
@@ -3909,6 +3912,23 @@ fn xa_acr_st_cfg_cases() -> Val {
     xa_acr_st_assert(al_eq(head(jt_ok), true), "exact jump-table wiring rejected a valid dispatch")
 }
 
+/// In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge.
+// local
+// !caps: !try
+fn xa_acr_st_jtbl_move_cases() -> Val {
+    let prefix = vec![vec![0, "xfn_jt_move"], vec![9, "rt_acr_poll"], vec![15, 11, "xjtbl_8"], vec![44, 11, 11, 0]];
+    let suffix = vec![vec![60, 11], vec![0, "xjta_b_3"], vec![21]];
+    let tables = xa_sb_put("xjtbl_8", vec!["xjta_b_3"], HashMap::new());
+    let valid = xa_append_fast(prefix, cons(vec![1, 0, 3], cons(vec![1, 1, 11], cons(vec![2, 10, 5, -16], suffix))));
+    let clobber = xa_append_fast(prefix, cons(vec![1, 0, 3], cons(vec![1, 11, 3], suffix)));
+    let clobber_mem = xa_append_fast(prefix, cons(vec![2, 11, 5, -16], suffix));
+    let non_frame = xa_append_fast(prefix, cons(vec![2, 0, 11, 0], suffix));
+    xa_acr_st_assert(head(xa_acr_verify_post_ra_cfg_opts("jt_move", valid, tables)), "unrelated moves invalidated a loaded jump table");
+    xa_acr_st_expect_cfg_err_jt("jtbl-loaded-target-clobbered", "jt_move", clobber, tables);
+    xa_acr_st_expect_cfg_err_jt("jtbl-restore-clobbers-target", "jt_move", clobber_mem, tables);
+    xa_acr_st_expect_cfg_err_jt("jtbl-non-frame-load", "jt_move", non_frame, tables)
+}
+
 /// Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 // local
 // !caps: !try
@@ -4062,6 +4082,7 @@ pub fn xa_acr_selftest_pass() -> Val {
     let cv = head(r);
     let stats = tail(r);
     xa_acr_st_cfg_cases();
+    xa_acr_st_jtbl_move_cases();
     xa_acr_st_inline_poll_cases();
     xa_acr_st_front_fast_path();
     concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())

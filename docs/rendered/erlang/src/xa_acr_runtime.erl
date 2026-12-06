@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_data_ir/0, xa_acr_rt_data_labels/0, xa_acr_rt_reloc_targets/0, xa_acr_x64_poll_ir/0, xa_acr_rt_asm_ir/0, xa_acr_rt_asm_ir_r15/0, xa_acr_rt_asm_roots/0, xa_acr_rt_stock_asm_refs/0, xa_acr_rt_forms/0, xa_acr_rt_expected_sigs/0, xa_acr_rt_manifest/0, xa_acr_rt_bclo_fn_lbls/1, xa_acr_selftest_runtime/0]).
 
@@ -333,6 +333,12 @@ xa_acr_rt_data_shared_ir(Acc) ->
         quad_data(0),
         label("acr_old_pool_misses"),
         quad_data(0),
+        label("acr_wake_stats"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -461,6 +467,7 @@ xa_acr_rt_data_labels() ->
         "acr_old_pool_bytes",
         "acr_old_pool_hits",
         "acr_old_pool_misses",
+        "acr_wake_stats",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -650,6 +657,13 @@ xa_acr_rt_data_forms() ->
         [data, "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
         [data, "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         [data, "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
+        [data, "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="],
+        [
+            data,
+            "acr_d_wake_stat_names",
+            "raw",
+            "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
+        ],
         [data, "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         [data, "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
         [data, "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"],
@@ -2975,6 +2989,7 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_copy_capture", ["val", "i64"], ["val", "i64", "i64", "i64"]],
         ["rt_acr_old_bucket", ["i64"], ["i64"]],
         ["rt_acr_old_pool_reserve", ["i64", "i64"], ["i64"]],
+        ["rt_acr_old_pool_cap", nil, ["i64"]],
         ["rt_acr_old_alloc", ["i64"], ["i64"]],
         ["rt_acr_old_free", ["i64", "i64", "i64"], nil],
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], nil],
@@ -2989,11 +3004,25 @@ xa_acr_rt_expected_sigs_w9b() ->
         ["rt_acr_sys_time_ns", nil, ["val"]]
     ].
 
+%% Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+% local
+xa_acr_rt_expected_sigs_wake() ->
+    [
+        ["rt_acr_rebase_range", ["i64", "i64", "i64", "i64", "i64"], nil],
+        ["rt_acr_count_range", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_rebase_pairs", ["i64", "i64", "i64", "i64", "i64"], nil],
+        ["rt_acr_park_heap_direct", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_wake_stats_probe", nil, ["i64"]],
+        ["rt_acr_wake_stat", ["i64"], nil],
+        ["rt_acr_wake_stat_fb", nil, nil],
+        ["rt_acr_wake_stat_ok", ["i64", "i64", "i64", "i64", "i64"], nil]
+    ].
+
 %% Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 xa_acr_rt_expected_sigs() ->
     xa_append_fast(
         xa_append_fast(
-            xa_acr_rt_expected_sigs_w9b(),
+            xa_append_fast(xa_acr_rt_expected_sigs_w9b(), xa_acr_rt_expected_sigs_wake()),
             [
                 ["rt_acr_parse_env_u64", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
                 ["rt_acr_parse_sim_seed", nil, ["i64"]],

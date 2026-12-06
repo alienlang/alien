@@ -3977,7 +3977,7 @@ xa_be_a64_chk_one_inst(Ins, Idx, Errs) ->
                     true -> Errs;
                     false -> al_cons(("invalid tst-bm operand at #" ++ al_str(Idx)), Errs)
                 end;
-                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
+                AlCase_12 when AlCase_12 =:= csel; AlCase_12 =:= csinc; AlCase_12 =:= csinv; AlCase_12 =:= csneg; AlCase_12 =:= 'fcsel-d' -> case (al_truthy(xa_be_a64_chk_reg31_p(al_nth(1, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(2, Ins))) andalso
                     al_truthy(xa_be_a64_chk_reg31_p(al_nth(3, Ins))) andalso
                     al_truthy(xa_be_a64_chk_cc_p(al_nth(4, Ins)))) of

@@ -4233,21 +4233,28 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
             [val],
             [attrs, noguard],
             [
-                'let*',
+                impl,
                 [
-                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
-                    [bf, i64, [load, i64, fp, 0]]
+                    'x86-64',
+                    [
+                        'let*',
+                        [
+                            [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                            [bf, i64, [load, i64, fp, 0]]
+                        ],
+                        [
+                            'if',
+                            ['==', bf, 0],
+                            [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                        ],
+                        [
+                            'if',
+                            ['==', bf, 1],
+                            [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', out, ['if', ['==', zz, 0], -1, -2]]
+                        ]
+                    ]
                 ],
-                [
-                    'if',
-                    ['==', bf, 0],
-                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
-                ],
-                [
-                    'if',
-                    ['==', bf, 1],
-                    [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', out, ['if', ['==', zz, 0], -1, -2]]
-                ]
+                [portable, [progn]]
             ],
             ['if', ['>=', pos, 'end'], [ret, ['fix-word', -8]]],
             [
@@ -4403,17 +4410,24 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
                     [tailcall, "rt_ffi_read_leb128_slow", sv, pv, ev, ov, ofv, 0]
                 ],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    impl,
                     [
-                        tailcall,
-                        "rt_ffi_leb128_dec_bmi2",
-                        [shr, ws, 3],
-                        [shr, wp, 3],
-                        [shr, we, 3],
-                        ['+', [shr, wo, 3], [sar, wf, 3]],
-                        -1
-                    ]
+                        'x86-64',
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                            [
+                                tailcall,
+                                "rt_ffi_leb128_dec_bmi2",
+                                [shr, ws, 3],
+                                [shr, wp, 3],
+                                [shr, we, 3],
+                                ['+', [shr, wo, 3], [sar, wf, 3]],
+                                -1
+                            ]
+                        ]
+                    ],
+                    [portable, [progn]]
                 ],
                 [
                     tailcall,
@@ -4457,17 +4471,24 @@ xa_air_rt_pal_ffi_leb128_read_routines() ->
                     [tailcall, "rt_ffi_read_leb128_slow", sv, pv, ev, ov, ofv, 1]
                 ],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    impl,
                     [
-                        tailcall,
-                        "rt_ffi_leb128_dec_bmi2",
-                        [shr, ws, 3],
-                        [shr, wp, 3],
-                        [shr, we, 3],
-                        ['+', [shr, wo, 3], [sar, wf, 3]],
-                        -2
-                    ]
+                        'x86-64',
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                            [
+                                tailcall,
+                                "rt_ffi_leb128_dec_bmi2",
+                                [shr, ws, 3],
+                                [shr, wp, 3],
+                                [shr, we, 3],
+                                ['+', [shr, wo, 3], [sar, wf, 3]],
+                                -2
+                            ]
+                        ]
+                    ],
+                    [portable, [progn]]
                 ],
                 [
                     tailcall,
@@ -4494,17 +4515,24 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
             [val],
             [attrs, noguard],
             [
-                'let*',
+                impl,
                 [
-                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
-                    [bf, i64, [load, i64, fp, 0]]
+                    'x86-64',
+                    [
+                        'let*',
+                        [
+                            [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                            [bf, i64, [load, i64, fp, 0]]
+                        ],
+                        [
+                            'if',
+                            ['==', bf, 0],
+                            [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                        ],
+                        ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", u, -1, out, pos, cap]]
+                    ]
                 ],
-                [
-                    'if',
-                    ['==', bf, 0],
-                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
-                ],
-                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", u, -1, out, pos, cap]]
+                [portable, [progn]]
             ],
             ['if', ['>=', pos, cap], [ret, ['fix-word', -8]]],
             [
@@ -4623,9 +4651,16 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                     [tailcall, "rt_ffi_write_leb128_slow", ov, pv, cv, vv, 0]
                 ],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
-                    [tailcall, "rt_ffi_leb128_enc_bmi2", [shr, wv, 3], -1, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                    impl,
+                    [
+                        'x86-64',
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                            [tailcall, "rt_ffi_leb128_enc_bmi2", [shr, wv, 3], -1, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                        ]
+                    ],
+                    [portable, [progn]]
                 ],
                 [tailcall, "rt_ffi_write_leb128_core", [shr, wo, 3], [shr, wp, 3], [shr, wc, 3], [shr, wv, 3]]
             ]
@@ -4661,9 +4696,16 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                     'let',
                     [[v, i64, [sar, wv, 3]]],
                     [
-                        'if',
-                        ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
-                        [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                        impl,
+                        [
+                            'x86-64',
+                            [
+                                'if',
+                                ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                                [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                            ]
+                        ],
+                        [portable, [progn]]
                     ],
                     [
                         tailcall,
@@ -4754,9 +4796,16 @@ xa_air_rt_pal_ffi_leb128_write_routines() ->
                     'let',
                     [[v, i64, [load, i64, ['i64->ptr', ['+', [shr, ws, 3], [sar, wsf, 3]]], 0]]],
                     [
-                        'if',
-                        ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
-                        [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                        impl,
+                        [
+                            'x86-64',
+                            [
+                                'if',
+                                ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                                [tailcall, "rt_ffi_leb128_enc_bmi2", v, -2, [shr, wo, 3], [shr, wp, 3], [shr, wc, 3]]
+                            ]
+                        ],
+                        [portable, [progn]]
                     ],
                     [
                         tailcall,
@@ -4784,17 +4833,24 @@ xa_air_rt_pal_ffi_leb128_read_array_routines() ->
             [val],
             [attrs, noguard],
             [
-                'let*',
+                impl,
                 [
-                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
-                    [bf, i64, [load, i64, fp, 0]]
+                    'x86-64',
+                    [
+                        'let*',
+                        [
+                            [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                            [bf, i64, [load, i64, fp, 0]]
+                        ],
+                        [
+                            'if',
+                            ['==', bf, 0],
+                            [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                        ],
+                        ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', dst, cnt]]
+                    ]
                 ],
-                [
-                    'if',
-                    ['==', bf, 0],
-                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
-                ],
-                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_dec_bmi2", s, pos, 'end', dst, cnt]]
+                [portable, [progn]]
             ],
             [
                 'let',
@@ -4983,17 +5039,24 @@ xa_air_rt_pal_ffi_leb128_read_array_routines() ->
                     [tailcall, "rt_ffi_read_zigzag_arr_slow", sv, pv, ev, dv, cv]
                 ],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    impl,
                     [
-                        tailcall,
-                        "rt_ffi_leb128_dec_bmi2",
-                        [shr, ws, 3],
-                        [shr, wp, 3],
-                        [shr, we, 3],
-                        [shr, wd, 3],
-                        [shr, wc, 3]
-                    ]
+                        'x86-64',
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                            [
+                                tailcall,
+                                "rt_ffi_leb128_dec_bmi2",
+                                [shr, ws, 3],
+                                [shr, wp, 3],
+                                [shr, we, 3],
+                                [shr, wd, 3],
+                                [shr, wc, 3]
+                            ]
+                        ]
+                    ],
+                    [portable, [progn]]
                 ],
                 [
                     tailcall,
@@ -5020,17 +5083,24 @@ xa_air_rt_pal_ffi_leb128_write_array_routines() ->
             [val],
             [attrs, noguard],
             [
-                'let*',
+                impl,
                 [
-                    [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
-                    [bf, i64, [load, i64, fp, 0]]
+                    'x86-64',
+                    [
+                        'let*',
+                        [
+                            [fp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]]],
+                            [bf, i64, [load, i64, fp, 0]]
+                        ],
+                        [
+                            'if',
+                            ['==', bf, 0],
+                            [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
+                        ],
+                        ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", src, cnt, out, pos, cap]]
+                    ]
                 ],
-                [
-                    'if',
-                    ['==', bf, 0],
-                    [progn, ['set!', bf, [call, "rt_ffi_bmi2_probe", 0]], [store, i64, fp, 0, bf]]
-                ],
-                ['if', ['==', bf, 1], [tailcall, "rt_ffi_leb128_enc_bmi2", src, cnt, out, pos, cap]]
+                [portable, [progn]]
             ],
             [
                 'let',
@@ -5153,17 +5223,24 @@ xa_air_rt_pal_ffi_leb128_write_array_routines() ->
                     [tailcall, "rt_ffi_write_zigzag_arr_slow", sv, cv, ov, pv, capv]
                 ],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                    impl,
                     [
-                        tailcall,
-                        "rt_ffi_leb128_enc_bmi2",
-                        [shr, ws, 3],
-                        [shr, wc, 3],
-                        [shr, wo, 3],
-                        [shr, wp, 3],
-                        [shr, wcap, 3]
-                    ]
+                        'x86-64',
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', [data, "rt_d_ffi_bmi2_flags"]]], 0], 1],
+                            [
+                                tailcall,
+                                "rt_ffi_leb128_enc_bmi2",
+                                [shr, ws, 3],
+                                [shr, wc, 3],
+                                [shr, wo, 3],
+                                [shr, wp, 3],
+                                [shr, wcap, 3]
+                            ]
+                        ]
+                    ],
+                    [portable, [progn]]
                 ],
                 [
                     tailcall,

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1294,6 +1294,28 @@ function xaBeWasmFbin(ins, o64, o32, fx, mc, acc) {
   return cons(xaBeWasmSet(xaAirVDstName(d), vt, fx, cons((al_truthy(f32p) ? o32 : o64), head(r))), tail(r));
 }
 
+/**
+ * Lower l.fmin / l.fmax (exact `(a < b) ? a : b` / `(a > b) ? a : b`) as `select a b (f64.lt|f64.gt a b)`: the
+ * ordered compare is false on NaN, so NaN and equal (signed-zero) operands pick `b` as on x86-64 and AArch64 (never
+ * the NaN-propagating, zero-ordering `f64.min` / `f64.max`).
+ */
+function xaBeWasmFminmax(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const d = head(xaAirInstDsts(ins));
+  const tf = (fx.get("tf") ?? null);
+  const tf2 = (fx.get("tf2") ?? null);
+  const r0 = xaBeWasmOp(nth(0n, args), 124n, null, fx, mc, acc);
+  const a0 = xaObjWasmLocalSet(tf, head(r0));
+  const r1 = xaBeWasmOp(nth(1n, args), 124n, null, fx, tail(r0), a0);
+  const a1 = xaObjWasmLocalSet(tf2, head(r1));
+  const ab = xaObjWasmLocalGet(tf2, xaObjWasmLocalGet(tf, a1));
+  const cmp = cons(
+    (al_equal(al_str(xaAirInstOp(ins)), "l.fmin") ? 99n : 100n),
+    xaObjWasmLocalGet(tf2, xaObjWasmLocalGet(tf, ab))
+  );
+  return cons(xaBeWasmSet(xaAirVDstName(d), 124n, fx, xaObjWasmSelect(cmp)), tail(r1));
+}
+
 /** Lower l.fcmp (pred a b) producing b1, covering ordered and unordered IEEE predicates. */
 function xaBeWasmFcmp(ins, fx, mc, acc) {
   const args = xaAirInstArgs(ins);
@@ -2171,6 +2193,7 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
     "l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
     "l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
     "l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
+    "l.fmin"("l.fmax")(xaBeWasmFminmax(ins, fx, mc, acc)),
     ("l.zext"(
       "l.sext",
       "l.trunc",

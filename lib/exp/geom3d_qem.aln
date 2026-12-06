@@ -1,0 +1,275 @@
+;;; Garland-Heckbert quadrics and topology-preserving batched edge collapses.
+(module exp.geom3d_qem
+  (import result :as r)
+  (import exp.geom3d_core :as g)
+  (import exp.mesh_core :as mc)
+  (export geom3d-qem-decimate)
+  (type P g/Point3)
+
+  ;; Upper triangle of the symmetric, homogeneous plane-error matrix.
+  (struct Quad (xx f64) (xy f64) (xz f64) (xw f64) (yy f64) (yz f64) (yw f64) (zz f64) (zw f64) (ww f64))
+  ;; A legal contraction, with the merged quadric retained across topology rebuilds.
+  (struct Move (edge i64) (p P) (q Quad) (cost f64))
+  ;; Immutable leftist min-heap; the short right spine keeps merge logarithmic.
+  (data Heap HeapEmpty (HeapNode (rank i64) (item Move) (left Heap) (right Heap)))
+  ;; Mesh and original surface quadrics after one independent batch.
+  (struct Stage (m mc/Mesh) (q f64-vec))
+
+  ;; Inline packed reads so an affine accumulator is borrowed, never shared.
+  (defmacro quad-at (q v)
+    `(let ((quad-offset (fx* ,v 10)))
+       (make-quad (f64-vec-ref ,q quad-offset) (f64-vec-ref ,q (fx+ quad-offset 1))
+         (f64-vec-ref ,q (fx+ quad-offset 2)) (f64-vec-ref ,q (fx+ quad-offset 3))
+         (f64-vec-ref ,q (fx+ quad-offset 4)) (f64-vec-ref ,q (fx+ quad-offset 5))
+         (f64-vec-ref ,q (fx+ quad-offset 6)) (f64-vec-ref ,q (fx+ quad-offset 7))
+         (f64-vec-ref ,q (fx+ quad-offset 8)) (f64-vec-ref ,q (fx+ quad-offset 9)))))
+  ;; Store a newly accumulated quadric in its compact vertex slot.
+  (def- put-quad ((q !f64-vec) (v i64) (a Quad)) -> !f64-vec
+    (let* ((j (fx* v 10))
+           ((q0 !f64-vec) (f64-vec-set q j (quad-xx a)))
+           ((q1 !f64-vec) (f64-vec-set q0 (fx+ j 1) (quad-xy a)))
+           ((q2 !f64-vec) (f64-vec-set q1 (fx+ j 2) (quad-xz a)))
+           ((q3 !f64-vec) (f64-vec-set q2 (fx+ j 3) (quad-xw a)))
+           ((q4 !f64-vec) (f64-vec-set q3 (fx+ j 4) (quad-yy a)))
+           ((q5 !f64-vec) (f64-vec-set q4 (fx+ j 5) (quad-yz a)))
+           ((q6 !f64-vec) (f64-vec-set q5 (fx+ j 6) (quad-yw a)))
+           ((q7 !f64-vec) (f64-vec-set q6 (fx+ j 7) (quad-zz a)))
+           ((q8 !f64-vec) (f64-vec-set q7 (fx+ j 8) (quad-zw a))))
+      (f64-vec-set q8 (fx+ j 9) (quad-ww a))))
+  ;; A contraction accumulates both endpoints' original incident planes.
+  (def- quad+ ((a Quad) (b Quad)) -> Quad
+    (make-quad (f64+ (quad-xx a) (quad-xx b)) (f64+ (quad-xy a) (quad-xy b)) (f64+ (quad-xz a) (quad-xz b))
+      (f64+ (quad-xw a) (quad-xw b)) (f64+ (quad-yy a) (quad-yy b)) (f64+ (quad-yz a) (quad-yz b))
+      (f64+ (quad-yw a) (quad-yw b)) (f64+ (quad-zz a) (quad-zz b)) (f64+ (quad-zw a) (quad-zw b)) (f64+ (quad-ww a) (quad-ww b))))
+  ;; Read the Cartesian point represented by a triangle corner lane.
+  (def- corner ((p f64-vec) (f i32-vec) (h i64)) -> P (g/point-at p (i32-vec-ref f h)))
+  ;; Choose a local translation only when the global coordinates dwarf the mesh diameter.
+  (def- quad-origin ((m mc/Mesh)) -> (? P)
+    (let* ((b (mc/mesh-bounds m)) (x (f64- (f64-vec-ref b 3) (f64-vec-ref b 0)))
+           (y (f64- (f64-vec-ref b 4) (f64-vec-ref b 1))) (z (f64- (f64-vec-ref b 5) (f64-vec-ref b 2)))
+           (center (g/make-point3 (f64+ (f64-vec-ref b 0) (f64* 0.5 x))
+                                  (f64+ (f64-vec-ref b 1) (f64* 0.5 y)) (f64+ (f64-vec-ref b 2) (f64* 0.5 z)))))
+      (if (f64> (g/norm center) (f64* 4.0 (g/maxf x (g/maxf y z)))) center nil)))
+  ;; Preserve the original arithmetic when the working and world coordinate frames agree.
+  (def- local-point ((v P) (o (? P))) -> P (if (null o) v (g/point- v o)))
+  ;; Round the candidate back to a world-space point before validating its incident faces.
+  (def- world-point ((v P) (o (? P))) -> P (if (null o) v (g/point+ v o)))
+  ;; Outer product of a normalized homogeneous plane; each squared residual is a distance squared.
+  (def- plane-quad ((a P) (b P) (c P) (o (? P))) -> Quad
+    (let* ((n (g/cross (g/point- b a) (g/point- c a))) (len-n (g/norm n))
+           (x (f64/ (g/point3-x n) len-n)) (y (f64/ (g/point3-y n) len-n)) (z (f64/ (g/point3-z n) len-n))
+           (w (f64- 0.0 (g/dot (g/make-point3 x y z) (local-point a o)))))
+      (make-quad (f64* x x) (f64* x y) (f64* x z) (f64* x w) (f64* y y)
+                 (f64* y z) (f64* y w) (f64* z z) (f64* z w) (f64* w w))))
+  ;; Sum the incident face-plane errors at each vertex of the original mesh.
+  (def- initial-quads ((p f64-vec) (f i32-vec) (h i64) (out !f64-vec) (o (? P))) -> !f64-vec
+    (if (fx= h (len f)) out
+      (let* ((j (fx+ h 1)) (k (fx+ h 2)) (a (i32-vec-ref f h)) (b (i32-vec-ref f j)) (c (i32-vec-ref f k))
+             (q (plane-quad (corner p f h) (corner p f j) (corner p f k) o))
+             (qa (quad+ q (quad-at out a))) (qb (quad+ q (quad-at out b))) (qc (quad+ q (quad-at out c))))
+        (initial-quads p f (fx+ h 3) (put-quad (put-quad (put-quad out a qa) b qb) c qc) o))))
+
+  ;; Evaluate the homogeneous quadratic; clamp negative cancellation noise at the optimum.
+  (def- objective ((q Quad) (p P)) -> f64
+    (let* ((x (g/point3-x p)) (y (g/point3-y p)) (z (g/point3-z p))
+           (u (f64* x (f64+ (f64* (quad-xx q) x) (f64* 2.0 (f64+ (quad-xw q) (f64+ (f64* (quad-xy q) y) (f64* (quad-xz q) z)))))))
+           (v (f64* y (f64+ (f64* (quad-yy q) y) (f64* 2.0 (f64+ (quad-yw q) (f64* (quad-yz q) z))))))
+           (w (f64* z (f64+ (f64* (quad-zz q) z) (f64* 2.0 (quad-zw q))))))
+      (g/maxf 0.0 (f64+ (f64+ u v) (f64+ w (quad-ww q))))))
+  ;; Determinant of a two-by-two block in the symmetric normal equations.
+  (def- minor ((a f64) (b f64) (c f64) (d f64)) -> f64 (f64- (f64* a b) (f64* c d)))
+  ;; Solve the 3x3 stationarity equations when the normal matrix is sufficiently conditioned.
+  (def- optimum ((q Quad)) -> (? P)
+    (let* ((a (quad-xx q)) (b (quad-xy q)) (c (quad-xz q)) (d (quad-yy q)) (e (quad-yz q)) (f (quad-zz q))
+           (aa (minor d f e e)) (ab (minor c e b f)) (ac (minor b e c d))
+           (bb (minor a f c c)) (bc (minor b c a e)) (cc (minor a d b b))
+           (det (g/dot (g/make-point3 a b c) (g/make-point3 aa ab ac))) (tr (f64+ (f64+ a d) f)))
+      (if (not (f64> det (f64* 1.0e-13 (f64* (f64* tr tr) tr)))) nil
+        (let* ((rhs (g/make-point3 (quad-xw q) (quad-yw q) (quad-zw q))) (inv (f64/ -1.0 det)))
+          (g/point* (g/make-point3 (g/dot (g/make-point3 aa ab ac) rhs) (g/dot (g/make-point3 ab bb bc) rhs)
+                                 (g/dot (g/make-point3 ac bc cc) rhs)) inv)))))
+  ;; Singular systems minimize the same quadratic along the edge, clamped to its endpoints.
+  (def- on-edge ((q Quad) (a P) (b P)) -> P
+    (let* ((mid (g/point* (g/point+ a b) 0.5))
+           (x (objective q a))
+           (y (objective q b))
+           (m (objective q mid))
+           (den (f64* 2.0 (f64- (f64+ x y) (f64* 2.0 m)))))
+      (if (not (f64> den 0.0))
+        (cond
+          ((g/fle m (g/minf x y)) mid)
+          ((f64< x y) a)
+          (t b))
+        (g/point+ a (g/point* (g/point- b a) (g/minf 1.0 (g/maxf 0.0 (f64/ (f64- (f64* 4.0 m) (f64+ (f64* 3.0 x) y)) (f64* -2.0 den)))))))))
+
+  ;; Advance around a checked vertex ring through an oppositely directed twin.
+  (def- around ((tw i32-vec) (h i64)) -> i64 (g/next-edge (i32-vec-ref tw h)))
+  ;; Test for an adjacent neighbor using the already closed ring.
+  (def- neighbor? ((f i32-vec) (tw i32-vec) (v i64) (h i64) (left i64)) -> bool
+    (and (fx> left 0)
+         (or (fx= v (i32-vec-ref f (i32-vec-ref tw h))) (neighbor? f tw v (around tw h) (fx- left 1)))))
+  ;; Count common vertex neighbors; more than two means merging nonincident faces.
+  (def- common ((f i32-vec) (tw i32-vec) (h i64) (left i64) (other i64) (nother i64) (n i64)) -> i64
+    (if (or (fx= left 0) (fx> n 2)) n
+      (let ((v (i32-vec-ref f (i32-vec-ref tw h))))
+        (common f tw (around tw h) (fx- left 1) other nother (if (neighbor? f tw v other nother) (fx+ n 1) n)))))
+  ;; A shared edge in both endpoint links also violates the link condition (e.g. a tetrahedron).
+  (def- link-edge? ((f i32-vec) (tw i32-vec) (h i64) (left i64) (x i64) (y i64)) -> bool
+    (and (fx> left 0)
+         (let ((a (i32-vec-ref f (g/next-edge h))) (b (i32-vec-ref f (g/prev-edge h))))
+           (or (and (fx= a x) (fx= b y)) (and (fx= a y) (fx= b x))
+               (link-edge? f tw (around tw h) (fx- left 1) x y)))))
+  ;; The link intersection must equal precisely the link of the edge being contracted.
+  (def- legal-link? ((f i32-vec) (top g/Topology) (h i64) (k i64)) -> bool
+    (let* ((tw (g/topology-twins top)) (degrees (g/topology-degrees top))
+           (du (i32-vec-ref degrees (i32-vec-ref f h))) (dv (i32-vec-ref degrees (i32-vec-ref f k)))
+           (x (i32-vec-ref f (g/prev-edge h))) (y (i32-vec-ref f (g/prev-edge k))))
+      (and (fx= 2 (if (fx< du dv) (common f tw h du k dv 0) (common f tw k dv h du 0)))
+           (not (and (link-edge? f tw h du x y) (link-edge? f tw k dv x y))))))
+  ;; At tiny scales divide both normals before the dot product, retaining the relative area floor.
+  (def- scaled-normal-ok? ((x f64) (y f64) (z f64) (u f64) (v f64) (w f64)) -> bool
+    (let ((a (g/maxf (g/absf x) (g/maxf (g/absf y) (g/absf z))))
+          (b (g/maxf (g/absf u) (g/maxf (g/absf v) (g/absf w)))))
+      (and (f64> a 0.0) (f64> b 0.0)
+           (let* ((nx (f64/ x a)) (ny (f64/ y a)) (nz (f64/ z a))
+                  (mx (f64/ u b)) (my (f64/ v b)) (mz (f64/ w b))
+                  (dot (f64+ (f64+ (f64* nx mx) (f64* ny my)) (f64* nz mz)))
+                  (orig (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+             (and (f64> dot 0.0) (f64> (f64* dot (f64/ b a)) (f64* 1.0e-12 orig)))))))
+  ;; Compare old and proposed normals in scalar lanes, without allocating temporary vectors.
+  (def- preserves-normal? ((old P) (new P) (a P) (b P)) -> bool
+    (let* ((ux (f64- (g/point3-x a) (g/point3-x old))) (uy (f64- (g/point3-y a) (g/point3-y old)))
+           (uz (f64- (g/point3-z a) (g/point3-z old))) (vx (f64- (g/point3-x b) (g/point3-x old)))
+           (vy (f64- (g/point3-y b) (g/point3-y old))) (vz (f64- (g/point3-z b) (g/point3-z old)))
+           (nx (minor uy vz uz vy)) (ny (minor uz vx ux vz)) (nz (minor ux vy uy vx))
+           (px (f64- (g/point3-x a) (g/point3-x new))) (py (f64- (g/point3-y a) (g/point3-y new)))
+           (pz (f64- (g/point3-z a) (g/point3-z new))) (qx (f64- (g/point3-x b) (g/point3-x new)))
+           (qy (f64- (g/point3-y b) (g/point3-y new))) (qz (f64- (g/point3-z b) (g/point3-z new)))
+           (mx (minor py qz pz qy)) (my (minor pz qx px qz)) (mz (minor px qy py qx))
+           (orig (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))
+           (dir (f64+ (f64+ (f64* nx mx) (f64* ny my)) (f64* nz mz))))
+      (if (f64> orig 1.0e-280) (f64> dir (f64* 1.0e-12 orig))
+        (scaled-normal-ok? nx ny nz mx my mz))))
+  ;; Validate all surviving incident faces for nonzero area and orientation preservation.
+  (def- ring-ok? ((p f64-vec) (f i32-vec) (tw i32-vec) (h i64) (left i64) (skip i64) (x P) (old P)) -> bool
+    (or (fx= left 0)
+        (let* ((j (g/next-edge h)) (k (g/prev-edge h)) (a (i32-vec-ref f j)) (b (i32-vec-ref f k)))
+          (and (or (fx= a skip) (fx= b skip) (preserves-normal? old x (g/point-at p a) (g/point-at p b)))
+               (ring-ok? p f tw (around tw h) (fx- left 1) skip x old)))))
+  ;; A candidate may move both endpoints but must leave every other face upright.
+  (def- move-ok? ((p f64-vec) (f i32-vec) (top g/Topology) (h i64) (k i64) (x P)) -> bool
+    (let* ((tw (g/topology-twins top)) (dg (g/topology-degrees top)) (u (i32-vec-ref f h)) (v (i32-vec-ref f k)))
+      (and (g/coord? x) (ring-ok? p f tw h (i32-vec-ref dg u) v x (g/point-at p u))
+           (ring-ok? p f tw k (i32-vec-ref dg v) u x (g/point-at p v)))))
+  ;; Score one stationary, constrained or endpoint candidate, keeping the deterministic minimum.
+  (def- consider ((p f64-vec) (f i32-vec) (top g/Topology) (h i64) (k i64) (x P) (q Quad) (best (? Move)) (o (? P))) -> (? Move)
+    (let* ((world (world-point x o)) (cost (objective q (local-point world o))))
+      (if (and (g/finite? cost) (or (null best) (f64< cost (move-cost best))) (move-ok? p f top h k world))
+        (make-move h world q cost) best)))
+  ;; The exact link test precedes numeric tests on the optimum and fallback positions.
+  (def- candidate ((p f64-vec) (f i32-vec) (q f64-vec) (top g/Topology) (h i64) (k i64) (o (? P))) -> (? Move)
+    (if (not (legal-link? f top h k)) nil
+      (let* ((z (quad+ (quad-at q (i32-vec-ref f h)) (quad-at q (i32-vec-ref f k))))
+             (u (local-point (corner p f h) o)) (v (local-point (corner p f k) o)) (x (optimum z))
+             (best (if (null x) nil (consider p f top h k x z nil o)))
+             (edge (consider p f top h k (on-edge z u v) z best o)))
+        (consider p f top h k u z (consider p f top h k v z edge o) o))))
+
+  ;; Empty heaps have null-path length zero.
+  (def- rank ((h Heap)) -> i64 (match h ((HeapEmpty) 0) ((HeapNode n _ _ _) n)))
+  ;; Prioritize lower error and then lower source half-edge for exact numeric ties.
+  (def- before? ((a Move) (b Move)) -> bool
+    (or (f64< (move-cost a) (move-cost b)) (and (f64= (move-cost a) (move-cost b)) (fx< (move-edge a) (move-edge b)))))
+  ;; Keep the lower-rank child on the right.
+  (def- join ((x Move) (a Heap) (b Heap)) -> Heap
+    (if (fx>= (rank a) (rank b)) (HeapNode (fx+ 1 (rank b)) x a b) (HeapNode (fx+ 1 (rank a)) x b a)))
+  ;; Merge heaps along their logarithmic right spines.
+  (def- meld ((a Heap) (b Heap)) -> Heap
+    (match a
+      ((HeapEmpty) b)
+      ((HeapNode _ x al ar)
+       (match b
+         ((HeapEmpty) a)
+         ((HeapNode _ y bl br)
+          (if (before? x y) (join x al (meld ar b)) (join y bl (meld a br))))))))
+  ;; Construct one candidate per undirected edge.
+  (def- heap-build ((p f64-vec) (f i32-vec) (q f64-vec) (top g/Topology) (h i64) (out Heap) (o (? P))) -> Heap
+    (if (fx= h (len f)) out
+      (let* ((k (i32-vec-ref (g/topology-twins top) h)) (m (if (fx< h k) (candidate p f q top h k o) nil)))
+        (heap-build p f q top (fx+ h 1) (if (null m) out (meld out (HeapNode 1 m (HeapEmpty) (HeapEmpty)))) o))))
+
+  ;; Edits map a removed endpoint to a survivor, and a survivor to its new point and quadric.
+  (struct Batch (to (map i64 i64)) (updates (map i64 Move)) (count i64))
+  ;; Block each edited one-ring so scheduled collapses cannot act on stale incident faces.
+  (def- block-ring ((f i32-vec) (tw i32-vec) (h i64) (left i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= left 0) out
+      (block-ring f tw (around tw h) (fx- left 1) (i32-vec-set out (i32-vec-ref f (i32-vec-ref tw h)) 1))))
+  ;; Pop legal edges in increasing cost and pick an independent batch.
+  (def- pick ((heap Heap) (f i32-vec) (top g/Topology) (blocked !i32-vec) (to (map i64 i64))
+              (edits (map i64 Move)) (n i64) (need i64)) -> Batch
+    (if (fx= n need) (make-batch to edits n)
+      (match heap
+        ((HeapEmpty) (make-batch to edits n))
+        ((HeapNode _ x a b)
+         (let* ((tw (g/topology-twins top)) (deg (g/topology-degrees top)) (h (move-edge x)) (k (i32-vec-ref tw h))
+                (u (i32-vec-ref f h)) (v (i32-vec-ref f k)) (rest (meld a b)))
+           (if (or (fx= 1 (i32-vec-ref blocked u)) (fx= 1 (i32-vec-ref blocked v)))
+             (pick rest f top blocked to edits n need)
+             (pick rest f top (block-ring f tw k (i32-vec-ref deg v) (block-ring f tw h (i32-vec-ref deg u) blocked))
+                   (put to v u) (put edits u x) (fx+ n 1) need)))))))
+  ;; Surviving vertices keep their original order, with the matching accumulated quadrics.
+  (def- compact-verts ((p f64-vec) (q f64-vec) (b Batch) (i i64) (n i64) (j i64)
+                       (pos !f64-vec) (quads !f64-vec) (ids !i32-vec)) -> (values f64-vec f64-vec i32-vec)
+    (cond
+      ((fx= i n) (values pos quads ids))
+      ((has (batch-to b) i) (compact-verts p q b (fx+ i 1) n j pos quads ids))
+      (t (let ((m (map-get-or (batch-updates b) i nil)))
+           (compact-verts p q b (fx+ i 1) n (fx+ j 1)
+             (g/put-point pos j (if (null m) (g/point-at p i) (move-p m)))
+             (put-quad quads j (if (null m) (quad-at q i) (move-q m))) (i32-vec-set ids i j))))))
+  ;; Remove the two degenerate triangles of each selected edge, remapping all other corners.
+  (def- compact-faces ((f i32-vec) (b Batch) (ids i32-vec) (h i64) (j i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= h (len f)) out
+      (let* ((to (batch-to b)) (a0 (i32-vec-ref f h)) (b0 (i32-vec-ref f (fx+ h 1))) (c0 (i32-vec-ref f (fx+ h 2)))
+             (a (map-get-or to a0 a0)) (v (map-get-or to b0 b0)) (c (map-get-or to c0 c0)))
+        (if (or (fx= a v) (fx= v c) (fx= a c)) (compact-faces f b ids (fx+ h 3) j out)
+          (compact-faces f b ids (fx+ h 3) (fx+ j 3)
+                         (g/put-tri out j (i32-vec-ref ids a) (i32-vec-ref ids v) (i32-vec-ref ids c)))))))
+  ;; Rebuild compact arrays only once per independent batch.
+  (def- apply-batch ((p f64-vec) (f i32-vec) (q f64-vec) (b Batch) (n i64)) -> Stage
+    (let* ((count (batch-count b)) (nv (fx- n count)))
+      (bind (ps qs ids) (compact-verts p q b 0 n 0 (f64-vec-make (fx* nv 3) 0.0) (f64-vec-make (fx* nv 10) 0.0) (i32-vec-make n -1))
+        (make-stage (g/xyz-mesh ps (compact-faces f b ids 0 0 (i32-vec-make (fx- (len f) (fx* count 6)) 0))) qs))))
+  ;; Bound both high-valence ring products and linear work before allocating a candidate heap.
+  (def- budget-after-links ((f i32-vec) (top g/Topology) (h i64) (left i64)) -> i64
+    (if (or (fx< left 0) (fx= h (len f))) left
+      (let* ((k (i32-vec-ref (g/topology-twins top) h)) (d (g/topology-degrees top)))
+        (if (fx> k h)
+          (let* ((a (i32-vec-ref d (i32-vec-ref f h))) (b (i32-vec-ref d (i32-vec-ref f k)))
+                 (cost (fx+ (fx* a b) (fx+ a b))))
+            (budget-after-links f top (fx+ h 1) (fx- left cost)))
+          (budget-after-links f top (fx+ h 1) left)))))
+  ;; Charge high-valence link tests and each rebuild, then validate the resulting topology.
+  (def- decimate ((m mc/Mesh) (q f64-vec) (top g/Topology) (target i64) (lim g/Geom3dLimits) (work i64) (o (? P))) -> (r/Result mc/Mesh str)
+    (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m)) (nf (fx/ (len f) 3)) (nv (fx/ (len p) 3)))
+      (if (fx<= nf target) (r/Ok m)
+        (let ((left (budget-after-links f top 0 (fx- work (len f)))))
+          (if (fx< left 0) (r/Err "geom3d: QEM work limit")
+            (let* ((heap (heap-build p f q top 0 (HeapEmpty) o))
+                   (batch (pick heap f top (i32-vec-make nv 0) (map) (map) 0 (fx/ (fx+ (fx- nf target) 1) 2))))
+              (if (fx= 0 (batch-count batch)) (r/Err "geom3d: no topology-preserving QEM collapse reaches target")
+                (let* ((next (apply-batch p f q batch nv)) (out (stage-m next)))
+                  (match (g/topology out lim)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok nt) (decimate out (stage-q next) nt target lim left o)))))))))))
+  ;; Simplify to at most target faces; a closed mesh has an even face count and at least four faces.
+  (def geom3d-qem-decimate ((m mc/Mesh) (target int) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m)) (nf (fx/ (len f) 3)) (nv (fx/ (len p) 3)))
+      (cond
+        ((not (and (fixnump target) (fx>= target 4) (fx< target nf))) (r/Err "geom3d: invalid QEM target"))
+        ((or (not (g/limits? lim)) (fx> nv 3355443) (fx> (len f) (g/workcap lim))) (r/Err "geom3d: QEM exceeds workspace limits"))
+        (t (match (g/topology m lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok top)
+              (let ((o (quad-origin m)))
+                (decimate m (initial-quads p f 0 (f64-vec-make (fx* nv 10) 0.0) o) top (fx+ target 0) lim (g/workcap lim) o)))))))))

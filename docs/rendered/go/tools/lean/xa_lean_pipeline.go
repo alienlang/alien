@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3980,7 +3980,7 @@ func xalT9cPsigs(forms any, mts map[string]bool, acc map[string]any) map[string]
 					self,
 					fs,
 					mts,
-					alPut(acc, alCat("make-", nstr), xalT9cPsigParams(fs, mts, nil)),
+					alPut(alPut(acc, alCat("make-", nstr), xalT9cPsigParams(fs, mts, nil)), stringDowncase(alStr(xalStructOpSymMake(nm))), xalT9cPsigParams(fs, mts, nil)),
 				),
 			)
 		} else if alEqual(hn, "data") {
@@ -4226,13 +4226,21 @@ func xalT9cAllI64TysP(tys []any) bool {
 
 // Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 // `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
-// a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
-// may hold a caller type variable the compiler would reject there.
+// a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+// defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+// operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
 // local
 func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 	dr := alMapGetOr(alAt(ctx, 4), hn, nil)
+	chk := alEq(alAt(ctx, 6), alSym("check"))
 	if (!(dr == nil)) {
-		return dr
+		if (alTruthy(chk) &&
+			alHas(alAt(ctx, 8), hn) &&
+			(!(alTruthy(xalT9cPsigAllKnownP(alGet(alAt(ctx, 8), hn), atys))))) {
+			return nil
+		} else {
+			return dr
+		}
 	} else if (alEqual(hn, "car") && (xalProperListLen(atys) == 1)) {
 		return xalT9cCarTy(alHead(atys))
 	} else if (alEqual(hn, "cdr") && (xalProperListLen(atys) == 1)) {
@@ -4248,7 +4256,7 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 		alEqual(hn, "fxshl") ||
 		alEqual(hn, "fxshr") ||
 		alEqual(hn, "fxmulhi")) {
-		if (alEq(alAt(ctx, 6), alSym("check")) && (!alTruthy(xalT9cAllKnownP(atys)))) {
+		if (alTruthy(chk) && (!alTruthy(xalT9cAllKnownP(atys)))) {
 			return nil
 		} else {
 			return "i64"
@@ -4262,7 +4270,10 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 	} else if (alEqual(hn, "not") ||
 		alEqual(hn, "null") ||
 		alEqual(hn, "=") ||
-		alEqual(hn, "<") ||
+		alEqual(hn, "equal") ||
+		alEqual(hn, "eq")) {
+		return "bool"
+	} else if (alEqual(hn, "<") ||
 		alEqual(hn, ">") ||
 		alEqual(hn, "<=") ||
 		alEqual(hn, ">=") ||
@@ -4270,12 +4281,20 @@ func xalT9cPlainRetTy(hn string, atys []any, ctx []any) any {
 		alEqual(hn, "fx<") ||
 		alEqual(hn, "fx>") ||
 		alEqual(hn, "fx<=") ||
-		alEqual(hn, "fx>=") ||
-		alEqual(hn, "equal") ||
-		alEqual(hn, "eq")) {
-		return "bool"
-	} else if (alEqual(hn, "cat") || alEqual(hn, "str") || alEqual(hn, "string-append")) {
+		alEqual(hn, "fx>=")) {
+		if (alTruthy(chk) && (!alTruthy(xalT9cAllKnownP(atys)))) {
+			return nil
+		} else {
+			return "bool"
+		}
+	} else if alEqual(hn, "str") {
 		return "str"
+	} else if (alEqual(hn, "cat") || alEqual(hn, "string-append")) {
+		if (alTruthy(chk) && (!alTruthy(xalT9cAllKnownP(atys)))) {
+			return nil
+		} else {
+			return "str"
+		}
 	} else if (alEqual(hn, "if") && (xalProperListLen(atys) == 3)) {
 		return xalT9cJoinTy(nth(1, atys), nth(2, atys))
 	} else if (alEqual(hn, "progn") && pairp(atys)) {
@@ -4428,6 +4447,129 @@ func xalT9cConsLitTy(ety any, lty any) any {
 	}
 }
 
+// Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+// container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+// local
+func xalT9cGuardedParams(ps any, tvmap map[string]any, mts map[string]bool, acc map[string]bool) map[string]bool {
+	if (!pairp(ps)) {
+		return acc
+	} else {
+		p := alHead(ps)
+		if (pairp(p) &&
+			alTruthy(xalProperListP(p)) &&
+			alTruthy(func() any {
+				n := xalProperListLen(p)
+				return ((n == 2) || (n == 3))
+			}()) &&
+			symbolp(alHead(p)) &&
+			(!(alHead(p) == nil))) {
+			ty := xalT9cTyOf(nth(1, p), tvmap, mts)
+			return xalT9cGuardedParams(
+				alTail(ps),
+				tvmap,
+				mts,
+				func() any { if (alEqual(ty, "i64") || alEqual(ty, "str")) { return alPut(acc, stringDowncase(alStr(alHead(p))), true) }; return acc }(),
+			)
+		} else {
+			return xalT9cGuardedParams(alTail(ps), tvmap, mts, acc)
+		}
+	}
+}
+
+// True when any top-level, module, or progn declaration introduces a macro or name matching `target`.
+// local
+func xalT9cMacroOrPrognDefinesP(forms any, target string) bool {
+	if (!pairp(forms)) {
+		return nil
+	} else {
+		f := alHead(forms)
+		hn := xalT9cHead(f)
+		hdr := func() any { if (pairp(f) && pairp(alTail(f))) { return alHead(alTail(f)) }; return nil }()
+		nm := func() any {
+			if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true)))) {
+				return hdr
+			} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+				return alHead(hdr)
+			} else {
+				return nil
+			}
+		}()
+		if (alEqual(hn, "defmacro") && (!(nm == nil)) && alEqual(stringDowncase(alStr(nm)), target)) {
+			return true
+		} else if alEqual(hn, "module") {
+			return (alTruthy(xalT9cMacroOrPrognDefinesP(alTail(alTail(f)), target)) ||
+				alTruthy(xalT9cMacroOrPrognDefinesP(alTail(forms), target)))
+		} else if alEqual(hn, "progn") {
+			pr := xalT9cDeclNames(alTail(f), map[any]any{})
+			return ((alHead(pr) == nil) ||
+				alHas(alTail(pr), target) ||
+				alTruthy(xalT9cMacroOrPrognDefinesP(alTail(f), target)) ||
+				alTruthy(xalT9cMacroOrPrognDefinesP(alTail(forms), target)))
+		} else {
+			return xalT9cMacroOrPrognDefinesP(alTail(forms), target)
+		}
+	}
+}
+
+// Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`.
+// local
+func xalT9cWithGuarded(ctx []any, gp map[string]bool) []any {
+	return []any{
+		alAt(ctx, 0),
+		alAt(ctx, 1),
+		alAt(ctx, 2),
+		alAt(ctx, 3),
+		alAt(ctx, 4),
+		alAt(ctx, 5),
+		alAt(ctx, 6),
+		alAt(ctx, 7),
+		alAt(ctx, 8),
+		alAt(ctx, 9),
+		gp,
+		alAt(ctx, 11),
+	}
+}
+
+// Deletes every symbol name in `names` from guarded-parameter map `gp`.
+// local
+func xalT9cDelGuarded(names []any, gp map[string]bool) map[string]bool {
+	if ((names == nil) || (alLen(gp) == 0)) {
+		return gp
+	} else {
+		nm := alHead(names)
+		return xalT9cDelGuarded(
+			alTail(names),
+			func() any { if (symbolp(nm) && (!(nm == nil))) { return alDel(gp, stringDowncase(alStr(nm))) }; return gp }(),
+		)
+	}
+}
+
+// Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain.
+// local
+func xalT9cDropGuarded(names []any, ctx []any) []any {
+	gp := alAt(ctx, 10)
+	if ((names == nil) || (alLen(gp) == 0)) {
+		return ctx
+	} else {
+		return xalT9cWithGuarded(ctx, xalT9cDelGuarded(names, gp))
+	}
+}
+
+// Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`).
+// local
+func xalT9cFoldFunctionpP(hn string, args any, argTypes []any, env map[string]any, ctx []any) bool {
+	return (alEq(alAt(ctx, 6), alSym("rw")) &&
+		alTruthy(alAt(ctx, 11)) &&
+		alEqual(hn, "functionp") &&
+		(!(alHas(env, hn))) &&
+		(!(alHas(alAt(ctx, 8), hn))) &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		symbolp(alHead(args)) &&
+		(!(alHead(args) == nil)) &&
+		alHas(alAt(ctx, 10), stringDowncase(alStr(alHead(args)))))
+}
+
 // Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
 // Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
 // local
@@ -4437,7 +4579,7 @@ func xalT9cRwPlain(e any, hn string, env map[string]any, ctx []any) XalRespair {
 			ar(xalT9cRwArgs(alTail(e), env, ctx, nil, nil)),
 			_ck(func() any { if (alEq(alAt(ctx, 6), alSym("check")) && symbolp(alHead(e)) && (!(alHas(env, hn)))) { return xalT9cCheckPlainArgs(hn, alAt(ar, 1), ctx) }; return alCons(true, true) }()),
 		),
-		alCons(true, []any{alCons(alAt(hr, 0), alAt(ar, 0)), xalT9cPlainRetTy(hn, alAt(ar, 1), ctx)}),
+		func() any { if alTruthy(xalT9cFoldFunctionpP(hn, alAt(ar, 0), alAt(ar, 1), env, ctx)) { return alCons(true, []any{nil, "bool"}) }; return alCons(true, []any{alCons(alAt(hr, 0), alAt(ar, 0)), xalT9cPlainRetTy(hn, alAt(ar, 1), ctx)}) }(),
 	)
 }
 

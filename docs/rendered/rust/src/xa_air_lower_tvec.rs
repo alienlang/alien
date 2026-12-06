@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -160,7 +160,14 @@ pub fn xa_air_h2l_tvec_ref_kind(cname: Val, args: Val, orig_args: Val, dsts: Val
     }
 }
 
-/// Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+/// True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+/// lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+pub fn xa_air_h2l_tvec_bits_idx_p(ek: Val) -> Val {
+    (xa_air_h2l_tvec_scale(ek) == 8)
+}
+
+/// Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+/// `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
 // local
 fn xa_air_h2l_tvec_load_raw(ek: Val, x_op: Val, ui_op: Val, const_k: Val, st: Val) -> Val {
     let ety = xa_air_h2l_tvec_ety(ek);
@@ -176,7 +183,13 @@ fn xa_air_h2l_tvec_load_raw(ek: Val, x_op: Val, ui_op: Val, const_k: Val, st: Va
         xa_air_h2l_emit_fresh(
             ety,
             "l.loadx",
-            vec![vec![sym("imm-type"), ety], x_op, ui_op, vec![sym("imm-i"), sc], vec![sym("imm-i"), 11]],
+            vec![
+                vec![sym("imm-type"), ety],
+                x_op,
+                ui_op,
+                vec![sym("imm-i"), (if (sc == 8) { 1 } else { sc })],
+                vec![sym("imm-i"), 11]
+            ],
             st
         )
     }
@@ -271,29 +284,25 @@ fn xa_air_h2l_tvec_ref_finish(ek: Val, rtn: Val, x_op: Val, i_op: Val, er: Val, 
         let st7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr));
         xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st7)
     } else {
-        let sxr = xa_air_h2l_emit_fresh("i64", "l.shl", vec![vec![sym("var"), head(er)], vec![sym("imm-i"), 3]], st);
-        let bxr = xa_air_h2l_emit_fresh(
-            "i64",
-            "l.sar",
-            vec![vec![sym("var"), head(sxr)], vec![sym("imm-i"), 3]],
-            tail(sxr)
+        let sxv = xa_air_h2l_fresh_val(st);
+        let ovv = xa_air_h2l_fresh_val(tail(sxv));
+        let s1 = xa_air_h2l_emit(
+            vec![vec![head(sxv), "i64"], vec![head(ovv), "b1"]],
+            "l.mul.ovf",
+            vec![vec![sym("var"), head(er)], vec![sym("imm-i"), 8]],
+            None,
+            tail(ovv)
         );
-        let okr = xa_air_h2l_emit_fresh(
-            "b1",
-            "l.eq",
-            vec![vec![sym("var"), head(bxr)], vec![sym("var"), head(er)]],
-            tail(bxr)
-        );
-        let bro = xa_air_h2l_fresh_blk(tail(okr));
+        let bro = xa_air_h2l_fresh_blk(s1);
         let st4 = {
             let __th_1 = tail(bro);
-            let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), head(bro), None, sblk, None, src), __th_1);
+            let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ovv), sblk, None, head(bro), None, src), __th_1);
             xa_air_h2l_open_blk(head(bro), None, None, __th_2)
         };
         let fwr = xa_air_h2l_emit_fresh_attrs(
             "val",
             "l.fix.word",
-            vec![vec![sym("var"), head(sxr)]],
+            vec![vec![sym("var"), head(sxv)]],
             vec![vec!["tag0", true]],
             st4
         );
@@ -354,7 +363,7 @@ pub fn xa_air_h2l_emit_tvec_ref_trap(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
     } else {
         xa_air_h2l_emit_fix_guard(i_op, tblk, src, st1)
     };
-    let cr = (if (const_k.is_none() && al_eq(inb, sym("var"))) { xa_air_h2l_tvec_vidx_inb(i_op, src, st2) } else { (if const_k.is_none() { xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) } else { (if (!al_truthy(&(inb))) { xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) } else { (if al_truthy(&(known)) { None } else { {
+    let cr = (if (const_k.is_none() && al_eq(inb, sym("var"))) { xa_air_h2l_tvec_vidx_inb(ek, i_op, src, st2) } else { (if const_k.is_none() { xa_air_h2l_tvec_vidx_chk(ek, x_op, i_op, tblk, src, st2) } else { (if (!al_truthy(&(inb))) { xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) } else { (if al_truthy(&(known)) { None } else { {
         let brl = xa_air_h2l_fresh_blk(st2);
         cons(
             head(brl),
@@ -393,27 +402,43 @@ pub fn xa_air_h2l_emit_tvec_ref_trap(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
 }
 
 /// Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
-/// enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
+/// enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+/// passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
 // local
-fn xa_air_h2l_tvec_vidx_chk(x_op: Val, i_op: Val, tblk: Val, src: Val, st: Val) -> Val {
+fn xa_air_h2l_tvec_vidx_chk(ek: Val, x_op: Val, i_op: Val, tblk: Val, src: Val, st: Val) -> Val {
+    let bits_p = xa_air_h2l_tvec_bits_idx_p(ek);
     let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![i_op], st);
-    let sr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.sar",
-        vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
-        tail(wir)
-    );
+    let sr = if al_truthy(&(bits_p)) {
+        wir
+    } else {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.sar",
+            vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
+            tail(wir)
+        )
+    };
     let lr = xa_air_h2l_emit_fresh(
         "i64",
         "l.load",
         vec![vec![sym("imm-type"), "i64"], x_op, vec![sym("imm-i"), 3]],
         tail(sr)
     );
+    let l8r = if al_truthy(&(bits_p)) {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(lr)], vec![sym("imm-i"), 3]],
+            tail(lr)
+        )
+    } else {
+        lr
+    };
     let cr = xa_air_h2l_emit_fresh(
         "b1",
         "l.ult",
-        vec![vec![sym("var"), head(sr)], vec![sym("var"), head(lr)]],
-        tail(lr)
+        vec![vec![sym("var"), head(sr)], vec![sym("var"), head(l8r)]],
+        tail(l8r)
     );
     let brl = xa_air_h2l_fresh_blk(tail(cr));
     let brn = xa_air_h2l_fresh_blk(tail(brl));
@@ -425,11 +450,16 @@ fn xa_air_h2l_tvec_vidx_chk(x_op: Val, i_op: Val, tblk: Val, src: Val, st: Val) 
         );
         xa_air_h2l_open_blk(head(brn), None, vec!["cold"], __th_2)
     };
+    let ur = if al_truthy(&(bits_p)) {
+        xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]], st1)
+    } else {
+        cons(head(sr), st1)
+    };
     let ar = xa_air_h2l_emit_fresh(
         "i64",
         "l.add",
-        vec![vec![sym("var"), head(sr)], vec![sym("var"), head(lr)]],
-        st1
+        vec![vec![sym("var"), head(ur)], vec![sym("var"), head(lr)]],
+        tail(ur)
     );
     let c2r = xa_air_h2l_emit_fresh(
         "b1",
@@ -437,25 +467,40 @@ fn xa_air_h2l_tvec_vidx_chk(x_op: Val, i_op: Val, tblk: Val, src: Val, st: Val) 
         vec![vec![sym("var"), head(ar)], vec![sym("var"), head(lr)]],
         tail(ar)
     );
+    let pxr = if al_truthy(&(bits_p)) {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.shl",
+            vec![vec![sym("var"), head(ar)], vec![sym("imm-i"), 3]],
+            tail(c2r)
+        )
+    } else {
+        cons(head(ar), tail(c2r))
+    };
     let st2 = xa_air_h2l_close_blk(
-        xa_air_h2l_br_term(head(c2r), head(brl), vec![head(ar)], tblk, None, src),
-        tail(c2r)
+        xa_air_h2l_br_term(head(c2r), head(brl), vec![head(pxr)], tblk, None, src),
+        tail(pxr)
     );
     let pr = xa_air_h2l_fresh_val(st2);
     cons(head(brl), cons(head(pr), tail(pr)))
 }
 
-/// Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
-/// block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+/// Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+/// for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+/// `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
 // local
-fn xa_air_h2l_tvec_vidx_inb(i_op: Val, src: Val, st: Val) -> Val {
+fn xa_air_h2l_tvec_vidx_inb(ek: Val, i_op: Val, src: Val, st: Val) -> Val {
     let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![i_op], st);
-    let sr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.sar",
-        vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
-        tail(wir)
-    );
+    let sr = if al_truthy(&(xa_air_h2l_tvec_bits_idx_p(ek))) {
+        wir
+    } else {
+        xa_air_h2l_emit_fresh(
+            "i64",
+            "l.sar",
+            vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
+            tail(wir)
+        )
+    };
     let brl = xa_air_h2l_fresh_blk(tail(sr));
     let st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), vec![head(sr)], src), tail(brl));
     let pr = xa_air_h2l_fresh_val(st1);
@@ -552,17 +597,22 @@ pub fn xa_air_h2l_emit_tvec_ref_join(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
     } else {
         xa_air_h2l_emit_fix_guard(i_op, sblk, src, st1)
     };
+    let bits_p = (if const_k.is_none() { xa_air_h2l_tvec_bits_idx_p(ek) } else { None });
     let uir = if (!const_k.is_none()) {
         cons(vec![sym("imm-i"), const_k], st2)
     } else {
         {
             let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![i_op], st2);
-            let sr = xa_air_h2l_emit_fresh(
-                "i64",
-                "l.sar",
-                vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
-                tail(wir)
-            );
+            let sr = if al_truthy(&(bits_p)) {
+                wir
+            } else {
+                xa_air_h2l_emit_fresh(
+                    "i64",
+                    "l.sar",
+                    vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
+                    tail(wir)
+                )
+            };
             cons(vec![sym("var"), head(sr)], tail(sr))
         }
     };
@@ -572,12 +622,22 @@ pub fn xa_air_h2l_emit_tvec_ref_join(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
         tail(uir)
     } else {
         {
-            let lr = xa_air_h2l_emit_fresh(
+            let lr0 = xa_air_h2l_emit_fresh(
                 "i64",
                 "l.load",
                 vec![vec![sym("imm-type"), "i64"], x_op, vec![sym("imm-i"), 3]],
                 tail(uir)
             );
+            let lr = if al_truthy(&(bits_p)) {
+                xa_air_h2l_emit_fresh(
+                    "i64",
+                    "l.shl",
+                    vec![vec![sym("var"), head(lr0)], vec![sym("imm-i"), 3]],
+                    tail(lr0)
+                )
+            } else {
+                lr0
+            };
             let bndr = xa_air_h2l_emit_fresh("b1", "l.ult", vec![ui_op, vec![sym("var"), head(lr)]], tail(lr));
             let brf = xa_air_h2l_fresh_blk(tail(bndr));
             let __th_1 = tail(brf);

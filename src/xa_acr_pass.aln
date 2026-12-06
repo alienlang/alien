@@ -829,10 +829,11 @@
         (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
 
 ;; Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
-;; Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
-;; safepoint, so no in-place proof may cross it.
+;; Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+;; writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+;; ownership proof made before it.
 (def- xa-acr-p-proc-fn (fn0 user-fns preempt-p poll-inst)
-  (let* ((fn (if preempt-p (xa-air-pwf-uncarry-fn fn0) fn0))
+  (let* ((fn (if preempt-p (xa-air-pwf-uncarry-fn (xa-air-opt-loop-unforce-fn fn0)) fn0))
          (fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks)))
@@ -1264,13 +1265,13 @@
        (if (and (pairp jst) (eq (car jst) 'lea) (fx= (nth 1 jst) dst) (fx= (nth 1 jst) base))
          (list 'loaded dst (nth 2 jst))
          nil)))
-    ;; (2 dst 5 off): mov-rm restoring a temp register from [rbp + off] without clobbering jtbl reg.
-    ((fx= op 2)
-     (let ((dst (nth 1 ins))
-           (base (nth 2 ins)))
-       (if (and (pairp jst) (eq (car jst) 'loaded) (fx= base 5) (not (fx= (nth 1 jst) dst)))
-         jst
-         nil)))
+    ;; The backend can restore a saved temp from [rbp + off] or move a live value between
+    ;; registers after the table load (e.g. when setting up an arm's live-ins). Only the
+    ;; destination matters: writing the dispatch register invalidates the proof.
+    ((or (fx= op 1) (and (fx= op 2) (fx= (nth 2 ins) 5)))
+     (if (and (pairp jst) (eq (car jst) 'loaded) (not (fx= (nth 1 jst) (nth 1 ins))))
+       jst
+       nil))
     (t nil)))
 
 ;; Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
@@ -2316,6 +2317,22 @@
       (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
     (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch")))
 
+;; In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge.
+(def- xa-acr-st-jtbl-move-cases () !try
+  (let* ((prefix (list '(0 "xfn_jt_move") '(9 "rt_acr_poll") '(15 11 "xjtbl_8") '(44 11 11 0)))
+         (suffix (list '(60 11) '(0 "xjta_b_3") '(21)))
+         (tables (xa-sb-put "xjtbl_8" (list "xjta_b_3") (map)))
+         (valid (xa-append-fast prefix (cons '(1 0 3) (cons '(1 1 11) (cons '(2 10 5 -16) suffix)))))
+         (clobber (xa-append-fast prefix (cons '(1 0 3) (cons '(1 11 3) suffix))))
+         (clobber-mem (xa-append-fast prefix (cons '(2 11 5 -16) suffix)))
+         (non-frame (xa-append-fast prefix (cons '(2 0 11 0) suffix))))
+    (xa-acr-st-assert (car (xa-acr-verify-post-ra-cfg-opts "jt_move" valid tables))
+      "unrelated moves invalidated a loaded jump table")
+    ;; An invalidated dispatch no longer claims xjta_b_3 and must fail closed.
+    (xa-acr-st-expect-cfg-err-jt "jtbl-loaded-target-clobbered" "jt_move" clobber tables)
+    (xa-acr-st-expect-cfg-err-jt "jtbl-restore-clobbers-target" "jt_move" clobber-mem tables)
+    (xa-acr-st-expect-cfg-err-jt "jtbl-non-frame-load" "jt_move" non-frame tables)))
+
 ;; Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 (def- xa-acr-st-inline-poll-cases () !try
   (let* ((gs-b (xa-acr-inline-dec-bytes-gs))
@@ -2380,6 +2397,7 @@
          (cv (car r))
          (stats (cdr r)))
     (xa-acr-st-cfg-cases)
+    (xa-acr-st-jtbl-move-cases)
     (xa-acr-st-inline-poll-cases)
     ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
     ;; malformed hook stub there with the canonical message.

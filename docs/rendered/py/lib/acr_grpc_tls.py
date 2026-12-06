@@ -50,6 +50,8 @@ import acr_h2 as h2
 
 import acr_tls as tls
 
+import acr_tls_pqc as tpq
+
 import acr_grpc_codec as gc
 
 import acr_supervisor as sup
@@ -118,16 +120,11 @@ def acr_grpc_tls__tls_dir_next(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcTls
     else:
         return acr_grpc_tls__grpctlsdir_with_seq_lo(d, lo)
 
-# KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
+# KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+# direction at sequence zero.
 def acr_grpc_tls__tls_dir_rotate(d: AcrGrpcTls__GrpcTlsDir) -> AcrGrpcTls__GrpcTlsDir:
-    sec = tls.hkdf_expand_label(acr_grpc_tls__grpctlsdir_secret(d), "traffic upd", "", 32)
-    return acr_grpc_tls__make_grpctlsdir(
-        sec,
-        tls.hkdf_expand_label(sec, "key", "", al_len(acr_grpc_tls__grpctlsdir_key(d))),
-        tls.hkdf_expand_label(sec, "iv", "", 12),
-        0,
-        0
-    )
+    nx = tpq.tls_next_traffic(acr_grpc_tls__grpctlsdir_secret(d), acr_grpc_tls__grpctlsdir_key(d))
+    return acr_grpc_tls__make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
 
 # XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
 # local
@@ -153,11 +150,7 @@ def acr_grpc_tls__tls_record_write(fd: int, d: AcrGrpcTls__GrpcTlsDir, typ: int,
         nonce = acr_grpc_tls__tls_dir_nonce(d)
         header = (bytes_byte(23) + gc.u16_be(771) + gc.u16_be(al_wrap((al_len(body) + 17))))
         inner = (body + bytes_byte(typ))
-        wire = (header + (
-            tls.aes128_gcm_encrypt(key, nonce, header, inner)
-            if al_num_eq(al_len(key), 16)
-            else tls.aead_encrypt(key, nonce, header, inner)
-        ))
+        wire = (header + tpq.tls_record_seal(key, nonce, header, inner))
         left = acr_grpc_tls__tls_left(until)
         return (
             al_bool((not al_num_eq(left, 0))) and
@@ -244,11 +237,7 @@ def acr_grpc_tls__tls_record_read(fd: int, d: AcrGrpcTls__GrpcTlsDir, raw: str, 
             wire = al_sub(all, 5, al_wrap((5 + n)))
             key = acr_grpc_tls__grpctlsdir_key(d)
             nonce = acr_grpc_tls__tls_dir_nonce(d)
-            inner = (
-                tls.aes128_gcm_decrypt(key, nonce, header, wire)
-                if al_num_eq(al_len(key), 16)
-                else tls.aead_decrypt(key, nonce, header, wire)
-            )
+            inner = tpq.tls_record_open(key, nonce, header, wire)
             rec = (None if (inner is None) else acr_grpc_tls__tls_inner(inner, al_wrap((al_len(inner) - 1))))
             if (rec is None):
                 return None

@@ -227,6 +227,8 @@ public final class AlienJniBridge {
     public static native int     nativeBindEmbeddedAot(long handle);
     public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev,
                                                  long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeHotReloadDiff(long handle, byte[] ambc, byte[] optViewportAmev,
+                                                     long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeProvideMeasures(long handle, long token, byte[] ammr,
                                                        long[] outMeta, int[] outReceipts);
