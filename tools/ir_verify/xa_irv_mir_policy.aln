@@ -436,7 +436,7 @@
   (cond
     ((fx>= lo hi) nil)
     ((let ((v (xav-rs-get rslots lo)))
-       (and (not (null v)) (not (eq v 'nfx)) (not (eq v 'fx))))
+       (and (not (null v)) (not (eq v 'nfx)) (not (eq v 'nfx-nil)) (not (eq v 'fx))))
      t)
     (t (xav-amir-staged-slots-bad-p rslots (fx+ lo 8) hi))))
 

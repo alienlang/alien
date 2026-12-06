@@ -688,7 +688,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 ### OS-Thread Actors & Distributed TCP Nodes
 
-Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`) or left as bare untyped `pid`; see [Language Guide: Typed Actors (`(pid M)`)](language-guide.md#typed-actors-pid-m). A `struct`, `data`, or `type` declaration that stores callbacks can abstract over their capabilities with an effect parameter, `(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized `struct`, `data` & `type`](language-guide.md#effect-parameterized-struct-data--type-e).
+Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`) or left as bare untyped `pid` (rejected as an annotation under `--strict-types`); see [Language Guide: Typed Actors (`(pid M)`)](language-guide.md#typed-actors-pid-m). A `struct`, `data`, or `type` declaration that stores callbacks can abstract over their capabilities with an effect parameter, `(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized `struct`, `data` & `type`](language-guide.md#effect-parameterized-struct-data--type-e).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|

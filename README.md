@@ -41,7 +41,7 @@ Alien is a pure-by-default, zero-libc native language compiling pure S-expressio
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **4/5** concurrency benchmarks across 6 languages (trailing on `http_ka`; **62.0 ns/hop** ping-pong, **399.1k req/s** HTTP/1.1 keep-alive, **50,000** live actors at **1.57 KB/actor**), unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#1-language)).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
-- **Machine-Checked Safety, 10 Targets & Deterministic Self-Hosting**: Zero static verification hazards (vs 146 in Rust and 968 in C11) with built-in `--verify-native` and automatic mathematical proofs with zero unproven gaps ([real bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)), compiling to [10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a self-hosted 167-module compiler (`147` core + `20` opt-in ACR) certified at a byte-identical [Stage-2 == Stage-3 deterministic build](docs/language-intro.md#quickstart).
+- **Machine-Checked Safety, 10 Targets & Deterministic Self-Hosting**: Zero static verification hazards (vs 146 in Rust and 968 in C11) with built-in `--verify-native` and automatic mathematical proofs with zero unproven gaps ([real bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)), compiling to [10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) with a self-hosted 168-module compiler (`148` core + `20` opt-in ACR) certified at a byte-identical [Stage-2 == Stage-3 deterministic build](docs/language-intro.md#quickstart).
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -740,13 +740,13 @@ make check        # Full gate: test + examples + formal proof verification
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint charts & tables |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | All `alien` CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, flamegraph profiler, and property tester |
 | **[Debug Info (`-g`)](docs/DEBUG-INFO.md)** | DWARF 4 line tables, statement lines, CFI unwind tables, formal parameters, and `.symtab` for `gdb`, `addr2line`, and `perf` |
-| **[Compiler Internals](docs/internals.md)** | 167-module compiler layout (`147` core + `20` ACR), AIR pipeline ([AIR Spec](docs/AIR.md)), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues |
+| **[Compiler Internals](docs/internals.md)** | 168-module compiler layout (`148` core + `20` ACR), AIR pipeline ([AIR Spec](docs/AIR.md)), `-O1`/`-O2` passes, adaptive GC, Alien-S runtime, and known issues |
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 167 modular Stage-0 Alien compiler sources (`147` core + `20` opt-in ACR `xa_acr_*.aln` modules: frontend, AIR lowering/optimizer/register allocator, portable Alien-S runtime & OS PAL, `ELF64`/`Mach-O`/`COFF`/`Wasm` object writers, x86-64/AArch64/`wasm32` backends, and embedded stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 168 modular Stage-0 Alien compiler sources (`148` core + `20` opt-in ACR `xa_acr_*.aln` modules: frontend, AIR lowering/optimizer/register allocator, portable Alien-S runtime & OS PAL, `ELF64`/`Mach-O`/`COFF`/`Wasm` object writers, x86-64/AArch64/`wasm32` backends, and embedded stdlib) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
 - [`tools/`](tools/): 14 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`), Alien tooling scripts under [`tools/scripts/`](tools/scripts/), sharded tool sources, CI workflows ([`tools/ci/`](tools/ci/)), and the one-time Stage-0 C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)), 42 ACR green-actor networking and distributed modules (`lib/acr_*.aln`), and opt-in stack packages under [`lib/exp/`](lib/exp/README.md) (`390+` top-level utility modules plus [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mobile/`](lib/exp/mobile/), [`ml/`](lib/exp/ml/), and [`dw/`](lib/exp/dw/)).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and Alien-Mobile (`ext/mobile/`).
