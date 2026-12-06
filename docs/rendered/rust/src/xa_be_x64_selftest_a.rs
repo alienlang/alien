@@ -10641,7 +10641,7 @@ pub fn xa_be_x64_air_elf_cli() -> Val {
         vec![4, 0, 231],
         vec![53]
     ];
-    let sst = xa_stream_add_ir(xa_append_fast(start_ir, fn_ir), 4194304, xa_stream_new(176, None));
+    let sst = xa_stream_add_ir(xa_append_fast(start_ir, fn_ir), 4194304, xa_stream_new(xa_elf_code_off(), None));
     let udata = xa_append_fast(
         reverse(xa_cmod_xcmdata(cmod_out)),
         vec![vec![50], vec![0, "tc_stub"], vec![49, 4096]]

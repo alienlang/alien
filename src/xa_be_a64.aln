@@ -1410,8 +1410,14 @@
 
 ;; Test whether an assembler form is a data/directive item rather than an executable instruction.
 (def xa-be-a64-data-form-p (op)
-  (or (eq op 'lbl) (eq op 'align8) (eq op 'align16)
+  (or (eq op 'lbl) (eq op 'align8) (eq op 'align16) (eq op 'align32)
       (eq op 'u64) (eq op 'u64-lbl) (eq op 'addr) (eq op 'bytes) (eq op 'zeros)))
+
+;; Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
+(def- xa-be-a64-push-nops-enc (n acc)
+  (if (fx<= n 0)
+    acc
+    (xa-be-a64-push-nops-enc (fx- n 1) (cons (xa-pk-u32 3573751839) acc))))
 
 ;; Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
 (def xa-be-a64-bind-pending (pending vaddr code-p lbls)
@@ -1429,6 +1435,7 @@
       (lbl 0)
       (align8 (xa-be-a64-align-pad pos 8))
       (align16 (xa-be-a64-align-pad pos 16))
+      (align32 (xa-be-a64-align-pad pos 32))
       ((u64 u64-lbl addr) 8)
       (bytes (len (nth 1 form)))
       (zeros (let ((cnt (nth 1 form))) (if (fx> cnt 0) cnt 0)))
@@ -1447,8 +1454,8 @@
       (case op
         (lbl
          (xa-be-a64-layout-loop (cdr forms) pos vbase (cons (cadr form) pending) lbls))
-        ((align8 align16)
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+        ((align8 align16 align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-layout-loop (cdr forms) (fx+ pos pad) vbase pending lbls)))
         ((u64 u64-lbl addr bytes zeros)
          (let ((sz (xa-be-a64-form-size form pos)))
@@ -1522,62 +1529,70 @@
            (xa-be-a64-layout-code-fixpoint (cdr wr) start-pos vbase)
            (list (car lay) (cdr lay) forms)))))))
 
-;; Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks.
-(def xa-be-a64-encode-loop (forms pos vbase lbls acc)
+;; Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+;; Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+(def xa-be-a64-encode-loop-ex (forms pos vbase lbls code-p acc)
   (if (null forms)
     acc
     (let* ((form (car forms))
            (op (car form)))
       (case op
-        (lbl (xa-be-a64-encode-loop (cdr forms) pos vbase lbls acc))
-        ((align8 align16)
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos pad) vbase lbls (xa-push-zeros-raw pad acc))))
+        (lbl (xa-be-a64-encode-loop-ex (cdr forms) pos vbase lbls code-p acc))
+        ((align8 align16 align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos pad) vbase lbls code-p
+             (if (and code-p (eq op 'align32) (fx= (fxand pad 3) 0))
+               (xa-be-a64-push-nops-enc (fxshr pad 2) acc)
+               (xa-push-zeros-raw pad acc)))))
         (zeros
          (let ((cnt (nth 1 form)))
            (if (fx> cnt 0)
-             (xa-be-a64-encode-loop (cdr forms) (+ pos cnt) vbase lbls (xa-push-zeros-raw cnt acc))
-             (xa-be-a64-encode-loop (cdr forms) pos vbase lbls acc))))
+             (xa-be-a64-encode-loop-ex (cdr forms) (+ pos cnt) vbase lbls code-p (xa-push-zeros-raw cnt acc))
+             (xa-be-a64-encode-loop-ex (cdr forms) pos vbase lbls code-p acc))))
         (bytes
          (let ((s (nth 1 form)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos (len s)) vbase lbls (xa-push-ascii-raw s acc))))
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos (len s)) vbase lbls code-p (xa-push-ascii-raw s acc))))
         (u64
-         (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls (xa-push-u64-raw (nth 1 form) acc)))
+         (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p (xa-push-u64-raw (nth 1 form) acc)))
         ((u64-lbl addr)
          (let* ((tgt (xa-be-a64-lookup-lbl (nth 1 form) lbls nil))
                 (addend (if (fx>= (xa-list-len form) 3) (nth 2 form) 0)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls (xa-push-u64-raw (+ tgt addend) acc))))
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p (xa-push-u64-raw (+ tgt addend) acc))))
         (adr-lbl
          (let ((ws (xa-be-a64-adrp-words (nth 1 form) (nth 2 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         (adr-lbl-add
          (let ((ws (xa-be-a64-adrp-add-words (nth 1 form) (nth 2 form) (nth 3 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         (adr-ldr-x
          (let ((ws (xa-be-a64-adrp-ldr-words (nth 1 form) (nth 2 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         (adr-str-x
          (let ((ws (xa-be-a64-adrp-str-words (nth 1 form) (nth 2 form) (nth 3 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         (bcond-far
          (let ((ws (xa-be-a64-bcond-far-words (nth 1 form) (nth 2 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         ((cbz-far cbnz-far)
          (let ((ws (xa-be-a64-cbz-far-words (eq op 'cbnz-far) (nth 1 form) (nth 2 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         ((tbz-far tbnz-far)
          (let ((ws (xa-be-a64-tbz-far-words (eq op 'tbnz-far) (nth 1 form) (nth 2 form) (nth 3 form) (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 8) vbase lbls
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p
              (cons (xa-pk-u32 (cdr ws)) (cons (xa-pk-u32 (car ws)) acc)))))
         (else
          (let ((w (xa-be-a64-inst-word form (+ vbase pos) lbls)))
-           (xa-be-a64-encode-loop (cdr forms) (+ pos 4) vbase lbls (cons (xa-pk-u32 w) acc))))))))
+           (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 4) vbase lbls code-p (cons (xa-pk-u32 w) acc))))))))
+
+;; Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
+(def xa-be-a64-encode-loop (forms pos vbase lbls acc)
+  (xa-be-a64-encode-loop-ex forms pos vbase lbls t acc))
 
 ;; Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
 (def xa-be-a64-push-ehdr (entry phnum acc)
@@ -1615,11 +1630,11 @@
     (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
 
 ;; Two-segment static Linux AArch64 ELF64 writer:
-;; Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+;; Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 ;; Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 (def xa-be-a64-emit-elf (code-forms data-forms bss-size)
   (let* ((vbase 4194304)
-         (code-off 176)
+         (code-off (xa-elf-code-off))
          (cinfo (xa-be-a64-layout-code-fixpoint code-forms code-off vbase))
          (code-end (nth 0 cinfo))
          (tbl1 (nth 1 cinfo))
@@ -1638,10 +1653,11 @@
          (r0 (xa-be-a64-push-ehdr entry 2 nil))
          (r1 (xa-be-a64-push-phdr 5 0 vbase code-end code-end 65536 r0))
          (r2 (xa-be-a64-push-phdr 6 data-off data-vaddr data-sz dmemsz 65536 r1))
-         (r3 (xa-be-a64-encode-loop wcode code-off vbase tbl3 r2))
+         (r2p (xa-push-zeros-raw (xa-elf-hdr-pad code-off 176) r2))
+         (r3 (xa-be-a64-encode-loop wcode code-off vbase tbl3 r2p))
          (gap (- data-off code-end))
          (r4 (xa-push-zeros-raw gap r3))
-         (r5 (xa-be-a64-encode-loop data-forms 0 data-vaddr tbl3 r4))
+         (r5 (xa-be-a64-encode-loop-ex data-forms 0 data-vaddr tbl3 nil r4))
          (tot-bytes (+ data-off data-sz)))
     (cons tot-bytes (reverse r5))))
 
@@ -1774,10 +1790,13 @@
         (case op
           (lbl
            (xa-be-a64-obj-encode-code-loop (cdr forms) pos oenv bytes-acc trels-acc ext-st))
-          ((align8 align16)
-           (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+          ((align8 align16 align32)
+           (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos pad) oenv
-               (xa-push-zeros-raw pad bytes-acc) trels-acc ext-st)))
+               (if (and (eq op 'align32) (fx= (fxand pad 3) 0))
+                 (xa-be-a64-push-nops-enc (fxshr pad 2) bytes-acc)
+                 (xa-push-zeros-raw pad bytes-acc))
+               trels-acc ext-st)))
           (zeros
            (let ((cnt (cadr form)))
              (if (fx> cnt 0)
@@ -1894,8 +1913,8 @@
       (case op
         (lbl
          (xa-be-a64-obj-encode-data (cdr forms) pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc))
-        ((align8 align16)
-         (let ((pad (xa-be-a64-align-pad pos (if (eq op 'align16) 16 8))))
+        ((align8 align16 align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos pad) text-lbls data-lbls bss-lbls ext-set
              (xa-push-zeros-raw pad bytes-acc) drels-acc)))
         (zeros

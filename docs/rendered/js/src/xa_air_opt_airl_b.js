@@ -4313,7 +4313,7 @@ function xaAirOptLFn(fn0) {
  * (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
  */
 function xaAirOptLFnCore(fn0) {
-  const fn = xaAirOptKbFn(xaAirOptLKindGuardFold(fn0));
+  const fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptLKindGuardFold(fn0)));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);

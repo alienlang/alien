@@ -698,7 +698,7 @@ fn xa_acr_c_stage2_rt(u_refs: Val, cmod0b: Val, bclo_refs0: Val) -> Val {
     let rt_fn_lbl_map = nth(3, raw);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
     let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None);
-    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(176, None));
+    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(xa_elf_code_off(), None));
     let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
     let sst1 = (if stubs.is_none() { sst1a } else { xa_stream_add_ir(stubs, 4194304, sst1a) });
     let rpr = xa_air_par_lower_compile_rt(

@@ -642,7 +642,22 @@ export function xaBeX64EmitAluGpr(rrOp: unknown, riOp: unknown, dstXloc: unknown
       ? (al_eq(xaAirVOpTag(opB), sym("imm-i")) ? xaBeX64I32Fits(xaAirVOpArg1(opB)) : null)
       : null
   );
-  if (((rrOp === 24n) &&
+  if (((rrOp === 26n) &&
+    al_truthy(xaBeX64W64P(dty)) &&
+    al_eq(xaAirVOpTag(opB), sym("imm-i")) &&
+    al_equal(xaAirVOpArg1(opB), 4294967295n))) {
+    const rD = ((dg >= 0n) ? dg : 11n);
+    if ((ag >= 0n)) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([56n, rD, ag], __th_1);
+      return xaBeX64StoreGpr(dstXloc, rD, __th_2);
+    } else {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opA, rD, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeX64Emit([56n, rD, rD], __th_2);
+      return xaBeX64StoreGpr(dstXloc, rD, __th_3);
+    }
+  } else if (((rrOp === 24n) &&
     al_eq(xaAirVOpTag(opA), sym("imm-i")) &&
     al_equal(xaAirVOpArg1(opA), 0n) &&
     al_truthy(bVarP))) {
