@@ -12900,6 +12900,43 @@
 (def xa-air-v-check-unique-blks (blocks b nb in-edges-m valtbl fn-name errs)
   (xa-air-v-check-unique-blks-uses blocks b nb in-edges-m valtbl (map) fn-name errs))
 
+;; Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+;; recent entries to stay linear on pathological identical-content tables, or nil.
+(def xa-air-l-ident-find (ents src lim)
+  (cond
+    ((or (null ents) (fx<= lim 0)) nil)
+    ((eq (car (car ents)) src) (cdr (car ents)))
+    (t (xa-air-l-ident-find (cdr ents) src (fx- lim 1)))))
+
+;; Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+;; O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+(def xa-air-l-ident-bkey (kind payload)
+  (cond
+    ((equal kind "vec")
+     (if (xa-air-l-small-sexp-p payload nil 128)
+       (cat "QV:" (xa-std-format-sexp payload))
+       (cat "QVL:" (number-to-string (vec-len payload)))))
+    ((xa-air-l-small-sexp-p payload nil 128)
+     (cat "QP:" (xa-std-format-sexp payload)))
+    ((symbolp (car payload)) (cat "QPL:S:" (symbol-to-string (car payload))))
+    (t "QPL:")))
+
+;; Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+;; content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+(def xa-air-l-ident-data (pfx kind src payload st)
+  (let* ((tbl (xa-air-l-st-datatbl st))
+         (bkey (xa-air-l-ident-bkey kind payload))
+         (ents (get tbl bkey))
+         (hit (xa-air-l-ident-find ents src 256)))
+    (if (not (null hit))
+      (cons hit st)
+      (let* ((did (xa-air-l-st-dataid st))
+             (lbl (cat pfx (number-to-string did)))
+             (ntbl (put tbl bkey (cons (cons src lbl) ents)))
+             (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
+             (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
+        (cons lbl st1)))))
+
 
 ;;; xa_air_fmt.aln: AIR S-expression parser and canonical printer (Stage-0)
 
@@ -20260,14 +20297,6 @@
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
 
-;; Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
-(def xa-air-l-alloc-data (pfx kind payload st)
-  (let* ((did (xa-air-l-st-dataid st))
-         (lbl (cat pfx (number-to-string did)))
-         (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
-         (st1 (xa-air-l-st-set-data st (xa-air-l-st-datatbl st) ndata (fx+ did 1))))
-    (cons lbl st1)))
-
 ;; Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
 (def xa-air-l-small-vec-push (v i n stk)
   (if (fx>= i n)
@@ -20470,25 +20499,25 @@
     (xa-air-l-ml-loop (list (list 'v x)) nil)
     x))
 
-;; Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
-;; formatting on giant literal tables) and emit an `h.const` referencing its label. No `(kind pair)` fact is
-;; attached: speculative tag-5 header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven
-;; dead would then be bounds-checked against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
-(def xa-air-l-emit-pair-data (p0 st)
+;; Emit a quoted cons-list constant keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label). No `(kind pair)` fact is attached: speculative tag-5
+;; header reads (`rt_b_at`, `vecp`) inside a branch the optimizer has not yet proven dead would then be bounds-checked
+;; against the pair window `[-1..15]` and rejected by `xa-air-verify-mod`.
+(def xa-air-l-emit-pair-data-src (src p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
-         (dr (if (xa-air-l-small-sexp-p p nil 128)
-               (xa-air-l-intern-data "pair_" "pair" (cat "P:" (xa-std-format-sexp p)) p st)
-               (xa-air-l-alloc-data "pair_" "pair" p st))))
+         (dr (xa-air-l-ident-data "pair_" "pair" src p st)))
     (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
 
-;; Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
-;; referencing its label with `(kind vec)` fact.
-(def xa-air-l-emit-vec-data (v0 st)
+;; Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
+;; `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
+(def xa-air-l-emit-vec-data-src (src v0 st)
   (let* ((v (xa-air-l-materialize-vec-lits v0))
-         (dr (if (xa-air-l-small-sexp-p v nil 128)
-               (xa-air-l-intern-data "vec_" "vec" (cat "V:" (xa-std-format-sexp v)) v st)
-               (xa-air-l-alloc-data "vec_" "vec" v st))))
+         (dr (xa-air-l-ident-data "vec_" "vec" src v st)))
     (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "vec")) (cdr dr))))
+
+;; Emit a constant vector literal keyed by `v0`'s own object identity.
+(def xa-air-l-emit-vec-data (v0 st)
+  (xa-air-l-emit-vec-data-src v0 v0 st))
 
 ;; Emit an `h.const` producing an immediate symbol value.
 (def xa-air-l-emit-sym (s st)
@@ -21549,12 +21578,12 @@
     ((f64p qval) (xa-air-l-emit-f64 qval st))
     ((stringp qval) (xa-air-l-emit-str-const qval st))
     ((symbolp qval) (xa-air-l-emit-sym (symbol-to-string qval) st))
-    ((vecp qval) (xa-air-l-emit-vec-data qval st))
+    ((vecp qval) (xa-air-l-emit-vec-data-src qval qval st))
     ((pairp qval)
      (if (and (xa-air-proper-list-p qval) (symbolp (car qval))
               (xa-air-l-sym-eq (car qval) "__xa_vec_lit"))
-       (xa-air-l-emit-vec-data (xa-air-list-to-vec (cdr qval)) st)
-       (xa-air-l-emit-pair-data qval st)))
+       (xa-air-l-emit-vec-data-src qval (xa-air-list-to-vec (cdr qval)) st)
+       (xa-air-l-emit-pair-data-src qval qval st)))
     (t (xa-air-l-emit-nil st))))
 
 ;;; ============================================================================
@@ -25087,8 +25116,7 @@
 (def xa-air-l-wide-call-form (fexpr args)
   (list (string-to-symbol "__xa_b_apply") fexpr (cons (string-to-symbol "__xa_b_list") args)))
 
-;; Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
-;; control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
+;; Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 (def xa-air-l-eval-call (expr env in-tail want-mv kstk st)
   (if (not (xa-air-proper-list-p expr))
     (xa-air-l-cont (list 'err "air-lower: improper list in call") kstk st)
@@ -25103,280 +25131,291 @@
                (argc (xa-list-len args))
                (fn-sigs (xa-air-l-st-fnsigs st))
                (c0 (if (fx> (len hn) 0) (char-code-at hn 0) 0)))
-          (cond
-            ((not (xa-air-l-special-c0-p c0))
-             (xa-air-l-eval-call-planned hd hn argc args env fn-sigs in-tail want-mv kstk st))
-            ;; 1. Special forms
-            ((equal hn "quote")
-             (if (not (fx= argc 1))
-               (xa-air-l-cont (list 'err "air-lower: quote expects 1 arg") kstk st)
-               (let ((qr (xa-air-l-quote-eval (car args) st)))
-                 (xa-air-l-return (list 'ok (car qr)) in-tail want-mv kstk (cdr qr)))))
-            ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-             (let ((r (xa-air-l-emit-vec-data (xa-air-list-to-vec args) st)))
-               (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
-            ((and (fx= c0 95) (equal hn "__xa_ffi_cb"))
-             (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
-            ((and (fx= c0 95) (equal hn "__xa_uniq"))
-             (cond
-               ((fx< argc 2) (xa-air-l-cont (list 'err "air-lower: malformed __xa_uniq") kstk st))
-               ((or in-tail (not (equal want-mv 1)) (not (stringp (car args))))
-                (xa-air-l-eval (nth 1 args) env in-tail want-mv kstk st))
-               (t (xa-air-l-eval (nth 1 args) env nil 1 (cons (list 'uniq-mark (car args)) kstk) st))))
-            ((equal hn "lambda")
-             (if (fx< argc 2)
-               (xa-air-l-cont (list 'err "air-lower: lambda requires params and body") kstk st)
-               (let ((lr (xa-air-l-lower-lambda (car args) (cdr args) env st)))
-                 (if (xa-air-err-p (car lr))
-                   (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
-                   (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr))))))
-            ((and (fx= c0 95) (equal hn "__xa_while"))
-             (if (fx< argc 1)
-               (xa-air-l-cont (list 'err "air-lower: __xa_while requires condition") kstk st)
-               (let* ((brh (xa-air-l-fresh-blk "wh_" st))
-                      (hdr-b (car brh))
-                      (brb (xa-air-l-fresh-blk "wb_" (cdr brh)))
-                      (body-b (car brb))
-                      (brx (xa-air-l-fresh-blk "wx_" (cdr brb)))
-                      (exit-b (car brx))
-                      (st1 (cdr brx)))
-                 (->> st1
-                   (xa-air-l-close-blk (xa-air-l-jump-term hdr-b nil st1))
-                   (xa-air-l-open-blk-mut hdr-b nil (list "loop-header"))
-                   (xa-air-l-eval-cond (car args)
-                     env
-                     body-b
-                     exit-b
-                     t
-                     t
-                     (cons (list 'while-after-cond body-b exit-b (cdr args) env in-tail want-mv hdr-b) kstk))))))
-            ((and (fx= c0 95) (equal hn "__xa_setq"))
-             (if (not (and (fx= argc 2) (symbolp (car args))))
-               (xa-air-l-cont (list 'err "air-lower: __xa_setq requires var and expr") kstk st)
-               (let* ((nm (symbol-to-string (car args)))
-                      (vh (xa-sb-get-val nm env)))
-                 (if (not (and (pairp vh) (eq (car vh) 'mut)))
-                   (xa-air-l-cont (list 'err (cat "air-lower: __xa_setq on non-mutable or unbound var " nm)) kstk st)
-                   (xa-air-l-eval (nth 1 args) env nil 1
-                     (cons (list 'setq-val (nth 1 vh) in-tail want-mv) kstk) st)))))
-            ((and (fx= c0 95) (equal hn "__xa_raw_f64_struct"))
-             (if (fx< argc 1)
-               (xa-air-l-cont (list 'err "air-lower: __xa_raw_f64_struct expects tag") kstk st)
-               (xa-air-l-eval-args (cdr args) env 'raw-f64-struct (list (car args) in-tail want-mv) kstk st)))
-            ((and (fx= c0 95) (equal hn "__xa_raw_i64_struct"))
-             (if (fx< argc 1)
-               (xa-air-l-cont (list 'err "air-lower: __xa_raw_i64_struct expects tag") kstk st)
-               (xa-air-l-eval-args (cdr args) env 'raw-i64-struct (list (car args) in-tail want-mv) kstk st)))
-            ((and (fx= c0 95) (equal hn "__xa_raw_f64_ref"))
-             (if (not (fx= argc 2))
-               (xa-air-l-cont (list 'err "air-lower: __xa_raw_f64_ref expects 2 args") kstk st)
-               (let* ((idx-e (nth 1 args))
-                      (ci (if (and (numberp idx-e) (fx>= idx-e 1) (fx<= idx-e 6)) idx-e nil))
-                      (knf (if (null ci) nil (xa-air-l-known-raw-struct-nf 120 (car args) env st)))
-                      (eval-list (if (null ci) args (list (car args)))))
-                 (xa-air-l-eval-args eval-list env 'raw-f64-ref
-                   (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
-            ((and (fx= c0 95) (equal hn "__xa_raw_i64_ref"))
-             (if (not (fx= argc 2))
-               (xa-air-l-cont (list 'err "air-lower: __xa_raw_i64_ref expects 2 args") kstk st)
-               (let* ((idx-e (nth 1 args))
-                      (ci (if (and (numberp idx-e) (fx>= idx-e 1) (fx<= idx-e 6)) idx-e nil))
-                      (knf (if (null ci) nil (xa-air-l-known-raw-struct-nf 152 (car args) env st)))
-                      (eval-list (if (null ci) args (list (car args)))))
-                 (xa-air-l-eval-args eval-list env 'raw-i64-ref
-                   (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
-            ((and (fx= c0 95) (equal hn "__xa_lam_ret"))
-             (let ((nr (xa-air-l-emit-nil st)))
-               (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
-            ((and (fx= c0 95) (equal hn "__xa_plain_vec_p"))
-             (if (not (fx= argc 1))
-               (xa-air-l-cont (list 'err "air-lower: __xa_plain_vec_p expects 1 arg") kstk st)
-               (xa-air-l-eval (nth 0 args) env nil 1
-                 (cons (list 'plain-vec-p in-tail want-mv) kstk) st)))
-            ((and (fx= c0 95) (or (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p")))
-           (let ((sub (if (equal hn "__xa_raw_f64_struct_p") 120 152)))
-             (if (not (fx= argc 3))
-               (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects 3 args"))) kstk st)
-               (let ((nf (nth 1 args))
-                     (tag-sym (xa-air-l-unwrap-tag-sym (nth 2 args))))
-                 (cond
-                   ((or (not (numberp nf)) (f64p nf) (< nf 0) (not (xa-air-l-fixnum-fits (+ nf 1))))
-                    (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects valid field count"))) kstk st))
-                   ((not (symbolp tag-sym))
-                    (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects quoted symbol tag"))) kstk st))
-                   (t
-                    (xa-air-l-eval (nth 0 args) env nil 1
-                      (cons (list 'raw-struct-p sub nf tag-sym in-tail want-mv) kstk) st)))))))
-            ((equal hn "->>")
-             (if (fx< argc 1)
-               (xa-air-l-cont (list 'err "air-lower: ->> requires at least 1 argument") kstk st)
-               (let ((vr (xa-air-l-validate-thread-steps (cdr args))))
-                 (cond
-                   ((xa-air-err-p vr)
-                    (xa-air-l-cont (list 'err (cdr vr)) kstk st))
-                   ((null (cdr args))
-                    (xa-air-l-eval (car args) env in-tail want-mv kstk st))
-                   (t
-                    (xa-air-l-eval (car args) env nil 1
-                      (cons (list 'thread-step (cdr args) env in-tail want-mv) kstk) st))))))
-            ((equal hn "progn")
-             (xa-air-l-eval-seq args env in-tail want-mv kstk st))
-            ((equal hn "let")
-             (cond
-               ((fx< argc 1) (xa-air-l-cont (list 'err "air-lower: let requires bindings") kstk st))
-               ((not (xa-air-proper-list-p (car args)))
-                (xa-air-l-cont (list 'err "air-lower: let bindings must be proper list") kstk st))
-               (t
-                (let ((cr (xa-air-l-check-let-binds (car args) (map))))
-                  (cond
-                    ((xa-air-err-p cr)
-                     (xa-air-l-cont (list 'err (cdr cr)) kstk st))
-                    ((null (car args))
-                     (xa-air-l-eval-seq (cdr args) env in-tail want-mv kstk st))
-                    (t
-                     (let ((b0 (xa-air-l-let-bind-name (car (car args)))))
-                       (xa-air-l-eval (nth 1 b0) env nil 1
-                         (cons (list 'let-rhs (car b0) (cdr (car args)) nil (cdr args) env in-tail want-mv) kstk)
-                         st))))))))
-            ((equal hn "let*")
-             (cond
-               ((fx< argc 1) (xa-air-l-cont (list 'err "air-lower: let* requires bindings") kstk st))
-               ((not (xa-air-proper-list-p (car args)))
-                (xa-air-l-cont (list 'err "air-lower: let* bindings must be proper list") kstk st))
-               ((null (car args))
-                (xa-air-l-eval-seq (cdr args) env in-tail want-mv kstk st))
-               (t
-                (let ((b0 (xa-air-l-let-bind-name (car (car args)))))
-                  (if (null b0)
-                    (xa-air-l-cont (list 'err "air-lower: malformed let* binding") kstk st)
-                    (let ((k1 (if (null (xa-air-l-st-setqnames st))
-                                kstk
-                                (cons (list 'restore-mkeys (xa-air-l-st-mutkeys st)) kstk))))
-                      (xa-air-l-eval (nth 1 b0) env nil 1
-                        (cons (list 'letstar-rhs (car b0) (cdr (car args)) (cdr args) env in-tail want-mv) k1)
-                        st)))))))
-            ((equal hn "if")
-             (if (or (fx< argc 2) (fx> argc 3))
-               (xa-air-l-cont (list 'err "air-lower: if expects 2 or 3 arguments") kstk st)
-               (let* ((tst (nth 0 args))
-                      (thn (nth 1 args))
-                      (els (if (fx= argc 3) (nth 2 args) nil))
-                      (brt (xa-air-l-fresh-blk "thn_" st))
-                      (thn-b (car brt))
-                      (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
-                      (els-b (car bre))
-                      (st1 (cdr bre)))
-                 (xa-air-l-eval-cond tst env thn-b els-b t t
-                   (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
-                   st1))))
-            ((equal hn "cond")
-             (if (null args)
-               (let ((nr (xa-air-l-emit-nil st)))
-                 (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
-               (let* ((brj (xa-air-l-fresh-blk "cdj_" st))
-                      (jblk (car brj))
-                      (st1 (cdr brj)))
-                 (xa-air-l-step-cond-clause args env in-tail want-mv jblk 0 kstk st1))))
-            ((equal hn "case")
-             (if (fx< argc 1)
-               (xa-air-l-cont (list 'err "air-lower: case expects subject") kstk st)
-               (xa-air-l-eval (car args) env nil 1
-                 (cons (list 'case-subj (cdr args) env in-tail want-mv) kstk) st)))
-            ((equal hn "and")
-             (cond
-               ((null args)
-                (let ((tr (xa-air-l-emit-t st)))
-                  (xa-air-l-return (list 'ok (car tr)) in-tail want-mv kstk (cdr tr))))
-               ((null (cdr args))
-                (xa-air-l-eval (car args) env in-tail want-mv kstk st))
-               (t
-                (let* ((brj (xa-air-l-fresh-blk "anj_" st))
-                       (jblk (car brj))
-                       (st1 (cdr brj)))
-                  (xa-air-l-eval (car args) env nil 1
-                    (cons (list 'and-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
-            ((equal hn "or")
-             (cond
-               ((null args)
-                (let ((nr (xa-air-l-emit-nil st)))
-                  (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
-               ((null (cdr args))
-                (xa-air-l-eval (car args) env in-tail want-mv kstk st))
-               (t
-                (let* ((brj (xa-air-l-fresh-blk "orj_" st))
-                       (jblk (car brj))
-                       (st1 (cdr brj)))
-                  (xa-air-l-eval (car args) env nil 1
-                    (cons (list 'or-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
-            ((equal hn "values")
-             (if (fx> argc 8)
-               (xa-air-l-cont (list 'err "values: more than 8 return values not supported") kstk st)
-               (xa-air-l-eval-args args env 'values (list in-tail want-mv) kstk st)))
-            ((or (equal hn "mv-let") (equal hn "bind"))
-             (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
-               (xa-air-l-cont (list 'err "air-lower: mv-let requires var list and producer") kstk st)
-               (let* ((vars (car args))
-                      (vr (xa-air-l-check-mv-vars vars (map))))
-                 (if (xa-air-err-p vr)
-                   (xa-air-l-cont (list 'err (cdr vr)) kstk st)
-                   (let* ((nv (xa-list-len vars))
-                          (prod (nth 1 args))
-                          (body (cdr (cdr args))))
-                     ;; A producer returns at most 8 values, so binders past the 8th are always nil:
-                     ;; receive 8 and let `mvlet-prod` (xa-air-l-res-to-vars) pad the rest with nil.
-                     (xa-air-l-eval prod env nil (cond ((fx> nv 8) 8) ((fx> nv 0) nv) (t 1))
-                       (cons (list 'mvlet-prod vars nv body env in-tail want-mv) kstk) st))))))
-            ((equal hn "with-arena")
-             (if (null args)
-               (let ((nr (xa-air-l-emit-nil st)))
-                 (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
-               (let* ((old-ad (xa-air-l-st-adepth st))
-                      (st1 (xa-air-l-emit-0 "h.arena.enter" nil st))
-                      (st2 (xa-air-l-st-set-adepth st1 (fx+ old-ad 1)))
-                      (bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st2)) want-mv)))
-                 (xa-air-l-eval-seq args env nil bmv
-                   (cons (list 'arena-end old-ad in-tail want-mv) kstk) st2))))
-            ((equal hn "catch-return")
-             (if (null args)
-               (let ((nr (xa-air-l-emit-nil st)))
-                 (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
-               (let ((bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st)) want-mv)))
-                 (if (fx> bmv 8)
-                   (xa-air-l-cont (list 'err "air-lower: catch-return exceeds max 8 values") kstk st)
-                   (let* ((brh (xa-air-l-fresh-blk "ch_" st))
-                          (hblk (car brh))
-                          (brj (xa-air-l-fresh-blk "cj_" (cdr brh)))
-                          (jblk (car brj))
-                          (st1 (cdr brj))
-                          (old-cs (xa-air-l-st-cstack st1))
-                          (cur-ad (xa-air-l-st-adepth st1))
-                          (catch-mkeys (xa-air-l-st-mutkeys st1))
-                          (pre-mvals (xa-air-l-st-mutvals st1))
-                          (st2 (xa-air-l-emit-0 "h.catch.enter" (list (list 'blk-ref hblk nil)) st1))
-                          (handler (if (fx> bmv 1) hblk nil))
-                          (st3 (xa-air-l-st-set-cstack st2 (cons (list jblk cur-ad bmv catch-mkeys handler) old-cs))))
-                     (xa-air-l-eval-seq args env nil bmv
-                       (cons (list 'catch-end hblk jblk bmv old-cs in-tail want-mv catch-mkeys pre-mvals) kstk) st3))))))
-            ((equal hn "return-val")
-             (let ((cs (xa-air-l-st-cstack st)))
-               (cond
-                 ((fx> argc 1)
-                  (xa-air-l-cont (list 'err "air-lower: return-val expects at most 1 arg") kstk st))
-                 ((null args)
-                  (let ((nr (xa-air-l-emit-nil st)))
-                    (xa-air-l-cont (list 'ok (car nr)) (cons (list 'ret-val-done) kstk) (cdr nr))))
-                 ((not (null cs))
-                  (let ((cmv (nth 2 (car cs))))
-                    (xa-air-l-eval (car args) env nil cmv (cons (list 'ret-val-done) kstk) st)))
-                 (t
-                  (let ((rmv (xa-air-l-retcnt-capacity (xa-air-l-infer-expr-retcnt (car args) env (cons fn-sigs t)))))
-                    (if (fx> rmv 8)
-                      (xa-air-l-cont (list 'err "air-lower: return-val exceeds max 8 return values") kstk st)
-                      (xa-air-l-eval (car args) env nil rmv (cons (list 'ret-val-done) kstk) st)))))))
+          (if (xa-air-l-special-c0-p c0)
+            (xa-air-l-eval-call-literal expr hd hn argc c0 args env fn-sigs in-tail want-mv kstk st)
+            (xa-air-l-eval-call-planned hd hn argc args env fn-sigs in-tail want-mv kstk st)))))))
 
-            ;; 2/3/4. Env closure, user fn-sigs, builtins (exact Lisp-1 precedence)
+;; Lower literals, lambdas and internal forms before dispatching surface control forms.
+(def xa-air-l-eval-call-literal (expr hd hn argc c0 args env fn-sigs in-tail want-mv kstk st)
+  (cond
+    ((equal hn "quote")
+     (if (not (fx= argc 1))
+       (xa-air-l-cont (list 'err "air-lower: quote expects 1 arg") kstk st)
+       (let ((qr (xa-air-l-quote-eval (car args) st)))
+         (xa-air-l-return (list 'ok (car qr)) in-tail want-mv kstk (cdr qr)))))
+    ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
+     (let ((r (xa-air-l-emit-vec-data-src expr (xa-air-list-to-vec args) st)))
+       (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+    ((and (fx= c0 95) (equal hn "__xa_ffi_cb"))
+     (xa-air-l-lower-ffi-cb expr in-tail want-mv kstk st))
+    ((and (fx= c0 95) (equal hn "__xa_uniq"))
+     (cond
+       ((fx< argc 2) (xa-air-l-cont (list 'err "air-lower: malformed __xa_uniq") kstk st))
+       ((or in-tail (not (equal want-mv 1)) (not (stringp (car args))))
+        (xa-air-l-eval (nth 1 args) env in-tail want-mv kstk st))
+       (t (xa-air-l-eval (nth 1 args) env nil 1 (cons (list 'uniq-mark (car args)) kstk) st))))
+    ((equal hn "lambda")
+     (if (fx< argc 2)
+       (xa-air-l-cont (list 'err "air-lower: lambda requires params and body") kstk st)
+       (let ((lr (xa-air-l-lower-lambda (car args) (cdr args) env st)))
+         (if (xa-air-err-p (car lr))
+           (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
+           (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr))))))
+    ((and (fx= c0 95) (equal hn "__xa_while"))
+     (if (fx< argc 1)
+       (xa-air-l-cont (list 'err "air-lower: __xa_while requires condition") kstk st)
+       (let* ((brh (xa-air-l-fresh-blk "wh_" st))
+              (hdr-b (car brh))
+              (brb (xa-air-l-fresh-blk "wb_" (cdr brh)))
+              (body-b (car brb))
+              (brx (xa-air-l-fresh-blk "wx_" (cdr brb)))
+              (exit-b (car brx))
+              (st1 (cdr brx)))
+         (->> st1
+           (xa-air-l-close-blk (xa-air-l-jump-term hdr-b nil st1))
+           (xa-air-l-open-blk-mut hdr-b nil (list "loop-header"))
+           (xa-air-l-eval-cond (car args)
+             env
+             body-b
+             exit-b
+             t
+             t
+             (cons (list 'while-after-cond body-b exit-b (cdr args) env in-tail want-mv hdr-b) kstk))))))
+    ((and (fx= c0 95) (equal hn "__xa_setq"))
+     (if (not (and (fx= argc 2) (symbolp (car args))))
+       (xa-air-l-cont (list 'err "air-lower: __xa_setq requires var and expr") kstk st)
+       (let* ((nm (symbol-to-string (car args)))
+              (vh (xa-sb-get-val nm env)))
+         (if (not (and (pairp vh) (eq (car vh) 'mut)))
+           (xa-air-l-cont (list 'err (cat "air-lower: __xa_setq on non-mutable or unbound var " nm)) kstk st)
+           (xa-air-l-eval (nth 1 args) env nil 1
+             (cons (list 'setq-val (nth 1 vh) in-tail want-mv) kstk) st)))))
+    ((and (fx= c0 95) (equal hn "__xa_raw_f64_struct"))
+     (if (fx< argc 1)
+       (xa-air-l-cont (list 'err "air-lower: __xa_raw_f64_struct expects tag") kstk st)
+       (xa-air-l-eval-args (cdr args) env 'raw-f64-struct (list (car args) in-tail want-mv) kstk st)))
+    ((and (fx= c0 95) (equal hn "__xa_raw_i64_struct"))
+     (if (fx< argc 1)
+       (xa-air-l-cont (list 'err "air-lower: __xa_raw_i64_struct expects tag") kstk st)
+       (xa-air-l-eval-args (cdr args) env 'raw-i64-struct (list (car args) in-tail want-mv) kstk st)))
+    ((and (fx= c0 95) (equal hn "__xa_raw_f64_ref"))
+     (if (not (fx= argc 2))
+       (xa-air-l-cont (list 'err "air-lower: __xa_raw_f64_ref expects 2 args") kstk st)
+       (let* ((idx-e (nth 1 args))
+              (ci (if (and (numberp idx-e) (fx>= idx-e 1) (fx<= idx-e 6)) idx-e nil))
+              (knf (if (null ci) nil (xa-air-l-known-raw-struct-nf 120 (car args) env st)))
+              (eval-list (if (null ci) args (list (car args)))))
+         (xa-air-l-eval-args eval-list env 'raw-f64-ref
+           (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+    ((and (fx= c0 95) (equal hn "__xa_raw_i64_ref"))
+     (if (not (fx= argc 2))
+       (xa-air-l-cont (list 'err "air-lower: __xa_raw_i64_ref expects 2 args") kstk st)
+       (let* ((idx-e (nth 1 args))
+              (ci (if (and (numberp idx-e) (fx>= idx-e 1) (fx<= idx-e 6)) idx-e nil))
+              (knf (if (null ci) nil (xa-air-l-known-raw-struct-nf 152 (car args) env st)))
+              (eval-list (if (null ci) args (list (car args)))))
+         (xa-air-l-eval-args eval-list env 'raw-i64-ref
+           (list ci in-tail want-mv (and (numberp knf) (fx<= ci knf))) kstk st))))
+    ((and (fx= c0 95) (equal hn "__xa_lam_ret"))
+     (let ((nr (xa-air-l-emit-nil st)))
+       (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
+    ((and (fx= c0 95) (equal hn "__xa_plain_vec_p"))
+     (if (not (fx= argc 1))
+       (xa-air-l-cont (list 'err "air-lower: __xa_plain_vec_p expects 1 arg") kstk st)
+       (xa-air-l-eval (nth 0 args) env nil 1
+         (cons (list 'plain-vec-p in-tail want-mv) kstk) st)))
+    ((and (fx= c0 95) (or (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p")))
+   (let ((sub (if (equal hn "__xa_raw_f64_struct_p") 120 152)))
+     (if (not (fx= argc 3))
+       (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects 3 args"))) kstk st)
+       (let ((nf (nth 1 args))
+             (tag-sym (xa-air-l-unwrap-tag-sym (nth 2 args))))
+         (cond
+           ((or (not (numberp nf)) (f64p nf) (< nf 0) (not (xa-air-l-fixnum-fits (+ nf 1))))
+            (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects valid field count"))) kstk st))
+           ((not (symbolp tag-sym))
+            (xa-air-l-cont (list 'err (cat "air-lower: " (cat hn " expects quoted symbol tag"))) kstk st))
+           (t
+            (xa-air-l-eval (nth 0 args) env nil 1
+              (cons (list 'raw-struct-p sub nf tag-sym in-tail want-mv) kstk) st)))))))
+    (t (xa-air-l-eval-call-control hd hn argc args env fn-sigs in-tail want-mv kstk st))))
+
+;; Lower lexical bindings, branches, sequencing and multiple-value forms.
+(def xa-air-l-eval-call-control (hd hn argc args env fn-sigs in-tail want-mv kstk st)
+  (cond
+    ((equal hn "->>")
+     (if (fx< argc 1)
+       (xa-air-l-cont (list 'err "air-lower: ->> requires at least 1 argument") kstk st)
+       (let ((vr (xa-air-l-validate-thread-steps (cdr args))))
+         (cond
+           ((xa-air-err-p vr)
+            (xa-air-l-cont (list 'err (cdr vr)) kstk st))
+           ((null (cdr args))
+            (xa-air-l-eval (car args) env in-tail want-mv kstk st))
+           (t
+            (xa-air-l-eval (car args) env nil 1
+              (cons (list 'thread-step (cdr args) env in-tail want-mv) kstk) st))))))
+    ((equal hn "progn")
+     (xa-air-l-eval-seq args env in-tail want-mv kstk st))
+    ((equal hn "let")
+     (cond
+       ((fx< argc 1) (xa-air-l-cont (list 'err "air-lower: let requires bindings") kstk st))
+       ((not (xa-air-proper-list-p (car args)))
+        (xa-air-l-cont (list 'err "air-lower: let bindings must be proper list") kstk st))
+       (t
+        (let ((cr (xa-air-l-check-let-binds (car args) (map))))
+          (cond
+            ((xa-air-err-p cr)
+             (xa-air-l-cont (list 'err (cdr cr)) kstk st))
+            ((null (car args))
+             (xa-air-l-eval-seq (cdr args) env in-tail want-mv kstk st))
             (t
-             (xa-air-l-eval-call-planned hd hn argc args env fn-sigs in-tail want-mv kstk st))))))))
+             (let ((b0 (xa-air-l-let-bind-name (car (car args)))))
+               (xa-air-l-eval (nth 1 b0) env nil 1
+                 (cons (list 'let-rhs (car b0) (cdr (car args)) nil (cdr args) env in-tail want-mv) kstk)
+                 st))))))))
+    ((equal hn "let*")
+     (cond
+       ((fx< argc 1) (xa-air-l-cont (list 'err "air-lower: let* requires bindings") kstk st))
+       ((not (xa-air-proper-list-p (car args)))
+        (xa-air-l-cont (list 'err "air-lower: let* bindings must be proper list") kstk st))
+       ((null (car args))
+        (xa-air-l-eval-seq (cdr args) env in-tail want-mv kstk st))
+       (t
+        (let ((b0 (xa-air-l-let-bind-name (car (car args)))))
+          (if (null b0)
+            (xa-air-l-cont (list 'err "air-lower: malformed let* binding") kstk st)
+            (let ((k1 (if (null (xa-air-l-st-setqnames st))
+                        kstk
+                        (cons (list 'restore-mkeys (xa-air-l-st-mutkeys st)) kstk))))
+              (xa-air-l-eval (nth 1 b0) env nil 1
+                (cons (list 'letstar-rhs (car b0) (cdr (car args)) (cdr args) env in-tail want-mv) k1)
+                st)))))))
+    ((equal hn "if")
+     (if (or (fx< argc 2) (fx> argc 3))
+       (xa-air-l-cont (list 'err "air-lower: if expects 2 or 3 arguments") kstk st)
+       (let* ((tst (nth 0 args))
+              (thn (nth 1 args))
+              (els (if (fx= argc 3) (nth 2 args) nil))
+              (brt (xa-air-l-fresh-blk "thn_" st))
+              (thn-b (car brt))
+              (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
+              (els-b (car bre))
+              (st1 (cdr bre)))
+         (xa-air-l-eval-cond tst env thn-b els-b t t
+           (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
+           st1))))
+    ((equal hn "cond")
+     (if (null args)
+       (let ((nr (xa-air-l-emit-nil st)))
+         (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
+       (let* ((brj (xa-air-l-fresh-blk "cdj_" st))
+              (jblk (car brj))
+              (st1 (cdr brj)))
+         (xa-air-l-step-cond-clause args env in-tail want-mv jblk 0 kstk st1))))
+    ((equal hn "case")
+     (if (fx< argc 1)
+       (xa-air-l-cont (list 'err "air-lower: case expects subject") kstk st)
+       (xa-air-l-eval (car args) env nil 1
+         (cons (list 'case-subj (cdr args) env in-tail want-mv) kstk) st)))
+    ((equal hn "and")
+     (cond
+       ((null args)
+        (let ((tr (xa-air-l-emit-t st)))
+          (xa-air-l-return (list 'ok (car tr)) in-tail want-mv kstk (cdr tr))))
+       ((null (cdr args))
+        (xa-air-l-eval (car args) env in-tail want-mv kstk st))
+       (t
+        (let* ((brj (xa-air-l-fresh-blk "anj_" st))
+               (jblk (car brj))
+               (st1 (cdr brj)))
+          (xa-air-l-eval (car args) env nil 1
+            (cons (list 'and-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
+    ((equal hn "or")
+     (cond
+       ((null args)
+        (let ((nr (xa-air-l-emit-nil st)))
+          (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
+       ((null (cdr args))
+        (xa-air-l-eval (car args) env in-tail want-mv kstk st))
+       (t
+        (let* ((brj (xa-air-l-fresh-blk "orj_" st))
+               (jblk (car brj))
+               (st1 (cdr brj)))
+          (xa-air-l-eval (car args) env nil 1
+            (cons (list 'or-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
+    ((equal hn "values")
+     (if (fx> argc 8)
+       (xa-air-l-cont (list 'err "values: more than 8 return values not supported") kstk st)
+       (xa-air-l-eval-args args env 'values (list in-tail want-mv) kstk st)))
+    ((or (equal hn "mv-let") (equal hn "bind"))
+     (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
+       (xa-air-l-cont (list 'err "air-lower: mv-let requires var list and producer") kstk st)
+       (let* ((vars (car args))
+              (vr (xa-air-l-check-mv-vars vars (map))))
+         (if (xa-air-err-p vr)
+           (xa-air-l-cont (list 'err (cdr vr)) kstk st)
+           (let* ((nv (xa-list-len vars))
+                  (prod (nth 1 args))
+                  (body (cdr (cdr args))))
+             ;; A producer returns at most 8 values, so binders past the 8th are always nil:
+             ;; receive 8 and let `mvlet-prod` (xa-air-l-res-to-vars) pad the rest with nil.
+             (xa-air-l-eval prod env nil (cond ((fx> nv 8) 8) ((fx> nv 0) nv) (t 1))
+               (cons (list 'mvlet-prod vars nv body env in-tail want-mv) kstk) st))))))
+    (t (xa-air-l-eval-call-region hd hn argc args env fn-sigs in-tail want-mv kstk st))))
+
+;; Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
+(def xa-air-l-eval-call-region (hd hn argc args env fn-sigs in-tail want-mv kstk st)
+  (cond
+    ((equal hn "with-arena")
+     (if (null args)
+       (let ((nr (xa-air-l-emit-nil st)))
+         (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
+       (let* ((old-ad (xa-air-l-st-adepth st))
+              (st1 (xa-air-l-emit-0 "h.arena.enter" nil st))
+              (st2 (xa-air-l-st-set-adepth st1 (fx+ old-ad 1)))
+              (bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st2)) want-mv)))
+         (xa-air-l-eval-seq args env nil bmv
+           (cons (list 'arena-end old-ad in-tail want-mv) kstk) st2))))
+    ((equal hn "catch-return")
+     (if (null args)
+       (let ((nr (xa-air-l-emit-nil st)))
+         (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr)))
+       (let ((bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st)) want-mv)))
+         (if (fx> bmv 8)
+           (xa-air-l-cont (list 'err "air-lower: catch-return exceeds max 8 values") kstk st)
+           (let* ((brh (xa-air-l-fresh-blk "ch_" st))
+                  (hblk (car brh))
+                  (brj (xa-air-l-fresh-blk "cj_" (cdr brh)))
+                  (jblk (car brj))
+                  (st1 (cdr brj))
+                  (old-cs (xa-air-l-st-cstack st1))
+                  (cur-ad (xa-air-l-st-adepth st1))
+                  (catch-mkeys (xa-air-l-st-mutkeys st1))
+                  (pre-mvals (xa-air-l-st-mutvals st1))
+                  (st2 (xa-air-l-emit-0 "h.catch.enter" (list (list 'blk-ref hblk nil)) st1))
+                  (handler (if (fx> bmv 1) hblk nil))
+                  (st3 (xa-air-l-st-set-cstack st2 (cons (list jblk cur-ad bmv catch-mkeys handler) old-cs))))
+             (xa-air-l-eval-seq args env nil bmv
+               (cons (list 'catch-end hblk jblk bmv old-cs in-tail want-mv catch-mkeys pre-mvals) kstk) st3))))))
+    ((equal hn "return-val")
+     (let ((cs (xa-air-l-st-cstack st)))
+       (cond
+         ((fx> argc 1)
+          (xa-air-l-cont (list 'err "air-lower: return-val expects at most 1 arg") kstk st))
+         ((null args)
+          (let ((nr (xa-air-l-emit-nil st)))
+            (xa-air-l-cont (list 'ok (car nr)) (cons (list 'ret-val-done) kstk) (cdr nr))))
+         ((not (null cs))
+          (let ((cmv (nth 2 (car cs))))
+            (xa-air-l-eval (car args) env nil cmv (cons (list 'ret-val-done) kstk) st)))
+         (t
+          (let ((rmv (xa-air-l-retcnt-capacity (xa-air-l-infer-expr-retcnt (car args) env (cons fn-sigs t)))))
+            (if (fx> rmv 8)
+              (xa-air-l-cont (list 'err "air-lower: return-val exceeds max 8 return values") kstk st)
+              (xa-air-l-eval (car args) env nil rmv (cons (list 'ret-val-done) kstk) st)))))))
+
+    (t (xa-air-l-eval-call-planned hd hn argc args env fn-sigs in-tail want-mv kstk st))))
 
 ;; Plan and lower a non-special-form symbol-headed call (direct function, builtin, FBIP, or closure).
 (def xa-air-l-eval-call-planned (hd hn argc args env fn-sigs in-tail want-mv kstk st)
@@ -182650,19 +182689,8 @@ hE U2 ^ !hE0 xA8w
 (def xa-nvl-pk3 (rev i ma mb mc stk)
   (if (null rev)
     stk
-    (xa-nvl-pk3 (cdr rev)
-      (- i 1)
-      ma
-      mb
-      mc
-      (cons
-        (cons
-          (cond
-            ((equal i 0) ma)
-            ((equal i 1) mb)
-            (t mc))
-          (car rev))
-        stk))))
+    (let ((m (cond ((equal i 0) ma) ((equal i 1) mb) (t mc))))
+      (xa-nvl-pk3 (cdr rev) (- i 1) ma mb mc (cons (cons m (car rev)) stk)))))
 
 ;; Counts the proper prefix length of a possibly dotted list during literal normalization.
 (def xa-nvl-list-len (x n)
@@ -182674,9 +182702,14 @@ hE U2 ^ !hE0 xA8w
 
 ;; Pops `n` normalized values off the value stack and conses them onto `acc` to rebuild a list or vector literal.
 (def xa-nvl-pop-n (n vals acc)
-  (if (equal n 0)
-    (cons acc vals)
-    (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+  (if (equal n 0) (cons acc vals) (xa-nvl-pop-n (- n 1) (cdr vals) (cons (car vals) acc))))
+
+;; True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+(def xa-nvl-same-p (a b)
+  (cond
+    ((eq a b) t)
+    ((and (pairp a) (pairp b) (eq (car a) (car b))) (xa-nvl-same-p (cdr a) (cdr b)))
+    (t nil)))
 
 ;; Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 ;; and wraps in `(quote <f64>)` in code.
@@ -182718,8 +182751,8 @@ hE U2 ^ !hE0 xA8w
        (let* ((n (xa-nvl-list-len x 0))
               (dtl (xa-nvl-list-tail x))
               (stk1 (if (not (null dtl))
-                      (cons (cons kind dtl) (cons (cons 7 n) stk))
-                      (cons (cons 2 (cons n nil)) stk))))
+                      (cons (cons kind dtl) (cons (cons 7 (cons n x)) stk))
+                      (cons (cons 2 (list n nil x)) stk))))
          (xa-nvl-loop
            (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) kind kind kind stk1)
            vals)))
@@ -182727,15 +182760,15 @@ hE U2 ^ !hE0 xA8w
             (pairp tl) (null (cdr tl)))
        (let ((nk (if (equal kind 10) 1 (- kind 1))))
          (xa-nvl-loop
-           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+           (cons (cons 1 hd) (cons (cons nk (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
            vals)))
       ((and (equal hn "quasiquote") (pairp tl) (null (cdr tl)))
        (xa-nvl-loop
-         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (cons 2 nil)) stk)))
+         (cons (cons 1 hd) (cons (cons (+ kind 1) (car tl)) (cons (cons 2 (list 2 nil x)) stk)))
          vals))
       (t
        (xa-nvl-loop
-         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 nil) stk)))
+         (cons (cons kind hd) (cons (cons kind tl) (cons (cons 8 x) stk)))
          vals)))))
 
 ;; Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
@@ -182749,8 +182782,8 @@ hE U2 ^ !hE0 xA8w
            (stk1 (if (and (not (null tl))
                           (or (equal kind 4)
                               (and (equal kind 6) (f64p tl))))
-                   (cons (cons (nth 2 md) tl) (cons (cons 7 n) stk))
-                   (cons (cons 2 (cons n tl)) stk))))
+                   (cons (cons (nth 2 md) tl) (cons (cons 7 (cons n x)) stk))
+                   (cons (cons 2 (list n tl x)) stk))))
       (xa-nvl-loop
         (xa-nvl-pk3 (xa-nvl-rev-kids x nil) (- n 1) (car md) (nth 1 md) (nth 2 md) stk1)
         vals))))
@@ -182766,7 +182799,7 @@ hE U2 ^ !hE0 xA8w
     (t (xa-nvl-loop stk (cons x vals)))))
 
 ;; Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
-;; data-reader paths.
+;; data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
 (def xa-nvl-loop (stk vals)
   (if (null stk)
     (car vals)
@@ -182775,16 +182808,18 @@ hE U2 ^ !hE0 xA8w
            (x (cdr fr)))
       (cond
         ((equal kind 2)
-         (let ((pr (xa-nvl-pop-n (car x) vals (cdr x))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) vals (nth 1 x))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (nth 2 x)) (nth 2 x) (car pr)) (cdr pr)))))
         ((equal kind 3)
          (let ((pr (xa-nvl-pop-n x vals nil)))
            (xa-nvl-loop (cdr stk) (cons (cons '__xa_vec_lit (car pr)) (cdr pr)))))
         ((equal kind 7)
-         (let ((pr (xa-nvl-pop-n x (cdr vals) (car vals))))
-           (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
+         (let ((pr (xa-nvl-pop-n (car x) (cdr vals) (car vals))))
+           (xa-nvl-loop (cdr stk) (cons (if (xa-nvl-same-p (car pr) (cdr x)) (cdr x) (car pr)) (cdr pr)))))
         ((equal kind 8)
-         (xa-nvl-loop (cdr stk) (cons (cons (car (cdr vals)) (car vals)) (cdr (cdr vals)))))
+         (let ((a (car (cdr vals)))
+               (d (car vals)))
+           (xa-nvl-loop (cdr stk) (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))))))
         (t (xa-nvl-visit kind x (cdr stk) vals))))))
 
 ;; Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
@@ -212031,6 +212066,57 @@ hE U2 ^ !hE0 xA8w
         (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
         (let ((_dok (xa-chk-decl-loop (list it))))
           (xa-chk-trait-args (cdr args) rem))))))
+;;; ============================================================================
+;;; Macro-Cache Shared-Vector-Datum Guard
+;;; ============================================================================
+
+;; Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+(def xa-esq-find (ents d lim)
+  (cond
+    ((null ents) 'miss)
+    ((fx<= lim 0) 'full)
+    ((eq (car ents) d) 'hit)
+    (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
+
+;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+(def xa-esq-plen (x n)
+  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+
+;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+(def xa-esq-key (d)
+  (cond
+    ((xa-air-l-small-sexp-p d nil 128) (cat "C:" (xa-std-format-sexp d)))
+    ((vecp d) (cat "V:" (number-to-string (vec-len d))))
+    (t (cat "L:" (number-to-string (xa-esq-plen d 0))))))
+
+;; Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+(def xa-esq-vec-p (d)
+  (or (vecp d) (and (pairp d) (symbolp (car d)) (equal (symbol-to-string (car d)) "__xa_vec_lit"))))
+
+;; Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+(def xa-esq-note (d seen)
+  (let* ((k (xa-esq-key d))
+         (ents (get seen k)))
+    (if (eq (xa-esq-find ents d 256) 'miss) (put seen k (cons d ents)) nil)))
+
+;; Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+(def xa-esq-loop (stk seen)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((vecp x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((not (pairp x)) (xa-esq-loop rest seen))
+        ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
+         (let ((d (car (cdr x))))
+           (if (xa-esq-vec-p d)
+             (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
+             (xa-esq-loop rest seen))))
+        ((xa-esq-vec-p x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -215336,9 +215422,9 @@ hE U2 ^ !hE0 xA8w
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 (def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
-         (mforms (xa-expand-program-if uforms ifm))
-         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
+         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (mforms (xa-expand-program-if (car unit) ifm))
+         (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -215629,9 +215715,9 @@ hE U2 ^ !hE0 xA8w
 ;; x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 (def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
-         (uforms (if xme-p (car (xa-mod-xao-privmeta forms0)) forms0))
-         (mforms (xa-expand-program-if uforms ifm))
-         (privmap (xa-mod-unit-privmap forms0 ifm xme-p))
+         (unit (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil)))
+         (mforms (xa-expand-program-if (car unit) ifm))
+         (privmap (xa-mod-unit-privmap (car unit) ifm (cdr unit)))
          (_pchk (xa-check-pure-syntax mforms))
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
@@ -220462,17 +220548,6 @@ hE U2 ^ !hE0 xA8w
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 (def xa-xao-expand-unit (unit-forms prelude-items unit-idx-str) !jit
   (nth 0 (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str)))
-
-;; Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-;; wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
-;; a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
-(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
-  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
-         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
-         (pmf (xa-mod-privmeta-src (nth 3 res)))
-         (out (if (null pmf) (nth 0 res) (xa-append-fast (nth 0 res) (list pmf))))
-         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
-    (cat hdr body)))
 
 ;; ============================================================================
 ;; Milestone 2 AIR Compiler Driver (Stage-0 Pure)
@@ -228137,6 +228212,9 @@ hE U2 ^ !hE0 xA8w
                 (exps (xa-mpm-export-set hdrs nil))
                 (_k (xa-mpm-chk-exports-kept (xa-avl-keys-stk (list exps) nil)
                       (xa-mpm-def-names body nil) (xa-mpm-def-names ebody nil)))
+                (_sv (if (or (xa-esq-loop ebody (map)) (xa-esq-loop ref (map)))
+                       (xa-mpm-reject "macro expansion shares a vector literal")
+                       t))
                 (out (cons 'module (cons mname (xa-append-fast hdrs ebody))))
                 (txt (xa-mpm-unwrap "format"
                        (xa-try (lambda () (xa-fmt-src-prog-loop (list out) nil (xa-std-lparen) (xa-std-rparen))))))
@@ -228513,13 +228591,9 @@ hE U2 ^ !hE0 xA8w
       (xa-mod-trait-forms (cdr forms)
         (if (or (equal hn "trait") (equal hn "__xa_trait_meta")) (cons (car forms) acc) acc)))))
 
-;; Privacy map of one XAO compilation unit: what its own `(module ...)` forms declare, plus, for a unit the linker
-;; compiles from its authenticated `.xme` expansion (`xme-p`), the entries the record of that expansion adds for the
-;; modules it already flattened away. The union is additive and this unit's own module ownership always wins, so a
-;; record can only make more names private; every other path never reads one, and the frontend rejects it there.
-(def xa-mod-unit-privmap (forms0 ifm xme-p)
-  (let ((own (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
-        (xme (if xme-p (cdr (xa-mod-xao-privmeta forms0)) nil)))
+;; Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+(def xa-mod-unit-privmap (forms ifm xme)
+  (let ((own (if (xa-mod-has-forms-p forms) (cdr (xa-mod-unit-iface forms ifm)) nil)))
     (if (null xme) own (xa-mod-priv-union (xa-avl-keys-stk (list xme) nil) xme own))))
 
 ;; Adds the entries of `src` that `dst` does not already own.
@@ -228529,14 +228603,14 @@ hE U2 ^ !hE0 xA8w
     (xa-mod-priv-union (cdr ks) src
       (if (null (xa-avl-get (car ks) dst)) (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst) dst))))
 
-;; Prints the privacy map of an expansion as the `(__xa_mod_priv_meta ...)` record of a cross-unit `.xme` body, the
-;; only carrier of module privacy past flattening. The record is compiler-written into the linker's authenticated
-;; cache and is read back only by the XAO compile and interface entry points (`xa-mod-xao-privmeta`): every other
-;; frontend rejects it as an internal op, so user source can never supply one.
-(def xa-mod-privmeta-src (privmap)
-  (if (null privmap)
+;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+(def xa-mod-privmeta-src (privmap aliases)
+  (if (and (null privmap) (null aliases))
     nil
-    (list '__xa_mod_priv_meta (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil)))))
+    (let ((pm (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil))))
+      (if (null aliases)
+        (list '__xa_mod_priv_meta pm)
+        (list '__xa_mod_priv_meta pm (list 'quote aliases))))))
 
 ;; `((name . owner) ...)` of a privacy map, in canonical key order.
 (def xa-mod-priv-alist (ks privmap acc)
@@ -228551,21 +228625,22 @@ hE U2 ^ !hE0 xA8w
     ((equal (xa-mpm-head (car forms)) "__xa_mod_priv_meta") t)
     (t (xa-mod-has-privmeta-p (cdr forms)))))
 
-;; Strips the privacy records of an XAO unit body, returning `(forms . privmap)`. Only the XAO entry points call
-;; this: everywhere else the record stays forbidden user input.
+;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 (def xa-mod-xao-privmeta (forms)
   (if (null (xa-mod-has-privmeta-p forms))
     (cons forms nil)
-    (xa-mod-xao-privmeta-loop forms nil nil)))
+    (xa-mod-xao-privmeta-loop forms nil nil nil)))
 
-;; Accumulating half of `xa-mod-xao-privmeta`.
-(def xa-mod-xao-privmeta-loop (forms pm acc)
+;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+(def xa-mod-xao-privmeta-loop (forms pm aliases acc)
   (if (null (pairp forms))
-    (cons (reverse acc) pm)
+    (cons (xa-xme-restore-aliases (reverse acc) aliases) pm)
     (let ((f (car forms)))
       (if (equal (xa-mpm-head f) "__xa_mod_priv_meta")
-        (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm) acc)
-        (xa-mod-xao-privmeta-loop (cdr forms) pm (cons f acc))))))
+        (let ((a (xa-list-nth-safe f 2)))
+          (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm)
+            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) acc))
+        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases (cons f acc))))))
 
 ;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
 ;; are ignored, and a hand-written record can only make more names private, never fewer.
@@ -228724,20 +228799,30 @@ hE U2 ^ !hE0 xA8w
                       (not (null (xa-sb-has-p nm sig-types))))))
        (xa-xif-pub-trait-metas (cdr metas) privmap sig-types (if keep (cons m acc) acc))))))
 
-;; Expand macros and modules in `forms0` and print the resulting canonical Alien source program, module-preserving
-;; (`xa-mpp-source`) when that provably matches the flattened expansion. Flattened text cannot express which struct,
-;; data and trait helpers a module keeps private, so a module program that falls back to it is printed behind the
-;; `xa-mod-nocache-marker` line and the CLI compiles it directly instead of caching that text.
+;; Print the canonical macro expansion for tooling, preserving module structure when possible.
 (def xa-expand-program-source (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 nil))
+
+;; Return only the nocache marker when the expansion cannot be safely read back for compilation.
+(def xa-expand-program-source-cacheable (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 t))
+
+;; Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+(def xa-expand-program-source-mode (forms0 cacheable) (!try !jit)
   (let* ((fp (xa-expand-program-pm forms0 nil))
          (forms (car fp)))
-    (if (null forms)
-      ""
-      (let ((mp (xa-mpp-source forms0 forms)))
-        (if (stringp mp)
-          mp
-          (cat (if (xa-mod-flat-drops-privacy-p forms (cdr fp)) (xa-mod-nocache-marker) "")
-            (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen))))))))
+    (cond
+      ((null forms) "")
+      ((and cacheable (xa-esq-loop forms (map))) ";; xa-nocache: shared vector literal\n")
+      (t
+       (let ((mp (xa-mpp-source forms0 forms)))
+         (if (stringp mp)
+           mp
+           (let ((loses-p (xa-mod-flat-drops-privacy-p forms (cdr fp))))
+             (if (and cacheable loses-p)
+               ";; xa-nocache: flattened module privacy\n"
+               (cat (if loses-p (xa-mod-nocache-marker) "")
+                 (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen)))))))))))
 
 ;; Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
 ;; `struct`, `data`, `trait` or `impl` declaration of a module with private names expands into helpers only the
@@ -228853,6 +228938,113 @@ hE U2 ^ !hE0 xA8w
 ;; The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
 (def xa-xao-iface-xme (forms0) !jit
   (xa-xao-iface-core forms0 nil nil t t))
+
+;; Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+;; objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+(def xa-xme-vec-aliases (forms)
+  (xa-xme-alias-scan (list forms) (map) 0 nil))
+
+;; Match the source printer's raw and normalized vector forms, including quoted and nested data.
+(def xa-xme-vec-p (x)
+  (or (vecp x) (xa-fmt-src-is-veclit-p x)))
+
+;; Return the vector's elements in source order regardless of its representation.
+(def xa-xme-vec-elems (x)
+  (if (vecp x) (xa-xme-raw-elems x (fx- (vec-len x) 1) nil) (cdr x)))
+
+;; Build the sequence of children without recursion on vector depth.
+(def xa-xme-raw-elems (x i acc)
+  (if (fx< i 0) acc (xa-xme-raw-elems x (fx- i 1) (cons (vec-ref x i) acc))))
+
+;; Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+(def xa-xme-alias-find (entries x fuel)
+  (cond
+    ((or (null entries) (fx= fuel 0)) nil)
+    ((eq (car (car entries)) x) (cdr (car entries)))
+    (t (xa-xme-alias-find (cdr entries) x (fx- fuel 1)))))
+
+;; Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+(def xa-xme-alias-scan (stk seen i aliases)
+  (if (null stk)
+    (reverse aliases)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((xa-xme-vec-p x)
+         (let* ((key (xa-esq-key x))
+                (ents (get seen key))
+                (hit (xa-xme-alias-find ents x 256))
+                (kids (xa-append-fast (xa-xme-vec-elems x) rest)))
+           (if (null hit)
+             (xa-xme-alias-scan kids (put seen key (cons (cons x i) ents)) (fx+ i 1) aliases)
+             (xa-xme-alias-scan kids seen (fx+ i 1) (cons (list i hit) aliases)))))
+        ((pairp x) (xa-xme-alias-scan (cons (car x) (cons (cdr x) rest)) seen i aliases))
+        (t (xa-xme-alias-scan rest seen i aliases))))))
+
+;; Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+(def xa-xme-alias-index (aliases idx prev)
+  (if (null aliases)
+    idx
+    (let ((a (if (pairp aliases) (car aliases) nil)))
+      (if (and (pairp a) (pairp (cdr a)) (null (cdr (cdr a)))
+               (numberp (car a)) (not (f64p (car a))) (numberp (nth 1 a)) (not (f64p (nth 1 a)))
+               (> (car a) prev) (>= (nth 1 a) 0) (< (nth 1 a) (car a)))
+        (let ((prior (nth 1 a)))
+          (xa-xme-alias-index (cdr aliases) (put (put idx prior prior) (car a) prior) (car a)))
+        (error "Malformed XME vector identity metadata")))))
+
+;; Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+(def xa-xme-restore-aliases (forms aliases)
+  (if (null aliases)
+    forms
+    (xa-xme-restore-loop (list (cons 0 (xa-norm-vec-lits forms))) nil 0
+      (xa-xme-alias-index aliases (map) -1) (map))))
+
+;; Schedule vector children from right to left so the explicit worklist visits them in source order.
+(def xa-xme-restore-kids (rev stk)
+  (if (null rev) stk (xa-xme-restore-kids (cdr rev) (cons (cons 0 (car rev)) stk))))
+
+;; Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+(def xa-xme-restore-loop (stk vals i pending saved)
+  (if (null stk)
+    (if (fx= (len pending) 0) (car vals) (error "Unresolved XME vector identity metadata"))
+    (let* ((fr (car stk)) (kind (car fr)) (x (cdr fr)) (rest (cdr stk)))
+      (cond
+        ((eq kind 1)
+         (let ((a (nth 1 vals)) (d (car vals)))
+           (xa-xme-restore-loop rest (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))) i pending saved)))
+        ((eq kind 2)
+         (let* ((ord (nth 0 x)) (orig (nth 1 x)) (kids (nth 2 x))
+                (p (xa-nvl-pop-n (xa-list-len kids) vals nil)) (elems (car p)) (prior (get pending ord)))
+           (cond
+             ((and (not (null prior)) (not (eq ord prior)))
+              (let ((v (get saved prior)))
+                (if (null v) (error "Missing XME vector identity target")
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) saved))))
+             (t
+              (let ((v (cond ((xa-nvl-same-p elems kids) orig)
+                             ((vecp orig) (apply vec elems))
+                             (t (cons '__xa_vec_lit elems)))))
+                (if (null prior)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i pending saved)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) (put saved ord v))))))))
+        ((xa-xme-vec-p x)
+         (let* ((kids (xa-xme-vec-elems x)) (resume (cons (cons 2 (list i x kids)) rest)))
+           (xa-xme-restore-loop (xa-xme-restore-kids (reverse kids) resume) vals (fx+ i 1) pending saved)))
+        ((pairp x)
+         (xa-xme-restore-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 x) rest))) vals i pending saved))
+        (t (xa-xme-restore-loop rest (cons x vals) i pending saved))))))
+
+;; Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
+  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
+         ;; Match the ordinary frontend's normalization before observing identity; macro-built raw vectors
+         ;; are rebuilt per occurrence there and must not become aliases just because the XME pass came first.
+         (forms (xa-norm-vec-lits (nth 0 res)))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
+         (meta (xa-mod-privmeta-src (nth 3 res) (xa-xme-vec-aliases forms)))
+         (out (if (null meta) forms (xa-append-fast forms (list meta))))
+         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
+    (cat hdr body)))
 
 ;;; src/xa_acr_driver.aln -- Optional P0 native compiler bridge & static data relocation driver
 ;;; Appended only to the optional aggregate compiler (src/xa_compiler_all.aln + driver.aln [+ x64-switch.aln]).
