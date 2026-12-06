@@ -596,18 +596,49 @@ pub fn xa_scan_pre_metas(forms: Val, mod00: Val) -> Val {
     xa_scan_pre_metas_loop(forms, mod0, None, 0, strict_p)
 }
 
-/// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 (`no-tc` and `pend` included).
+/// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
 pub fn xa_cflags_drop_strict(cf: Val) -> Val {
-    vec![
-        xa_nth_safe(0, cf),
-        xa_nth_safe(1, cf),
-        xa_nth_safe(2, cf),
-        xa_nth_safe(3, cf),
-        xa_nth_safe(4, cf),
-        xa_nth_safe(5, cf),
-        xa_nth_safe(6, cf),
-        xa_nth_safe(7, cf)
-    ]
+    let mt = xa_nth_safe(9, cf);
+    let acr = xa_nth_safe(10, cf);
+    if (!acr.is_none()) {
+        vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            None,
+            mt,
+            acr
+        ]
+    } else if (!mt.is_none()) {
+        vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf),
+            None,
+            mt
+        ]
+    } else {
+        vec![
+            xa_nth_safe(0, cf),
+            xa_nth_safe(1, cf),
+            xa_nth_safe(2, cf),
+            xa_nth_safe(3, cf),
+            xa_nth_safe(4, cf),
+            xa_nth_safe(5, cf),
+            xa_nth_safe(6, cf),
+            xa_nth_safe(7, cf)
+        ]
+    }
 }
 
 /// Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.

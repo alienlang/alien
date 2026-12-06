@@ -124,12 +124,25 @@
       (xa-cli-strict-types-loop (cdr (vec-ref r 1)))
       nil)))
 
-;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 (def xa-cflags-with-tc (cflags no-tc strict-tc)
   (let ((pend (xa-nth-safe 7 cflags))
-        (mt (xa-nth-safe 9 cflags)))
+        (mt (xa-nth-safe 9 cflags))
+        (acr (xa-nth-safe 10 cflags)))
     (cond
       ((and (null no-tc) (null strict-tc)) cflags)
+      ((not (null acr))
+       (list (xa-nth-safe 0 cflags)
+             (xa-nth-safe 1 cflags)
+             (xa-nth-safe 2 cflags)
+             (xa-nth-safe 3 cflags)
+             (xa-nth-safe 4 cflags)
+             (xa-nth-safe 5 cflags)
+             (not (null no-tc))
+             pend
+             (not (null strict-tc))
+             mt
+             acr))
       ((not (null mt))
        (list (xa-nth-safe 0 cflags)
              (xa-nth-safe 1 cflags)
@@ -218,20 +231,33 @@
   (let ((mo (xa-cmod-mt-opts mod)))
     (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
 
-;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 (def xa-cflags-with-mt (cflags mt-opts)
   (if (null mt-opts)
     cflags
-    (list (xa-nth-safe 0 cflags)
-          (xa-nth-safe 1 cflags)
-          (xa-nth-safe 2 cflags)
-          (xa-nth-safe 3 cflags)
-          (xa-nth-safe 4 cflags)
-          (xa-nth-safe 5 cflags)
-          (xa-nth-safe 6 cflags)
-          (xa-nth-safe 7 cflags)
-          (xa-nth-safe 8 cflags)
-          mt-opts)))
+    (let ((acr (xa-nth-safe 10 cflags)))
+      (if (not (null acr))
+        (list (xa-nth-safe 0 cflags)
+              (xa-nth-safe 1 cflags)
+              (xa-nth-safe 2 cflags)
+              (xa-nth-safe 3 cflags)
+              (xa-nth-safe 4 cflags)
+              (xa-nth-safe 5 cflags)
+              (xa-nth-safe 6 cflags)
+              (xa-nth-safe 7 cflags)
+              (xa-nth-safe 8 cflags)
+              mt-opts
+              acr)
+        (list (xa-nth-safe 0 cflags)
+              (xa-nth-safe 1 cflags)
+              (xa-nth-safe 2 cflags)
+              (xa-nth-safe 3 cflags)
+              (xa-nth-safe 4 cflags)
+              (xa-nth-safe 5 cflags)
+              (xa-nth-safe 6 cflags)
+              (xa-nth-safe 7 cflags)
+              (xa-nth-safe 8 cflags)
+              mt-opts)))))
 
 ;; Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 (def xa-cmod-acr-preempt-p (mod)

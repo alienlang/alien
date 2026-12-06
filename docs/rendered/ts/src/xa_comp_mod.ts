@@ -258,12 +258,27 @@ export function xaCliStrictTypesP(): unknown {
   }
 }
 
-/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`). */
+/** Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`). */
 export function xaCflagsWithTc(cflags: unknown, noTc: unknown, strictTc: unknown): unknown {
   const pend = xaNthSafe(7n, cflags);
   const mt = xaNthSafe(9n, cflags);
+  const acr = xaNthSafe(10n, cflags);
   if (((noTc === null) && (strictTc === null))) {
     return cflags;
+  } else if ((!(acr === null))) {
+    return [
+      xaNthSafe(0n, cflags),
+      xaNthSafe(1n, cflags),
+      xaNthSafe(2n, cflags),
+      xaNthSafe(3n, cflags),
+      xaNthSafe(4n, cflags),
+      xaNthSafe(5n, cflags),
+      al_bool((!(noTc === null))),
+      pend,
+      al_bool((!(strictTc === null))),
+      mt,
+      acr
+    ];
   } else if ((!(mt === null))) {
     return [
       xaNthSafe(0n, cflags),
@@ -388,23 +403,40 @@ export function xaCmodSdkVer(mod: unknown): unknown {
   }
 }
 
-/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8. */
+/** Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`). */
 export function xaCflagsWithMt(cflags: unknown, mtOpts: unknown): unknown {
   if ((mtOpts === null)) {
     return cflags;
   } else {
-    return [
-      xaNthSafe(0n, cflags),
-      xaNthSafe(1n, cflags),
-      xaNthSafe(2n, cflags),
-      xaNthSafe(3n, cflags),
-      xaNthSafe(4n, cflags),
-      xaNthSafe(5n, cflags),
-      xaNthSafe(6n, cflags),
-      xaNthSafe(7n, cflags),
-      xaNthSafe(8n, cflags),
-      mtOpts
-    ];
+    const acr = xaNthSafe(10n, cflags);
+    if ((!(acr === null))) {
+      return [
+        xaNthSafe(0n, cflags),
+        xaNthSafe(1n, cflags),
+        xaNthSafe(2n, cflags),
+        xaNthSafe(3n, cflags),
+        xaNthSafe(4n, cflags),
+        xaNthSafe(5n, cflags),
+        xaNthSafe(6n, cflags),
+        xaNthSafe(7n, cflags),
+        xaNthSafe(8n, cflags),
+        mtOpts,
+        acr
+      ];
+    } else {
+      return [
+        xaNthSafe(0n, cflags),
+        xaNthSafe(1n, cflags),
+        xaNthSafe(2n, cflags),
+        xaNthSafe(3n, cflags),
+        xaNthSafe(4n, cflags),
+        xaNthSafe(5n, cflags),
+        xaNthSafe(6n, cflags),
+        xaNthSafe(7n, cflags),
+        xaNthSafe(8n, cflags),
+        mtOpts
+      ];
+    }
   }
 }
 
