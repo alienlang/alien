@@ -7,8 +7,11 @@
 
 (module exp.regex_syntax
   (import result :as r)
-  (export Prog prog-code prog-ctab prog-m prog-pf prog-pf1 prog-anch prog-lit Compiled compiled-fwd compiled-rev
-          compiled-ngroups compile-pattern digit-p digits-end digits-val
+  (export Prog prog-code prog-ctab prog-m prog-pf prog-pf1 prog-anch prog-lit
+          PfSpec pfspec-kind pfspec-lit pfspec-b1 pfspec-min pfspec-max pfspec-b2 pfspec-d2 pfspec-pre
+          Compiled compiled-fwd compiled-rev compiled-ngroups compiled-fixed-len compiled-exact-lit
+          compiled-fixed-caps compiled-pf
+          compile-pattern digit-p digits-end digits-val
           max-pattern-len max-states max-repeat max-depth max-groups)
 
   ;; ---------------------------------------------------------------------------
@@ -20,9 +23,16 @@
   ;; match starts with ("" when there is none).
   (struct Prog (code i64-vec) (ctab str) (m i64) (pf str) (pf1 i64) (anch bool) (lit str))
 
-  ;; A compiled pattern: the forward program, the reversed program (no captures) that finds where a match ending at a
-  ;; known offset starts, and the number of capture groups.
-  (struct Compiled (fwd Prog) (rev Prog) (ngroups i64))
+  ;; Generalized SIMD prefilter specification: kind 0 none, 1 exact prefix, 2 bounded-offset required literal
+  ;; (optional secondary check byte b2 at exact delta d2 from match position j), 3 charset-prefix required literal
+  ;; (256-byte table pre of bytes consumable before lit).
+  (struct PfSpec (kind i64) (lit str) (b1 i64) (min i64) (max i64) (b2 i64) (d2 i64) (pre str))
+
+  ;; A compiled pattern: forward and reversed programs, capture group count, exact fixed match length (-1 if variable),
+  ;; exact literal string ("" unless the entire pattern is a literal), fixed capture offsets (empty if any group varies),
+  ;; and the selected SIMD prefilter specification.
+  (struct Compiled (fwd Prog) (rev Prog) (ngroups i64) (fixed-len i64) (exact-lit str)
+    (fixed-caps i64-vec) (pf PfSpec))
 
   ;; Syntax tree: empty, literal byte, byte set (8 words of 32 bits), assertion, concatenation, alternation, capture
   ;; group (1-based) and repetition (hi is -1 when unbounded).
@@ -755,6 +765,260 @@
   (def- rev-alt ((xs (list Node)) (acc (list Node))) -> (list Node)
     (if (null xs) (reverse acc) (rev-alt (cdr xs) (cons (rev-node (car xs)) acc))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Static AST analysis: length bounds, pure literals, fixed captures, prefilters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamps a finite length bound above 100000 to -1 (unbounded) so arithmetic stays small.
+  (def- cap-bound ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n 100000)) -1 n))
+
+  ;; Exact (min-len, max-len) byte length bounds of nd (max-len is -1 when unbounded).
+  (def- node-bounds ((nd Node)) -> (values i64 i64)
+    (match nd
+      ((NEmpty) (values 0 0))
+      ((NAssert _k) (values 0 0))
+      ((NLit _b) (values 1 1))
+      ((NSet _bits) (values 1 1))
+      ((NGroup _g x) (node-bounds x))
+      ((NCat xs) (cat-bounds xs 0 0))
+      ((NAlt xs) (alt-bounds xs 100001 0))
+      ((NRep x lo hi _g)
+       (bind ((mn i64) (mx i64)) (node-bounds x)
+         (let ((lo-b (let ((v (fx* lo mn))) (if (fx> v 100000) 100000 v)))
+               (hi-b (if (or (fx< hi 0) (fx< mx 0)) -1 (cap-bound (fx* hi mx)))))
+           (values lo-b hi-b))))))
+
+  ;; Sum of (min-len, max-len) across a concatenation list.
+  (def- cat-bounds ((xs (list Node)) (mn i64) (mx i64)) -> (values i64 i64)
+    (if (null xs) (values mn mx)
+      (bind ((a i64) (b i64)) (node-bounds (car xs))
+        (let ((mn1 (let ((v (fx+ mn a))) (if (fx> v 100000) 100000 v)))
+              (mx1 (if (or (fx< mx 0) (fx< b 0)) -1 (cap-bound (fx+ mx b)))))
+          (cat-bounds (cdr xs) mn1 mx1)))))
+
+  ;; Minimum min-len and maximum max-len across an alternation list.
+  (def- alt-bounds ((xs (list Node)) (mn i64) (mx i64)) -> (values i64 i64)
+    (if (null xs) (values (if (fx> mn 100000) 0 mn) mx)
+      (bind ((a i64) (b i64)) (node-bounds (car xs))
+        (alt-bounds (cdr xs) (if (fx< a mn) a mn)
+          (cond ((or (fx< mx 0) (fx< b 0)) -1) ((fx> b mx) b) (t mx))))))
+
+  ;; Collects bytes of a pure literal AST into out; returns nil if any non-literal construct is encountered.
+  (def- collect-exact-lit ((nd Node) (out !strbuf)) -> (values bool str)
+    (match nd
+      ((NEmpty) (values t (strbuf-to-str out)))
+      ((NLit b) (values t (strbuf-to-str (strbuf-push-byte! out b))))
+      ((NCat xs) (collect-exact-list xs out))
+      (_ (values nil ""))))
+
+  ;; Walks a concatenation of pure literals into out.
+  (def- collect-exact-list ((xs (list Node)) (out !strbuf)) -> (values bool str)
+    (if (null xs) (values t (strbuf-to-str out))
+      (match (car xs)
+        ((NEmpty) (collect-exact-list (cdr xs) out))
+        ((NLit b) (if (fx>= (strbuf-len out) 64) (values nil "")
+                    (collect-exact-list (cdr xs) (strbuf-push-byte! out b))))
+        (_ (values nil "")))))
+
+  ;; Non-empty literal string when nd matches only that exact literal with zero groups and zero assertions.
+  (def- exact-literal ((nd Node) (ng i64)) -> str
+    (if (fx> ng 0) ""
+      (bind ((ok bool) (s str)) (collect-exact-lit nd (strbuf-new 64))
+        (if (and ok (fx> (len s) 0)) s ""))))
+
+  ;; True when nd contains any capture group anywhere in its subtree.
+  (def- has-group-p ((nd Node)) -> bool
+    (match nd
+      ((NGroup _g _x) t)
+      ((NCat xs) (any-group-p xs))
+      ((NAlt xs) (any-group-p xs))
+      ((NRep x _lo _hi _g) (has-group-p x))
+      (_ nil)))
+
+  ;; True when any node in xs contains a capture group.
+  (def- any-group-p ((xs (list Node))) -> bool
+    (cond ((null xs) nil) ((has-group-p (car xs)) t) (t (any-group-p (cdr xs)))))
+
+  ;; Flatten top-level concatenations into a simple left-to-right list (preserving NGroup wrappers).
+  (def- flat-cat ((nd Node) (tail (list Node))) -> (list Node)
+    (match nd
+      ((NEmpty) tail)
+      ((NCat xs) (flat-cat-list xs tail))
+      (_ (cons nd tail))))
+
+  ;; Flattens list xs onto tail in order.
+  (def- flat-cat-list ((xs (list Node)) (tail (list Node))) -> (list Node)
+    (if (null xs) tail (flat-cat (car xs) (flat-cat-list (cdr xs) tail))))
+
+  ;; Fills fixed capture group offsets into caps (length 2*ng, -1 = unset) from top-level sequence xs.
+  ;; Encoding: >= 0 means st + v; <= -2 means e - (-2 - v). Returns t iff all groups in xs are fixed.
+  (def- fill-fixed-caps ((xs (list Node)) (pmin i64) (pmax i64) (smin i64) (smax i64)
+                         (caps !i64-vec)) -> (values bool i64-vec)
+    (if (null xs)
+      (let ((done caps)) (values t done))
+      (let ((x (car xs)) (rest (cdr xs)))
+        (bind ((xmin i64) (xmax i64)) (node-bounds x)
+          (let* ((pmin1 (let ((v (fx+ pmin xmin))) (if (fx> v 100000) 100000 v)))
+                 (pmax1 (if (or (fx< pmax 0) (fx< xmax 0)) -1 (cap-bound (fx+ pmax xmax))))
+                 (rmin (bind ((rmn i64) (_rmx i64)) (cat-bounds rest 0 0) rmn))
+                 (rmax (bind ((_rmn i64) (rmx i64)) (cat-bounds rest 0 0) rmx)))
+            (match x
+              ((NGroup g inner)
+               (if (has-group-p inner)
+                 (values nil (i64-vec-make 0 0))
+                 (let ((st-enc (cond ((and (fx>= pmax 0) (fx= pmin pmax)) pmin)
+                                     ((and (fx>= rmax 0) (fx= rmin rmax) (fx>= xmax 0) (fx= xmin xmax))
+                                      (fx- -2 (fx+ rmin xmin)))
+                                     (t -1)))
+                       (en-enc (cond ((and (fx>= pmax1 0) (fx= pmin1 pmax1)) pmin1)
+                                     ((and (fx>= rmax 0) (fx= rmin rmax)) (fx- -2 rmin))
+                                     (t -1))))
+                   (if (or (fx= st-enc -1) (fx= en-enc -1))
+                     (values nil (i64-vec-make 0 0))
+                     (let ((base (fx* 2 (fx- g 1))))
+                       (fill-fixed-caps rest pmin1 pmax1 rmin rmax
+                         (put (put caps base st-enc) (fx+ base 1) en-enc)))))))
+              (_ (if (has-group-p x)
+                   (values nil (i64-vec-make 0 0))
+                   (fill-fixed-caps rest pmin1 pmax1 rmin rmax caps)))))))))
+
+  ;; True when every entry in caps[i..n) is populated (not -1).
+  (def- all-caps-set? ((caps i64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (at caps i) -1) nil) (t (all-caps-set? caps (fx+ i 1) n))))
+
+  ;; Fixed capture table (length 2*ng) when every capture group has an exact fixed offset, else empty.
+  (def- fixed-caps-of ((nd Node) (ng i64)) -> i64-vec
+    (if (fx<= ng 0) (i64-vec-make 0 0)
+      (let ((xs (flat-cat nd nil)))
+        (bind ((tmin i64) (tmax i64)) (cat-bounds xs 0 0)
+          (bind ((ok bool) (caps i64-vec)) (fill-fixed-caps xs 0 0 tmin tmax (i64-vec-make (fx* 2 ng) -1))
+            (if (and ok (all-caps-set? caps 0 (len caps))) caps (i64-vec-make 0 0)))))))
+
+  ;; Union of every byte that nd may consume along any path.
+  (def- node-charset ((nd Node) (acc i64-vec)) -> i64-vec
+    (match nd
+      ((NEmpty) acc)
+      ((NAssert _k) acc)
+      ((NLit b) (set-add acc b))
+      ((NSet bits) (set-union acc bits 0))
+      ((NGroup _g x) (node-charset x acc))
+      ((NCat xs) (list-charset xs acc))
+      ((NAlt xs) (list-charset xs acc))
+      ((NRep x _lo _hi _g) (node-charset x acc))))
+
+  ;; Union of consumable bytes across a node list.
+  (def- list-charset ((xs (list Node)) (acc i64-vec)) -> i64-vec
+    (if (null xs) acc (list-charset (cdr xs) (node-charset (car xs) acc))))
+
+  ;; Unwrap top-level NCat and NGroup into a flat item list so adjacent literals across groups merge.
+  (def- flat-top ((nd Node) (tail (list Node))) -> (list Node)
+    (match nd
+      ((NEmpty) tail)
+      ((NGroup _g x) (flat-top x tail))
+      ((NCat xs) (flat-top-list xs tail))
+      (_ (cons nd tail))))
+
+  ;; Flattens list xs onto tail, unwrapping NGroup and NCat.
+  (def- flat-top-list ((xs (list Node)) (tail (list Node))) -> (list Node)
+    (if (null xs) tail (flat-top (car xs) (flat-top-list (cdr xs) tail))))
+
+  ;; One required literal run discovered along the top-level concatenation.
+  (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec))
+
+  ;; Collects consecutive literal bytes from xs (up to 32 bytes) into out, returning (run-str, rest-xs).
+  (def- take-lit-run ((xs (list Node)) (out !strbuf)) -> (values str (list Node))
+    (if (or (null xs) (fx>= (strbuf-len out) 32))
+      (values (strbuf-to-str out) xs)
+      (match (car xs)
+        ((NLit b) (take-lit-run (cdr xs) (strbuf-push-byte! out b)))
+        ((NEmpty) (take-lit-run (cdr xs) out))
+        (_ (values (strbuf-to-str out) xs)))))
+
+  ;; Walks flattened top-level items, recording every required literal run with its offset bounds and prefix charset.
+  (def- collect-runs ((xs (list Node)) (pmin i64) (pmax i64) (pset i64-vec) (acc (list LitRun))) -> (list LitRun)
+    (if (null xs) (reverse acc)
+      (match (car xs)
+        ((NLit _b)
+         (bind ((rs str) (rest (list Node))) (take-lit-run xs (strbuf-new 32))
+           (let* ((rl (len rs))
+                  (pmin1 (let ((v (fx+ pmin rl))) (if (fx> v 100000) 100000 v)))
+                  (pmax1 (if (fx< pmax 0) -1 (cap-bound (fx+ pmax rl))))
+                  (pset1 (add-str-bytes rs 0 rl pset)))
+             (collect-runs rest pmin1 pmax1 pset1 (cons (make-litrun rs pmin pmax pset) acc)))))
+        (_ (bind ((a i64) (b i64)) (node-bounds (car xs))
+             (let ((pmin1 (let ((v (fx+ pmin a))) (if (fx> v 100000) 100000 v)))
+                   (pmax1 (if (or (fx< pmax 0) (fx< b 0)) -1 (cap-bound (fx+ pmax b))))
+                   (pset1 (node-charset (car xs) pset)))
+               (collect-runs (cdr xs) pmin1 pmax1 pset1 acc)))))))
+
+  ;; Adds all bytes of s[i..n) into byte set acc.
+  (def- add-str-bytes ((s str) (i i64) (n i64) (acc i64-vec)) -> i64-vec
+    (if (fx>= i n) acc (add-str-bytes s (fx+ i 1) n (set-add acc (byte s i)))))
+
+  ;; General byte rarity heuristic for selecting the rarest required byte when multiple candidates exist.
+  (def- byte-rarity ((b i64)) -> i64
+    (cond
+      ((or (fx= b 32) (fx= b 10) (fx= b 9)) 0)
+      ((and (fx>= b 97) (fx<= b 122)) 10)
+      ((or (and (fx>= b 48) (fx<= b 57)) (fx= b 45)) 20)
+      ((and (fx>= b 65) (fx<= b 90)) 35)
+      (t 50)))
+
+  ;; Finds another required literal run with exact constant distance from run r0, returning (b2, d2) or (-1, 0).
+  (def- find-partner ((r0 LitRun) (all (list LitRun)) (best-b2 i64) (best-d2 i64) (best-sc i64)) -> (values i64 i64)
+    (if (null all) (values best-b2 best-d2)
+      (let* ((r1 (car all))
+             (mn0 (litrun-mn r0)) (mx0 (litrun-mx r0))
+             (mn1 (litrun-mn r1)) (mx1 (litrun-mx r1))
+             (d (fx- mn1 mn0)))
+        (if (and (fx>= mx0 0) (fx>= mx1 0) (not (fx= d 0)) (fx= (fx- mx1 mn1) (fx- mx0 mn0)))
+          (let* ((b (byte (litrun-s r1) 0))
+                 (sc (fx+ (byte-rarity b) (if (fx> d 0) 5 0))))
+            (if (fx> sc best-sc)
+              (find-partner r0 (cdr all) b d sc)
+              (find-partner r0 (cdr all) best-b2 best-d2 best-sc)))
+          (find-partner r0 (cdr all) best-b2 best-d2 best-sc)))))
+
+  ;; Scores one required literal run and produces its PfSpec if better than the current best.
+  (def- pick-best-run ((xs (list LitRun)) (all (list LitRun)) (best PfSpec) (best-sc i64)) -> PfSpec
+    (if (null xs) best
+      (let* ((r0 (car xs)) (rs (litrun-s r0)) (rl (len rs))
+             (mn (litrun-mn r0)) (mx (litrun-mx r0)) (b0 (byte rs 0)))
+        (if (and (fx>= mx 0) (fx<= (fx- mx mn) 64))
+          (bind ((b2 i64) (d2 i64)) (if (fx= rl 1) (find-partner r0 all -1 0 -1) (values -1 0))
+            (let* ((kind (if (and (fx= mn 0) (fx= mx 0)) 1 2))
+                   (sc (cond
+                         ((and (fx= kind 1) (fx>= rl 2)) (fx+ 1000 (fx* rl 20)))
+                         ((fx>= rl 2) (fx- (fx+ 500 (fx* rl 20)) (fx- mx mn)))
+                         ((fx>= b2 0) (fx- (fx+ 400 (fx+ (byte-rarity b0) (byte-rarity b2))) (fx- mx mn)))
+                         (t (fx- (fx+ 200 (byte-rarity b0)) (fx- mx mn))))))
+              (if (fx> sc best-sc)
+                (pick-best-run (cdr xs) all (make-pfspec kind rs b0 mn mx b2 d2 "") sc)
+                (pick-best-run (cdr xs) all best best-sc))))
+          (let* ((pre (litrun-pre r0)) (pcnt (set-count pre 0 0)))
+            (if (and (fx> pcnt 0) (fx< pcnt 200))
+              (let ((sc (fx+ 150 (fx+ (fx* rl 20) (byte-rarity b0)))))
+                (if (fx> sc best-sc)
+                  (pick-best-run (cdr xs) all (make-pfspec 3 rs b0 mn -1 -1 0 (set-table pre)) sc)
+                  (pick-best-run (cdr xs) all best best-sc)))
+              (pick-best-run (cdr xs) all best best-sc)))))))
+
+  ;; Selects the best sound SIMD prefilter specification for nd (falling back to existing lit/pf1 prefix).
+  (def- select-pf ((nd Node) (lit str) (pf1 i64) (anch bool)) -> PfSpec
+    (if anch
+      (make-pfspec 0 "" -1 0 0 -1 0 "")
+      (let* ((base (cond
+                     ((fx>= (len lit) 2) (make-pfspec 1 lit (byte lit 0) 0 0 -1 0 ""))
+                     ((fx>= pf1 0) (make-pfspec 1 "" pf1 0 0 -1 0 ""))
+                     (t (make-pfspec 0 "" -1 0 0 -1 0 ""))))
+             (base-sc (cond
+                        ((fx>= (len lit) 2) (fx+ 1000 (fx* (len lit) 20)))
+                        ((fx>= pf1 0) (fx+ 250 (byte-rarity pf1)))
+                        (t -1)))
+             (runs (collect-runs (flat-top nd nil) 0 0 (set-empty) nil)))
+        (pick-best-run runs runs base base-sc))))
+
   ;; Compiles pattern into its forward and reversed programs, or returns an error message for malformed,
   ;; unsupported or oversized patterns.
   (def compile-pattern ((pattern str)) -> (r/Result Compiled str)
@@ -770,4 +1034,11 @@
              ((r/Ok fwd)
               (match (compile-prog (rev-node nd))
                 ((r/Err e) (r/Err e))
-                ((r/Ok rev) (r/Ok (make-compiled fwd rev (ps-ng st)))))))))))))
+                ((r/Ok rev)
+                 (bind ((mn i64) (mx i64)) (node-bounds nd)
+                   (let* ((ng (ps-ng st))
+                          (flen (if (and (fx>= mx 0) (fx= mn mx)) mn -1))
+                          (elit (exact-literal nd ng))
+                          (fcaps (fixed-caps-of nd ng))
+                          (pfs (select-pf nd (prog-lit fwd) (prog-pf1 fwd) (prog-anch fwd))))
+                     (r/Ok (make-compiled fwd rev ng flen elit fcaps pfs))))))))))))))
