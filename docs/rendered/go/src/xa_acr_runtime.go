@@ -278,6 +278,14 @@ func xaAcrRtDataSharedIr(acc any) any {
 		quadData(0),
 		label("acr_msg_cap"),
 		quadData(0),
+		label("acr_msg_batches"),
+		quadData(0),
+		label("acr_msg_gact"),
+		quadData(0),
+		label("acr_msg_trim_act"),
+		quadData(0),
+		label("acr_msg_trim_ns"),
+		quadData(0),
 		label("acr_sim_seed"),
 		quadData(0),
 		label("acr_sim_rng"),
@@ -486,6 +494,10 @@ func xaAcrRtDataLabels() any {
 		"acr_msg_head",
 		"acr_msg_cnt",
 		"acr_msg_cap",
+		"acr_msg_batches",
+		"acr_msg_gact",
+		"acr_msg_trim_act",
+		"acr_msg_trim_ns",
 		"acr_sim_seed",
 		"acr_sim_rng",
 		"acr_sim_started",
@@ -5244,6 +5256,88 @@ func xaAcrRtAbiRecvTimeout() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_acr_recv_deadline",
+			[]any{[]any{alSym("ms"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("caps-mask")}, 32}, 0},
+				},
+				[]any{alSym("tailcall"), "rt_w2p_sb_cap_err_val"},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("wm"), alSym("i64"), []any{alSym("val->i64"), alSym("ms")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("wm"), 7},
+					[]any{alSym("ret"), []any{alSym("i64->val"), -8}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("wm"), 7}, 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_err_not_num"},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("m"), alSym("i64"), []any{alSym("sar"), alSym("wm"), 3}}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<="), alSym("m"), 0},
+						[]any{alSym("ret"), []any{alSym("i64->val"), 0}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("mc"),
+								alSym("i64"),
+								[]any{alSym("if"), []any{alSym(">"), alSym("m"), 1000000000}, 1000000000, alSym("m")},
+							},
+							[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<"), alSym("now"), 0},
+							[]any{alSym("ret"), []any{alSym("i64->val"), 0}},
+						},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{
+									alSym("dl"),
+									alSym("i64"),
+									[]any{alSym("+"), alSym("now"), []any{alSym("*"), alSym("mc"), 1000000}},
+								},
+								[]any{alSym("mx"), alSym("i64"), 1152921504606846975},
+							},
+							[]any{
+								alSym("ret"),
+								[]any{
+									alSym("fix-word"),
+									[]any{
+										alSym("shl"),
+										[]any{alSym("if"), []any{alSym("u>"), alSym("dl"), alSym("mx")}, alSym("mx"), alSym("dl")},
+										3,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_acr_recv_mbox_raw",
 			[]any{[]any{alSym("dl"), alSym("val")}},
 			alSym("->"),
@@ -5752,6 +5846,7 @@ func xaAcrRtExpectedSigsW9b() any {
 		[]any{"rt_acr_vdso_lookup", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_vdso_init", nil, nil},
 		[]any{"rt_acr_now_ns", nil, []any{"i64"}},
+		[]any{"rt_acr_sys_time_ns", nil, []any{"val"}},
 	}
 }
 
@@ -5790,9 +5885,17 @@ func xaAcrRtExpectedSigs() any {
 				[]any{"rt_acr_cblk_pop_free", []any{"i64"}, []any{"i64"}},
 				[]any{"rt_acr_cblk_shrink", []any{"i64", "i64", "i64", "i64"}, nil},
 				[]any{"rt_acr_cblk_free", []any{"i64"}, nil},
+				[]any{"rt_acr_msg_mag", []any{"i64"}, []any{"i64"}},
+				[]any{"rt_acr_msg_node_init", []any{"i64", "i64"}, []any{"i64"}},
+				[]any{"rt_acr_msg_refill", []any{"i64", "i64"}, []any{"i64"}},
+				[]any{"rt_acr_msg_spill", []any{"i64", "i64", "i64"}, nil},
 				[]any{"rt_acr_msg_alloc", nil, []any{"i64"}},
+				[]any{"rt_acr_msg_alloc_fresh", []any{"i64", "i64", "i64"}, []any{"i64"}},
 				[]any{"rt_acr_msg_free", []any{"i64"}, nil},
 				[]any{"rt_acr_msg_pool_drain", nil, nil},
+				[]any{"rt_acr_msg_trim_ready", nil, []any{"i64"}},
+				[]any{"rt_acr_msg_trim_due", nil, []any{"i64"}},
+				[]any{"rt_acr_msg_trim_detach", []any{"i64"}, []any{"i64"}},
 				[]any{"rt_acr_msg_pool_trim_idle", []any{"i64", "i64", "i64", "i64"}, nil},
 				[]any{"rt_acr_wire_encode", []any{"val", "i64"}, []any{"i64"}},
 				[]any{"rt_acr_nz_range", []any{"i64", "i64"}, []any{"i64"}},
@@ -5894,6 +5997,7 @@ func xaAcrRtExpectedSigs() any {
 				[]any{"rt_acr_recv", nil, []any{"val"}},
 				[]any{"rt_acr_recv_timeout", []any{"val"}, []any{"val"}},
 				[]any{"rt_acr_ok_cons", []any{"val"}, []any{"val"}},
+				[]any{"rt_acr_recv_deadline", []any{"val"}, []any{"val"}},
 				[]any{"rt_acr_recv_mbox_raw", []any{"val"}, []any{"val"}},
 				[]any{"rt_acr_monitor", []any{"val"}, []any{"val"}},
 			},

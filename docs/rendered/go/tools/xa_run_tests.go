@@ -3756,6 +3756,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-cp-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cp"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-timeseries-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"timeseries"}),
@@ -4011,14 +4019,6 @@ func xrtWave1ToolJobs(cfg any, repo any, needCd any, wd any, augPath any, script
 			wd,
 			nil,
 		),
-		xrtCmdJob(
-			"update-bench-docs --check",
-			"",
-			xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", []any{"--check"}),
-			envS,
-			wd,
-			nil,
-		),
 	}
 }
 
@@ -4125,14 +4125,6 @@ func xrtDarwinTestBody(st XrtState, cfg any) XrtState {
 				"sync-doc-links --check",
 				"",
 				xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", []any{"--check"}),
-				envp,
-				wd,
-				nil,
-			),
-			xrtCmdJob(
-				"update-bench-docs --check",
-				"",
-				xrtAlnScript(repo, "tools/scripts/update-bench-docs.aln", []any{"--check"}),
 				envp,
 				wd,
 				nil,

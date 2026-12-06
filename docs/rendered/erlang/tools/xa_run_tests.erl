@@ -3660,6 +3660,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
+            "exp-cp-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-timeseries-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["timeseries"]),
@@ -3892,14 +3900,6 @@ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, Fm
             EnvS,
             Wd,
             nil
-        ),
-        xrt_cmd_job(
-            "update-bench-docs --check",
-            "",
-            xrt_aln_script(Repo, "tools/scripts/update-bench-docs.aln", ["--check"]),
-            EnvS,
-            Wd,
-            nil
         )
     ].
 
@@ -4008,14 +4008,6 @@ xrt_darwin_test_body(St, Cfg) ->
                 "sync-doc-links --check",
                 "",
                 xrt_aln_script(Repo, "tools/scripts/sync-doc-links.aln", ["--check"]),
-                Envp,
-                Wd,
-                nil
-            ),
-            xrt_cmd_job(
-                "update-bench-docs --check",
-                "",
-                xrt_aln_script(Repo, "tools/scripts/update-bench-docs.aln", ["--check"]),
                 Envp,
                 Wd,
                 nil

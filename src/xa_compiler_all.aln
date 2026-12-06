@@ -264033,7 +264033,8 @@ XF U2 ^ !XF0 xA8w
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
-;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K); actor TC+184 (inside the live
+;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K), +127600 message-node magazine
+;;; (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes); actor TC+184 (inside the live
 ;;; snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled); the rest is free.
 ;;; ============================================================================
 
@@ -264196,6 +264197,16 @@ XF U2 ^ !XF0 xA8w
     (quad-data 0)
     (label "acr_msg_cap")
     (quad-data 0)
+    ;; 32-node batches spilled by worker magazines (head +8 links batches), the global activity counter bumped under
+    ;; acr_msg_lock, and the idle-trim hysteresis stamp [activity seen, CLOCK_MONOTONIC ns].
+    (label "acr_msg_batches")
+    (quad-data 0)
+    (label "acr_msg_gact")
+    (quad-data 0)
+    (label "acr_msg_trim_act")
+    (quad-data 0)
+    (label "acr_msg_trim_ns")
+    (quad-data 0)
     ;; Seeded simulator state is scheduler-worker local after startup.
     (label "acr_sim_seed")
     (quad-data 0)
@@ -264318,6 +264329,7 @@ XF U2 ^ !XF0 xA8w
     "acr_tc_attached" "acr_tc_cache"
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
     "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
+    "acr_msg_batches" "acr_msg_gact" "acr_msg_trim_act" "acr_msg_trim_ns"
     "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers"
     "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
@@ -265805,6 +265817,26 @@ XF U2 ^ !XF0 xA8w
               (store-rel i64 (i64->ptr (sym-addr "acr_sym_ok")) 0 ok_w))))
         (ret (call "rt_b_cons" (i64->val ok_w) msg_keep))))
 
+    ;; (__xa_recv_deadline ms) under --acr (the ACR pass rewrites rt_b_recv_deadline here): the same absolute
+    ;; recv-match deadline (fixnum ns; 0 when ms <= 0, -1 forever for nil) read through the vDSO clock, so a
+    ;; recv-match :after costs no clock_gettime syscall.
+    (routine "rt_acr_recv_deadline" ((ms val)) -> (val)
+      (attrs noguard)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
+        (tailcall "rt_w2p_sb_cap_err_val"))
+      (let ((wm i64 (val->i64 ms)))
+        (if (== wm 7) (ret (i64->val -8)))
+        (if (!= (and wm 7) 0)
+          (progn (call-void "rt_err_not_num") (ret (nil))))
+        (let ((m i64 (sar wm 3)))
+          (if (<= m 0) (ret (i64->val 0)))
+          (let ((mc i64 (if (> m 1000000000) 1000000000 m))
+                (now i64 (call "rt_acr_now_ns")))
+            (if (< now 0) (ret (i64->val 0)))
+            (let* ((dl i64 (+ now (* mc 1000000)))
+                   (mx i64 1152921504606846975))
+              (ret (fix-word (shl (if (u> dl mx) mx dl) 3))))))))
+
     ;; (__xa_recv_mbox_raw dl) -> (cons 'ok msg) or nil, used by recv-match selective receive. Any negative
     ;; deadline means wait forever (the relative encoding is private to rt_acr_recv_timeout).
     (routine "rt_acr_recv_mbox_raw" ((dl val)) -> (val)
@@ -265959,7 +265991,8 @@ XF U2 ^ !XF0 xA8w
     (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))
     (list "rt_acr_vdso_lookup" (list "i64" "i64") (list "i64"))
     (list "rt_acr_vdso_init" nil nil)
-    (list "rt_acr_now_ns" nil (list "i64"))))
+    (list "rt_acr_now_ns" nil (list "i64"))
+    (list "rt_acr_sys_time_ns" nil (list "val"))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
@@ -265996,9 +266029,17 @@ XF U2 ^ !XF0 xA8w
       (list "rt_acr_cblk_pop_free" (list "i64") (list "i64"))
       (list "rt_acr_cblk_shrink" (list "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_cblk_free" (list "i64") nil)
+      (list "rt_acr_msg_mag" (list "i64") (list "i64"))
+      (list "rt_acr_msg_node_init" (list "i64" "i64") (list "i64"))
+      (list "rt_acr_msg_refill" (list "i64" "i64") (list "i64"))
+      (list "rt_acr_msg_spill" (list "i64" "i64" "i64") nil)
       (list "rt_acr_msg_alloc" nil (list "i64"))
+      (list "rt_acr_msg_alloc_fresh" (list "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_msg_free" (list "i64") nil)
       (list "rt_acr_msg_pool_drain" nil nil)
+      (list "rt_acr_msg_trim_ready" nil (list "i64"))
+      (list "rt_acr_msg_trim_due" nil (list "i64"))
+      (list "rt_acr_msg_trim_detach" (list "i64") (list "i64"))
       (list "rt_acr_msg_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_wire_encode" (list "val" "i64") (list "i64"))
       (list "rt_acr_nz_range" (list "i64" "i64") (list "i64"))
@@ -266096,6 +266137,7 @@ XF U2 ^ !XF0 xA8w
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_ok_cons" (list "val") (list "val"))
+      (list "rt_acr_recv_deadline" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
       (list "rt_acr_monitor" (list "val") (list "val"))))
     (xa-acr-links-expected-sigs)))
@@ -266927,88 +266969,212 @@ XF U2 ^ !XF0 xA8w
         (store i64 (i64->ptr fp) 0 b)
         (call-void "rt_spin_unlock" lk)))))
 
+;; Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
+;; and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+;; takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+;; the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
+(def- xa-acr-rt-core-msg-mag ()
+  '(
+    ;; This worker's message magazine slot, or 0 for native main, non-worker threads and pools whose node cap
+    ;; (ALIEN_ACR_MSG_POOL_CAP) is below 512 nodes, which keep every pooled node in the capped global pool.
+    (routine "rt_acr_msg_mag" ((cap i64)) -> (i64)
+      (attrs noguard)
+      (if (< cap 512) (ret 0))
+      (tailcall "rt_acr_mag_slot" 127600))
+
+    ;; Stamp n as a fresh single-page node [+0 next = 0, +8 alloc_bytes = nsz, +16 flags = 0] and return it.
+    (routine "rt_acr_msg_node_init" ((n i64) (nsz i64)) -> (i64)
+      (attrs noguard)
+      (store i64 (i64->ptr n) 0 0)
+      (store i64 (i64->ptr n) 8 nsz)
+      (store i64 (i64->ptr n) 16 0)
+      (ret n))
+
+    ;; Refill the empty magazine ms with one B-node batch off acr_msg_batches (O(1) under acr_msg_lock), else with
+    ;; up to B single nodes off acr_msg_head. Returns one stamped node (the rest stay in ms), or 0 when both are empty.
+    (routine "rt_acr_msg_refill" ((ms i64) (nsz i64)) -> (i64)
+      (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_msg_lock"))
+            (hd i64 (sym-addr "acr_msg_head"))
+            (gb i64 (sym-addr "acr_msg_batches"))
+            (ca i64 (sym-addr "acr_msg_cnt"))
+            (ga i64 (sym-addr "acr_msg_gact"))
+            (bsz i64 (if (== (arch-id) 1) 8 32))
+            (fst i64 0)
+            (n i64 0))
+        (if (and (== (load-acq i64 (i64->ptr gb) 0) 0) (== (load-acq i64 (i64->ptr hd) 0) 0)) (ret 0))
+        (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+          (call-void "rt_spin_lock" lk))
+        (set! fst (load i64 (i64->ptr gb) 0))
+        (if (!= fst 0)
+          (progn
+            (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr fst) 8))
+            (set! n bsz))
+          (let ((cur i64 (load i64 (i64->ptr hd) 0))
+                (lst i64 0))
+            (set! fst cur)
+            (while (and (!= cur 0) (< n bsz))
+              (set! lst cur)
+              (set! cur (load i64 (i64->ptr cur) 0))
+              (set! n (+ n 1)))
+            (if (!= lst 0) (store i64 (i64->ptr lst) 0 0))
+            (store i64 (i64->ptr hd) 0 cur)))
+        (if (!= n 0)
+          (progn
+            (store i64 (i64->ptr ca) 0 (- (load i64 (i64->ptr ca) 0) n))
+            (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))))
+        (store-rel i64 (i64->ptr lk) 0 0)
+        (if (== n 0) (ret 0))
+        (store i64 (i64->ptr ms) 0 (load i64 (i64->ptr fst) 0))
+        (store i64 (i64->ptr ms) 8 (- n 1))
+        (tailcall "rt_acr_msg_node_init" fst nsz)))
+
+    ;; Spill the newest B of the 2B nodes in magazine ms as one batch onto acr_msg_batches (one locked splice; the
+    ;; batch head's +8 links the next batch), or unmap them when the global pool cannot take B more within cap nodes.
+    ;; Spills are the only batch producer, so every batch holds exactly B nodes.
+    (routine "rt_acr_msg_spill" ((ms i64) (cap i64) (nsz i64)) -> ()
+      (attrs noguard)
+      (let ((b i64 (load i64 (i64->ptr ms) 0))
+            (lst i64 (load i64 (i64->ptr ms) 0))
+            (bsz i64 (if (== (arch-id) 1) 8 32))
+            (i i64 1)
+            (lk i64 (sym-addr "acr_msg_lock"))
+            (ca i64 (sym-addr "acr_msg_cnt")))
+        (while (< i bsz)
+          (set! lst (load i64 (i64->ptr lst) 0))
+          (set! i (+ i 1)))
+        (store i64 (i64->ptr ms) 0 (load i64 (i64->ptr lst) 0))
+        (store i64 (i64->ptr ms) 8 (- (load i64 (i64->ptr ms) 8) bsz))
+        (store i64 (i64->ptr lst) 0 0)
+        (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+          (call-void "rt_spin_lock" lk))
+        (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
+          (if (<= (+ cnt bsz) cap)
+            (let ((gb i64 (sym-addr "acr_msg_batches"))
+                  (ga i64 (sym-addr "acr_msg_gact")))
+              (store i64 (i64->ptr b) 8 (load i64 (i64->ptr gb) 0))
+              (store i64 (i64->ptr gb) 0 b)
+              (store i64 (i64->ptr ca) 0 (+ cnt bsz))
+              (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))
+              (store-rel i64 (i64->ptr lk) 0 0)
+              (ret))))
+        (store-rel i64 (i64->ptr lk) 0 0)
+        (while (!= b 0)
+          (let ((nx i64 (load i64 (i64->ptr b) 0)))
+            (sys-void munmap b nsz)
+            (set! b nx)))))))
+
 ;; Emit ACR-dedicated message-node pool (page-size-aware 16 MiB default cap, overridable via
 ;; ALIEN_ACR_MSG_POOL_CAP) and wire encoder so high-fanout non-immediate bursts reuse nodes without
 ;; 256-node munmap TLB shootdowns or touching stock w2_par.
 (def- xa-acr-rt-core-msg-pool ()
   '(
-    ;; Allocate a 4 KiB (x86-64) or 16 KiB (AArch64) message node from ACR's byte-capped slab,
-    ;; batch-refilling 64 KiB at a time. Layout [+0 next=0, +8 alloc_bytes=nsz, +16 flags=0]
-    ;; matches rt_w2p_msg_alloc so nodes are 100% interchangeable with rt_w2p_msg_free.
+    ;; Allocate a 4 KiB (x86-64) or 16 KiB (AArch64) message node: lock-free from this worker's magazine, else a
+    ;; B-node refill or (native main and non-workers) one locked pop from ACR's byte-capped global pool, else a fresh
+    ;; 64 KiB block. Layout [+0 next=0, +8 alloc_bytes=nsz, +16 flags=0] matches rt_w2p_msg_alloc, so nodes are 100%
+    ;; interchangeable with rt_w2p_msg_free.
     (routine "rt_acr_msg_alloc" () -> (i64)
       (attrs noguard)
       (let* ((nsz i64 (if (== (arch-id) 1) 16384 4096))
-             (nsh i64 (if (== (arch-id) 1) 14 12))
              (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (shr 16777216 nsh)))
-             (lk i64 (sym-addr "acr_msg_lock"))
-             (hd i64 (sym-addr "acr_msg_head"))
-             (ca i64 (sym-addr "acr_msg_cnt")))
-        (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
-          (call-void "rt_spin_lock" lk))
-        (let ((n i64 (load i64 (i64->ptr hd) 0)))
-          (if (!= n 0)
-            (progn
-              (store i64 (i64->ptr hd) 0 (load i64 (i64->ptr n) 0))
-              (store i64 (i64->ptr ca) 0 (- (load i64 (i64->ptr ca) 0) 1))
-              (store-rel i64 (i64->ptr lk) 0 0)
-              (store i64 (i64->ptr n) 0 0)
-              (store i64 (i64->ptr n) 8 nsz)
-              (store i64 (i64->ptr n) 16 0)
-              (ret n))))
-        (store-rel i64 (i64->ptr lk) 0 0)
-        (let ((bm i64 (sys mmap 0 65536 3 34 -1 0))
-              (nper i64 (shr 65536 nsh)))
-          (if (and (> bm 0) (u<= bm -4096))
-            (progn
-              (let ((k i64 1))
-                (while (< k (- nper 1))
-                  (store i64 (i64->ptr (+ bm (shl k nsh))) 0 (+ bm (shl (+ k 1) nsh)))
-                  (set! k (+ k 1))))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (== (arch-id) 1) 1024 4096)))
+             (ms i64 (call "rt_acr_msg_mag" cap)))
+        (if (!= ms 0)
+          (let ((h i64 (load i64 (i64->ptr ms) 0)))
+            (if (!= h 0)
+              (progn
+                (store i64 (i64->ptr ms) 0 (load i64 (i64->ptr h) 0))
+                (store i64 (i64->ptr ms) 8 (- (load i64 (i64->ptr ms) 8) 1))
+                (tailcall "rt_acr_msg_node_init" h nsz)))
+            (let ((r i64 (call "rt_acr_msg_refill" ms nsz)))
+              (if (!= r 0) (ret r))))
+          (if (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_msg_head")) 0) 0)
+                  (!= (load-acq i64 (i64->ptr (sym-addr "acr_msg_batches")) 0) 0))
+            (let ((lk i64 (sym-addr "acr_msg_lock"))
+                  (n i64 0))
               (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
                 (call-void "rt_spin_lock" lk))
-              (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
-                (if (< (+ cnt (- nper 1)) cap)
-                  (progn
-                    (store i64 (i64->ptr (+ bm (- 65536 nsz))) 0 (load i64 (i64->ptr hd) 0))
-                    (store i64 (i64->ptr hd) 0 (+ bm nsz))
-                    (store i64 (i64->ptr ca) 0 (+ cnt (- nper 1)))
-                    (store-rel i64 (i64->ptr lk) 0 0))
-                  (progn
-                    (store-rel i64 (i64->ptr lk) 0 0)
-                    (sys-void munmap (+ bm nsz) (- 65536 nsz)))))
-              (store i64 (i64->ptr bm) 0 0)
-              (store i64 (i64->ptr bm) 8 nsz)
-              (store i64 (i64->ptr bm) 16 0)
-              (ret bm))))
-        (tailcall "rt_w2p_msg_alloc" 0)))
+              (set! n (call "rt_acr_glob_pop" (sym-addr "acr_msg_head") (sym-addr "acr_msg_batches") 0 8))
+              (if (!= n 0)
+                (let ((ca i64 (sym-addr "acr_msg_cnt"))
+                      (ga i64 (sym-addr "acr_msg_gact")))
+                  (store i64 (i64->ptr ca) 0 (- (load i64 (i64->ptr ca) 0) 1))
+                  (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))))
+              (store-rel i64 (i64->ptr lk) 0 0)
+              (if (!= n 0) (tailcall "rt_acr_msg_node_init" n nsz)))))
+        (tailcall "rt_acr_msg_alloc_fresh" ms cap nsz)))
 
-    ;; Recycle a plain single-page ACR message node into ACR's byte-capped slab; delegate
-    ;; slow-flag nodes (xfer/sbin/remote), oversized frames, or overflow past cap to rt_w2p_msg_free.
+    ;; Map a fresh 64 KiB block of single-page nodes and return its first node. The rest fill the empty worker
+    ;; magazine ms lock-free, else join acr_msg_head while the pool stays below cap nodes (else they are unmapped).
+    ;; Falls back to rt_w2p_msg_alloc when the mapping fails.
+    (routine "rt_acr_msg_alloc_fresh" ((ms i64) (cap i64) (nsz i64)) -> (i64)
+      (attrs noguard)
+      (let* ((nsh i64 (if (== nsz 16384) 14 12))
+             (nper i64 (shr 65536 nsh))
+             (bm i64 (sys mmap 0 65536 3 34 -1 0)))
+        (if (or (<= bm 0) (u> bm -4096)) (tailcall "rt_w2p_msg_alloc" 0))
+        (let ((k i64 1))
+          (while (< k (- nper 1))
+            (store i64 (i64->ptr (+ bm (shl k nsh))) 0 (+ bm (shl (+ k 1) nsh)))
+            (set! k (+ k 1))))
+        (if (!= ms 0)
+          (progn
+            (store i64 (i64->ptr ms) 0 (+ bm nsz))
+            (store i64 (i64->ptr ms) 8 (- nper 1))
+            (tailcall "rt_acr_msg_node_init" bm nsz)))
+        (let ((lk i64 (sym-addr "acr_msg_lock"))
+              (hd i64 (sym-addr "acr_msg_head"))
+              (ca i64 (sym-addr "acr_msg_cnt")))
+          (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+            (call-void "rt_spin_lock" lk))
+          (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
+            (if (< (+ cnt (- nper 1)) cap)
+              (let ((ga i64 (sym-addr "acr_msg_gact")))
+                (store i64 (i64->ptr (+ bm (- 65536 nsz))) 0 (load i64 (i64->ptr hd) 0))
+                (store i64 (i64->ptr hd) 0 (+ bm nsz))
+                (store i64 (i64->ptr ca) 0 (+ cnt (- nper 1)))
+                (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))
+                (store-rel i64 (i64->ptr lk) 0 0))
+              (progn
+                (store-rel i64 (i64->ptr lk) 0 0)
+                (sys-void munmap (+ bm nsz) (- 65536 nsz))))))
+        (tailcall "rt_acr_msg_node_init" bm nsz)))
+
+    ;; Recycle a plain single-page ACR message node into this worker's magazine (spilling B at 2B), else into
+    ;; ACR's byte-capped global slab; delegate slow-flag nodes (xfer/sbin/remote), oversized frames, or overflow
+    ;; past cap to rt_w2p_msg_free.
     (routine "rt_acr_msg_free" ((msg i64)) -> ()
       (attrs noguard)
       (if (== msg 0) (ret))
       (let* ((fl i64 (load i64 (i64->ptr msg) 16))
              (ab i64 (load i64 (i64->ptr msg) 8))
              (nsz i64 (if (== (arch-id) 1) 16384 4096))
-             (nsh i64 (if (== (arch-id) 1) 14 12))
              (raw_cap i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_cap")) 0))
-             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (shr 16777216 nsh))))
+             (cap i64 (if (> raw_cap 0) (- raw_cap 1) (if (== (arch-id) 1) 1024 4096))))
         (if (and (== (and fl 3746994889972252672) 0) (== ab nsz))
-          (let* ((lk i64 (sym-addr "acr_msg_lock"))
-                 (hd i64 (sym-addr "acr_msg_head"))
-                 (ca i64 (sym-addr "acr_msg_cnt")))
-            (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
-              (call-void "rt_spin_lock" lk))
-            (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
-              (if (< cnt cap)
-                (progn
-                  (store i64 (i64->ptr msg) 0 (load i64 (i64->ptr hd) 0))
-                  (store i64 (i64->ptr hd) 0 msg)
-                  (store i64 (i64->ptr ca) 0 (+ cnt 1))
-                  (store-rel i64 (i64->ptr lk) 0 0)
-                  (ret))))
-            (store-rel i64 (i64->ptr lk) 0 0)))
+          (let ((ms i64 (call "rt_acr_msg_mag" cap)))
+            (if (!= ms 0)
+              (let ((c i64 (+ (load i64 (i64->ptr ms) 8) 1)))
+                (store i64 (i64->ptr msg) 0 (load i64 (i64->ptr ms) 0))
+                (store i64 (i64->ptr ms) 0 msg)
+                (store i64 (i64->ptr ms) 8 c)
+                (if (< c (if (== (arch-id) 1) 16 64)) (ret))
+                (tailcall "rt_acr_msg_spill" ms cap nsz)))
+            (let* ((lk i64 (sym-addr "acr_msg_lock"))
+                   (hd i64 (sym-addr "acr_msg_head"))
+                   (ca i64 (sym-addr "acr_msg_cnt")))
+              (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+                (call-void "rt_spin_lock" lk))
+              (let ((cnt i64 (load i64 (i64->ptr ca) 0)))
+                (if (< cnt cap)
+                  (let ((ga i64 (sym-addr "acr_msg_gact")))
+                    (store i64 (i64->ptr msg) 0 (load i64 (i64->ptr hd) 0))
+                    (store i64 (i64->ptr hd) 0 msg)
+                    (store i64 (i64->ptr ca) 0 (+ cnt 1))
+                    (store i64 (i64->ptr ga) 0 (+ (load i64 (i64->ptr ga) 0) 1))
+                    (store-rel i64 (i64->ptr lk) 0 0)
+                    (ret))))
+              (store-rel i64 (i64->ptr lk) 0 0))))
         (tailcall "rt_w2p_msg_free" msg)))
 
     ;; Wire-encode v into an ACR-pooled message node (same encoding and error semantics as rt_wire_encode).
@@ -267045,69 +267211,129 @@ XF U2 ^ !XF0 xA8w
                     (call-void "rt_fatal_str" (data "acr_d_msg_unser"))))))
             (ret 0)))))))
 
-;; Emit ACR message-node pool shutdown drain (no-TC, for --acr --lib) and idle trimmer.
+;; Emit ACR message-node pool shutdown drain (no-TC, for --acr --lib) and the hysteresis-gated idle trimmer.
 (def- xa-acr-rt-core-msg-pool-maint ()
   '(
-    ;; Drain acr_msg_head on --acr --lib shutdown: lock acr_msg_lock, detach the list, zero head and
-    ;; count, unlock, and unmap each single-page node individually (4 KiB x64 / 16 KiB AArch64). No-TC.
+    ;; Drain acr_msg_head and acr_msg_batches on --acr --lib shutdown: lock acr_msg_lock, detach both lists, zero
+    ;; them, the count and the trim stamp, unlock, and unmap each single-page node (4 KiB x64 / 16 KiB AArch64). No-TC.
     (routine "rt_acr_msg_pool_drain" () -> ()
       (attrs noguard no-tc)
       (let* ((nsz i64 (if (== (arch-id) 1) 16384 4096))
              (lp ptr (i64->ptr (sym-addr "acr_msg_lock")))
              (hd i64 (sym-addr "acr_msg_head"))
-             (ca i64 (sym-addr "acr_msg_cnt"))
-             (cur i64 0))
+             (gb i64 (sym-addr "acr_msg_batches"))
+             (cur i64 0)
+             (bat i64 0))
         (while (!= (xchg i64 lp 0 1) 0)
           (while (!= (load-acq i64 lp 0) 0)
             (spin-hint)))
         (set! cur (load i64 (i64->ptr hd) 0))
+        (set! bat (load i64 (i64->ptr gb) 0))
         (store i64 (i64->ptr hd) 0 0)
-        (store i64 (i64->ptr ca) 0 0)
+        (store i64 (i64->ptr gb) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_gact")) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_trim_act")) 0 0)
+        (store i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0 0)
         (store-rel i64 lp 0 0)
+        (while (!= bat 0)
+          (let ((nb i64 (load i64 (i64->ptr bat) 8)))
+            (while (!= bat 0)
+              (let ((nx i64 (load i64 (i64->ptr bat) 0)))
+                (call-void "rt_pal_munmap_raw" bat nsz)
+                (set! bat nx)))
+            (set! bat nb)))
         (while (!= cur 0)
           (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
             (call-void "rt_pal_munmap_raw" cur nsz)
             (set! cur nxt)))
         (ret)))
 
-    ;; Trim excess idle nodes from acr_msg_head down to a 1 MiB warm floor (256 nodes on 4 KiB x64,
-    ;; 64 nodes on 16 KiB AArch64), unmapping in 64-node batches while yielding to worker wakes/timers/I/O.
-    ;; Native main (w == 0) trims at most 256 nodes per idle wait so a high ALIEN_ACR_MSG_POOL_CAP never stalls it.
+    ;; Idle-trim hysteresis: 1 once the global pool saw no alloc, free, refill or spill (acr_msg_gact unchanged) for
+    ;; 250 ms of idle checks; on new activity restamp [acr_msg_trim_act, acr_msg_trim_ns] and return 0, so bursts
+    ;; split by short idle waits keep their warm nodes instead of paying munmap plus TLB shootdowns per gap.
+    (routine "rt_acr_msg_trim_ready" () -> (i64)
+      (attrs noguard)
+      (let ((act i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_gact")) 0))
+            (now i64 (call "rt_acr_now_ns"))
+            (ts i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0)))
+        (if (<= now 0) (ret 1))
+        (if (or (== ts 0) (!= act (load-acq i64 (i64->ptr (sym-addr "acr_msg_trim_act")) 0)))
+          (progn
+            (store-rel i64 (i64->ptr (sym-addr "acr_msg_trim_act")) 0 act)
+            (store-rel i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0 now)
+            (ret 0)))
+        (ret (if (>= (- now ts) 250000000) 1 0))))
+
+    ;; Absolute CLOCK_MONOTONIC time a deferred idle trim becomes due (last stamp + 251 ms), or 0 when the global
+    ;; pool is within its 1 MiB warm floor; idle workers bound their sleep by it so excess nodes are still unmapped.
+    (routine "rt_acr_msg_trim_due" () -> (i64)
+      (attrs noguard)
+      (let ((keep i64 (if (== (arch-id) 1) 64 256))
+            (ts i64 (load-acq i64 (i64->ptr (sym-addr "acr_msg_trim_ns")) 0)))
+        (if (or (== ts 0) (<= (load-acq i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0) keep)) (ret 0))
+        ;; A trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
+        (let ((now i64 (call "rt_acr_now_ns"))
+              (due i64 (+ ts 251000000)))
+          (if (<= now 0) (ret 0))
+          (ret (if (> due now) due (+ now 10000000))))))
+
+    ;; Under acr_msg_lock detach up to 64 single nodes beyond keep, else (head exhausted) one whole B-node batch,
+    ;; and return them chained through +0 (0 when the pool is within keep). acr_msg_cnt equals |head| + B * |batches|.
+    (routine "rt_acr_msg_trim_detach" ((keep i64)) -> (i64)
+      (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_msg_lock"))
+            (hd i64 (sym-addr "acr_msg_head"))
+            (gb i64 (sym-addr "acr_msg_batches"))
+            (ca i64 (sym-addr "acr_msg_cnt"))
+            (batch i64 0))
+        (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+          (call-void "rt_spin_lock" lk))
+        (let ((cnt i64 (load i64 (i64->ptr ca) 0))
+              (b i64 (load i64 (i64->ptr gb) 0)))
+          (if (and (> cnt keep) (!= b 0) (== (load i64 (i64->ptr hd) 0) 0))
+            (progn
+              (store i64 (i64->ptr gb) 0 (load i64 (i64->ptr b) 8))
+              (store i64 (i64->ptr ca) 0 (- cnt (if (== (arch-id) 1) 8 32)))
+              (store-rel i64 (i64->ptr lk) 0 0)
+              (ret b)))
+          (let ((cur i64 (load i64 (i64->ptr hd) 0))
+                (n i64 0))
+            (while (and (> cnt keep) (!= cur 0) (< n 64))
+              (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
+                (store i64 (i64->ptr cur) 0 batch)
+                (set! batch cur)
+                (set! cur nxt)
+                (set! cnt (- cnt 1))
+                (set! n (+ n 1))))
+            (store i64 (i64->ptr hd) 0 cur)
+            (store i64 (i64->ptr ca) 0 cnt)))
+        (store-rel i64 (i64->ptr lk) 0 0)
+        (ret batch)))
+
+    ;; Trim excess idle nodes from the global pool down to a 1 MiB warm floor (256 nodes on 4 KiB x64, 64 nodes on
+    ;; 16 KiB AArch64) once rt_acr_msg_trim_ready reports 250 ms without pool activity, unmapping up to 64 nodes (or one
+    ;; batch) per step while yielding to worker wakes/timers/I/O. Native main (w == 0) trims at most 256 nodes per
+    ;; idle wait so a high ALIEN_ACR_MSG_POOL_CAP never stalls it. Worker magazines stay warm (at most 256 KiB each).
     (routine "rt_acr_msg_pool_trim_idle" ((w i64) (wseq_s i64) (dl i64) (epfd i64)) -> ()
       (attrs noguard)
       (let* ((nsz i64 (if (== (arch-id) 1) 16384 4096))
-             (nsh i64 (if (== (arch-id) 1) 14 12))
-             (keep i64 (shr 1048576 nsh))
-             (lk i64 (sym-addr "acr_msg_lock"))
-             (hd i64 (sym-addr "acr_msg_head"))
+             (keep i64 (if (== (arch-id) 1) 64 256))
              (ca i64 (sym-addr "acr_msg_cnt"))
              (done i64 0))
+        (if (<= (load-acq i64 (i64->ptr ca) 0) keep) (ret))
+        (if (== (call "rt_acr_msg_trim_ready") 0) (ret))
         (while (> (load-acq i64 (i64->ptr ca) 0) keep)
           (if (and (== w 0) (>= done 256)) (ret))
           (if (and (!= w 0) (!= (call "rt_acr_slab_reclaim_yield" w wseq_s dl epfd) 0))
             (ret))
-          (let ((batch i64 0)
-                (n i64 0))
-            (if (!= (xchg i64 (i64->ptr lk) 0 1) 0)
-              (call-void "rt_spin_lock" lk))
-            (let ((cnt i64 (load i64 (i64->ptr ca) 0))
-                  (cur i64 (load i64 (i64->ptr hd) 0)))
-              (while (and (> cnt keep) (!= cur 0) (< n 64))
-                (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                  (store i64 (i64->ptr cur) 0 batch)
-                  (set! batch cur)
-                  (set! cur nxt)
-                  (set! cnt (- cnt 1))
-                  (set! n (+ n 1))))
-              (store i64 (i64->ptr hd) 0 cur)
-              (store i64 (i64->ptr ca) 0 cnt))
-            (store-rel i64 (i64->ptr lk) 0 0)
+          (let ((batch i64 (call "rt_acr_msg_trim_detach" keep)))
             (if (== batch 0) (ret))
-            (set! done (+ done n))
             (while (!= batch 0)
               (let ((nxt i64 (load i64 (i64->ptr batch) 0)))
                 (sys-void munmap batch nsz)
-                (set! batch nxt)))))))))
+                (set! batch nxt)
+                (set! done (+ done 1))))))))))
 
 ;; Emit the sparse TC encoding used for parked actors.
 (def- xa-acr-rt-core-sparse-snapshot ()
@@ -268810,6 +269036,7 @@ XF U2 ^ !XF0 xA8w
     ,@(xa-acr-rt-core-old-pool)
     ,@(xa-acr-rt-core-old-pool-maint)
     ,@(xa-acr-rt-core-compact-blocks)
+    ,@(xa-acr-rt-core-msg-mag)
     ,@(xa-acr-rt-core-msg-pool)
     ,@(xa-acr-rt-core-msg-pool-maint)
     ,@(xa-acr-rt-core-sparse-snapshot)
@@ -269703,7 +269930,10 @@ XF U2 ^ !XF0 xA8w
                 (progn
                   (if (and (== short 0) (== watch 0))
                     (call-void "rt_acr_cap_reclaim_idle" w wseq_s min_dl))
-                  (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)))
+                  (call-void "rt_acr_slab_reclaim_idle" w wseq_s min_dl)
+                  ;; A message-pool trim deferred by its idle hysteresis still runs: wake once it is due.
+                  (let ((td i64 (call "rt_acr_msg_trim_due")))
+                    (if (and (> td 0) (or (== min_dl 0) (< td min_dl))) (set! min_dl td)))))
               (set! ran 0)
               (if (== smode 2)
                 (progn
@@ -270866,7 +271096,18 @@ XF U2 ^ !XF0 xA8w
                                                  (i64->val ts_i)))))
                 (if (== (and rc 4294967295) 0)
                   (ret (+ (* (load i64 (i64->ptr ts_i) 0) 1000000000) (load i64 (i64->ptr ts_i) 8))))))
-            (tailcall "rt_w1s_now_ns")))))))
+            (tailcall "rt_w1s_now_ns")))))
+
+    ;; sys-time-ns under --acr (the ACR pass rewrites rt_b_sys_time_ns here): CLOCK_MONOTONIC through the vDSO
+    ;; reader rt_acr_now_ns, so library deadlines and timestamps cost no clock_gettime syscall once vDSO is probed.
+    ;; Same capability check and fixnum / u64 result as the stock rt_b_sys_time_ns.
+    (routine "rt_acr_sys_time_ns" () -> (val)
+      (call-void "rt_w1s_chk_cap" 1)
+      (let ((now i64 (call "rt_acr_now_ns")))
+        (if (< now 0) (ret (fix-word 0)))
+        (if (== (sar (shl now 3) 3) now)
+          (ret (fix-word (shl now 3))))
+        (ret (call-rt "rt_u64_to_val" now))))))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
@@ -273985,12 +274226,12 @@ XF U2 ^ !XF0 xA8w
             (scnt i64 (sym-addr "acr_dio_fast_slow"))
             (blocked i64 0))
         (while (== 1 1)
-          (let* ((now i64 (call "rt_w1s_now_ns"))
+          (let* ((now i64 (call "rt_acr_now_ns"))
                  (slice_dl i64 (if (or (< now 0) (< (- arg1 now) 100000000)) arg1 (+ now 100000000))))
             (set! wst (call "rt_w1s_shm_call_wait" arg0 spin slice_dl))
             (set! spin 0)
             (if (!= wst 0) (break))
-            (let ((now2 i64 (call "rt_w1s_now_ns")))
+            (let ((now2 i64 (call "rt_acr_now_ns")))
               (if (or (< now2 0) (>= now2 arg1)) (break)))
             (if (!= (call "rt_acr_dio_cancelled" job) 0) (break))
             (if (== blocked 0)
@@ -274585,7 +274826,8 @@ XF U2 ^ !XF0 xA8w
 
 ;; Declare the trailing uring-only data for manifest validation.
 (def xa-acr-uring-data-labels ()
-  (list "acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"))
+  (list "acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"
+    "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_upb_stg_slots"))
 
 ;; Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch.
 (def- xa-acr-uring-drop-tail (rev rtail)
@@ -276612,7 +276854,7 @@ XF U2 ^ !XF0 xA8w
             (if (== failed 0)
               (progn
                 (if (!= (load i64 (i64->ptr sb) 32) 0)
-                  (let* ((now i64 (call "rt_w1s_now_ns"))
+                  (let* ((now i64 (call "rt_acr_now_ns"))
                          (sample i64 (if (< now 0) 9223372036854775807 now)))
                     (while (== 1 1)
                       (let-mv ((deadline i64) (ready i64))
@@ -276646,7 +276888,7 @@ XF U2 ^ !XF0 xA8w
               (let ((flags i64 1) (ap i64 0) (alen i64 0)
                     (minc i64 (if (== more 0) 1 0)))
                 (if (and (!= minc 0) (!= next 0))
-                  (let ((ns i64 (- next (call "rt_w1s_now_ns"))))
+                  (let ((ns i64 (- next (call "rt_acr_now_ns"))))
                     (if (<= ns 0)
                       (set! minc 0)
                       (progn
@@ -276751,7 +276993,7 @@ XF U2 ^ !XF0 xA8w
         (store i64 (i64->ptr ts) 0 0)
         (store i64 (i64->ptr ts) 8 20000)
         (while (== done 0)
-          (if (>= i 64) (progn (set! now (call "rt_w1s_now_ns")) (if (== t0 0) (set! t0 now))))
+          (if (>= i 64) (progn (set! now (call "rt_acr_now_ns")) (if (== t0 0) (set! t0 now))))
           (if (and (>= i 64) (or (== w 0) (== (load-acq i64 (i64->ptr w) 176) 2) (!= (load-acq i64 (i64->ptr w) 144) tick)))
             (progn (set! tp now) (if (!= w 0) (set! tick (load-acq i64 (i64->ptr w) 144)))))
           (call-void "rt_spin_lock" sb)
@@ -277278,7 +277520,7 @@ XF U2 ^ !XF0 xA8w
             (let* ((first_act i64 0)
                    (ndl i64 (load-acq i64 (i64->ptr sh) 40))
                    (now i64 (if (or (!= ndl 0) (and (!= blocking 0) (> timer_dl 0)))
-                              (call "rt_w1s_now_ns") 0))
+                              (call "rt_acr_now_ns") 0))
                    (ns i64 0)
                    (do_wait i64 1))
               ;; Finish this sampled expiry round before dispatching readiness or returning an actor.
@@ -277303,7 +277545,7 @@ XF U2 ^ !XF0 xA8w
                   (let ((ndl2 i64 (load-acq i64 (i64->ptr sh) 40)))
                     (if (and (!= ndl2 0) (or (== early 0) (< ndl2 early)))
                       (progn
-                        (if (== now 0) (set! now (call "rt_w1s_now_ns")))
+                        (if (== now 0) (set! now (call "rt_acr_now_ns")))
                         (set! ns (call "rt_acr_reactor_timeout_ns" ndl2 now))
                         (xchg i64 (i64->ptr sh) 72 (+ now (* (sdiv (+ ns 999999) 1000000) 1000000))))))
                   (if (!= (load-acq i64 (i64->ptr w) 176) 2)
@@ -277352,7 +277594,7 @@ XF U2 ^ !XF0 xA8w
             (store i64 (i64->ptr snap) 0 tk)
             (store i64 (i64->ptr snap) 8 0)
             (ret 0)))
-        (let ((now i64 (call "rt_w1s_now_ns"))
+        (let ((now i64 (call "rt_acr_now_ns"))
               (t0 i64 (load i64 (i64->ptr snap) 8)))
           (if (== t0 0)
             (progn (store i64 (i64->ptr snap) 8 (if (<= now 0) 1 now)) (ret 0)))
@@ -277393,7 +277635,7 @@ XF U2 ^ !XF0 xA8w
                              (or (!= (load-acq i64 (i64->ptr own) 176) 2)
                                  (!= (load-acq i64 (i64->ptr sh) 80) 0)))
                       (progn
-                        (if (== now_p 0) (set! now_p (call "rt_w1s_now_ns")))
+                        (if (== now_p 0) (set! now_p (call "rt_acr_now_ns")))
                         (if (> now_p 0)
                           (let* ((sdl i64 (load-acq i64 (i64->ptr sh) 40))
                                  (cap_dl i64 (+ now_p 2000000))
@@ -277882,7 +278124,7 @@ XF U2 ^ !XF0 xA8w
           (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (break))))
           (if (!= need_drain 0) (progn (call-void "rt_acr_reactor_evfd_drain" sb) (set! need_drain 0)))
           (let* ((next i64 (load-acq i64 (i64->ptr sb) 32))
-                 (now i64 (if (== next 0) 0 (call "rt_w1s_now_ns"))))
+                 (now i64 (if (== next 0) 0 (call "rt_acr_now_ns"))))
             (if (and (!= next 0) (or (< now 0) (<= next now)))
               (set! next (call "rt_acr_reactor_expire" sb (if (< now 0) 9223372036854775807 now))))
             (let* ((ns i64 (if (> spin 0) 0 (call "rt_acr_reactor_timeout_ns" next now)))
@@ -278025,7 +278267,7 @@ XF U2 ^ !XF0 xA8w
               (ret prc)))))
       (let ((dl i64 0))
         (if (> timeout_ms 0)
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (< now 0) (ret now))
             (let ((tc i64 (if (> timeout_ms 86400000) 86400000 timeout_ms)))
               (set! dl (+ now (* tc 1000000))))))
@@ -278272,7 +278514,7 @@ XF U2 ^ !XF0 xA8w
               (progn
                 (set! dl 1)
                 (store i64 (i64->ptr w) 144 tns))
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (< now 0) (progn (call-void "rt_spin_unlock" sb) (ret 0)))
                 (set! dl (+ now tns))))))
         (store i64 (i64->ptr w) 16 fd)
@@ -278557,7 +278799,7 @@ XF U2 ^ !XF0 xA8w
                 (deadline i64 -1))
             (store i64 (i64->ptr (+ tc 65520)) 0 (+ fd 1))
             (if (>= tmo_ms 0)
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (< now 0)
                   (progn
                     (store i64 (i64->ptr (+ tc 65520)) 0 0)
@@ -278585,7 +278827,7 @@ XF U2 ^ !XF0 xA8w
                     (peek_buf i64 (ptr->i64 (alloca 4096))))
                 (while (== 1 1)
                   (if (>= deadline 0)
-                    (let ((left i64 (- deadline (call "rt_w1s_now_ns"))))
+                    (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
                       (if (<= left 0)
                         (progn (set! failed 1) (break)))))
                   (if (u>= n cap)
@@ -278598,7 +278840,7 @@ XF U2 ^ !XF0 xA8w
                     (if (== rc -11)
                       (let ((wms i64 -1))
                         (if (>= deadline 0)
-                          (let ((left i64 (- deadline (call "rt_w1s_now_ns"))))
+                          (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
                             (if (<= left 0)
                               (progn (set! failed 1) (break)))
                             (set! wms (sdiv (+ left 999999) 1000000))
@@ -278630,13 +278872,13 @@ XF U2 ^ !XF0 xA8w
                           (let ((crc i64 (sys recvfrom fd (+ (+ buf n) off) (- consume off) 64 0 0)))
                             (if (== crc -4)
                               (progn
-                                (if (and (>= deadline 0) (<= (- deadline (call "rt_w1s_now_ns")) 0))
+                                (if (and (>= deadline 0) (<= (- deadline (call "rt_acr_now_ns")) 0))
                                   (progn (set! c_err 1) (break)))
                                 (continue)))
                             (if (== crc -11)
                               (let ((wms i64 -1))
                                 (if (>= deadline 0)
-                                  (let ((left i64 (- deadline (call "rt_w1s_now_ns"))))
+                                  (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
                                     (if (<= left 0)
                                       (progn (set! c_err 1) (break)))
                                     (set! wms (sdiv (+ left 999999) 1000000))
@@ -278706,7 +278948,7 @@ XF U2 ^ !XF0 xA8w
           (if (< fd 0) (ret (nil)))
           (let ((deadline i64 -1))
             (if (>= tmo_ms 0)
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (< now 0)
                   (progn (sys-void close fd) (ret (nil))))
                 (let-mv ((dl i64) (ovf b1)) (add-ovf now (* tmo_ms 1000000))
@@ -278718,7 +278960,7 @@ XF U2 ^ !XF0 xA8w
                    (ok i64 1))
               (while (< off slen)
                 (if (>= deadline 0)
-                  (if (<= (- deadline (call "rt_w1s_now_ns")) 0)
+                  (if (<= (- deadline (call "rt_acr_now_ns")) 0)
                     (progn (set! ok 0) (break))))
                 ;; MSG_NOSIGNAL(16384) | MSG_DONTWAIT(64) = 16448; recompute buf from rooted val s.
                 (let* ((p i64 (+ (+ (- (val->i64 s) 2) 16) off))
@@ -278727,7 +278969,7 @@ XF U2 ^ !XF0 xA8w
                   (if (== rc -11)
                     (let ((wms i64 -1))
                       (if (>= deadline 0)
-                        (let ((left i64 (- deadline (call "rt_w1s_now_ns"))))
+                        (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
                           (if (<= left 0)
                             (progn (set! ok 0) (break)))
                           (set! wms (sdiv (+ left 999999) 1000000))
@@ -279007,7 +279249,7 @@ XF U2 ^ !XF0 xA8w
     ;; the wait deadline rounded up to whole milliseconds, or (-1 -1) once the operation has timed out.
     (routine "rt_acr_net_wait_dl" ((deadline i64) (tmo_ms i64)) -> (i64 i64)
       (attrs noguard)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (< now 0) (ret -1 -1))
         (let ((dl0 i64 (if (< deadline 0)
                          (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000))
@@ -279063,7 +279305,7 @@ XF U2 ^ !XF0 xA8w
           (let ((wms i64 -1))
             (if (== tmo_ms 0) (ret 0))
             (if (> tmo_ms 0)
-              (let ((left i64 (- deadline (call "rt_w1s_now_ns"))))
+              (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
                 (if (<= left 0) (ret 0))
                 (set! wms (sdiv (+ left 999999) 1000000))
                 (if (< wms 1) (set! wms 1))))
@@ -279286,7 +279528,7 @@ XF U2 ^ !XF0 xA8w
                 (store i8 (i64->ptr sa_i) 3 (trunc i8 (and port 255)))
                 (store i32 (i64->ptr sa_i) 4 (trunc i32 ip))
                 (if (> tmo_ms 0)
-                  (let ((now i64 (call "rt_w1s_now_ns")))
+                  (let ((now i64 (call "rt_acr_now_ns")))
                     (if (< now 0)
                       (progn (sys-void close fd) (ret (nil))))
                     (let ((tc i64 (if (> tmo_ms 86400000) 86400000 tmo_ms)))
@@ -279383,7 +279625,7 @@ XF U2 ^ !XF0 xA8w
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr act) 192) 2) (ret 0))
       (if (< deadline 0) (ret 1))
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (ret (if (or (< now 0) (>= now deadline)) 0 1))))
 
     ;; Absolute monotonic deadline of a whole transfer with timeout tmo_ms, fixed before its first syscall:
@@ -279392,7 +279634,7 @@ XF U2 ^ !XF0 xA8w
     (routine "rt_acr_xfer_deadline" ((tmo_ms i64)) -> (i64)
       (attrs noguard)
       (if (<= tmo_ms 0) (ret -1))
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (< now 0) (ret 0))
         (ret (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)))))
     ))
@@ -279881,7 +280123,7 @@ XF U2 ^ !XF0 xA8w
                 (store i8 (i64->ptr sa_i) 2 (trunc i8 (and (shr port 8) 255)))
                 (store i8 (i64->ptr sa_i) 3 (trunc i8 (and port 255)))
                 (if (> tmo_ms 0)
-                  (let ((now i64 (call "rt_w1s_now_ns")))
+                  (let ((now i64 (call "rt_acr_now_ns")))
                     (if (< now 0)
                       (progn (sys-void close fd) (ret (nil))))
                     (let ((tc i64 (if (> tmo_ms 86400000) 86400000 tmo_ms)))
@@ -280410,7 +280652,7 @@ XF U2 ^ !XF0 xA8w
           (if (== (load-acq i64 (i64->ptr lk) 0) 0)
             (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr lk) 0 0 1)
               (if ok (ret 0))))
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (>= now dl_ns)) (ret -1))
             (call-void "rt_acr_node_backoff" (+ now 50000))))
         (ret -1)))
@@ -280420,7 +280662,7 @@ XF U2 ^ !XF0 xA8w
     ;; removed from the reactor while parked).
     (routine "rt_acr_node_wait_dl" ((fd i64) (events i64) (dl_ns i64)) -> (i64)
       (attrs noguard)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (or (< now 0) (>= now dl_ns)) (ret 0))
         (let ((wms i64 (sdiv (+ (- dl_ns now) 999999) 1000000)))
           (tailcall "rt_acr_reactor_wait_fd" fd events (if (< wms 1) 1 wms)))))
@@ -280461,7 +280703,7 @@ XF U2 ^ !XF0 xA8w
              (cmac_p i64 (+ cbuf 32))
              (smac_rx i64 (ptr->i64 (alloca 32)))
              (smac_exp i64 (ptr->i64 (alloca 32)))
-             (now1 i64 (call "rt_w1s_now_ns")))
+             (now1 i64 (call "rt_acr_now_ns")))
         (if (< now1 0) (ret 5))
         (let-mv ((g1 i64) (s1 i64)) (call "rt_acr_node_xfer" fd sbuf 40 0 (+ now1 5000000000))
           (if (!= s1 1)
@@ -280475,12 +280717,12 @@ XF U2 ^ !XF0 xA8w
         (if (!= (sys getrandom cbuf 32 0) 32) (ret 0))
         (if (== (call "rt_w2p_mac" (val->i64 (data "acr_d_node_lbl_c")) ns_p cbuf cmac_p) 0)
           (ret 0))
-        (let ((now2 i64 (call "rt_w1s_now_ns")))
+        (let ((now2 i64 (call "rt_acr_now_ns")))
           (if (< now2 0) (ret 5))
           (let-mv ((g2 i64) (s2 i64)) (call "rt_acr_node_xfer" fd cbuf 64 1 (+ now2 5000000000))
             (if (!= s2 1) (ret 5))))
         ;; A short server reply (the 8-byte capacity marker) means capacity; EOF/timeout before it, auth.
-        (let ((now3 i64 (call "rt_w1s_now_ns")))
+        (let ((now3 i64 (call "rt_acr_now_ns")))
           (if (< now3 0) (ret 5))
           (let-mv ((g3 i64) (s3 i64)) (call "rt_acr_node_xfer" fd smac_rx 32 0 (+ now3 5000000000))
             (if (!= s3 1) (ret (if (> g3 0) 2 0)))))
@@ -280512,7 +280754,7 @@ XF U2 ^ !XF0 xA8w
             (progn
               ;; EINPROGRESS, EALREADY and EINTR complete asynchronously; anything else failed outright.
               (if (and (!= rc -115) (!= rc -114) (!= rc -4)) (ret 6))
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (< now 0) (ret 6))
                 (if (== (call "rt_acr_connect_wait" fd 10000 (+ now 10000000000)) 0) (ret 6))))))
         (tailcall "rt_acr_node_client_hs" fd)))
@@ -280584,7 +280826,7 @@ XF U2 ^ !XF0 xA8w
             (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr lk) 0 0 1)
               (if ok (set! got 1))))
           (if (== got 0)
-            (let ((now i64 (call "rt_w1s_now_ns")))
+            (let ((now i64 (call "rt_acr_now_ns")))
               (if (< now 0) (ret 1))
               (if (== dl 0) (set! dl (+ now 999999999)))
               (if (>= now dl) (ret 1))
@@ -280619,7 +280861,7 @@ XF U2 ^ !XF0 xA8w
                   (if (== rc -11)
                     (progn
                       (if (== dl 0)
-                        (let ((now0 i64 (call "rt_w1s_now_ns")))
+                        (let ((now0 i64 (call "rt_acr_now_ns")))
                           (set! dl (if (< now0 0) 1 (+ now0 999999999)))))
                       (if (> (call "rt_acr_node_wait_dl" fd 4 dl) 0) (continue))))
                   (let ((pnid i64 (load i64 (i64->ptr peer) 0))
@@ -280658,7 +280900,7 @@ XF U2 ^ !XF0 xA8w
     ;; 2 = send failed after add (connection dropped & (dst_node, cgen) flushed), -1 = OOM.
     (routine "rt_acr_node_send_mon_req" ((raw_pid i64) (dst_node i64) (peer i64) (my_node i64) (my_lid i64) (ref i64)) -> (i64)
       (attrs noguard)
-      (let ((now0 i64 (call "rt_w1s_now_ns")))
+      (let ((now0 i64 (call "rt_acr_now_ns")))
         (if (< now0 0) (ret 0))
         (let ((dl i64 (+ now0 999999999))
               (lk i64 (+ peer 16)))
@@ -280703,7 +280945,7 @@ XF U2 ^ !XF0 xA8w
     ;; non-blocking recvfrom(MSG_DONTWAIT) + ppoll. Returns 1 on complete read, 0 on EOF/timeout/error.
     (routine "rt_acr_node_read_exact_dl" ((fd i64) (buf i64) (n i64) (timeout_ns i64)) -> (i64)
       (attrs noguard)
-      (let ((now0 i64 (call "rt_w1s_now_ns")))
+      (let ((now0 i64 (call "rt_acr_now_ns")))
         (if (< now0 0) (ret 0))
         (let ((dl i64 (+ now0 timeout_ns))
               (off i64 0)
@@ -280716,7 +280958,7 @@ XF U2 ^ !XF0 xA8w
                 (if (!= rc -4)
                   (progn
                     (if (or (== rc 0) (!= rc -11)) (ret 0))
-                    (let ((now i64 (call "rt_w1s_now_ns")))
+                    (let ((now i64 (call "rt_acr_now_ns")))
                       (if (or (< now 0) (>= now dl)) (ret 0))
                       (let ((rem i64 (- dl now)))
                         (store i64 (i64->ptr ts_i) 0 (udiv rem 1000000000))
@@ -280744,7 +280986,7 @@ XF U2 ^ !XF0 xA8w
               (if (!= rc -4)
                 (progn
                   (if (!= rc -11) (ret -1))
-                  (let ((now i64 (call "rt_w1s_now_ns")))
+                  (let ((now i64 (call "rt_acr_now_ns")))
                     (if (or (< now 0) (>= now dl_ns))
                       (ret (if (> off 0) -1 0)))
                     (let ((rem i64 (- dl_ns now)))
@@ -280831,7 +281073,7 @@ XF U2 ^ !XF0 xA8w
               (call-void "rt_acr_ctrl_free" job)
               ;; kind 1: MON_DOWN back over the exact accepted AcrConn where MON_REQ arrived (never fallback).
               (if (== kind 1)
-                (let ((now i64 (call "rt_w1s_now_ns")))
+                (let ((now i64 (call "rt_acr_now_ns")))
                   (if (and (!= a0 0) (>= now 0))
                     (let ((dl i64 (+ now 250000000)))
                       (store i32 (i64->ptr fbuf) 0 (trunc i32 2147483650))
@@ -280850,7 +281092,7 @@ XF U2 ^ !XF0 xA8w
               ;; kind 2: DEMON_REQ over outbound peer socket matching expected conn_gen.
               (if (== kind 2)
                 (let ((peer i64 (call "rt_w2p_peer_lookup" a0))
-                      (now i64 (call "rt_w1s_now_ns")))
+                      (now i64 (call "rt_acr_now_ns")))
                   (if (and (!= peer 0) (>= now 0)
                            (== (load-acq i64 (i64->ptr peer) 32) a5)
                            (>= (load-acq i64 (i64->ptr peer) 8) 0))
@@ -281014,7 +281256,7 @@ XF U2 ^ !XF0 xA8w
             (if (> rc 0)
               (progn
                 (if (== off 0)
-                  (let ((now0 i64 (call "rt_w1s_now_ns")))
+                  (let ((now0 i64 (call "rt_acr_now_ns")))
                     (if (< now0 0) (ret 0))
                     (set! dl (+ now0 5000000000))))
                 (set! off (+ off rc)))
@@ -281025,7 +281267,7 @@ XF U2 ^ !XF0 xA8w
                     (progn
                       (store i64 (i64->ptr ts_i) 0 5)
                       (store i64 (i64->ptr ts_i) 8 0))
-                    (let ((now i64 (call "rt_w1s_now_ns")))
+                    (let ((now i64 (call "rt_acr_now_ns")))
                       (if (or (< now 0) (>= now dl)) (ret 0))
                       (let ((rem i64 (- dl now)))
                         (store i64 (i64->ptr ts_i) 0 (udiv rem 1000000000))
@@ -281074,7 +281316,7 @@ XF U2 ^ !XF0 xA8w
                  (== (load-acq i64 (i64->ptr peer) 32) my_gen))
           (let ((locked i64 0))
             (while (== locked 0)
-              (let ((now i64 (call "rt_w1s_now_ns")))
+              (let ((now i64 (call "rt_acr_now_ns")))
                 (if (== (call "rt_acr_node_lock_peer" peer (if (< now 0) 1 (+ now 1000000000))) 0)
                   (set! locked 1)
                   (if (or (!= (load-acq i64 (i64->ptr peer) 8) my_fd)
@@ -281558,7 +281800,7 @@ XF U2 ^ !XF0 xA8w
               (ret (nil))))
           (store i64 (i64->ptr tc) 584 0)
           (store i64 (i64->ptr tc) 592 0)
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
               (progn
                 (call-void "rt_acr_conn_release" ctx)
@@ -281584,7 +281826,7 @@ XF U2 ^ !XF0 xA8w
               (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
             (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
               (progn
-                (let ((now2 i64 (call "rt_w1s_now_ns")))
+                (let ((now2 i64 (call "rt_acr_now_ns")))
                   (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                     (progn
                       (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
@@ -281619,7 +281861,7 @@ XF U2 ^ !XF0 xA8w
               (ret (nil))))
           (store i64 (i64->ptr tc) 584 0)
           (store i64 (i64->ptr tc) 592 0)
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
               (progn
                 (call-void "rt_acr_conn_release" ctx)
@@ -281645,7 +281887,7 @@ XF U2 ^ !XF0 xA8w
               (call-void "rt_acr_rmon_flush_node_gen" ni old_gen))
             (if (< (call "rt_pal_thread_spawn_tc" (sym-addr "rt_acr_peer_watch_loop") ctx tc tid_out) 0)
               (progn
-                (let ((now2 i64 (call "rt_w1s_now_ns")))
+                (let ((now2 i64 (call "rt_acr_now_ns")))
                   (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                     (progn
                       (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
@@ -281739,7 +281981,7 @@ XF U2 ^ !XF0 xA8w
                           (ret (nil))))
                       (store i64 (i64->ptr tc) 584 stk)
                       (store i64 (i64->ptr tc) 592 524288)
-                      (let ((now i64 (call "rt_w1s_now_ns")))
+                      (let ((now i64 (call "rt_acr_now_ns")))
                         (if (or (< now 0) (!= (call "rt_acr_node_lock_peer" peer (+ now 10000000000)) 0))
                           (progn
                             (call-void "rt_acr_conn_release" ctx)
@@ -281769,7 +282011,7 @@ XF U2 ^ !XF0 xA8w
                                          (sym-addr "rt_acr_peer_watch_loop") ctx (+ stk 524272) tc)))
                           (if (< tid 0)
                             (progn
-                              (let ((now2 i64 (call "rt_w1s_now_ns")))
+                              (let ((now2 i64 (call "rt_acr_now_ns")))
                                 (if (and (>= now2 0) (== (call "rt_acr_node_lock_peer" peer (+ now2 2000000000)) 0))
                                   (progn
                                     (if (and (== (load-acq i64 (i64->ptr peer) 8) fd)
@@ -282009,6 +282251,9 @@ XF U2 ^ !XF0 xA8w
 ;;;   +4176 ACCEPT queue depth; +4192 allocation failures; +4200 idle scan needed
 ;;;   +4224 terminal accept successes; +4232 next ACCEPT test mode (1 single-shot, 2 EMFILE)
 ;;; acr_uring_pbuf_on: requested buffer count (0 off), bit 16 set by ALIEN_ACR_URING_SEND_ALL=1.
+;;; acr_upb_stg_slots: lock-free cache of 64 KiB SEND/read staging slabs (acr_upb_stg_cap - 1 usable slots, from
+;;;   ALIEN_ACR_URING_SEND_POOL_CAP bytes, default 4 MiB, at most 8 MiB, 0 off), so staged writes above 4 KiB and
+;;;   large reads on shallow stacks map nothing on the hot path; ring teardown and --acr --lib unmap every slab.
 ;;; Spill (mapping at handle slot +32, 1 = bytes were lost): +0 size, +8 bytes, +16 read offset,
 ;;;   +24 end (1 EOF or -errno), data from +32.
 ;;;
@@ -282022,7 +282267,8 @@ XF U2 ^ !XF0 xA8w
   '((data "acr_d_env_uring_pbuf" "raw" "ALIEN_ACR_URING_PBUF=")
     (data "acr_d_env_uring_send_all" "raw" "ALIEN_ACR_URING_SEND_ALL=")
     (data "acr_d_env_uring_accept" "raw" "ALIEN_ACR_URING_ACCEPT=")
-    (data "acr_d_env_uring_batch" "raw" "ALIEN_ACR_URING_BATCH=")))
+    (data "acr_d_env_uring_batch" "raw" "ALIEN_ACR_URING_BATCH=")
+    (data "acr_d_env_uring_send_pool_cap" "raw" "ALIEN_ACR_URING_SEND_POOL_CAP=")))
 
 ;; Return the provided-buffer-ring lifecycle routines: mode choice, setup, teardown and
 ;; buffer return. Setup runs on the enabled ring owner under the shard lock.
@@ -282043,6 +282289,9 @@ XF U2 ^ !XF0 xA8w
                             (call "rt_acr_upb_accept_probe") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_uring_batch_on")) 0 batch)
           (store-rel i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0 accept))
+        ;; Staging slab pool: ALIEN_ACR_URING_SEND_POOL_CAP bytes (default 4 MiB, at most 8 MiB) in 64 KiB slots.
+        (let ((pc i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_uring_send_pool_cap")) 30 4194304 0 8388608)))
+          (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 (+ (shr pc 16) 1)))
         (ret 12801)))
 
     ;; Map the state region and buffers and register the ring as group 1. Only the enabled owner
@@ -282105,6 +282354,7 @@ XF U2 ^ !XF0 xA8w
         (call-void "rt_acr_uring_clear_queue" r)
         (let ((m i64 (load i64 (i64->ptr r) 4096)))
           (if (!= m 0) (sys-void munmap m 524288)))
+        (call-void "rt_acr_upb_stg_drain")
         (sys-void munmap r 8192)))
 
     ;; Return buffer bid to the ring tail after its bytes were copied out. The release store
@@ -283042,12 +283292,16 @@ XF U2 ^ !XF0 xA8w
     ;; Snapshot ring counters for regression tests (rt_acr_tcp_xfer op 5): selectors below 16 are the
     ;; multishot ones (rt_acr_uring_test_stat); 16 counts rings with a buffer ring, 17..24 sum the ring
     ;; +320..+376 fields over shards, 25 is the requested buffer count, and 26 requests retirement of
-    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many.
+    ;; every ring opened with ALIEN_ACR_TEST_URING_FAIL_AFTER (test only), returning how many; 40 counts cached
+    ;; staging slabs, 41 the staging slabs ever mapped, and 42 the nodes in the global message-node pool.
     (routine "rt_acr_upb_test_stat" ((which i64)) -> (i64)
       (attrs noguard)
       (if (< which 16) (tailcall "rt_acr_uring_test_stat" which))
       (if (== which 25) (ret (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 65535)))
       (if (== which 36) (ret (load-acq i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0)))
+      (if (== which 40) (tailcall "rt_acr_upb_stg_cached"))
+      (if (== which 41) (ret (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0)))
+      (if (== which 42) (ret (load-acq i64 (i64->ptr (sym-addr "acr_msg_cnt")) 0)))
       (if (or (u> which 39) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
       (let ((ws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
             (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
@@ -283243,7 +283497,7 @@ XF U2 ^ !XF0 xA8w
         ;; may lag, so a reader parked there gets an absolute deadline from the clock now.
         (if (== tmo_ms 0) (store i64 (i64->ptr w) 32 -1))
         (if (and (== (and sbl 1) 0) (!= rel 0))
-          (let ((now i64 (call "rt_w1s_now_ns")))
+          (let ((now i64 (call "rt_acr_now_ns")))
             (store i64 (i64->ptr w) 144 0)
             (store i64 (i64->ptr w) 32 (if (< now 0) 1 (+ now rel)))))
         (tailcall "rt_acr_upb_recv_locked" (and sbl -2) w fd (and sbl 1))))
@@ -283285,7 +283539,7 @@ XF U2 ^ !XF0 xA8w
         (ret (call "rt_acr_upb_read_staged" th fd stg limit tmo_ms))))
 
     ;; Pick bounded staging that survives a park (unlike worker-local scratch).
-    ;; Avoid mapping churn on normal actor stacks; shallow stacks keep the mapped path.
+    ;; Large reads stage on the actor stack when it has headroom, else on a pooled 64 KiB slab (rt_acr_upb_stg_get).
     (routine "rt_acr_upb_read" ((th i64) (fd i64) (max_b i64) (tmo_ms i64)) -> (val)
       (if (or (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 0)
               (== (call "rt_acr_upb_stream_p" th) 0)) (ret (fix-word 0)))
@@ -283294,10 +283548,10 @@ XF U2 ^ !XF0 xA8w
           (let ((floor i64 (tc-load stack-limit)) (limit i64 (if (> max_b 65536) 65536 max_b)))
             (if (and (!= floor 0) (u> sbuf (+ floor 98304)))
               (tailcall "rt_acr_upb_read_large" th fd limit tmo_ms))
-            (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
-              (if (and (> m 0) (u<= m -4096))
+            (let ((m i64 (call "rt_acr_upb_stg_get")))
+              (if (!= m 0)
                 (let ((v val (call "rt_acr_upb_read_staged" th fd m limit tmo_ms)))
-                  (sys-void munmap m 65536)
+                  (call-void "rt_acr_upb_stg_put" m)
                   (ret v))))))
         (ret (call "rt_acr_upb_read_staged" th fd sbuf (if (> max_b 4096) 4096 max_b) tmo_ms))))
    ))
@@ -283537,12 +283791,73 @@ XF U2 ^ !XF0 xA8w
           (ret (if (!= ok 0) tot -1)))))
    ))
 
+;; Return the staging slab pool: a lock-free array of up to 128 cached 64 KiB mappings (default 4 MiB, set by
+;; ALIEN_ACR_URING_SEND_POOL_CAP in bytes, 0 disables) so > 4 KiB io_uring writes and large reads map nothing per call.
+(def- xa-acr-upb-stg-routines ()
+  '(
+    ;; Take a cached 64 KiB staging slab (xchg claims a slot, so two takers never share one), else map a fresh one
+    ;; and count the mapping in acr_upb_stg_miss. Returns 0 when the mapping fails. Callers own the slab until put.
+    (routine "rt_acr_upb_stg_get" () -> (i64)
+      (attrs noguard)
+      (let ((n i64 (- (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0) 1))
+            (base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i n)
+          (let ((sp i64 (+ base (shl i 3))))
+            (if (!= (load-acq i64 (i64->ptr sp) 0) 0)
+              (let ((p i64 (xchg i64 (i64->ptr sp) 0 0)))
+                (if (!= p 0) (ret p)))))
+          (set! i (+ i 1)))
+        (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
+          (if (or (<= m 0) (u> m -4096)) (ret 0))
+          (xadd i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 1)
+          (ret m))))
+
+    ;; Return staging slab p (no kernel op still references it) to the first empty pool slot (cas 0 -> p), else
+    ;; unmap it once every enabled slot is full.
+    (routine "rt_acr_upb_stg_put" ((p i64)) -> ()
+      (attrs noguard)
+      (if (== p 0) (ret))
+      (let ((n i64 (- (load-acq i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0) 1))
+            (base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i n)
+          (let ((sp i64 (+ base (shl i 3))))
+            (if (== (load-acq i64 (i64->ptr sp) 0) 0)
+              (let-mv ((_old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 0 p)
+                (if ok (ret)))))
+          (set! i (+ i 1)))
+        (sys-void munmap p 65536)))
+
+    ;; Unmap every cached staging slab: ring teardown and rt_acr_lib_free_reactor (TC = 0) leave 0 bytes. No-TC.
+    (routine "rt_acr_upb_stg_drain" () -> ()
+      (attrs noguard no-tc)
+      (let ((base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0))
+        (while (< i 128)
+          (let ((p i64 (xchg i64 (i64->ptr (+ base (shl i 3))) 0 0)))
+            (if (!= p 0) (sys-void munmap p 65536)))
+          (set! i (+ i 1)))
+        (ret)))
+
+    ;; Count the cached staging slabs (test selector 39).
+    (routine "rt_acr_upb_stg_cached" () -> (i64)
+      (attrs noguard)
+      (let ((base i64 (sym-addr "acr_upb_stg_slots"))
+            (i i64 0)
+            (c i64 0))
+        (while (< i 128)
+          (if (!= (load-acq i64 (i64->ptr (+ base (shl i 3))) 0) 0) (set! c (+ c 1)))
+          (set! i (+ i 1)))
+        (ret c)))
+   ))
+
 ;; Return the SEND routines: staged chunk loop, the write hook and the synchronous tail
 ;; that finishes a write whose ring retired mid-transfer without resending any byte.
 (def- xa-acr-upb-send-routines ()
   '(
     ;; Send data from byte off0 through SEND ops on locked shard sb, copying each chunk into stg
-    ;; (4 KiB stack or 64 KiB mapping) so a moving heap never feeds the kernel; the caller already
+    ;; (4 KiB stack or pooled 64 KiB slab) so a moving heap never feeds the kernel; the caller already
     ;; copied the first chunk before taking sb. Partial results advance within the chunk. Returns
     ;; (bytes sent, 0 done | 1 failed | 2 ring gone).
     (routine "rt_acr_upb_send_loop" ((sb i64) (th i64) (fd i64) (data val) (tmo_ms i64) (stg i64) (off0 i64)) -> (i64 i64)
@@ -283618,28 +283933,31 @@ XF U2 ^ !XF0 xA8w
         (call-void "rt_acr_tcp_fd_put" th)
         (ret (if (>= total 0) (fix-word (shl total 3)) (nil)))))
 
-    ;; Queue SEND ops for data from byte off0 on the owner. The first chunk is staged before the shard
-    ;; lock, so no page fault or 64 KiB copy runs under sb; slot +40 counts the handle's SEND writers.
+    ;; Queue SEND ops for data from byte off0 on the owner, staging writes above 4 KiB in a pooled 64 KiB slab. The
+    ;; first chunk is staged before the shard lock, so no page fault or 64 KiB copy runs under sb; slot +40 counts
+    ;; the handle's SEND writers.
     (routine "rt_acr_upb_write_ops" ((th i64) (fd i64) (data val) (tmo_ms i64) (off0 i64)) -> (val)
       (let* ((slen i64 (load i64 (i64->ptr (- (val->i64 data) 2)) 8))
              (big i64 (if (> (- slen off0) 4096) 1 0))
              (sbuf i64 (ptr->i64 (alloca 4096)))
              (tslot i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 4095) 6)))
-             (stg i64 (if (!= big 0) (sys mmap 0 65536 3 34 -1 0) sbuf)))
-        (if (or (<= stg 0) (u> stg -4096)) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
+             (stg i64 (if (!= big 0) (call "rt_acr_upb_stg_get") sbuf)))
+        (if (== stg 0) (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms))
         (let ((chunk i64 (if (> (- slen off0) (if (!= big 0) 65536 4096)) (if (!= big 0) 65536 4096) (- slen off0))))
           (memcpy (i64->ptr stg) (i64->ptr (+ (+ (- (val->i64 data) 2) 16) off0)) chunk))
         (let ((sbl i64 (call "rt_acr_upb_begin" fd)))
           (if (== (and sbl 1) 0)
             (progn
               (if (!= sbl 0) (call-void "rt_spin_unlock" sbl))
-              (if (!= big 0) (sys-void munmap stg 65536))
+              (if (!= big 0) (call-void "rt_acr_upb_stg_put" stg))
               (tailcall "rt_acr_upb_write_sync" th fd data off0 tmo_ms)))
           (xadd i64 (i64->ptr tslot) 40 1)
           ;; Every op has completed (or its ring is closed) when the loop returns.
           (let-mv ((off i64) (status i64)) (call "rt_acr_upb_send_loop" (and sbl -2) th fd data tmo_ms stg off0)
             (xadd i64 (i64->ptr tslot) 40 -1)
-            (if (!= big 0) (sys-void munmap stg 65536))
+            ;; Only a write whose every SEND op completed through its CQE returns the slab to the pool: after a failure
+            ;; or ring retirement a cancelled op may not have reached its CQE, so that slab is unmapped as before.
+            (if (!= big 0) (if (== status 0) (call-void "rt_acr_upb_stg_put" stg) (sys-void munmap stg 65536)))
             (let ((total i64 (if (== status 0) off
                                (if (== status 2) (call "rt_acr_upb_send_sync" th fd data off tmo_ms) -1))))
               (call-void "rt_acr_tcp_fd_put" th)
@@ -283653,7 +283971,7 @@ XF U2 ^ !XF0 xA8w
         (ret (if (and (!= cw 0) (== (load-acq i64 (i64->ptr cw) 152) 0) (== (load-acq i64 (i64->ptr cw) 80) 0)) 1 0))))
 
     ;; Try sendto for writes above one buffer and up to 64 KiB: staging would add an
-    ;; extra copy and mmap to the coalesced RECV fast path. Small writes still batch
+    ;; extra copy to the coalesced RECV fast path. Small writes still batch
     ;; when other actors are runnable. SEND_ALL and pending SENDs keep the op path.
     (routine "rt_acr_upb_write" ((th i64) (fd i64) (data val) (tmo_ms i64)) -> (val)
       (let* ((on i64 (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0))
@@ -283680,7 +283998,8 @@ XF U2 ^ !XF0 xA8w
       (xa-acr-upb-accept-actor-routines) (xa-acr-upb-accept-close-routines)
       (xa-acr-upb-stash-routines) (xa-acr-upb-cqe-routines) (xa-acr-upb-cancel-routines)
       (xa-acr-upb-op-routines) (xa-acr-upb-read-routines) (xa-acr-upb-spill-routines)
-      (xa-acr-upb-splice-routines) (xa-acr-upb-send-routines))))
+      (xa-acr-upb-splice-routines) (xa-acr-upb-stg-routines)
+      (xa-acr-upb-send-routines))))
 
 ;; Return the exact signature allowlist for every routine in xa-acr-upb-routines.
 (def xa-acr-upb-expected-sigs ()
@@ -283759,6 +284078,10 @@ XF U2 ^ !XF0 xA8w
     (list "rt_acr_upb_splice_pre" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_tcp_splice_impl" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_splice_pipe" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_upb_stg_get" nil (list "i64"))
+    (list "rt_acr_upb_stg_put" (list "i64") nil)
+    (list "rt_acr_upb_stg_drain" nil nil)
+    (list "rt_acr_upb_stg_cached" nil (list "i64"))
     (list "rt_acr_upb_send_loop" (list "i64" "i64" "i64" "val" "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_upb_send_sync" (list "i64" "i64" "val" "i64" "i64") (list "i64"))
     (list "rt_acr_upb_write_sync" (list "i64" "i64" "val" "i64" "i64") (list "val"))
@@ -283766,14 +284089,26 @@ XF U2 ^ !XF0 xA8w
     (list "rt_acr_upb_alone_p" nil (list "i64"))
     (list "rt_acr_upb_write" (list "i64" "i64" "val" "i64") (list "val"))))
 
-;; Return the trailing uring-only .data IR: the issuer-rejection counter and the requested
-;; buffer count. Emitters place it after all other data so no epoll offset moves.
+;; Prepend n zero quads to the reversed data IR acc (the staging slab pool slots).
+(def- xa-acr-upb-zero-quads (acc n)
+  (if (fx<= n 0)
+    acc
+    (xa-acr-upb-zero-quads (xa-asm acc (quad-data 0)) (fx- n 1))))
+
+;; Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the
+;; staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
+;; offset moves.
 (def xa-acr-upb-uring-data-ir ()
-  (reverse (xa-asm nil
-    (label "acr_uring_eexist") (quad-data 0)
-    (label "acr_uring_pbuf_on") (quad-data 0)
-    (label "acr_uring_batch_on") (quad-data 0)
-    (label "acr_uring_accept_ok") (quad-data 0))))
+  (reverse (xa-acr-upb-zero-quads
+    (xa-asm nil
+      (label "acr_uring_eexist") (quad-data 0)
+      (label "acr_uring_pbuf_on") (quad-data 0)
+      (label "acr_uring_batch_on") (quad-data 0)
+      (label "acr_uring_accept_ok") (quad-data 0)
+      (label "acr_upb_stg_cap") (quad-data 0)
+      (label "acr_upb_stg_miss") (quad-data 0)
+      (label "acr_upb_stg_slots"))
+    128)))
 
 ;;; ============================================================================
 ;;; src/xa_acr_par.aln -- ACR Structured Parallelism on Green Actors
@@ -284952,7 +285287,7 @@ XF U2 ^ !XF0 xA8w
   (and (xa-acr-p-starts-with-p nm "rt_")
        (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
 
-;; Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+;; Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 (def- xa-acr-p-rewrite-actor-rt (nm)
   (cond
     ((equal nm "rt_b_self") "rt_acr_self")
@@ -284960,6 +285295,7 @@ XF U2 ^ !XF0 xA8w
     ((equal nm "rt_b_send") "rt_acr_send")
     ((equal nm "rt_b_recv") "rt_acr_recv")
     ((equal nm "rt_b_recv_timeout") "rt_acr_recv_timeout")
+    ((equal nm "rt_b_recv_deadline") "rt_acr_recv_deadline")
     ((equal nm "rt_b_recv_mbox_raw") "rt_acr_recv_mbox_raw")
     ((equal nm "rt_b_monitor") "rt_acr_monitor")
     ((equal nm "rt_b_read_file") "rt_acr_io_read_file")
@@ -284997,6 +285333,7 @@ XF U2 ^ !XF0 xA8w
     ((equal nm "rt_b_node_listen") "rt_acr_node_listen")
     ((equal nm "rt_b_node_connect") "rt_acr_node_connect")
     ((equal nm "rt_b_shm_ring_call") "rt_acr_io_shm_ring_call")
+    ((equal nm "rt_b_sys_time_ns") "rt_acr_sys_time_ns")
     (t nil)))
 
 ;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
@@ -287827,6 +288164,10 @@ XF U2 ^ !XF0 xA8w
                   (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (+ tc 127520)) 0))
                   (store i64 (i64->ptr (+ tc 127520)) 0 0)
                   (store i64 (i64->ptr (+ tc 127520)) 8 0)
+                  ;; Message-node magazine (+127600): single-page nodes linked at +0, the capture-block page size.
+                  (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (+ tc 127600)) 0))
+                  (store i64 (i64->ptr (+ tc 127600)) 0 0)
+                  (store i64 (i64->ptr (+ tc 127600)) 8 0)
                   (call-void "rt_acr_lib_drain_old_mags" tc)
                   (call-void "rt_lib_tc_free" tc)
                   (if (!= etc 0) (call-void "rt_pal_munmap_raw" etc 131072))))
@@ -287858,7 +288199,7 @@ XF U2 ^ !XF0 xA8w
 
     ;; Release the reactor once its threads are joined: fallback and worker-integrated shards, the per-fd state
     ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln) and the TCP handle table
-    ;; (closing every socket still published there), then clear their globals.
+    ;; (closing every socket still published there) and every cached io_uring staging slab, then clear their globals.
     (routine "rt_acr_lib_free_reactor" () -> ()
       (attrs noguard no-tc)
       (let ((sbase i64 (load i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0))
@@ -287890,6 +288231,9 @@ XF U2 ^ !XF0 xA8w
                 (if (> fd1 0) (sys-void close (- fd1 1))))
               (set! i (+ i 1)))
             (call-void "rt_pal_munmap_raw" tbl 262144)))
+        (call-void "rt_acr_upb_stg_drain")
+        (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_shard_base")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nshards")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0 0)

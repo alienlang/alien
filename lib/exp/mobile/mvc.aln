@@ -1,6 +1,8 @@
 ;;; lib/exp/mobile/mvc.aln -- AlienMVC Pure Core & Declarative View DSL for Alien-Mobile.
-;;; Aligned with docs/ALIEN-MVC-DESIGN.md v1.1 shared seams (coordinated with exp.mvc):
-;;;   1. Pure Changeset & strong-params permit allowlist (FieldErr, Changeset, validators, JSON)
+;;; Built directly on top of shared exp.mvc.{core,changeset,schema} (zero duplicate ADTs/validators):
+;;;   1. Reuses exp.mvc.core (FieldErr, Changeset, BeforeOutcome, RawParams, PermittedParams)
+;;;      and exp.mvc.changeset (validators, canonical RFC 8259 cs-errors->json)
+;;;      and exp.mvc.schema (strong-params mvc__permit, defschema)
 ;;;   2. Generic fail-closed BeforeOutcome(ctx, resp) controller before-action pipeline
 ;;;   3. Pure canonical route matcher & typed path builder aligned with AM_EV_DEEP_LINK & AM_PRES_NAV
 ;;;   4. Compile-time flat :keyword S-expr view macro (mvc-node / defmobile-view) lowering to exp.mobile.dsl
@@ -11,14 +13,15 @@
   (import exp.mobile.ui :as ui)
   (import exp.mobile.dsl :as dsl)
   (import exp.mobile.codec :as cod)
+  (import exp.mvc.core :as mvcc)
+  (import exp.mvc.changeset :as mvcs)
+  (import exp.mvc.schema :as mvcsch)
   (import result :as res)
-  (export FieldErr make-fielderr fielderr-p fielderr-field fielderr-code fielderr-msg
-          Changeset make-changeset changeset-p changeset-data changeset-errors changeset-valid
-          cs-new cs-add-error cs-valid-p cs-errors-for
-          validate-required validate-length validate-range-i64 validate-inclusion validate-custom
-          cs-errors->json
-          permit-params
-          BeforeOutcome BeforeContinue BeforeHalt run-before-actions
+  (export cs-new cs-for-create cs-for-update cs-add-error cs-valid-p cs-errors-for cs-has-error-p
+          validate-required validate-length validate-utf8-length validate-range-i64
+          validate-inclusion validate-format validate-custom cs-errors->json
+          permit-params permit-raw-params
+          run-before-actions
           MobileRoute make-mobileroute mobileroute-p
           mobileroute-name mobileroute-pattern mobileroute-screen-id
           mobileroute-pres-kind mobileroute-nav-transition mobileroute-title
@@ -27,58 +30,100 @@
           mvc__build-node mvc-node defmobile-view)
 
   ;; ---------------------------------------------------------------------------
-  ;; 1. Pure Changesets & Validation Pipeline (shared seam with exp.mvc.changeset)
+  ;; 1. Pure Changesets & Validation Pipeline (delegated directly to exp.mvc.*)
   ;; ---------------------------------------------------------------------------
 
-  ;; Structured per-field validation error.
-  (struct FieldErr
-    (field str)
-    (code str)
-    (msg str))
+  ;; Construct a fresh valid changeset wrapping domain model value d (provenance 'mobile create).
+  (def (cs-new a) ((d a)) -> (mvcc/Changeset a)
+    (mvcs/cs-for-create 'mobile d))
 
-  ;; Typed immutable validation changeset over domain model data of type a.
-  (struct (Changeset a)
-    (data a)
-    (errors (list FieldErr))
-    (valid bool))
+  ;; Construct a create changeset tagged with model-tag.
+  (def (cs-for-create a) ((model-tag sym) (d a)) -> (mvcc/Changeset a)
+    (mvcs/cs-for-create model-tag d))
 
-  ;; Construct a fresh valid changeset wrapping domain model value d.
-  (def (cs-new a) ((d a)) -> (Changeset a)
-    (make-changeset d nil t))
+  ;; Construct an update changeset tagged with model-tag and expected CAS row version.
+  (def (cs-for-update a) ((model-tag sym) (expected-ver i64) (d a)) -> (mvcc/Changeset a)
+    (mvcs/cs-for-update model-tag expected-ver d))
 
   ;; Append a validation error to cs and mark it invalid.
-  (def (cs-add-error a) ((cs (Changeset a)) (field str) (code str) (msg str)) -> (Changeset a)
-    (make-changeset (changeset-data cs)
-                    (append (changeset-errors cs) (list (make-fielderr field code msg)))
-                    nil))
+  (def (cs-add-error a) ((cs (mvcc/Changeset a)) (field str) (code str) (msg str)) -> (mvcc/Changeset a)
+    (mvcs/cs-add-error cs field code msg))
 
   ;; Return true iff cs has zero validation errors.
-  (def (cs-valid-p a) ((cs (Changeset a))) -> bool
-    (and (changeset-valid cs) (null (changeset-errors cs))))
+  (def (cs-valid-p a) ((cs (mvcc/Changeset a))) -> bool
+    (mvcs/cs-valid-p cs))
 
-  ;; Collect errors matching field name in order.
-  (def- filter-field-errs ((xs (list FieldErr)) (field str) (acc (list FieldErr))) -> (list FieldErr)
-    (if (null xs)
+  ;; Return all validation error messages targeting field in insertion order.
+  (def (cs-errors-for a) ((cs (mvcc/Changeset a)) (field str)) -> (list str)
+    (mvcs/cs-errors-for cs field))
+
+  ;; Return true iff field has an error with code.
+  (def (cs-has-error-p a) ((cs (mvcc/Changeset a)) (field str) (code str)) -> bool
+    (mvcs/cs-has-error-p cs field code))
+
+  ;; Validate that trimmed string val is non-empty.
+  (def (validate-required a) ((cs (mvcc/Changeset a)) (field str) (val str)) -> (mvcc/Changeset a)
+    (mvcs/validate-required cs field val))
+
+  ;; Validate that byte length of val lies within [min-len, max-len].
+  (def (validate-length a) ((cs (mvcc/Changeset a)) (field str) (val str)
+                            (min-len i64) (max-len i64)) -> (mvcc/Changeset a)
+    (mvcs/validate-length cs field val min-len max-len))
+
+  ;; Validate that Unicode scalar length of val lies within [min-len, max-len].
+  (def (validate-utf8-length a) ((cs (mvcc/Changeset a)) (field str) (val str)
+                                 (min-len i64) (max-len i64)) -> (mvcc/Changeset a)
+    (mvcs/validate-utf8-length cs field val min-len max-len))
+
+  ;; Validate that integer val lies within inclusive range [lo, hi].
+  (def (validate-range-i64 a) ((cs (mvcc/Changeset a)) (field str) (val i64)
+                               (lo i64) (hi i64)) -> (mvcc/Changeset a)
+    (mvcs/validate-range-i64 cs field val lo hi))
+
+  ;; Validate that val is a member of closed allowlist allowed.
+  (def (validate-inclusion a) ((cs (mvcc/Changeset a)) (field str) (val str)
+                               (allowed (list str))) -> (mvcc/Changeset a)
+    (mvcs/validate-inclusion cs field val allowed))
+
+  ;; Validate that val matches bounded linear-time regex pattern.
+  (def (validate-format a) ((cs (mvcc/Changeset a)) (field str) (val str) (pattern str)) -> (mvcc/Changeset a)
+    (mvcs/validate-format cs field val pattern))
+
+  ;; Record error code/msg on field unless pred accepts candidate data.
+  (def (validate-custom a !e) ((cs (mvcc/Changeset a)) (field str) (code str) (msg str)
+                               (pred (fn (a) bool !e))) -> (mvcc/Changeset a) !e
+    (mvcs/validate-custom cs field code msg pred))
+
+  ;; Render canonical RFC 8259 {"errors":{"field":["msg",...]}} error document.
+  (def (cs-errors->json a) ((cs (mvcc/Changeset a))) -> str
+    (mvcs/cs-errors->json cs))
+
+  ;; Strong-params allowlist via exp.mvc.schema/mvc__permit: rejects duplicate
+  ;; allowlisted keys fail-closed with Err ParamErr.
+  (def permit-raw-params ((raw (list (pair str str))) (allowed (list str)))
+      -> (res/Result mvcc/PermittedParams mvcc/ParamErr)
+    (mvcsch/mvc__permit (mvcc/rawparams-from-pairs raw) allowed))
+
+  ;; Convenience strong-params filter returning permitted (key . val) pairs (or nil on ambiguous key).
+  (def- permitted-pairs ((p mvcc/PermittedParams) (keys (list str))
+                         (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null keys)
       (reverse acc)
-      (let ((e (car xs)))
-        (if (equal (fielderr-field e) field)
-          (filter-field-errs (cdr xs) field (cons e acc))
-          (filter-field-errs (cdr xs) field acc)))))
+      (let* ((k (car keys))
+             (v (mvcc/permitted-get p k)))
+        (if (null v)
+          (permitted-pairs p (cdr keys) acc)
+          (permitted-pairs p (cdr keys) (cons (cons k v) acc))))))
 
-  ;; Return all FieldErr records targeting field.
-  (def (cs-errors-for a) ((cs (Changeset a)) (field str)) -> (list FieldErr)
-    (filter-field-errs (changeset-errors cs) field nil))
+  ;; Filter raw key-value parameters through explicit allowlist (anti-mass-assignment).
+  (def permit-params ((raw (list (pair str str))) (allowed (list str))) -> (list (pair str str))
+    (match (permit-raw-params raw allowed)
+      ((res/Err _) nil)
+      ((res/Ok perm) (permitted-pairs perm allowed nil))))
 
-  ;; True iff ASCII byte b is whitespace (space, tab, LF, CR).
-  (def- ws-byte? ((b i64)) -> bool
-    (or (= b 32) (= b 9) (= b 10) (= b 13)))
-
-  ;; True iff s contains at least one non-whitespace byte.
-  (def- has-non-ws? ((src str) (i i64) (n i64)) -> bool
-    (cond
-      ((>= i n) nil)
-      ((not (ws-byte? (byte src i))) t)
-      (t (has-non-ws? src (+ i 1) n))))
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Generic Fail-Closed BeforeOutcome Pipeline (shared exp.mvc.core/BeforeOutcome)
+  ;; ---------------------------------------------------------------------------
 
   ;; True iff src ends with suffix suf.
   (def- str-ends-with? ((src str) (suf str)) -> bool
@@ -86,130 +131,16 @@
           (nf (len suf)))
       (and (>= ns nf) (equal (sub src (- ns nf) ns) suf))))
 
-  ;; Validate that trimmed string val is non-empty.
-  (def (validate-required a) ((cs (Changeset a)) (field str) (val str)) -> (Changeset a)
-    (if (not (has-non-ws? val 0 (len val)))
-      (cs-add-error cs field "required" "cannot be blank")
-      cs))
-
-  ;; Validate that byte length of val lies within [min-len, max-len].
-  (def (validate-length a) ((cs (Changeset a)) (field str) (val str)
-                            (min-len i64) (max-len i64)) -> (Changeset a)
-    (let ((n (len val)))
-      (cond
-        ((< n min-len)
-         (cs-add-error cs field "too_short"
-                       (cat "must be at least " (cat (str min-len) " chars"))))
-        ((> n max-len)
-         (cs-add-error cs field "too_long"
-                       (cat "must be at most " (cat (str max-len) " chars"))))
-        (t cs))))
-
-  ;; Validate that integer val lies within inclusive range [lo, hi].
-  (def (validate-range-i64 a) ((cs (Changeset a)) (field str) (val i64)
-                               (lo i64) (hi i64)) -> (Changeset a)
-    (if (or (< val lo) (> val hi))
-      (cs-add-error cs field "out_of_range"
-                    (cat "must be between " (cat (str lo) (cat " and " (str hi)))))
-      cs))
-
-  ;; True iff s equals an element of allowed.
-  (def- str-member? ((x str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal x (car xs)) t)
-      (t (str-member? x (cdr xs)))))
-
-  ;; Validate that val is a member of closed allowlist allowed.
-  (def (validate-inclusion a) ((cs (Changeset a)) (field str) (val str)
-                               (allowed (list str))) -> (Changeset a)
-    (if (str-member? val allowed)
-      cs
-      (cs-add-error cs field "inclusion" "is not in allowed set")))
-
-  ;; Apply an arbitrary pure predicate returning Option FieldErr to cs.
-  (def (validate-custom a) ((cs (Changeset a))
-                            (pred (fn (a) (res/Option FieldErr)))) -> (Changeset a)
-    (match (pred (changeset-data cs))
-      ((res/None) cs)
-      ((res/Some fe)
-       (cs-add-error cs (fielderr-field fe) (fielderr-code fe) (fielderr-msg fe)))))
-
-  ;; Escape a string for safe RFC 8259 JSON string literals.
-  (def- json-esc-loop ((src str) (i i64) (n i64) (acc (list str))) -> str
-    (if (>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((b (byte src i))
-             (piece
-               (cond
-                 ((= b 34) "\\\"")
-                 ((= b 92) "\\\\")
-                 ((= b 10) "\\n")
-                 ((= b 13) "\\r")
-                 ((= b 9) "\\t")
-                 ((< b 32) " ")
-                 (t (sub src i (+ i 1))))))
-        (json-esc-loop src (+ i 1) n (cons piece acc)))))
-
-  ;; Quote s as a JSON string literal.
-  (def- json-q ((src str)) -> str
-    (cat "\"" (cat (json-esc-loop src 0 (len src) nil) "\"")))
-
-  ;; Format error list as JSON array elements.
-  (def- errs-json-loop ((xs (list FieldErr)) (first bool) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (let* ((e (car xs))
-             (sep (if first "" ","))
-             (obj (cat sep
-                       (cat "{\"field\":"
-                            (cat (json-q (fielderr-field e))
-                                 (cat ",\"code\":"
-                                      (cat (json-q (fielderr-code e))
-                                           (cat ",\"msg\":"
-                                                (cat (json-q (fielderr-msg e)) "}")))))))))
-        (errs-json-loop (cdr xs) nil (cons obj acc)))))
-
-  ;; Serialize changeset errors as deterministic RFC 8259 JSON.
-  (def (cs-errors->json a) ((cs (Changeset a))) -> str
-    (cat "{\"valid\":"
-         (cat (if (cs-valid-p cs) "true" "false")
-              (cat ",\"errors\":["
-                   (cat (errs-json-loop (changeset-errors cs) t nil) "]}")))))
-
-  ;; Strong-params allowlist filter: retain only (key . val) entries whose key is in allowed.
-  (def- permit-loop ((raw (list (pair str str))) (allowed (list str))
-                     (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null raw)
-      (reverse acc)
-      (let ((kv (car raw)))
-        (if (str-member? (car kv) allowed)
-          (permit-loop (cdr raw) allowed (cons kv acc))
-          (permit-loop (cdr raw) allowed acc)))))
-
-  ;; Filter raw key-value parameters through explicit allowlist (anti-mass-assignment).
-  (def permit-params ((raw (list (pair str str))) (allowed (list str))) -> (list (pair str str))
-    (permit-loop raw allowed nil))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Generic Fail-Closed BeforeOutcome Pipeline (shared seam with exp.mvc.controller)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Generic controller guard outcome parameterized over context ctx and response resp.
-  (data (BeforeOutcome ctx resp)
-    (BeforeContinue (ctx ctx))
-    (BeforeHalt (resp resp)))
-
   ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
-  (def (run-before-actions ctx resp) ((guards (list (fn (ctx) (BeforeOutcome ctx resp))))
+  (def (run-before-actions ctx resp) ((guards (list (fn (ctx) (mvcc/BeforeOutcome ctx resp))))
                                       (c ctx)
                                       (action (fn (ctx) resp))) -> resp
     (if (null guards)
       (action c)
       (let ((g (car guards)))
         (match (g c)
-          ((BeforeHalt r) r)
-          ((BeforeContinue c1) (run-before-actions (cdr guards) c1 action))))))
+          ((mvcc/BeforeHalt r) r)
+          ((mvcc/BeforeContinue c1) (run-before-actions (cdr guards) c1 action))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Pure Route & Deep-Link Matcher (shared seam with exp.mvc.router + AM_EV_DEEP_LINK)

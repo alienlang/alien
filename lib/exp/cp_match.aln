@@ -1,0 +1,185 @@
+;;; Régin filtering. A covering matching and alternating residual graph share affine scratch.
+(module exp.cp_match
+  (import exp.cp_core :as c)
+  (export alldiff)
+
+  ;; Array offsets, not vector aliases. Vertices are left variables followed by right values.
+  (struct G (n i64) (r i64) (lo i64) (hash-size i64) (ctrl i64) (hash i64) (keys i64)
+    (start i64) (left i64) (right i64) (next i64) (head i64) (val i64)
+    (mate i64) (seen i64) (idx i64) (low i64) (scc i64) (stack i64) (end i64))
+
+  ;; Sparse coordinates use open addressing at at most half load.
+  (def- pow2 ((x i64) (n i64)) -> i64 (if (fx>= n x) n (pow2 x (fx* n 2))))
+
+  ;; Dense, narrow scopes skip hashing; both layouts fit the model's 40E+128 bound.
+  (def- layout ((base i64) (n i64) (e i64) (lo i64) (width i64)) -> G
+    (let* ((dense (fx<= width (fx* e 2))) (r (if dense width e)) (v (fx+ n r))
+           (h (if dense 0 (pow2 (fx* e 2) 1))) (hash (fx+ base 8)) (keys (fx+ hash h))
+           (start (fx+ keys h)) (left (fx+ start (fx+ n 1))) (right (fx+ left e))
+           (next (fx+ right e)) (head (fx+ next e)) (val (fx+ head r))
+           (mate (fx+ val r)) (seen (fx+ mate v)) (idx (fx+ seen r)) (low (fx+ idx v))
+           (scc (fx+ low v)) (stack (fx+ scc v)))
+      (make-g n r lo h base hash keys start left right next head val mate seen idx low scc stack (fx+ stack v))))
+
+  ;; All arrays are shared between propagators. -1 means absent or unseen.
+  (def- clear ((w !i64-vec) (p i64) (stop i64)) -> !i64-vec
+    (if (fx= p stop) w (clear (put w p -1) (fx+ p 1) stop)))
+
+  ;; Appends both orientations of an edge; the left side uses CSR in original scope order.
+  (def- add-edge ((g G) (w !i64-vec) (u i64) (r i64) (e i64)) -> !i64-vec
+    (let* ((h (fx+ (g-head g) r)) (old (at w h)))
+      (put (put (put (put w (fx+ (g-left g) e) u) (fx+ (g-right g) e) r) (fx+ (g-next g) e) old) h e)))
+
+  ;; Returns the edge updated; hash collisions compare full signed coordinates.
+  (def- sparse-edge ((g G) (w !i64-vec) (u i64) (x i64) (e i64) (slot i64)) -> !i64-vec
+    (let* ((hp (fx+ (g-hash g) slot)) (kp (fx+ (g-keys g) slot)) (r (at w hp)))
+      (cond
+        ((fx< r 0)
+          (let* ((base (g-ctrl g)) (id (at w base))
+                 ((w !i64-vec) (put (put (put (put w base (fx+ id 1)) hp id) kp x) (fx+ (g-val g) id) x)))
+            (add-edge g w u id e)))
+        ((fx= (at w kp) x) (add-edge g w u r e))
+        (t (sparse-edge g w u x e (fxand (fx+ slot 1) (fx- (g-hash-size g) 1)))))))
+
+  ;; Dense values have a direct vertex number; sparse keys use a mixed coordinate hash.
+  (def- edge-for ((g G) (w !i64-vec) (u i64) (x i64) (e i64)) -> !i64-vec
+    (if (fx= (g-hash-size g) 0) (add-edge g w u (fx- x (g-lo g)) e)
+      (let ((h (fxxor x (fxxor (fxshr x 13) (fxshr x 27)))))
+        (sparse-edge g w u x e (fxand h (fx- (g-hash-size g) 1))))))
+
+  ;; Streams active domain bits with no allocation per edge.
+  (def- build-words ((g G) (w !i64-vec) (vs i64-vec) (u i64) (p i64) (stop i64) (x i64) (bits i64) (e i64)) -> !i64-vec
+    (cond
+      ((not (fx= bits 0))
+        (let ((value (fx+ x (c/first-bit bits))))
+          (build-words g (edge-for g w u value e) vs u p stop x (fxand bits (fx- bits 1)) (fx+ e 1))))
+      ((fx= (fx+ p 1) stop) (build-vars g w vs (fx+ u 1) e))
+      (t (let* ((p (fx+ p 1)) (bits (at w p))) (build-words g w vs u p stop (fx+ x 60) bits e)))))
+
+  ;; Records the CSR boundary before emitting the next variable's domain.
+  (def- build-vars ((g G) (w !i64-vec) (vs i64-vec) (u i64) (e i64)) -> !i64-vec
+    (let (((w !i64-vec) (put w (fx+ (g-start g) u) e)))
+      (if (fx= u (len vs)) w
+        (let* ((v (at vs u)) (p (c/first-word w v)) (end (fx+ p (c/word-count w v)))
+               (x (c/word-origin w v)) (bits (at w p)))
+          (build-words g w vs u p end x bits e)))))
+
+  ;; Flips one edge after an augmenting suffix has been found.
+  (def- match-edge ((g G) (w !i64-vec) (u i64) (r i64)) -> !i64-vec
+    (put (put (put w (fx+ (g-mate g) u) r) (fx+ (g-mate g) (fx+ (g-n g) r)) u) (fx+ (g-ctrl g) 1) 1))
+
+  ;; Classical augmenting DFS. Each right vertex is visited at most once per root epoch.
+  (def- augment ((g G) (w !i64-vec) (u i64) (e i64) (stop i64) (epoch i64)) -> !i64-vec
+    (if (fx= e stop) (put w (fx+ (g-ctrl g) 1) 0)
+      (let* ((r (at w (fx+ (g-right g) e))) (p (fx+ (g-seen g) r)))
+        (if (fx= (at w p) epoch) (augment g w u (fx+ e 1) stop epoch)
+          (let* ((mate (at w (fx+ (g-mate g) (fx+ (g-n g) r)))) ((w !i64-vec) (put w p epoch)))
+            (if (fx< mate 0) (match-edge g w u r)
+              (let* ((a (at w (fx+ (g-start g) mate))) (b (at w (fx+ (g-start g) (fx+ mate 1))))
+                     ((w !i64-vec) (augment g w mate a b epoch)))
+                (if (fx= (at w (fx+ (g-ctrl g) 1)) 1) (match-edge g w u r)
+                  (augment g w u (fx+ e 1) stop epoch)))))))))
+
+  ;; Missing an augmenting path proves a Hall violation.
+  (def- cover ((g G) (w !i64-vec) (u i64)) -> !i64-vec
+    (if (fx= u (g-n g)) w
+      (let* ((a (at w (fx+ (g-start g) u))) (b (at w (fx+ (g-start g) (fx+ u 1))))
+             ((w !i64-vec) (augment g w u a b u)))
+        (if (fx= (at w (fx+ (g-ctrl g) 1)) 0) (c/fail w) (cover g w (fx+ u 1))))))
+
+  ;; Unmatched arcs run value -> variable; matched arcs run variable -> value.
+  (def- reach-edges ((g G) (w !i64-vec) (r i64) (e i64)) -> !i64-vec
+    (if (fx< e 0) w
+      (let ((u (at w (fx+ (g-left g) e))) (next (at w (fx+ (g-next g) e))))
+        (if (fx= (at w (fx+ (g-mate g) u)) r) (reach-edges g w r next)
+          (reach-edges g (reach g w u) r next)))))
+
+  ;; Every free-value reachable vertex is marked -2 before Tarjan runs.
+  (def- reach ((g G) (w !i64-vec) (v i64)) -> !i64-vec
+    (let ((p (fx+ (g-scc g) v)))
+      (if (fx= (at w p) -2) w
+        (let (((w !i64-vec) (put w p -2)))
+          (if (fx< v (g-n g)) (let ((r (at w (fx+ (g-mate g) v)))) (reach g w (fx+ (g-n g) r)))
+            (let* ((r (fx- v (g-n g))) (edge (at w (fx+ (g-head g) r)))) (reach-edges g w r edge)))))))
+
+  ;; Free values are the roots of alternating paths replacing a matched edge.
+  (def- free-paths ((g G) (w !i64-vec) (r i64)) -> !i64-vec
+    (if (fx= r (g-r g)) w
+      (let ((v (fx+ r (g-n g))))
+        (if (and (fx< (at w (fx+ (g-mate g) v)) 0) (fx>= (at w (fx+ (g-head g) r)) 0))
+          (free-paths g (reach g w v) (fx+ r 1)) (free-paths g w (fx+ r 1))))))
+
+  ;; Updates a Tarjan lowlink without retaining an alias to the workspace.
+  (def- lower ((g G) (w !i64-vec) (v i64) (other i64)) -> !i64-vec
+    (let ((p (fx+ (g-low g) v))) (if (fx< other (at w p)) (put w p other) w)))
+
+  ;; Tree arcs use a child's lowlink; back arcs to on-stack vertices use discovery indices.
+  (def- visit-arc ((g G) (w !i64-vec) (v i64) (to i64)) -> !i64-vec
+    (cond
+      ((not (fx= (at w (fx+ (g-scc g) to)) -1)) w)
+      ((fx< (at w (fx+ (g-idx g) to)) 0)
+        (let* (((w !i64-vec) (tarjan g w to)) (low (at w (fx+ (g-low g) to)))) (lower g w v low)))
+      (t (let ((idx (at w (fx+ (g-idx g) to)))) (lower g w v idx)))))
+
+  ;; Applies Tarjan to the unmatched arcs of one right vertex.
+  (def- tarjan-edges ((g G) (w !i64-vec) (v i64) (r i64) (e i64)) -> !i64-vec
+    (if (fx< e 0) w
+      (let ((u (at w (fx+ (g-left g) e))) (next (at w (fx+ (g-next g) e))))
+        (if (fx= (at w (fx+ (g-mate g) u)) r) (tarjan-edges g w v r next)
+          (tarjan-edges g (visit-arc g w v u) v r next)))))
+
+  ;; Releases the entire component when its root's lowlink equals its discovery index.
+  (def- pop-component ((g G) (w !i64-vec) (root i64) (sp i64)) -> !i64-vec
+    (let* ((sp (fx- sp 1)) (v (at w (fx+ (g-stack g) sp)))
+           ((w !i64-vec) (put w (fx+ (g-scc g) v) root)))
+      (if (fx= v root) (put w (fx+ (g-ctrl g) 3) sp) (pop-component g w root sp))))
+
+  ;; Tarjan's stack is explicit; recursion depth is bounded by twice the left arity plus one.
+  (def- tarjan ((g G) (w !i64-vec) (v i64)) -> !i64-vec
+    (let* ((ctrl (g-ctrl g)) (ip (fx+ ctrl 2)) (tp (fx+ ctrl 3)) (idx (at w ip)) (sp (at w tp))
+           ((w !i64-vec) (put (put (put w ip (fx+ idx 1)) tp (fx+ sp 1)) (fx+ (g-stack g) sp) v))
+           ((w !i64-vec) (put (put w (fx+ (g-idx g) v) idx) (fx+ (g-low g) v) idx))
+           ((w !i64-vec) (if (fx< v (g-n g))
+                         (let ((mate (at w (fx+ (g-mate g) v)))) (visit-arc g w v (fx+ (g-n g) mate)))
+                         (let* ((r (fx- v (g-n g))) (e (at w (fx+ (g-head g) r)))) (tarjan-edges g w v r e))))
+           (end (at w tp)))
+      (if (fx= idx (at w (fx+ (g-low g) v))) (pop-component g w v end) w)))
+
+  ;; Starts SCCs only in the non-reachable residual graph.
+  (def- components ((g G) (w !i64-vec) (v i64) (stop i64)) -> !i64-vec
+    (cond
+      ((fx= v stop) w)
+      ((fx= (at w (fx+ (g-scc g) v)) -1)
+       (components g (tarjan g w v) (fx+ v 1) stop))
+      (t (components g w (fx+ v 1) stop))))
+
+  ;; A nonmatching edge is supported iff on an alternating cycle or reachable from a free value.
+  (def- filter-edges ((g G) (w !i64-vec) (vs i64-vec) (e i64) (stop i64)) -> !i64-vec
+    (if (fx= e stop) w
+      (let* ((u (at w (fx+ (g-left g) e))) (r (at w (fx+ (g-right g) e)))
+             (rv (fx+ (g-n g) r)) (s (at w (fx+ (g-scc g) rv))))
+        (if (or (fx= r (at w (fx+ (g-mate g) u))) (fx= s -2) (fx= s (at w (fx+ (g-scc g) u))))
+          (filter-edges g w vs (fx+ e 1) stop)
+          (let ((value (if (fx= (g-hash-size g) 0) (fx+ (g-lo g) r) (at w (fx+ (g-val g) r)))))
+            (filter-edges g (c/remove-value w (at vs u) value) vs (fx+ e 1) stop))))))
+
+  ;; Filters all edges not contained in any covering matching.
+  (def- run ((g G) (w !i64-vec) (vs i64-vec) (edges i64)) -> !i64-vec
+    (let* ((base (g-ctrl g)) ((w !i64-vec) (clear w (g-hash g) (g-end g)))
+           ((w !i64-vec) (put (put (put w base 0) (fx+ base 2) 0) (fx+ base 3) 0))
+           ((w !i64-vec) (cover g (build-vars g w vs 0 0) 0)))
+      (if (c/failed w) w
+        (filter-edges g (components g (free-paths g w 0) 0 (fx+ (g-n g) (g-r g))) vs 0 edges))))
+
+  ;; Derives reusable scratch layout from the active edges and coordinate spread.
+  (def- measure ((w !i64-vec) (vs i64-vec) (i i64) (edges i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx= i (len vs))
+      (let* ((base (c/cp-scratch w)) (width (fx+ (fx- hi lo) 1)))
+        (if (fx< width i) (c/fail w) (run (layout base i edges lo width) w vs edges)))
+      (let* ((v (at vs i)) (a (c/min-of w v)) (b (c/max-of w v)) (count (c/size-of w v)))
+        (measure w vs (fx+ i 1) (fx+ edges count) (if (fx< a lo) a lo) (if (fx> b hi) b hi)))))
+
+  ;; Enforces full domain consistency of a checked, non-aliased AllDifferent scope.
+  (def alldiff ((w !i64-vec) (vs i64-vec)) -> !i64-vec
+    (if (or (c/failed w) (fx<= (len vs) 1)) w
+      (measure w vs 0 0 72057594037927935 -72057594037927935))))

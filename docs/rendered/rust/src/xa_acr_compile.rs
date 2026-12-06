@@ -1413,6 +1413,13 @@ fn xa_acr_lib_stop_routines() -> Val {
                                     ],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127520]], 0, 0],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127520]], 8, 0],
+                                    vec![
+                                        sym("call-void"),
+                                        "rt_acr_lib_drain_cap_list",
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127600]], 0]
+                                    ],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127600]], 0, 0],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127600]], 8, 0],
                                     vec![sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                                     vec![sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     vec![
@@ -1636,6 +1643,21 @@ fn xa_acr_lib_free_routines() -> Val {
                         ],
                         vec![sym("call-void"), "rt_pal_munmap_raw", sym("tbl"), 262144]
                     ]
+                ],
+                vec![sym("call-void"), "rt_acr_upb_stg_drain"],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_cap"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_upb_stg_miss"]],
+                    0,
+                    0
                 ],
                 vec![
                     sym("store-rel"),

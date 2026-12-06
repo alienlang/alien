@@ -3546,6 +3546,23 @@ func xaAcrRtSchedWorkerIdle() any {
 										alSym("wseq_s"),
 										alSym("min_dl"),
 									},
+									[]any{
+										alSym("let"),
+										[]any{[]any{alSym("td"), alSym("i64"), []any{alSym("call"), "rt_acr_msg_trim_due"}}},
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("and"),
+												[]any{alSym(">"), alSym("td"), 0},
+												[]any{
+													alSym("or"),
+													[]any{alSym("=="), alSym("min_dl"), 0},
+													[]any{alSym("<"), alSym("td"), alSym("min_dl")},
+												},
+											},
+											[]any{alSym("set!"), alSym("min_dl"), alSym("td")},
+										},
+									},
 								},
 							},
 							[]any{alSym("set!"), alSym("ran"), 0},
@@ -7338,6 +7355,29 @@ func xaAcrRtSchedVdsoClock() any {
 						[]any{alSym("tailcall"), "rt_w1s_now_ns"},
 					},
 				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_sys_time_ns",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), alSym("now"), 0},
+					[]any{alSym("ret"), []any{alSym("fix-word"), 0}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("now"), 3}, 3}, alSym("now")},
+					[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("now"), 3}}},
+				},
+				[]any{alSym("ret"), []any{alSym("call-rt"), "rt_u64_to_val", alSym("now")}},
 			},
 		},
 	}
