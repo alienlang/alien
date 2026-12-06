@@ -322,8 +322,12 @@ static bool it_access_chain(IDisp *d, IInv *inv, const uint32_t *ins, uint32_t w
     return true;
 }
 
-static float it_f(IInv *inv, uint32_t id) { float f; memcpy(&f, &inv->val[id].w[0], 4); return f; }
-static void it_setf(IInv *inv, uint32_t id, float f) { memcpy(&inv->val[id].w[0], &f, 4); }
+/* When set, float ALU operands and results flush subnormals to signed zero (Adreno / Mali FTZ + DAZ). */
+static bool g_ftz = false;
+
+static float it_flush(float f) { return (g_ftz && fpclassify(f) == FP_SUBNORMAL) ? copysignf(0.0f, f) : f; }
+static float it_f(IInv *inv, uint32_t id) { float f; memcpy(&f, &inv->val[id].w[0], 4); return it_flush(f); }
+static void it_setf(IInv *inv, uint32_t id, float f) { f = it_flush(f); memcpy(&inv->val[id].w[0], &f, 4); }
 
 /* IEEE division without relying on host float-divide-by-zero behaviour (UBSan trap safe). */
 static float it_fdiv(float a, float b) {
@@ -752,7 +756,8 @@ static void ref_rmsnorm(const float *x, const float *w, double *y, uint32_t rows
     }
 }
 
-/* mode 0: random; 1: huge rows (sum of squares overflows FP32); 2: NaN row + zero row. */
+/* mode 0: random; 1: huge rows (sum of squares overflows FP32); 2: NaN row + zero row;
+ * 3 / 4: max|x| = 1e38 / 3e38 (> 2^126, so an unscaled 1/max|x| is subnormal and FTZ would flush it). */
 static void t_rmsnorm(Backend bk, uint32_t rows, uint32_t D, bool has_w, int mode, bool alias) {
     size_t n = (size_t)rows * D;
     float *x = falloc(n), *w = falloc(D), *y = falloc(n), *x0 = falloc(n);
@@ -761,6 +766,11 @@ static void t_rmsnorm(Backend bk, uint32_t rows, uint32_t D, bool has_w, int mod
     fill(x, n, -2.0f, 2.0f);
     fill(w, D, 0.5f, 1.5f);
     if (mode == 1) for (size_t i = 0; i < n; ++i) x[i] *= 1e30f;
+    if (mode == 3 || mode == 4) {
+        float amax = mode == 3 ? 1.0e38f : 3.0e38f;
+        for (size_t i = 0; i < n; ++i) x[i] *= amax * 0.5f;
+        for (uint32_t r = 0; r < rows && D > 0; ++r) x[(size_t)r * D + (r % D)] = (r & 1u) ? -amax : amax;
+    }
     if (mode == 2 && rows >= 2) {
         x[D / 2] = NAN;
         for (uint32_t j = 0; j < D; ++j) x[(size_t)D + j] = 0.0f;
@@ -776,7 +786,8 @@ static void t_rmsnorm(Backend bk, uint32_t rows, uint32_t D, bool has_w, int mod
     CHECK(rc == 0, "%s rmsnorm %ux%u dispatch", bk_name(bk), rows, D);
     if (rc == 0) {
         char what[96];
-        snprintf(what, sizeof(what), "%s rmsnorm %ux%u w=%d mode=%d alias=%d", bk_name(bk), rows, D, (int)has_w, mode, (int)alias);
+        snprintf(what, sizeof(what), "%s%s rmsnorm %ux%u w=%d mode=%d alias=%d", bk_name(bk), g_ftz ? "-ftz" : "", rows, D,
+                 (int)has_w, mode, (int)alias);
         cmp_out(what, out, ref, n, 3e-5, 1e-6);
     }
     free(x); free(w); free(y); free(x0); free(ref);
@@ -975,6 +986,21 @@ static void run_kernel_suite(Backend bk) {
     t_rmsnorm(bk, 4, 1000, true, 0, true);
     t_rmsnorm(bk, 3, 63, true, 1, false);
     t_rmsnorm(bk, 3, 130, false, 2, false);
+    t_rmsnorm(bk, 3, 63, true, 3, false);
+    t_rmsnorm(bk, 4, 130, false, 4, false);
+    t_rmsnorm(bk, 2, 1, true, 4, false);
+    if (bk == BK_INTERP) { /* Adreno / Mali FP32 FTZ + DAZ: the 2^-64 pre-scale must keep 1/rms normal. */
+        int ftz_before = g_failures;
+        g_ftz = true;
+        t_rmsnorm(bk, 3, 63, true, 1, false);
+        t_rmsnorm(bk, 3, 63, true, 3, false);
+        t_rmsnorm(bk, 4, 130, false, 4, false);
+        t_rmsnorm(bk, 2, 1, true, 4, false);
+        t_rmsnorm(bk, 5, 63, true, 0, false);
+        g_ftz = false;
+        printf("[%s] interp FTZ+DAZ rmsnorm max|x| = 1e30 / 1e38 / 3e38 (2^-64 pre-scale keeps 1/rms normal)\n",
+               g_failures == ftz_before ? "PASS" : "FAIL");
+    }
     t_softmax(bk, 1, 1, false, false);
     t_softmax(bk, 3, 63, false, false);
     t_softmax(bk, 7, 65, true, false);
@@ -1216,6 +1242,11 @@ static void live_api_checks(void) {
     CHECK(rt_vulkan_rmsnorm_f32(g_ctx, a, b, b, 1, 4, 1e-6f) == RT_VULKAN_ERR_INVALID_ARG, "rmsnorm weight aliases y");
     CHECK(rt_vulkan_rope_f32(g_ctx, a, b, c, a, 2, 0, 4, false) == RT_VULKAN_ERR_INVALID_ARG, "rope S == 0");
     CHECK(rt_vulkan_rope_f32(g_ctx, a, b, c, a, 2, 2, 5, false) == RT_VULKAN_ERR_INVALID_ARG, "rope odd D");
+    CHECK(rt_vulkan_rope_f32(g_ctx, a, b, c, a, 2, 2, 1, false) == RT_VULKAN_ERR_INVALID_ARG, "rope D == 1");
+    CHECK(rt_vulkan_rope_f32(g_ctx, a, b, c, a, 2, 0, 1, true) == RT_VULKAN_ERR_INVALID_ARG, "rope S == 0, D == 1");
+    CHECK(rt_vulkan_rope_f32(g_ctx, a, b, c, a, 2, 0, 0, false) == RT_VULKAN_OK, "rope D == 0 is a no-op");
+    CHECK(rt_vulkan_gemv_f32(g_ctx, a, b, c, 0x80000000u, 0, false) == RT_VULKAN_ERR_OVERFLOW, "gemv N >= 2^31, K == 0");
+    CHECK(rt_vulkan_q8_0_gemv(g_ctx, a, b, a, c, 0x80000000u, 0) == RT_VULKAN_ERR_OVERFLOW, "q8_0 N >= 2^31, K == 0");
     CHECK(rt_vulkan_add_f32(g_ctx, a, b, c, 0) == RT_VULKAN_OK && rt_vulkan_gemm_f32(g_ctx, a, b, c, 0, 5, 5, 0, 0) == RT_VULKAN_OK &&
           rt_vulkan_softmax_f32(g_ctx, a, b, 0, 9) == RT_VULKAN_OK && rt_vulkan_gemv_f32(g_ctx, a, b, c, 0, 3, true) == RT_VULKAN_OK,
           "zero dims are no-ops");
