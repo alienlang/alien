@@ -8,6 +8,8 @@
 ;;; check holds, otherwise "FAIL: <labels>".
 
 (import exp.regex :as rx)
+(import exp.regex_dfa :as dfa)
+(import exp.regex_syntax :as sx)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -394,7 +396,16 @@
       (ckb "dfa full-match long" (rx/regex-full-match-p (re "(?:ab)*a?") (cat (rep "ab" 300) "a")))
       (ckb "dfa full-match long miss" (not (rx/regex-full-match-p (re "(?:ab)*") (cat (rep "ab" 300) "a"))))
       (ckb "dfa binary bytes" (rx/regex-match-p (re "\\x00\\xff") (cat (rep nul 300) (bytes-byte 255))))
-      (ckb "assertions use the vm" (rx/regex-match-p (re "q\\b") (rep "q" 400))))))
+      (ckb "assertions use the vm" (rx/regex-match-p (re "q\\b") (rep "q" 400)))
+      (ck "bounded pf near start" "0,16 0,4 5,12 13,16"
+          (fg "(GET|POST|PUT|DELETE) (/[a-z0-9/_-]+) ([0-9]{3})"
+              (cat "POST /api/v2 200 " (rep "z" 300))))
+      (ck "fixed-caps match" "300,310 307,310"
+          (fg "status=([45][0-9]{2})" (cat (rep "x" 300) "status=503")))
+      (ck "charset-prefix match" "300,311"
+          (fg "[a-z0-9._+-]+@[a-z0-9.-]+\\.[a-z]{2,}" (cat (rep " " 300) "a.b@test.io")))
+      (ck "ambiguous captures stay exact" "300,304 300,303 303,304"
+          (fg "([a-z]+)([a-z]+)" (cat (rep " " 300) "abcd"))))))
 
 ;; Regressions from adversarial review 0a686e96: a seed after a prefilter skip reused the visit stamp of the skipped
 ;; offset, nested zero-size repeats compiled in 1000^k steps, {,} was read as *, and huge group indices wrapped.
@@ -466,6 +477,43 @@
       (ck "(a+)+b match at end" "0,5001 0,5000" (fg "(a+)+b" (cat a5k "b")))
       (ck "find-all on 5000 bytes" "5000" (str (length (rx/regex-find-all (re "a") a5k)))))))
 
+;; Fills i32-vec mem[i..end) with v (used to poison stamp slots when testing 32-bit generation reset).
+(def- fill-i32 ((mem !i32-vec) (i i64) (end i64) (v i64)) -> !i32-vec
+  (if (fx>= i end) mem (fill-i32 (put mem i v) (fx+ i 1) end v)))
+
+;; Verifies that the 32-bit DFA generation counter resets cleanly at 2^30 (with poisoned stamp arrays) and on cache clear.
+(def- t-gen-reset ((f Tally)) -> Tally
+  (let* ((c1 (match (sx/compile-pattern "(GET|POST) /[a-z]+") ((r/Ok v) v) ((r/Err e) (error e))))
+         (d1 (dfa/dfa-of c1))
+         (b0 (dfa/dfa-base))
+         ((m0 !i32-vec) (dfa/dfa-setup d1 (i32-vec-make (fx+ b0 (dfa/dfa-words d1)) 0) b0 t))
+         (st1 (at m0 22))
+         (stk (at m0 24))
+         ((m1 !i32-vec) (put (fill-i32 m0 st1 stk 1073741825) 20 1073741824))
+         (subj (cat (rep "x" 300) "POST /ok"))
+         ((m2 !i32-vec) (dfa/dfa-find d1 subj m1 0 nil))
+         (e1 (at m2 33))
+         (gen1 (at m2 20))
+         ((m3 !i32-vec) (dfa/dfa-match-start d1 subj (put (fill-i32 m2 st1 stk 1073741826) 20 1073741824) e1 0))
+         (st-got (at m3 33))
+         (gen2 (at m3 20))
+         (c2 (match (sx/compile-pattern "(a|b)*a(a|b){12}") ((r/Ok v) v) ((r/Err e) (error e))))
+         (d2 (dfa/dfa-of c2))
+         ((mb0 !i32-vec) (dfa/dfa-setup d2 (i32-vec-make (fx+ b0 (dfa/dfa-words d2)) 0) b0 nil))
+         (ab (cat (ab-string 6000 7 nil) "abbbbbbbbbbbb"))
+         ((mb1 !i32-vec) (dfa/dfa-find d2 ab mb0 0 nil))
+         (clr-cnt (at mb1 34))
+         (gen-clr (at mb1 20))
+         (e-clr (at mb1 33)))
+    (->> f
+      (ckb "dfa gen reset at 2^30 fwd match end" (= e1 308))
+      (ckb "dfa gen reset at 2^30 fwd counter bounded" (< gen1 1073741824))
+      (ckb "dfa gen reset at 2^30 rev match start" (= st-got 300))
+      (ckb "dfa gen reset at 2^30 rev counter bounded" (< gen2 1073741824))
+      (ckb "dfa cache clear triggered" (> clr-cnt 0))
+      (ckb "dfa cache clear resets gen counter" (< gen-clr 100000))
+      (ckb "dfa cache clear match preserved" (= e-clr 6013)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry
 ;; ---------------------------------------------------------------------------
@@ -486,6 +534,7 @@
               (t-prefilter)
               (t-escape)
               (t-dfa)
+              (t-gen-reset)
               (t-review)
               (t-redos))))
     (if (null (tally-fails tl))

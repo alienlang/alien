@@ -2785,7 +2785,14 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_tsdb_hostile_test.aln",
         "tests/exp_tsdb_regress_test.aln",
         "tests/exp_search_test.aln",
-        "tests/exp_search_hostile_test.aln"
+        "tests/exp_search_hostile_test.aln",
+        "tests/exp_geo_test.aln",
+        "tests/exp_geo_hostile_test.aln",
+        "tests/exp_geo_regress_test.aln",
+        "tests/exp_xlsx_test.aln",
+        "tests/exp_xlsx_regress_test.aln",
+        "tests/exp_xlsx_hostile_test.aln",
+        "tests/exp_xlsx_oracle_test.aln"
     ];
     append(
         src_fs,
@@ -2928,7 +2935,9 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None),
         xrt_cmd_job("exp-tsdb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["tsdb"]), env_s, wd, None),
-        xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["search"]), env_s, wd, None)
+        xrt_cmd_job("exp-search-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["search"]), env_s, wd, None),
+        xrt_cmd_job("exp-geo-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geo"]), env_s, wd, None),
+        xrt_cmd_job("exp-xlsx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xlsx"]), env_s, wd, None)
     ]
 }
 
