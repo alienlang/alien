@@ -4,7 +4,13 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alSym(s string) AlSym { return AlSym(s) }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 
 // Piece 1 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form.
 // local
@@ -28,75 +34,19 @@ func xaAirRtW1sRtBSysExecPiece1() any {
 	}
 }
 
-// Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; constructs the top-level `(let ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
+// Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; builds the char*[] argv (rt_w1s_argv_build) and constructs the top-level `(let* ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
 // local
 func xaAirRtW1sRtBSysExecPiece2() any {
 	return []any{
 		[]any{
-			alSym("let"),
+			alSym("let*"),
 			[]any{
-				[]any{alSym("av_buf"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2064}}},
-				[]any{alSym("cur"), alSym("val"), alSym("argv")},
-				[]any{alSym("argc"), alSym("i64"), 0},
-			},
-			[]any{
-				alSym("while"),
-				[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
+				[]any{alSym("av_stk"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 2064}}},
 				[]any{
-					alSym("if"),
-					[]any{alSym(">="), alSym("argc"), 256},
-					[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+					alSym("av_buf"),
+					alSym("i64"),
+					[]any{alSym("call"), "rt_w1s_argv_build", alSym("argv"), alSym("av_stk")},
 				},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{
-							alSym("elem"),
-							alSym("val"),
-							[]any{
-								alSym("load"),
-								alSym("val"),
-								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
-								8,
-							},
-						},
-					},
-					[]any{alSym("call-void"), "rt_w1s_str_check_no_nul", alSym("elem")},
-					[]any{
-						alSym("storex"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), alSym("av_buf")},
-						alSym("argc"),
-						8,
-						0,
-						[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("elem")}, 2}, 16},
-					},
-					[]any{alSym("set!"), alSym("argc"), []any{alSym("+"), alSym("argc"), 1}},
-					[]any{
-						alSym("set!"),
-						alSym("cur"),
-						[]any{
-							alSym("load"),
-							alSym("val"),
-							[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
-							16,
-						},
-					},
-				},
-			},
-			[]any{
-				alSym("if"),
-				[]any{alSym("!="), []any{alSym("val->i64"), alSym("cur")}, 7},
-				[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_pair"}, []any{alSym("ret"), []any{nil}}},
-			},
-			[]any{
-				alSym("storex"),
-				alSym("i64"),
-				[]any{alSym("i64->ptr"), alSym("av_buf")},
-				alSym("argc"),
-				8,
-				0,
-				0,
 			},
 			xaAirRtW1sRtBSysExecPipesForm(),
 		},
@@ -5996,10 +5946,178 @@ func xaAirRtW1sOsIoRoutinesPart11() any {
 	}
 }
 
-// Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
+// Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: the argv builder shared by sys-exec and
+// proc-spawn, then the oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
 // local
 func xaAirRtW1sOsIoRoutinesPart12() any {
-	return []any{xaAirRtW1sRtBSysExecForm()}
+	return alCons([]any{
+		alSym("routine"),
+		"rt_w1s_argv_build",
+		[]any{[]any{alSym("argv"), alSym("val")}, []any{alSym("stk"), alSym("i64")}},
+		alSym("->"),
+		[]any{alSym("i64")},
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{alSym("cur"), alSym("val"), alSym("argv")},
+				[]any{alSym("argc"), alSym("i64"), 0},
+				[]any{alSym("tot"), alSym("i64"), 0},
+			},
+			[]any{
+				alSym("while"),
+				[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">="), alSym("argc"), 1048576},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w1s_argv_big"}},
+						[]any{alSym("ret"), 0},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("elem"),
+							alSym("val"),
+							[]any{
+								alSym("load"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
+								8,
+							},
+						},
+					},
+					[]any{alSym("call-void"), "rt_w1s_str_check_no_nul", alSym("elem")},
+					[]any{
+						alSym("set!"),
+						alSym("tot"),
+						[]any{
+							alSym("+"),
+							[]any{
+								alSym("+"),
+								alSym("tot"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("elem")}, 2}},
+									8,
+								},
+							},
+							1,
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("tot"), 16777216},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w1s_argv_bytes"}},
+							[]any{alSym("ret"), 0},
+						},
+					},
+				},
+				[]any{alSym("set!"), alSym("argc"), []any{alSym("+"), alSym("argc"), 1}},
+				[]any{
+					alSym("set!"),
+					alSym("cur"),
+					[]any{
+						alSym("load"),
+						alSym("val"),
+						[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("cur")}, 1}},
+						16,
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("val->i64"), alSym("cur")}, 7},
+				[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_pair"}, []any{alSym("ret"), 0}},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("buf"), alSym("i64"), alSym("stk")}},
+				[]any{
+					alSym("if"),
+					[]any{alSym(">"), alSym("argc"), 256},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("hb"),
+								alSym("val"),
+								[]any{
+									alSym("call"),
+									"rt_str_alloc",
+									[]any{alSym("shl"), []any{alSym("+"), alSym("argc"), 1}, 3},
+								},
+							},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("buf"),
+							[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hb")}, 2}, 16},
+						},
+					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("c2"), alSym("val"), alSym("argv")}, []any{alSym("i"), alSym("i64"), 0}},
+					[]any{
+						alSym("while"),
+						[]any{alSym("<"), alSym("i"), alSym("argc")},
+						[]any{
+							alSym("storex"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), alSym("buf")},
+							alSym("i"),
+							8,
+							0,
+							[]any{
+								alSym("+"),
+								[]any{
+									alSym("-"),
+									[]any{
+										alSym("val->i64"),
+										[]any{
+											alSym("load"),
+											alSym("val"),
+											[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("c2")}, 1}},
+											8,
+										},
+									},
+									2,
+								},
+								16,
+							},
+						},
+						[]any{
+							alSym("set!"),
+							alSym("c2"),
+							[]any{
+								alSym("load"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("c2")}, 1}},
+								16,
+							},
+						},
+						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+					},
+				},
+				[]any{
+					alSym("storex"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("buf")},
+					alSym("argc"),
+					8,
+					0,
+					0,
+				},
+				[]any{alSym("ret"), alSym("buf")},
+			},
+		},
+	}, []any{xaAirRtW1sRtBSysExecForm()})
 }
 
 // Assembles the os-io-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.

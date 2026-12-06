@@ -1605,19 +1605,15 @@
 (xae-def-b-cap xae-b-sys-time-ns "sys-time-ns" !io sys-time-ns)
 (xae-def-b-cap xae-b-sys-readdir "sys-readdir" !fs-ro sys-readdir str)
 
-;; Builtin handler for sys-exec validating a non-empty string argv list and string stdin before executing.
+;; Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message
+;; (Expected string, Expected pair, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled
+;; backends, which check stdin first; it also walks a long argv once instead of twice.
 (def xae-b-sys-exec (args genv) !exec
   (xae-arity2 args "sys-exec")
-  (let ((argv (car args))
-        (stdin-s (xae-expect-str (cadr args) "sys-exec")))
-    (if (not (pairp argv))
-      (xae-raise "sys-exec expects non-empty argv list")
-      (progn
-        (xae-check-str-list argv "sys-exec")
-        (sys-exec argv stdin-s)))))
+  (sys-exec (car args) (cadr args)))
 
 ;; Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
-;; Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
+;; Expected string, NUL byte, argv over 1048576 entries or 16 MiB) is byte-identical to the compiled backends.
 (def xae-b-proc-spawn (args genv) !exec
   (proc-spawn (xae-arity1 args "proc-spawn")))
 

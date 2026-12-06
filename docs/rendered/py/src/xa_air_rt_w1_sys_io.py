@@ -24,58 +24,16 @@ def xa_air_rt_w1s_rt_b_sys_exec_piece_1():
         ]
     ]
 
-# Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; constructs the top-level `(let ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
+# Piece 2 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form; builds the char*[] argv (rt_w1s_argv_build) and constructs the top-level `(let* ...)` with same-shard sub-helpers for the pipe setup, fd/fork, parent I/O loop and result-build so each `def-` stays <= 140 LOC.
 # local
 def xa_air_rt_w1s_rt_b_sys_exec_piece_2():
     return [
         [
-            sym("let"),
+            sym("let*"),
             [
-                [sym("av_buf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2064]]],
-                [sym("cur"), sym("val"), sym("argv")],
-                [sym("argc"), sym("i64"), 0]
+                [sym("av_stk"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2064]]],
+                [sym("av_buf"), sym("i64"), [sym("call"), "rt_w1s_argv_build", sym("argv"), sym("av_stk")]]
             ],
-            [
-                sym("while"),
-                [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
-                [
-                    sym("if"),
-                    [sym(">="), sym("argc"), 256],
-                    [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
-                ],
-                [
-                    sym("let"),
-                    [
-                        [
-                            sym("elem"),
-                            sym("val"),
-                            [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1]], 8]
-                        ]
-                    ],
-                    [sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
-                    [
-                        sym("storex"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("av_buf")],
-                        sym("argc"),
-                        8,
-                        0,
-                        [sym("+"), [sym("-"), [sym("val->i64"), sym("elem")], 2], 16]
-                    ],
-                    [sym("set!"), sym("argc"), [sym("+"), sym("argc"), 1]],
-                    [
-                        sym("set!"),
-                        sym("cur"),
-                        [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1]], 16]
-                    ]
-                ]
-            ],
-            [
-                sym("if"),
-                [sym("!="), [sym("val->i64"), sym("cur")], 7],
-                [sym("progn"), [sym("call-void"), "rt_err_pair"], [sym("ret"), [None]]]
-            ],
-            [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("av_buf")], sym("argc"), 8, 0, 0],
             xa_air_rt_w1s_rt_b_sys_exec_pipes_form()
         ]
     ]
@@ -4216,10 +4174,130 @@ def xa_air_rt_w1s_os_io_routines_part_11():
         ]
     ]
 
-# Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
+# Part 12 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: the argv builder shared by sys-exec and
+# proc-spawn, then the oversized `rt_b_sys_exec` factored via xa-air-rt-w1s-rt-b-sys-exec-form.
 # local
 def xa_air_rt_w1s_os_io_routines_part_12():
-    return [xa_air_rt_w1s_rt_b_sys_exec_form()]
+    return cons(
+        [
+            sym("routine"),
+            "rt_w1s_argv_build",
+            [[sym("argv"), sym("val")], [sym("stk"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [
+                sym("let"),
+                [[sym("cur"), sym("val"), sym("argv")], [sym("argc"), sym("i64"), 0], [sym("tot"), sym("i64"), 0]],
+                [
+                    sym("while"),
+                    [sym("=="), [sym("and"), [sym("val->i64"), sym("cur")], 7], 1],
+                    [
+                        sym("if"),
+                        [sym(">="), sym("argc"), 1048576],
+                        [
+                            sym("progn"),
+                            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w1s_argv_big"]],
+                            [sym("ret"), 0]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("elem"),
+                                sym("val"),
+                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1]], 8]
+                            ]
+                        ],
+                        [sym("call-void"), "rt_w1s_str_check_no_nul", sym("elem")],
+                        [
+                            sym("set!"),
+                            sym("tot"),
+                            [
+                                sym("+"),
+                                [
+                                    sym("+"),
+                                    sym("tot"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("elem")], 2]], 8]
+                                ],
+                                1
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("tot"), 16777216],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w1s_argv_bytes"]],
+                                [sym("ret"), 0]
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("argc"), [sym("+"), sym("argc"), 1]],
+                    [
+                        sym("set!"),
+                        sym("cur"),
+                        [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cur")], 1]], 16]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("val->i64"), sym("cur")], 7],
+                    [sym("progn"), [sym("call-void"), "rt_err_pair"], [sym("ret"), 0]]
+                ],
+                [
+                    sym("let"),
+                    [[sym("buf"), sym("i64"), sym("stk")]],
+                    [
+                        sym("if"),
+                        [sym(">"), sym("argc"), 256],
+                        [
+                            sym("let"),
+                            [[sym("hb"), sym("val"), [sym("call"), "rt_str_alloc", [sym("shl"), [sym("+"), sym("argc"), 1], 3]]]],
+                            [sym("set!"), sym("buf"), [sym("+"), [sym("-"), [sym("val->i64"), sym("hb")], 2], 16]]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("c2"), sym("val"), sym("argv")], [sym("i"), sym("i64"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("i"), sym("argc")],
+                            [
+                                sym("storex"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("buf")],
+                                sym("i"),
+                                8,
+                                0,
+                                [
+                                    sym("+"),
+                                    [
+                                        sym("-"),
+                                        [
+                                            sym("val->i64"),
+                                            [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("c2")], 1]], 8]
+                                        ],
+                                        2
+                                    ],
+                                    16
+                                ]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("c2"),
+                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("c2")], 1]], 16]
+                            ],
+                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                        ]
+                    ],
+                    [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("buf")], sym("argc"), 8, 0, 0],
+                    [sym("ret"), sym("buf")]
+                ]
+            ]
+        ],
+        [xa_air_rt_w1s_rt_b_sys_exec_form()]
+    )
 
 # Assembles the os-io-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.
 def xa_air_rt_w1s_os_io_routines():

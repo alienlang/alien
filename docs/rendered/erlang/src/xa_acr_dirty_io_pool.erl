@@ -409,7 +409,11 @@ xa_acr_dio_pool_exec_buffers() ->
                 [
                     while,
                     ['==', ['and', ['val->i64', cur], 7], 1],
-                    ['if', ['>=', argc, 256], [progn, ['call-void', "rt_prim_oob"], [ret, 0, 0]]],
+                    [
+                        'if',
+                        ['>=', argc, 1048576],
+                        [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_argv_big"]], [ret, 0, 0]]
+                    ],
                     [
                         'let',
                         [[elem, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]]],
@@ -423,6 +427,11 @@ xa_acr_dio_pool_exec_buffers() ->
                                 [progn, ['call-void', "rt_prim_oob"], [ret, 0, 0]]
                             ],
                             ['set!', str_tot, ['+', ['+', str_tot, slen], 1]],
+                            [
+                                'if',
+                                ['>', str_tot, 16777216],
+                                [progn, ['call-void', "rt_fatal_str", [data, "acr_d_dio_argv_bytes"]], [ret, 0, 0]]
+                            ],
                             ['set!', argc, ['+', argc, 1]],
                             ['set!', cur, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
                         ]

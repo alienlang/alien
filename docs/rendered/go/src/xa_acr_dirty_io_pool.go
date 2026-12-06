@@ -814,8 +814,12 @@ func xaAcrDioPoolExecBuffers() any {
 					[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("cur")}, 7}, 1},
 					[]any{
 						alSym("if"),
-						[]any{alSym(">="), alSym("argc"), 256},
-						[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), 0, 0}},
+						[]any{alSym(">="), alSym("argc"), 1048576},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_dio_argv_big"}},
+							[]any{alSym("ret"), 0, 0},
+						},
 					},
 					[]any{
 						alSym("let"),
@@ -859,6 +863,15 @@ func xaAcrDioPoolExecBuffers() any {
 								alSym("set!"),
 								alSym("str_tot"),
 								[]any{alSym("+"), []any{alSym("+"), alSym("str_tot"), alSym("slen")}, 1},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym(">"), alSym("str_tot"), 16777216},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_dio_argv_bytes"}},
+									[]any{alSym("ret"), 0, 0},
+								},
 							},
 							[]any{alSym("set!"), alSym("argc"), []any{alSym("+"), alSym("argc"), 1}},
 							[]any{
