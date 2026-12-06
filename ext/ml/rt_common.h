@@ -959,6 +959,8 @@ typedef struct {
     void *tbe_scratch;
     /* CR1-W2 end */
     void *qgemm_scratch;
+    void *qd_scratch;      /* rt_qdecode.h activation scratch, freed in rt_cleanup_all */
+    size_t qd_scratch_cap;
     void *hstu_scratch;
     int hstu_scratch_cap;
     /* CR1-W3 begin */
