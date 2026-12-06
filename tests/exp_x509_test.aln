@@ -217,7 +217,8 @@
   (match k
     ((x509/PrivEd25519 _s p) (xext/PkEd25519 p))
     ((x509/PrivEcdsaP256 _d p) (xext/PkEcdsa "1.2.840.10045.3.1.7" 'p256 p))
-    ((x509/PrivRsa n e _d _p _q b) (xext/PkRsa n e b))))
+    ((x509/PrivRsa n e _d _p _q b) (xext/PkRsa n e b))
+    ((x509/PrivMldsa _k) (xext/PkUnknown "" ""))))
 
 ;; Build and parse a certificate from spec, returning X509Cert or failing cleanly.
 (def- build-parse ((spec x509/CertBuildSpec) (pub xext/X509PublicKey) (signer x509/X509PrivateKey)) -> (r/Result xext/X509Cert str)

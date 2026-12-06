@@ -3,7 +3,8 @@
 ;;; Compiles with `--caps none --strict-types` and zero external dependencies.
 ;;; Parses DER and PEM X.509 certificates, PKCS#8/SEC1/PKCS#1 private keys, and
 ;;; PKCS#10 CSRs with self-signature verification, builds canonical RFC 5280 v3
-;;; Ed25519/P-256 certificates, and re-exports chain verification from exp.x509_verify.
+;;; Ed25519/P-256/ML-DSA certificates, and re-exports chain verification from exp.x509_verify.
+;;; ML-DSA-44/65/87 (FIPS 204, LAMPS profile) codecs live in exp.x509_pqc.
 
 (module exp.x509
   (import result :as r)
@@ -14,18 +15,19 @@
   (import exp.pem :as pem)
   (import exp.x509_crypto :as xcrypto)
   (import exp.x509_ext :as xext)
+  (import exp.x509_pqc :as pqc)
   (import exp.x509_verify :as xverify)
   (export x509-default-limits x509-parse-der x509-parse-der-opts
           x509-parse-pem x509-parse-pem-opts x509-parse-pem-bundle x509-parse-pem-bundle-opts
           x509-parse-spki-der
-          X509PrivateKey PrivEd25519 PrivEcdsaP256 PrivRsa
+          X509PrivateKey PrivEd25519 PrivEcdsaP256 PrivRsa PrivMldsa
           pkcs8-parse-der pkcs8-parse-pem
           X509Csr make-x509csr x509csr-version x509csr-subject x509csr-spki
           x509csr-spki-der x509csr-extensions x509csr-sig-alg x509csr-cri-der
           x509csr-sig-bytes x509csr-raw-der
           csr-parse-der csr-parse-pem csr-verify
           CertBuildSpec make-certbuildspec x509-cert-spec
-          x509-build-cert x509-build-self-signed x509-cert-to-pem
+          x509-build-cert x509-build-self-signed x509-cert-to-pem x509-sign-mldsa-cert
           x509-verify-opts x509-verify-chain x509-verify-cert-by
           x509-verify-self-signed x509-verify-signature x509-verify-host
           x509-cert-fingerprint-sha256 x509-cert-fingerprint-sha256-hex)
@@ -478,6 +480,9 @@
             ((equal oid "1.2.840.10045.4.3.4")
              (if (null param) (r/Ok (xext/make-sigalg oid 'ecdsa-sha512 nil))
                (r/Err "x509: ECDSA-SHA512 AlgorithmIdentifier must omit parameters")))
+            ((fx> (pqc/mldsa-oid->level oid) 0)
+             (if (null param) (r/Ok (xext/make-sigalg oid (pqc/mldsa-kind (pqc/mldsa-oid->level oid)) nil))
+               (r/Err "x509: ML-DSA AlgorithmIdentifier must omit parameters")))
             ((equal oid "1.2.840.113549.1.1.5") (r/Ok (xext/make-sigalg oid 'rsa-sha1 nil)))
             ((equal oid "1.2.840.113549.1.1.11") (r/Ok (xext/make-sigalg oid 'rsa-sha256 nil)))
             ((equal oid "1.2.840.113549.1.1.12") (r/Ok (xext/make-sigalg oid 'rsa-sha384 nil)))
@@ -584,6 +589,11 @@
                             (if (or (fx< (len key-bytes) 33) (fx> (len key-bytes) 133))
                               (r/Err "x509: invalid EC public key point length")
                               (r/Ok (cons (xext/PkEcdsa coid (ec-curve-oid->sym coid) key-bytes) spki-raw)))))))
+                      ((fx> (pqc/mldsa-oid->level oid) 0)
+                       (let ((lvl (pqc/mldsa-oid->level oid)))
+                         (if (and (null param) (fx= (len key-bytes) (pqc/mldsa-pk-len lvl)))
+                           (r/Ok (cons (xext/PkMldsa lvl key-bytes) spki-raw))
+                           (r/Err "x509: invalid ML-DSA SubjectPublicKeyInfo (parameters must be absent)"))))
                       ((or (equal oid "1.2.840.113549.1.1.1") (equal oid "1.2.840.113549.1.1.10"))
                        (match (parse-rsa-pubkey key-bytes)
                          ((r/Err e) (r/Err e))
@@ -798,11 +808,12 @@
   ;; 5. PKCS#8 PrivateKeyInfo, SEC1 ECPrivateKey, and PKCS#1 RSAPrivateKey Parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Parsed private key material for Ed25519, ECDSA P-256, or RSA.
+  ;; Parsed private key material for Ed25519, ECDSA P-256, RSA, or ML-DSA-44/65/87.
   (data X509PrivateKey
     (PrivEd25519 (seed str) (pub str))
     (PrivEcdsaP256 (priv str) (pub str))
-    (PrivRsa (n int) (e int) (d int) (p int) (q int) (bits i64)))
+    (PrivRsa (n int) (e int) (d int) (p int) (q int) (bits i64))
+    (PrivMldsa (key pqc/MldsaPrivKey)))
 
   ;; Parse an RFC 5915 SEC1 ECPrivateKey SEQUENCE for P-256 (returns PrivEcdsaP256).
   (def- parse-sec1-p256 ((der str)) -> (r/Result X509PrivateKey str)
@@ -881,7 +892,7 @@
                                                ((r/Ok q)
                                                 (r/Ok (PrivRsa n e d p q (xcrypto/int-bit-len n))))))))))))))))))))))))))))))))
 
-  ;; Parse an RFC 5958 PKCS#8 PrivateKeyInfo DER blob (Ed25519, ECDSA P-256, or RSA).
+  ;; Parse an RFC 5958 PKCS#8 PrivateKeyInfo DER blob (Ed25519, ECDSA P-256, RSA, or ML-DSA via exp.x509_pqc).
   (def pkcs8-parse-der ((der str)) -> (r/Result X509PrivateKey str)
     (if (or (fx= (len der) 0) (fx> (len der) 131072))
       (r/Err "x509: PKCS#8 DER size out of bounds")
@@ -932,6 +943,10 @@
                                          (parse-sec1-p256 kraw)
                                          (r/Err (cat "x509: unsupported PKCS#8 EC curve: " coid)))))))
                                  ((equal oid "1.2.840.113549.1.1.1") (parse-pkcs1-rsa kraw))
+                                 ((fx> (pqc/mldsa-oid->level oid) 0)
+                                  (match (pqc/mldsa-pkcs8-decode der)
+                                    ((r/Err e) (r/Err e))
+                                    ((r/Ok k) (r/Ok (PrivMldsa k)))))
                                  (t (r/Err (cat "x509: unsupported PKCS#8 algorithm: " oid)))))))))))))))))))))
 
   ;; Parse a PEM-encoded PRIVATE KEY (PKCS#8), EC PRIVATE KEY (SEC1 P-256), or RSA PRIVATE KEY (PKCS#1).
@@ -1333,12 +1348,21 @@
                ((r/Ok et)
                 (let ((pk-der (der-seq (list nt et))))
                   (r/Ok (cons (der-seq (list (der-seq (list rsa-oid (der-wrap 5 ""))) (der-bits pk-der))) pk-der))))))))))
+      ((xext/PkMldsa lvl pk)
+       (match (pqc/mldsa-spki-encode lvl pk)
+         ((r/Err e) (r/Err e))
+         ((r/Ok spki) (r/Ok (cons spki pk)))))
       ((xext/PkUnknown oid _raw)
        (r/Err (cat "x509: cannot encode SPKI for unsupported key algorithm: " oid)))))
 
-  ;; Return the signature AlgorithmIdentifier DER and sign tbs-der with an Ed25519 or P-256 private key.
-  (def- sign-tbs-with-key ((tbs-der str) (signer X509PrivateKey)) -> (r/Result (pair str str) str)
+  ;; Return the signature AlgorithmIdentifier DER and sign tbs-der with an Ed25519, P-256 or ML-DSA key
+  ;; (rnd is the ML-DSA hedging draw, "" for deterministic signing).
+  (def- sign-tbs-with-key ((tbs-der str) (signer X509PrivateKey) (rnd str)) -> (r/Result (pair str str) str)
     (match signer
+      ((PrivMldsa k)
+       (match (pqc/mldsa-sign-tbs k tbs-der rnd)
+         ((r/Err e) (r/Err e))
+         ((r/Ok sig) (r/Ok (cons (pqc/mldsa-alg-id-der (pqc/mldsaprivkey-level k)) sig)))))
       ((PrivEd25519 seed _pub)
        (match (der-oid "1.3.101.112")
          ((r/Err e) (r/Err e))
@@ -1357,14 +1381,15 @@
                ((r/Err e) (r/Err e))
                ((r/Ok sig-der) (r/Ok (cons (der-seq (list oid-tlv)) sig-der)))))))))
       ((PrivRsa _n _e _d _p _q _b)
-       (r/Err "x509: certificate builder supports Ed25519 and ECDSA P-256 signing keys"))))
+       (r/Err "x509: certificate builder supports Ed25519, ECDSA P-256 and ML-DSA signing keys"))))
 
   ;; Extract the public key view corresponding to a private key.
   (def- priv->pub ((k X509PrivateKey)) -> xext/X509PublicKey
     (match k
       ((PrivEd25519 _seed pub) (xext/PkEd25519 pub))
       ((PrivEcdsaP256 _priv pub) (xext/PkEcdsa "1.2.840.10045.3.1.7" 'p256 pub))
-      ((PrivRsa n e _d _p _q bits) (xext/PkRsa n e bits))))
+      ((PrivRsa n e _d _p _q bits) (xext/PkRsa n e bits))
+      ((PrivMldsa k) (xext/PkMldsa (pqc/mldsaprivkey-level k) (pqc/mldsaprivkey-pk k)))))
 
   ;; Return the signature AlgorithmIdentifier DER for a signing key before assembling TBSCertificate.
   (def- signer-alg-der ((signer X509PrivateKey)) -> (r/Result str str)
@@ -1373,12 +1398,13 @@
        (match (der-oid "1.3.101.112") ((r/Err e) (r/Err e)) ((r/Ok o) (r/Ok (der-seq (list o))))))
       ((PrivEcdsaP256 _k _p)
        (match (der-oid "1.2.840.10045.4.3.2") ((r/Err e) (r/Err e)) ((r/Ok o) (r/Ok (der-seq (list o))))))
+      ((PrivMldsa k) (r/Ok (pqc/mldsa-alg-id-der (pqc/mldsaprivkey-level k))))
       ((PrivRsa _n _e _d _p _q _b)
-       (r/Err "x509: certificate builder supports Ed25519 and ECDSA P-256 signing keys"))))
+       (r/Err "x509: certificate builder supports Ed25519, ECDSA P-256 and ML-DSA signing keys"))))
 
-  ;; Build and sign a canonical DER X.509 v3 certificate for subject-pub signed by signer-key.
-  (def x509-build-cert ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
-                        (signer-key X509PrivateKey)) -> (r/Result str str)
+  ;; Build and sign a canonical DER X.509 v3 certificate; rnd only feeds hedged ML-DSA signing.
+  (def- build-cert-rnd ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
+                        (signer-key X509PrivateKey) (rnd str)) -> (r/Result str str)
     (cond
       ((<= (certbuildspec-serial spec) 0) (r/Err "x509: certificate serial must be positive"))
       ((fx> (certbuildspec-not-before-unix spec) (certbuildspec-not-after-unix spec))
@@ -1415,10 +1441,24 @@
                                         (tbs-der (der-seq (append (list ver-tlv ser-tlv alg-der iss-der val-der
                                                                         subj-der (car spki-pair))
                                                             ext-list))))
-                                   (match (sign-tbs-with-key tbs-der signer-key)
+                                   (match (sign-tbs-with-key tbs-der signer-key rnd)
                                      ((r/Err e) (r/Err e))
                                      ((r/Ok sig-pair)
                                       (r/Ok (der-seq (list tbs-der (car sig-pair) (der-bits (cdr sig-pair))))))))))))))))))))))))))))
+
+  ;; Build and sign a canonical DER X.509 v3 certificate for subject-pub signed by signer-key
+  ;; (ML-DSA signers sign deterministically; use x509-sign-mldsa-cert for hedged signing).
+  (def x509-build-cert ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
+                        (signer-key X509PrivateKey)) -> (r/Result str str)
+    (build-cert-rnd spec subject-pub signer-key ""))
+
+  ;; Issue an ML-DSA-signed v3 certificate (self-signed when subject-pub is the issuer's own key);
+  ;; rnd is a fresh 32-byte CSPRNG draw for hedged FIPS 204 signing, or "" for deterministic signing.
+  (def x509-sign-mldsa-cert ((spec CertBuildSpec) (subject-pub xext/X509PublicKey)
+                             (issuer-key pqc/MldsaPrivKey) (rnd str)) -> (r/Result str str)
+    (if (or (fx= (len rnd) 0) (fx= (len rnd) 32))
+      (build-cert-rnd spec subject-pub (PrivMldsa issuer-key) rnd)
+      (r/Err "x509: ML-DSA signing randomness must be 32 bytes or empty")))
 
   ;; Build a self-signed X.509 v3 certificate (CA or leaf) for key.
   (def x509-build-self-signed ((spec CertBuildSpec) (key X509PrivateKey)) -> (r/Result str str)
