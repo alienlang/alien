@@ -1877,6 +1877,7 @@
     ((equal hn "sha256")           (list 1 1  "rt_b_sha256" nil))
     ((equal hn "sys-argv")         (list 0 0  "rt_b_sys_argv" "io"))
     ((equal hn "sys-time-ns")      (list 0 0  "rt_b_sys_time_ns" "io"))
+    ((equal hn "sys-random-bytes") (list 1 1  "rt_b_sys_random_bytes" "fs-ro"))
     ((equal hn "sys-fd-read-ptr")  (list 3 3  "rt_b_sys_fd_read_ptr" "io+ffi"))
     ((equal hn "sys-fd-read-exact-ptr") (list 3 3 "rt_b_sys_fd_read_exact_ptr" "io+ffi"))
     ((equal hn "sys-fd-write-ptr") (list 3 3  "rt_b_sys_fd_write_ptr" "io+ffi"))

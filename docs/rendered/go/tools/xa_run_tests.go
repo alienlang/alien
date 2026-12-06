@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 86 effectful]
-// effects: spawn=1
+// [Alien pure view (go) | 168 fns, 0 structs | 89 effectful]
+// effects: sys-exec=1, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -1722,8 +1722,12 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_w1_data_bytes.aln",
 		"src/xa_air_rt_w1_data_poly.aln",
 		"src/xa_air_rt_w1_sys.aln",
+		"src/xa_air_rt_w1_sys_gc.aln",
+		"src/xa_air_rt_w1_sys_gc_b.aln",
+		"src/xa_air_rt_w1_sys_io.aln",
 		"src/xa_air_rt_w1_fd.aln",
 		"src/xa_air_rt_w2_sb.aln",
+		"src/xa_air_rt_w2_sb_iso.aln",
 		"src/xa_air_rt_w2_par.aln",
 		"src/xa_air_rt_w2_par_lock.aln",
 		"src/xa_air_rt_w2_par_pool.aln",
@@ -1747,6 +1751,19 @@ func xrtCompilerModules() any {
 		"src/xa_air_ra_emit.aln",
 		"src/xa_be_x64.aln",
 		"src/xa_be_a64.aln",
+		"src/xa_be_a64_asm_a.aln",
+		"src/xa_be_a64_asm_b.aln",
+		"src/xa_be_a64_elf.aln",
+		"src/xa_be_a64_abi.aln",
+		"src/xa_be_a64_isel_a.aln",
+		"src/xa_be_a64_isel_b.aln",
+		"src/xa_be_a64_term.aln",
+		"src/xa_be_a64_api_a.aln",
+		"src/xa_be_a64_api_b.aln",
+		"src/xa_be_a64_prog_a.aln",
+		"src/xa_be_a64_prog_b.aln",
+		"src/xa_be_a64_selftest_a.aln",
+		"src/xa_be_a64_selftest_b.aln",
 		"src/xa_be_wasm.aln",
 		"src/xa_be_wasm_isel.aln",
 		"src/xa_comp_mac.aln",
@@ -1758,6 +1775,7 @@ func xrtCompilerModules() any {
 		"src/xa_comp_o2_noalloc.aln",
 		"src/xa_comp_caps.aln",
 		"src/xa_comp_mod.aln",
+		"src/xa_comp_modscope.aln",
 		"src/xa_acr_driver.aln",
 		"src/xa_acr_x64_switch.aln",
 		"src/xa_acr_a64_switch.aln",
@@ -3514,9 +3532,41 @@ func xrtWave2Jobs(cfg any, testConfig any, testJobs any, leanJobs any, fuzzJobs 
 	}
 }
 
+// Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O.
+// local
+// !caps: !exec
+func xrtDarwinArm64P() bool {
+	r := sysExec([]any{"/usr/bin/uname", "-sm"}, "")
+	return ((alHead(r) == 0) && alEqual(alHead(alTail(r)), "Darwin arm64\n"))
+}
+
+// Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+// local
+// !caps: (!io !fs !exec !try)
+func xrtDarwinTestBody(st XrtState, cfg any) XrtState {
+	repo := alGet(cfg, "repo")
+	wd := func() any { if alTruthy(alGet(cfg, "need-cd")) { return repo }; return nil }()
+	envp := []any{alCons("PATH", alGet(cfg, "script-path"))}
+	return xrtRunSerialList(
+		st,
+		[]any{
+			xrtCmdJob("alien-test (native Mach-O phases)", "", []any{"build/alien-test"}, envp, wd, nil),
+			xrtMkJob(alSym("fmt-check"), "alien-fmt --check", "", []any{xrtFmtCheckFiles(repo), envp, wd}),
+			xrtCmdJob(
+				"sync-doc-links --check",
+				"",
+				xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", []any{"--check"}),
+				envp,
+				wd,
+				nil,
+			),
+		},
+	)
+}
+
 // Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 // !caps: (!io !fs !exec !actors !try)
-func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
+func xrtDoLinuxTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	testConfig := sh.mktempDir("alien-tcfg")
 	if (testConfig == nil) {
 		return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
@@ -3542,6 +3592,16 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 		}()
 		sh.rmRf(testConfig)
 		return st2
+	}
+}
+
+// Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere.
+// !caps: (!io !fs !exec !actors !try)
+func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
+	if alTruthy(xrtDarwinArm64P()) {
+		return xrtDarwinTestBody(st, cfg)
+	} else {
+		return xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog)
 	}
 }
 

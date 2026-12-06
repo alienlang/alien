@@ -982,6 +982,7 @@ export function xaBeX64RtFixedArityB(rtName: unknown): unknown {
     {
       if ((al_equal(rtName, "rt_b_reverse") ||
         al_equal(rtName, "rt_b_read_file") ||
+        al_equal(rtName, "rt_b_sys_random_bytes") ||
         al_equal(rtName, "rt_b_recv_timeout") ||
         al_equal(rtName, "rt_b_recv_deadline") ||
         al_equal(rtName, "rt_b_recv_mbox_raw") ||
@@ -28790,8 +28791,12 @@ export function xaBeX64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jit
  */
 /** @caps (!jit !io !try) */
 export function xaBeX64JitFrontend(forms: unknown): unknown {
-  const uforms = xaExpandUserMacros(forms);
-  const mforms = xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms)));
+  const upm = xaExpandUserMacrosPm(forms, null, null);
+  const uforms = head(upm);
+  const mforms = xaModLocalizeGenPrivs(
+    xaPrepFormsWith(uforms, al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms))),
+    tail(upm)
+  );
   const noTc = xaCliNoTypecheckP();
   const strictTc = xaCliStrictTypesP();
   const mod0a = xaCmodNew();
