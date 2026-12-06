@@ -2376,7 +2376,9 @@ def xrt_fmt_check_files(repo_root):
         "bench/prob/alien_arm.aln",
         "bench/prob/run.aln",
         "bench/spice/alien_arm.aln",
-        "bench/spice/run.aln"
+        "bench/spice/run.aln",
+        "bench/quant/alien_arm.aln",
+        "bench/quant/run.aln"
     ]
     script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None)
     test_fs = [
@@ -2603,7 +2605,10 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_prob_edge_test.aln",
         "tests/exp_spice_test.aln",
         "tests/exp_spice_edge_test.aln",
-        "tests/exp_spice_review_test.aln"
+        "tests/exp_spice_review_test.aln",
+        "tests/exp_quant_test.aln",
+        "tests/exp_quant_hostile_test.aln",
+        "tests/exp_quant_regress_test.aln"
     ]
     return append(
         src_fs,
@@ -2772,7 +2777,9 @@ def xrt_wave1_exp_jobs(repo, env_s, wd):
         xrt_cmd_job("exp-cas-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cas"]), env_s, wd, None),
         xrt_cmd_job("exp-dsp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), env_s, wd, None),
         xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["spice"]), env_s, wd, None),
-        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None)
+        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
+        xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["prob"]), env_s, wd, None),
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quant"]), env_s, wd, None)
     ]
 
 # Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
