@@ -187304,9 +187304,9 @@ zE U2 ^ !zE0 #AA
         (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
         (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
 
-;; Entry point qualifying module-scoped type references in a surface type annotation.
+;; Entry point qualifying module-scoped type references in a surface type annotation (refinement specs too).
 (def xa-mod-rw-type (texpr tpset env)
-  (xa-mod-rw-type-eval texpr tpset env nil))
+  (if (xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env) (xa-mod-rw-type-eval texpr tpset env nil)))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
@@ -188675,7 +188675,7 @@ zE U2 ^ !zE0 #AA
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
          (xa-mod-rw-struct-fields (cdr fields) tpset env
-           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (cdr (cdr sp)))) acc))
+           (cons (cons (car sp) (cons (xa-mod-rw-type (nth 1 sp) tpset env) (xa-mod-rw-field-tail sp env))) acc))
          (xa-mod-rw-struct-fields (cdr fields) tpset env (cons sp acc)))))))
 
 ;; Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
@@ -190974,6 +190974,30 @@ zE U2 ^ !zE0 #AA
 ;; holds no module data list.
 (def xa-cmod-prereg-quote-dm (data-map mod)
   (if (null data-map) mod (xa-cmod-prereg-quote-keys (map-keys data-map) data-map mod)))
+
+;; Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
+;; call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+(def xa-mod-rspec-shape-p (texpr)
+  (and (pairp texpr) (symbolp (car texpr)) (pairp (cdr texpr)) (symbolp (nth 1 texpr))
+    (pairp (cdr (cdr texpr))) (xa-proper-list-p texpr) (xa-ref-preds-shape-p (cdr (cdr texpr)))))
+
+;; Qualifies a refinement spec annotation: the base as a type, and every predicate as an EXPRESSION with the binder
+;; in scope, so a predicate that calls a module function names that function's qualified symbol instead of a bare
+;; name no definition carries after module expansion. A spec-shaped annotation that is not a refinement (a type
+;; application) is qualified as a plain type, exactly as before.
+(def xa-mod-rw-rtype (texpr tpset env)
+  (if (equal (xa-ref-spec-kind texpr (xa-mod-all-types-env env) tpset) 2)
+    (cons (xa-mod-rw-type-eval (car texpr) tpset env nil)
+      (cons (nth 1 texpr) (xa-mod-rw-exprs (cdr (cdr texpr)) (xa-avl-put (xa-ref-low (nth 1 texpr)) t nil) env)))
+    (xa-mod-rw-type-eval texpr tpset env nil)))
+
+;; Qualifies the inline invariant of a `(field T pred)` spec as an expression with the field name in scope, the
+;; binder the generated constructor, updater and accessor contracts read; every other spec tail stays verbatim.
+(def xa-mod-rw-field-tail (sp env)
+  (let ((tl (cdr (cdr sp))))
+    (if (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (symbolp (car sp)) (not (null (car sp))))
+      (list (xa-mod-rw-expr (car tl) (xa-avl-put (xa-ref-low (car sp)) t nil) env))
+      tl)))
 
 ;;; xa_comp_traits.aln -- Wave-T9C/T11 trait declarations, supertraits, impl lowering, Pass A, and XIF1 metadata
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -226060,16 +226084,17 @@ zE U2 ^ !zE0 #AA
 ;; the check never turns a pathological but legal predicate into a compile error.
 (def xa-ref-fv-lim () 2048)
 
-;; Binding special forms the free-variable scan models exactly.
+;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
+;; their expression positions are scanned (a `case` key and a `match` pattern are data, never references).
 (def xa-ref-fv-binder-head-p (s)
-  (xa-str-in s "let" "let*" "lambda"))
+  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "case" "match" "cond"))
 
-;; Heads the free-variable scan does not model: binding forms whose binders it cannot read, and `quote`,
-;; whose datum is not an expression at all. Only that sub-expression is skipped. Every sibling expression
-;; still has to pass, so meeting one of these can no longer wave a free variable through the rest of the
-;; predicate.
+;; Heads whose sub-expression the free-variable scan skips: only `quote`, whose datum is not an expression at all.
+;; Every other form, a binding form the scan does not model included, has all of its arguments scanned as
+;; expressions, so an unmodelled binder fails closed as a free name instead of hiding a real free variable (a
+;; skipped `case` or `match` arm let `(case p ((0) t) (t (= p y)))` read the use site's `y`).
 (def xa-ref-fv-opaque-head-p (s)
-  (xa-str-in s "bind" "mv-let" "match" "recv-match" "par-let" "with-arena" "case" "quote" "for"))
+  (equal s "quote"))
 
 ;; Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
 (def xa-ref-fv-literal-sym-p (x)
@@ -226134,52 +226159,87 @@ zE U2 ^ !zE0 #AA
 ;; Worklist scan of an alias predicate rejecting any free value name: only the alias binder, a name bound
 ;; inside the predicate and a call head (a function name) may appear. A refined alias is expanded at every
 ;; use site, so a free name would silently capture whatever the use site happens to bind under that name
-;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`).
-(def xa-ref-fv-scan (stk bsym ctx n)
+;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`). Returns
+;; the set `hs` extended with every free call head; a nil `ctx` only collects heads and rejects nothing.
+(def xa-ref-fv-scan (stk bsym ctx hs n)
   (cond
-    ((null stk) t)
-    ((> n (xa-ref-fv-lim)) t)
+    ((null stk) hs)
+    ((> n (xa-ref-fv-lim)) hs)
     (t
      (let* ((it (car stk))
             (e (car it))
             (sc (cdr it))
             (rem (cdr stk)))
        (cond
-         ((xa-ref-fv-literal-sym-p e) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((xa-ref-fv-literal-sym-p e) (xa-ref-fv-scan rem bsym ctx hs (+ n 1)))
          ((symbolp e)
-          (if (or (equal (xa-ref-low e) (xa-ref-low bsym))
+          (if (or (null ctx) (equal (xa-ref-low e) (xa-ref-low bsym))
                 (not (null (xa-sb-has-p (xa-ref-low e) sc))))
-            (xa-ref-fv-scan rem bsym ctx (+ n 1))
+            (xa-ref-fv-scan rem bsym ctx hs (+ n 1))
             (error
               (cat "Type error: refinement predicate in "
                 (cat ctx (cat " references free variable " (cat (str e)
                   (cat "; only the binder " (cat (str bsym) " and function names may appear")))))))))
-         ((null (pairp e)) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
-         ((null (xa-proper-list-p e)) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
-         ((null (symbolp (car e))) (xa-ref-fv-scan (xa-ref-fv-push-body e sc rem) bsym ctx (+ n 1)))
-         ((xa-ref-fv-opaque-head-p (xa-ref-low (car e))) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((null (pairp e)) (xa-ref-fv-scan rem bsym ctx hs (+ n 1)))
+         ((null (xa-proper-list-p e)) (xa-ref-fv-scan rem bsym ctx hs (+ n 1)))
+         ((null (symbolp (car e))) (xa-ref-fv-scan (xa-ref-fv-push-body e sc rem) bsym ctx hs (+ n 1)))
+         ((xa-ref-fv-opaque-head-p (xa-ref-low (car e))) (xa-ref-fv-scan rem bsym ctx hs (+ n 1)))
          ((xa-ref-fv-binder-head-p (xa-ref-low (car e)))
-          (let* ((hs (xa-ref-low (car e)))
-                 (bs (nth 1 e))
-                 (nsc (xa-ref-fv-add-names bs sc)))
-            (cond
-              ((equal hs "lambda")
-               (xa-ref-fv-scan (xa-ref-fv-push-body (xa-ref-fv-lam-body e) nsc rem) bsym ctx (+ n 1)))
-              ((equal hs "let")
-               (xa-ref-fv-scan
-                 (xa-ref-fv-push-inits bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))
-                 bsym ctx (+ n 1)))
-              (t
-               (xa-ref-fv-scan
-                 (xa-ref-fv-push-inits-seq bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))
-                 bsym ctx (+ n 1))))))
-         (t (xa-ref-fv-scan (xa-ref-fv-push-body (cdr e) sc rem) bsym ctx (+ n 1))))))))
+          (xa-ref-fv-scan (xa-ref-fv-push-binder e sc rem) bsym ctx hs (+ n 1)))
+         (t
+          (xa-ref-fv-scan (xa-ref-fv-push-body (cdr e) sc rem) bsym ctx
+            (xa-ref-fv-add-head (car e) bsym sc hs) (+ n 1))))))))
+
+;; Records call head `h` in the head set unless it names the binder or a name bound inside the predicate.
+(def xa-ref-fv-add-head (h bsym sc hs)
+  (let ((s (xa-ref-low h)))
+    (if (or (equal s (xa-ref-low bsym)) (not (null (xa-sb-has-p s sc)))) hs (xa-avl-put s t hs))))
+
+;; Pushes the expression positions of one modelled binding or clause form under the scopes its binders open.
+(def xa-ref-fv-push-binder (e sc rem)
+  (let* ((hs (xa-ref-low (car e)))
+         (bs (xa-nth-safe 1 e))
+         (nsc (xa-ref-fv-add-names bs sc)))
+    (cond
+      ((equal hs "lambda") (xa-ref-fv-push-body (xa-ref-fv-lam-body e) nsc rem))
+      ((or (equal hs "let") (equal hs "par-let"))
+       (xa-ref-fv-push-inits bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem)))
+      ((equal hs "let*") (xa-ref-fv-push-inits-seq bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem)))
+      ;; `(bind (vars) producer body...)`: the producer sees the outer scope, the body the binders as well.
+      ((or (equal hs "bind") (equal hs "mv-let"))
+       (cons (cons (xa-nth-safe 2 e) sc) (xa-ref-fv-push-body (cdr (cdr (cdr e))) nsc rem)))
+      ((equal hs "cond") (xa-ref-fv-push-clauses (cdr e) sc 0 rem))
+      ((equal hs "case") (cons (cons bs sc) (xa-ref-fv-push-clauses (cdr (cdr e)) sc 1 rem)))
+      (t (cons (cons bs sc) (xa-ref-fv-push-clauses (cdr (cdr e)) sc 2 rem))))))
+
+;; Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums)
+;; and `match` (2: guard and body under the scope extended with every symbol of the clause pattern) clauses.
+(def xa-ref-fv-push-clauses (cls sc mode stk)
+  (cond
+    ((null (pairp cls)) stk)
+    ((null (pairp (car cls))) (xa-ref-fv-push-clauses (cdr cls) sc mode (cons (cons (car cls) sc) stk)))
+    ((equal mode 0)
+     (xa-ref-fv-push-clauses (cdr cls) sc mode
+       (xa-ref-fv-push-body (if (xa-case-is-def-head-p (car (car cls))) (cdr (car cls)) (car cls)) sc stk)))
+    ((equal mode 1) (xa-ref-fv-push-clauses (cdr cls) sc mode (xa-ref-fv-push-body (cdr (car cls)) sc stk)))
+    (t (xa-ref-fv-push-clauses (cdr cls) sc mode
+         (xa-ref-fv-push-body (cdr (car cls)) (xa-ref-fv-pat-names (list (car (car cls))) sc) stk)))))
+
+;; Adds every symbol of a `match` pattern to the scope set: pattern variables are binders, and a constructor name
+;; counted with them names a global constructor, never a use-site value.
+(def xa-ref-fv-pat-names (stk sc)
+  (cond
+    ((null stk) sc)
+    ((pairp (car stk)) (xa-ref-fv-pat-names (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) sc))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (xa-ref-fv-pat-names (cdr stk) (xa-avl-put (xa-ref-low (car stk)) t sc)))
+    (t (xa-ref-fv-pat-names (cdr stk) sc))))
 
 ;; Runs the free-variable check over every predicate of one refined alias.
 (def xa-ref-fv-chk-preds (ps bsym ctx)
   (if (null (pairp ps))
     t
-    (let ((_r (xa-ref-fv-scan (list (cons (car ps) nil)) bsym ctx 0)))
+    (let ((_r (xa-ref-fv-scan (list (cons (car ps) nil)) bsym ctx nil 0)))
       (xa-ref-fv-chk-preds (cdr ps) bsym ctx))))
 
 ;; Collects the unit's refined `(type Name (Base b pred ...))` aliases into `(table plain-table order)`:
@@ -226252,6 +226312,111 @@ zE U2 ^ !zE0 #AA
     (if (null lvs) nil (xa-ref-levels-pred lvs to nil))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Use-site hygiene of expanded alias predicates
+;;; ---------------------------------------------------------------------------
+
+;; Free call heads of an expanded predicate: the function names its calls reach from the declaration site.
+(def xa-ref-hy-heads (pred)
+  (xa-ref-fv-scan (list (cons pred nil)) nil nil nil 0))
+
+;; Alias-contributed predicate of a binder type over `to` (a refined alias name, or the refined alias base of an
+;; inline spec), or nil. Only that part is written elsewhere and expanded here, so only it has to be hygienic; an
+;; inline predicate is written at its own use site and may mean that site's locals on purpose.
+(def xa-ref-alias-part (rawt to rtab)
+  (cond
+    ((and (symbolp rawt) (not (null rawt))) (xa-ref-alias-pred (xa-ref-low rawt) to rtab))
+    ((and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))))
+     (xa-ref-alias-pred (xa-ref-low (car rawt)) to rtab))
+    (t nil)))
+
+;; First name of `ks` that the local set binds, or nil.
+(def xa-ref-hy-first-hit (ks locals)
+  (cond
+    ((null ks) nil)
+    ((not (null (xa-sb-has-p (car ks) locals))) (car ks))
+    (t (xa-ref-hy-first-hit (cdr ks) locals))))
+
+;; Rejects an expansion site where a local binding shares the name of a function the alias predicate calls: the
+;; synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
+;; `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
+(def xa-ref-hy-chk (pred locals ctx)
+  (if (or (null pred) (null locals))
+    t
+    (let ((hit (xa-ref-hy-first-hit (xa-avl-keys-stk (list (xa-ref-hy-heads pred)) nil) locals)))
+      (if (null hit)
+        t
+        (error
+          (cat "Type error: refinement predicate expanded in " (cat ctx (cat " calls " (cat hit
+            ", which a local binding of the same name shadows there; rename that local")))))))))
+
+;; Hygiene of every refined-alias binder of a parameter or field list against the local set.
+(def xa-ref-hy-chk-binders (ps locals rtab ctx)
+  (cond
+    ((null (pairp ps)) t)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (symbolp (car (car ps))) (not (null (car (car ps)))))
+     (and (xa-ref-hy-chk (xa-ref-alias-part (nth 1 (car ps)) (car (car ps)) rtab) locals ctx)
+       (xa-ref-hy-chk-binders (cdr ps) locals rtab ctx)))
+    (t (xa-ref-hy-chk-binders (cdr ps) locals rtab ctx))))
+
+;; Hygiene of a definition's parameter and return refinements against its own parameter names, the only locals its
+;; synthesized `requires` / `ensures` see.
+(def xa-ref-hy-chk-def (ps sig rtab ctx)
+  (let ((locals (xa-ref-fv-add-names ps nil)))
+    (and (xa-ref-hy-chk-binders ps locals rtab ctx)
+      (or (null (nth 0 sig)) (xa-ref-hy-chk (xa-ref-alias-part (nth 1 sig) 'result rtab) locals ctx)))))
+
+;; Hygiene of a `struct` or ADT variant's refined-alias fields against its field names, the parameters of the
+;; generated constructor whose `requires` every field invariant becomes.
+(def xa-ref-hy-chk-fields (fs rtab ctx)
+  (xa-ref-hy-chk-binders fs (xa-ref-fv-add-names fs nil) rtab ctx))
+
+;; Names any binding form introduces anywhere in a top-level form, plus every `lambda` form, skipping quoted data. A
+;; refined `lambda` guard runs inside those scopes at worst, so they are the conservative local set its hygiene check
+;; compares against. Returns `(locals . lambdas)`.
+(def xa-ref-hy-form-scan (stk locs lams)
+  (cond
+    ((null stk) (cons locs lams))
+    ((null (pairp (car stk))) (xa-ref-hy-form-scan (cdr stk) locs lams))
+    (t
+     (let* ((x (car stk))
+            (hs (xa-ref-low2 (car x))))
+       (if (equal hs "quote")
+         (xa-ref-hy-form-scan (cdr stk) locs lams)
+         (xa-ref-hy-form-scan (cons (car x) (cons (cdr x) (cdr stk))) (xa-ref-hy-form-binds x hs locs)
+           (if (and (equal hs "lambda") (xa-ref-lam-form-p x)) (cons x lams) lams)))))))
+
+;; Names one form binds for `xa-ref-hy-form-scan`: definition and `lambda` parameters, `let` / `let*` / `par-let` /
+;; `bind` / `mv-let` binders and every `match` / `recv-match` pattern symbol.
+(def xa-ref-hy-form-binds (x hs locs)
+  (cond
+    ((xa-str-in hs "let" "let*" "par-let" "lambda" "bind" "mv-let") (xa-ref-fv-add-names (xa-nth-safe 1 x) locs))
+    ((xa-ref-def-head-p hs) (xa-ref-fv-add-names (xa-nth-safe 2 x) locs))
+    ((xa-str-in hs "match" "recv-match") (xa-ref-fv-push-pats (cdr (cdr x)) locs))
+    (t locs)))
+
+;; Adds every symbol of every clause pattern of a `match` clause list to the local set.
+(def xa-ref-fv-push-pats (cls locs)
+  (cond
+    ((null (pairp cls)) locs)
+    ((pairp (car cls)) (xa-ref-fv-push-pats (cdr cls) (xa-ref-fv-pat-names (list (car (car cls))) locs)))
+    (t (xa-ref-fv-push-pats (cdr cls) locs))))
+
+;; Checks each collected `lambda` form's refined-alias parameters and return against the form's local set.
+(def xa-ref-hy-chk-lams (lams locs rtab)
+  (if (null lams)
+    t
+    (let* ((x (car lams))
+           (sig (xa-split-defun-sig (cdr (cdr x)))))
+      (and (xa-ref-hy-chk-binders (xa-nth-safe 1 x) locs rtab "lambda")
+        (or (null (nth 0 sig)) (xa-ref-hy-chk (xa-ref-alias-part (nth 1 sig) '__xa_lrr rtab) locs "lambda"))
+        (xa-ref-hy-chk-lams (cdr lams) locs rtab)))))
+
+;; Hygiene of every refined `lambda` of one top-level form.
+(def xa-ref-hy-chk-form (f rtab)
+  (let ((r (xa-ref-hy-form-scan (list f) nil nil)))
+    (xa-ref-hy-chk-lams (cdr r) (car r) rtab)))
+
+;;; ---------------------------------------------------------------------------
 ;;; Parameter, return, field and alias rewriting
 ;;; ---------------------------------------------------------------------------
 
@@ -226317,8 +226482,9 @@ zE U2 ^ !zE0 #AA
          (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
          (tpset (xa-str-list-to-avl tps nil))
          (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
-         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (_hy (xa-ref-hy-chk-def (nth 2 f) sig rtab ctx))
+         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (hasret (nth 0 sig))
          (nret (if hasret (xa-ref-rw-ret (nth 1 sig) rtab tnames tpset ctx) nil))
          (withcap (if (nth 2 sig) (cons (nth 3 sig) (nth 4 sig)) (nth 4 sig)))
@@ -226330,14 +226496,16 @@ zE U2 ^ !zE0 #AA
 (def xa-ref-rw-struct (f rtab tnames)
   (let* ((hdr (nth 1 f))
          (tpset (xa-ref-hdr-tpset hdr))
-         (ctx (cat "struct " (nth 0 (xa-parse-type-hdr hdr "Struct error")))))
+         (ctx (cat "struct " (nth 0 (xa-parse-type-hdr hdr "Struct error"))))
+         (_hy (xa-ref-hy-chk-fields (cdr (cdr f)) rtab ctx)))
     (cons (car f) (cons hdr (xa-ref-rw-binders (cdr (cdr f)) rtab tnames tpset ctx nil)))))
 
 ;; Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
 (def xa-ref-rw-variant (v rtab tnames tpset ctx)
   (if (null (pairp v))
     v
-    (cons (car v) (xa-ref-rw-binders (cdr v) rtab tnames tpset ctx nil))))
+    (let ((_hy (xa-ref-hy-chk-fields (cdr v) rtab ctx)))
+      (cons (car v) (xa-ref-rw-binders (cdr v) rtab tnames tpset ctx nil)))))
 
 ;; Rewrites every variant of a `data` declaration.
 (def xa-ref-rw-vars (vs rtab tnames tpset ctx acc)
@@ -226471,7 +226639,8 @@ zE U2 ^ !zE0 #AA
 (def xa-ref-rw-lams (forms rtab tnames acc)
   (if (null forms)
     (reverse acc)
-    (xa-ref-rw-lams (cdr forms) rtab tnames (cons (xa-ref-lam-eval (car forms) rtab tnames nil) acc))))
+    (let ((_hy (xa-ref-hy-chk-form (car forms) rtab)))
+      (xa-ref-rw-lams (cdr forms) rtab tnames (cons (xa-ref-lam-eval (car forms) rtab tnames nil) acc)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pass driver
@@ -226619,8 +226788,9 @@ zE U2 ^ !zE0 #AA
          (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
          (tpset (xa-str-list-to-avl tps nil))
          (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
-         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (_hy (xa-ref-hy-chk-def (nth 2 f) sig rtab ctx))
+         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
          (rawret (if (nth 0 sig) (nth 1 sig) nil))
          (nr (if (nth 0 sig) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
          (refined (and (nth 0 sig) (null (equal nr rawret))
