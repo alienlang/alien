@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 9 structs | 106 effectful]
+# [Alien pure view (python) | 189 fns, 9 structs | 102 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -64,6 +64,8 @@ import acr_net as net
 import acr_supervisor as sup
 
 import acr_tls as tls
+
+import acr_http_tls_buf
 
 # Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
 # detail), and rest the bytes already buffered past them.
@@ -1372,98 +1374,52 @@ def acr_http__read_until_eof_loop(fd: int, max_body: int, timeout_ms: int, total
         else:
             return acr_http__read_until_eof_loop(fd, max_body, timeout_ms, al_wrap((total + al_len(chunk))), cons(chunk, chunks))
 
-# Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
+# Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
 # local
-# !caps: !io
-def acr_http__tls_chunk_deadline(timeout_ms: int) -> int:
-    if (timeout_ms < 0):
-        return -1
+def acr_http__tls_header_split(conn: tls.Tlsconnection, buf: str, idx: int, max_bytes: int) -> AcrHttp__TlsHdrRes:
+    if (idx > max_bytes):
+        return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large")
     else:
-        return al_wrap((sys_time_ns() + al_wrap(((86400000 if (timeout_ms > 86400000) else timeout_ms) * 1000000))))
-
-# Milliseconds left before deadline-ns: -1 waits forever, 0 once it has expired.
-# local
-# !caps: !io
-def acr_http__tls_chunk_ms_left(deadline_ns: int) -> int:
-    if (deadline_ns < 0):
-        return -1
-    else:
-        left = al_wrap((deadline_ns - sys_time_ns()))
-        if (left <= 0):
-            return 0
-        else:
-            return al_wrap((al_wrap((left // 1000000)) + 1))
-
-# Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-# inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-# stream, so it must keep the reader going rather than close the request like an authenticated
-# close_notify would.
-# local
-# !caps: !io
-def acr_http__tls_read_chunk_loop(conn: tls.Tlsconnection, deadline_ns: int, rem_empty: int) -> P:
-    rd = tls.acr_tls_read(conn, acr_http__tls_chunk_ms_left(deadline_ns))
-    if (rd is None):
-        result = None
-    elif al_eq(tail(rd), sym("eof")):
-        result = cons(head(rd), "")
-    elif (not stringp(tail(rd))):
-        result = None
-    elif al_num_eq(al_len(tail(rd)), 0):
-        if (rem_empty <= 0):
-            result = None
-        else:
-            result = acr_http__tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
-    else:
-        result = cons(head(rd), tail(rd))
-    assert al_truthy(pair(tls.tlsconnection, str)), "ensures"
-    return result
-
-# Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-# means authenticated close_notify EOF (never an empty record).
-# local
-# !caps: !io
-def acr_http__tls_read_chunk(conn: tls.Tlsconnection, timeout_ms: int) -> P:
-    result = acr_http__tls_read_chunk_loop(conn, acr_http__tls_chunk_deadline(timeout_ms), 16)
-    assert al_truthy(pair(tls.tlsconnection, str)), "ensures"
-    return result
+        after = al_wrap((idx + 4))
+        blen = al_len(buf)
+        return AcrHttp__TlsHdrOk(
+            conn,
+            al_sub(buf, 0, idx),
+            ("" if al_num_eq(after, blen) else al_sub(buf, after, blen))
+        )
 
 # Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
 # local
 # !caps: !io
 def acr_http__tls_read_header_block(conn: tls.Tlsconnection, buf: str, max_bytes: int, timeout_ms: int, scan_from: int) -> AcrHttp__TlsHdrRes:
     blen = al_len(buf)
-    if al_num_eq(blen, 0):
-        rd = acr_http__tls_read_chunk(conn, timeout_ms)
-        if (rd is None):
-            return AcrHttp__TlsHdrErr(conn, sym("timeout"), "header read timeout")
-        elif al_num_eq(al_len(tail(rd)), 0):
-            return AcrHttp__TlsHdrErr(head(rd), sym("eof"), "clean eof")
-        else:
-            return acr_http__tls_read_header_block(head(rd), tail(rd), max_bytes, timeout_ms, 0)
+    idx = (-1 if al_num_eq(blen, 0) else string_find(buf, "\r\n\r\n", scan_from))
+    if (idx >= 0):
+        return acr_http__tls_header_split(conn, buf, idx, max_bytes)
+    elif (blen >= al_wrap((max_bytes + 4))):
+        return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large")
     else:
-        idx = string_find(buf, "\r\n\r\n", scan_from)
-        if (idx >= 0):
-            if (idx > max_bytes):
-                return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large")
-            else:
-                after = al_wrap((idx + 4))
-                return AcrHttp__TlsHdrOk(
-                    conn,
-                    al_sub(buf, 0, idx),
-                    ("" if al_num_eq(after, blen) else al_sub(buf, after, blen))
-                )
-        elif (blen >= al_wrap((max_bytes + 4))):
-            return AcrHttp__TlsHdrErr(conn, sym("too-large"), "header too large")
+        g = tls_gather_delim(
+            conn,
+            (None if al_num_eq(blen, 0) else [buf]),
+            blen,
+            tls_tail(buf, 3),
+            "\r\n\r\n",
+            al_wrap((max_bytes + 4)),
+            timeout_ms
+        )
+        tag = al_at(g, 0)
+        c1 = al_at(g, 1)
+        if al_eq(tag, sym("ok")):
+            return acr_http__tls_header_split(c1, al_at(g, 2), al_at(g, 3), max_bytes)
+        elif al_eq(tag, sym("cap")):
+            return AcrHttp__TlsHdrErr(c1, sym("too-large"), "header too large")
+        elif al_eq(tag, sym("timeout")):
+            return AcrHttp__TlsHdrErr(c1, sym("timeout"), "header read timeout")
+        elif al_num_eq(al_at(g, 3), 0):
+            return AcrHttp__TlsHdrErr(c1, sym("eof"), "clean eof")
         else:
-            rd = acr_http__tls_read_chunk(conn, timeout_ms)
-            if (rd is None):
-                return AcrHttp__TlsHdrErr(conn, sym("timeout"), "header read timeout")
-            elif al_num_eq(al_len(tail(rd)), 0):
-                return AcrHttp__TlsHdrErr(head(rd), sym("eof-partial"), "unexpected eof in headers")
-            else:
-                next_buf = (buf + tail(rd))
-                next_scan = (al_wrap((blen - 3)) if (blen > 3) else 0)
-                return acr_http__tls_read_header_block(head(rd), next_buf, max_bytes, timeout_ms, next_scan)
+            return AcrHttp__TlsHdrErr(c1, sym("eof-partial"), "unexpected eof in headers")
 
 # Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
 # local
@@ -1478,7 +1434,7 @@ def acr_http__tls_read_exact_loop(conn: tls.Tlsconnection, want: int, got: int, 
             ("" if al_num_eq(jlen, want) else al_sub(joined, want, jlen))
         )
     else:
-        rd = acr_http__tls_read_chunk(conn, timeout_ms)
+        rd = tls_read_chunk(conn, timeout_ms)
         if (rd is None):
             return AcrHttp__TlsBufErr(conn, "unexpected eof or timeout reading body")
         elif al_num_eq(al_len(tail(rd)), 0):
@@ -1500,30 +1456,44 @@ def acr_http__tls_read_exact_body(conn: tls.Tlsconnection, buf: str, want: int, 
     else:
         return acr_http__tls_read_exact_loop(conn, want, blen, timeout_ms, [buf])
 
+# Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+# local
+def acr_http__tls_line_split(conn: tls.Tlsconnection, buf: str, idx: int, max_line: int) -> AcrHttp__TlsBufRes:
+    if (idx > max_line):
+        return AcrHttp__TlsBufErr(conn, "line too long")
+    else:
+        return AcrHttp__TlsBufOk(conn, al_sub(buf, 0, idx), al_sub(buf, al_wrap((idx + 2)), al_len(buf)))
+
 # Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
 # local
 # !caps: !io
 def acr_http__tls_read_line_crlf(conn: tls.Tlsconnection, buf: str, max_line: int, timeout_ms: int, scan_from: int) -> AcrHttp__TlsBufRes:
     idx = string_find(buf, "\r\n", scan_from)
+    blen = al_len(buf)
     if (idx >= 0):
-        if (idx > max_line):
-            return AcrHttp__TlsBufErr(conn, "line too long")
-        else:
-            return AcrHttp__TlsBufOk(conn, al_sub(buf, 0, idx), al_sub(buf, al_wrap((idx + 2)), al_len(buf)))
+        return acr_http__tls_line_split(conn, buf, idx, max_line)
+    elif (blen >= al_wrap((max_line + 2))):
+        return AcrHttp__TlsBufErr(conn, "line too long")
     else:
-        blen = al_len(buf)
-        if (blen >= al_wrap((max_line + 2))):
-            return AcrHttp__TlsBufErr(conn, "line too long")
+        g = tls_gather_delim(
+            conn,
+            (None if al_num_eq(blen, 0) else [buf]),
+            blen,
+            tls_tail(buf, 1),
+            "\r\n",
+            al_wrap((max_line + 2)),
+            timeout_ms
+        )
+        tag = al_at(g, 0)
+        c1 = al_at(g, 1)
+        if al_eq(tag, sym("ok")):
+            return acr_http__tls_line_split(c1, al_at(g, 2), al_at(g, 3), max_line)
+        elif al_eq(tag, sym("cap")):
+            return AcrHttp__TlsBufErr(c1, "line too long")
+        elif al_eq(tag, sym("timeout")):
+            return AcrHttp__TlsBufErr(c1, "unexpected eof or timeout reading line")
         else:
-            rd = acr_http__tls_read_chunk(conn, timeout_ms)
-            if (rd is None):
-                return AcrHttp__TlsBufErr(conn, "unexpected eof or timeout reading line")
-            elif al_num_eq(al_len(tail(rd)), 0):
-                return AcrHttp__TlsBufErr(head(rd), "unexpected eof reading line")
-            else:
-                next_buf = (tail(rd) if al_num_eq(blen, 0) else (buf + tail(rd)))
-                next_scan = (al_wrap((blen - 1)) if (blen > 1) else 0)
-                return acr_http__tls_read_line_crlf(head(rd), next_buf, max_line, timeout_ms, next_scan)
+            return AcrHttp__TlsBufErr(c1, "unexpected eof reading line")
 
 # Consumes trailing chunked headers over TLS until an empty CRLF line.
 # local
@@ -1596,7 +1566,7 @@ def acr_http__tls_read_until_eof_loop(conn: tls.Tlsconnection, max_body: int, ti
     if (total >= max_body):
         return AcrHttp__TlsBufTooLarge(conn, "body too large")
     else:
-        rd = acr_http__tls_read_chunk(conn, timeout_ms)
+        rd = tls_read_chunk(conn, timeout_ms)
         if (rd is None):
             return AcrHttp__TlsBufErr(conn, "timeout reading body")
         elif al_num_eq(al_len(tail(rd)), 0):
