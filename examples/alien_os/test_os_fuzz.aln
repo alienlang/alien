@@ -1,0 +1,189 @@
+#!/usr/bin/env alien-run
+;;; Deterministic state-machine property checks for the browser demo's pure kernel and shell.
+
+(import exp.json :as json)
+(import os_kernel :as k)
+(import os_shell :as shell)
+(import os_snapshot :as wire)
+
+;; Fail with the seed and command needed to replay the failing transition.
+(def- need ((ok bool) (tag str) (why str)) -> bool
+  (if ok t (error (cat "AlienOS property: " why " [" tag "]"))))
+
+;; Match a diagnostic prefix without treating arbitrary payload text as a result code.
+(def- starts-p ((s str) (prefix str)) -> bool
+  (fx= (string-find s prefix 0) 0))
+
+;; Park-Miller PRNG. The product fits a fixnum and the seed never becomes zero.
+(def- next-seed ((seed i64)) -> i64 (fxmod (fx* seed 48271) 2147483647))
+
+;; Independently follow the delegation tree to determine if every ancestor is active.
+(def- slot-live-p ((caps (map str any)) (id str)) -> bool
+  (let* ((c (get-or caps id nil)) (parent (if (mapp c) (get-or c "parent" "") "")))
+    (and (mapp c) (json/json-true-p (get c "active"))
+         (or (equal parent "") (slot-live-p caps parent)))))
+
+;; Model access as the conjunction of ancestry, epoch, and rights.
+(def- may-use-p ((st (map str any)) (id str) (mask i64)) -> bool
+  (let* ((caps (get st "caps")) (c (get-or caps id nil)))
+    (and (mapp c) (slot-live-p caps id)
+         (let ((obj (get (get st "objects") (get c "obj_id"))))
+           (and (json/json-true-p (get obj "active")) (fx= (get obj "epoch") (get c "obj_epoch"))
+                (fx= (fxand (get c "rights") mask) mask))))))
+
+;; Check every capability, including zero-rights and stale slots; compare child rights to their parent.
+(def- check-caps ((st (map str any)) (caps (map str any)) (ids (list str)) (batch (map str bool)) (tag str)) -> bool
+  (if (null ids) t
+    (let* ((id (car ids)) (c (get caps id)) (rights (get c "rights")) (parent (get-or c "parent" "")))
+      (need (or (equal parent "") (fx= rights (fxand rights (get (get caps parent) "rights")))) tag "rights grew")
+      (need (equal (at (k/os-cap-check st id rights) 0) (may-use-p st id rights)) tag "slot validity")
+      (need (not (at (k/os-cap-check st id 256) 0)) tag "out-of-mask permission")
+      (need (equal (get batch id) (may-use-p st id 0)) tag "batched slot validity")
+      (check-caps st caps (cdr ids) batch tag))))
+
+;; Count the owned and reclaimed states against the independently expected ID range.
+(def- check-frames ((doms (map str any)) (frames (map str any)) (i i64) (total i64) (live i64) (retired i64) (tag str)) -> bool
+  (if (fx= i total)
+    (need (fx= (fx+ live retired) total) tag "physical frame inventory count")
+    (let* ((id (cat "f" (str i))) (f (get-or frames id nil)))
+      (need (and (mapp f) (equal (get f "id") id)) tag "missing or duplicate physical ID")
+      (if (equal (get f "state") "reclaimed")
+        (progn
+          (need (and (equal (get f "owner") "kernel") (equal (get f "data") "")) tag "reclaimed frame not cleared")
+          (check-frames doms frames (fx+ i 1) total live (fx+ retired 1) tag))
+        (let* ((owner (get f "owner")) (d (get-or doms owner nil)))
+          (need (and (mapp d) (equal (get d "status") "running")) tag "live frame owner not running")
+          (check-frames doms frames (fx+ i 1) total (fx+ live 1) retired tag))))))
+
+;; Check each newly produced snapshot against the wire schema as well as the model invariants.
+(def- checked ((st (map str any)) (total i64) (tag str)) -> (map str any)
+  (need (wire/os-valid-snapshot-p st) tag "kernel produced an invalid wire snapshot")
+  (need (and (fx= total (get st "next_frame")) (fx= total (map-len (get st "frames")))) tag "physical inventory size")
+  (check-frames (get st "domains") (get st "frames") 0 total 0 0 tag)
+  (let ((caps (get st "caps")) (batch (k/os-cap-validities st)))
+    (check-caps st caps (map-keys caps) batch tag))
+  st)
+
+;; Apply a shell command with an independently specified frame count delta.
+(def- step ((st (map str any)) (cmd str) (delta i64) (prefix str) (tag str)) -> (map str any)
+  (let ((r (shell/os-exec-cmd st cmd)))
+    (need (starts-p (at r 1) prefix) tag "unexpected shell result")
+    (checked (at r 0) (fx+ (get st "next_frame") delta) tag)))
+
+;; Assert that a successful transfer has one new owner and immediately unmaps the sender.
+(def- checked-move ((st (map str any)) (src str) (dst str) (id str) (tag str)) -> (map str any)
+  (let* ((next (step st (cat "ipc-send " src " " dst " " id) 0 "IPC MOVE" tag))
+         (frames (get next "frames")) (after (get frames id))
+         (before (get (get st "frames") id)))
+    (need (and (equal (get after "owner") dst) (equal (get after "data") (get before "data"))
+               (fx= (get after "moves") (fx+ (get before "moves") 1))
+               (fx= (get next "next_ipc") (fx+ (get st "next_ipc") 1))) tag "nonlinear move")
+    (need (starts-p (at (k/os-frame-read next src id) 1) "TRAP ERR_MOVED") tag "sender still mapped")
+    (need (starts-p (at (k/os-frame-read next dst id) 1) "READ OK") tag "receiver is not mapped")
+    next))
+
+;; Exercise the fixed first-hop sender while the other two domains legally pass the same frame back and forth.
+(def- repeated-moves ((st (map str any)) (n i64)) -> (map str any)
+  (if (fx= n 0) st
+    (let* ((src (if (fx= (fxmod n 2) 0) "ramfs" "nic"))
+           (dst (if (equal src "ramfs") "nic" "ramfs"))
+           (after (checked-move st src dst "f2" (cat "hop " (str n)))))
+      (need (starts-p (at (k/os-frame-read after "shell" "f2") 1) "TRAP ERR_MOVED") "multi-hop" "earliest tombstone lost")
+      (repeated-moves after (fx- n 1)))))
+
+;; Cover the critical transition outcomes even if random command ordering has already revoked their prerequisites.
+(def- fixed-transitions () -> bool
+  (let* ((st (checked (k/os-boot) 8 "boot"))
+         (s0 (step st "ipc-send sandbox shell f4" 0 "IPC DENIED" "SEND"))
+         (s1 (step s0 "ipc-send shell sandbox f2" 0 "IPC DENIED" "RECV"))
+         (s2 (step s1 "ipc-send shell shell f2" 0 "ERR_SELF_SEND" "self-send"))
+         (first (checked-move s2 "shell" "ramfs" "f2" "first move"))
+         (many (repeated-moves first 24))
+         (g1 (step many "grant c3 ramfs 56" 0 "GRANT OK" "parent"))
+         (g2 (step g1 "grant c8 shell 255" 0 "GRANT OK" "child"))
+         (g3 (step g2 "grant c9 sandbox 16" 0 "GRANT OK" "grandchild"))
+         (g4 (step g3 "grant c3 sandbox 16" 0 "GRANT OK" "sibling"))
+         (revoked (step g4 "revoke-slot c8" 0 "REVOKE-SLOT" "slot revoke"))
+         (crashed (step revoked "crash nic" 1 "CRASH+RECOVERY OK" "crash caps"))
+         (reclaimed (step crashed "crash ramfs" 1 "CRASH+RECOVERY OK" "crash frames"))
+         (epoch (step revoked "revoke-obj o2" 0 "REVOKE-OBJ" "epoch revoke"))
+         (untrusted (step st "grant c1 sandbox 33" 0 "GRANT OK" "live delegation"))
+         (delegated (step untrusted "grant c8 ramfs 1" 0 "GRANT OK" "cross-domain child"))
+         (child-stale (step delegated "crash sandbox" 1 "CRASH+RECOVERY OK" "crash delegate"))
+         (dup-s1 (step st "grant c7 shell 8" 0 "GRANT OK" "dup send cap"))
+         (dup-s2 (step dup-s1 "grant c7 sandbox 16" 0 "GRANT OK" "dup recv cap"))
+         (dup-ok (checked-move dup-s2 "shell" "sandbox" "f2" "dup send cap move")))
+    (need (equal (get (get (get dup-ok "frames") "f2") "owner") "sandbox") "dup send" "duplicate SEND cap broke IPC")
+    (need (and (may-use-p g4 "c10" 16) (may-use-p revoked "c11" 16)
+               (not (may-use-p revoked "c10" 16))) "slot revoke" "descendant or sibling invalidation")
+    (need (and (not (may-use-p crashed "c11" 16)) (not (may-use-p crashed "c7" 8))
+               (may-use-p crashed "c1" 1)) "crash slots" "incorrect crash revocation scope")
+    (need (and (equal (get (get crashed "frames") "f0") (get (get revoked "frames") "f0"))
+               (starts-p (at (k/os-frame-read crashed "nic" "f8") 1) "READ OK")) "crash" "fresh or unrelated frame lost")
+    (need (and (may-use-p revoked "c7" 8) (not (may-use-p epoch "c7" 8))) "epoch" "stale object epoch accepted")
+    (need (and (may-use-p delegated "c9" 1) (not (may-use-p child-stale "c9" 1)) (may-use-p child-stale "c1" 1))
+      "crash delegate" "slot ancestry changed the wrong authority")
+    (need (starts-p (at (k/os-frame-read reclaimed "ramfs" "f2") 1) "TRAP ERR_MOVED") "reclaim" "dead mapping is live")
+    (need (starts-p (at (k/os-frame-read reclaimed "kernel" "f2") 1) "TRAP ERR_PERM") "reclaim" "kernel custody mapped")
+    (need (equal (get s2 "frames") (get st "frames")) "denied moves" "a denied move changed ownership")))
+
+;; Check new slot provenance and the exact bitwise intersection against the pre-transition parent.
+(def- checked-grant ((st (map str any)) (parent str) (owner str) (mask i64) (tag str)) -> (map str any)
+  (let* ((allowed (may-use-p st parent 32))
+         (i (get st "next_cap"))
+         (after (step st (cat "grant " parent " " owner " " (str mask)) 0
+                  (if allowed "GRANT OK" "GRANT DENIED") tag)))
+    (if allowed
+      (let ((old (get (get st "caps") parent)) (child (get (get after "caps") (cat "c" (str i)))))
+        (need (and (fx= (get after "next_cap") (fx+ i 1)) (equal (get child "parent") parent)
+                   (equal (get child "owner") owner) (fx= (get child "rights") (fxand (get old "rights") mask)))
+          tag "grant changed lineage or rights"))
+      (need (equal (get after "caps") (get st "caps")) tag "denied grant changed the slot table"))
+    after))
+
+;; Choose documented shell commands at seeded offsets from the live tables.
+(def- random-step ((st (map str any)) (seed i64)) -> (map str any)
+  (let* ((op (fxmod seed 16)) (tag (cat "seed=" (str seed) " op=" (str op)))
+         (pick (next-seed seed)) (dom (at #("shell" "nic" "ramfs" "uart" "sandbox") (fxmod pick 5)))
+         (cid (cat "c" (str (fx+ (fxmod pick (fx- (get st "next_cap") 1)) 1))))
+         (fid (cat "f" (str (fxmod pick (get st "next_frame")))))
+         (oid (cat "o" (str (fx+ (fxmod pick 4) 1)))))
+    (cond
+      ((fx= op 0) (step st "ps" 0 "DOMAINS" tag))
+      ((fx= op 1) (step st (cat "alloc " dom " seeded payload") 1 "ALLOC" tag))
+      ((fx= op 2) (step st (cat "crash " dom) 1 "CRASH+RECOVERY OK" tag))
+      ((fx= op 3) (step st (cat "revoke-slot " cid) 0 "REVOKE-SLOT" tag))
+      ((fx= op 4) (step st (cat "revoke-obj " oid) 0 "REVOKE-OBJ" tag))
+      ((fx= op 5) (step st (cat "tick " (str pick)) 0 "tick=" tag))
+      ((fx= op 6) (step st (cat "read-frame " dom " " fid) 0 "" tag))
+      ((fx= op 7) (step st "ipc" 0 "IPC RING LOG" tag))
+      ((fx= op 8) (step st "audit" 0 "KERNEL AUDIT LOG" tag))
+      ((fx= op 9) (step st "ipc-send shell shell f2" 0 "ERR_SELF_SEND" tag))
+      ((fx= op 10) (step st "status" 0 "AlienOS tick=" tag))
+      ((fx= op 11) (step st "cat /etc/motd sandbox" 0 "" tag))
+      ((fx= op 12) (step st "write /tmp/check shell sample" 0 "" tag))
+      ((fx= op 13) (step st (cat "check-cap " cid " 16") 0 "CAP CHECK" tag))
+      ((fx= op 14) (checked-grant st cid dom (fxmod pick 256) tag))
+      (t
+       (if (and (may-use-p st "c7" 8) (may-use-p st "c4" 16)
+                (equal (get (get (get st "frames") "f2") "owner") "shell"))
+         (checked-move st "shell" "ramfs" "f2" tag)
+         (step st "frames" 0 "PHYSICAL" tag))))))
+
+;; Reboot each 64-step campaign so early revocations cannot starve all later successful operations.
+(def- campaign ((st (map str any)) (seed i64) (remaining i64)) -> i64
+  (if (fx= remaining 0) seed
+    (let ((next (random-step st seed)))
+      (campaign next (next-seed seed) (fx- remaining 1)))))
+
+;; Carry the deterministic PRNG across campaigns instead of repeating the same sequence after boot.
+(def- campaigns ((n i64) (seed i64)) -> i64
+  (if (fx= n 0) seed
+    (campaigns (fx- n 1) (campaign (checked (k/os-boot) 8 "campaign boot") seed 64))))
+
+;; Run the pure properties and print seed and transition totals for reproducibility.
+(def xa-cli-main () -> i64 !io
+  (fixed-transitions)
+  (let ((last (campaigns 40 234217)))
+    (print (cat "[PASS] AlienOS properties: 2560 seeded commands, 39 fixed transitions (24 ring-wrap hops); seed=234217 final=" (str last))))
+  0)
