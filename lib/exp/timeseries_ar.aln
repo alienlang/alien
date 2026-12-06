@@ -26,6 +26,15 @@
     (if (fx= i (f64-vec-len x)) out
       (center x anchor mu (fx+ i 1) (f64-vec-set out i (f64- (f64- (f64-vec-ref x i) anchor) mu)))))
 
+  ;; Centers x and returns (factor . (vector . sum of squares)). When the sum of squares is below 2^-800 (products
+  ;; underflowed or lost precision) or not finite (they overflowed), the vector is first scaled by the exact power of two
+  ;; core/pow2-scale picks (ratios such as the ACF are unchanged by it); typical data keeps factor 1.0 at no extra cost.
+  (def- scaled-center ((x f64-vec) (anchor f64) (mu f64)) -> (pair f64 (pair f64-vec f64))
+    (let* ((n (f64-vec-len x)) (c (center x anchor mu 0 (f64-vec-make n 0.0))) (d (dot-lag c 0 0 n 0.0)))
+      (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241))) (cons 1.0 (cons c d))
+        (let* ((sc (core/pow2-scale (core/max-mag c))) (cs (f64-vec-scale c sc)))
+          (cons sc (cons cs (dot-lag cs 0 0 n 0.0)))))))
+
   ;; Uses the same summation order on every target, with no truncated-lag allocation.
   (def- dot-lag ((x f64-vec) (lag i64) (i i64) (end i64) (acc f64)) -> f64
     (if (fx= i end) acc
@@ -45,12 +54,11 @@
                  (core/fits? n (fx+ lag 1) (core/tslimits-max-work lim)) (core/series? x lim)))
         (res/Err "acf: invalid series, lag, or work limit")
         (let* ((anchor (f64-vec-ref x 0)) (mu (mean-offset x anchor 1 0.0))
-               (c (center x anchor mu 0 (f64-vec-make n 0.0)))
-               (d (dot-lag c 0 0 n 0.0)))
+               (c (scaled-center x anchor mu)) (sc (car c)) (d (cdr (cdr c))))
           (if (not (and (f64> d 0.0) (num/finite? d) (num/finite? (f64+ mu anchor))))
             (res/Err "acf: constant series or numerical overflow")
             (res/Ok (make-correlations (f64+ mu anchor)
-              (acf-loop c 1 d (f64-vec-make (fx+ lag 1) 1.0)) (f64/ d (f64 n)))))))))
+              (acf-loop (car (cdr c)) 1 d (f64-vec-make (fx+ lag 1) 1.0)) (core/unscale2 (f64/ d (f64 n)) sc))))))))
 
   ;; Reports lag zero through max-lag, rejecting constant inputs rather than dividing by zero.
   (def ts-acf ((x f64-vec) (lag i64) (lim core/TsLimits)) -> (res/Result f64-vec str)
@@ -106,7 +114,7 @@
                (fx<= n (core/tslimits-max-work lim)) (core/series? x lim)))
       (res/Err "ar-fit: invalid sample or work limit")
       (let* ((a (f64-vec-ref x 0)) (offset (mean-offset x a 1 0.0)) (mu (f64+ a offset))
-             (c (center x a offset 0 (f64-vec-make n 0.0))) (v (f64/ (dot-lag c 0 0 n 0.0) (f64 n))))
+             (c (scaled-center x a offset)) (v (core/unscale2 (f64/ (cdr (cdr c)) (f64 n)) (car c))))
         (if (and (num/finite? mu) (num/finite? v)) (res/Ok (make-arfit mu (f64-vec-make 0 0.0) v))
           (res/Err "ar-fit: numerical overflow")))))
 
@@ -117,8 +125,9 @@
         ((res/Err e) (res/Err e))
         ((res/Ok c) (match (ts-yule-walker (correlations-acf c) p lim)
                        ((res/Err e) (res/Err e))
-                       ((res/Ok y) (res/Ok (make-arfit (correlations-mean c) (yulewalker-phi y)
-                                             (f64* (correlations-variance c) (yulewalker-error y))))))))))
+                       ((res/Ok y) (let ((v (f64* (correlations-variance c) (yulewalker-error y))))
+                                     (if (num/finite? v) (res/Ok (make-arfit (correlations-mean c) (yulewalker-phi y) v))
+                                       (res/Err "ar-fit: innovation variance overflow")))))))))
 
   ;; Accumulates a conditional ARMA prediction. Missing presample innovations are zero.
   (def- autoreg ((x f64-vec) (phi f64-vec) (k i64) (i i64) (mu f64) (acc f64)) -> f64
