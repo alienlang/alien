@@ -6,10 +6,24 @@ int am_uikit_host_ios_shim_object(void) { return 0; }
 
 #elif defined(__APPLE__)
 #include "AMUIKitHost.h"
+#include "../core/am_native_service_val.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include <math.h>
+
+CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
+                                           int32_t rotQ4, int32_t scaleQ8) {
+  CGFloat tx = (CGFloat)txQ4 / 16.0;
+  CGFloat ty = (CGFloat)tyQ4 / 16.0;
+  CGFloat rotRad = ((CGFloat)rotQ4 / 16.0) * (CGFloat)(M_PI / 180.0);
+  CGFloat sc = (CGFloat)scaleQ8 / 256.0;
+  CGAffineTransform t = CGAffineTransformIdentity;
+  t = CGAffineTransformTranslate(t, tx, ty);
+  t = CGAffineTransformRotate(t, rotRad);
+  t = CGAffineTransformScale(t, sc, sc);
+  return t;
+}
 
 static CGFloat pt(int32_t q4) { return (CGFloat)q4 / 16.0; }
 static int32_t q4(CGFloat x) {
@@ -39,10 +53,36 @@ static UIFontWeight weight(int32_t w) {
   return UIFontWeightRegular;
 }
 
+@interface AMUIKitNativeFactory : NSObject
+@property(nonatomic, copy) AMNativeViewCreateBlock createBlock;
+@property(nonatomic, copy) AMNativeViewUpdateBlock updateBlock;
+@property(nonatomic, copy) AMNativeViewDestroyBlock destroyBlock;
+@end
+@implementation AMUIKitNativeFactory
+@end
+
+@interface AMUIKitSheetController : UIViewController <UIAdaptivePresentationControllerDelegate>
+@property(nonatomic, weak) AMUIKitViewController *hostVC;
+@property(nonatomic) uint32_t screenId;
+@property(nonatomic) uint32_t viewEpoch;
+@property(nonatomic) uint32_t resultingDepth;
+@property(nonatomic, strong) UIScrollView *bodyScroll;
+@end
+@implementation AMUIKitSheetController
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc {
+  (void)pc;
+  AMUIKitViewController *vc = self.hostVC;
+  if (vc && vc.alienHost) {
+    (void)am_ios_host_send_dismiss_modal(vc.alienHost, self.viewEpoch,
+                                         self.resultingDepth, 0);
+  }
+}
+@end
+
 @interface AMUIKitNode : NSObject {
 @public
-  uint32_t _handlers[AM_EV_KIND_MAX + 1];
-  uint32_t _epochs[AM_EV_KIND_MAX + 1];
+  uint32_t _handlers[AM_EV_KIND_MAX_UI + 1];
+  uint32_t _epochs[AM_EV_KIND_MAX_UI + 1];
 }
 @property(nonatomic) uint32_t nodeId;
 @property(nonatomic) AmViewKind kind;
@@ -53,6 +93,7 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) int32_t zIndex;
 @property(nonatomic, weak) UIScrollView *presentationContent;
 @property(nonatomic) CGRect layoutFrame;
+@property(nonatomic) BOOL hasAppliedInitialFrame;
 @property(nonatomic) BOOL enabled;
 @property(nonatomic) int32_t fontSize;
 @property(nonatomic) int32_t fontWeight;
@@ -62,6 +103,24 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t pendingTextRev;
 @property(nonatomic, strong) NSString *pendingText;
 @property(nonatomic, strong) UITapGestureRecognizer *tapGesture;
+@property(nonatomic, strong) UITapGestureRecognizer *doubleTapGesture;
+@property(nonatomic, strong) UIPinchGestureRecognizer *pinchGesture;
+@property(nonatomic, strong) UIPanGestureRecognizer *panGesture;
+@property(nonatomic) CGFloat pinchStartScale;
+@property(nonatomic) CGAffineTransform pinchStartTransform;
+@property(nonatomic) int32_t scaleQ8;
+@property(nonatomic) int32_t translateXQ4;
+@property(nonatomic) int32_t translateYQ4;
+@property(nonatomic) int32_t rotateQ4;
+@property(nonatomic) int32_t animDurationMs;
+@property(nonatomic) int32_t animCurve;
+@property(nonatomic) int32_t sheetDetent;
+@property(nonatomic) uint64_t mountGen;
+@property(nonatomic) uint64_t bindGen;
+@property(nonatomic, copy) NSString *nativeKind;
+@property(nonatomic, copy) NSString *nativeConfig;
+@property(nonatomic, strong) UIView *nativeHostedView;
+@property(nonatomic) BOOL nativeMounted;
 @property(nonatomic) uint64_t bindIncarnation;
 @property(nonatomic) uint32_t listId;
 @property(nonatomic) uint32_t scrollGen;
@@ -87,18 +146,30 @@ static UIFontWeight weight(int32_t w) {
 
 @interface AMUIKitViewController () <UITextFieldDelegate, UIScrollViewDelegate>
 @property(nonatomic) AmIosHost *alienHost;
+@property(nonatomic) uint32_t uiProfile;
 @property(nonatomic, strong)
     NSMutableDictionary<NSNumber *, AMUIKitNode *> *nodes;
 @property(nonatomic, strong) UIView *rootNodeView;
 @property(nonatomic, strong) NSMutableArray<UIView *> *modalViews;
 @property(nonatomic, strong) NSMutableArray<NSNumber *> *modalScreenIds;
+@property(nonatomic, strong)
+    NSMutableArray<AMUIKitSheetController *> *presentedSheets;
+@property(nonatomic, strong)
+    NSMutableDictionary<NSString *, AMUIKitNativeFactory *> *nativeViewFactories;
+@property(nonatomic, strong)
+    NSMutableDictionary<NSString *, AMNativeEffectHandlerBlock> *nativeEffectHandlers;
+@property(nonatomic) uint64_t nextMountGen;
 @property(nonatomic) BOOL suppressCallbacks;
+@property(nonatomic) BOOL suppressAnimations;
 @property(nonatomic) uint32_t scrollSampleSeq;
 @property(nonatomic) uint32_t scrollSampleEpoch;
 @property(nonatomic) int32_t displayScaleQ4;
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
+- (void)gestureDoubleTap:(UITapGestureRecognizer *)g;
+- (void)gesturePinch:(UIPinchGestureRecognizer *)g;
+- (void)gesturePan:(UIPanGestureRecognizer *)g;
 @end
 
 static AMUIKitViewController *VC(void *p) {
@@ -154,18 +225,133 @@ static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   n.pendingTextRev = 0;
 }
 
+static void destroyNativeHostedView(AMUIKitViewController *vc, AMUIKitNode *n) {
+  n.mountGen = ++vc.nextMountGen;
+  n.bindGen += 1;
+  if (n.nativeHostedView) {
+    AMUIKitNativeFactory *f = n.nativeKind ? vc.nativeViewFactories[n.nativeKind] : nil;
+    UIView *hv = n.nativeHostedView;
+    n.nativeHostedView = nil;
+    n.nativeMounted = NO;
+    if (f && f.destroyBlock) {
+      @try { f.destroyBlock(hv); } @catch (NSException *ex) { (void)ex; }
+    }
+    [hv removeFromSuperview];
+  }
+}
+
+static void mountNativeHostedViewIfReady(AMUIKitViewController *vc, AMUIKitNode *n) {
+  if (n.kind != AM_VIEW_NATIVE || n.nativeMounted || !n.nativeKind.length)
+    return;
+  n.nativeMounted = YES;
+  AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];
+  if (!f || !f.createBlock)
+    return; /* Unregistered kind mounts inert empty UIView placeholder. */
+  uint64_t capturedMountGen = n.mountGen;
+  uint32_t nodeId = n.nodeId;
+  __weak AMUIKitViewController *weakVC = vc;
+  AMNativeEventEmitBlock emit = ^(int32_t code, uint32_t arg1, int32_t arg2, NSString *payload) {
+    dispatch_block_t fire = ^{
+      AMUIKitViewController *strongVC = weakVC;
+      if (!strongVC || !strongVC.alienHost) return;
+      AMUIKitNode *cur = N(strongVC, nodeId);
+      if (!cur || cur.mountGen != capturedMountGen) return;
+      uint32_t hd = cur->_handlers[AM_EV_NATIVE_EVENT];
+      uint32_t ep = am_ios_host_view_epoch(strongVC.alienHost);
+      if (hd == 0) return;
+      NSData *d = [(payload ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+      if (!d || d.length > AM_NATIVE_EVENT_STR_MAX) return;
+      (void)am_ios_host_send_native_event(strongVC.alienHost, nodeId, hd, ep,
+                                          code, arg1, arg2,
+                                          (const uint8_t *)d.bytes,
+                                          (uint16_t)d.length, 0);
+      [strongVC dispatchCommittedEffects];
+    };
+    if ([NSThread isMainThread]) fire();
+    else dispatch_async(dispatch_get_main_queue(), fire);
+  };
+  UIView *hv = nil;
+  @try {
+    hv = f.createBlock(n.nativeKind, n.nativeConfig ?: @"", vc, emit);
+  } @catch (NSException *ex) {
+    (void)ex;
+    hv = nil;
+  }
+  if (hv) {
+    hv.frame = n.view.bounds;
+    hv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [n.view addSubview:hv];
+    n.nativeHostedView = hv;
+  }
+}
+
+static void applyVisualProps(AMUIKitViewController *vc, AMUIKitNode *n,
+                             void (^changes)(void), BOOL isColorOrAlpha) {
+  int32_t durMs = n.animDurationMs;
+  BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+  if (vc.suppressAnimations || !n.hasAppliedInitialFrame || durMs <= 0) {
+    changes();
+    return;
+  }
+  if (reduceMotion) {
+    if (!isColorOrAlpha) {
+      changes();
+      return;
+    }
+    if (durMs > 150) durMs = 150;
+  }
+  NSTimeInterval dur = (NSTimeInterval)durMs / 1000.0;
+  int32_t curve = n.animCurve;
+  if (isColorOrAlpha && (curve == AM_ANIM_CURVE_SPRING_SNAPPY ||
+                         curve == AM_ANIM_CURVE_SPRING_BOUNCY)) {
+    curve = AM_ANIM_CURVE_EASE_IN_OUT;
+  }
+  if (curve == AM_ANIM_CURVE_SPRING_SNAPPY || curve == AM_ANIM_CURVE_SPRING_BOUNCY) {
+    CGFloat zeta = (curve == AM_ANIM_CURVE_SPRING_BOUNCY) ? 0.62 : 0.86;
+    CGFloat omega = (CGFloat)(2.0 * M_PI / MAX(0.016, dur));
+    UISpringTimingParameters *tp = [[UISpringTimingParameters alloc]
+        initWithMass:1.0
+           stiffness:omega * omega
+             damping:2.0 * zeta * omega
+     initialVelocity:CGVectorMake(0, 0)];
+    UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:dur timingParameters:tp];
+    [anim addAnimations:changes];
+    [anim startAnimation];
+  } else {
+    UIViewAnimationCurve c = (curve == AM_ANIM_CURVE_LINEAR)
+                                 ? UIViewAnimationCurveLinear
+                                 : UIViewAnimationCurveEaseInOut;
+    UIViewPropertyAnimator *anim = [[UIViewPropertyAnimator alloc] initWithDuration:dur curve:c animations:changes];
+    [anim startAnimation];
+  }
+}
+
+static void applyTransform(AMUIKitViewController *vc, AMUIKitNode *n) {
+  CGAffineTransform target = am_uikit_build_transform(
+      n.translateXQ4, n.translateYQ4, n.rotateQ4, n.scaleQ8);
+  applyVisualProps(vc, n, ^{ n.view.transform = target; }, NO);
+}
+
 static int ui_reset(void *c) {
   AMUIKitViewController *v = VC(c);
   BOOL wasSuppressed = v.suppressCallbacks;
   v.suppressCallbacks = YES;
-  for (AMUIKitNode *n in v.nodes.allValues)
+  v.suppressAnimations = YES;
+  for (AMUIKitNode *n in v.nodes.allValues) {
+    if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
     [n.view removeFromSuperview];
+  }
+  for (AMUIKitSheetController *sc in v.presentedSheets) {
+    if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
+  }
+  [v.presentedSheets removeAllObjects];
   for (UIView *overlay in v.modalViews)
     [overlay removeFromSuperview];
   [v.nodes removeAllObjects];
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
   v.rootNodeView = nil;
+  v.suppressAnimations = NO;
   v.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
@@ -228,6 +414,8 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.enabled = YES;
   n.fontSize = 224;
   n.fontWeight = 400;
+  n.scaleQ8 = am_prop_i32_default(AM_PROP_SCALE_Q8);
+  n.mountGen = ++vc.nextMountGen;
   n.committedText = @"";
   NSNumber *key = @(id);
   vc.nodes[key] = n;
@@ -240,20 +428,29 @@ static int ui_destroy(void *c, uint32_t id) {
   AMUIKitNode *n = N(v, id);
   if (!n)
     return AM_ERR_INVALID;
+  if (n.kind == AM_VIEW_NATIVE) destroyNativeHostedView(v, n);
   [n.view removeFromSuperview];
   [v.nodes removeObjectForKey:@(id)];
   return AM_OK;
 }
-/* Presented roots are laid out in the main safe-area coordinates by the
- * engine. Their clipped content container supplies a new local origin. */
+/* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
 static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGRect frame = n.layoutFrame;
   UIScrollView *body = n.presentationContent;
   BOOL presented = body && n.view.superview == body;
   if (presented)
     frame.origin.y -= pt(q4(vc.view.safeAreaInsets.top));
-  if (!CGRectEqualToRect(n.view.frame, frame))
-    n.view.frame = frame;
+  CGRect targetBounds = CGRectMake(0, 0, frame.size.width, frame.size.height);
+  CGPoint targetCenter = CGPointMake(frame.origin.x + frame.size.width * 0.5,
+                                     frame.origin.y + frame.size.height * 0.5);
+  if (!CGRectEqualToRect(n.view.bounds, targetBounds))
+    n.view.bounds = targetBounds;
+  if (!CGPointEqualToPoint(n.view.center, targetCenter))
+    n.view.center = targetCenter;
+  if (n.kind == AM_VIEW_NATIVE && n.nativeHostedView) {
+    n.nativeHostedView.frame = n.view.bounds;
+  }
+  n.hasAppliedInitialFrame = YES;
   if (presented) {
     CGSize extent = CGSizeMake(MAX(0, CGRectGetMaxX(frame)),
                                MAX(0, CGRectGetMaxY(frame)));
@@ -365,14 +562,17 @@ static int ui_frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w,
   return AM_OK;
 }
 static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
-  AMUIKitNode *n = N(VC(c), id);
+  AMUIKitViewController *vc = VC(c);
+  AMUIKitNode *n = N(vc, id);
   if (!n)
     return AM_ERR_INVALID;
   UIView *v = n.view;
   switch (p) {
-  case AM_PROP_BG_RGBA:
-    v.backgroundColor = color(x);
+  case AM_PROP_BG_RGBA: {
+    UIColor *bg = color(x);
+    applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES);
     break;
+  }
   case AM_PROP_FG_RGBA:
     if (n.kind == AM_VIEW_TEXT)
       ((UILabel *)v).textColor = color(x);
@@ -398,9 +598,11 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_BORDER_RGBA:
     v.layer.borderColor = color(x).CGColor;
     break;
-  case AM_PROP_OPACITY_Q8:
-    v.alpha = (CGFloat)x / 255.0;
+  case AM_PROP_OPACITY_Q8: {
+    CGFloat alpha = (CGFloat)x / 255.0;
+    applyVisualProps(vc, n, ^{ v.alpha = alpha; }, YES);
     break;
+  }
   case AM_PROP_Z_INDEX:
     if (n.zIndex != x) {
       AMUIKitNode *parent = n.parent;
@@ -457,13 +659,37 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   }
   case AM_PROP_SCROLL_CONTENT_H:
     if (n.kind == AM_VIEW_SCROLL_VIEW) {
-      AMUIKitViewController *vc = VC(c);
       BOOL wasSuppressed = vc.suppressCallbacks;
       vc.suppressCallbacks = YES;
       n.contentHeight = x;
       ((UIScrollView *)v).contentSize = CGSizeMake(v.bounds.size.width, pt(x));
       vc.suppressCallbacks = wasSuppressed;
     }
+    break;
+  case AM_PROP_SCALE_Q8:
+    n.scaleQ8 = x;
+    applyTransform(vc, n);
+    break;
+  case AM_PROP_TRANSLATE_X_Q4:
+    n.translateXQ4 = x;
+    applyTransform(vc, n);
+    break;
+  case AM_PROP_TRANSLATE_Y_Q4:
+    n.translateYQ4 = x;
+    applyTransform(vc, n);
+    break;
+  case AM_PROP_ROTATE_Q4:
+    n.rotateQ4 = x;
+    applyTransform(vc, n);
+    break;
+  case AM_PROP_ANIM_DURATION_MS:
+    n.animDurationMs = x;
+    break;
+  case AM_PROP_ANIM_CURVE:
+    n.animCurve = x;
+    break;
+  case AM_PROP_SHEET_DETENT:
+    n.sheetDetent = x;
     break;
   default:
     break;
@@ -504,10 +730,27 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     n.view.accessibilityHint = x;
   else if (p == AM_PROP_TEST_ID)
     n.view.accessibilityIdentifier = x;
+  else if (p == AM_PROP_NATIVE_KIND && n.kind == AM_VIEW_NATIVE) {
+    n.nativeKind = x;
+    mountNativeHostedViewIfReady(vc, n);
+  } else if (p == AM_PROP_NATIVE_CONFIG && n.kind == AM_VIEW_NATIVE) {
+    n.nativeConfig = x;
+    if (n.nativeMounted && n.nativeHostedView && n.nativeKind) {
+      AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];
+      if (f && f.updateBlock) {
+        @try {
+          f.updateBlock(n.nativeHostedView, x);
+        } @catch (NSException *ex) {
+          (void)ex;
+          destroyNativeHostedView(vc, n);
+        }
+      }
+    }
+  }
   return AM_OK;
 }
 static int ui_unset(void *c, uint32_t id, uint16_t p) {
-  if (am_prop_is_i32(p))
+  if (am_profile_prop_i32_admitted(AM_PROFILE_UI_V1, p))
     return ui_i32(c, id, p, am_prop_i32_default(p));
   static const uint8_t e[1] = {0};
   return ui_str(c, id, p, e, 0);
@@ -516,8 +759,10 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                    uint64_t incarnation, uint32_t gen, uint32_t jump) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || ev == 0 || ev > AM_EV_KIND_MAX)
+  if (!n || !am_profile_event_admitted(AM_PROFILE_UI_V1, ev))
     return AM_ERR_INVALID;
+  if (ev == AM_EV_NATIVE_EVENT && n->_handlers[ev] != hd)
+    n.bindGen += 1;
   n->_handlers[ev] = hd;
   n->_epochs[ev] = ep;
   if (ev == AM_EV_SCROLL) {
@@ -544,9 +789,50 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         n.tapGesture = [[UITapGestureRecognizer alloc]
             initWithTarget:vc
                     action:@selector(gestureTap:)];
+        if (n.doubleTapGesture)
+          [n.tapGesture requireGestureRecognizerToFail:n.doubleTapGesture];
         n.view.userInteractionEnabled = n.enabled;
         [n.view addGestureRecognizer:n.tapGesture];
       }
+    }
+  } else if (ev == AM_EV_DOUBLE_TAP) {
+    if (n.doubleTapGesture) {
+      [n.view removeGestureRecognizer:n.doubleTapGesture];
+      n.doubleTapGesture = nil;
+    }
+    if (hd) {
+      n.doubleTapGesture = [[UITapGestureRecognizer alloc]
+          initWithTarget:vc
+                  action:@selector(gestureDoubleTap:)];
+      n.doubleTapGesture.numberOfTapsRequired = 2;
+      if (n.tapGesture)
+        [n.tapGesture requireGestureRecognizerToFail:n.doubleTapGesture];
+      n.view.userInteractionEnabled = n.enabled;
+      [n.view addGestureRecognizer:n.doubleTapGesture];
+    }
+  } else if (ev == AM_EV_PINCH) {
+    if (n.pinchGesture) {
+      [n.view removeGestureRecognizer:n.pinchGesture];
+      n.pinchGesture = nil;
+    }
+    if (hd) {
+      n.pinchGesture = [[UIPinchGestureRecognizer alloc]
+          initWithTarget:vc
+                  action:@selector(gesturePinch:)];
+      n.view.userInteractionEnabled = n.enabled;
+      [n.view addGestureRecognizer:n.pinchGesture];
+    }
+  } else if (ev == AM_EV_PAN) {
+    if (n.panGesture) {
+      [n.view removeGestureRecognizer:n.panGesture];
+      n.panGesture = nil;
+    }
+    if (hd) {
+      n.panGesture = [[UIPanGestureRecognizer alloc]
+          initWithTarget:vc
+                  action:@selector(gesturePan:)];
+      n.view.userInteractionEnabled = n.enabled;
+      [n.view addGestureRecognizer:n.panGesture];
     }
   }
   if (ev == AM_EV_TEXT_CHANGE && n.kind == AM_VIEW_TEXT_FIELD)
@@ -593,6 +879,10 @@ static void attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode *n,
 static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                       uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
+  for (AMUIKitSheetController *sc in vc.presentedSheets) {
+    if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
+  }
+  [vc.presentedSheets removeAllObjects];
   for (UIView *v in vc.modalViews)
     [v removeFromSuperview];
   [vc.modalViews removeAllObjects];
@@ -630,6 +920,54 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       [bar addSubview:dismiss];
       [overlay addSubview:bar];
     } else if (es[i].pres_kind == AM_PRES_SHEET) {
+      if (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
+        if (@available(iOS 16.0, *)) {
+          AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
+          sc.hostVC = vc;
+          sc.screenId = es[i].screen_id;
+          sc.viewEpoch = ep;
+          sc.resultingDepth = i;
+          sc.modalPresentationStyle = UIModalPresentationPageSheet;
+          sc.modalInPresentation = YES;
+          sc.view.backgroundColor = UIColor.systemBackgroundColor;
+          UIScrollView *body = [[UIScrollView alloc] initWithFrame:sc.view.bounds];
+          body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+          body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+          [sc.view addSubview:body];
+          sc.bodyScroll = body;
+          n.presentationContent = body;
+          [body addSubview:n.view];
+          applyFrame(vc, n);
+          UISheetPresentationController *sp = sc.sheetPresentationController;
+          if (sp) {
+            sp.delegate = sc;
+            CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
+            UISheetPresentationControllerDetent *largeDetent =
+                [UISheetPresentationControllerDetent
+                    customDetentWithIdentifier:@"alien.sheet.large"
+                                      resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                                        return MIN(largeH, ctx.maximumDetentValue);
+                                      }];
+            UISheetPresentationControllerDetent *medDetent =
+                [UISheetPresentationControllerDetent mediumDetent];
+            if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM) {
+              sp.detents = @[medDetent];
+            } else if (n.sheetDetent == AM_SHEET_DETENT_MEDIUM_AND_LARGE) {
+              sp.detents = @[medDetent, largeDetent];
+              sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+            } else {
+              sp.detents = @[largeDetent];
+            }
+            sp.prefersGrabberVisible = YES;
+          }
+          UIViewController *presenter = vc;
+          while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+          [presenter presentViewController:sc animated:YES completion:nil];
+          [vc.presentedSheets addObject:sc];
+          [vc.modalScreenIds addObject:@(es[i].screen_id)];
+          continue;
+        }
+      }
       overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
       AMUIKitDismissControl *backdrop =
           dismissControl(vc, &es[i], i, @"");
@@ -835,19 +1173,28 @@ AMUIKitOps am_uikit_host_ops(void) {
 
 @implementation AMUIKitViewController
 - (instancetype)initWithPolicyMask:(uint32_t)mask {
-  return [self initWithPolicyMask:mask slabConfig:&AM_SLAB_MAX];
+  return [self initWithProfile:AM_PROFILE_LEGACY_V1 policyMask:mask slabConfig:&AM_SLAB_MAX];
 }
 - (instancetype)initWithPolicyMask:(uint32_t)mask
                         slabConfig:(const AmSlabConfig *)cfg {
+  return [self initWithProfile:AM_PROFILE_LEGACY_V1 policyMask:mask slabConfig:cfg];
+}
+- (instancetype)initWithProfile:(uint32_t)profile
+                     policyMask:(uint32_t)mask
+                     slabConfig:(const AmSlabConfig *)cfg {
   if ((self = [super init])) {
+    _uiProfile = profile;
     _nodes = [NSMutableDictionary new];
     _modalViews = [NSMutableArray new];
     _modalScreenIds = [NSMutableArray new];
+    _presentedSheets = [NSMutableArray new];
+    _nativeViewFactories = [NSMutableDictionary new];
+    _nativeEffectHandlers = [NSMutableDictionary new];
     _displayScaleQ4 = AM_SCALE_Q4_MIN;
     AMUIKitOps o = am_uikit_host_ops();
     const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
-    _alienHost = am_ios_host_create_with_config(mask, &o,
-                                                (__bridge void *)self, effective);
+    _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o,
+                                                        (__bridge void *)self, effective);
     [NSNotificationCenter.defaultCenter
         addObserver:self
            selector:@selector(contentSizeCategoryDidChange:)
@@ -855,6 +1202,177 @@ AMUIKitOps am_uikit_host_ops(void) {
              object:nil];
   }
   return self;
+}
+- (void)registerNativeViewKind:(NSString *)kind
+                        create:(AMNativeViewCreateBlock)createBlock
+                        update:(AMNativeViewUpdateBlock)updateBlock
+                       destroy:(AMNativeViewDestroyBlock)destroyBlock {
+  if (!kind.length || !createBlock) return;
+  AMUIKitNativeFactory *f = [[AMUIKitNativeFactory alloc] init];
+  f.createBlock = createBlock;
+  f.updateBlock = updateBlock;
+  f.destroyBlock = destroyBlock;
+  _nativeViewFactories[kind] = f;
+}
+- (void)registerNativeEffectService:(NSString *)serviceId
+                            handler:(AMNativeEffectHandlerBlock)handler {
+  if (!serviceId.length || !handler) return;
+  _nativeEffectHandlers[serviceId] = [handler copy];
+}
+- (void)registerStandardNativeEffects {
+  __weak AMUIKitViewController *weakSelf = self;
+  [self registerNativeEffectService:@"native.clipboard"
+                            handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
+    (void)eid; (void)svc;
+    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    AmNativeServiceArgs args;
+    if (!d || am_validate_native_service_json("native.clipboard", d.bytes, d.length, &args) != AM_OK) {
+      done(AM_ERR_DISPATCH_FAILED, @"invalid clipboard payload");
+      return;
+    }
+    NSString *txt = [[NSString alloc] initWithBytes:args.text length:args.text_len encoding:NSUTF8StringEncoding];
+    UIPasteboard.generalPasteboard.string = txt ?: @"";
+    done(AM_OK, @"");
+  }];
+  [self registerNativeEffectService:@"native.open_url"
+                            handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
+    (void)eid; (void)svc;
+    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    AmNativeServiceArgs args;
+    if (!d || am_validate_native_service_json("native.open_url", d.bytes, d.length, &args) != AM_OK) {
+      done(AM_ERR_DISPATCH_FAILED, @"invalid url payload");
+      return;
+    }
+    NSString *us = [[NSString alloc] initWithBytes:args.url length:args.url_len encoding:NSUTF8StringEncoding];
+    NSURL *u = us ? [NSURL URLWithString:us] : nil;
+    if (!u) { done(AM_ERR_DISPATCH_FAILED, @"bad url"); return; }
+    [UIApplication.sharedApplication openURL:u options:@{} completionHandler:^(BOOL ok) {
+      done(ok ? AM_OK : AM_ERR_UNAVAILABLE, @"");
+    }];
+  }];
+  [self registerNativeEffectService:@"native.share"
+                            handler:^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
+    (void)eid; (void)svc;
+    AMUIKitViewController *strongSelf = weakSelf;
+    NSData *d = [(body ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+    AmNativeServiceArgs args;
+    if (!strongSelf || !d || am_validate_native_service_json("native.share", d.bytes, d.length, &args) != AM_OK) {
+      done(AM_ERR_DISPATCH_FAILED, @"invalid share payload");
+      return;
+    }
+    NSMutableArray *items = [NSMutableArray new];
+    if (args.has_text) {
+      NSString *t = [[NSString alloc] initWithBytes:args.text length:args.text_len encoding:NSUTF8StringEncoding];
+      if (t) [items addObject:t];
+    }
+    if (args.has_url) {
+      NSString *us = [[NSString alloc] initWithBytes:args.url length:args.url_len encoding:NSUTF8StringEncoding];
+      NSURL *u = us ? [NSURL URLWithString:us] : nil;
+      if (u) [items addObject:u];
+    }
+    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    avc.completionWithItemsHandler = ^(UIActivityType at, BOOL completed, NSArray *ri, NSError *err) {
+      (void)at; (void)ri; (void)err;
+      done(completed ? AM_OK : AM_ERR_CANCELLED, @"");
+    };
+    [strongSelf presentViewController:avc animated:YES completion:nil];
+  }];
+}
+- (void)dispatchCommittedEffects {
+  if (!_alienHost) return;
+  const uint8_t *ef = NULL;
+  uint32_t len = 0;
+  if (am_ios_host_read_effects(_alienHost, &ef, &len) != AM_OK || len <= AM_AMEF_HDR_SIZE)
+    return;
+  NSData *copy = [NSData dataWithBytes:ef length:len];
+  if (am_ios_host_ack_effects(_alienHost) != AM_OK) return;
+  const uint8_t *b = (const uint8_t *)copy.bytes;
+  uint32_t codeEpoch = am_rd_u32(b + 8);
+  uint32_t count = am_rd_u32(b + 12);
+  size_t pos = AM_AMEF_HDR_SIZE;
+  __weak AMUIKitViewController *weakSelf = self;
+  for (uint32_t i = 0; i < count && pos + 8 <= copy.length; ++i) {
+    uint32_t eid = am_rd_u32(b + pos);
+    uint8_t kind = b[pos + 4];
+    uint16_t plen = am_rd_u16(b + pos + 6);
+    pos += 8;
+    if (pos + plen > copy.length) break;
+    if (kind == AM_EFF_NATIVE) {
+      const uint8_t *p = b + pos;
+      uint16_t lf = 0;
+      while (lf < plen && p[lf] != 0x0A) lf++;
+      if (lf < plen) {
+        NSString *svc = [[NSString alloc] initWithBytes:p length:lf encoding:NSUTF8StringEncoding];
+        NSString *body = [[NSString alloc] initWithBytes:p + lf + 1 length:plen - lf - 1 encoding:NSUTF8StringEncoding];
+        AMNativeEffectHandlerBlock h = svc ? _nativeEffectHandlers[svc] : nil;
+        __block BOOL completed = NO;
+        AMNativeEffectCompleteBlock done = ^(int32_t status, NSString *detail) {
+          dispatch_block_t reply = ^{
+            if (completed) return;
+            completed = YES;
+            AMUIKitViewController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.alienHost) return;
+            NSData *dd = [(detail ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
+            (void)am_ios_host_send_effect_result(strongSelf.alienHost, eid, status, codeEpoch,
+                                                 dd ? dd.bytes : NULL,
+                                                 dd ? (uint16_t)MIN(dd.length, UINT16_MAX) : 0, 0);
+          };
+          if ([NSThread isMainThread]) reply();
+          else dispatch_async(dispatch_get_main_queue(), reply);
+        };
+        if (h) h(eid, svc, body ?: @"", done);
+        else done(AM_ERR_POLICY_DENIED, @"unregistered service");
+      }
+    }
+    pos += plen;
+  }
+}
+- (void)gestureDoubleTap:(UITapGestureRecognizer *)g {
+  AMUIKitNode *n = nodeForView(self, g.view);
+  if (!n || n.doubleTapGesture != g || !n->_handlers[AM_EV_DOUBLE_TAP]) return;
+  CGPoint loc = [g locationInView:n.view];
+  (void)am_ios_host_send_double_tap(_alienHost, n.nodeId, n->_handlers[AM_EV_DOUBLE_TAP],
+                                    n->_epochs[AM_EV_DOUBLE_TAP], q4(loc.x), q4(loc.y), 0);
+  [self dispatchCommittedEffects];
+}
+- (void)gesturePinch:(UIPinchGestureRecognizer *)g {
+  AMUIKitNode *n = nodeForView(self, g.view);
+  if (!n || n.pinchGesture != g || !n->_handlers[AM_EV_PINCH]) return;
+  uint32_t phase = AM_GEST_PHASE_CHANGE;
+  if (g.state == UIGestureRecognizerStateBegan) {
+    phase = AM_GEST_PHASE_BEGIN;
+    n.pinchStartScale = MAX(0.01, g.scale);
+    n.pinchStartTransform = n.view.transform;
+  } else if (g.state == UIGestureRecognizerStateEnded) {
+    phase = AM_GEST_PHASE_END;
+  } else if (g.state == UIGestureRecognizerStateCancelled ||
+             g.state == UIGestureRecognizerStateFailed) {
+    phase = AM_GEST_PHASE_CANCEL;
+  }
+  CGFloat relScale = (phase == AM_GEST_PHASE_BEGIN) ? 1.0 : (g.scale / MAX(0.01, n.pinchStartScale));
+  int32_t scaleQ8 = (int32_t)llround(MIN(4096.0, MAX(16.0, relScale * 256.0)));
+  CGPoint loc = [g locationInView:n.view];
+  (void)am_ios_host_send_pinch(_alienHost, n.nodeId, n->_handlers[AM_EV_PINCH],
+                               n->_epochs[AM_EV_PINCH], scaleQ8, q4(loc.x), q4(loc.y), phase, 0);
+  [self dispatchCommittedEffects];
+}
+- (void)gesturePan:(UIPanGestureRecognizer *)g {
+  AMUIKitNode *n = nodeForView(self, g.view);
+  if (!n || n.panGesture != g || !n->_handlers[AM_EV_PAN]) return;
+  uint32_t phase = AM_GEST_PHASE_CHANGE;
+  if (g.state == UIGestureRecognizerStateBegan) phase = AM_GEST_PHASE_BEGIN;
+  else if (g.state == UIGestureRecognizerStateEnded) phase = AM_GEST_PHASE_END;
+  else if (g.state == UIGestureRecognizerStateCancelled ||
+           g.state == UIGestureRecognizerStateFailed) phase = AM_GEST_PHASE_CANCEL;
+  UIView *parentView = n.view.superview ?: self.view;
+  CGPoint tr = (phase == AM_GEST_PHASE_BEGIN) ? CGPointZero : [g translationInView:parentView];
+  CGPoint vel = (phase == AM_GEST_PHASE_BEGIN || phase == AM_GEST_PHASE_CANCEL)
+                    ? CGPointZero : [g velocityInView:parentView];
+  int16_t vx = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.x)));
+  int16_t vy = (int16_t)llround(MIN(32767.0, MAX(-32767.0, vel.y)));
+  (void)am_ios_host_send_pan(_alienHost, n.nodeId, n->_handlers[AM_EV_PAN],
+                             n->_epochs[AM_EV_PAN], q4(tr.x), q4(tr.y), vx, vy, phase, 0);
+  [self dispatchCommittedEffects];
 }
 - (void)viewDidLoad {
   [super viewDidLoad];

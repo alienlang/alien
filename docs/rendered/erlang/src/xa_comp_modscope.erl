@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 93 fns, 0 structs | 16 effectful]
+% [Alien pure view (erlang) | 92 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_unquotes/3, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/4, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2]).
+-export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/4, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2]).
 
 %% Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
 xa_mod_own_trait_methods(Body, Acc) ->
@@ -188,7 +188,10 @@ xa_mod_uses_loop(Stk, Acc) ->
                 false -> case al_truthy(xa_str_in(Hn, "quote", "__xa_vec_lit")) of
                     true -> xa_mod_uses_loop(Rem, Acc);
                     false -> case (Hn =:= "quasiquote") of
-                        true -> xa_mod_uses_loop(xa_mod_uses_unquotes([X], Bnd, Rem), Acc);
+                        true -> xa_mod_uses_loop(
+                            xa_mod_uses_push(xa_chk_push_qq_unq_raw([al_cons(xa_list_nth_safe(X, 1), 0)], nil), Bnd, Rem),
+                            Acc
+                        );
                         false -> case al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) of
                             true -> xa_mod_uses_loop(xa_mod_uses_let(X, Hn, Bnd, Rem), Acc);
                             false -> case al_truthy(xa_str_in(Hn, "lambda", "bind", "mv-let")) of
@@ -285,26 +288,6 @@ xa_mod_uses_let_inits(Bs, Seq, Bnd, Stk) ->
                 end,
                 xa_mod_uses_push(xa_list_tail_safe(al_car(Bs), 1), Bnd, Stk)
             )
-    end.
-
-%% Pushes the unquoted expressions of a quasiquote template: only they become code.
-xa_mod_uses_unquotes(Stk, Bnd, Acc) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
-        false ->
-            X = al_car(Stk),
-            Rem = al_cdr(Stk),
-            Hn = case (is_list(X) andalso X =/= []) of
-                true -> xa_mpm_head(X);
-                false -> ""
-            end,
-            case al_null((is_list(X) andalso X =/= [])) of
-                true -> xa_mod_uses_unquotes(Rem, Bnd, Acc);
-                false -> case al_truthy(xa_str_in(Hn, "unquote", "unquote-splicing")) of
-                    true -> xa_mod_uses_unquotes(Rem, Bnd, xa_mod_uses_push(xa_list_tail_safe(X, 1), Bnd, Acc));
-                    false -> xa_mod_uses_unquotes([al_car(X) | al_cons(al_cdr(X), Rem)], Bnd, Acc)
-                end
-            end
     end.
 
 %% Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.

@@ -1064,6 +1064,24 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-movi0' -> xa_be_a64_u32((1862329344 bor xa_be_a64_chk_reg31(A1, "rd")));
         'ldr-rq' -> xa_be_a64_ldst_reg_word(1021339648, A1, A2, A3, A4);
         'str-rq' -> xa_be_a64_ldst_reg_word(1017145344, A1, A2, A3, A4);
+        'casal-x' -> xa_be_a64_dproc2_word(3370187776, A2, A3, A1);
+        'casal-w' -> xa_be_a64_dproc2_word(2296445952, A2, A3, A1);
+        'casal-h' -> xa_be_a64_dproc2_word(1222704128, A2, A3, A1);
+        'casal-b' -> xa_be_a64_dproc2_word(148962304, A2, A3, A1);
+        'ldaddal-x' -> xa_be_a64_dproc2_word(4175429632, A2, A3, A1);
+        'ldaddal-w' -> xa_be_a64_dproc2_word(3101687808, A2, A3, A1);
+        'ldaddal-h' -> xa_be_a64_dproc2_word(2027945984, A2, A3, A1);
+        'ldaddal-b' -> xa_be_a64_dproc2_word(954204160, A2, A3, A1);
+        'swpal-x' -> xa_be_a64_dproc2_word(4175462400, A2, A3, A1);
+        'swpal-w' -> xa_be_a64_dproc2_word(3101720576, A2, A3, A1);
+        'swpal-h' -> xa_be_a64_dproc2_word(2027978752, A2, A3, A1);
+        'swpal-b' -> xa_be_a64_dproc2_word(954236928, A2, A3, A1);
+        'ldsetal-x' -> xa_be_a64_dproc2_word(4175441920, A2, A3, A1);
+        'ldsetal-w' -> xa_be_a64_dproc2_word(3101700096, A2, A3, A1);
+        'ldclral-x' -> xa_be_a64_dproc2_word(4175433728, A2, A3, A1);
+        'ldclral-w' -> xa_be_a64_dproc2_word(3101691904, A2, A3, A1);
+        'fmsub-d' -> xa_be_a64_dproc3_word(524320768, A1, A2, A3, A4);
+        'fmsub-s' -> xa_be_a64_dproc3_word(520126464, A1, A2, A3, A4);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

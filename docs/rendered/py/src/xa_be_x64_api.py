@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2199,6 +2199,25 @@ def xa_be_x64_nogc_fixture_cli():
     obj = xa_emit_x64_obj_bundle(code, None, 0, None, exts, None)
     xa_obj_write_file(head(tail(args)), xa_obj_elf_emit(obj))
     return 0
+
+# Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+def xa_be_x64_emit_air_raw_elf(forms):
+    pr = xa_air_parse_mod(head(forms))
+    cr = (
+        xa_be_x64_compile_mod_opts(tail(pr), {}, xa_cmod_new(), None, True)
+        if al_truthy(head(pr))
+        else xa_air_err(("parse: " + str(tail(pr))))
+    )
+    if al_truthy(xa_air_err_p(cr)):
+        raise RuntimeError(("xa-be-x64-emit-air-raw-elf: " + str(tail(cr))))
+    else:
+        drv = xa_norm_insts(head(tail(forms)))
+        dat = xa_append_fast(
+            xa_norm_insts(nth(2, forms)),
+            xa_norm_insts(reverse(xa_cmod_xcmdata(nth(1, tail(cr)))))
+        )
+        code = xa_append_fast(drv, xa_norm_insts(xa_obj_flatten_irs_rev(nth(0, tail(cr)), None)))
+        return xa_emit_elf_packed(code, dat, 0)
 
 # Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
 def xa_be_x64_jit_ext_tbl(symalist, tbl):

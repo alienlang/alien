@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6 guard: sealing struct writes must not touch real `vec` values, and the generated
+;; `<T>-with-<field>` updater stays the one allowed writer into a struct.
+(struct Pt (x i64) (y str))
+(def main () -> (list any)
+  (let ((v (vec 1 2 3)))
+    (list (vec-ref (vec-set v 0 9) 0) (pt-x (pt-with-x (make-pt 1 "a") 7)) (pt-y (make-pt 1 "a")))))

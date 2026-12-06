@@ -41,10 +41,11 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
 }
 
 /**
- * Execute all 26 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+ * Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
  * or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
  * fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
- * T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2).
+ * T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
+ * T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
  */
 /** @caps (!io !try) */
 function xanRunSelfTest() {
@@ -75,6 +76,7 @@ function xanRunSelfTest() {
   const p24 = xanStT9bEffDataAndLenVecs();
   const p25 = xanStT9cTraitsConstrainedGenerics();
   const p26 = xanStT11IntNumModtraitsV2();
+  const p27 = xanStT12SymPolyvecRefine();
   const ok = (
     al_truthy(p1)
       ? (
@@ -119,7 +121,11 @@ function xanRunSelfTest() {
                                                                                     al_truthy(p21)
                                                                                       ? (
                                                                                         al_truthy(p22)
-                                                                                          ? (al_truthy(p23) ? (al_truthy(p24) ? (al_truthy(p25) ? p26 : null) : null) : null)
+                                                                                          ? (
+                                                                                            al_truthy(p23)
+                                                                                              ? (al_truthy(p24) ? (al_truthy(p25) ? (al_truthy(p26) ? p27 : null) : null) : null)
+                                                                                              : null
+                                                                                          )
                                                                                           : null
                                                                                       )
                                                                                       : null

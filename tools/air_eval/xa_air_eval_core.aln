@@ -809,6 +809,12 @@
 ;; Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
 (def xaire-f32-fma ((a f64) (b f64) (c f64)) -> f64 (xaire-fma-core a b c t))
 
+;; Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs).
+(def xaire-f64-neg-bits ((x f64)) -> f64
+  (let* ((u (xaire-f64-to-bits x))
+         (h (xaire-i64-half)))
+    (xaire-bits-to-f64 (if (>= u h) (- u h) (+ u h)))))
+
 ;; Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
 (def xaire-fcmp ((pred str) (a f64) (b f64)) -> bool
   (let ((ord (and (f64= a a) (f64= b b))))

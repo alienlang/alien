@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: type variables, a length variable and an effect variable compose in one generic header.
+(def (appn a b N !e) ((xs (vec a N)) (f (fn (a) b !e))) -> b !e (funcall f (vec-ref xs 0)))
+(def inc ((x i64)) -> i64 (fx+ x 1))
+(def main () -> i64 (appn (vec 41 2) inc))

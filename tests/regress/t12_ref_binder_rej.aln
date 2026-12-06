@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: the binder of a refinement spec must be a variable symbol; a number, keyword or list
+;; binder is rejected rather than silently read as an unconstrained parameterized type.
+(type Bad (i64 5 (> 5 0)))
+(def main () -> i64 1)

@@ -1990,7 +1990,7 @@ func xaoBindMvValuesLoop(vars any, vals any, shadow any, evalIv any, targetIv an
 		v := alHead(vars)
 		ps := xaoParamSym(v)
 		pt := xaoParamType(v)
-		dk := xaoDeclaredTypeKind(pt)
+		dk := xaoDeclaredTypeKindAl(pt, xaoTctxAliases(tctx))
 		hasVal := pairp(vals)
 		tk := func() any { if alTruthy(hasVal) { return xaoExprTaintKind(alHead(vals), shadow, evalIv) }; return nil }()
 		nvals := func() any { if alTruthy(hasVal) { return alTail(vals) }; return nil }()
@@ -2017,16 +2017,16 @@ func xaoBindMvValuesLoop(vars any, vals any, shadow any, evalIv any, targetIv an
 
 // Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
 // with declared `int` and `num` binders keeping their own fail-closed kind.
-func xaoBindMvSingleLoop(vars any, rhsNi bool, rhsTk any, targetIv any) any {
+func xaoBindMvSingleLoop(vars any, rhsNi bool, rhsTk any, targetIv any, aliases any) any {
 	if (vars == nil) {
 		return targetIv
 	} else {
 		v := alHead(vars)
 		ps := xaoParamSym(v)
 		pt := xaoParamType(v)
-		dk := xaoDeclaredTypeKind(pt)
+		dk := xaoDeclaredTypeKindAl(pt, aliases)
 		if (ps == nil) {
-			return xaoBindMvSingleLoop(alTail(vars), rhsNi, rhsTk, targetIv)
+			return xaoBindMvSingleLoop(alTail(vars), rhsNi, rhsTk, targetIv, aliases)
 		} else {
 			iv1 := func() any {
 				if (!(dk == nil)) {
@@ -2039,7 +2039,7 @@ func xaoBindMvSingleLoop(vars any, rhsNi bool, rhsTk any, targetIv any) any {
 					return alDel(targetIv, ps)
 				}
 			}()
-			return xaoBindMvSingleLoop(alTail(vars), rhsNi, rhsTk, iv1)
+			return xaoBindMvSingleLoop(alTail(vars), rhsNi, rhsTk, iv1, aliases)
 		}
 	}
 }
@@ -2057,6 +2057,7 @@ func xaoBindUpdateMvIntvars(vars any, rhs any, shadow any, evalIv any, targetIv 
 			xaoExprMayBeNonIntCtxP(rhs, shadow, evalIv, tctx),
 			xaoExprTaintKind(rhs, shadow, evalIv),
 			targetIv,
+			xaoTctxAliases(tctx),
 		)
 	}
 }
@@ -2369,7 +2370,7 @@ func xaoBindUpdateIntvarsIntoCtx(b any, shadow any, evalIv any, targetIv any, tc
 	} else {
 		hasRhs := alAnd(pairp(b), func() any { return xaoListLenEq(b, 2) })
 		bt := xaoBindVarType(b)
-		dk := xaoDeclaredTypeKind(bt)
+		dk := xaoDeclaredTypeKindAl(bt, xaoTctxAliases(tctx))
 		tk := func() any { if alTruthy(hasRhs) { return xaoExprTaintKind(alHead(alTail(b)), shadow, evalIv) }; return nil }()
 		if (!(dk == nil)) {
 			return alPut(targetIv, vs, dk)
@@ -2731,7 +2732,7 @@ func xaoVstepLambda(from any, to_2 any, ruleName any, dir any, lawMap any, impur
 		} else {
 			psh := xaoShadowAddParams(ps1, shadow)
 			muts := xaoCollectSetqVarsList(body1, nil)
-			piv := xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParams(ps1, intVars))
+			piv := xaoIntvarsDelMutSyms(muts, xaoIntvarsUpdateBinderParamsAl(ps1, intVars, xaoTctxAliases(tctx)))
 			d := xaoFindSingleDiffPrefix(body1, body2, piv, nil)
 			return alAnd(
 				(!(d == nil)),

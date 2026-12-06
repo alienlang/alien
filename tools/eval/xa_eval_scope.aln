@@ -78,7 +78,8 @@
       (cond
         ((not (pairp x)) (xae-uses-loop rem acc))
         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xae-uses-loop rem acc))
-        ((equal hn "quasiquote") (xae-uses-loop (xae-uses-unquotes (list x) bnd rem) acc))
+        ((equal hn "quasiquote")
+         (xae-uses-loop (xae-uses-unquotes (list (cons (xae-list-nth x 1) 0)) bnd rem) acc))
         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-uses-loop (xae-uses-let x hn bnd rem) acc))
         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
          (xae-uses-loop
@@ -117,19 +118,37 @@
       (if seq (xae-bind-one (xae-bind-name (car bs)) bnd) bnd)
       (xae-uses-push (xae-list-tail (car bs) 1) bnd stk))))
 
-;; Pushes the unquoted expressions of a quasiquote template: only they become code.
+;; Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+(def xae-uses-qq-elems (xs (depth i64) (stk (list any))) -> (list any)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xae-uses-qq-elems (cdr xs) depth (cons (cons (car xs) depth) stk)))
+    (t (cons (cons xs depth) stk))))
+
+;; Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 (def xae-uses-unquotes ((stk (list any)) (bnd xae-str-set) (acc (list any))) -> (list any)
   (if (null stk)
     acc
-    (let* ((x (car stk))
-           (rem (cdr stk))
-           (hn (if (pairp x) (xae-top-head x) "")))
+    (let* ((it (car stk))
+           (x (car it))
+           (depth (cdr it))
+           (rem (cdr stk)))
       (cond
-        ((vecp x) (xae-uses-unquotes (xae-push-vec-work x (fx- (len x) 1) rem) bnd acc))
+        ((vecp x) (xae-uses-unquotes (xae-mfl-push-vec x (fx- (len x) 1) depth rem) bnd acc))
         ((not (pairp x)) (xae-uses-unquotes rem bnd acc))
-        ((or (equal hn "unquote") (equal hn "unquote-splicing"))
-         (xae-uses-unquotes rem bnd (xae-uses-push (xae-list-tail x 1) bnd acc)))
-        (t (xae-uses-unquotes (cons (car x) (cons (cdr x) rem)) bnd acc))))))
+        (t
+         (let* ((hn (xae-top-head x))
+                (args (cdr x))
+                (unary (and (pairp args) (null (cdr args)))))
+           (cond
+             ((equal hn "__xa_vec_lit") (xae-uses-unquotes (xae-uses-qq-elems args depth rem) bnd acc))
+             ((and unary (equal hn "quasiquote"))
+              (xae-uses-unquotes (cons (cons (car args) (fx+ depth 1)) rem) bnd acc))
+             ((and unary (or (equal hn "unquote") (equal hn "unquote-splicing")))
+              (if (fx= depth 0)
+                (xae-uses-unquotes rem bnd (cons (cons (car args) bnd) acc))
+                (xae-uses-unquotes (cons (cons (car args) (fx- depth 1)) rem) bnd acc)))
+             (t (xae-uses-unquotes (cons (cons (car x) depth) (cons (cons args depth) rem)) bnd acc)))))))))
 
 ;; Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 (def xae-uses-steps (xs (bnd xae-str-set) (stk (list any))) -> (list any)

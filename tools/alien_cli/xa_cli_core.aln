@@ -1172,6 +1172,8 @@
     (print "                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     (print "                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
     (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    (print "  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
+    (print "  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;")
     (print "                            default: temp file cleaned up after run)")
     (print "  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
@@ -1335,6 +1337,10 @@
 ;; Check whether the parsed CLI options target aarch64-linux.
 (def xac-a64-target-p ((opts xac-Opts)) -> bool
   (equal (get opts "target") "aarch64-linux"))
+
+;; Check whether the parsed CLI options target any AArch64 platform (Linux, Android, Darwin, iOS, or iOS Simulator).
+(def xac-any-a64-target-p ((opts xac-Opts)) -> bool
+  (xac-starts-with-p (xac-target-name opts) "aarch64-"))
 
 ;; Check whether the parsed CLI options target aarch64-apple-darwin.
 (def xac-darwin-target-p ((opts xac-Opts)) -> bool
@@ -1726,6 +1732,8 @@
         ((equal a "--acr-workers") (xac-take-acr-workers rest opts))
         ((xac-starts-with-p a "--acr-workers=") (xac-set-acr-workers (sub a 14 (len a)) rest opts))
         ((equal a "--target") (xac-take-target rest opts))
+        ((equal a "--a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "on")))
+        ((equal a "--no-a64-lse") (xac-parse-args-loop rest (put opts "a64-lse" "off")))
         ((equal a "--lib-prefix") (xac-take-lib-prefix rest opts))
         ((equal a "--android-api") (xac-take-android-api rest opts))
         ((equal a "--minos") (xac-take-apple-ver a rest opts "minos"))

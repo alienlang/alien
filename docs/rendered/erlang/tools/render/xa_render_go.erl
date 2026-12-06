@@ -778,57 +778,67 @@ xar_go_env_seed_top_defs(Forms0, Env, Stbl) ->
 xar_go_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
     Ty = xar_canon_or_nil_ty(Ty0),
     EffTp = xar_eff_tpset(Tpset, Stbl),
-    case is_atom(Ty) of
-        true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        RawSym = case al_truthy(Isb) of
-            true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
-            false -> al_str(Ty)
-        end,
-        case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
-            true -> Hit = maps:get(Nm, EffTp, nil),
-            case is_list(Hit) of
-                true -> Hit;
-                false -> xar_go_pascal_ident(Nm, Kw)
-            end;
-            false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
-                true -> "int64";
-                false -> case (Nm =:= "int") of
-                    true -> xar_t11_int_name(Stbl, "go");
-                    false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
-                        true -> "any";
-                        false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
-                            true -> "float64";
-                            false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
-                                true -> "bool";
-                                false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
-                                    true -> "string";
-                                    false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
-                                        true -> "AlSym";
-                                        false -> case (Nm =:= "f64-vec") of
-                                            true -> "[]float64";
-                                            false -> case (Nm =:= "i64-vec") of
-                                                true -> "[]int64";
-                                                false -> case (Nm =:= "f32-vec") of
-                                                    true -> "[]float32";
-                                                    false -> case (Nm =:= "i32-vec") of
-                                                        true -> "[]int32";
-                                                        false -> case (Nm =:= "u8-vec") of
-                                                            true -> "[]uint8";
-                                                            false -> case (Nm =:= "pid") of
-                                                                true -> "AlPid[any]";
-                                                                false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
-                                                                    true -> "any";
-                                                                    false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
-                                                                        true -> "[]any";
-                                                                        false -> case (Nm =:= "map") of
-                                                                            true -> "map[any]any";
-                                                                            false -> case (Nm =:= "pair") of
-                                                                                true -> "AlPair";
-                                                                                false -> case (Nm =:= "tuple") of
-                                                                                    true -> "[]any";
-                                                                                    false -> case (Nm =:= "future") of
-                                                                                        true -> "any";
-                                                                                        false -> xar_go_lookup_pascal(RawSym, Env, Stbl, Kw)
+    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+        true -> xar_t12_sym_union_alsym([xar_t12_sym_lit_name(Ty)]);
+        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+            true -> xar_t12_refine_decorate(
+                xar_go_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset),
+                xar_t12_refine_note(Ty),
+                "go"
+            );
+            false -> case is_atom(Ty) of
+                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                RawSym = case al_truthy(Isb) of
+                    true -> al_sub(al_str(Ty), 1, al_len(al_str(Ty)));
+                    false -> al_str(Ty)
+                end,
+                case ((not (EffTp =:= nil orelse EffTp =:= [])) andalso maps:is_key(Nm, EffTp)) of
+                    true -> Hit = maps:get(Nm, EffTp, nil),
+                    case is_list(Hit) of
+                        true -> Hit;
+                        false -> xar_go_pascal_ident(Nm, Kw)
+                    end;
+                    false -> case al_truthy(xar_str_eq2(Nm, "i64", "fixnum")) of
+                        true -> "int64";
+                        false -> case (Nm =:= "int") of
+                            true -> xar_t11_int_name(Stbl, "go");
+                            false -> case al_truthy(xar_str_eq2(Nm, "num", "number")) of
+                                true -> "any";
+                                false -> case al_truthy(xar_str_eq2(Nm, "f64", "float")) of
+                                    true -> "float64";
+                                    false -> case al_truthy(xar_str_eq2(Nm, "bool", "boolean")) of
+                                        true -> "bool";
+                                        false -> case ((Nm =:= "str") orelse (Nm =:= "string") orelse (Nm =:= "slice")) of
+                                            true -> "string";
+                                            false -> case al_truthy(xar_str_eq2(Nm, "sym", "symbol")) of
+                                                true -> "AlSym";
+                                                false -> case (Nm =:= "f64-vec") of
+                                                    true -> "[]float64";
+                                                    false -> case (Nm =:= "i64-vec") of
+                                                        true -> "[]int64";
+                                                        false -> case (Nm =:= "f32-vec") of
+                                                            true -> "[]float32";
+                                                            false -> case (Nm =:= "i32-vec") of
+                                                                true -> "[]int32";
+                                                                false -> case (Nm =:= "u8-vec") of
+                                                                    true -> "[]uint8";
+                                                                    false -> case (Nm =:= "pid") of
+                                                                        true -> "AlPid[any]";
+                                                                        false -> case ((Nm =:= "any") orelse (Nm =:= "val") orelse (Nm =:= "t")) of
+                                                                            true -> "any";
+                                                                            false -> case ((Nm =:= "list") orelse (Nm =:= "vec") orelse (Nm =:= "vector") orelse (Nm =:= "pvec")) of
+                                                                                true -> "[]any";
+                                                                                false -> case (Nm =:= "map") of
+                                                                                    true -> "map[any]any";
+                                                                                    false -> case (Nm =:= "pair") of
+                                                                                        true -> "AlPair";
+                                                                                        false -> case (Nm =:= "tuple") of
+                                                                                            true -> "[]any";
+                                                                                            false -> case (Nm =:= "future") of
+                                                                                                true -> "any";
+                                                                                                false -> xar_go_lookup_pascal(RawSym, Env, Stbl, Kw)
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -846,116 +856,135 @@ xar_go_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                             end
                         end
                     end
-                end
-            end
-        end;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
-            case (Hn =:= "?") of
-                true -> Inner = case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                    false -> "any"
-                end,
-                case ((Inner =:= "any") orelse
-                    ((al_len(Inner) >= 4) andalso (al_sub(Inner, 0, 4) =:= "any ")) orelse
-                    ((al_len(Inner) > 0) andalso (al_at(Inner, 0) =:= 42))) of
-                    true -> Inner;
-                    false -> ("*" ++ Inner)
                 end;
-                false -> case (Hn =:= "tuple") of
-                    true -> "[]any";
-                    false -> case (Hn =:= "future") of
-                        true -> "any";
-                        false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                            true -> Elem = case (is_list(Args) andalso Args =/= []) of
-                                true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                false -> "any"
-                            end,
-                            Vlen = case (Hn =:= "list") of
-                                true -> -1;
-                                false -> xar_vec_tail_len(Args)
-                            end,
-                            case (Vlen < 0) of
-                                true -> ("[]" ++ Elem);
-                                false -> case al_truthy(xar_str_contains_p(Elem, "/* len=")) of
-                                    true -> ("[]" ++ xar_len_cmt(Vlen) ++ " " ++ Elem);
-                                    false -> ("[]" ++ Elem ++ xar_len_cmt(Vlen))
-                                end
-                            end;
-                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                true -> Vlen_1 = xar_prim_vec_len(Args),
-                                case (Vlen_1 < 0) of
-                                    true -> xar_go_render_type_tp(al_car(Ty), Kw, Env, Stbl, Tpset);
-                                    false -> ("[]" ++ xar_go_prim_vec_elem(Hn) ++ xar_len_cmt(Vlen_1))
-                                end;
-                                false -> case (Hn =:= "map") of
-                                    true -> Kt = case (is_list(Args) andalso Args =/= []) of
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                    true -> {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                    Args = xar_strip_eff_type_args(al_cdr(Ty), Hn, Stbl, xar_env_to_mod_ctx(Env)),
+                    case (Hn =:= "?") of
+                        true -> Inner = case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
+                            false -> "any"
+                        end,
+                        case ((Inner =:= "any") orelse
+                            ((al_len(Inner) >= 4) andalso (al_sub(Inner, 0, 4) =:= "any ")) orelse
+                            ((al_len(Inner) > 0) andalso (al_at(Inner, 0) =:= 42))) of
+                            true -> Inner;
+                            false -> ("*" ++ Inner)
+                        end;
+                        false -> case (Hn =:= "tuple") of
+                            true -> "[]any";
+                            false -> case (Hn =:= "future") of
+                                true -> "any";
+                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "pvec")) of
+                                    true -> Elem = case (is_list(Args) andalso Args =/= []) of
                                         true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
                                         false -> "any"
                                     end,
-                                    Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> xar_go_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
-                                        false -> "any"
+                                    Vlen = case (Hn =:= "list") of
+                                        true -> -1;
+                                        false -> xar_vec_tail_len(Args)
                                     end,
-                                    ("map[" ++ Kt ++ "]" ++ Vt);
-                                    false -> case (Hn =:= "pair") of
-                                        true -> At = case (is_list(Args) andalso Args =/= []) of
-                                            true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                            false -> "any"
+                                    Slen = xar_t12_len_ident(
+                                        case (Hn =:= "list") of
+                                            true -> "";
+                                            false -> xar_t12_vec_tail_len_sym(Args, Stbl, EffTp)
                                         end,
-                                        Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                            true -> xar_go_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
-                                            false -> "any"
-                                        end,
-                                        ("struct{ Head " ++ At ++ "; Tail " ++ Bt ++ " }");
-                                        false -> case (Hn =:= "values") of
-                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                        Kw
+                                    ),
+                                    case (al_len(Slen) > 0) of
+                                        true -> ("[]" ++ Elem ++ xar_t12_len_cmt_s(Slen));
+                                        false -> case (Vlen < 0) of
+                                            true -> ("[]" ++ Elem);
+                                            false -> case al_truthy(xar_str_contains_p(Elem, "/* len=")) of
+                                                true -> ("[]" ++ xar_len_cmt(Vlen) ++ " " ++ Elem);
+                                                false -> ("[]" ++ Elem ++ xar_len_cmt(Vlen))
+                                            end
+                                        end
+                                    end;
+                                    false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                        true -> Vlen_1 = xar_prim_vec_len(Args),
+                                        Slen_1 = xar_t12_len_ident(xar_t12_prim_vec_len_sym(Args, Stbl, EffTp), Kw),
+                                        case (al_len(Slen_1) > 0) of
+                                            true -> ("[]" ++ xar_go_prim_vec_elem(Hn) ++ xar_t12_len_cmt_s(Slen_1));
+                                            false -> case (Vlen_1 < 0) of
+                                                true -> xar_go_render_type_tp(al_car(Ty), Kw, Env, Stbl, Tpset);
+                                                false -> ("[]" ++ xar_go_prim_vec_elem(Hn) ++ xar_len_cmt(Vlen_1))
+                                            end
+                                        end;
+                                        false -> case (Hn =:= "map") of
+                                            true -> Kt = case (is_list(Args) andalso Args =/= []) of
                                                 true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                                false -> "[]any"
-                                            end;
-                                            false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                                true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
-                                                    true -> xar_go_render_type_list(al_car(Args), Kw, Env, Stbl, Tpset, nil);
-                                                    false -> nil
-                                                end,
-                                                Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                    true -> xar_go_render_ret_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
+                                                false -> "any"
+                                            end,
+                                            Vt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                true -> xar_go_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
+                                                false -> "any"
+                                            end,
+                                            ("map[" ++ Kt ++ "]" ++ Vt);
+                                            false -> case (Hn =:= "pair") of
+                                                true -> At = case (is_list(Args) andalso Args =/= []) of
+                                                    true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
                                                     false -> "any"
                                                 end,
-                                                case (al_len(Rt) =:= 0) of
-                                                    true -> ("func(" ++ string_join(Ps, ", ") ++ ")");
-                                                    false -> ("func(" ++ string_join(Ps, ", ") ++ ") " ++ Rt)
-                                                end;
-                                                false -> case (Hn =:= "struct") of
+                                                Bt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                    true -> xar_go_render_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
+                                                    false -> "any"
+                                                end,
+                                                ("struct{ Head " ++ At ++ "; Tail " ++ Bt ++ " }");
+                                                false -> case (Hn =:= "values") of
                                                     true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
                                                         true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
-                                                        false -> "any"
+                                                        false -> "[]any"
                                                     end;
-                                                    false -> case (Hn =:= "or") of
-                                                        true -> Ts = xar_dedup_strs(
-                                                            xar_strip_blk_cmts_list(
-                                                                xar_go_render_type_list(xar_flatten_or_args(Args), Kw, Env, Stbl, Tpset, nil),
-                                                                nil
-                                                            )
-                                                        ),
-                                                        case (Ts =:= nil orelse Ts =:= []) of
-                                                            true -> "any";
-                                                            false -> case al_null(al_cdr(Ts)) of
-                                                                true -> al_car(Ts);
-                                                                false -> ("any /* " ++ string_join(Ts, " | ") ++ " */")
-                                                            end
+                                                    false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                                        true -> Ps = case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xar_proper_list_p(al_car(Args)))) of
+                                                            true -> xar_go_render_type_list(al_car(Args), Kw, Env, Stbl, Tpset, nil);
+                                                            false -> nil
+                                                        end,
+                                                        Rt = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                            true -> xar_go_render_ret_type_tp(al_car(al_cdr(Args)), Kw, Env, Stbl, Tpset);
+                                                            false -> "any"
+                                                        end,
+                                                        case (al_len(Rt) =:= 0) of
+                                                            true -> ("func(" ++ string_join(Ps, ", ") ++ ")");
+                                                            false -> ("func(" ++ string_join(Ps, ", ") ++ ") " ++ Rt)
                                                         end;
-                                                        false -> case (Hn =:= "pid") of
-                                                            true -> case (is_list(Args) andalso Args =/= []) of
-                                                                true -> ("AlPid[" ++ xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset) ++ "]");
-                                                                false -> "AlPid[any]"
+                                                        false -> case (Hn =:= "struct") of
+                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+                                                                true -> xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset);
+                                                                false -> "any"
                                                             end;
-                                                            false -> Cname = xar_go_lookup_pascal(al_str(al_car(Ty)), Env, Stbl, Kw),
-                                                            Ts_1 = xar_go_render_type_list(Args, Kw, Env, Stbl, EffTp, nil),
-                                                            case (Ts_1 =:= nil orelse Ts_1 =:= []) of
-                                                                true -> Cname;
-                                                                false -> (Cname ++ "[" ++ string_join(Ts_1, ", ") ++ "]")
+                                                            false -> case (Hn =:= "or") of
+                                                                true -> Sn = xar_t12_sym_union_names(xar_flatten_or_args(Args)),
+                                                                case (not (Sn =:= nil orelse Sn =:= [])) of
+                                                                    true -> xar_t12_sym_union_alsym(Sn);
+                                                                    false ->
+                                                                        Ts = xar_dedup_strs(
+                                                                            xar_strip_blk_cmts_list(
+                                                                                xar_go_render_type_list(xar_flatten_or_args(Args), Kw, Env, Stbl, Tpset, nil),
+                                                                                nil
+                                                                            )
+                                                                        ),
+                                                                        case (Ts =:= nil orelse Ts =:= []) of
+                                                                            true -> "any";
+                                                                            false -> case al_null(al_cdr(Ts)) of
+                                                                                true -> al_car(Ts);
+                                                                                false -> ("any /* " ++ string_join(Ts, " | ") ++ " */")
+                                                                            end
+                                                                        end
+                                                                end;
+                                                                false -> case (Hn =:= "pid") of
+                                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                                        true -> ("AlPid[" ++ xar_go_render_type_tp(al_car(Args), Kw, Env, Stbl, Tpset) ++ "]");
+                                                                        false -> "AlPid[any]"
+                                                                    end;
+                                                                    false -> Cname = xar_go_lookup_pascal(al_str(al_car(Ty)), Env, Stbl, Kw),
+                                                                    Ts_1 = xar_go_render_type_list(Args, Kw, Env, Stbl, EffTp, nil),
+                                                                    case (Ts_1 =:= nil orelse Ts_1 =:= []) of
+                                                                        true -> Cname;
+                                                                        false -> (Cname ++ "[" ++ string_join(Ts_1, ", ") ++ "]")
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -966,10 +995,10 @@ xar_go_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
                                 end
                             end
                         end
-                    end
+                    end;
+                    false -> "any"
                 end
-            end;
-            false -> "any"
+            end
         end
     end.
 

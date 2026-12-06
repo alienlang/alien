@@ -252,7 +252,8 @@ def xan_ids_key(ids, acc):
         return xan_ids_key(tail(ids), cons(("," + str(head(ids))), acc))
 
 # Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
-def xan_st_app(st, op_key, op, arg_ids, kind):
+def xan_st_app(st, op_key, op, arg_ids, kind0):
+    kind = xan_t12_term_kind_view(kind0)
     key = (op_key + ":" + format_sexp(kind) + "(" + xan_ids_key(arg_ids, None) + ")")
     return xan_st_alloc_cached(st, key, [sym("app"), op, arg_ids, kind])
 
@@ -844,8 +845,9 @@ def xan_bind_tparams(tps, ks, m):
 
 # Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
 # binds through its validated shape; trust is tracked on values, never inside type arguments).
-def xan_unify_one(fty, ak0, tp_set, bind):
+def xan_unify_one(fty0, ak0, tp_set, bind):
     ak = xan_strip_utd(ak0)
+    fty = xan_t12_fty_base(fty0)
     if (symbolp(fty) and (fty in tp_set)):
         if (fty in bind):
             prev = bind.get(fty)
@@ -1485,6 +1487,8 @@ def xan_kind_decidable_eq_p(k, smap, dmap, seen):
         al_eq(k, sym("i32vec")) or
         al_eq(k, sym("u8vec"))):
         return True
+    elif al_truthy(xan_t12_symset_k_p(k)):
+        return True
     elif (al_eq(k, sym("float")) or
         al_eq(k, sym("num")) or
         al_eq(k, sym("f32vec")) or
@@ -1541,14 +1545,21 @@ def xan_kind_runtime_equal_p(k):
     return al_or(
         xan_int_k_p(k),
         lambda: (
-            al_eq(k, sym("bool")) or
-            (
-                al_eq(k, sym("str")) or
-                (
-                    al_eq(k, sym("sym")) or
-                    (
-                        al_eq(k, sym("empty-list")) or
-                        (al_eq(k, sym("i64vec")) or (al_eq(k, sym("i32vec")) or al_eq(k, sym("u8vec"))))
+            True
+            if al_eq(k, sym("bool"))
+            else (
+                True
+                if al_eq(k, sym("str"))
+                else (
+                    True
+                    if al_eq(k, sym("sym"))
+                    else (
+                        True
+                        if al_eq(k, sym("empty-list"))
+                        else al_or(
+                            xan_t12_symset_k_p(k),
+                            lambda: (al_eq(k, sym("i64vec")) or (al_eq(k, sym("i32vec")) or al_eq(k, sym("u8vec"))))
+                        )
                     )
                 )
             )
@@ -1603,7 +1614,7 @@ def xan_vc_cond_eq_brs(brs, tacc, facc):
             )
         elif (((al_eq(ka, sym("bool")) or al_eq(ka, sym("null"))) and
                 (al_eq(kb, sym("bool")) or al_eq(kb, sym("null")))) or
-            (al_eq(ka, sym("sym")) and al_eq(kb, sym("sym")))):
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) and al_eq(xan_t12_sym_view(kb), sym("sym")))):
             return xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         else:
             return cons(None, ("eq is unmodeled/unsafe on heap or mismatched types: " + str(ka) + ", " + str(kb)))
@@ -1619,7 +1630,9 @@ def xan_all_nonnull_validated_p(ks):
 
 # Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 def xan_nonnull_validated_kind_p(k):
-    if (al_truthy(xan_int_k_p(k)) or
+    if al_truthy(xan_t12_symset_k_p(k)):
+        return True
+    elif (al_truthy(xan_int_k_p(k)) or
         al_eq(k, sym("num")) or
         al_eq(k, sym("float")) or
         al_eq(k, sym("str")) or
@@ -1795,6 +1808,8 @@ def xan_pred_kind_match(op, k):
     elif al_eq(op, sym("symbolp")):
         if al_eq(k, sym("sym")):
             return sym("yes")
+        elif al_truthy(xan_t12_symset_k_p(k)):
+            return sym("yes")
         elif al_eq(k, sym("bool")):
             return sym("maybe")
         else:
@@ -1940,6 +1955,8 @@ def xan_kind_disjoint_tag(k):
     elif al_eq(k, sym("str")):
         return 2
     elif al_eq(k, sym("sym")):
+        return 3
+    elif al_truthy(xan_t12_symset_k_p(k)):
         return 3
     elif al_eq(k, sym("float")):
         return 4
@@ -3204,7 +3221,7 @@ def xan_vc_alloc_adt_fields(pats, fks, st, acc):
         return cons(reverse(acc), st)
     else:
         fk = head(fks)
-        ar = xan_st_alloc_fresh(st, [sym("var"), "__adt_f", fk])
+        ar = xan_st_alloc_fresh(st, [sym("var"), "__adt_f", xan_t12_term_kind_view(fk)])
         return xan_vc_alloc_adt_fields(tail(pats), tail(fks), tail(ar), cons(head(ar), acc))
 
 # Constrain sizeof(ctor) = 1 + sum(sizeof(adt_field_i)) to enable structural termination proofs.

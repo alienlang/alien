@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 merge review Core-H6: `xa-ref-needs-p` only scanned top-level declarations, so a unit that
+;; declares no refined alias, struct, ADT or definition skipped the refinement pass entirely and an inline
+;; refinement written INSIDE a `lambda` was dropped without a word. A worklist scan now finds it.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def main () !try
+  (list (funcall (lambda ((v i64)) -> (i64 r (>= r 80)) v) 80)
+        (rt-msg (xa-try (lambda () (funcall (lambda ((v i64)) -> (i64 r (>= r 80)) v) 70))))))
