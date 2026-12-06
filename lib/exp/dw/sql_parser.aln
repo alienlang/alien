@@ -35,7 +35,8 @@
   ;; 1. Lexer (Bounded Bytes & Tokens, ASCII Case-Insensitive Keywords)
   ;; ---------------------------------------------------------------------------
 
-  ;; Lexical token ADT.
+  ;; Lexical token ADT. TokNum values are non-negative, except DW-I61-MIN, which stands for the literal 2^60 (legal only
+  ;; after a unary minus).
   (data SqlTok
     (TokIdent (v str))
     (TokNum (v i64))
@@ -71,25 +72,45 @@
   (def- scan-ident ((src str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (id-cont-p (byte src i))) (scan-ident src (fx+ i 1) n) i))
 
-  ;; Scan integer or floating-point literal, returning (TokNum|TokFlt . next-i).
+  ;; Scan the end of a run of ASCII digits starting at i.
   (def- scan-digits ((src str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (dig-p (byte src i))) (scan-digits src (fx+ i 1) n) i))
 
-  ;; Parse unsigned integer string st[i..end) into i64.
-  (def- parse-uint ((st str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (parse-uint st (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte st i) 48)))))
+  ;; Parse unsigned decimal digits st[i..end) as their negation, or 1 once the value would pass 2^60 (fx arithmetic
+  ;; wraps silently, so a long literal must fail closed instead of matching a wrapped value). Accumulating downward
+  ;; reaches 2^60 itself, the magnitude of the smallest fixnum, which only a unary minus can use.
+  (def- parse-uint-neg ((st str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i end) acc)
+      ((fx< acc -115292150460684697) 1)
+      (t (let ((d (fx- (byte st i) 48)) (m (fx* acc 10)))
+           (if (fx< m (fx+ (s/DW-I61-MIN) d)) 1 (parse-uint-neg st (fx+ i 1) end (fx- m d)))))))
 
-  ;; Parse simple decimal float literal st (int.frac).
-  (def- parse-simple-f64 ((st str) (dot-i i64)) -> f64
-    (let* ((ip (f64 (parse-uint st 0 dot-i 0)))
-           (flen (fx- (fx- (len st) dot-i) 1))
-           (fp (f64 (parse-uint st (fx+ dot-i 1) (len st) 0)))
-           (div (pow10-f64 flen 1.0)))
-      (f64+ ip (f64/ fp div))))
+  ;; End of an optional exponent (e|E, optional sign, digits) at i: i when absent, -1 when it has no digits.
+  (def- scan-exponent ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte src i) 101) (fx= (byte src i) 69)))
+      (let* ((sg (and (fx< (fx+ i 1) n) (or (fx= (byte src (fx+ i 1)) 43) (fx= (byte src (fx+ i 1)) 45))))
+             (j (if sg (fx+ i 2) (fx+ i 1)))
+             (k (scan-digits src j n)))
+        (if (fx= k j) -1 k))
+      i))
 
-  ;; Compute 10.0^k for non-negative k.
-  (def- pow10-f64 ((k i64) (acc f64)) -> f64
-    (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
+  ;; Lex an integer, decimal or exponent literal at p. Floats are converted with the correctly rounded (f64 str)
+  ;; reader; a literal glued to identifier bytes (e.g. 1x, 1e) fails closed rather than splitting into an alias.
+  (def- lex-number ((src str) (p i64) (n i64) (acc (pvec SqlTok))) -> (res/Result (pvec SqlTok) s/DwErr)
+    (let* ((e1 (scan-digits src (fx+ p 1) n))
+           (frac (and (fx< (fx+ e1 1) n) (fx= (byte src e1) 46) (dig-p (byte src (fx+ e1 1)))))
+           (e2 (if frac (scan-digits src (fx+ e1 1) n) e1))
+           (e3 (scan-exponent src e2 n)))
+      (cond
+        ((or (fx< e3 0) (and (fx< e3 n) (id-cont-p (byte src e3))))
+         (res/Err (s/DwErrUnsupportedSql "malformed numeric literal")))
+        ((or frac (fx> e3 e2)) (lex-loop src e3 n (pvec-push acc (TokFlt (f64 (sub src p e3))))))
+        ;; TokNum holds the value; the one negative TokNum, DW-I61-MIN, stands for 2^60 and is legal only after `-`.
+        (t (let ((nv (parse-uint-neg src p e1 0)))
+             (if (fx> nv 0)
+               (res/Err (s/DwErrOverflow "integer literal exceeds the 61-bit range"))
+               (lex-loop src e1 n (pvec-push acc (TokNum (if (fx= nv (s/DW-I61-MIN)) nv (fx- 0 nv)))))))))))
 
   ;; Scan single-quoted SQL string literal handling '' escapes.
   (def- scan-str-loop ((src str) (i i64) (n i64) (acc (list str))) -> (res/Result (pair str i64) s/DwErr)
@@ -118,13 +139,7 @@
              ((id-start-p b)
               (let ((e (scan-ident src (fx+ p 1) n)))
                 (lex-loop src e n (pvec-push acc (TokIdent (sub src p e))))))
-             ((dig-p b)
-              (let ((e1 (scan-digits src (fx+ p 1) n)))
-                (if (and (fx< e1 n) (fx= (byte src e1) 46) (fx< (fx+ e1 1) n) (dig-p (byte src (fx+ e1 1))))
-                  (let* ((e2 (scan-digits src (fx+ e1 1) n))
-                         (lit (sub src p e2)))
-                    (lex-loop src e2 n (pvec-push acc (TokFlt (parse-simple-f64 lit (fx- e1 p))))))
-                  (lex-loop src e1 n (pvec-push acc (TokNum (parse-uint src p e1 0)))))))
+             ((dig-p b) (lex-number src p n acc))
              ((fx= b 39)
               (match (scan-str-loop src (fx+ p 1) n nil)
                 ((res/Err e) (res/Err e))
@@ -237,7 +252,10 @@
       (res/Err (s/DwErrUnsupportedSql "SQL expression nesting exceeds max_ast_depth=64"))
       (let ((tk (tok-at toks pos)))
         (match tk
-          ((TokNum n) (res/Ok (cons (SExprInt n) (fx+ pos 1))))
+          ((TokNum n)
+           (if (fx< n 0)
+             (res/Err (s/DwErrOverflow "integer literal exceeds the 61-bit range"))
+             (res/Ok (cons (SExprInt n) (fx+ pos 1)))))
           ((TokFlt f) (res/Ok (cons (SExprFlt f) (fx+ pos 1))))
           ((TokStr st) (res/Ok (cons (SExprStr st) (fx+ pos 1))))
           ((TokSym ss)
@@ -249,10 +267,12 @@
                  (match (expect-sym toks (cdr pr) ")")
                    ((res/Err e) (res/Err e))
                    ((res/Ok p2) (res/Ok (cons (car pr) p2)))))))
+             ;; `-1152921504606846976` folds to the literal -2^60; every other operand is negated by the binder.
              ((equal ss "-")
-              (match (parse-primary toks (fx+ pos 1) (fx+ depth 1))
-                ((res/Err e) (res/Err e))
-                ((res/Ok pr) (res/Ok (cons (SExprNeg (car pr)) (cdr pr))))))
+              (match (tok-at toks (fx+ pos 1))
+                ((TokNum m)
+                 (if (fx< m 0) (res/Ok (cons (SExprInt m) (fx+ pos 2))) (parse-neg toks pos depth)))
+                (_ (parse-neg toks pos depth))))
              (t (res/Err (s/DwErrUnsupportedSql (cat "unexpected SQL token: " ss))))))
           ((TokIdent nm)
            (let ((lo (string-downcase nm)))
@@ -280,6 +300,12 @@
                   ((res/Ok cpr) (res/Ok (cons (SExprQualCol lo (string-downcase (car cpr))) (cdr cpr))))))
                (t (res/Ok (cons (SExprCol lo) (fx+ pos 1)))))))
           (TokEof (res/Err (s/DwErrUnsupportedSql "unexpected end of SQL expression")))))))
+
+  ;; Parse unary minus at pos as SExprNeg of the following primary.
+  (def- parse-neg ((toks (pvec SqlTok)) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
+    (match (parse-primary toks (fx+ pos 1) (fx+ depth 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cons (SExprNeg (car pr)) (cdr pr))))))
 
   ;; Parse multiplicative expressions (*, /).
   (def- parse-mul-tail ((toks (pvec SqlTok)) (lhs SqlExpr) (pos i64) (depth i64)) -> (res/Result (pair SqlExpr i64) s/DwErr)
@@ -565,17 +591,19 @@
                                               (let* ((pl (cdr opr))
                                                      (lpr (if (kw-eq (tok-at toks pl) "limit")
                                                             (match (tok-at toks (fx+ pl 1))
-                                                              ((TokNum n) (cons n (fx+ pl 2)))
+                                                              ((TokNum n) (cons (if (fx< n 0) -3 n) (fx+ pl 2)))
                                                               (_ (cons -2 pl)))
                                                             (cons -1 pl)))
                                                      (pof (cdr lpr))
                                                      (ofpr (if (kw-eq (tok-at toks pof) "offset")
                                                              (match (tok-at toks (fx+ pof 1))
-                                                               ((TokNum n) (cons n (fx+ pof 2)))
+                                                               ((TokNum n) (cons (if (fx< n 0) -3 n) (fx+ pof 2)))
                                                                (_ (cons -2 pof)))
                                                              (cons 0 pof)))
                                                      (pend (if (sym-eq (tok-at toks (cdr ofpr)) ";") (fx+ (cdr ofpr) 1) (cdr ofpr))))
                                                 (cond
+                                                  ((or (fx= (car lpr) -3) (fx= (car ofpr) -3))
+                                                   (res/Err (s/DwErrOverflow "integer literal exceeds the 61-bit range")))
                                                   ((or (fx= (car lpr) -2) (fx= (car ofpr) -2))
                                                    (res/Err (s/DwErrUnsupportedSql "LIMIT/OFFSET requires integer literal")))
                                                   ((not (match (tok-at toks pend) (TokEof t) (_ nil)))

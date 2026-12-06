@@ -113,18 +113,26 @@
                                                      (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
                                                      (fx> (fxand flags 4) 0)) dict budget)))))))))
 
-  ;; Joins frames once and skips metadata frames without reading their payloads.
-  (def- frames ((s str) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64) (acc (list str))) -> (res/Result str str)
-    (cond ((fx= p (len s)) (res/Ok (if (and (not (null acc)) (null (cdr acc))) (car acc) (bytes-concat (reverse acc)))))
+  ;; Joins frames once and skips metadata frames without reading their payloads. A lone nonempty frame is returned
+  ;; uncopied; once a second one arrives, outputs go to one builder instead of a list cell and string per frame.
+  (def- frames ((s str) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)
+                (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (cond ((fx= p (len s)) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
           ((fx> (fx+ p 4) (len s)) (res/Err "zstd: truncated frame magic"))
           (t (let ((magic (bytes-u32-at s p)))
                (cond ((fx= magic 4247762216)
                       (match (frame s (fx+ p 4) cap win msg dict budget)
                         ((out/Invalid err) (res/Err err))
-                        ((out/Decoded data q) (frames s q (fx- cap (len data)) win msg dict budget (if (fx= (len data) 0) acc (cons data acc))))))
+                        ((out/Decoded data q)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (frames s q cap win msg dict budget first k acc))
+                                 ((fx= k 0) (frames s q left win msg dict budget data 1 acc))
+                                 ((fx= k 1) (frames s q left win msg dict budget "" 2
+                                                    (strbuf-push-str! (strbuf-push-str! acc first) data)))
+                                 (t (frames s q left win msg dict budget "" k (strbuf-push-str! acc data))))))))
                      ((fx= (fxand magic 4294967280) 407710288)
                       (let ((q (b/skip-frame s p)))
-                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame") (frames s q cap win msg dict budget acc))))
+                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame") (frames s q cap win msg dict budget first k acc))))
                      (t (res/Err "zstd: invalid frame magic")))))))
 
   ;; Decodes with a per-frame sequence ceiling, charged before executing a compressed block.
@@ -134,7 +142,7 @@
       (if (fx= (len s) 0) (res/Err "zstd: missing frame")
         (match (dict-of dictionary)
           ((res/Err err) (res/Err err))
-          ((res/Ok dict) (frames s 0 cap win (b/limit-message cap) dict budget nil))))))
+          ((res/Ok dict) (frames s 0 cap win (b/limit-message cap) dict budget "" 0 (strbuf-new 0)))))))
 
   ;; Decodes standard and skippable frames with one optional raw or formatted dictionary.
   (def decompress-dict ((s str) (dictionary str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
