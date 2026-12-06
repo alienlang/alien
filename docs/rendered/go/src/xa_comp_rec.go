@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -154,6 +154,13 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
 // annotation without parsing it.
@@ -300,22 +307,33 @@ func xaRecParseOpenTail(rest any) any {
 	}
 }
 
+// Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
+// canonical, already sorted order every record code is printed in), else an insertion at its place.
+func xaRecPushField(f any, rfs any) any {
+	if ((rfs == nil) || alTruthy(xaRecStrLt(alHead(alHead(rfs)), alHead(f)))) {
+		return alCons(f, rfs)
+	} else {
+		return reverse(xaRecInsertField(f, reverse(rfs), nil))
+	}
+}
+
 // Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
-// returns `(fields open-p rowvar)`.
-func xaRecParseItems(items any, fields any, seen any) any {
+// returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
+// parses in one pass instead of an insertion per field.
+func xaRecParseItems(items any, rfs any, seen any) any {
 	if (items == nil) {
-		return []any{fields, nil, nil}
+		return []any{reverse(rfs), nil, nil}
 	} else if (pairp(items) == nil) {
 		panic("Type error: malformed record type")
 	} else if alTruthy(xaRecSymIsP(alHead(items), "&open")) {
-		return []any{fields, true, xaRecParseOpenTail(alTail(items))}
+		return []any{reverse(rfs), true, xaRecParseOpenTail(alTail(items))}
 	} else {
 		f := xaRecParseField(alHead(items))
 		k := alHead(f)
 		if (!(xaSbHasP(k, seen) == nil)) {
 			panic(alCat("Type error: duplicate record key ", k))
 		} else {
-			return xaRecParseItems(alTail(items), xaRecInsertField(f, fields, nil), xaAvlPut(k, true, seen))
+			return xaRecParseItems(alTail(items), xaRecPushField(f, rfs), xaAvlPut(k, true, seen))
 		}
 	}
 }
@@ -862,21 +880,27 @@ func xaRecFieldOf(fields any, k any) any {
 	}
 }
 
+// Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
+// (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+func xaRecCodeParse(c any) any {
+	return xaRecParse(xaRecCodeTree(c))
+}
+
 // Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
 func xaRecCodeFields(c any) any {
-	return xaRecPFields(xaRecParse(xaRecCodeTree(c)))
+	return xaRecPFields(xaRecCodeParse(c))
 }
 
 // Open flag of a record code.
 func xaRecCodeOpenP(c any) any {
-	return xaRecPOpen(xaRecParse(xaRecCodeTree(c)))
+	return xaRecPOpen(xaRecCodeParse(c))
 }
 
 // Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
 // a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
 // `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
 func xaRecGuardAst(v any, c any, mode any, ctx any) any {
-	pr := xaRecParse(xaRecCodeTree(c))
+	pr := xaRecCodeParse(c)
 	return alCons(alSym("and"), alCons([]any{alSym("__xa_b_mapp"), v}, xaRecGuardFields(xaRecPFields(pr), v, mode, ctx, nil, 0, nil, xaRecPOpen(pr))))
 }
 
@@ -1724,7 +1748,7 @@ func xaRecCwFkindNonopt(fc any) any {
 
 // Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
 func xaRecCwFields(canon any) any {
-	pr := xaRecParse(xaRecCodeTree(alCat("rec:", canon)))
+	pr := xaRecCodeParse(alCat("rec:", canon))
 	return alCons(xaRecPOpen(pr), xaRecCwFieldsLoop(xaRecPFields(pr), nil))
 }
 
@@ -2012,6 +2036,458 @@ func xaRecCwMemoFill(canon any, ctx any) any {
 		return ctx
 	} else {
 		return xaAirLCwCtxSet(ctx, 9, xaSbPut(canon, xaRecCwFields(canon), alVecRef(ctx, 9)))
+	}
+}
+
+// The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length.
+func xaCwhPlainKind() any {
+	return []any{alSym("s"), alSym("tup"), nil}
+}
+
+// True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
+// a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
+// element is a fixnum).
+func xaCwhPlainKP(k any) any {
+	return (pairp(k) &&
+		pairp(alTail(k)) &&
+		(alEq(alHead(k), alSym("r")) ||
+			(alEq(alHead(k), alSym("s")) &&
+				(alEq(nth(1, k), alSym("tup")) ||
+					alEq(nth(1, k), alSym("struct")) ||
+					alEq(nth(1, k), alSym("pvec"))))))
+}
+
+// True when an argument of kind `k` satisfies hypothesis `h` (`'bot`, a value that never arrives, satisfies all).
+func xaCwhSatP(k any, h any) any {
+	if alEq(k, alSym("bot")) {
+		return true
+	} else if alTruthy(xaCwhPlainKP(h)) {
+		return xaCwhPlainKP(k)
+	} else {
+		return xaAirLCwSatP(k, h)
+	}
+}
+
+// Hypothesis-eligible helpers: non-entry `def-` definitions that are neither hook names nor explicitly exported,
+// mapped to their def records (a name defined twice maps to `'dup` and is never eligible). A unit record predicate
+// `__xa_recg_*` never is: synthesized guards call it before their parameter's guard kind holds, which the walk (binding
+// each parameter to its guard kind throughout the body) would otherwise count as a proof.
+func xaCwhElig(defs any, locals any, exports any, tfn any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		return xaCwhElig(
+			alTail(defs),
+			locals,
+			exports,
+			tfn,
+			func() any {
+				if (!(stringp(nm) && alTruthy(xaSbGetVal(nm, locals)))) {
+					return acc
+				} else if alTruthy(xaSbHasP(nm, acc)) {
+					return xaSbPut(nm, alSym("dup"), acc)
+				} else if ((!(nth(5, d) == nil)) ||
+					alEqual(nm, tfn) ||
+					alTruthy(xaAirLCwHookNameP(nm)) ||
+					alTruthy(xaSbHasP(nm, exports)) ||
+					alTruthy(stringEqAt(nm, 0, "__xa_recg_"))) {
+					return acc
+				} else {
+					return xaSbPut(nm, d, acc)
+				}
+			}(),
+		)
+	}
+}
+
+// True when `nm` is a hypothesis-eligible helper of the closed-world context `ctx`.
+func xaCwhEligP(nm any, ctx any) any {
+	eh := alVecRef(ctx, 10)
+	return (pairp(eh) && pairp(xaSbGetVal(nm, alHead(eh))))
+}
+
+// Guard kinds of `nm`'s parameters with each hypothesis of `nm` in force taking its slot's place.
+func xaCwhGuards(nm any, gs any, ctx any) any {
+	eh := alVecRef(ctx, 10)
+	hs := func() any { if pairp(eh) { return xaSbGetVal(nm, alTail(eh)) }; return nil }()
+	if (hs == nil) {
+		return gs
+	} else {
+		return xaCwhZipGuards(hs, gs, nil)
+	}
+}
+
+// Worker of `xa-cwh-guards`: a hypothesis wins over the guard kind of its slot.
+func xaCwhZipGuards(hs any, gs any, acc any) any {
+	if ((!pairp(hs)) && (!pairp(gs))) {
+		return reverse(acc)
+	} else {
+		return xaCwhZipGuards(
+			func() any { if pairp(hs) { return alTail(hs) }; return nil }(),
+			func() any { if pairp(gs) { return alTail(gs) }; return nil }(),
+			alCons(func() any {
+				if (pairp(hs) && (!(alHead(hs) == nil))) {
+					return alHead(hs)
+				} else if pairp(gs) {
+					return alHead(gs)
+				} else {
+					return nil
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Track one direct call of eligible helper `nm` with argument kinds `kinds` in context slot 11.
+func xaCwhNote(nm any, kinds any, ctx any) any {
+	eh := alVecRef(ctx, 10)
+	if ((!pairp(eh)) || (!(pairp(xaSbGetVal(nm, alHead(eh)))))) {
+		return ctx
+	} else {
+		tr := alVecRef(ctx, 11)
+		old := xaSbGetVal(nm, tr)
+		n := xaListLen(nth(1, xaSbGetVal(nm, alHead(eh))))
+		return xaAirLCwCtxSet(
+			ctx,
+			11,
+			xaSbPut(
+				nm,
+				xaCwhMerge(
+					xaAirLNthOrNil(old, 0),
+					xaAirLNthOrNil(old, 1),
+					xaAirLNthOrNil(old, 2),
+					(old == nil),
+					kinds,
+					xaSbGetVal(nm, alTail(eh)),
+					n,
+					nil,
+					nil,
+					nil,
+				),
+				tr,
+			),
+		)
+	}
+}
+
+// Per-parameter call tracking `(recs plains oks)`: the record kind every call passing one passed (`'mix` for two
+// different ones), whether some call passed a plain vector, and whether every call satisfied the slot's hypothesis.
+func xaCwhMerge(rs any, ps any, oks any, fresh any, ks any, hs any, n any, racc any, pacc any, oacc any) any {
+	if (n <= 0) {
+		return []any{reverse(racc), reverse(pacc), reverse(oacc)}
+	} else {
+		k := func() any { if pairp(ks) { return xaAirLCwK1(alHead(ks)) }; return alSym("none") }()
+		r0 := func() any { if pairp(rs) { return alHead(rs) }; return nil }()
+		h := func() any { if pairp(hs) { return alHead(hs) }; return nil }()
+		r1 := func() any {
+			if (!alTruthy(xaRecCwKP(k))) {
+				return r0
+			} else if ((r0 == nil) || alEqual(r0, k)) {
+				return k
+			} else {
+				return alSym("mix")
+			}
+		}()
+		p1 := func() any { if ((pairp(ps) && alTruthy(alHead(ps))) || alTruthy(xaCwhPlainKP(k))) { return true }; return nil }()
+		o1 := func() any {
+			if ((alTruthy(fresh) || (pairp(oks) && alTruthy(alHead(oks)))) &&
+				((h == nil) || alTruthy(xaCwhSatP(k, h)))) {
+				return true
+			} else {
+				return nil
+			}
+		}()
+		return xaCwhMerge(
+			func() any { if pairp(rs) { return alTail(rs) }; return nil }(),
+			func() any { if pairp(ps) { return alTail(ps) }; return nil }(),
+			func() any { if pairp(oks) { return alTail(oks) }; return nil }(),
+			fresh,
+			func() any { if pairp(ks) { return alTail(ks) }; return nil }(),
+			func() any { if pairp(hs) { return alTail(hs) }; return nil }(),
+			alWrap((n - 1)),
+			alCons(r1, racc),
+			alCons(p1, pacc),
+			alCons(o1, oacc),
+		)
+	}
+}
+
+// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any) any {
+	names := alTail(ir)
+	bottoms := xaAirLCwBotKinds(names, map[any]any{})
+	eh := alCons(elig, hyps)
+	ctx0 := []any{
+		cands,
+		fnSigs,
+		map[any]any{},
+		map[any]any{},
+		bottoms,
+		map[any]any{},
+		nil,
+		nil,
+		map[any]any{},
+		map[any]any{},
+		eh,
+		map[any]any{},
+	}
+	fx_2 := xaAirLCwFix(
+		names,
+		bottoms,
+		alHead(ir),
+		ctx0,
+		alWrap((alWrap((8 * xaListLen(names))) + 64)),
+		map[any]any{},
+	)
+	ctx1 := alHead(fx_2)
+	sctx := []any{
+		cands,
+		fnSigs,
+		xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+		map[any]any{},
+		alVecRef(ctx1, 4),
+		map[any]any{},
+		nil,
+		nil,
+		alVecRef(ctx1, 8),
+		alVecRef(ctx1, 9),
+		eh,
+		map[any]any{},
+	}
+	if (alTail(fx_2) == nil) {
+		return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{})
+	} else {
+		return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{})
+	}
+}
+
+// Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
+// else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
+func xaCwhSolve(defs any, sqs any, cands any, fnSigs any, elig any) any {
+	ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
+	sr0 := xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, map[any]any{})
+	seeds := xaCwhSeeds(defs, sqs, elig, alHead(sr0), map[any]any{})
+	if (alLen(seeds) == 0) {
+		return sr0
+	} else {
+		return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, 0)
+	}
+}
+
+// Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
+func xaCwhIter(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any, sr0 any, round any) any {
+	sr := xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps)
+	pr := xaCwhPrune(mapKeys(hyps), hyps, alVecRef(alHead(sr), 11), alVecRef(alHead(sr), 3), nil)
+	if (!alTruthy(alTail(pr))) {
+		return sr
+	} else if ((round >= 4) || (alLen(alHead(pr)) == 0)) {
+		return sr0
+	} else {
+		return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, alHead(pr), sr0, alWrap((round + 1)))
+	}
+}
+
+// Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
+func xaCwhPrune(names any, hyps any, tr any, esc any, changed any) any {
+	if (names == nil) {
+		return alCons(hyps, changed)
+	} else {
+		nm := alHead(names)
+		te := xaSbGetVal(nm, tr)
+		hs := xaSbGetVal(nm, hyps)
+		nhs := func() any { if ((te == nil) || alTruthy(xaSbHasP(nm, esc))) { return nil }; return xaCwhKeep(hs, nth(2, te), nil) }()
+		if alEqual(nhs, hs) {
+			return xaCwhPrune(alTail(names), hyps, tr, esc, changed)
+		} else if alTruthy(xaAirLHasNonnilP(nhs)) {
+			return xaCwhPrune(alTail(names), xaSbPut(nm, nhs, hyps), tr, esc, true)
+		} else {
+			return xaCwhPrune(alTail(names), alDel(hyps, nm), tr, esc, true)
+		}
+	}
+}
+
+// Hypotheses `hs` with each slot every call did not satisfy (`oks`) cleared.
+func xaCwhKeep(hs any, oks any, acc any) any {
+	if (!pairp(hs)) {
+		return reverse(acc)
+	} else {
+		return xaCwhKeep(
+			alTail(hs),
+			func() any { if pairp(oks) { return alTail(oks) }; return nil }(),
+			alCons(func() any { if ((!(alHead(hs) == nil)) && pairp(oks) && alTruthy(alHead(oks))) { return alHead(hs) }; return nil }(), acc),
+		)
+	}
+}
+
+// Seed hypotheses from the tracking of a walk without them: per eligible, non-escaped helper, its parameters' seeds. A
+// plain-vector seed needs a single-form, setq-free, self-tail loop body: the shape whose entry guards the self-tail
+// bypass (xa-air-l-s1-plan) skips on every iteration.
+func xaCwhSeeds(defs any, sqs any, elig any, ctx any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		te := func() any { if (stringp(nm) && alEq(xaSbGetVal(nm, elig), d) && (!(alTruthy(xaSbHasP(nm, alVecRef(ctx, 3)))))) { return xaSbGetVal(nm, alVecRef(ctx, 11)) }; return nil }()
+		body := nth(4, d)
+		sq := alHead(sqs)
+		loopP := alAnd(
+			pairp(te),
+			func() any {
+				return alAnd(
+					pairp(body),
+					func() any {
+						return alAnd(
+							(alTail(body) == nil),
+							func() any {
+								return alAnd(
+									((sq == nil) || (alLen(sq) == 0)),
+									func() any {
+										return alAnd(
+											xaAirLCwTailSelfP(nm, body),
+											func() any {
+												return xaAirLS1MentionsP([]any{alHead(body)}, alSym(nm))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		hs := func() any { if (te == nil) { return nil }; return xaCwhSeedParams(nth(9, d), xaAirLCwGuards(d), nth(0, te), nth(1, te), sq, loopP, nil) }()
+		return xaCwhSeeds(
+			alTail(defs),
+			alTail(sqs),
+			elig,
+			ctx,
+			func() any { if alTruthy(xaAirLHasNonnilP(hs)) { return xaSbPut(nm, hs, acc) }; return acc }(),
+		)
+	}
+}
+
+// Per-parameter seeds: the record kind every record-passing call agreed on, for an unguarded or `map`-guarded
+// parameter, or the plain-vector kind for an unguarded or `vec`-guarded loop parameter some call passes one; never a
+// parameter the body reassigns (`sq`).
+func xaCwhSeedParams(rnames any, gs any, rs any, ps any, sq any, loopP any, acc any) any {
+	if (!pairp(rnames)) {
+		return reverse(acc)
+	} else {
+		pn := alHead(rnames)
+		g := func() any { if pairp(gs) { return alHead(gs) }; return nil }()
+		r := func() any { if pairp(rs) { return alHead(rs) }; return nil }()
+		h := func() any {
+			if ((!stringp(pn)) || ((!(sq == nil)) && alTruthy(xaSbHasP(pn, sq)))) {
+				return nil
+			} else if (((g == nil) || alEqual(g, "map")) && alTruthy(xaRecCwKP(r))) {
+				return r
+			} else if (alTruthy(loopP) && pairp(ps) && alTruthy(alHead(ps)) && ((g == nil) || alEqual(g, "vec"))) {
+				return xaCwhPlainKind()
+			} else {
+				return nil
+			}
+		}()
+		return xaCwhSeedParams(
+			alTail(rnames),
+			func() any { if pairp(gs) { return alTail(gs) }; return nil }(),
+			func() any { if pairp(rs) { return alTail(rs) }; return nil }(),
+			func() any { if pairp(ps) { return alTail(ps) }; return nil }(),
+			sq,
+			loopP,
+			alCons(h, acc),
+		)
+	}
+}
+
+// Apply verified hypotheses (`eh`, context slot 10) to the rewritten definitions: a `(kind map)` fact on each record
+// parameter, and a never-failing `__xa_plain_vec_p` guard around the body for each plain-vector one.
+func xaCwhApplyDefs(defs any, sqs any, eh any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		hs := func() any { if (pairp(eh) && stringp(nth(0, d))) { return xaSbGetVal(nth(0, d), alTail(eh)) }; return nil }()
+		return xaCwhApplyDefs(
+			alTail(defs),
+			alTail(sqs),
+			eh,
+			alCons(func() any {
+				if (hs == nil) {
+					return d
+				} else {
+					return xaDwsDefKeep(
+						d,
+						alCons(nth(0, d), alCons(xaCwhMapFacts(nth(1, d), hs, nil), alCons(nth(2, d), alCons(nth(3, d), alCons(xaCwhWrapPlain(nth(4, d), nth(9, d), hs), xaAirLDefTail(d, 5)))))),
+					)
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+func xaCwhMapFacts(ps any, hs any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		f0 := func() any { if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p)))) { return nth(2, p) }; return nil }()
+		mf := []any{"kind", "map"}
+		recP := alAnd(
+			pairp(hs),
+			func() any {
+				return alAnd(
+					xaRecCwKP(alHead(hs)),
+					func() any {
+						return (pairp(p) && pairp(alTail(p)) && (!(alTruthy(xaAirH2lBceMemFactP(mf, f0)))))
+					},
+				)
+			},
+		)
+		return xaCwhMapFacts(
+			alTail(ps),
+			func() any { if pairp(hs) { return alTail(hs) }; return nil }(),
+			alCons(func() any { if alTruthy(recP) { return []any{nth(0, p), nth(1, p), alCons(mf, f0)} }; return p }(), acc),
+		)
+	}
+}
+
+// Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
+// the synthesized guard shape xa-air-l-s1-plan peels.
+func xaCwhWrapPlain(body any, rnames any, hs any) any {
+	if ((!pairp(body)) || (!(alTail(body) == nil))) {
+		return body
+	} else {
+		return []any{xaCwhWrapPlainLoop(alHead(body), rnames, hs)}
+	}
+}
+
+// Worker of `xa-cwh-wrap-plain`.
+func xaCwhWrapPlainLoop(core any, rnames any, hs any) any {
+	if ((!pairp(rnames)) || (!pairp(hs))) {
+		return core
+	} else {
+		return xaCwhWrapPlainLoop(
+			func() any {
+				if (alTruthy(xaCwhPlainKP(alHead(hs))) && stringp(alHead(rnames))) {
+					return []any{
+						alSym("if"),
+						[]any{alSym("__xa_plain_vec_p"), alSym(alHead(rnames))},
+						core,
+						[]any{alSym("__xa_b_error"), "Runtime type error\n"},
+					}
+				} else {
+					return core
+				}
+			}(),
+			alTail(rnames),
+			alTail(hs),
+		)
 	}
 }
 

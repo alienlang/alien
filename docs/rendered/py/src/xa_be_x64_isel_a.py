@@ -2045,6 +2045,22 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
     elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
         al_truthy(sib_both) and
         (not (disp_val is None)) and
+        (xa_be_x64_op_xmm_id(dst_xloc) >= 0) and
+        (al_num_eq(sc_val, 1) or al_num_eq(sc_val, 2) or al_num_eq(sc_val, 4) or al_num_eq(sc_val, 8))):
+        return xa_be_x64_emit(
+            [
+                (196 if al_equal(mty, "f64") else 197),
+                xa_be_x64_op_xmm_id(dst_xloc),
+                bg,
+                ig,
+                disp_val,
+                (0 if al_num_eq(sc_val, 1) else (1 if al_num_eq(sc_val, 2) else (2 if al_num_eq(sc_val, 4) else 3)))
+            ],
+            st
+        )
+    elif ((al_equal(mty, "f64") or al_equal(mty, "f32")) and
+        al_truthy(sib_both) and
+        (not (disp_val is None)) and
         al_truthy(xa_be_x64_lea_scale_p(sc_val))):
         return xa_be_x64_load_from_mem(dst_xloc, mty, 11, disp_val, fr, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     else:

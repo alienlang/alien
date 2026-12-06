@@ -1963,6 +1963,22 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
     } else if (((mty == "f64") || (mty == "f32")) &&
         al_truthy(&(sib_both)) &&
         (!disp_val.is_none()) &&
+        (xa_be_x64_op_xmm_id(dst_xloc) >= 0) &&
+        ((sc_val == 1) || (sc_val == 2) || (sc_val == 4) || (sc_val == 8))) {
+        xa_be_x64_emit(
+            vec![
+                (if (mty == "f64") { 196 } else { 197 }),
+                xa_be_x64_op_xmm_id(dst_xloc),
+                bg,
+                ig,
+                disp_val,
+                (if (sc_val == 1) { 0 } else { (if (sc_val == 2) { 1 } else { (if (sc_val == 4) { 2 } else { 3 }) }) })
+            ],
+            st
+        )
+    } else if (((mty == "f64") || (mty == "f32")) &&
+        al_truthy(&(sib_both)) &&
+        (!disp_val.is_none()) &&
         al_truthy(&(xa_be_x64_lea_scale_p(sc_val)))) {
         xa_be_x64_load_from_mem(dst_xloc, mty, 11, disp_val, fr, xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st))
     } else {

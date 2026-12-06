@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -85,6 +85,28 @@ def xav_amir_step_fpm_fast(ins: list[Any], prev_ins, rsp: int, framed: bool, fpm
             return map_del(fpm0, 39)
         else:
             return fpm0
+
+# True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+# code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+# no mark follows (op 95's XMM escape checks, for an unknown offset).
+def xav_amir_xidx_taint_p(fpm: XaiFpMap, rsp: int, framed: bool, b: int, i: int) -> bool:
+    return (
+        True
+        if (not (xav_fp_base_ea(b, rsp, framed, fpm) is None))
+        else (
+            True
+            if (not (xav_fp_base_ea(i, rsp, framed, fpm) is None))
+            else (
+                True
+                if (not (xav_fpm_tc_prov(fpm, b) is None))
+                else (
+                    True
+                    if (not (xav_fpm_tc_prov(fpm, i) is None))
+                    else al_or(xav_amir_llbl_reg_p(fpm, b), lambda: xav_amir_llbl_reg_p(fpm, i))
+                )
+            )
+        )
+    )
 
 # Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], code_lbls: XaiStrSet):
@@ -201,6 +223,9 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
         (al_truthy(xav_amir_llbl_reg_p(fpm, base)) or
             al_truthy(xav_tc_handler_load_p(xav_fpm_tc_prov(fpm, base), disp, width)))):
         return (None, st, (fn_name + "@" + str(idx) + ": local code label escapes into an XMM register"))
+    elif ((al_num_eq(op, 196) or al_num_eq(op, 197)) and
+        al_truthy(xav_amir_xidx_taint_p(fpm, rsp, framed, xav_i2(ins), xav_i3(ins)))):
+        return (None, st, (fn_name + "@" + str(idx) + ": frame, thread-context or code-label word escapes into an XMM register"))
     elif (al_truthy(is_sib_wr) and (not (be is None))):
         return (None, st, (fn_name + "@" + str(idx) + ": forbidden SIB store via " + xav_reg_name(base)))
     elif (al_truthy(is_sib_wr) and (not (xav_fp_base_ea(xav_i2(ins), rsp, framed, fpm) is None))):
@@ -1876,7 +1901,7 @@ def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstV
                 return (fn_name + "@" + str(idx) + ": jump-table load " + tlbl + " missing jump-table metadata")
         else:
             return ""
-    elif (al_num_eq(op, 187) and
+    elif ((al_num_eq(op, 187) or al_num_eq(op, 196) or al_num_eq(op, 197)) and
         (not (lrip is None)) and
         (al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins))) or
             al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins))))):
@@ -2721,7 +2746,7 @@ def xav_amir_jtbls_shape_err(jtbls, fn_name: str):
 
 # AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 # nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-# instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+# instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 def xav_amir_shape_err(fents):
     if (not pairp(fents)):
         return None
@@ -2733,7 +2758,7 @@ def xav_amir_shape_err(fents):
         e = (None if (not al_truthy(ok_ent)) else ((str(nth(0, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + str(ngc)) if (not (numberp(ngc) and (ngc >= 0) and (ngc <= 2147483647))) else (
             lambda ie:
                 (ie if (not (ie is None)) else (xav_amir_jtbls_shape_err(nth(5, fe), str(nth(0, fe))) if al_num_eq(flen, 6) else None))
-        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 195))))
+        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 197))))
         if (e is None):
             return xav_amir_shape_err(tail(fents))
         else:

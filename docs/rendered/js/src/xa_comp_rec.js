@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -222,23 +222,36 @@ function xaRecParseOpenTail(rest) {
 }
 
 /**
- * Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
- * returns `(fields open-p rowvar)`.
+ * Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
+ * canonical, already sorted order every record code is printed in), else an insertion at its place.
  */
-function xaRecParseItems(items, fields, seen) {
+function xaRecPushField(f, rfs) {
+  if (((rfs === null) || al_truthy(xaRecStrLt(head(head(rfs)), head(f))))) {
+    return cons(f, rfs);
+  } else {
+    return reverse(xaRecInsertField(f, reverse(rfs), null));
+  }
+}
+
+/**
+ * Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
+ * returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
+ * parses in one pass instead of an insertion per field.
+ */
+function xaRecParseItems(items, rfs, seen) {
   if ((items === null)) {
-    return [fields, null, null];
+    return [reverse(rfs), null, null];
   } else if ((pairp(items) === null)) {
     throw new Error("Type error: malformed record type");
   } else if (al_truthy(xaRecSymIsP(head(items), "&open"))) {
-    return [fields, true, xaRecParseOpenTail(tail(items))];
+    return [reverse(rfs), true, xaRecParseOpenTail(tail(items))];
   } else {
     const f = xaRecParseField(head(items));
     const k = head(f);
     if ((!(xaSbHasP(k, seen) === null))) {
       throw new Error(("Type error: duplicate record key " + k));
     } else {
-      return xaRecParseItems(tail(items), xaRecInsertField(f, fields, null), xaAvlPut(k, true, seen));
+      return xaRecParseItems(tail(items), xaRecPushField(f, rfs), xaAvlPut(k, true, seen));
     }
   }
 }
@@ -769,14 +782,22 @@ function xaRecFieldOf(fields, k) {
   }
 }
 
+/**
+ * Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
+ * (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+ */
+function xaRecCodeParse(c) {
+  return xaRecParse(xaRecCodeTree(c));
+}
+
 /** Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically). */
 function xaRecCodeFields(c) {
-  return xaRecPFields(xaRecParse(xaRecCodeTree(c)));
+  return xaRecPFields(xaRecCodeParse(c));
 }
 
 /** Open flag of a record code. */
 function xaRecCodeOpenP(c) {
-  return xaRecPOpen(xaRecParse(xaRecCodeTree(c)));
+  return xaRecPOpen(xaRecCodeParse(c));
 }
 
 /**
@@ -785,7 +806,7 @@ function xaRecCodeOpenP(c) {
  * `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
  */
 function xaRecGuardAst(v, c, mode, ctx) {
-  const pr = xaRecParse(xaRecCodeTree(c));
+  const pr = xaRecCodeParse(c);
   return cons(
     sym("and"),
     cons(
@@ -1574,7 +1595,7 @@ function xaRecCwFkindNonopt(fc) {
 
 /** Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text. */
 function xaRecCwFields(canon) {
-  const pr = xaRecParse(xaRecCodeTree(("rec:" + canon)));
+  const pr = xaRecCodeParse(("rec:" + canon));
   return cons(xaRecPOpen(pr), xaRecCwFieldsLoop(xaRecPFields(pr), null));
 }
 
@@ -1879,6 +1900,395 @@ function xaRecCwMemoFill(canon, ctx) {
     return ctx;
   } else {
     return xaAirLCwCtxSet(ctx, 9n, xaSbPut(canon, xaRecCwFields(canon), al_vec_ref(ctx, 9n)));
+  }
+}
+
+/** The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length. */
+function xaCwhPlainKind() {
+  return [sym("s"), sym("tup"), null];
+}
+
+/**
+ * True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
+ * a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
+ * element is a fixnum).
+ */
+function xaCwhPlainKP(k) {
+  return (
+    pairp(k) &&
+    (
+      pairp(tail(k)) &&
+      (
+        al_eq(head(k), sym("r")) ||
+        (
+          al_eq(head(k), sym("s")) &&
+          (
+            al_eq(nth(1n, k), sym("tup")) ||
+            (al_eq(nth(1n, k), sym("struct")) || al_eq(nth(1n, k), sym("pvec")))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when an argument of kind `k` satisfies hypothesis `h` (`'bot`, a value that never arrives, satisfies all). */
+function xaCwhSatP(k, h) {
+  if (al_eq(k, sym("bot"))) {
+    return true;
+  } else if (al_truthy(xaCwhPlainKP(h))) {
+    return xaCwhPlainKP(k);
+  } else {
+    return xaAirLCwSatP(k, h);
+  }
+}
+
+/**
+ * Hypothesis-eligible helpers: non-entry `def-` definitions that are neither hook names nor explicitly exported,
+ * mapped to their def records (a name defined twice maps to `'dup` and is never eligible). A unit record predicate
+ * `__xa_recg_*` never is: synthesized guards call it before their parameter's guard kind holds, which the walk (binding
+ * each parameter to its guard kind throughout the body) would otherwise count as a proof.
+ */
+function xaCwhElig(defs, locals, exports, tfn, acc) {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    return xaCwhElig(tail(defs), locals, exports, tfn, ((!(stringp(nm) && al_truthy(xaSbGetVal(nm, locals)))) ? acc : (al_truthy(xaSbHasP(nm, acc)) ? xaSbPut(nm, sym("dup"), acc) : (((!(nth(5n, d) === null)) ||
+      al_equal(nm, tfn) ||
+      al_truthy(xaAirLCwHookNameP(nm)) ||
+      al_truthy(xaSbHasP(nm, exports)) ||
+      al_truthy(stringEqAt(nm, 0n, "__xa_recg_"))) ? acc : xaSbPut(nm, d, acc)))));
+  }
+}
+
+/** True when `nm` is a hypothesis-eligible helper of the closed-world context `ctx`. */
+function xaCwhEligP(nm, ctx) {
+  const eh = al_vec_ref(ctx, 10n);
+  return (pairp(eh) && pairp(xaSbGetVal(nm, head(eh))));
+}
+
+/** Guard kinds of `nm`'s parameters with each hypothesis of `nm` in force taking its slot's place. */
+function xaCwhGuards(nm, gs, ctx) {
+  const eh = al_vec_ref(ctx, 10n);
+  const hs = (pairp(eh) ? xaSbGetVal(nm, tail(eh)) : null);
+  if ((hs === null)) {
+    return gs;
+  } else {
+    return xaCwhZipGuards(hs, gs, null);
+  }
+}
+
+/** Worker of `xa-cwh-guards`: a hypothesis wins over the guard kind of its slot. */
+function xaCwhZipGuards(hs, gs, acc) {
+  if (((!pairp(hs)) && (!pairp(gs)))) {
+    return reverse(acc);
+  } else {
+    return xaCwhZipGuards((pairp(hs) ? tail(hs) : null), (pairp(gs) ? tail(gs) : null), cons(((pairp(hs) && (!(head(hs) === null))) ? head(hs) : (pairp(gs) ? head(gs) : null)), acc));
+  }
+}
+
+/** Track one direct call of eligible helper `nm` with argument kinds `kinds` in context slot 11. */
+function xaCwhNote(nm, kinds, ctx) {
+  const eh = al_vec_ref(ctx, 10n);
+  if (((!pairp(eh)) || (!(pairp(xaSbGetVal(nm, head(eh))))))) {
+    return ctx;
+  } else {
+    const tr = al_vec_ref(ctx, 11n);
+    const old = xaSbGetVal(nm, tr);
+    const n = xaListLen(nth(1n, xaSbGetVal(nm, head(eh))));
+    return xaAirLCwCtxSet(
+      ctx,
+      11n,
+      xaSbPut(
+        nm,
+        xaCwhMerge(xaAirLNthOrNil(old, 0n), xaAirLNthOrNil(old, 1n), xaAirLNthOrNil(old, 2n), al_bool((old === null)), kinds, xaSbGetVal(nm, tail(eh)), n, null, null, null),
+        tr
+      )
+    );
+  }
+}
+
+/**
+ * Per-parameter call tracking `(recs plains oks)`: the record kind every call passing one passed (`'mix` for two
+ * different ones), whether some call passed a plain vector, and whether every call satisfied the slot's hypothesis.
+ */
+function xaCwhMerge(rs, ps, oks, fresh, ks, hs, n, racc, pacc, oacc) {
+  if ((n <= 0n)) {
+    return [reverse(racc), reverse(pacc), reverse(oacc)];
+  } else {
+    const k = (pairp(ks) ? xaAirLCwK1(head(ks)) : sym("none"));
+    const r0 = (pairp(rs) ? head(rs) : null);
+    const h = (pairp(hs) ? head(hs) : null);
+    const r1 = ((!al_truthy(xaRecCwKP(k))) ? r0 : (((r0 === null) || al_equal(r0, k)) ? k : sym("mix")));
+    const p1 = (((pairp(ps) && al_truthy(head(ps))) || al_truthy(xaCwhPlainKP(k))) ? true : null);
+    const o1 = (
+      ((al_truthy(fresh) || (pairp(oks) && al_truthy(head(oks)))) &&
+        ((h === null) || al_truthy(xaCwhSatP(k, h))))
+        ? true
+        : null
+    );
+    return xaCwhMerge((pairp(rs) ? tail(rs) : null), (pairp(ps) ? tail(ps) : null), (pairp(oks) ? tail(oks) : null), fresh, (pairp(ks) ? tail(ks) : null), (pairp(hs) ? tail(hs) : null), al_wrap((n - 1n)), cons(r1, racc), cons(p1, pacc), cons(o1, oacc));
+  }
+}
+
+/**
+ * One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+ * `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+ */
+function xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps) {
+  const names = tail(ir);
+  const bottoms = xaAirLCwBotKinds(names, new Map());
+  const eh = cons(elig, hyps);
+  const ctx0 = [
+    cands,
+    fnSigs,
+    new Map(),
+    new Map(),
+    bottoms,
+    new Map(),
+    null,
+    null,
+    new Map(),
+    new Map(),
+    eh,
+    new Map()
+  ];
+  const fx_2 = xaAirLCwFix(
+    names,
+    bottoms,
+    head(ir),
+    ctx0,
+    al_wrap((al_wrap((8n * xaListLen(names))) + 64n)),
+    new Map()
+  );
+  const ctx1 = head(fx_2);
+  const sctx = [
+    cands,
+    fnSigs,
+    xaAirLCwInitProofs(mapKeys(cands), cands, new Map()),
+    new Map(),
+    al_vec_ref(ctx1, 4n),
+    new Map(),
+    null,
+    null,
+    al_vec_ref(ctx1, 8n),
+    al_vec_ref(ctx1, 9n),
+    eh,
+    new Map()
+  ];
+  if ((tail(fx_2) === null)) {
+    return xaAirLCwScanDefs(defs, sqs, sctx, new Map());
+  } else {
+    return xaAirLCwScanLogged(defs, sqs, head(ir), tail(fx_2), sctx, new Map());
+  }
+}
+
+/**
+ * Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
+ * else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
+ */
+function xaCwhSolve(defs, sqs, cands, fnSigs, elig) {
+  const ir = xaAirLCwInferDefs(defs, sqs, new Map(), null);
+  const sr0 = xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, new Map());
+  const seeds = xaCwhSeeds(defs, sqs, elig, head(sr0), new Map());
+  if ((al_len(seeds) === 0n)) {
+    return sr0;
+  } else {
+    return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, 0n);
+  }
+}
+
+/** Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses. */
+function xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, hyps, sr0, round) {
+  const sr = xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps);
+  const pr = xaCwhPrune(mapKeys(hyps), hyps, al_vec_ref(head(sr), 11n), al_vec_ref(head(sr), 3n), null);
+  if ((!al_truthy(tail(pr)))) {
+    return sr;
+  } else if (((round >= 4n) || (al_len(head(pr)) === 0n))) {
+    return sr0;
+  } else {
+    return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, head(pr), sr0, al_wrap((round + 1n)));
+  }
+}
+
+/** Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`. */
+function xaCwhPrune(names, hyps, tr, esc, changed) {
+  if ((names === null)) {
+    return cons(hyps, changed);
+  } else {
+    const nm = head(names);
+    const te = xaSbGetVal(nm, tr);
+    const hs = xaSbGetVal(nm, hyps);
+    const nhs = (((te === null) || al_truthy(xaSbHasP(nm, esc))) ? null : xaCwhKeep(hs, nth(2n, te), null));
+    if (al_equal(nhs, hs)) {
+      return xaCwhPrune(tail(names), hyps, tr, esc, changed);
+    } else if (al_truthy(xaAirLHasNonnilP(nhs))) {
+      return xaCwhPrune(tail(names), xaSbPut(nm, nhs, hyps), tr, esc, true);
+    } else {
+      return xaCwhPrune(tail(names), mapDel(hyps, nm), tr, esc, true);
+    }
+  }
+}
+
+/** Hypotheses `hs` with each slot every call did not satisfy (`oks`) cleared. */
+function xaCwhKeep(hs, oks, acc) {
+  if ((!pairp(hs))) {
+    return reverse(acc);
+  } else {
+    return xaCwhKeep(tail(hs), (pairp(oks) ? tail(oks) : null), cons((((!(head(hs) === null)) && pairp(oks) && al_truthy(head(oks))) ? head(hs) : null), acc));
+  }
+}
+
+/**
+ * Seed hypotheses from the tracking of a walk without them: per eligible, non-escaped helper, its parameters' seeds. A
+ * plain-vector seed needs a single-form, setq-free, self-tail loop body: the shape whose entry guards the self-tail
+ * bypass (xa-air-l-s1-plan) skips on every iteration.
+ */
+function xaCwhSeeds(defs, sqs, elig, ctx, acc) {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    const te = (
+      (stringp(nm) &&
+        al_eq(xaSbGetVal(nm, elig), d) &&
+        (!(al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 3n))))))
+        ? xaSbGetVal(nm, al_vec_ref(ctx, 11n))
+        : null
+    );
+    const body = nth(4n, d);
+    const sq = head(sqs);
+    const loopP = (
+      pairp(te)
+        ? (
+          pairp(body)
+            ? (
+              (tail(body) === null)
+                ? (
+                  ((sq === null) || (al_len(sq) === 0n))
+                    ? (
+                      al_truthy(xaAirLCwTailSelfP(nm, body))
+                        ? xaAirLS1MentionsP([head(body)], stringToSymbol(nm))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const hs = (
+      (te === null)
+        ? null
+        : xaCwhSeedParams(nth(9n, d), xaAirLCwGuards(d), nth(0n, te), nth(1n, te), sq, loopP, null)
+    );
+    return xaCwhSeeds(tail(defs), tail(sqs), elig, ctx, (al_truthy(xaAirLHasNonnilP(hs)) ? xaSbPut(nm, hs, acc) : acc));
+  }
+}
+
+/**
+ * Per-parameter seeds: the record kind every record-passing call agreed on, for an unguarded or `map`-guarded
+ * parameter, or the plain-vector kind for an unguarded or `vec`-guarded loop parameter some call passes one; never a
+ * parameter the body reassigns (`sq`).
+ */
+function xaCwhSeedParams(rnames, gs, rs, ps, sq, loopP, acc) {
+  if ((!pairp(rnames))) {
+    return reverse(acc);
+  } else {
+    const pn = head(rnames);
+    const g = (pairp(gs) ? head(gs) : null);
+    const r = (pairp(rs) ? head(rs) : null);
+    const h = (((!stringp(pn)) || ((!(sq === null)) && al_truthy(xaSbHasP(pn, sq)))) ? null : ((((g === null) || al_equal(g, "map")) && al_truthy(xaRecCwKP(r))) ? r : ((al_truthy(loopP) && pairp(ps) && al_truthy(head(ps)) && ((g === null) || al_equal(g, "vec"))) ? xaCwhPlainKind() : null)));
+    return xaCwhSeedParams(tail(rnames), (pairp(gs) ? tail(gs) : null), (pairp(rs) ? tail(rs) : null), (pairp(ps) ? tail(ps) : null), sq, loopP, cons(h, acc));
+  }
+}
+
+/**
+ * Apply verified hypotheses (`eh`, context slot 10) to the rewritten definitions: a `(kind map)` fact on each record
+ * parameter, and a never-failing `__xa_plain_vec_p` guard around the body for each plain-vector one.
+ */
+function xaCwhApplyDefs(defs, sqs, eh, acc) {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    const hs = ((pairp(eh) && stringp(nth(0n, d))) ? xaSbGetVal(nth(0n, d), tail(eh)) : null);
+    return xaCwhApplyDefs(tail(defs), tail(sqs), eh, cons(
+      (
+        (hs === null)
+          ? d
+          : xaDwsDefKeep(
+            d,
+            cons(
+              nth(0n, d),
+              cons(
+                xaCwhMapFacts(nth(1n, d), hs, null),
+                cons(
+                  nth(2n, d),
+                  cons(nth(3n, d), cons(xaCwhWrapPlain(nth(4n, d), nth(9n, d), hs), xaAirLDefTail(d, 5n)))
+                )
+              )
+            )
+          )
+      ),
+      acc
+    ));
+  }
+}
+
+/** Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis. */
+function xaCwhMapFacts(ps, hs, acc) {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const f0 = ((pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) ? nth(2n, p) : null);
+    const mf = ["kind", "map"];
+    const recP = (
+      pairp(hs)
+        ? (
+          al_truthy(xaRecCwKP(head(hs)))
+            ? (pairp(p) && (pairp(tail(p)) && al_bool((!(al_truthy(xaAirH2lBceMemFactP(mf, f0)))))))
+            : null
+        )
+        : null
+    );
+    return xaCwhMapFacts(tail(ps), (pairp(hs) ? tail(hs) : null), cons((al_truthy(recP) ? [nth(0n, p), nth(1n, p), cons(mf, f0)] : p), acc));
+  }
+}
+
+/**
+ * Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
+ * the synthesized guard shape xa-air-l-s1-plan peels.
+ */
+function xaCwhWrapPlain(body, rnames, hs) {
+  if (((!pairp(body)) || (!(tail(body) === null)))) {
+    return body;
+  } else {
+    return [xaCwhWrapPlainLoop(head(body), rnames, hs)];
+  }
+}
+
+/** Worker of `xa-cwh-wrap-plain`. */
+function xaCwhWrapPlainLoop(core, rnames, hs) {
+  if (((!pairp(rnames)) || (!pairp(hs)))) {
+    return core;
+  } else {
+    return xaCwhWrapPlainLoop((
+      (al_truthy(xaCwhPlainKP(head(hs))) && stringp(head(rnames)))
+        ? [
+          sym("if"),
+          [sym("__xa_plain_vec_p"), stringToSymbol(head(rnames))],
+          core,
+          [sym("__xa_b_error"), "Runtime type error\n"]
+        ]
+        : core
+    ), tail(rnames), tail(hs));
   }
 }
 

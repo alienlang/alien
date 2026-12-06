@@ -2665,6 +2665,23 @@ function xaBeX64TrySibMemTail(insts, mIdx, n, pname, bg, ig, k, airFn, ctx, st) 
           return xaBeX64StoreGpr(dx, rd, __th_2);
         })()
       );
+    } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+      al_equal(mty, dty) &&
+      (xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)) >= 0n))) {
+      return cons(
+        1n,
+        xaBeX64Emit(
+          [
+            (al_equal(mty, "f64") ? 196n : 197n),
+            xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)),
+            bg,
+            ig,
+            disp,
+            k
+          ],
+          st
+        )
+      );
     } else if (((k === 2n) && al_equal(mty, "i32") && al_equal(dty, "i32"))) {
       const ek = (
         (al_wrap((mIdx + 1n)) < n)
@@ -3402,8 +3419,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 195n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..195 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 197n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..197 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -3751,6 +3768,23 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     } else {
       return errs;
     }
+  } else if (((op === 196n) || (op === 197n))) {
+    if ((!((xaListLen(ins) === 6n) &&
+      al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
+      al_truthy(xaBeX64ChkRegP(nth(3n, ins))) &&
+      numberp(nth(4n, ins)) &&
+      al_truthy(xaBeX64I32Fits(nth(4n, ins))) &&
+      numberp(nth(5n, ins)) &&
+      (!(f64p(nth(5n, ins)))) &&
+      (nth(5n, ins) >= 0n) &&
+      (nth(5n, ins) <= 3n)))) {
+      return cons(("invalid SSE SIB load operand at #" + al_str(idx)), errs);
+    } else if ((nth(3n, ins) === 4n)) {
+      return cons(("illegal rsp SIB index at #" + al_str(idx)), errs);
+    } else {
+      return errs;
+    }
   } else if ((op === 190n)) {
     if ((!((xaListLen(ins) === 6n) &&
       al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
@@ -3863,6 +3897,8 @@ function xaBeX64ChkNegRbpP(ins) {
       case 42n:
       case 44n:
       case 187n:
+      case 196n:
+      case 197n:
       case 120n:
       {
         const t4 = tail(tail(tail(tail(ins))));

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 240 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -163,7 +163,7 @@ def xa_be_x64_sh_slot_touch(ins, off, groot):
             return sym("use")
         else:
             return None
-    elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120):
+    elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 120):
         if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)):
             return sym("use")
         else:
@@ -1876,6 +1876,45 @@ def xa_be_x64_emit_rmw(e, ctx, st):
         )
         return xa_be_x64_emit([190, nth(0, e), nth(1, e), 11, 0, nth(3, e)], __th_2)
 
+# Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
+def xa_be_x64_pred_sets(blks, b, nb, bmap, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_be_x64_pred_sets(blks, al_wrap((b + 1)), nb, bmap, xa_be_x64_pred_add(b, xa_air_opt_blk_succs(xa_air_v_blk_at(blks, b), bmap), acc))
+
+# Record block `b` as a predecessor of every successor id in `ss`.
+def xa_be_x64_pred_add(b, ss, acc):
+    if (ss is None):
+        return acc
+    else:
+        return xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, (acc.get(head(ss)) if (head(ss) in acc) else None))))
+
+# Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
+# block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
+# xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+def xa_be_x64_ft_align_m(ord, blks, bmap, align_m):
+    return xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, xa_air_v_nblks(blks), bmap, {}), align_m)
+
+# Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
+def xa_be_x64_ft_align_loop(ord, prev, pc, align_m):
+    if (ord is None):
+        return align_m
+    else:
+        bid = head(ord)
+        ps = (pc.get(bid) if (bid in pc) else None)
+        ft = (
+            al_bool((not (prev is None))) and
+            (
+                pairp(ps) and
+                (
+                    al_bool((tail(ps) is None)) and
+                    (al_equal(head(ps), prev) and (al_bool((align_m is None)) or al_bool((not (bid in align_m)))))
+                )
+            )
+        )
+        return xa_be_x64_ft_align_loop(tail(ord), bid, pc, (map_put(({} if (align_m is None) else align_m), bid, sym("ft")) if al_truthy(ft) else align_m))
+
 # Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 # `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td):
@@ -1932,7 +1971,7 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         bmap,
         use_cnt_m,
         bjoin_m,
-        tail(layout),
+        xa_be_x64_ft_align_m(head(layout), blks, bmap, tail(layout)),
         xa_be_x64_save_plan_map(xa_air_ra_res_save_plan(ra_res), {}),
         jtbl_blk_m,
         td,

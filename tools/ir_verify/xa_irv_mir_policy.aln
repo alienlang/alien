@@ -1076,7 +1076,10 @@
     (cond
       ((not framed) "")
       ((or (fx= mkind 6) (fx= mkind 7))
-       (if (null (xav-fp-base-ea base rsp framed fpm)) "" "SIB access through a frame address while a call-clobbered spill is live"))
+       (if (and (null (xav-fp-base-ea base rsp framed fpm))
+                (null (xav-fp-base-ea (if (fx= mkind 6) (xav-i3 ins) (xav-i2 ins)) rsp framed fpm)))
+         ""
+         "SIB access through a frame address while a call-clobbered spill is live"))
       ((or (fx= op 54) (fx= op 55))
        (if (and (null (xav-fp-base-ea 6 rsp framed fpm)) (null (xav-fp-base-ea 7 rsp framed fpm)))
          ""

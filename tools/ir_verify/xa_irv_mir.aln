@@ -278,7 +278,8 @@
 
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 ;; Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
+;; SSE SIB movsd/movss 196/197; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool))
@@ -286,8 +287,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 195) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..195: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 197) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..197: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -313,6 +314,14 @@
                         (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
                         (or (fx= alen 4) (xav-i32-ok-p (xav-i4 ins)))))
               (cat fn-name "@" (str idx) ": invalid SIB load operand in op " (str op)))
+             ((fx= (xav-i3 ins) 4)
+              (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
+             (t nil)))
+          ((196 197)
+           (cond
+             ((not (and (fx= alen 6) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins))
+                        (xav-i32-ok-p (xav-i4 ins)) (fixnump (nth 5 ins)) (fx>= (nth 5 ins) 0) (fx<= (nth 5 ins) 3)))
+              (cat fn-name "@" (str idx) ": invalid SSE SIB load operand in op " (str op)))
              ((fx= (xav-i3 ins) 4)
               (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op " (str op)))
              (t nil)))
