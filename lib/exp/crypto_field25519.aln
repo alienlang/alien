@@ -1,0 +1,229 @@
+;;; exp.crypto_field25519: Shared fixed-width field arithmetic for X25519 and Ed25519.
+;;; Internal to the crypto libraries. Arithmetic returns bounded but not necessarily canonical limbs.
+
+(module exp.crypto_field25519
+  (export Field make-field field-v0 field-v1 field-v2 field-v3 field-v4
+          fp-small fp-load fp-to-bytes fp-add fp-sub fp-mul fp-square
+          fp-inv fp-squares fp-chain250 fp-select x25519-raw x25519-clamp-scalar ed-d2 ed-d ed-bx ed-by ed-sqrt-minus-one
+          ed-table-store-field ed-table-masks ed-table-coord)
+
+  ;; Store radix R = 2^51 limbs; each is below R except limb 1, which is below R + 128.
+  (struct Field (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
+
+  ;; Insert one coordinate into the flat 16-entry Edwards table without temporary lists.
+  (def ed-table-store-field ((tbl (!i64-vec 320)) (a Field) (off i64)) -> (!i64-vec 320)
+    (let* (((tbl (!i64-vec 320)) (put tbl off (field-v0 a)))
+           ((tbl (!i64-vec 320)) (put tbl (fx+ off 1) (field-v1 a)))
+           ((tbl (!i64-vec 320)) (put tbl (fx+ off 2) (field-v2 a)))
+           ((tbl (!i64-vec 320)) (put tbl (fx+ off 3) (field-v3 a))))
+      (put tbl (fx+ off 4) (field-v4 a))))
+
+  ;; Generate one mask per table entry without branching on the secret digit.
+  (def- ed-make-masks ((digit i64) (m (!i64-vec 16)) (j i64)) -> (i64-vec 16)
+    (if (fx= j 16) m
+      (let (((m (!i64-vec 16)) (put m j (fxshr (fx- (fxxor j digit) 1) 8))))
+        (ed-make-masks digit m (fx+ j 1)))))
+
+  ;; Precompute masks for secret scalars; public scalars may use direct indexing.
+  (def ed-table-masks ((digit i64) (secret bool)) -> (? (i64-vec 16))
+    (if secret (ed-make-masks digit (i64-vec-make 16 0) 0) nil))
+
+  ;; Scan all 16 entries once per coordinate, accumulating five independent masked limbs.
+  (def- ed-table-scan ((tbl (i64-vec 320)) (m (i64-vec 16)) (off i64) (j i64)
+                      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> Field
+    (if (fx= j 16) (make-field v0 v1 v2 v3 v4)
+      (let ((mask (i64-vec-ref m j)))
+        (ed-table-scan tbl m (fx+ off 20) (fx+ j 1)
+          (fxor v0 (fxand mask (i64-vec-ref tbl off)))
+          (fxor v1 (fxand mask (i64-vec-ref tbl (fx+ off 1))))
+          (fxor v2 (fxand mask (i64-vec-ref tbl (fx+ off 2))))
+          (fxor v3 (fxand mask (i64-vec-ref tbl (fx+ off 3))))
+          (fxor v4 (fxand mask (i64-vec-ref tbl (fx+ off 4))))))))
+
+  ;; Read one coordinate of [digit]P, using a uniform memory schedule if masks are provided.
+  (def ed-table-coord ((tbl (i64-vec 320)) (m (? (i64-vec 16))) (digit i64) (off i64)) -> Field
+    (if (null m)
+      (let ((base (fx+ (fx* digit 20) off)))
+        (make-field (i64-vec-ref tbl base) (i64-vec-ref tbl (fx+ base 1)) (i64-vec-ref tbl (fx+ base 2))
+                    (i64-vec-ref tbl (fx+ base 3)) (i64-vec-ref tbl (fx+ base 4))))
+      (ed-table-scan tbl m off 0 0 0 0 0 0)))
+
+  ;; Construct a constant in [0, R).
+  (def fp-small ((x i64)) -> Field (make-field x 0 0 0 0))
+
+  ;; Load exactly 32 bytes, ignoring bit 255 per RFC 7748. The middle limb straddles bytes 12..19.
+  (def fp-load ((s str)) -> Field
+    (make-field
+      (fxand (bytes-u56-at s 0) 2251799813685247)
+      (fxand (fxshr (bytes-u56-at s 6) 3) 2251799813685247)
+      (fxor (fxshr (bytes-u56-at s 12) 6) (fxshl (fxand (byte s 19) 1) 50))
+      (fxand (fxshr (bytes-u56-at s 19) 1) 2251799813685247)
+      (fxand (fxshr (bytes-u56-at s 25) 4) 2251799813685247)))
+
+  ;; Pack the canonical limbs in 56-bit chunks. Each append discards bits above its word width.
+  (def- fp-store ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (let* (((buf !strbuf) (strbuf-new 32))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor v0 (fxshl v1 51))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v1 5) (fxshl v2 46))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v2 10) (fxshl v3 41))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v3 15) (fxshl v4 36))))
+           ((buf !strbuf) (strbuf-push-u32! buf (fxshr v4 20))))
+      (strbuf-to-str buf)))
+
+  ;; Add 19 tentatively. Since 0 <= a < 2p, the carry out is exactly [a >= p].
+  ;; Add 19 times that carry and drop bit 255 to encode a mod p with no conditional branch.
+  (def fp-to-bytes ((a Field)) -> str
+    (let* ((m 2251799813685247)
+           (v0 (field-v0 a)) (v1 (field-v1 a)) (v2 (field-v2 a)) (v3 (field-v3 a)) (v4 (field-v4 a))
+           (c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
+           (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51))
+           (w0 (fx+ v0 (fx* 19 q))) (w1 (fx+ v1 (fxshr w0 51))) (w2 (fx+ v2 (fxshr w1 51)))
+           (w3 (fx+ v3 (fxshr w2 51))) (w4 (fx+ v4 (fxshr w3 51))))
+      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m) (fxand w4 m))))
+
+  ;; Carry five coefficients lo[i] + R*hi[i], then fold R^5 to 19 and carry once from limb 0.
+  ;; A convolution has <= 5 low pieces per coefficient and weight <= 77, so lo < 5R and hi < 78R
+  ;; (77*(R+127)^2/R < 78R). Each incoming carry is < 79R, hence lo + carry < 84R < 2^58.
+  ;; The last coefficient has weight 5, so h4 < 5*(R+127)^2/R + 84 < 6R. Folding it adds < 114R
+  ;; to a limb < R. The last carry is < 115, keeping limb 1 strictly below R + 128.
+  (def- fp-carry ((l0 i64) (h0 i64) (l1 i64) (h1 i64) (l2 i64) (h2 i64) (l3 i64) (h3 i64) (l4 i64) (h4 i64)) -> Field
+    (let* ((m 2251799813685247)
+           (v1 (fx+ l1 (fx+ h0 (fxshr l0 51))))
+           (v2 (fx+ l2 (fx+ h1 (fxshr v1 51))))
+           (v3 (fx+ l3 (fx+ h2 (fxshr v2 51))))
+           (v4 (fx+ l4 (fx+ h3 (fxshr v3 51))))
+           (v0 (fx+ (fxand l0 m) (fx* 19 (fx+ h4 (fxshr v4 51))))))
+      (make-field (fxand v0 m) (fx+ (fxand v1 m) (fxshr v0 51)) (fxand v2 m) (fxand v3 m) (fxand v4 m))))
+
+  ;; Unroll a limb-wise operation, then reduce once. For subtraction use a-b+2p, keeping each limb nonnegative.
+  (defmacro fp-binop (op a b &rest readers)
+    (let* ((collect (lambda (self i acc)
+                      (if (< i 0) acc
+                        (let* ((read-limb (nth i readers))
+                               (x (list op (list read-limb a) (list read-limb b)))
+                               (x (if (eq op 'fx+) x (list 'fx+ x (if (= i 0) 4503599627370458 4503599627370494)))))
+                          (self self (- i 1) (cons x (cons 0 acc))))))))
+      (cons 'fp-carry (collect collect 4 nil))))
+
+  ;; Add bounded field elements and return to the limb invariant.
+  (def fp-add ((a Field) (b Field)) -> Field (fp-binop fx+ a b field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Subtract bounded field elements without a sign-dependent carry path.
+  (def fp-sub ((a Field) (b Field)) -> Field (fp-binop fx- a b field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Unroll the five folded schoolbook coefficients. Squaring visits each unordered pair once.
+  ;; Each term is an exact product of nonnegative fixnums (at most 38*(R+127) times R+127).
+  ;; fx* wraps modulo 2^61. Its bits 0..50 give the low piece; bits 51..59 plus
+  ;; 2^9*fxmulhi give the high piece, since fxmulhi is floor(product / 2^60).
+  (defmacro fp-wide (a b mode &rest readers)
+    (let* ((name (lambda (p i) (sym (cat p (str i)))))
+           (sum (lambda (self x xs) (if (null xs) x (self self (list 'fx+ x (car xs)) (cdr xs)))))
+           (loads (lambda (self i acc)
+                    (if (< i 0) acc
+                      (let* ((rd (nth i readers)) (av (name "a" i)) (bv (name "b" i))
+                             (acc (append (list (list (name "a2_" i) (list 'fx* av 2))
+                                               (list (name "b19_" i) (list 'fx* bv 19))) acc)))
+                        (self self (- i 1) (append (list (list av (list rd a)) (list bv (list rd b))) acc))))))
+           (parts (lambda (self k i binds lows mids highs)
+                    (if (= i 5)
+                      (list binds (sum sum (car lows) (cdr lows))
+                            (list 'fx+ (sum sum (car mids) (cdr mids))
+                                  (list 'fxshl (sum sum (car highs) (cdr highs)) 9)))
+                      (let ((j (mod (+ 5 (- k i)) 5)))
+                        (if (or (and (eq mode 'sq) (> i j)) (and (eq mode 'scale) (not (= i k))))
+                          (self self k (+ i 1) binds lows mids highs)
+                          (let* ((x (name (if (and (eq mode 'sq) (< i j)) "a2_" "a") i))
+                                 (y (if (eq mode 'scale) 121665 (name (if (>= (+ i j) 5) "b19_" "b") j)))
+                                 (p (name "p" (+ (* 5 k) i))))
+                            (self self k (+ i 1) (cons (list p (list 'fx* x y)) binds)
+                                  (cons (list 'fxand p 2251799813685247) lows)
+                                  (cons (list 'fxand (list 'fxshr p 51) 511) mids)
+                                  (cons (list 'fxmulhi x y) highs))))))))
+           (coeffs (lambda (self k binds args)
+                     (if (< k 0) (list 'let* binds (cons 'fp-carry args))
+                       (let ((p (parts parts k 0 nil nil nil nil)))
+                         (self self (- k 1) (append binds (car p)) (cons (nth 1 p) (cons (nth 2 p) args))))))))
+      (coeffs coeffs 4 (loads loads 4 nil) nil)))
+
+  ;; Multiply modulo p with 25 split products and a fixed carry schedule.
+  (def fp-mul ((a Field) (b Field)) -> Field (fp-wide a b mul field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Square modulo p with 15 split products rather than 25.
+  (def fp-square ((a Field)) -> Field (fp-wide a a sq field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Multiply by the public Montgomery ladder constant using five split products.
+  (def- fp-a24 ((a Field)) -> Field (fp-wide a a scale field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Select a limb with an all-zero or all-ones mask instead of a branch.
+  (def- fp-mask ((x i64) (y i64) (mask i64)) -> i64 (fxxor x (fxand mask (fxxor x y))))
+
+  ;; Select the first field element for bit 0 and the second for bit 1.
+  (def fp-select ((a Field) (b Field) (bit i64)) -> Field
+    (let ((m (fx- bit)))
+      (make-field (fp-mask (field-v0 a) (field-v0 b) m) (fp-mask (field-v1 a) (field-v1 b) m)
+                  (fp-mask (field-v2 a) (field-v2 b) m) (fp-mask (field-v3 a) (field-v3 b) m)
+                  (fp-mask (field-v4 a) (field-v4 b) m))))
+
+  ;; Repeat squaring for a public addition-chain segment length.
+  (def fp-squares ((a Field) (count i64)) -> Field
+    (if (fx= count 0) a (fp-squares (fp-square a) (fx- count 1))))
+
+  ;; Compute z^(2^250-1) and z^11, the common chain for inversion and the Edwards square root.
+  (def fp-chain250 ((z Field)) -> (pair Field Field)
+    (let* ((z2 (fp-square z)) (z8 (fp-squares z2 2))
+           (z9 (fp-mul z z8)) (z11 (fp-mul z2 z9))
+           (p5 (fp-mul (fp-square z11) z9))
+           (p10 (fp-mul (fp-squares p5 5) p5))
+           (p20 (fp-mul (fp-squares p10 10) p10))
+           (p40 (fp-mul (fp-squares p20 20) p20))
+           (p50 (fp-mul (fp-squares p40 10) p10))
+           (p100 (fp-mul (fp-squares p50 50) p50))
+           (p200 (fp-mul (fp-squares p100 100) p100))
+           (p250 (fp-mul (fp-squares p200 50) p50)))
+      (cons p250 z11)))
+
+  ;; Invert with the fixed exponent p-2; zero maps to zero for X25519.
+  (def fp-inv ((z Field)) -> Field
+    (let ((chain (fp-chain250 z))) (fp-mul (fp-squares (car chain) 5) (cdr chain))))
+
+  ;; Read a scalar bit with a byte address determined only by the public loop index.
+  (def scalar-bit ((s str) (i i64)) -> i64 (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
+
+  ;; Advance the RFC 7748 Montgomery ladder in projective coordinates with masked swaps.
+  (def- x25519-ladder ((scalar str) (u Field) (i i64) (x2 Field) (z2 Field) (x3 Field) (z3 Field) (swap i64)) -> str
+    (if (fx< i 0)
+      (let ((x (fp-select x2 x3 swap)) (z (fp-select z2 z3 swap)))
+        (fp-to-bytes (fp-mul x (fp-inv z))))
+      (let* ((bit (scalar-bit scalar i)) (s (fxxor swap bit))
+             (nx2 (fp-select x2 x3 s)) (nz2 (fp-select z2 z3 s))
+             (nx3 (fp-select x3 x2 s)) (nz3 (fp-select z3 z2 s))
+             (a (fp-add nx2 nz2)) (aa (fp-square a)) (b (fp-sub nx2 nz2)) (bb (fp-square b))
+             (e (fp-sub aa bb)) (c (fp-add nx3 nz3)) (d (fp-sub nx3 nz3))
+             (da (fp-mul d a)) (cb (fp-mul c b)) (sum (fp-add da cb)) (diff (fp-sub da cb)))
+        (x25519-ladder scalar u (fx- i 1) (fp-mul aa bb)
+          (fp-mul e (fp-add aa (fp-a24 e))) (fp-square sum)
+          (fp-mul u (fp-square diff)) bit))))
+
+  ;; Clamp a 32-byte scalar as required by the RFC 7748 Montgomery ladder and fixed-base multiplication.
+  (def x25519-clamp-scalar ((k str)) -> str
+    (cat (bytes-byte (fxand (byte k 0) 248)) (sub k 1 31) (bytes-byte (fxor (fxand (byte k 31) 127) 64))))
+
+  ;; Compute the raw RFC 7748 value on two 32-byte strings. The caller owns length and all-zero checks.
+  (def x25519-raw ((k str) (u str)) -> str
+    (let ((coord (fp-load u)))
+      (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0)))
+
+  ;; Edwards curve constant d = -121665/121666 mod p.
+  (def ed-d () -> Field (make-field 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575))
+
+  ;; Twice d for the extended-coordinate addition formula.
+  (def ed-d2 () -> Field (make-field 1859910466990425 932731440258426 1072319116312658 1815898335770999 633789495995903))
+
+  ;; RFC 8032 square root of -1, for recovering the other square-root candidate.
+  (def ed-sqrt-minus-one () -> Field (make-field 1718705420411056 234908883556509 2233514472574048 2117202627021982 765476049583133))
+
+  ;; RFC 8032 base point x coordinate.
+  (def ed-bx () -> Field (make-field 1738742601995546 1146398526822698 2070867633025821 562264141797630 587772402128613))
+
+  ;; RFC 8032 base point y coordinate (4/5 mod p).
+  (def ed-by () -> Field (make-field 1801439850948184 1351079888211148 450359962737049 900719925474099 1801439850948198)))
