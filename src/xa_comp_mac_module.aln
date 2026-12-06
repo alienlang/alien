@@ -1591,7 +1591,55 @@
   (let ((mr (xa-mod-find-privmeta forms nil nil nil nil)))
     (if (null (nth 0 mr))
       forms
-      (xa-mod-enforce-loop forms (nth 1 mr) (nth 2 mr) (nth 3 mr) chk-types-p nil))))
+      (let ((_gc (xa-mod-chk-gen-collisions forms nil)))
+        (xa-mod-enforce-loop forms (nth 1 mr) (nth 2 mr) (nth 3 mr) chk-types-p nil)))))
+
+;; Generated-name collision guard. Macro output in a `__xa_mod_top` wrapper defines global names (by design), so a
+;; same-named definition with a different form from another module or the top level would silently rebind this
+;; module's calls; such a pair is rejected. Identical copies and repeats within one scope keep last-wins.
+(def xa-mod-chk-gen-collisions (forms seen)
+  (if (null forms)
+    t
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) "")))
+      (cond
+        ((and (equal hn "__xa_mod_top") (pairp (cdr (cdr f))))
+         (let ((inner (nth 2 f)))
+           (if (and (pairp inner) (symbolp (car inner)) (equal (string-downcase (str (car inner))) "progn"))
+             (xa-mod-chk-gen-collisions (xa-mod-wrap-top-all (nth 1 f) (cdr inner) (cdr forms)) seen)
+             (xa-mod-chk-gen-collisions (cdr forms) (xa-mod-gen-note inner (nth 1 f) seen)))))
+        ((equal hn "progn") (xa-mod-chk-gen-collisions (xa-append-fast (cdr f) (cdr forms)) seen))
+        (t (xa-mod-chk-gen-collisions (cdr forms) (xa-mod-gen-note f nil seen)))))))
+
+;; Prepends `(__xa_mod_top own x)` for every form x of `xs` (in order) onto `rest`.
+(def xa-mod-wrap-top-all (own xs rest)
+  (xa-append-fast (xa-mod-wrap-top-rev own xs nil) rest))
+
+;; Wraps each form of `xs` in `(__xa_mod_top own ...)`, preserving order.
+(def xa-mod-wrap-top-rev (own xs acc)
+  (if (pairp xs)
+    (xa-mod-wrap-top-rev own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))
+    (reverse acc)))
+
+;; Records a global (`/`-free) definition `f` owned by module `own` (nil for the top level) in `seen` (name ->
+;; (own . form)); raises when a different scope already bound the name with a different form.
+(def xa-mod-gen-note (f own seen)
+  (let ((hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) "")))
+    (if (not (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
+      seen
+      (let* ((nm0 (xa-def-hdr-name (nth 1 f)))
+             (nm (if (and (symbolp nm0) (not (null nm0))) (string-downcase (str nm0)) nil))
+             (hit (if (or (null nm) (>= (string-find nm "/" 0) 0)) nil (xa-avl-get nm seen))))
+        (cond
+          ((or (null nm) (>= (string-find nm "/" 0) 0)) seen)
+          ((or (null hit) (equal (car (cdr hit)) own) (equal (cdr (cdr hit)) f)) (xa-avl-put nm (cons own f) seen))
+          (t (error (cat "Module error: generated definition `" nm "` in " (xa-mod-gen-scope own)
+                      " conflicts with the one in " (xa-mod-gen-scope (car (cdr hit)))
+                      " (macro-generated definition names are global; give each expansion a distinct name)"))))))))
+
+;; Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil.
+(def xa-mod-gen-scope (own)
+  (if (null own) "top-level code" (cat "module " (str own))))
 
 ;; Non-stripping pre-pass checking module privacy and `authcounts` before alias expansion or between macro waves.
 (def xa-mod-chk-privs-pre (forms)
