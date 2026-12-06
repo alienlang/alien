@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam|nbody] ...
 ;;;   (default: all)
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
@@ -2692,6 +2692,49 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_ddg 60,000 edge trials -O2 GC64K" "main" marker limits))
       (progn (print "[FAIL] exp_ddg edge trial build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Exercise eight strips on both one CPU and eight actual CPUs.
+(def- nbody-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((ts (sh/which "taskset")) (bin (sh/path-join tmp-dir "nbody_cores"))
+         (ready (and (not (null ts)) (fx= (at (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" "true") "") 0) 0))))
+    (if (not ready)
+      (progn (print "[SKIP] exp.nbody affinity parity: taskset or CPUs 0-7 unavailable") tally)
+      (let ((built (run-marker-check repo-dir "exp.nbody affinity build -O2"
+                     (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_nbody_test.aln" "--bin" bin) nil nil tally)))
+        (if (not (sh/file-p bin)) built
+          (let* ((p1 (sh/exec-in-dir repo-dir nil (list ts "-c" "0" bin "--call" "bh-core-transcript") ""))
+                 (p8 (sh/exec-in-dir repo-dir nil (list ts "-c" "0-7" bin "--call" "bh-core-transcript") "")))
+            (if (and (fx= (at p1 0) 0) (fx= (at p8 0) 0) (s/contains (at p1 1) "BH(theta=0)=bit-exact") (equal (at p1 1) (at p8 1)))
+              (progn (print "[PASS] exp.nbody serial == pinned 1c == pinned 8c") (cons (fx+ (car built) 1) (cdr built)))
+              (progn (print (cat "[FAIL] exp.nbody affinity parity: " (str p1) " vs " (str p8)))
+                (cons (car built) (fx+ (cdr built) 1))))))))))
+
+;; Measure RSS outside the pure test binary; GNU time needs a shell child for very fast native cases.
+(def- nbody-edge-cases ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "nbody_edge")) (time-bin (sh/which "time")) (shell (sh/which "sh"))
+         (timed (and (not (null time-bin)) (not (null shell))
+                   (fx= (at (sh/exec-in-dir repo-dir nil (list time-bin "-f" "VMHWM_KB=%M" shell "-c" "exit 0") "") 0) 0)))
+         (prefix (if timed (list time-bin "-f" "VMHWM_KB=%M" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "nbody-edge" bin) (list bin)))
+         (limits (mem-limits 16777216 134217728 (if timed 98304 0)))
+         (marker "ALL_TESTS_PASSED trials=51200 rejected=43200 finite-ok=8000")
+         (built (run-marker-check repo-dir "exp.nbody edge suite build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_nbody_edge_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not timed) (print "[SKIP] exp.nbody peak RSS: GNU time or sh not found") nil)
+    (if (not (sh/file-p bin)) built
+      (->> built
+        (run-peak-live-case prefix "exp.nbody 51,200 bounded edge cases -O2" "main" marker limits)
+        (run-peak-live-case (append prefix (list "--gc-size" "65536"))
+          "exp.nbody 51,200 bounded edge cases -O2 GC64K" "main" marker limits)))))
+
+;; Run strict module builds, deterministic oracles, and bounded malformed inputs in both heap modes.
+(def- run-nbody ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "nbody_tree" "nbody_fmm" "nbody"))
+    (transcript-parity repo-dir alien tmp-dir "exp_nbody" "tests/exp_nbody_test.aln")
+    (nbody-cores repo-dir alien tmp-dir)
+    (nbody-edge-cases repo-dir alien tmp-dir)))
+
 ;; Generates a pure cross-check against live numerical libraries without making them test dependencies.
 (def run-stats-oracle (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
@@ -4162,6 +4205,9 @@
          (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57b) t57b))
          (t57ddg (if (or all-p (equal section "ddg")) (run-ddg repo-dir alien tmp-dir t57c) t57c))
          (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57ddg) t57ddg))
+
+         (t57d (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57c) t57c))
+         (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57d) t57d))
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir t58) t58))
          (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58a) t58a))
          (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58b) t58b))
@@ -4512,6 +4558,8 @@
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "ann" "ddg" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam"))
 
@@ -4585,7 +4633,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|vector|cheb|cfd|ann|ddg|slam|nbody] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
