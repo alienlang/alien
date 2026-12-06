@@ -16,7 +16,7 @@
     DbWriteCap dbwritecap-tenant dbwritecap-principal dbwritecap-table
     LeaseCmd
     lease-authority-start lease-acquire lease-add-reader lease-done-reader lease-check-read
-    lease-renew lease-advance lease-advance-async lease-cap-valid-local-p
+    lease-renew lease-advance lease-advance-async lease-refresh lease-cap-valid-local-p
     lease-release lease-expire-ttl lease-pinned-count lease-stop
     MvccStore mvcc-new mvcc-put mvcc-get-at mvcc-current-tx)
 
@@ -403,6 +403,18 @@
       (recv-match
         ((LRepCap r v) :when (fx= r ref) v)
         ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Owner-side fence refresh: advance the lease to snap-tx; if the authority refuses (expired, revoked,
+  ;; helper readers registered, or timed out), release the stale lease FIRST so its TTL sweep can never
+  ;; fence (kill) the caller as a still-registered reader nor keep its pin alive, then mint a fresh lease.
+  (def lease-refresh ((auth (pid LeaseCmd)) (cap DbReadCap) (tenant str) (principal str)
+                      (snap-tx i64) (ttl-ms i64)) -> (res/Result DbReadCap str) (!io !actors)
+    (match (lease-advance auth cap snap-tx ttl-ms)
+      ((res/Ok cap1) (res/Ok cap1))
+      ((res/Err _)
+       (progn
+         (lease-release auth cap nil)
+         (lease-acquire auth tenant principal snap-tx ttl-ms)))))
 
   ;; Fire-and-forget monotonic snap-tx watermark advance; returns updated DbReadCap (old watermark <= new-snap-tx stays pinned).
   (def lease-advance-async ((auth (pid LeaseCmd)) (cap DbReadCap) (new-snap-tx i64)) -> DbReadCap !actors
