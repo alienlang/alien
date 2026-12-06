@@ -1524,6 +1524,7 @@ def xrt_compiler_modules():
         "src/xa_acr_dirty_io.aln",
         "src/xa_acr_dirty_io_pool.aln",
         "src/xa_acr_reactor.aln",
+        "src/xa_acr_reactor_tcp.aln",
         "src/xa_acr_par.aln",
         "src/xa_acr_pass.aln",
         "src/xa_acr_compile.aln",

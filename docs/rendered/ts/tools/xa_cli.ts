@@ -188,6 +188,7 @@ export function xacCompilerModules(): XacStrlist {
     "xa_acr_dirty_io.aln",
     "xa_acr_dirty_io_pool.aln",
     "xa_acr_reactor.aln",
+    "xa_acr_reactor_tcp.aln",
     "xa_acr_par.aln",
     "xa_acr_pass.aln",
     "xa_acr_compile.aln",

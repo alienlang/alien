@@ -219,17 +219,20 @@ run_actor_bench() {
   pick_median_line "$samples"
 }
 
-# Run HTTP/1.1 keep-alive benchmark against one server across RUNS iterations, verifying checksum on every run
+# Run HTTP/1.1 keep-alive benchmark against one server across RUNS iterations, verifying checksum on every run.
+# The workload is http_ka (byte-identical requests) or http_ka_varied (a unique X-Request-Id header per request).
 # Run each set in a subshell so the EXIT trap owns the server PID on error too.
 run_http_bench() (
-  local lang="$1" SERVER_PID=""
-  shift
+  local lang="$1" wl="$2" SERVER_PID=""
+  shift 2
   trap stop_http_server EXIT
-  local samples="$WORK_DIR/samples_http_ka_${lang}.txt"
+  local vary=0
+  [ "$wl" = "http_ka_varied" ] && vary=1
+  local samples="$WORK_DIR/samples_${wl}_${lang}.txt"
   : > "$samples"
 
   for r in $(seq 1 "$RUNS"); do
-    local srv_log="$WORK_DIR/srv_${lang}_${r}.log"
+    local srv_log="$WORK_DIR/srv_${wl}_${lang}_${r}.log"
     : > "$srv_log"
     "$@" > "$srv_log" 2>&1 &
     SERVER_PID=$!
@@ -241,21 +244,21 @@ run_http_bench() (
         [ -n "$port" ] && break
       fi
       if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-        echo "FAIL [$lang/http_ka run $r]: server exited prematurely" >&2
+        echo "FAIL [$lang/$wl run $r]: server exited prematurely" >&2
         cat "$srv_log" >&2
         exit 1
       fi
       sleep 0.02
     done
     if [ -z "$port" ]; then
-      echo "FAIL [$lang/http_ka run $r]: server never printed READY <port>" >&2
+      echo "FAIL [$lang/$wl run $r]: server never printed READY <port>" >&2
       cat "$srv_log" >&2
       exit 1
     fi
 
-    local lg_out="$WORK_DIR/lg_${lang}_${r}.txt"
-    if ! GOMAXPROCS=8 "$WORK_DIR/http_loadgen" "$port" "$HTTP_CLIENTS" "$HTTP_REQS" > "$lg_out"; then
-      echo "FAIL [$lang/http_ka run $r]: load generator failed" >&2
+    local lg_out="$WORK_DIR/lg_${wl}_${lang}_${r}.txt"
+    if ! GOMAXPROCS=8 "$WORK_DIR/http_loadgen" "$port" "$HTTP_CLIENTS" "$HTTP_REQS" "$vary" > "$lg_out"; then
+      echo "FAIL [$lang/$wl run $r]: load generator failed" >&2
       cat "$lg_out" >&2
       exit 1
     fi
@@ -271,7 +274,7 @@ run_http_bench() (
     local res_line
     res_line="$(grep '^RESULT ' "$lg_out" | tail -n1 || true)"
     if [ -z "$res_line" ]; then
-      echo "FAIL [$lang/http_ka run $r]: missing loadgen RESULT line" >&2
+      echo "FAIL [$lang/$wl run $r]: missing loadgen RESULT line" >&2
       cat "$lg_out" >&2
       exit 1
     fi
@@ -279,7 +282,7 @@ run_http_bench() (
     got_chk="$(get_kv "$res_line" checksum)"
     elapsed_ns="$(get_kv "$res_line" elapsed_ns)"
     if [ "$got_chk" != "$EXP_HTTP_CHK" ]; then
-      echo "FAIL [$lang/http_ka run $r]: checksum mismatch got=$got_chk expected=$EXP_HTTP_CHK" >&2
+      echo "FAIL [$lang/$wl run $r]: checksum mismatch got=$got_chk expected=$EXP_HTTP_CHK" >&2
       exit 1
     fi
     echo "$elapsed_ns $res_line vmhwm_kb=$rss_kb" >> "$samples"
@@ -303,7 +306,7 @@ declare -A LANG_LABEL=(
   [rust]="Rust (std)"
 )
 
-echo "=== [1/5] Running pingpong (rounds=$PP_ROUNDS, hops=$((PP_ROUNDS*2)), median of $RUNS) ==="
+echo "=== [1/6] Running pingpong (rounds=$PP_ROUNDS, hops=$((PP_ROUNDS*2)), median of $RUNS) ==="
 RES[pingpong:alien]="$(run_actor_bench alien pingpong "$EXP_PP_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- pingpong "$PP_ROUNDS")"
 RES[pingpong:go]="$(run_actor_bench go pingpong "$EXP_PP_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" pingpong "$PP_ROUNDS")"
 RES[pingpong:erl]="$(run_actor_bench erl pingpong "$EXP_PP_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra pingpong "$PP_ROUNDS")"
@@ -315,7 +318,7 @@ RES[pingpong:rust]="$(run_actor_bench rust pingpong "$EXP_PP_CHK" "$WORK_DIR/ben
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[pingpong:$l]}"; done
 
 echo ""
-echo "=== [2/5] Running ring (N=$RING_N, M=$RING_M, hops=$EXP_RING_CHK, median of $RUNS) ==="
+echo "=== [2/6] Running ring (N=$RING_N, M=$RING_M, hops=$EXP_RING_CHK, median of $RUNS) ==="
 RES[ring:alien]="$(run_actor_bench alien ring "$EXP_RING_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- ring "$RING_N" "$RING_M")"
 RES[ring:go]="$(run_actor_bench go ring "$EXP_RING_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" ring "$RING_N" "$RING_M")"
 RES[ring:erl]="$(run_actor_bench erl ring "$EXP_RING_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra ring "$RING_N" "$RING_M")"
@@ -327,7 +330,7 @@ RES[ring:rust]="$(run_actor_bench rust ring "$EXP_RING_CHK" "$WORK_DIR/bench_rus
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[ring:$l]}"; done
 
 echo ""
-echo "=== [3/5] Running fanout (N=$FANOUT_GREEN_N green / N=$FANOUT_OSTHREAD_N OS-thread, median of $RUNS) ==="
+echo "=== [3/6] Running fanout (N=$FANOUT_GREEN_N green / N=$FANOUT_OSTHREAD_N OS-thread, median of $RUNS) ==="
 RES[fanout:alien]="$(run_actor_bench alien fanout "$EXP_FANOUT_GREEN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- fanout "$FANOUT_GREEN_N")"
 RES[fanout:go]="$(run_actor_bench go fanout "$EXP_FANOUT_GREEN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" fanout "$FANOUT_GREEN_N")"
 RES[fanout:erl]="$(run_actor_bench erl fanout "$EXP_FANOUT_GREEN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra fanout "$FANOUT_GREEN_N")"
@@ -339,7 +342,7 @@ RES[fanout:rust]="$(run_actor_bench rust fanout "$EXP_FANOUT_OS_CHK" "$WORK_DIR/
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[fanout:$l]}"; done
 
 echo ""
-echo "=== [4/5] Running churn (N=$CHURN_N, batch=$CHURN_BATCH, median of $RUNS) ==="
+echo "=== [4/6] Running churn (N=$CHURN_N, batch=$CHURN_BATCH, median of $RUNS) ==="
 RES[churn:alien]="$(run_actor_bench alien churn "$EXP_CHURN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- churn "$CHURN_N" "$CHURN_BATCH")"
 RES[churn:go]="$(run_actor_bench go churn "$EXP_CHURN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" churn "$CHURN_N" "$CHURN_BATCH")"
 RES[churn:erl]="$(run_actor_bench erl churn "$EXP_CHURN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra churn "$CHURN_N" "$CHURN_BATCH")"
@@ -351,16 +354,25 @@ RES[churn:rust]="$(run_actor_bench rust churn "$EXP_CHURN_CHK" "$WORK_DIR/bench_
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[churn:$l]}"; done
 
 echo ""
-echo "=== [5/5] Running http_ka (${HTTP_CLIENTS} clients x ${HTTP_REQS} reqs = $((HTTP_CLIENTS*HTTP_REQS)) reqs, median of $RUNS) ==="
-RES[http_ka:alien]="$(run_http_bench alien env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- http_server 0)"
-RES[http_ka:go]="$(run_http_bench go env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" http_server 0)"
-RES[http_ka:erl]="$(run_http_bench erl erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra http_server 0)"
-if [ "$HAVE_NODE" -eq 1 ]; then
-  RES[http_ka:node]="$(run_http_bench node env WORKERS="$WORKERS" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" http_server 0 "$WORKERS")"
-fi
-RES[http_ka:c]="$(run_http_bench c "$WORK_DIR/bench_c" http_server 0)"
-RES[http_ka:rust]="$(run_http_bench rust "$WORK_DIR/bench_rust" http_server 0)"
-for l in "${LANGS[@]}"; do echo "  [$l] ${RES[http_ka:$l]}"; done
+echo "=== [5/6] Running http_ka (${HTTP_CLIENTS} clients x ${HTTP_REQS} reqs = $((HTTP_CLIENTS*HTTP_REQS)) reqs, median of $RUNS) ==="
+# Run both HTTP workloads (byte-identical requests, then a unique X-Request-Id per request) against every server.
+run_http_workload() {
+  local wl="$1"
+  RES[$wl:alien]="$(run_http_bench alien "$wl" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- http_server 0)"
+  RES[$wl:go]="$(run_http_bench go "$wl" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" http_server 0)"
+  RES[$wl:erl]="$(run_http_bench erl "$wl" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra http_server 0)"
+  if [ "$HAVE_NODE" -eq 1 ]; then
+    RES[$wl:node]="$(run_http_bench node "$wl" env WORKERS="$WORKERS" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" http_server 0 "$WORKERS")"
+  fi
+  RES[$wl:c]="$(run_http_bench c "$wl" "$WORK_DIR/bench_c" http_server 0)"
+  RES[$wl:rust]="$(run_http_bench rust "$wl" "$WORK_DIR/bench_rust" http_server 0)"
+  for l in "${LANGS[@]}"; do echo "  [$l] ${RES[$wl:$l]}"; done
+}
+run_http_workload http_ka
+
+echo ""
+echo "=== [6/6] Running http_ka_varied (unique X-Request-Id per request, ${HTTP_CLIENTS} clients x ${HTTP_REQS} reqs, median of $RUNS) ==="
+run_http_workload http_ka_varied
 
 # Helper for floating-point division via awk
 fdiv() {
@@ -452,18 +464,20 @@ jesc() {
   echo "      }"
   echo "    },"
 
-  # http_ka
-  echo "    \"http_ka\": {"
-  echo "      \"params\": {\"clients\": $HTTP_CLIENTS, \"reqs_per_client\": $HTTP_REQS, \"total_reqs\": $((HTTP_CLIENTS*HTTP_REQS)), \"expected_checksum\": $EXP_HTTP_CHK},"
-  echo "      \"results\": {"
-  for idx in "${!LANGS[@]}"; do
-    l="${LANGS[$idx]}"
-    line="${RES[http_ka:$l]}"
-    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
-    echo "        \"$l\": {\"req_per_sec\": $(get_kv "$line" req_per_sec), \"p50_us\": $(get_kv "$line" p50_us), \"p99_us\": $(get_kv "$line" p99_us), \"max_us\": $(get_kv "$line" max_us), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"server_vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+  # http_ka (byte-identical requests) and http_ka_varied (unique X-Request-Id per request)
+  for wl in http_ka http_ka_varied; do
+    echo "    \"$wl\": {"
+    echo "      \"params\": {\"clients\": $HTTP_CLIENTS, \"reqs_per_client\": $HTTP_REQS, \"total_reqs\": $((HTTP_CLIENTS*HTTP_REQS)), \"varied_request_id\": $([ "$wl" = "http_ka_varied" ] && echo true || echo false), \"expected_checksum\": $EXP_HTTP_CHK},"
+    echo "      \"results\": {"
+    for idx in "${!LANGS[@]}"; do
+      l="${LANGS[$idx]}"
+      line="${RES[$wl:$l]}"
+      comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+      echo "        \"$l\": {\"req_per_sec\": $(get_kv "$line" req_per_sec), \"p50_us\": $(get_kv "$line" p50_us), \"p99_us\": $(get_kv "$line" p99_us), \"max_us\": $(get_kv "$line" max_us), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"server_vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+    done
+    echo "      }"
+    if [ "$wl" = "http_ka" ]; then echo "    },"; else echo "    }"; fi
   done
-  echo "      }"
-  echo "    }"
   echo "  }"
   echo "}"
 } > "$OUT_JSON"
@@ -525,13 +539,15 @@ for l in "${LANGS[@]}"; do
 done
 echo ""
 
-# Row 5: http_ka
-printf "| \`http_ka\` (%dx%d = %d reqs) | req/s (p50 / p99 us) |" "$HTTP_CLIENTS" "$HTTP_REQS" "$((HTTP_CLIENTS*HTTP_REQS))"
-for l in "${LANGS[@]}"; do
-  line="${RES[http_ka:$l]}"
-  printf " %s (%s / %s us) |" "$(get_kv "$line" req_per_sec)" "$(get_kv "$line" p50_us)" "$(get_kv "$line" p99_us)"
+# Rows 5 and 6: http_ka and http_ka_varied
+for wl in http_ka http_ka_varied; do
+  printf "| \`%s\` (%dx%d = %d reqs) | req/s (p50 / p99 us) |" "$wl" "$HTTP_CLIENTS" "$HTTP_REQS" "$((HTTP_CLIENTS*HTTP_REQS))"
+  for l in "${LANGS[@]}"; do
+    line="${RES[$wl:$l]}"
+    printf " %s (%s / %s us) |" "$(get_kv "$line" req_per_sec)" "$(get_kv "$line" p50_us)" "$(get_kv "$line" p99_us)"
+  done
+  echo ""
 done
-echo ""
 
 echo ""
 echo "Saved structured JSON results to: $OUT_JSON"
