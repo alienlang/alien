@@ -2121,6 +2121,10 @@ pub fn xa_be_a64_sys_num(sname: Val) -> Val {
         82
     } else if (sname == "fdatasync") {
         83
+    } else if (sname == "io_uring_setup") {
+        425
+    } else if (sname == "io_uring_enter") {
+        426
     } else if (sname == "exit") {
         93
     } else if (sname == "exit_group") {

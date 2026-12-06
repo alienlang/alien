@@ -8858,6 +8858,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-find-json-special") ||
           al_equal(nm, "ffi-skip-json-ws") ||
           al_equal(nm, "ffi-span-eq") ||
+          al_equal(nm, "ffi-scan-copy-json-str") ||
+          al_equal(nm, "ffi-parse-i64-to") ||
           al_equal(nm, "ffi-read-f64-vec") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||
@@ -8866,7 +8868,16 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-f64-dot-ptr") ||
           al_equal(nm, "ffi-f64-dot-norm-ptr"))) {
           return "ffi";
-        } else if ((al_equal(nm, "fd-pread") || al_equal(nm, "fd-pread-u8") || al_equal(nm, "fd-size"))) {
+        } else if ((al_equal(nm, "fd-pread") ||
+          al_equal(nm, "fd-pread-u8") ||
+          al_equal(nm, "fd-size") ||
+          al_equal(nm, "fd-mmap-ro") ||
+          al_equal(nm, "fd-munmap") ||
+          al_equal(nm, "fd-mmap-len") ||
+          al_equal(nm, "fd-mmap-read-u8") ||
+          al_equal(nm, "fd-mmap-read-i64") ||
+          al_equal(nm, "fd-mmap-read-i64-vec") ||
+          al_equal(nm, "fd-mmap-read-f64-vec"))) {
           return "fs-ro";
         } else if ((al_equal(nm, "fd-open") ||
           al_equal(nm, "fd-close") ||
@@ -8973,6 +8984,10 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "unix-write-bounded") ||
           al_equal(nm, "unix-close"))) {
           return "net";
+        } else if ((al_equal(nm, "uring-probe") || al_equal(nm, "uring-batch-pread-u8"))) {
+          return "fs-ro";
+        } else if (al_equal(nm, "uring-batch-pwrite-sync")) {
+          return "fs-rw";
         } else {
           return null;
         }

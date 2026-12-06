@@ -85,21 +85,16 @@
   (let ((s (sort-i64 xs)))
     (nth (fx/ (len s) 2) s)))
 
-;; Resolves the native alien-ml-rt binary, building a fresh -O3 -march=native binary if needed.
+;; Resolves the native alien-ml-rt binary: an explicit ALIEN_ML_RT_BIN, else `rt/rt-build-daemon`, whose
+;; content-hash cache rebuilds whenever any ext/ml source changes (a bare build/ path can be stale, which
+;; tests/ml/m12_rt_daemon_freshness_test lints for).
 (def- resolve-rt-bin! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
     (cond
       ((and (stringp env-bin) (fx> (len env-bin) 0))
        (if (sh/file-p env-bin) env-bin (error (cat "ALIEN_ML_RT_BIN not found: " env-bin))))
-      (t
-       (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
-              (gcc (sh/sys-which "gcc"))
-              (_g (assert-true "gcc available" (not (null gcc))))
-              (rc (sh/exec-cmd (list gcc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                     "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
-                                     "-o" out-bin "-pthread" "-ldl" "-lm") "")))
-         (assert-eq (cat "compile alien-ml-rt: " (at rc 2)) 0 (at rc 0))
-         out-bin)))))
+      ((sh/file-p "ext/ml/alien_ml_rt.c") (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil))))))
 
 ;; Creates an executable shell wrapper setting env-assign before execing rt-bin.
 (def- make-rt-wrapper! ((tmpdir str) (tag str) (rt-bin str) (env-assign str)) -> str (!fs !exec !try)

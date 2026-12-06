@@ -614,7 +614,7 @@
 
   ;; Decodes %XX escapes, rejecting malformed escapes, NUL, an encoded '/', control bytes and invalid UTF-8.
   (def pct-decode ((s str)) -> (r/Result str str)
-    (pct-loop s 0 (len s) 0 nil))
+    (pct-loop s 0 (len s) 0 (strbuf-new (len s))))
 
   ;; Decodes a file:// URI (empty or localhost authority) to an absolute path, refusing remote hosts, queries,
   ;; fragments, NUL, encoded slashes and "." or ".." segments.

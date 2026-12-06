@@ -854,6 +854,8 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-skip-json-ws") ||
 			alEqual(s, "ffi-span-eq") ||
 			alEqual(s, "ffi-copy-at") ||
+			alEqual(s, "ffi-scan-copy-json-str") ||
+			alEqual(s, "ffi-parse-i64-to") ||
 			alEqual(s, "ffi-read-f64-vec") ||
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||
@@ -964,7 +966,9 @@ func xalBuiltinArityProblem(hd any, args any) any {
 // Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
-	return (alEq(op, alSym("bytes-find-non-ascii")) || alEq(op, alSym("u8-vec-copy-str")))
+	return (alEq(op, alSym("bytes-find-non-ascii")) ||
+		alEq(op, alSym("u8-vec-copy-str")) ||
+		alEq(op, alSym("strbuf-push-backref!")))
 }
 
 // Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.

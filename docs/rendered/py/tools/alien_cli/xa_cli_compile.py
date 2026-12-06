@@ -615,7 +615,7 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
     r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"))
     r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"))
-    lse_f = (xac_a64_lse_flag(opts) if al_truthy(xac_a64_target_p(opts)) else None)
+    lse_f = (xac_a64_lse_flag(opts) if al_truthy(xac_any_a64_target_p(opts)) else None)
     r2d = (cons(lse_f, r2c) if (not (lse_f is None)) else r2c)
     r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2d)
     r4 = xac_push_opt_kv(r3, "--file", opts.get("file"))

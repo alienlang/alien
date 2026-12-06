@@ -34,6 +34,9 @@
   (import acr_http :as http)
   (import acr_ws :as ws)
   (import acr_supervisor :as sup)
+  (import acr_observer_http :only (QueryParamRes QpMissing QpFound QpDuplicate parse-nonneg-i64 parse-pos-i64
+                                   const-time-eq-p origin-loopback-syntax-p allowed-origin-p host-header-ok-p
+                                   parse-unique-query-param json-str html-escape-str json-escape-str bytes-to-hex))
 
   ;; ---------------------------------------------------------------------------
   ;; Public Data Structures & Type Aliases
@@ -116,10 +119,10 @@
   ;; Opaque HTTP server handle map returned by lib/acr_http.aln.
   (type HttpSrvHandle (map sym (or i64 ObsTargetPid)))
 
-  ;; Running observer instance handle returned by observer-start / observer-start-opts.
+  ;; Running observer instance handle returned by observer-start / observer-start-opts. router is the
+  ;; stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
   (struct Observer
-    (engine (pid ObsCmd))
-    (engine-sup (pid sup/SupCtl))
+    (router (pid ObsCmd))
     (http-port i64)
     (ws-port i64)
     (http-srv HttpSrvHandle)
@@ -155,12 +158,6 @@
     (count i64)
     (q-len i64))
 
-  ;; Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
-  (data QueryParamRes
-    (QpMissing)
-    (QpFound (val str))
-    (QpDuplicate))
-
   ;; Internal mutable-by-recursion state owned exclusively by the observer engine actor.
   (struct ObsState
     (start-ns i64)
@@ -189,16 +186,13 @@
     (crashes i64)
     (ws-subs (map (pid WsSubCmd) i64)))
 
-  ;; Startup handshake message delivered from the supervised engine actor to observer-start-opts.
-  (data ObsReadyMsg
-    (ObsEngineReady (engine (pid ObsCmd))))
-
   ;; Messages sent from the observer engine to a per-client WebSocket pusher actor.
   (data WsSubCmd
     (WsPushJson (payload str))
     (WsSubStop))
 
-  ;; Messages accepted by the observer engine actor (each RPC carries a unique correlation ref).
+  ;; Messages accepted by the observer engine actor through its router (each RPC carries a unique
+  ;; correlation ref). ObsEngineUp, ObsGetEngine and ObsRouterStop are answered by the router itself.
   (data ObsCmd
     (ObsSetHttpPort (reply-to (pid ObsReply)) (ref i64) (port i64))
     (ObsGetHttpPort (reply-to (pid ObsReply)) (ref i64))
@@ -225,7 +219,11 @@
     (ObsWsAttach (reply-to (pid ObsReply)) (ref i64) (sub (pid WsSubCmd)))
     (ObsWsAck (sub (pid WsSubCmd)))
     (ObsWsDetach (sub (pid WsSubCmd)))
-    (ObsShutdown (reply-to (pid ObsReply)) (ref i64)))
+    (ObsShutdown (reply-to (pid ObsReply)) (ref i64))
+    (ObsEngineUp (engine (pid ObsCmd)))
+    (ObsPushHttpPort (port i64))
+    (ObsGetEngine (reply-to (pid ObsReply)) (ref i64))
+    (ObsRouterStop (reply-to (pid ObsReply)) (ref i64)))
 
   ;; Correlated replies sent back from the observer engine actor to callers.
   (data ObsReply
@@ -238,62 +236,20 @@
     (ObsTreeReply (ref i64) (nodes (list ObsSupNode)))
     (ObsEventsReply (ref i64) (events (list ObsEvent)))
     (ObsJsonReply (ref i64) (json str))
-    (ObsKillReply (ref i64) (status i64) (json str)))
+    (ObsKillReply (ref i64) (status i64) (json str))
+    (ObsEngineReply (ref i64) (engine (pid ObsCmd))))
 
   ;; ---------------------------------------------------------------------------
   ;; Escaping & Formatting Helpers (Pure)
   ;; ---------------------------------------------------------------------------
 
-  ;; Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
-  (def- hex-digit ((n i64)) -> str
-    (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
-
-  ;; Escape a single byte according to RFC 8259 JSON string rules.
-  (def- json-escape-byte ((b i64)) -> str
-    (cond
-      ((fx= b 34) "\\\"")
-      ((fx= b 92) "\\\\")
-      ((fx= b 8) "\\b")
-      ((fx= b 12) "\\f")
-      ((fx= b 10) "\\n")
-      ((fx= b 13) "\\r")
-      ((fx= b 9) "\\t")
-      ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
-      (t (bytes-byte b))))
-
-  ;; Tail-recursively escape bytes of s for RFC 8259 JSON string output.
-  (def- json-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (json-escape-loop s (fx+ i 1) n (cons (json-escape-byte (byte s i)) acc))))
-
   ;; Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
   (def obs-json-escape ((s str)) -> str
-    (json-escape-loop s 0 (len s) nil))
-
-  ;; Wrap string s in double quotes with full RFC 8259 JSON escaping.
-  (def- json-str ((s str)) -> str
-    (cat "\"" (obs-json-escape s) "\""))
-
-  ;; Escape a single byte for safe HTML text and attribute rendering (XSS prevention).
-  (def- html-escape-byte ((b i64)) -> str
-    (cond
-      ((fx= b 38) "&amp;")
-      ((fx= b 60) "&lt;")
-      ((fx= b 62) "&gt;")
-      ((fx= b 34) "&quot;")
-      ((fx= b 39) "&#39;")
-      (t (bytes-byte b))))
-
-  ;; Tail-recursively escape bytes of s for HTML XSS safety.
-  (def- html-escape-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (html-escape-loop s (fx+ i 1) n (cons (html-escape-byte (byte s i)) acc))))
+    (json-escape-str s))
 
   ;; Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
   (def obs-html-escape ((s str)) -> str
-    (html-escape-loop s 0 (len s) nil))
+    (html-escape-str s))
 
   ;; Join a list of strings with separator sep using O(n) tail recursion.
   (def- join-str-loop ((xs (list str)) (sep str) (first bool) (acc (list str))) -> str
@@ -322,93 +278,10 @@
     (let ((d (/ (- (sys-time-ns) start-ns) 1000000)))
       (if (fx< d 0) 0 d)))
 
-  ;; Encode raw binary bytes as a lowercase hexadecimal string.
-  (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((v (byte b i)))
-        (bytes-to-hex-loop b (fx+ i 1) n
-          (cons (hex-digit (fxand v 15))
-            (cons (hex-digit (fxshr v 4)) acc))))))
-
   ;; Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
   (def- generate-kill-token () -> str !fs-ro
     (let ((raw (ws/acr-ws-rand-bytes 16)))
-      (bytes-to-hex-loop raw 0 (len raw) nil)))
-
-  ;; Constant-time byte comparison loop accumulating XOR differences across all bytes.
-  (def- const-time-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n)
-      (fx= diff 0)
-      (const-time-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
-
-  ;; Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
-  (def- const-time-eq-p ((a str) (b str)) -> bool
-    (let ((na (len a)) (nb (len b)))
-      (if (or (fx<= na 0) (not (fx= na nb)))
-        nil
-        (const-time-eq-loop a b 0 na 0))))
-
-  ;; Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
-  ;; Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).
-  (def- parse-nonneg-i64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((c (byte s i)))
-        (if (or (fx< c 48) (fx> c 57))
-          -1
-          (let ((d (fx- c 48)))
-            (if (or (fx> acc 115292150460684697)
-                    (and (fx= acc 115292150460684697) (fx> d 5)))
-              -1
-              (parse-nonneg-i64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
-
-  ;; Parse s as a non-negative 61-bit fixnum, returning -1 on empty, non-decimal, or overflow.
-  (def- parse-nonneg-i64 ((s str)) -> i64
-    (if (fx<= (len s) 0)
-      -1
-      (parse-nonneg-i64-loop s 0 (len s) 0)))
-
-  ;; Parse s as a strictly positive 61-bit fixnum (1 .. 2^60 - 1), returning -1 on invalid/overflow.
-  (def- parse-pos-i64 ((s str)) -> i64
-    (let ((v (parse-nonneg-i64 s)))
-      (if (fx<= v 0) -1 v)))
-
-  ;; Validate that an Origin header (if non-empty) has valid loopback http:// syntax with port 1..65535.
-  (def- origin-loopback-syntax-p ((origin str)) -> bool
-    (let ((n (len origin)))
-      (if (fx= n 0)
-        t
-        (let* ((port-str
-                 (cond
-                   ((and (fx> n 17) (equal (sub origin 0 17) "http://127.0.0.1:"))
-                    (sub origin 17 n))
-                   ((and (fx> n 17) (equal (sub origin 0 17) "http://localhost:"))
-                    (sub origin 17 n))
-                   ((and (fx> n 13) (equal (sub origin 0 13) "http://[::1]:"))
-                    (sub origin 13 n))
-                   ((or (equal origin "http://127.0.0.1")
-                        (equal origin "http://localhost")
-                        (equal origin "http://[::1]"))
-                    "80")
-                   (t "")))
-               (p (parse-pos-i64 port-str)))
-          (and (fx>= p 1) (fx<= p 65535))))))
-
-  ;; Validate that an Origin header (if non-empty) exactly matches our bound loopback HTTP origin.
-  (def- allowed-origin-p ((origin str) (http-port i64)) -> bool
-    (cond
-      ((fx= (len origin) 0) t)
-      ((or (fx<= http-port 0) (fx> http-port 65535)) nil)
-      (t
-       (let ((pstr (str http-port)))
-         (or (equal origin (cat "http://127.0.0.1:" pstr))
-             (equal origin (cat "http://localhost:" pstr))
-             (equal origin (cat "http://[::1]:" pstr))
-             (and (fx= http-port 80)
-                  (or (equal origin "http://127.0.0.1")
-                      (equal origin "http://localhost")
-                      (equal origin "http://[::1]"))))))))
+      (bytes-to-hex raw)))
 
   ;; Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
   (def- parse-pid-parts ((p ObsTargetPid)) -> (pair i64 i64)
@@ -426,31 +299,6 @@
               (if (or (fx< node-id 0) (fx< local-id 0))
                 (cons -1 -1)
                 (cons node-id local-id))))))))
-
-  ;; Scan an entire HTTP query string for key, detecting missing, unique, or duplicate occurrences.
-  (def- find-unique-query-param-loop ((q str) (pos i64) (qlen i64) (key str) (klen i64)
-                                      (prefix str) (plen i64) (found bool) (val str)) -> QueryParamRes
-    (if (fx>= pos qlen)
-      (if found (QpFound val) (QpMissing))
-      (let* ((amp (string-find q "&" pos))
-             (seg-end (if (fx>= amp 0) amp qlen))
-             (seg-len (fx- seg-end pos))
-             (next-pos (if (fx>= amp 0) (fx+ amp 1) qlen))
-             (is-kv (and (fx>= seg-len plen) (equal (sub q pos (fx+ pos plen)) prefix)))
-             (is-bare (and (fx= seg-len klen) (equal (sub q pos seg-end) key))))
-        (cond
-          ((or is-kv is-bare)
-           (if found
-             (QpDuplicate)
-             (find-unique-query-param-loop q next-pos qlen key klen prefix plen t
-               (if is-kv (sub q (fx+ pos plen) seg-end) ""))))
-          (t
-           (find-unique-query-param-loop q next-pos qlen key klen prefix plen found val))))))
-
-  ;; Extract a unique query parameter value for key, returning QpDuplicate if repeated.
-  (def- parse-unique-query-param ((q str) (key str)) -> QueryParamRes
-    (let ((prefix (cat key "=")))
-      (find-unique-query-param-loop q 0 (len q) key (len key) prefix (len prefix) nil "")))
 
   ;; ---------------------------------------------------------------------------
   ;; Bounded Ring Buffer Operations (Pure, O(1) Push, Strictly Bounded Memory)
@@ -912,41 +760,42 @@
         (has (obsstate-sup-pid-to-id st) target)
         (has (obsstate-ws-subs st) (as-ws-sub-key target))))
 
-  ;; Install at most one active watch for target: local link (ref 0) or remote monitor (ref > 0).
+  ;; Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
+  ;; target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
+  ;; a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
   (def- ensure-monitored ((mon (map ObsTargetPid i64)) (target ObsTargetPid) (my-node i64)) -> (map ObsTargetPid i64) !actors
     (cond
-      ((has mon target) mon)
+      ((has mon target) (if (fx< (get mon target) 0) (put mon target 0) mon))
       ((is-remote-pid-p target my-node)
        (let ((mref (monitor target)))
          (put mon target (if (numberp mref) (fx+ mref 0) 0))))
       (t
        (progn
-         (sup/link target)
+         (monitor target)
          (put mon target 0)))))
 
-  ;; Remove runtime watch and monitored map entry for target (unlink for local, demonitor for remote).
+  ;; Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
+  ;; it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
   (def- unwatch-target ((mon (map ObsTargetPid i64)) (target ObsTargetPid))
                        -> (map ObsTargetPid i64) !actors
-    (if (not (has mon target))
-      mon
-      (let ((mref (get mon target)))
-        (if (fx> mref 0)
-          (__acr_rt_demonitor mref)
-          (sup/unlink target))
-        (del mon target))))
+    (cond
+      ((not (has mon target)) mon)
+      ((fx<= (get mon target) 0) (put mon target -1))
+      (t (progn (__acr_rt_demonitor (get mon target)) (del mon target)))))
 
-  ;; Tear down all active runtime watches on observer engine shutdown so no linked target gets exit notices.
+  ;; Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
   (def- unwatch-all-loop ((ks (list ObsTargetPid)) (mon (map ObsTargetPid i64))) -> bool !actors
     (if (null ks)
       t
-      (let ((k (car ks)))
-        (if (has mon k)
-          (let ((mref (get mon k)))
-            (if (fx> mref 0)
-              (__acr_rt_demonitor mref)
-              (sup/unlink k)))
-          nil)
+      (progn
+        (if (and (has mon (car ks)) (fx> (get mon (car ks)) 0)) (__acr_rt_demonitor (get mon (car ks))) nil)
         (unwatch-all-loop (cdr ks) mon))))
+
+  ;; Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
+  (def- active-watch-count ((ks (list ObsTargetPid)) (mon (map ObsTargetPid i64)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (active-watch-count (cdr ks) mon (if (fx>= (get mon (car ks)) 0) (fx+ acc 1) acc))))
 
   ;; Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
   (def- handle-down-notice ((st ObsState) (dead-pid ObsTargetPid) (reason sym)) -> ObsState (!io !actors !try)
@@ -955,7 +804,7 @@
            (is-crash (and (not (eq reason 'normal)) (not (eq reason 'shutdown))))
            ;; Clear runtime watch & tracking once DOWN/exit fires.
            (mon0 (obsstate-monitored st))
-           (mon1 (if (has mon0 dead-pid) (unwatch-target mon0 dead-pid) mon0))
+           (mon1 (if (has mon0 dead-pid) (del mon0 dead-pid) mon0))
            ;; Drop dead WebSocket subscriber if dead-pid is one.
            (subs0 (obsstate-ws-subs st))
            (sub-key (as-ws-sub-key dead-pid))
@@ -1370,7 +1219,7 @@
              (obsstate-dead-q-len st)
              (obsstate-sup-dead-count st)
              (obsstate-sup-dead-q-len st)
-             (len (obsstate-monitored st)))))
+             (active-watch-count (map-keys (obsstate-monitored st)) (obsstate-monitored st) 0))))
        (obs-engine-loop st))
       ((ObsRegSup reply-to ref sup-pid name strategy parent-id children restarts health)
        (obs-engine-loop (handle-reg-sup st reply-to ref sup-pid name strategy parent-id children restarts health)))
@@ -1433,18 +1282,27 @@
                       (obsstate-monitored st1)
                       (unwatch-target (obsstate-monitored st1) tpid))))
          (obs-engine-loop (obsstate-with-monitored st1 mon1))))
+      ((ObsPushHttpPort port) (obs-engine-loop (obsstate-with-http-port st port)))
+      ((ObsGetEngine reply-to ref)
+       (try-send-reply reply-to (ObsEngineReply ref (self)))
+       (obs-engine-loop st))
+      ((ObsRouterStop reply-to ref)
+       (try-send-reply reply-to (ObsAck ref nil))
+       (obs-engine-loop st))
+      ((ObsEngineUp _) (obs-engine-loop st))
       ((ObsShutdown reply-to ref)
        (ws-stop-all-loop (map-keys (obsstate-ws-subs st)))
        (unwatch-all-loop (map-keys (obsstate-monitored st)) (obsstate-monitored st))
        (try-send-reply reply-to (ObsAck ref t))
        'shutdown)))
 
-  ;; Supervised entry point for the observer engine actor; traps exits for link/unlink cleanup and signals ready.
-  (def- obs-engine-entry ((starter (pid ObsReadyMsg)) (start-ns i64) (opts ObsOpts)) -> sym (!io !actors !try)
+  ;; Supervised entry point for the observer engine actor; traps its supervisor's exit signals and announces
+  ;; itself to the router on every (re)start, so only the router ever sees restart handshakes.
+  (def- obs-engine-entry ((router (pid ObsCmd)) (start-ns i64) (opts ObsOpts)) -> sym (!io !actors !try)
     (let* ((_trap (sup/trap-exit t))
            (parts (parse-pid-parts (as-target-pid (self))))
            (my-node (if (fx>= (car parts) 0) (car parts) 0)))
-      (send starter (ObsEngineReady (self)))
+      (send router (ObsEngineUp (self)))
       (obs-engine-loop
         (make-obsstate
           start-ns opts 0 my-node 1 1 (map) (map) (map)
@@ -1453,6 +1311,72 @@
           nil nil 0 0 256
           (make-empty-ring (obsopts-event-cap opts))
           0 0 (map)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stable Engine Router (Crash-Free Forwarder Owning the Engine Supervisor)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
+  ;; engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
+  (def- (router-forward m) ((engine (pid ObsCmd)) (msg m)) -> bool !actors
+    (let ((erased (if (fx= 0 1) 'msg msg)))
+      (if (pairp erased)
+        nil
+        (progn (send engine erased) t))))
+
+  ;; Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
+  (def- router-stop ((eng-sup (pid sup/SupCtl)) (reply-to (pid ObsReply)) (ref i64)) -> sym (!io !actors !try)
+    (send eng-sup (cons 'stop (cons (self) nil)))
+    (let ((ok (recv-match
+                ((list 'sup-stopped p) :when (equal p eng-sup) t)
+                ((:after 5000) nil))))
+      (try-send-reply reply-to (ObsAck ref ok))
+      'stopped))
+
+  ;; Adopt a newly (re)started engine: monitor it, replay the bound HTTP port, and resume forwarding.
+  (def- router-adopt ((eng-sup (pid sup/SupCtl)) (port i64) (engine (pid ObsCmd))) -> sym (!io !actors !try)
+    (monitor engine)
+    (if (fx> port 0) (try-send-engine engine (ObsPushHttpPort port)) nil)
+    (router-loop eng-sup port engine))
+
+  ;; No live engine (startup or restart in progress): answer stop, adopt the next engine, and drop notices,
+  ;; leaving every client command queued so it reaches the restarted engine instead of a dead pid.
+  (def- router-wait ((eng-sup (pid sup/SupCtl)) (port i64)) -> sym (!io !actors !try)
+    (recv-match
+      ((ObsEngineUp p) (router-adopt eng-sup port p))
+      ((ObsRouterStop reply-to ref) (router-stop eng-sup reply-to ref))
+      ((list 'sup-max-restarts _ _ _) 'engine-gone)
+      ((list 'down _ _) (router-wait eng-sup port))
+      ((list 'sup-ready _ _) (router-wait eng-sup port))
+      ((list 'child-done _ _) (router-wait eng-sup port))
+      ((list 'child-restarted _ _ _ _) (router-wait eng-sup port))))
+
+  ;; Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
+  ;; engine dies, and forward every other command (replies flow straight from the engine to the caller).
+  (def- router-loop ((eng-sup (pid sup/SupCtl)) (port i64) (engine (pid ObsCmd))) -> sym (!io !actors !try)
+    (recv-match
+      ((ObsEngineUp p) (router-adopt eng-sup port p))
+      ((ObsRouterStop reply-to ref) (router-stop eng-sup reply-to ref))
+      ((ObsGetEngine reply-to ref)
+       (try-send-reply reply-to (ObsEngineReply ref engine))
+       (router-loop eng-sup port engine))
+      ((ObsSetHttpPort reply-to ref p)
+       (try-send-engine engine (ObsSetHttpPort reply-to ref p))
+       (router-loop eng-sup p engine))
+      ((list 'down p _) :when (equal p engine) (router-wait eng-sup port))
+      ((list 'sup-max-restarts _ _ _) 'engine-gone)
+      (msg
+       (router-forward engine msg)
+       (router-loop eng-sup port engine))))
+
+  ;; Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
+  ;; announcement reach only the router and never the mailbox of the actor that started the observer.
+  (def- obs-router-entry ((start-ns i64) (opts ObsOpts)) -> sym (!io !actors !try)
+    (let* ((me (self))
+           (specs (list (sup/acr-child-spec 'obs-engine
+                          (lambda () -> sym (obs-engine-entry me start-ns opts)))))
+           (eng-sup (sup/start-supervisor-typed-opts 'one-for-one specs 5 60)))
+      (router-wait eng-sup 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Correlated RPC Helpers (Typed Request/Reply against Engine)
@@ -1476,6 +1400,7 @@
       ((ObsEventsReply r evs) :when (fx= r ref) (ObsEventsReply r evs))
       ((ObsJsonReply r j) :when (fx= r ref) (ObsJsonReply r j))
       ((ObsKillReply r st j) :when (fx= r ref) (ObsKillReply r st j))
+      ((ObsEngineReply r e) :when (fx= r ref) (ObsEngineReply r e))
       ((:after timeout-ms) nil)))
 
   ;; Await the ObsReply matching correlation ref with a 5s safety timeout, raising on timeout.
@@ -1629,6 +1554,13 @@
             ""))
         "")))
 
+  ;; Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
+  (def- (req-has-header v) ((req0 (map sym v)) (hname str)) -> bool
+    (let ((req (if (fx= 0 1) 'req req0)))
+      (and (has req ':headers)
+           (let ((hdrs (get req ':headers)))
+             (and (mapp hdrs) (has hdrs hname))))))
+
   ;; Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
   (def- (http-json-rpc-resp w) ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd)) -> (map sym w) (!actors !try)
     (let ((body (rpc-json-opt engine ref cmd 1500)))
@@ -1674,6 +1606,8 @@
           (path (req-str req ':path))
           (query (req-str req ':query)))
       (cond
+        ((not (host-header-ok-p (req-has-header req "host") (req-header req "host")))
+         (http-json-resp 403 "{\"ok\":false,\"error\":\"forbidden_host\"}"))
         ((and (equal method "GET") (equal path "/"))
          (http-html-resp 200 html-body))
         ((and (equal method "GET") (equal path "/api/summary"))
@@ -1759,19 +1693,22 @@
               ((ObsIdReply _ p) p)
               (_ -1)))))))
 
-  ;; Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+  ;; Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
+  ;; so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
   ;; A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
   (def- obs-ws-dispatch ((engine (pid ObsCmd)) (conn ws/WsConn)) -> sym (!io !fs-ro !actors !try)
     (let* ((path (ws/wsconn-path conn))
-           (origin (get-or (ws/wsconn-headers conn) "origin" ""))
+           (hdrs (ws/wsconn-headers conn))
+           (origin (get-or hdrs "origin" ""))
            (http-port (query-engine-http-port engine)))
       (cond
         ((fx< http-port 0)
          (ws/acr-ws-close conn 1011 "engine unavailable")
          'unavailable)
         ((or (not (equal path "/ws"))
+             (not (host-header-ok-p (has hdrs "host") (get-or hdrs "host" "")))
              (not (allowed-origin-p origin http-port)))
-         (ws/acr-ws-close conn 1008 "forbidden origin or path")
+         (ws/acr-ws-close conn 1008 "forbidden host, origin or path")
          'forbidden)
         (t
          (let* ((pusher (spawn (lambda () (ws-pusher-loop conn engine)) nil))
@@ -1805,18 +1742,40 @@
   ;; Return the bound WebSocket TCP port of a running observer (0 if WebSocket stream is disabled).
   (def observer-ws-port ((o Observer)) -> i64
     (match o
-      ((Observer _ _ _ wp _ _ _ _) wp)))
+      ((Observer _ _ wp _ _ _ _) wp)))
 
   ;; Return the active X-Observer-Token secret (empty string when allow-kill is disabled).
   (def observer-kill-token ((o Observer)) -> str
     (match o
-      ((Observer _ _ _ _ _ _ _ tok) tok)))
+      ((Observer _ _ _ _ _ _ tok) tok)))
 
-  ;; Return the typed actor handle of the observer engine.
-  (def observer-pid ((o Observer)) -> (pid ObsCmd)
-    (observer-engine o))
+  ;; Return the typed handle of the live (possibly restarted) engine as reported by the router, or the
+  ;; stable router handle itself when no engine answers within 2 s (both reach the current engine).
+  (def observer-pid ((o Observer)) -> (pid ObsCmd) (!io !actors)
+    (let ((router (observer-router o))
+          (ref (next-rpc-ref)))
+      (send router (ObsGetEngine (self) ref))
+      (let ((rep (await-obs-reply-opt ref 2000)))
+        (if (null rep)
+          router
+          (match rep
+            ((ObsEngineReply _ e) e)
+            (_ router))))))
+
+  ;; Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms.
+  (def- stop-router ((router (pid ObsCmd))) -> bool (!io !actors !try)
+    (let ((ref (next-rpc-ref)))
+      (if (not (try-send-engine router (ObsRouterStop (self) ref)))
+        nil
+        (let ((rep (await-obs-reply-opt ref 6000)))
+          (if (null rep)
+            nil
+            (match rep
+              ((ObsAck _ ok) ok)
+              (_ nil)))))))
 
   ;; Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
+  ;; The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
   (def observer-start-opts-with-token ((port i64) (opts ObsOpts) (kill-token str))
                                       -> (? Observer) (!io !fs-ro !actors !try)
     (cond
@@ -1826,44 +1785,35 @@
        (let* ((active-token (if (obsopts-allow-kill opts) kill-token ""))
               (start-ns (sys-time-ns))
               (me (self))
-              (specs (list (sup/acr-child-spec 'obs-engine
-                             (lambda () -> sym (obs-engine-entry me start-ns opts)))))
-              (eng-sup (sup/start-supervisor-typed-opts 'one-for-one specs 5 60))
-              (eng
-                (recv-match
-                  ((ObsEngineReady p) p)
-                  ((:after 5000) nil))))
+              ((router (pid ObsCmd)) (spawn (lambda () (obs-router-entry start-ns opts)) nil))
+              (eref (next-rpc-ref))
+              (_ask (try-send-engine router (ObsGetEngine me eref)))
+              (eng (await-obs-reply-opt eref 5000)))
          (if (null eng)
-           (progn
-             (send eng-sup (cons 'stop (cons me nil)))
-             nil)
-           (let* ((_sup-ready (recv-match
-                                ((list 'sup-ready p _) :when (equal p eng-sup) 'ok)
-                                ((:after 2000) 'ok)))
-                  (ws-srv (if (obsopts-ws-enabled opts)
+           (progn (stop-router router) nil)
+           (let* ((ws-srv (if (obsopts-ws-enabled opts)
                             (ws/acr-ws-serve-opts 0
-                              (lambda ((conn ws/WsConn)) -> sym (obs-ws-dispatch eng conn))
+                              (lambda ((conn ws/WsConn)) -> sym (obs-ws-dispatch router conn))
                               (ws/acr-ws-default-opts))
                             nil))
                   (wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
                   (html-body (render-dashboard-html opts wport active-token))
                   (http-srv (http/acr-http-start port
                               (lambda (req)
-                                (obs-http-dispatch eng opts active-token html-body req))
+                                (obs-http-dispatch router opts active-token html-body req))
                               (map ':read-timeout-ms (obsopts-read-timeout-ms opts)))))
              (if (null http-srv)
                (let ((sref (next-rpc-ref)))
                  (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
-                 (try-send-engine eng (ObsShutdown me sref))
+                 (try-send-engine router (ObsShutdown me sref))
                  (await-obs-reply-opt sref 1500)
-                 (send eng-sup (cons 'stop (cons me nil)))
-                 (recv-match ((list 'sup-stopped p) :when (equal p eng-sup) 'ok) ((:after 5000) 'timeout))
+                 (stop-router router)
                  nil)
                (let* ((bound-port (http/acr-http-port http-srv))
                       (pref (next-rpc-ref)))
-                 (send eng (ObsSetHttpPort me pref bound-port))
+                 (send router (ObsSetHttpPort me pref bound-port))
                  (await-obs-reply-opt pref 2000)
-                 (make-observer eng eng-sup bound-port wport http-srv ws-srv opts active-token)))))))))
+                 (make-observer router bound-port wport http-srv ws-srv opts active-token)))))))))
 
   ;; Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
   (def observer-start-opts ((port i64) (opts ObsOpts)) -> (? Observer) (!io !fs-ro !actors !try)
@@ -1876,21 +1826,18 @@
   (def observer-start ((port i64)) -> (? Observer) (!io !fs-ro !actors !try)
     (observer-start-opts port (observer-default-opts)))
 
-  ;; Cleanly stop the observer HTTP server, WebSocket server, engine actor, and engine supervisor.
+  ;; Cleanly stop the observer HTTP server, WebSocket server, engine actor, engine supervisor, and router.
   (def observer-stop ((o Observer)) -> bool (!io !actors !try)
     (let ((me (self))
           (ws-srv (observer-ws-srv o))
-          (eng-sup (observer-engine-sup o))
+          (router (observer-router o))
           (hs (if (fx= 0 1) 'hs (observer-http-srv o)))
           (sref (next-rpc-ref)))
       (http/acr-http-stop hs)
       (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
-      (try-send-engine (observer-engine o) (ObsShutdown me sref))
+      (try-send-engine router (ObsShutdown me sref))
       (await-obs-reply-opt sref 1500)
-      (send eng-sup (cons 'stop (cons me nil)))
-      (recv-match
-        ((list 'sup-stopped p) :when (equal p eng-sup) t)
-        ((:after 5000) nil))))
+      (stop-router router)))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API: Process Registration, Metrics, Events & Supervisor Topology
@@ -1908,57 +1855,57 @@
   ;; Returns the assigned stable integer process ID.
   (def (observer-register m) ((o Observer) (target (pid m)) (name str) (role str) (tags (list str)))
                              -> i64 (!io !actors)
-    (obs-call (observer-engine o) ObsReg ((as-target-pid target) name role tags) ObsIdReply 0))
+    (obs-call (observer-router o) ObsReg ((as-target-pid target) name role tags) ObsIdReply 0))
 
   ;; Remove actor target from the observer registry and log an unregister event.
   (def (observer-unregister m) ((o Observer) (target (pid m))) -> bool (!io !actors)
-    (obs-call (observer-engine o) ObsUnreg ((as-target-pid target)) ObsAck nil))
+    (obs-call (observer-router o) ObsUnreg ((as-target-pid target)) ObsAck nil))
 
   ;; Record message count delta and optional latency sample (microseconds) for target actor.
   (def (observer-record-metric m) ((o Observer) (target (pid m)) (msg-delta i64) (latency-us i64))
                                   -> bool (!io !actors)
-    (obs-call (observer-engine o) ObsMetric ((as-target-pid target) msg-delta latency-us) ObsAck nil))
+    (obs-call (observer-router o) ObsMetric ((as-target-pid target) msg-delta latency-us) ObsAck nil))
 
   ;; Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
   (def observer-record-event ((o Observer) (kind str) (pid-id i64) (name str)
                               (detail str) (latency-us i64)) -> i64 (!io !actors)
-    (obs-call (observer-engine o) ObsRecordEvent (kind pid-id name detail latency-us) ObsIdReply 0))
+    (obs-call (observer-router o) ObsRecordEvent (kind pid-id name detail latency-us) ObsIdReply 0))
 
   ;; Return all currently tracked process records ordered by registration ID.
   (def observer-processes ((o Observer)) -> (list ObsProcess) (!io !actors)
-    (obs-call (observer-engine o) ObsGetProcesses () ObsProcessesReply nil))
+    (obs-call (observer-router o) ObsGetProcesses () ObsProcessesReply nil))
 
   ;; Return the tracked ObsProcess record for target actor, or nil if not registered.
   (def (observer-process-info m) ((o Observer) (target (pid m))) -> (? ObsProcess) (!io !actors)
-    (obs-call (observer-engine o) ObsGetProcessInfo ((as-target-pid target)) ObsProcInfoReply nil))
+    (obs-call (observer-router o) ObsGetProcessInfo ((as-target-pid target)) ObsProcInfoReply nil))
 
   ;; Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
   (def observer-summary ((o Observer)) -> ObsSummary (!io !actors)
-    (obs-call (observer-engine o) ObsGetSummary () ObsSummaryReply (make-obssummary 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (obs-call (observer-router o) ObsGetSummary () ObsSummaryReply (make-obssummary 0 0 0 0 0 0 0 0 0 0 0 0)))
 
   ;; Return internal dead-queue and monitor-table telemetry for verifying bounded memory invariants.
   (def observer-internals ((o Observer)) -> ObsInternals (!io !actors)
-    (obs-call (observer-engine o) ObsGetInternals () ObsInternalsReply (make-obsinternals 0 0 0 0)))
+    (obs-call (observer-router o) ObsGetInternals () ObsInternalsReply (make-obsinternals 0 0 0 0)))
 
   ;; Register or update a supervisor node in the topology tree and monitor its pid.
   ;; Returns the assigned supervisor ID.
   (def (observer-register-supervisor m) ((o Observer) (sup-pid (pid m)) (name str) (strategy str)
                                          (parent-id i64) (children (list i64))
                                          (restarts i64) (health str)) -> i64 (!io !actors)
-    (obs-call (observer-engine o) ObsRegSup ((as-target-pid sup-pid) name strategy parent-id children restarts health) ObsIdReply 0))
+    (obs-call (observer-router o) ObsRegSup ((as-target-pid sup-pid) name strategy parent-id children restarts health) ObsIdReply 0))
 
   ;; Remove supervisor node sup-pid from the observer topology registry.
   (def (observer-unregister-supervisor m) ((o Observer) (sup-pid (pid m))) -> bool (!io !actors)
-    (obs-call (observer-engine o) ObsUnregSup ((as-target-pid sup-pid)) ObsAck nil))
+    (obs-call (observer-router o) ObsUnregSup ((as-target-pid sup-pid)) ObsAck nil))
 
   ;; Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
   (def observer-record-restart ((o Observer) (sup-id i64) (detail str)) -> bool (!io !actors)
-    (obs-call (observer-engine o) ObsRecordRestart (sup-id detail) ObsAck nil))
+    (obs-call (observer-router o) ObsRecordRestart (sup-id detail) ObsAck nil))
 
   ;; Return all registered supervisor nodes ordered by supervisor ID.
   (def observer-tree ((o Observer)) -> (list ObsSupNode) (!io !actors)
-    (obs-call (observer-engine o) ObsGetTree () ObsTreeReply nil))
+    (obs-call (observer-router o) ObsGetTree () ObsTreeReply nil))
 
   ;; Return the latest retained events from the bounded ring buffer in chronological order.
   (def observer-events ((o Observer)) -> (list ObsEvent) (!io !actors)
-    (obs-call (observer-engine o) ObsGetEvents () ObsEventsReply nil)))
+    (obs-call (observer-router o) ObsGetEvents () ObsEventsReply nil)))

@@ -533,6 +533,10 @@ function xaireBuiltinRtAlias(bname) {
     {
       return "rt_b_strbuf_push_i64";
     }
+    case "strbuf-push-backref!":
+    {
+      return "rt_b_strbuf_push_backref";
+    }
     case "strbuf-clear!":
     {
       return "rt_b_strbuf_clear";

@@ -5348,9 +5348,9 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
     end.
 
 %% Public AIR-L Entry Points
-%% Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, CFG/param simplification,
-%% availability GVN, consecutive same-condition diamond fusion, post-GVN CFG merge when edges changed, pruning, DCE,
-%% and alloc coalescing.
+%% Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
+%% folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
+%% merge when edges changed, pruning, DCE, and alloc coalescing.
 xa_air_opt_l_fn(Fn0) ->
     Fn = xa_air_opt_l_kind_guard_fold(Fn0),
     Blocks0 = xa_air_fn_blocks(Fn),
@@ -5374,10 +5374,22 @@ xa_air_opt_l_fn(Fn0) ->
         true -> nil;
         false -> SrRr
     end,
+    Sp = case (Nb =< 1) of
+        true -> [al_car(Tr)];
+        false -> xa_air_opt_l_sb_pos_core(al_car(Tr), Blkidx0, Rr0, HasHnd, HasHcase)
+    end,
+    Tr0 = case al_truthy(al_cdr(Sp)) of
+        true -> xa_air_opt_l_jump_thread_core_opt(al_car(Sp), HasHcase);
+        false -> [al_car(Sp)]
+    end,
+    Rr1 = case al_truthy(al_cdr(Sp)) of
+        true -> nil;
+        false -> Rr0
+    end,
     Sc = case (Nb =< 1) of
         true ->
             [
-                al_car(Tr),
+                al_car(Tr0),
                 Blkidx0,
                 nil,
                 case (Nb =:= 1) of
@@ -5387,11 +5399,11 @@ xa_air_opt_l_fn(Fn0) ->
             ];
         false ->
             xa_air_opt_l_simp_cfg_core(
-                al_car(Tr),
+                al_car(Tr0),
                 Blocks0,
                 Blkidx0,
                 Valtbl0,
-                Rr0,
+                Rr1,
                 case HasHnd of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasHcase end,
                 HasHcase
             )
@@ -5421,6 +5433,8 @@ xa_air_opt_l_fn(Fn0) ->
     Cr = xa_air_opt_l_coalesce_blks(al_car(Dr), 0, al_len(al_car(Dr)), nil, nil),
     case (al_truthy(SrChg) orelse
         al_truthy(al_cdr(Tr)) orelse
+        al_truthy(al_cdr(Sp)) orelse
+        al_truthy(al_cdr(Tr0)) orelse
         al_truthy(ScChg) orelse
         al_truthy(al_nth(1, Gv)) orelse
         al_truthy(al_cdr(Tr1)) orelse

@@ -20,15 +20,25 @@
          (decoded (json/decode encoded)))
     (and (equal encoded expected) (eq (car decoded) 'ok) (equal (cdr decoded) value))))
 
-;; Ensure interior and terminal validation still distinguishes the standard and URL alphabets.
+;; Ensure interior and terminal validation still distinguishes the standard and URL alphabets across sizes.
 (def- base64-case () -> bool
-  (let ((data (cat (bytes-u32 4294950143) (bytes-byte 255))))
+  (let* ((data (cat (bytes-u32 4294950143) (bytes-byte 255)))
+         (med (repeated (cat data "0123456789") 60))
+         (med-std (crypto/base64-encode med))
+         (med-url (crypto/base64url-nopad-encode med))
+         (big (repeated med 10))
+         (big-std (crypto/base64-encode big)))
     (and (equal (crypto/base64-encode data) "/7z///8=")
          (equal (crypto/base64url-nopad-encode data) "_7z___8")
          (equal (crypto/base64url-nopad-decode "_7z___8") (r/Ok data))
          (equal (crypto/base64-decode "/7z///9=") (r/Err "crypto: non-canonical base64 padding"))
          (equal (crypto/base64-decode "AAAA_AAA") (r/Err "crypto: invalid base64 character"))
-         (equal (crypto/base64url-nopad-decode "AAAA_AA+") (r/Err "crypto: invalid base64 character")))))
+         (equal (crypto/base64url-nopad-decode "AAAA_AA+") (r/Err "crypto: invalid base64 character"))
+         (equal (crypto/base64-decode med-std) (r/Ok med))
+         (equal (crypto/base64url-nopad-decode med-url) (r/Ok med))
+         (equal (crypto/base64-decode big-std) (r/Ok big))
+         (equal (crypto/base64-decode (cat (sub med-std 0 28) "_" (sub med-std 29 (len med-std))))
+                (r/Err "crypto: invalid base64 character")))))
 
 ;; Compare both digest entry points around the SHA-256 single-block padding and key block boundaries.
 (def- hash-cases ((n i64)) -> bool
@@ -46,10 +56,12 @@
     (and (equal (zip/deflate-decompress packed) (r/Ok msg))
          (equal (crypto/hex-encode (sha256 packed)) "a7470bbb066810850881212dfb1dc0fe94e935d8f0a3bd72f6e1a1dca94fd998"))))
 
-;; Exercise both successful value lanes and quoted/unquoted errors in the unboxed CSV field decoder.
+;; Exercise both successful value lanes, CR-only records, and quoted/unquoted errors in the CSV field decoder.
 (def- csv-case () -> bool
   (and (equal (csv/csv-parse "a,,\"b,b\"\r\n\"line\n\"\"q\"\"\",last,\r\n")
               (r/Ok (vec (vec "a" "" "b,b") (vec "line\n\"q\"" "last" ""))))
+       (equal (csv/csv-parse "a,b\rc,d\r") (r/Ok (vec (vec "a" "b") (vec "c" "d"))))
+       (equal (csv/csv-parse "\r\r\n") (r/Ok (vec (vec "") (vec ""))))
        (equal (csv/csv-parse "abc\"x,z\n") (r/Err "csv: stray quote in unquoted field"))
        (equal (csv/csv-parse "\"ok\"oops,z\n") (r/Err "csv: trailing byte after closing quote"))))
 

@@ -736,7 +736,7 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
     R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
     R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
-    LseF = case al_truthy(xac_a64_target_p(Opts)) of
+    LseF = case al_truthy(xac_any_a64_target_p(Opts)) of
         true -> xac_a64_lse_flag(Opts);
         false -> nil
     end,

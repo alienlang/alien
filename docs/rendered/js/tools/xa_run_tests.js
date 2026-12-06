@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 168 fns, 0 structs | 89 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 89 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1550,7 +1550,7 @@ function xrtFilterHave(names, have, wantPresent, acc) {
 /** @param {string} repoRoot @caps !fs-ro @returns {XrtCmdRes} */
 function xrtStage0MapCheck(repoRoot) {
   const vmPath = sh.pathJoin(repoRoot, "tools/bootstrap/stage0_vm.c");
-  const stPath = sh.pathJoin(repoRoot, "tools/xa_self_test.aln");
+  const stPath = sh.pathJoin(repoRoot, "tools/self_test/xa_st_core.aln");
   if ((!al_truthy(sh.fileP(vmPath)))) {
     return [1n, "", ("missing " + vmPath + "\n")];
   } else if ((!al_truthy(sh.fileP(stPath)))) {
@@ -1682,6 +1682,7 @@ function xrtCompilerModules() {
     "src/xa_air_rt_w1_sys_gc_b.aln",
     "src/xa_air_rt_w1_sys_io.aln",
     "src/xa_air_rt_w1_fd.aln",
+    "src/xa_air_rt_w1_uring.aln",
     "src/xa_air_rt_w2_sb.aln",
     "src/xa_air_rt_w2_sb_iso.aln",
     "src/xa_air_rt_w2_par.aln",
@@ -1706,6 +1707,16 @@ function xrtCompilerModules() {
     "src/xa_air_ra_alloc.aln",
     "src/xa_air_ra_emit.aln",
     "src/xa_be_x64.aln",
+    "src/xa_be_x64_isel_a.aln",
+    "src/xa_be_x64_isel_b.aln",
+    "src/xa_be_x64_term.aln",
+    "src/xa_be_x64_peep.aln",
+    "src/xa_be_x64_opts_a.aln",
+    "src/xa_be_x64_opts_b.aln",
+    "src/xa_be_x64_api.aln",
+    "src/xa_be_x64_selftest_a.aln",
+    "src/xa_be_x64_selftest_b.aln",
+    "src/xa_be_x64_leaf.aln",
     "src/xa_be_a64.aln",
     "src/xa_be_a64_asm_a.aln",
     "src/xa_be_a64_asm_b.aln",
@@ -1730,6 +1741,7 @@ function xrtCompilerModules() {
     "src/xa_comp_o2_fbip.aln",
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
+    "src/xa_comp_effclaim.aln",
     "src/xa_comp_mod.aln",
     "src/xa_comp_modscope.aln",
     "src/xa_acr_driver.aln",
@@ -2684,6 +2696,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_regex_perf_time.aln",
     "tests/exp_deflate_test.aln",
     "tests/exp_deflate_bomb_time.aln",
+    "tests/exp_zstd_test.aln",
+    "tests/exp_lz4_test.aln",
+    "tests/exp_compression_scale_test.aln",
+    "tests/exp_compression_mutations_test.aln",
     "tests/exp_crypto_test.aln",
     "tests/exp_crypto_mem_test.aln",
     "tests/exp_webauth_test.aln",
@@ -2739,7 +2755,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_mime_test.aln",
     "tests/exp_mime_scale_test.aln",
     "tests/exp_cron_test.aln",
-    "tests/exp_cron_scale_test.aln"
+    "tests/exp_cron_scale_test.aln",
+    "tests/exp_unicode_test.aln",
+    "tests/exp_unicode_scale_test.aln",
+    "tests/exp_unicode_python_test.aln"
   ];
   return append(
     srcFs,
@@ -2751,6 +2770,17 @@ function xrtFmtCheckFiles(repoRoot) {
       )
     )
   );
+}
+
+/** Adds the experimental compression gates to the regular test wave. */
+function xrtCompressionJobs(cfg) {
+  const repo = cfg.get("repo");
+  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
+  const env = [cons("PATH", cfg.get("script-path"))];
+  return [
+    xrtCmdJob("exp-zstd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["zstd"]), env, wd, null),
+    xrtCmdJob("exp-lz4-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, null)
+  ];
 }
 
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
@@ -2837,7 +2867,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
     xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
-    xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null)
+    xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null),
+    xrtCmdJob("exp-unicode-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["unicode"]), envS, wd, null)
   ];
 }
 
@@ -2963,7 +2994,7 @@ function xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog) {
   if ((testConfig === null)) {
     return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
   } else {
-    const w1 = xrtWave1Jobs(cfg, irvLog);
+    const w1 = append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg));
     const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
     const st2 = ((jobs >= 6n) ? (() => {
       const q = al_div(jobs, 4n);

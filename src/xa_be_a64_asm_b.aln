@@ -1299,6 +1299,7 @@
                (106 (and (fx= n 13) (equal lbl "rt_jit_symtab")))
                (108 (case n (12 (equal lbl "rt_listen_fd")) (14 (equal lbl "rt_listen_port")) (else nil)))
                (109 (case n
+                      (11 (equal lbl "rt_mmap_tab"))
                       (14 (equal lbl "rt_mon_fl_lock"))
                       (15 (or (equal lbl "rt_mon_freelist") (equal lbl "rt_msg_slab_cnt")))
                       (16 (or (equal lbl "rt_msg_slab_head") (equal lbl "rt_msg_slab_lock")))
