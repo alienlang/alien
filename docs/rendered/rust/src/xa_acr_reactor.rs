@@ -153,6 +153,11 @@ pub fn xa_acr_reactor_data_ir() -> Val {
                 label("acr_ctrl_fl_head"),
                 quad_data(0),
                 label("acr_tcp_rbufs"),
+                quad_data(0),
+                label("acr_udp_batch_cache"),
+                quad_data(0),
+                quad_data(0),
+                quad_data(0),
                 quad_data(0)
             );
             let __th_2 = xa_rt_data_bclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, __th_1);
@@ -195,6 +200,7 @@ pub fn xa_acr_reactor_data_labels() -> Val {
         "acr_ctrl_fl_lock",
         "acr_ctrl_fl_head",
         "acr_tcp_rbufs",
+        "acr_udp_batch_cache",
         "rt_acr_clo_unix_listen",
         "rt_acr_clo_unix_connect",
         "rt_acr_clo_unix_accept",
@@ -320,6 +326,16 @@ pub fn xa_acr_reactor_x64_asm_ir() -> Val {
             mov_rr(10, 1),
             mov_ri(0, 441),
             syscall(),
+            ret(),
+            label("rt_acr_sys_recvmmsg"),
+            mov_rr(10, 1),
+            mov_ri(0, 299),
+            syscall(),
+            ret(),
+            label("rt_acr_sys_sendmmsg"),
+            mov_rr(10, 1),
+            mov_ri(0, 307),
+            syscall(),
             ret()
         )
     )
@@ -377,6 +393,14 @@ pub fn xa_acr_reactor_a64_asm_ir() -> Val {
         vec![sym("ret")],
         vec![sym("lbl"), "rt_acr_sys_epoll_pwait2"],
         vec![sym("movz"), 8, 441, 0],
+        vec![sym("svc"), 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_acr_sys_recvmmsg"],
+        vec![sym("movz"), 8, 243, 0],
+        vec![sym("svc"), 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_acr_sys_sendmmsg"],
+        vec![sym("movz"), 8, 269, 0],
         vec![sym("svc"), 0],
         vec![sym("ret")]
     ]
@@ -467,7 +491,9 @@ pub fn xa_acr_reactor_asm_roots() -> Val {
         vec!["rt_acr_sys_io_uring_setup", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_io_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_io_uring_register", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_sys_epoll_pwait2", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]]
+        vec!["rt_acr_sys_epoll_pwait2", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_sys_recvmmsg", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]
     ]
 }
 
@@ -1161,6 +1187,35 @@ fn xa_acr_reactor_apple_sys_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_sys_recvmmsg",
+            vec![
+                vec![sym("fd"), sym("i64")],
+                vec![sym("mvec"), sym("i64")],
+                vec![sym("vlen"), sym("i64")],
+                vec![sym("fl"), sym("i64")],
+                vec![sym("tmo"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_sys_sendmmsg",
+            vec![
+                vec![sym("fd"), sym("i64")],
+                vec![sym("mvec"), sym("i64")],
+                vec![sym("vlen"), sym("i64")],
+                vec![sym("fl"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
         ]
     ]
 }
@@ -1189,7 +1244,9 @@ pub fn xa_acr_reactor_apple_expected_sigs() -> Val {
         vec!["rt_acr_sys_splice", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_io_uring_setup", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_io_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_sys_io_uring_register", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]
+        vec!["rt_acr_sys_io_uring_register", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_sys_recvmmsg", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]
     ]
 }
 
@@ -1391,6 +1448,8 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_udp_bind", vec!["val", "val"], vec!["val"]],
         vec!["rt_acr_udp_send_to", vec!["val", "val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_udp_recv_from", vec!["val", "val", "val"], vec!["val"]],
+        vec!["rt_acr_udp_recv_batch", vec!["val", "val", "val", "val"], vec!["val"]],
+        vec!["rt_acr_udp_send_batch", vec!["val", "val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_udp_close", vec!["val"], vec!["val"]],
         vec!["rt_acr_node_backoff", vec!["i64"], None],
         vec!["rt_acr_node_lock_peer", vec!["i64", "i64"], vec!["i64"]],

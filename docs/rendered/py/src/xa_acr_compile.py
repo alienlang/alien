@@ -1328,6 +1328,32 @@ def xa_acr_lib_free_routines():
                     [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
                 ],
                 [
+                    sym("let"),
+                    [[sym("ub"), sym("i64"), [sym("sym-addr"), "acr_udp_batch_cache"]], [sym("us"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("us"), 4],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("up"),
+                                    sym("i64"),
+                                    [
+                                        sym("xchg"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("+"), sym("ub"), [sym("shl"), sym("us"), 3]]],
+                                        0,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("!="), sym("up"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 65536]]
+                        ],
+                        [sym("set!"), sym("us"), [sym("+"), sym("us"), 1]]
+                    ]
+                ],
+                [
                     sym("if"),
                     [sym("!="), sym("tbl"), 0],
                     [

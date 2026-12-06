@@ -199,6 +199,11 @@ func xaAcrReactorDataIr() any {
 				quadData(0),
 				label("acr_tcp_rbufs"),
 				quadData(0),
+				label("acr_udp_batch_cache"),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
 			)
 			__th_2 := xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, __th_1)
 			__th_3 := xaRtDataBclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1, __th_2)
@@ -240,6 +245,7 @@ func xaAcrReactorDataLabels() any {
 		"acr_ctrl_fl_lock",
 		"acr_ctrl_fl_head",
 		"acr_tcp_rbufs",
+		"acr_udp_batch_cache",
 		"rt_acr_clo_unix_listen",
 		"rt_acr_clo_unix_connect",
 		"rt_acr_clo_unix_accept",
@@ -366,6 +372,16 @@ func xaAcrReactorX64AsmIr() any {
 			movRi(0, 441),
 			syscall(),
 			ret(),
+			label("rt_acr_sys_recvmmsg"),
+			movRr(10, 1),
+			movRi(0, 299),
+			syscall(),
+			ret(),
+			label("rt_acr_sys_sendmmsg"),
+			movRr(10, 1),
+			movRi(0, 307),
+			syscall(),
+			ret(),
 		),
 	)
 }
@@ -422,6 +438,14 @@ func xaAcrReactorA64AsmIr() any {
 		[]any{alSym("ret")},
 		[]any{alSym("lbl"), "rt_acr_sys_epoll_pwait2"},
 		[]any{alSym("movz"), 8, 441, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_sys_recvmmsg"},
+		[]any{alSym("movz"), 8, 243, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_sys_sendmmsg"},
+		[]any{alSym("movz"), 8, 269, 0},
 		[]any{alSym("svc"), 0},
 		[]any{alSym("ret")},
 	}
@@ -520,6 +544,8 @@ func xaAcrReactorAsmRoots() any {
 		},
 		[]any{"rt_acr_sys_io_uring_register", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_sys_epoll_pwait2", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_sys_recvmmsg", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_sys_sendmmsg", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
 	}
 }
 
@@ -1325,6 +1351,35 @@ func xaAcrReactorAppleSysRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret"), -38},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_sys_recvmmsg",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("mvec"), alSym("i64")},
+				[]any{alSym("vlen"), alSym("i64")},
+				[]any{alSym("fl"), alSym("i64")},
+				[]any{alSym("tmo"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), -38},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_sys_sendmmsg",
+			[]any{
+				[]any{alSym("fd"), alSym("i64")},
+				[]any{alSym("mvec"), alSym("i64")},
+				[]any{alSym("vlen"), alSym("i64")},
+				[]any{alSym("fl"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), -38},
+		},
 	}
 }
 
@@ -1357,6 +1412,8 @@ func xaAcrReactorAppleExpectedSigs() any {
 			[]any{"i64"},
 		},
 		[]any{"rt_acr_sys_io_uring_register", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_sys_recvmmsg", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_sys_sendmmsg", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
 	}
 }
 
@@ -1564,6 +1621,8 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_udp_bind", []any{"val", "val"}, []any{"val"}},
 		[]any{"rt_acr_udp_send_to", []any{"val", "val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_udp_recv_from", []any{"val", "val", "val"}, []any{"val"}},
+		[]any{"rt_acr_udp_recv_batch", []any{"val", "val", "val", "val"}, []any{"val"}},
+		[]any{"rt_acr_udp_send_batch", []any{"val", "val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_udp_close", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_node_backoff", []any{"i64"}, nil},
 		[]any{"rt_acr_node_lock_peer", []any{"i64", "i64"}, []any{"i64"}},

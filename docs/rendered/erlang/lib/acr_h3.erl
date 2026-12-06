@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 123 fns, 10 structs | 28 effectful]
+% [Alien pure view (erlang) | 124 fns, 10 structs | 28 effectful]
 % effects: spawn=6
 -module(acr_h3).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_connect/4, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
@@ -357,19 +357,51 @@ st_find(Ns, Vs, Name, Value, WantValue, I) ->
         end
     end.
 
+%% Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
+% local
+% -spec enc_field_fast(string(), string()) -> string().
+enc_field_fast(Name, Value) ->
+    case ((Name =:= ":method") andalso (Value =:= "GET")) of
+        true -> bytes_byte(209);
+        false -> case ((Name =:= ":method") andalso (Value =:= "POST")) of
+            true -> bytes_byte(212);
+            false -> case ((Name =:= ":scheme") andalso (Value =:= "https")) of
+                true -> bytes_byte(215);
+                false -> case ((Name =:= ":status") andalso (Value =:= "200")) of
+                    true -> bytes_byte(217);
+                    false -> case ((Name =:= ":path") andalso (Value =:= "/")) of
+                        true -> bytes_byte(193);
+                        false -> case (Name =:= ":path") of
+                            true -> (bytes_byte(81) ++ qstr(0, 7, Value));
+                            false -> case ((Name =:= ":authority") andalso (al_len(Value) > 0)) of
+                                true -> (bytes_byte(80) ++ qstr(0, 7, Value));
+                                false -> ""
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Encode one field line: indexed (static) when exact, else literal with static name reference,
 %% else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
 % local
 % -spec enc_field(list(string()), list(string()), string(), string()) -> string().
 enc_field(Ns, Vs, Name, Value) ->
-    Exact = st_find(Ns, Vs, Name, Value, true, 0),
-    case (Exact >= 0) of
-        true -> qpack_encode_int(192, 6, Exact);
+    Fast = enc_field_fast(Name, Value),
+    case (al_len(Fast) > 0) of
+        true -> Fast;
         false ->
-            Ni = st_find(Ns, Vs, Name, "", nil, 0),
-            case (Ni >= 0) of
-                true -> (qpack_encode_int(80, 4, Ni) ++ qstr(0, 7, Value));
-                false -> (qstr(32, 3, Name) ++ qstr(0, 7, Value))
+            Exact = st_find(Ns, Vs, Name, Value, true, 0),
+            case (Exact >= 0) of
+                true -> qpack_encode_int(192, 6, Exact);
+                false ->
+                    Ni = st_find(Ns, Vs, Name, "", nil, 0),
+                    case (Ni >= 0) of
+                        true -> (qpack_encode_int(80, 4, Ni) ++ qstr(0, 7, Value));
+                        false -> (qstr(32, 3, Name) ++ qstr(0, 7, Value))
+                    end
             end
     end.
 

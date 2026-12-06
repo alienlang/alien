@@ -23,6 +23,7 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_quic :as q)
+(import acr_quic_crypto :as qc)
 (import acr_h3 :as h3)
 (import acr_supervisor :as sup)
 
@@ -209,10 +210,9 @@
 (def- be24 ((n i64)) -> str
   (cat (bytes-byte (fxand (fxshr n 16) 255)) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))
 
-;; ClientHello handshake message (random, X25519 share, ALPN, raw transport parameters).
+;; Standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and raw QUIC transport parameters (0x0039).
 (def- client-hello ((alpn str) (tp str)) -> str
-  (let ((body (cat (pattern 11 32) (tls/x25519-base (pattern 9 32)) (bytes-byte (len alpn)) alpn tp)))
-    (cat (bytes-byte 1) (be24 (len body)) body)))
+  (qc/tls-build-ch (pattern 11 32) (tls/x25519-base (pattern 9 32)) alpn tp 0))
 
 ;; Record packet numbers from..to step 2 in a fresh replay window, returning (ranges . floor).
 (def- pn-evens ((rs (list (pair i64 i64))) (floor i64) (pn i64) (to i64)) -> (pair (list (pair i64 i64)) i64)
@@ -420,7 +420,7 @@
       (let* ((fd (car b))
              (dcid "ampdcid1")
              (scid "ampscid1")
-             (k (q/quic-derive-keys (car (q/quic-initial-secrets dcid))))
+             (k (q/quic-derive-aes128-keys (car (q/quic-initial-secrets dcid))))
              (ch (q/FCrypto 0 (client-hello "t38" (cat (hx "0f08") scid))))
              (n (len (q/quic-encode-frame ch)))
              (pkt (q/quic-protect-long 0 dcid scid "" 0 -1 (q/quic-encode-frames (list ch (q/FPadding (fx- 1162 n)))) k))
@@ -933,14 +933,13 @@
 (def- t-be ((v i64) (n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (t-be (fxshr v 8) (fx- n 1) (cons (bytes-byte (fxand v 255)) acc))))
 
-;; Independently protect a packet with an arbitrary unmasked first byte b0 and a 4-byte packet number:
-;; mid is the header between the first byte and the packet number (RFC 9001 Section 5 with ChaCha20).
+;; Independently protect a packet with an arbitrary unmasked first byte b0 and a 4-byte packet number.
 (def- t-seal ((b0 i64) (mid str) (pn i64) (payload str) (k q/QKeys) (long bool)) -> str
   (let* ((pnb (t-be pn 4 nil))
          (hdr (cat (bytes-byte b0) mid pnb))
          (nonce (t-xor (q/qkeys-iv k) (cat (t-be 0 4 nil) (t-be pn 8 nil)) 0 nil))
-         (ct (tls/aead-encrypt (q/qkeys-key k) nonce hdr payload))
-         (mask (sub (tls/chacha20-block (q/qkeys-hp k) (bytes-u32-at ct 0) (sub ct 4 16)) 0 5)))
+         (ct (qc/quic-aead-encrypt (q/qkeys-key k) nonce hdr payload))
+         (mask (qc/quic-hp-mask (q/qkeys-hp k) (sub ct 0 16))))
     (cat (bytes-byte (fxxor b0 (fxand (byte mask 0) (if long 15 31)))) mid (t-xor pnb (sub mask 1 5) 0 nil) ct)))
 
 ;; Long header bytes after the first byte of a token-less Initial (0) or Handshake (2) packet whose
@@ -949,8 +948,8 @@
   (cat (t-be 1 4 nil) (bytes-byte (len dcid)) dcid (bytes-byte (len scid)) scid
        (if (fx= ptype 0) (bytes-byte 0) "") (vlq-bytes (fx+ n 20))))
 
-;; Client Initial keys of the debug connections' original DCID.
-(def- dbg-ck () -> q/QKeys (q/quic-derive-keys (car (q/quic-initial-secrets "origdcid"))))
+;; Client Initial keys of the debug connections' original DCID (RFC 9001 AES-128-GCM).
+(def- dbg-ck () -> q/QKeys (q/quic-derive-aes128-keys (car (q/quic-initial-secrets "origdcid"))))
 
 ;; A client Initial to the debug server connection with packet number pn and the given frames.
 (def- dbg-initial ((pn i64) (fs (list q/QFrame))) -> str
@@ -1002,7 +1001,7 @@
   (let* ((ok-init (dbg-initial 0 (list (q/FPing) (q/FPadding 40))))
          (big (pattern 23 64))
          (ck (dbg-ck))
-         (sk (q/quic-derive-keys (cdr (q/quic-initial-secrets "origdcid"))))
+         (sk (q/quic-derive-aes128-keys (cdr (q/quic-initial-secrets "origdcid"))))
          (k1 (q/quic-derive-keys (sha256 "t38 1-RTT")))
          (kp1 (t-seal 71 "conn-id8" 7 (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))) k1 nil))
          (kp0 (t-seal 67 "conn-id8" 7 (q/quic-encode-frames (list (q/FPing) (q/FPadding 30))) k1 nil))
@@ -1329,7 +1328,7 @@
     (if (or (null l) (null b)) (error "t38_acr_quic_h3 FAIL: C1 live setup")
       (let* ((fd (car b))
              (dcid "c1dcid01")
-             (k (q/quic-derive-keys (car (q/quic-initial-secrets dcid))))
+             (k (q/quic-derive-aes128-keys (car (q/quic-initial-secrets dcid))))
              (ch (q/FCrypto 0 (client-hello "t38" (cat (hx "0f08") "c1scid01"))))
              (n (len (q/quic-encode-frame ch)))
              (init (q/quic-protect-long 0 dcid "c1scid01" "" 0 -1 (q/quic-encode-frames (list ch (q/FPadding (fx- 1162 n)))) k))
@@ -1451,7 +1450,7 @@
           (let* ((fd (car b))
                  (dcid "hrdndcid")
                  (scid "hrdnscid")
-                 (k (q/quic-derive-keys (car (q/quic-initial-secrets dcid))))
+                 (k (q/quic-derive-aes128-keys (car (q/quic-initial-secrets dcid))))
                  (ch (q/FCrypto 0 "X"))
                  (n (len (q/quic-encode-frame ch)))
                  (p1 (q/quic-protect-long 0 dcid scid "" 0 -1 (q/quic-encode-frames (list ch (q/FPadding (fx- 1162 n)))) k))

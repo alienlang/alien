@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 56 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 60 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_net
 
-# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 # Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type AcrNet__FdPort = tuple[int, int]
@@ -187,6 +187,29 @@ def acr_net____acr_rt_udp_send_to(fd: int, host: str, port: int, data: str, time
 def acr_net____acr_rt_udp_recv_from(fd: int, max_bytes: int, timeout_ms: int) -> AcrNet__UdpDatagram | None:
     return acr_net__acr_net_hook_cond((al_bool((fd >= 0)) and (al_bool((max_bytes >= 0)) and al_bool((timeout_ms >= -1)))), cons("", cons("", cons(0, None))), None)
 
+# Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_batch) fd max-bytes max-count timeout-ms).
+# Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+# local
+# !caps: !io
+def acr_net____acr_rt_udp_recv_batch(fd: int, max_bytes: int, max_count: int, timeout_ms: int) -> list[AcrNet__UdpDatagram]:
+    return acr_net__acr_net_hook_cond((
+        al_bool((fd >= 0)) and
+        (al_bool((max_bytes >= 0)) and (al_bool((max_count > 0)) and al_bool((timeout_ms >= -1))))
+    ), cons(cons("", cons("", cons(0, None))), None), None)
+
+# Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
+# Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+# local
+# !caps: !io
+def acr_net____acr_rt_udp_send_batch(fd: int, host: str, port: int, pkts: list[str], timeout_ms: int) -> int:
+    _t = sys_time_ns()
+    if (al_num_eq(_t, 0) or (fd < 0) or (not stringp(host)) or (port <= 0) or (timeout_ms < -1)):
+        return -1
+    elif (pkts is None):
+        return 0
+    else:
+        return 1
+
 # Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
 # Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 # local
@@ -275,6 +298,18 @@ def acr_net__acr_udp_send_to_opt(fd: int, host: str, port: int, data: str, timeo
 # !caps: !io
 def acr_net__acr_udp_recv_from_opt(fd: int, max_bytes: int, timeout_ms: int) -> AcrNet__UdpDatagram | None:
     return acr_net____acr_rt_udp_recv_from(fd, max_bytes, timeout_ms)
+
+# Receive up to max-count (1..64) UDP datagrams in one recvmmsg(2) syscall (recvfrom fallback on non-Linux).
+# Returns datagrams in arrival order as (list (list payload peer-ip peer-port)), or nil on timeout/error.
+# !caps: !io
+def acr_net__udp_recv_batch(fd: int, max_bytes: int, max_count: int, timeout_ms: int) -> list[AcrNet__UdpDatagram]:
+    return acr_net____acr_rt_udp_recv_batch(fd, max_bytes, max_count, timeout_ms)
+
+# Send a list of UDP datagram payloads to host:port via sendmmsg(2) (sendto fallback on non-Linux).
+# Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
+# !caps: !io
+def acr_net__udp_send_batch(fd: int, host: str, port: int, pkts: list[str], timeout_ms: int) -> int:
+    return acr_net____acr_rt_udp_send_batch(fd, host, port, pkts, timeout_ms)
 
 # Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 # Returns (cons listener-fd bound-port) on success, or nil on error.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 10 structs | 28 effectful]
+// [Alien pure view (ts) | 124 fns, 10 structs | 28 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -389,21 +389,48 @@ export namespace acr_h3 {
     }
   }
 
+  /** Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss. */
+  // local
+  function encFieldFast(name: string, value: string): string {
+    if ((al_equal(name, ":method") && al_equal(value, "GET"))) {
+      return bytesByte(209n);
+    } else if ((al_equal(name, ":method") && al_equal(value, "POST"))) {
+      return bytesByte(212n);
+    } else if ((al_equal(name, ":scheme") && al_equal(value, "https"))) {
+      return bytesByte(215n);
+    } else if ((al_equal(name, ":status") && al_equal(value, "200"))) {
+      return bytesByte(217n);
+    } else if ((al_equal(name, ":path") && al_equal(value, "/"))) {
+      return bytesByte(193n);
+    } else if (al_equal(name, ":path")) {
+      return (bytesByte(81n) + qstr(0n, 7n, value));
+    } else if ((al_equal(name, ":authority") && (al_len(value) > 0n))) {
+      return (bytesByte(80n) + qstr(0n, 7n, value));
+    } else {
+      return "";
+    }
+  }
+
   /**
    * Encode one field line: indexed (static) when exact, else literal with static name reference,
    * else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
    */
   // local
   function encField(ns: readonly string[], vs: readonly string[], name: string, value: string): string {
-    const exact = stFind(ns, vs, name, value, true, 0n);
-    if ((exact >= 0n)) {
-      return qpackEncodeInt(192n, 6n, exact);
+    const fast = encFieldFast(name, value);
+    if ((al_len(fast) > 0n)) {
+      return fast;
     } else {
-      const ni = stFind(ns, vs, name, "", null, 0n);
-      if ((ni >= 0n)) {
-        return (qpackEncodeInt(80n, 4n, ni) + qstr(0n, 7n, value));
+      const exact = stFind(ns, vs, name, value, true, 0n);
+      if ((exact >= 0n)) {
+        return qpackEncodeInt(192n, 6n, exact);
       } else {
-        return (qstr(32n, 3n, name) + qstr(0n, 7n, value));
+        const ni = stFind(ns, vs, name, "", null, 0n);
+        if ((ni >= 0n)) {
+          return (qpackEncodeInt(80n, 4n, ni) + qstr(0n, 7n, value));
+        } else {
+          return (qstr(32n, 3n, name) + qstr(0n, 7n, value));
+        }
       }
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 10 structs | 28 effectful]
+// [Alien pure view (rust) | 124 fns, 10 structs | 28 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -340,19 +340,46 @@ pub mod acr_h3 {
         }
     }
 
+    /// Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
+    // local
+    fn enc_field_fast(name: String, value: String) -> String {
+        if ((name == ":method") && (value == "GET")) {
+            bytes_byte(209)
+        } else if ((name == ":method") && (value == "POST")) {
+            bytes_byte(212)
+        } else if ((name == ":scheme") && (value == "https")) {
+            bytes_byte(215)
+        } else if ((name == ":status") && (value == "200")) {
+            bytes_byte(217)
+        } else if ((name == ":path") && (value == "/")) {
+            bytes_byte(193)
+        } else if (name == ":path") {
+            concat(bytes_byte(81), qstr(0, 7, value))
+        } else if ((name == ":authority") && (value.len() > 0)) {
+            concat(bytes_byte(80), qstr(0, 7, value))
+        } else {
+            ""
+        }
+    }
+
     /// Encode one field line: indexed (static) when exact, else literal with static name reference,
     /// else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
     // local
     fn enc_field(ns: Vec<String>, vs: Vec<String>, name: String, value: String) -> String {
-        let exact = st_find(ns, vs, name, value, true, 0);
-        if (exact >= 0) {
-            qpack_encode_int(192, 6, exact)
+        let fast = enc_field_fast(name, value);
+        if (fast.len() > 0) {
+            fast
         } else {
-            let ni = st_find(ns, vs, name, "", None, 0);
-            if (ni >= 0) {
-                concat(qpack_encode_int(80, 4, ni), qstr(0, 7, value))
+            let exact = st_find(ns, vs, name, value, true, 0);
+            if (exact >= 0) {
+                qpack_encode_int(192, 6, exact)
             } else {
-                concat(qstr(32, 3, name), qstr(0, 7, value))
+                let ni = st_find(ns, vs, name, "", None, 0);
+                if (ni >= 0) {
+                    concat(qpack_encode_int(80, 4, ni), qstr(0, 7, value))
+                } else {
+                    concat(qstr(32, 3, name), qstr(0, 7, value))
+                }
             }
         }
     }

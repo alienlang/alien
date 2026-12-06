@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 107 fns, 0 structs | 56 effectful]
+// [Alien pure view (js) | 111 fns, 0 structs | 60 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,7 +57,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 /** Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls. */
 /** @typedef {[bigint, bigint]} AcrNet__FdPort */
@@ -253,6 +253,36 @@ function acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) {
 }
 
 /**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_batch) fd max-bytes max-count timeout-ms).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @param {bigint} fd @param {bigint} maxBytes @param {bigint} maxCount @param {bigint} timeoutMs @caps !io @returns {readonly AcrNet__UdpDatagram[]} */
+function acr_net____acr_rt_udp_recv_batch(fd, maxBytes, maxCount, timeoutMs) {
+  return acr_net__acrNetHookCond((
+    al_bool((fd >= 0n)) &&
+    (al_bool((maxBytes >= 0n)) && (al_bool((maxCount > 0n)) && al_bool((timeoutMs >= -1n))))
+  ), cons(cons("", cons("", cons(0n, null))), null), null);
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @param {bigint} fd @param {string} host @param {bigint} port @param {readonly string[]} pkts @param {bigint} timeoutMs @caps !io @returns {bigint} */
+function acr_net____acr_rt_udp_send_batch(fd, host, port, pkts, timeoutMs) {
+  const _t = sysTimeNs();
+  if (((_t === 0n) || (fd < 0n) || (!stringp(host)) || (port <= 0n) || (timeoutMs < -1n))) {
+    return -1n;
+  } else if ((pkts === null)) {
+    return 0n;
+  } else {
+    return 1n;
+  }
+}
+
+/**
  * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
  * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
  */
@@ -380,6 +410,24 @@ function acr_net__acrUdpSendToOpt(fd, host, port, data, timeoutMs) {
 /** @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {(AcrNet__UdpDatagram | null)} */
 function acr_net__acrUdpRecvFromOpt(fd, maxBytes, timeoutMs) {
   return acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs);
+}
+
+/**
+ * Receive up to max-count (1..64) UDP datagrams in one recvmmsg(2) syscall (recvfrom fallback on non-Linux).
+ * Returns datagrams in arrival order as (list (list payload peer-ip peer-port)), or nil on timeout/error.
+ */
+/** @param {bigint} fd @param {bigint} maxBytes @param {bigint} maxCount @param {bigint} timeoutMs @caps !io @returns {readonly AcrNet__UdpDatagram[]} */
+function acr_net__udpRecvBatch(fd, maxBytes, maxCount, timeoutMs) {
+  return acr_net____acr_rt_udp_recv_batch(fd, maxBytes, maxCount, timeoutMs);
+}
+
+/**
+ * Send a list of UDP datagram payloads to host:port via sendmmsg(2) (sendto fallback on non-Linux).
+ * Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
+ */
+/** @param {bigint} fd @param {string} host @param {bigint} port @param {readonly string[]} pkts @param {bigint} timeoutMs @caps !io @returns {bigint} */
+function acr_net__udpSendBatch(fd, host, port, pkts, timeoutMs) {
+  return acr_net____acr_rt_udp_send_batch(fd, host, port, pkts, timeoutMs);
 }
 
 /**

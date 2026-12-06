@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 107 fns, 0 structs | 56 effectful]
+// [Alien pure view (go) | 111 fns, 0 structs | 60 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -127,7 +127,7 @@ func alUnquote(x any) any { return x }
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
 
 // Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type FdPort = struct{ Head int64; Tail int64 }
@@ -299,6 +299,33 @@ func __acr_rt_udp_recv_from(fd int64, maxBytes int64, timeoutMs int64) *UdpDatag
 	)
 }
 
+// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_batch) fd max-bytes max-count timeout-ms).
+// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+// local
+// !caps: !io
+func __acr_rt_udp_recv_batch(fd int64, maxBytes int64, maxCount int64, timeoutMs int64) []UdpDatagram {
+	return acrNetHookCond(
+		((fd >= 0) && (maxBytes >= 0) && (maxCount > 0) && (timeoutMs >= -1)),
+		alCons(alCons("", alCons("", alCons(0, nil))), nil),
+		nil,
+	)
+}
+
+// Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
+// Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+// local
+// !caps: !io
+func __acr_rt_udp_send_batch(fd int64, host string, port int64, pkts []string, timeoutMs int64) int64 {
+	_t := sysTimeNs()
+	if ((_t == 0) || (fd < 0) || (!stringp(host)) || (port <= 0) || (timeoutMs < -1)) {
+		return -1
+	} else if (pkts == nil) {
+		return 0
+	} else {
+		return 1
+	}
+}
+
 // Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
 // Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
@@ -401,6 +428,20 @@ func acrUdpSendToOpt(fd int64, host string, port int64, data string, timeoutMs i
 // !caps: !io
 func acrUdpRecvFromOpt(fd int64, maxBytes int64, timeoutMs int64) *UdpDatagram {
 	return __acr_rt_udp_recv_from(fd, maxBytes, timeoutMs)
+}
+
+// Receive up to max-count (1..64) UDP datagrams in one recvmmsg(2) syscall (recvfrom fallback on non-Linux).
+// Returns datagrams in arrival order as (list (list payload peer-ip peer-port)), or nil on timeout/error.
+// !caps: !io
+func udpRecvBatch(fd int64, maxBytes int64, maxCount int64, timeoutMs int64) []UdpDatagram {
+	return __acr_rt_udp_recv_batch(fd, maxBytes, maxCount, timeoutMs)
+}
+
+// Send a list of UDP datagram payloads to host:port via sendmmsg(2) (sendto fallback on non-Linux).
+// Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
+// !caps: !io
+func udpSendBatch(fd int64, host string, port int64, pkts []string, timeoutMs int64) int64 {
+	return __acr_rt_udp_send_batch(fd, host, port, pkts, timeoutMs)
 }
 
 // Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
