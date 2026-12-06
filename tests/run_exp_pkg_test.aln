@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision] ...
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
@@ -255,6 +255,12 @@
 ;;;         no raise, per-input time bound, bounded peak RSS) in every mode and AArch64 with 60,000 mutants at -O2
 ;;;         and -O2 GC64K, and the adversarial-review regressions (tests/exp_raytrace_regress_test.aln) in every mode
 ;;;         and AArch64 plus its large-allocation PLY check at -O2.
+
+;;;   vision   exp.vision, exp.vision_conv and exp.vision_geom pure computer vision & image processing engine:
+;;;         zero-caps strict compile checks of every lib/exp/vision*.aln module, deterministic conformance & seq==par
+;;;         parity suite (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64), review regressions
+;;;         (tests/exp_vision_regress_test.aln), live NumPy/SciPy differential oracle ([SKIP] when python3/numpy or
+;;;         scipy is absent), and crafted hostile + 50,000-trial mutation fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3177,6 +3183,48 @@
       (run-modes repo-dir alien "exp_ecc_qr 50k malformed" edge flags "MALFORMED=50000" (list 'o2 'o2gc))
       (run-pure-a64 repo-dir alien tmp-dir "exp_ecc_qr" core))))
 
+;; Runs the 50,000-trial exp.vision hostile mutation fuzz suite in one mode (-O2 or -O2 GC64K).
+(def- run-vision-fuzz50k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_vision_hostile 50,000 mutated trials: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_vision_hostile_test.aln" "--run" "fuzz50k"))
+    nil "FUZZ50K_PASSED" tally))
+
+;; Runs the live NumPy/SciPy differential oracle for exp.vision at -O2 ([SKIP] uncounted if python3/numpy absent).
+(def- run-vision-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_vision_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2)))
+         (_sk (print-skips (skip-lines out))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "VISION_ORACLE_SKIP")) tally)
+      ((and (fx= (at res 0) 0) (s/contains out "VISION_ORACLE_PASSED"))
+       (print "[PASS] exp_vision_oracle live NumPy/SciPy differential -O2")
+       (cons (fx+ (car tally) 1) (cdr tally)))
+      (t
+       (print (cat "[FAIL] exp_vision_oracle live NumPy/SciPy differential -O2: " out))
+       (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
+;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
+(def run-vision ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((marker "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED"))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir (list "vision_core" "vision_conv" "vision_geom" "vision_feat" "vision"))
+      (run-modes repo-dir alien "exp_vision --strict-types --caps none" "tests/exp_vision_test.aln"
+        (list "--strict-types" "--caps" "none") marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_vision" "tests/exp_vision_test.aln" (list "main") marker)
+      (run-modes repo-dir alien "exp_vision_regress review regressions (H1, M1-M3, LOWs)" "tests/exp_vision_regress_test.aln"
+        (list "--strict-types" "--caps" "none") "VISION_REGRESS_OK ALL_TESTS_PASSED" (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir "exp_vision_regress" "tests/exp_vision_regress_test.aln")
+      (run-vision-oracle repo-dir alien)
+      (run-modes repo-dir alien "exp_vision_hostile crafted + 4k mutants --strict-types --caps io,try"
+        "tests/exp_vision_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_vision_hostile" "tests/exp_vision_hostile_test.aln" "io,try")
+      (run-vision-fuzz50k repo-dir alien 'o2)
+      (run-vision-fuzz50k repo-dir alien 'o2gc))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3260,8 +3308,9 @@
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
          (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
          (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76))
-         (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77)))
-    (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78)))
+         (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
+         (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78)))
+    (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3537,7 +3586,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace"))
+        "scicomp" "raytrace" "vision"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3609,7 +3658,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|eccqr|raytrace|vision] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
