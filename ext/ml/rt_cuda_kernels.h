@@ -264,6 +264,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
 }
 
 static void rt_cuda_paged_attn_teardown(RtState *st); /* rt_cuda_paged_attn.h */
+static void rt_cuda_colred_teardown(RtState *st); /* rt_cuda_colred.h (CR5-W1) */
 
 static void rt_cgraph_shutdown_all(RtState *st); /* rt_cuda_graph.h */
 static void rt_cgraph_shutdown_all_prepare(RtState *st); /* rt_cuda_graph.h */
@@ -334,6 +335,7 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.w4t_mod);
             st->cu.w4t_mod = NULL;
         }
+        rt_cuda_colred_teardown(st); /* CR5-W1 */
         rt_cuda_paged_attn_teardown(st);
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
         if (st->cu.ev_start) {
@@ -438,7 +440,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
 static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (ptr == 0) return;
     if (rt_cgraph_park_free(st, ptr, alloc_bytes)) return;
-    if (st->cu_pool_len < RT_MAX_POOL) {
+    if (st->cu_pool_len < rt_cu_pool_limit(st)) { /* CR5-W1 */
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
         st->cu_pool_len++;
@@ -448,6 +450,8 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         rt_streams_release_dev(st, ptr);
     }
 }
+
+#include "rt_cuda_colred.h" /* CR5-W1: block-tiled column reduction (needs the pool above). */
 
 static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
     char path[PATH_MAX];
@@ -771,6 +775,10 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         k->cu_fn = fn;
         k->ptx_nparams = ptx_nparams;
         k->cpu_nargs = -1;
+        /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
+         * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
+        k->colred = rt_colred_kernel_tag(code, code_len, name, ptx_nparams, bx, by, bz, naliases);
+        if (k->colred && !rt_cuda_ensure_colred_mod(st)) k->colred = RT_COLRED_NONE;
     } else {
         if (code_len > 0 &&
             (memmem(code, code_len, "#include", 8) != NULL ||
@@ -1167,6 +1175,11 @@ static bool rt_kernel_launch(RtState *st, int kid,
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "checked kernel launches cannot be CUDA-Graph captured");
             return false;
         }
+        /* CR5-W1: a generated axis sum whose launch is proven equivalent runs block-tiled. */
+        bool colred_ok = false;
+        if (rt_colred_kernel_hook(st, k, gx, gy, gz, checked, sync_after, nargs, args, arg_slot_ptrs,
+                                  submitted, &colred_ok, errcode, errbuf, errsz))
+            return colred_ok;
         if (checked) {
             if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
                 st->cu.cuMemsetD32Async(err_dev, 0, 1, st->cu.stream) != CUDA_SUCCESS) {
