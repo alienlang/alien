@@ -1,4 +1,4 @@
-;;; Dense two-phase simplex for max c'x subject to Ax <= b and x >= 0.
+;;; Dense two-phase simplex using AVX2 f64-vec-axpy row elimination and in-place row-table updates.
 (module exp.optim_lp
   (import result :as res)
   (import exp.stats_num :as n)
@@ -7,158 +7,181 @@
   ;; Stores a primal solution and its maximized linear objective.
   (struct LPSolution (x f64-vec) (value f64))
 
-  ;; Holds slack/original variable labels separately from the dense tableau coefficients.
-  (struct Tableau (d f64-vec) (basis i32-vec) (free i32-vec) (m i64) (p i64))
-
-  ;; Reads a known in-bounds row/column of the tableau.
-  (def- tv ((a Tableau) (i i64) (j i64)) -> f64
-    (f64-vec-ref (tableau-d a) (fx+ (fx* i (fx+ (tableau-p a) 2)) j)))
-
-  ;; Populates constraint rows, the negated objective, and the auxiliary artificial column.
-  (def- init-mat ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (p i64)
-                   (i i64) (j i64) (d !f64-vec)) -> f64-vec
+  ;; Populates one constraint row [A[i, 0..p), -1.0, b[i]] 4-wide.
+  (def- init-con-row ((a f64-vec) (off i64) (p i64) (bi f64) (j i64) (row !f64-vec)) -> f64-vec
     (cond
-      ((fx= i (fx+ m 2)) d)
-      ((fx= j (fx+ p 2)) (init-mat a b c m p (fx+ i 1) 0 d))
-      (t (let ((x (cond
-                   ((fx< i m) (cond ((fx< j p) (f64-vec-ref a (fx+ (fx* i p) j)))
-                                ((fx= j p) -1.0) (t (f64-vec-ref b i))))
-                   ((and (fx= i m) (fx< j p)) (f64- 0.0 (f64-vec-ref c j)))
-                   ((and (fx= i (fx+ m 1)) (fx= j p)) 1.0)
-                   (t 0.0))))
-           (init-mat a b c m p i (fx+ j 1) (f64-vec-set d (fx+ (fx* i (fx+ p 2)) j) x))))))
+      ((fx<= (fx+ j 4) p)
+       (let* (((w0 !f64-vec) (f64-vec-set row j (f64-vec-ref a (fx+ off j))))
+              ((w1 !f64-vec) (f64-vec-set w0 (fx+ j 1) (f64-vec-ref a (fx+ off (fx+ j 1)))))
+              ((w2 !f64-vec) (f64-vec-set w1 (fx+ j 2) (f64-vec-ref a (fx+ off (fx+ j 2)))))
+              ((w3 !f64-vec) (f64-vec-set w2 (fx+ j 3) (f64-vec-ref a (fx+ off (fx+ j 3))))))
+         (init-con-row a off p bi (fx+ j 4) w3)))
+      ((fx= j p) (f64-vec-set (f64-vec-set row p -1.0) (fx+ p 1) bi))
+      (t (init-con-row a off p bi (fx+ j 1) (f64-vec-set row j (f64-vec-ref a (fx+ off j)))))))
+
+  ;; Populates the negated objective row [-c[0..p), 0.0, 0.0].
+  (def- init-obj-row ((c f64-vec) (p i64) (j i64) (row !f64-vec)) -> f64-vec
+    (if (fx= j p) row (init-obj-row c p (fx+ j 1) (f64-vec-set row j (f64- 0.0 (f64-vec-ref c j))))))
+
+  ;; Builds the row-vector tableau: m constraints, objective row m, auxiliary phase-I row m+1.
+  (def- init-rows ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (p i64)
+                   (i i64) (rows (!vec f64-vec))) -> (!vec f64-vec)
+    (let ((w (fx+ p 2)))
+      (cond
+        ((fx< i m)
+         (let ((row (init-con-row a (fx* i p) p (f64-vec-ref b i) 0 (n/fresh-f64 w))))
+           (init-rows a b c m p (fx+ i 1) (put rows i row))))
+        ((fx= i m)
+         (let ((obj (init-obj-row c p 0 (n/fresh-f64 w)))
+               (aux (f64-vec-set (n/fresh-f64 w) p 1.0)))
+           (put (put rows m obj) (fx+ m 1) aux)))
+        (t rows))))
 
   ;; Sets labels in increasing order so Bland's rule can compare original identities.
   (def- labels ((v !i32-vec) (i i64) (size i64) (base i64)) -> !i32-vec
     (if (fx= i size) v (labels (i32-vec-set v i (fx+ base i)) (fx+ i 1) size base)))
 
-  ;; Updates nonpivot rows using the unchanged pivot row, then rewrites the pivot column.
-  (def- eliminate ((d !f64-vec) (width i64) (rows i64) (row i64) (s i64) (off i64)
-                    (i i64) (j i64) (factor f64) (divisor f64)) -> !f64-vec
+  ;; Scales the pivot row 4-wide by direct division (98 / 49 is exact; 98 * (1/49) leaves false slack).
+  (def- normalize-piv ((piv f64-vec) (s i64) (j i64) (width i64) (divisor f64) (out !f64-vec)) -> f64-vec
     (cond
-      ((fx= i rows) (normalize-row d width off s 0 divisor))
-      ((fx= i row) (eliminate d width rows row s off (fx+ i 1) 0 0.0 divisor))
-      ((fx= j width)
-       (eliminate (f64-vec-set d (fx+ (fx* i width) s) (f64- 0.0 factor)) width rows row s off (fx+ i 1) 0 0.0 divisor))
-      ((fx= j 0)
-       ;; Divide directly: 98 / 49 is exact, but 98 * (1 / 49) leaves false slack.
-       (let ((f (f64/ (f64-vec-ref d (fx+ (fx* i width) s)) divisor)))
-         (eliminate-cell d width rows row s off i j f divisor)))
-      (t (eliminate-cell d width rows row s off i j factor divisor))))
+      ((fx<= (fx+ j 4) width)
+       (let* (((w0 !f64-vec) (f64-vec-set out j (f64/ (f64-vec-ref piv j) divisor)))
+              ((w1 !f64-vec) (f64-vec-set w0 (fx+ j 1) (f64/ (f64-vec-ref piv (fx+ j 1)) divisor)))
+              ((w2 !f64-vec) (f64-vec-set w1 (fx+ j 2) (f64/ (f64-vec-ref piv (fx+ j 2)) divisor)))
+              ((w3 !f64-vec) (f64-vec-set w2 (fx+ j 3) (f64/ (f64-vec-ref piv (fx+ j 3)) divisor))))
+         (normalize-piv piv s (fx+ j 4) width divisor w3)))
+      ((fx= j width) (f64-vec-set out s (f64/ 1.0 divisor)))
+      (t (normalize-piv piv s (fx+ j 1) width divisor (f64-vec-set out j (f64/ (f64-vec-ref piv j) divisor))))))
 
-  ;; Applies one entry update outside the pivot column.
-  (def- eliminate-cell ((d !f64-vec) (width i64) (rows i64) (row i64) (s i64) (off i64)
-                         (i i64) (j i64) (factor f64) (divisor f64)) -> !f64-vec
-    (if (or (fx= s j) (f64= factor 0.0)) (eliminate d width rows row s off i (fx+ j 1) factor divisor)
-      (let* ((idx (fx+ (fx* i width) j))
-             (x (f64- (f64-vec-ref d idx) (f64* factor (f64-vec-ref d (fx+ off j))))))
-        (eliminate (f64-vec-set d idx x) width rows row s off i (fx+ j 1) factor divisor))))
+  ;; Updates every non-pivot row via AVX2 f64-vec-axpy (skipping zero-factor rows in O(1)), then normalizes piv.
+  (def- eliminate ((rows (!vec f64-vec)) (piv f64-vec) (width i64) (nrows i64)
+                    (row i64) (s i64) (i i64) (divisor f64)) -> (!vec f64-vec)
+    (cond
+      ((fx= i nrows) (put rows row (normalize-piv piv s 0 width divisor (n/fresh-f64 width))))
+      ((fx= i row) (eliminate rows piv width nrows row s (fx+ i 1) divisor))
+      (t (let* ((cur (at rows i))
+                ;; Divide directly: 98 / 49 is exact, but 98 * (1 / 49) leaves false slack.
+                (factor (f64/ (f64-vec-ref cur s) divisor)))
+           (if (f64= factor 0.0)
+             (eliminate rows piv width nrows row s (fx+ i 1) divisor)
+             (let* (((u !f64-vec) (f64-vec-axpy (f64- 0.0 factor) piv cur))
+                    (upd (f64-vec-set u s (f64- 0.0 factor))))
+               (eliminate (put rows i upd) piv width nrows row s (fx+ i 1) divisor)))))))
 
-  ;; Scales the pivot row after every other row has used its original values.
-  (def- normalize-row ((d !f64-vec) (width i64) (off i64) (s i64) (j i64) (divisor f64)) -> !f64-vec
-    (if (fx= j width) d
-      (let* ((idx (fx+ off j)) (x (f64/ (if (fx= j s) 1.0 (f64-vec-ref d idx)) divisor)))
-        (normalize-row (f64-vec-set d idx x) width off s (fx+ j 1) divisor))))
-
-  ;; Exchanges entering and leaving labels and applies one affine tableau pivot.
-  (def- pivot ((a Tableau) (r i64) (s i64)) -> Tableau
-    (let* ((m (tableau-m a)) (p (tableau-p a)) (width (fx+ p 2))
-           ((d !f64-vec) (f64-vec-scale (tableau-d a) 1.0))
-           (basis (tableau-basis a)) (free (tableau-free a))
+  ;; Applies one AVX2 row-eliminating pivot and continues the simplex loop.
+  (def- pivot-go ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                  (r i64) (s i64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (let* ((piv (at rows r)) (div (f64-vec-ref piv s))
            (u (i32-vec-ref free s)) (v (i32-vec-ref basis r))
-           (updated (eliminate d width (fx+ m 2) r s (fx* r width) 0 0 0.0 (tv a r s))))
-      (make-tableau updated (i32-vec-set basis r u) (i32-vec-set free s v) m p)))
+           ((rows1 (!vec f64-vec)) (eliminate rows piv (fx+ p 2) (fx+ m 2) r s 0 div))
+           ((b1 !i32-vec) (i32-vec-set basis r u))
+           ((f1 !i32-vec) (i32-vec-set free s v)))
+      (simplex rows1 b1 f1 m p phase1 eps left)))
 
-  ;; Picks the smallest eligible nonbasic identity, ignoring the artificial variable.
-  (def- entering ((a Tableau) (obj i64) (j i64) (best i64) (eps f64)) -> i64
-    (if (fx> j (tableau-p a)) best
-      (let* ((free (tableau-free a)) (k (i32-vec-ref free j))
-             (valid (and (fx>= k 0) (f64< (tv a obj j) (f64- 0.0 eps))))
+  ;; Verifies every row of the tableau is finite using AVX2 f64-vec-sum, then enters find-entering.
+  (def- check-rows-finite ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                           (i i64) (nrows i64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i nrows)
+       (let ((objrow (at rows (if phase1 (fx+ m 1) m))))
+         (find-entering rows basis free m p objrow 0 -1 phase1 eps left)))
+      ((n/finite-vector? (at rows i))
+       (check-rows-finite rows basis free m p (fx+ i 1) nrows phase1 eps left))
+      (t (res/Err "lp-simplex: non-finite pivot"))))
+
+  ;; Picks the smallest eligible nonbasic identity by Bland's rule, ignoring the artificial variable.
+  (def- find-entering ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (objrow f64-vec)
+                       (j i64) (best i64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (if (fx> j p)
+      (cond
+        ((fx< best 0)
+         (if phase1 (leave-phase1 rows basis free m p eps left)
+           (check-feasible rows basis free m p 0 eps)))
+        ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
+        (t (find-leaving rows basis free m p best 0 -1 0.0 phase1 eps left)))
+      (let* ((k (i32-vec-ref free j))
+             (valid (and (fx>= k 0) (f64< (f64-vec-ref objrow j) (f64- 0.0 eps))))
              (choose (and valid (or (fx< best 0) (fx< k (i32-vec-ref free best))))))
-        (entering a obj (fx+ j 1) (if choose j best) eps))))
+        (find-entering rows basis free m p objrow (fx+ j 1) (if choose j best) phase1 eps left))))
 
   ;; Applies the minimum ratio test with Bland's label order for equal ratios.
-  (def- leaving ((a Tableau) (s i64) (i i64) (best i64) (ratio f64) (eps f64)) -> i64
-    (if (fx= i (tableau-m a)) best
-      (let ((d (tv a i s)))
-        (if (not (f64> d eps)) (leaving a s (fx+ i 1) best ratio eps)
-          (let* ((q (f64/ (n/max-f 0.0 (tv a i (fx+ (tableau-p a) 1))) d))
-                 (b (tableau-basis a))
-                 (use (or (fx< best 0) (f64< q ratio) (and (f64= q ratio) (fx< (i32-vec-ref b i) (i32-vec-ref b best))))))
-            (leaving a s (fx+ i 1) (if use i best) (if use q ratio) eps))))))
+  (def- find-leaving ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (s i64)
+                      (i i64) (best i64) (ratio f64) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (if (fx= i m)
+      (if (fx< best 0) (res/Err (if phase1 "lp-simplex: invalid auxiliary ray" "lp-simplex: unbounded"))
+        (pivot-go rows basis free m p best s phase1 eps (fx- left 1)))
+      (let* ((ri (at rows i)) (dv (f64-vec-ref ri s)))
+        (if (not (f64> dv eps))
+          (find-leaving rows basis free m p s (fx+ i 1) best ratio phase1 eps left)
+          (let* ((rhs (f64-vec-ref ri (fx+ p 1)))
+                 (q (f64/ (if (f64> rhs 0.0) rhs 0.0) dv))
+                 (use (or (fx< best 0) (f64< q ratio)
+                        (and (f64= q ratio) (fx< (i32-vec-ref basis i) (i32-vec-ref basis best))))))
+            (find-leaving rows basis free m p s (fx+ i 1) (if use i best) (if use q ratio) phase1 eps left))))))
+
+  ;; Finds the artificial basic row if still present after phase I, then expels or transitions to phase II.
+  (def- find-art-row ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                      (i i64) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i m) (simplex rows basis free m p nil eps left))
+      ((fx< (i32-vec-ref basis i) 0)
+       (let* ((ri (at rows i)) (j (fx+ p 1)) (res0 (f64-vec-ref ri j))
+              (ares (if (f64< res0 0.0) (f64- 0.0 res0) res0)))
+         (if (f64> ares eps) (res/Err "lp-simplex: invalid artificial residual")
+           (let* (((r1 (!vec f64-vec)) (if (f64= res0 0.0) rows (put rows i (f64-vec-set ri j 0.0))))
+                  (rr (at r1 i)))
+             (find-remove-col r1 basis free m p i rr 0 -1 0.0 eps left)))))
+      (t (find-art-row rows basis free m p (fx+ i 1) eps left))))
+
+  ;; Expels a zero artificial variable using the largest pivot magnitude, with a stable label tie break.
+  (def- find-remove-col ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64) (r i64) (rr f64-vec)
+                         (j i64) (best i64) (old f64) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (if (fx> j p)
+      (cond
+        ((fx< best 0) (simplex rows basis free m p nil eps left))
+        ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
+        (t (pivot-go rows basis free m p r best nil eps (fx- left 1))))
+      (let* ((id (i32-vec-ref free j)) (v (f64-vec-ref rr j)) (z (if (f64< v 0.0) (f64- 0.0 v) v))
+             (use (and (fx>= id 0) (f64> z eps)
+                       (or (f64> z old) (and (f64= z old) (fx< id (i32-vec-ref free best)))))))
+        (find-remove-col rows basis free m p r rr (fx+ j 1) (if use j best) (if use z old) eps left))))
+
+  ;; Transitions from a feasible phase I basis to the original objective.
+  (def- leave-phase1 ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                      (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (let ((q (f64-vec-ref (at rows (fx+ m 1)) (fx+ p 1))))
+      (cond
+        ((f64< q (f64- 0.0 eps)) (res/Err "lp-simplex: infeasible"))
+        ((f64> q eps) (res/Err "lp-simplex: invalid auxiliary optimum"))
+        (t (find-art-row rows basis free m p 0 eps left)))))
+
+  ;; Rejects any basic variable that drifted below the allowed feasibility tolerance, then extracts primal x.
+  (def- check-feasible ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                        (i i64) (eps f64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx>= i m) (res/Ok (primal rows basis m p 0 (n/fresh-f64 p))))
+      ((f64< (f64-vec-ref (at rows i) (fx+ p 1)) (f64- 0.0 eps))
+       (res/Err "lp-simplex: infeasible final basis"))
+      (t (check-feasible rows basis free m p (fx+ i 1) eps))))
+
+  ;; Extracts primal variables, treating nonbasic coordinates as zero.
+  (def- primal ((rows (vec f64-vec)) (basis i32-vec) (m i64) (p i64) (i i64) (x !f64-vec)) -> f64-vec
+    (if (fx= i m) x
+      (let ((idx (i32-vec-ref basis i)))
+        (if (and (fx>= idx 0) (fx< idx p))
+          (let ((v (f64-vec-ref (at rows i) (fx+ p 1))))
+            (primal rows basis m p (fx+ i 1) (f64-vec-set x idx (if (f64> v 0.0) v 0.0))))
+          (primal rows basis m p (fx+ i 1) x)))))
+
+  ;; Runs simplex in the active phase with AVX2 finiteness checks and AVX2 row elimination.
+  (def- simplex ((rows (!vec f64-vec)) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
+                 (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
+    (check-rows-finite rows basis free m p 0 (fx+ m 2) phase1 eps left))
 
   ;; Finds the most negative RHS before installing the artificial variable.
   (def- min-rhs ((b f64-vec) (i i64) (best i64) (size i64)) -> i64
     (if (fx= i size) best
       (min-rhs b (fx+ i 1) (if (f64< (f64-vec-ref b i) (f64-vec-ref b best)) i best) size)))
-
-  ;; Finds the artificial basic row if it is still present after phase I.
-  (def- artificial-row ((a Tableau) (i i64)) -> i64
-    (cond ((fx= i (tableau-m a)) -1)
-      ((fx< (i32-vec-ref (tableau-basis a) i) 0) i)
-      (t (artificial-row a (fx+ i 1)))))
-
-  ;; Expels a zero artificial variable using the largest pivot magnitude, with a stable label tie break.
-  (def- remove-col ((a Tableau) (r i64) (j i64) (best i64) (eps f64)) -> i64
-    (if (fx> j (tableau-p a)) best
-      (let* ((free (tableau-free a)) (id (i32-vec-ref free j)) (z (n/abs (tv a r j)))
-             (old (if (fx< best 0) 0.0 (n/abs (tv a r best))))
-             (use (and (fx>= id 0) (f64> z eps)
-                       (or (f64> z old) (and (f64= z old) (fx< id (i32-vec-ref free best)))))))
-        (remove-col a r (fx+ j 1) (if use j best) eps))))
-
-  ;; Zeros an accepted artificial residual before it can be magnified by a pivot.
-  (def- zero-rhs ((a Tableau) (r i64)) -> Tableau
-    (let* ((p (tableau-p a)) (m (tableau-m a)) (j (fx+ p 1)))
-      (if (f64= (tv a r j) 0.0) a
-        (make-tableau (f64-vec-set (tableau-d a) (fx+ (fx* r (fx+ p 2)) j) 0.0)
-          (tableau-basis a) (tableau-free a) m p))))
-
-  ;; Rejects any basic variable that drifted below the allowed feasibility tolerance.
-  (def- basic-feasible? ((a Tableau) (i i64) (eps f64)) -> bool
-    (or (fx>= i (tableau-m a))
-      (and (not (f64< (tv a i (fx+ (tableau-p a) 1)) (f64- 0.0 eps)))
-           (basic-feasible? a (fx+ i 1) eps))))
-
-  ;; Extracts primal variables, treating nonbasic coordinates as zero.
-  (def- primal ((a Tableau) (i i64) (x !f64-vec)) -> f64-vec
-    (if (fx= i (tableau-m a)) x
-      (let* ((idx (i32-vec-ref (tableau-basis a) i)) (p (tableau-p a)))
-        (if (and (fx>= idx 0) (fx< idx p))
-          (primal a (fx+ i 1) (f64-vec-set x idx (n/max-f 0.0 (tv a i (fx+ p 1)))))
-          (primal a (fx+ i 1) x)))))
-
-  ;; Transitions from a feasible phase I basis to the original objective.
-  (def- leave-phase1 ((a Tableau) (eps f64) (left i64)) -> (res/Result f64-vec str)
-    (let* ((j (fx+ (tableau-p a) 1)) (q (tv a (fx+ (tableau-m a) 1) j))
-           (r (artificial-row a 0)) (s (if (fx< r 0) -1 (remove-col a r 0 -1 eps))))
-      (cond
-        ((f64< q (f64- 0.0 eps)) (res/Err "lp-simplex: infeasible"))
-        ((f64> q eps) (res/Err "lp-simplex: invalid auxiliary optimum"))
-        ((fx< r 0) (simplex a nil eps left))
-        ((f64> (n/abs (tv a r j)) eps) (res/Err "lp-simplex: invalid artificial residual"))
-        ((fx< s 0) (simplex (zero-rhs a r) nil eps left))
-        ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
-        (t (simplex (pivot (zero-rhs a r) r s) nil eps (fx- left 1))))))
-
-  ;; Runs simplex in the active phase until the optimum, a ray, or the work budget.
-  (def- simplex ((a Tableau) (phase1 bool) (eps f64) (left i64)) -> (res/Result f64-vec str)
-    (if (not (n/finite-vector? (tableau-d a)))
-      (res/Err "lp-simplex: non-finite pivot")
-      (let* ((m (tableau-m a))
-             (p (tableau-p a))
-             (s (entering a (if phase1 (fx+ m 1) m) 0 -1 eps)))
-        (cond
-          ((fx< s 0)
-           (cond
-             (phase1 (leave-phase1 a eps left))
-             ((basic-feasible? a 0 eps)
-              (let (((v !f64-vec) (n/fresh-f64 p))) (res/Ok (primal a 0 v))))
-             (t (res/Err "lp-simplex: infeasible final basis"))))
-          ((fx<= left 0) (res/Err "lp-simplex: iteration limit"))
-          (t (let ((r (leaving a s 0 -1 0.0 eps)))
-               (if (fx< r 0) (res/Err (if phase1 "lp-simplex: invalid auxiliary ray" "lp-simplex: unbounded"))
-                 (simplex (pivot a r s) phase1 eps (fx- left 1)))))))))
 
   ;; Compensates the original-space row residual before comparing it with the caller's tolerance.
   (def- row-residual ((a f64-vec) (x f64-vec) (off i64) (p i64) (j i64) (sum f64) (comp f64)) -> f64
@@ -186,12 +209,12 @@
         ((not (and (n/matrix-shape? a m p) (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)
                    (n/finite? eps) (f64> eps 0.0) (fx> limit 0))) (res/Err "lp-simplex: invalid shape, data, tolerance or budget"))
         ((fx> (fx* (fx+ m 2) (fx+ p 2)) 16000000) (res/Err "lp-simplex: tableau exceeds workspace limit"))
-        (t (let* (((buf !f64-vec) (n/fresh-f64 (fx* (fx+ m 2) (fx+ p 2))))
-                  ((bs !i32-vec) (i32-vec-make m 0)) ((fs !i32-vec) (i32-vec-make (fx+ p 1) 0))
-                  (t0 (make-tableau (init-mat a b c m p 0 0 buf) (labels bs 0 m p)
-                        (i32-vec-set (labels fs 0 p 0) p -1) m p))
+        (t (let* (((rows0 (!vec f64-vec)) (init-rows a b c m p 0 (vec-make (fx+ m 2) (f64-vec-make 0 0.0))))
+                  ((bs !i32-vec) (labels (i32-vec-make m 0) 0 m p))
+                  ((fs !i32-vec) (i32-vec-set (labels (i32-vec-make (fx+ p 1) 0) 0 p 0) p -1))
                   (r (min-rhs b 1 0 m)))
              (match (if (f64< (f64-vec-ref b r) (f64- 0.0 eps))
-                      (simplex (pivot t0 r p) t eps (fx- limit 1)) (simplex t0 nil eps limit))
+                      (pivot-go rows0 bs fs m p r p t eps (fx- limit 1))
+                      (simplex rows0 bs fs m p nil eps limit))
                ((res/Err e) (res/Err e))
                ((res/Ok x) (certificate a b c x eps)))))))))
