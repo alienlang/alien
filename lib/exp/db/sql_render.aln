@@ -293,8 +293,8 @@
       (_ "NULL")))
 
   ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops and literals.
-  ;; The node arrives in a 1-slot vector box bx: vecp narrows the rigid parameter to a vector whose slot stays a
-  ;; dynamically typed parsed S-exp under --strict-types (the reader output has no static shape).
+  ;; The node arrives in a 1-slot vector box bx; each pairp-checked cdr is bound and re-tested so walking a
+  ;; dynamically parsed S-exp type-checks under --strict-types without erasing rigid container elements.
   (def- (render-check-sexp a) ((bx a)) -> (res/Result str dbt/DbErr)
     (if (not (and (vecp bx) (fx= (vec-len bx) 1)))
       (res/Err (dbt/DbErrSql "malformed CHECK expression AST"))
@@ -305,34 +305,46 @@
            (match (check-literal expr)
              ((res/Err m) (res/Err (dbt/DbErrSql m)))
              ((res/Ok v) (res/Ok (render-literal v)))))
-          ((and (pairp expr) (symbolp (car expr)))
+          (t
            (let ((op (car expr))
                  (args (cdr expr)))
              (cond
-               ((and (or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
-                         (eq op '+) (eq op '-))
-                     (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-                (match (render-check-sexp (vec (car args)))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok ls)
-                   (match (render-check-sexp (vec (cadr args)))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
-               ((and (or (eq op 'and) (eq op 'or))
-                     (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-                (let ((kw (if (eq op 'and) " AND " " OR ")))
-                  (match (render-check-sexp (vec (car args)))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok ls)
-                     (match (render-check-sexp (vec (cadr args)))
+               ((not (symbolp op))
+                (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))
+               ((not (pairp args))
+                (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
+               (t
+                (let ((a1 (car args))
+                      (r1 (cdr args)))
+                  (cond
+                    ((and (eq op 'not) (null r1))
+                     (match (render-check-sexp (vec a1))
                        ((res/Err e) (res/Err e))
-                       ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
-               ((and (eq op 'not) (pairp args) (null (cdr args)))
-                (match (render-check-sexp (vec (car args)))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
-               (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
-          (t (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))))))
+                       ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
+                    ((pairp r1)
+                     (let ((a2 (car r1))
+                           (r2 (cdr r1)))
+                       (cond
+                         ((not (null r2))
+                          (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))
+                         ((or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
+                              (eq op '+) (eq op '-))
+                          (match (render-check-sexp (vec a1))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok ls)
+                             (match (render-check-sexp (vec a2))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
+                         ((or (eq op 'and) (eq op 'or))
+                          (let ((kw (if (eq op 'and) " AND " " OR ")))
+                            (match (render-check-sexp (vec a1))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok ls)
+                               (match (render-check-sexp (vec a2))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
+                         (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
+                    (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator")))))))))))))
 
   ;; Body of a CHECK clause for rendered expression cs of form expr: a compound form already renders parenthesized,
   ;; while a bare column reference or literal is wrapped (CHECK (active), CHECK (TRUE)), since SQL requires CHECK (e).
