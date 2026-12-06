@@ -259,6 +259,14 @@
                   (err? (c/cron-next (poke e 1 6 1) 0) "CronExpr") (err? (c/cron-next (poke e 2 1 1) 0) "CronExpr")
                   (err? (c/cron-next (poke e 2 2 1) 0) "CronExpr")
                   (is? (c/rrule-next (poke rd 3 3 1704240000) 1704067200) 1704240000))))
+      (chk "bulk cron-take honors a spliced seconds mask"
+           (let* ((changed (poke e 1 2 2)) (start 1704067200) (first (fx+ start 1)))
+             (match (c/cron-take changed start 64)
+               ((res/Ok xs) (and (fx= (len xs) 64) (fx= (car xs) first)
+                                  (is? (c/cron-take changed start 1) (list first))
+                                  (is? (c/cron-next changed start) first)
+                                  (is? (c/cron-matches? changed first) t)))
+               ((res/Err _) nil))))
       (chk "cumulative listing and COUNT budget"
            (let ((sparse "FREQ=SECONDLY;INTERVAL=701;BYDAY=MO;BYHOUR=20,21,22,23;BYMINUTE=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;BYSECOND=0,1,2,3")
                  (dense53 "FREQ=SECONDLY;INTERVAL=53;BYHOUR=5,19,20,21;BYMINUTE=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59;BYSECOND=23")

@@ -76,82 +76,107 @@
         (let ((v (digits s lo hi 10 0)))
           (if (fx> v max) -1 v)))))
 
-  ;; Pack four decimal octets from a span. Dots are required exactly between octets.
-  (def- v4-word ((s str) (lo i64) (hi i64) (left i64) (n i64)) -> i64
-    (let* ((dot (string-find s "." lo)) (split (and (fx>= dot 0) (fx< dot hi))))
-      (if (equal split (fx= left 1)) -1
-        (let ((octet (decimal s lo (if split dot hi) 255)))
-          (if (fx< octet 0) -1
-            (let ((word (fxor (fxshl n 8) octet)))
-              (if split (v4-word s (fx+ dot 1) hi (fx- left 1) word) word)))))))
+  ;; Consume one IPv4 component directly, without finding a separator and
+  ;; then rescanning its digits. The fourth component must end at hi.
+  (def- v4-octet ((s str) (i i64) (hi i64) (left i64) (n i64) (octet i64) (size i64)) -> i64
+    (if (fx= i hi)
+      (if (and (fx= left 1) (fx> size 0)) (fxor (fxshl n 8) octet) -1)
+      (let* ((b (byte s i)) (d (fx- b 48)))
+        (cond
+          ((fx= b 46)
+           (if (and (fx> left 1) (fx> size 0))
+             (v4-octet s (fx+ i 1) hi (fx- left 1) (fxor (fxshl n 8) octet) 0 0) -1))
+          ((or (fx< d 0) (fx> d 9) (fx= size 3) (and (fx> size 0) (fx= octet 0))) -1)
+          (t (let ((v (fx+ (fx* octet 10) d)))
+               (if (fx> v 255) -1 (v4-octet s (fx+ i 1) hi left n v (fx+ size 1)))))))))
 
-  ;; Check IPv4's grammar before handing the packed word to the address model.
-  (def (ipv4-parse a) ((s a)) -> (res/Result IpAddr str)
-    (if (and (stringp s) (fx>= (len s) 7) (fx<= (len s) 15))
-      (let ((word (v4-word (str s) 0 (len s) 4 0)))
+  ;; Pack four decimal octets, rejecting empty and leading-zero components.
+  (def- v4-word ((s str) (lo i64) (hi i64)) -> i64
+    (v4-octet s lo hi 4 0 0 0))
+
+  ;; Parse a bounded IPv4 prefix without copying the address out of a CIDR string.
+  (def- parse-v4-span ((s str) (end i64)) -> (res/Result IpAddr str)
+    (if (and (fx>= end 7) (fx<= end 15))
+      (let ((word (v4-word s 0 end)))
         (if (fx>= word 0) (res/Ok (make-ipaddr 32 word 0 0 0))
           (res/Err "cidr: invalid IPv4 address")))
       (res/Err "cidr: invalid IPv4 address")))
 
-  ;; Parse one uncompressed section. A dotted quad counts as two final hextets.
-  (def- v6-groups ((s str) (lo i64) (hi i64) (n i64) (v (vec i64 8)) (allow-v4 bool))
-    -> (values i64 (vec i64 8))
+  ;; Check IPv4's grammar before handing the packed word to the address model.
+  (def (ipv4-parse a) ((s a)) -> (res/Result IpAddr str)
+    (if (stringp s) (parse-v4-span (str s) (len s)) (res/Err "cidr: invalid IPv4 address")))
+
+  ;; Scan one hextet directly. -1 is malformed; -2 marks a dotted-quad candidate.
+  (def- v6-field ((s str) (i i64) (hi i64) (size i64) (v i64)) -> (values i64 i64)
+    (if (fx= i hi) (values (if (fx= size 0) -1 v) i)
+      (let ((b (byte s i)))
+        (cond ((fx= b 58) (values (if (fx= size 0) -1 v) i))
+              ((fx= b 46) (values -2 i))
+              ((fx= size 4) (values -1 i))
+              (t (let ((d (digit b)))
+                   (if (fx< d 0) (values -1 i)
+                     (v6-field s (fx+ i 1) hi (fx+ size 1) (fxor (fxshl v 4) d)))))))))
+
+  ;; Parse one uncompressed section. Lane eight records the count or -1;
+  ;; all other lanes are private scratch, not persistent copies of a tuple.
+  (def- v6-groups ((s str) (lo i64) (hi i64) (n i64) (v !i32-vec) (allow-v4 bool)) -> !i32-vec
     (cond
-      ((fx= lo hi) (values n v))
-      ((fx>= n 8) (values -1 v))
-      (t
-       (let* ((colon (string-find s ":" lo))
-              (end (if (and (fx>= colon 0) (fx< colon hi)) colon hi))
-              (size (fx- end lo)) (dot (string-find s "." lo)))
-         (cond
-           ((and allow-v4 (fx= end hi) (fx>= dot lo) (fx< dot end) (fx<= n 6))
-            (let ((word (v4-word s lo hi 4 0)))
-              (if (fx< word 0) (values -1 v)
-                (values (fx+ n 2) (put (put v n (fxshr word 16)) (fx+ n 1) (fxand word 65535))))))
-           ((or (fx< size 1) (fx> size 4)) (values -1 v))
-           (t
-            (let ((h (digits s lo end 16 0)))
-              (cond
-                ((fx< h 0) (values -1 v))
-                ((fx= end hi) (values (fx+ n 1) (put v n h)))
-                ((fx= (fx+ end 1) hi) (values -1 v))
-                (t (v6-groups s (fx+ end 1) hi (fx+ n 1) (put v n h) allow-v4))))))))))
+      ((fx= lo hi) (put v 8 n))
+      ((fx>= n 8) (put v 8 -1))
+      (t (bind ((h i64) (end i64)) (v6-field s lo hi 0 0)
+           (cond
+             ((and (fx= h -2) allow-v4 (fx<= n 6))
+              (let ((word (v4-word s lo hi)))
+                (if (fx< word 0) (put v 8 -1)
+                  (put (put (put v n (fxshr word 16)) (fx+ n 1) (fxand word 65535)) 8 (fx+ n 2)))))
+             ((fx< h 0) (put v 8 -1))
+             ((fx= end hi) (put (put v n h) 8 (fx+ n 1)))
+             ((fx= (fx+ end 1) hi) (put v 8 -1))
+             (t (v6-groups s (fx+ end 1) hi (fx+ n 1) (put v n h) allow-v4)))))))
 
   ;; Index a hextet after logically inserting the compressed zero run.
-  (def- expanded ((v (vec i64 8)) (i i64) (gap i64) (pad i64)) -> i64
+  (def- expanded ((v i32-vec) (i i64) (gap i64) (pad i64)) -> i64
     (cond
       ((fx< i gap) (at v i))
       ((fx< i (fx+ gap pad)) 0)
       (t (at v (fx- i pad)))))
 
   ;; Combine two successive hextets into an unsigned word, never a 64-bit fixnum.
-  (def- packed ((v (vec i64 8)) (i i64) (gap i64) (pad i64)) -> i64
+  (def- packed ((v i32-vec) (i i64) (gap i64) (pad i64)) -> i64
     (fxor (fxshl (expanded v i gap pad) 16) (expanded v (fx+ i 1) gap pad)))
 
   ;; Materialize a validated IPv6 layout, with all four words in network order.
-  (def- v6-result ((v (vec i64 8)) (gap i64) (pad i64)) -> (res/Result IpAddr str)
+  (def- v6-result ((v i32-vec) (gap i64) (pad i64)) -> (res/Result IpAddr str)
     (res/Ok (make-ipaddr 128 (packed v 0 gap pad) (packed v 2 gap pad)
               (packed v 4 gap pad) (packed v 6 gap pad))))
 
-  ;; The sole double colon must stand for at least one group; zones are not addresses.
-  (def (ipv6-parse a) ((s a)) -> (res/Result IpAddr str)
-    (if (and (stringp s) (fx>= (len s) 2) (fx<= (len s) 45))
-      (let ((gap (string-find s "::" 0)) (end (len s)) (text (str s)) ((v (vec i64 8)) #(0 0 0 0 0 0 0 0)))
-        (if (fx< gap 0)
-          (bind ((n i64) (groups (vec i64 8))) (v6-groups text 0 end 0 v t)
-            (if (fx= n 8) (v6-result groups 8 0) (res/Err "cidr: invalid IPv6 address")))
-          (bind ((n i64) (head (vec i64 8))) (v6-groups text 0 gap 0 v nil)
+  ;; Parse within end, ignoring any double colon in the remainder of a CIDR token.
+  (def- parse-v6-span ((text str) (end i64)) -> (res/Result IpAddr str)
+    (if (and (fx>= end 2) (fx<= end 45))
+      (let ((gap (string-find text "::" 0)) ((v !i32-vec) (i32-vec-make 9 0)))
+        (if (or (fx< gap 0) (fx>= (fx+ gap 1) end))
+          (let ((groups (v6-groups text 0 end 0 v t)))
+            (if (fx= (at groups 8) 8) (v6-result groups 8 0) (res/Err "cidr: invalid IPv6 address")))
+          (let* (((head !i32-vec) (v6-groups text 0 gap 0 v nil)) (n (at head 8)))
             (if (or (fx< n 0) (fx>= n 8)) (res/Err "cidr: invalid IPv6 address")
-              (bind ((m i64) (groups (vec i64 8))) (v6-groups text (fx+ gap 2) end n head t)
+              (let* ((groups (v6-groups text (fx+ gap 2) end n head t)) (m (at groups 8)))
                 (if (and (fx>= m n) (fx< m 8)) (v6-result groups n (fx- 8 m))
                   (res/Err "cidr: invalid IPv6 address")))))))
       (res/Err "cidr: invalid IPv6 address")))
 
+  ;; The sole double colon must stand for at least one group; zones are not addresses.
+  (def (ipv6-parse a) ((s a)) -> (res/Result IpAddr str)
+    (if (stringp s) (parse-v6-span (str s) (len s)) (res/Err "cidr: invalid IPv6 address")))
+
+  ;; Classify only bytes within the address; suffix text cannot select the family.
+  (def- ip-span ((s str) (end i64)) -> (res/Result IpAddr str)
+    (cond ((fx> end 45) (res/Err "cidr: invalid IP address"))
+          ((fx>= (bytes-find-byte-in s 0 end 58) 0) (parse-v6-span s end))
+          (t (parse-v4-span s end))))
+
   ;; Select the family by grammar, rejecting non-strings and oversized input up front.
   (def (ip-parse a) ((s a)) -> (res/Result IpAddr str)
-    (if (and (stringp s) (fx<= (len s) 45))
-      (if (fx>= (string-find s ":" 0) 0) (ipv6-parse s) (ipv4-parse s))
-      (res/Err "cidr: invalid IP address")))
+    (if (stringp s) (ip-span (str s) (len s)) (res/Err "cidr: invalid IP address")))
 
   ;; Join the four octets of an unsigned word in network order.
   (def- v4-text ((w i64)) -> str
@@ -254,7 +279,7 @@
     (if (and (stringp s) (fx<= (len s) 49))
       (let ((slash (string-find s "/" 0)) (text (str s)))
         (if (fx<= slash 0) (res/Err "cidr: expected address/prefix")
-          (match (ip-parse (sub text 0 slash))
+          (match (ip-span text slash)
             ((res/Err e) (res/Err e))
             ((res/Ok addr)
              (let ((p (decimal text (fx+ slash 1) (len text) (ipaddr-width addr))))
