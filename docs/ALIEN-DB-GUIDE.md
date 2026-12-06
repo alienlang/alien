@@ -291,12 +291,14 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 ### SQL Compatibility (`exp.db.sql_compat`)
 - `sc/db-sql-query` executes parameterized `SELECT` queries against any immutable `DbSnap`, using a direct `DbSnap` fast path for hot filtered integer aggregates and falling back seamlessly to `exp.sql` (`sql-bulk-insert`) for arbitrary SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries).
 - `sc/db-sql-exec` routes SQL `INSERT`/`UPDATE`/`DELETE` through the authoritative single-writer `DbEngine` lane with diff-only WAL staging.
+- SQL writes are validated before staging: values are coerced to the column types (`INTEGER` 0/1 to `bool`, an integer to `f64`) and any other mismatch fails closed with `DbErrConstraint`, an integer past 61 bits fails with `DbErrRange`, and every column `CHECK` (the closed subset `sr/db-render-ddl` renders: column references, `=` `!=` `<` `<=` `>` `>=` `+` `-` `and` `or` `not`, and `sr/check-literal` literals) is enforced on each inserted or changed row with SQL three-valued logic. Rows a statement leaves untouched are never rewritten, and a changed row keeps the stored value of every column the statement did not change.
 
 ### Live PostgreSQL v3.0 Wire Server (`exp.db.acr_pg_srv`)
 Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
 - **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (a larger result is an error with SQLSTATE `54000`).
 - **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
 - **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`. Autocommit DML runs as a one-statement SI transaction that re-evaluates on a fresh snapshot after a write-write conflict (SQLSTATE `40001` once its retries run out). As in PostgreSQL, an error inside `BEGIN` leaves the block in the failed-transaction (`'E'`) state until `ROLLBACK` (a `COMMIT` there also rolls back), while a `COMMIT` that loses a write-write conflict returns `40001` and ends the block; every session exit releases the block's snapshot lease.
+- **Isolation**: a runtime error while evaluating one statement fails only that statement (the shard actor, the connection and its transaction block survive), and an integer bind value outside its type's range (61 bits for `int8`) is refused instead of wrapping.
 
 ---
 
