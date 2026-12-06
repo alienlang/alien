@@ -97,6 +97,11 @@ def xa_air_rt_w1u_fd_mmap_ro_routine():
             ],
             [
                 sym("if"),
+                [sym("u>"), sym("fd"), 2147483647],
+                [sym("ret"), [sym("fix-word"), [sym("shl"), -9, 3]]]
+            ],
+            [
+                sym("if"),
                 [
                     sym("or"),
                     [sym("<="), sym("mlen"), 0],
@@ -1117,6 +1122,7 @@ def xa_air_rt_w1u_uring_submit_routine():
         sym("->"),
         [sym("i64")],
         [sym("attrs"), sym("noguard")],
+        [sym("if"), [sym("u>"), sym("fd"), 2147483647], [sym("ret"), -9]],
         [
             sym("let"),
             [[sym("params"), sym("ptr"), [sym("alloca"), 120]]],
