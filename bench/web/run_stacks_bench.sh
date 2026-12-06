@@ -5,7 +5,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alien-web-stacks.XXXXXX")"
-CUR_SPID=""
 
 collect_tree_pids() {
   local root_pid="$1"
@@ -52,13 +51,19 @@ kill_tree() {
 }
 
 cleanup() {
-  if [ -n "$CUR_SPID" ]; then
-    kill_tree "$CUR_SPID"
-    CUR_SPID=""
-  fi
+  local f p
+  for f in "$WORK_DIR/cur_lg.pid" "$WORK_DIR/cur.pid"; do
+    if [ -f "$f" ]; then
+      p="$(cat "$f" 2>/dev/null || true)"
+      rm -f "$f"
+      [ -n "$p" ] && kill_tree "$p"
+    fi
+  done
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 RUNS="${RUNS:-3}"
 
@@ -119,7 +124,7 @@ else
 fi
 
 if [ -n "$RUSTC_BIN" ]; then
-  "$RUSTC_BIN" -C opt-level=3 -C target-cpu=native bench/web/bench_web_rust.rs -o "$WORK_DIR/bench_web_rust"
+  "$RUSTC_BIN" -C opt-level=3 bench/web/bench_web_rust.rs -o "$WORK_DIR/bench_web_rust"
   HAVE_RUST=1
 else
   echo "[SKIP] Rust-O3: rustc not found"
@@ -193,13 +198,13 @@ else
 fi
 
 echo "=== Detected Versions ==="
-[ "$HAVE_C" -eq 1 ]      && printf "C:      %s\n" "$("$GCC_BIN" --version | head -n 1)"
-[ "$HAVE_RUST" -eq 1 ]   && printf "Rust:   %s\n" "$("$RUSTC_BIN" --version)"
-[ "$HAVE_GO" -eq 1 ]     && printf "Go:     %s\n" "$("$GO_BIN" version)"
-[ "$HAVE_BUN" -eq 1 ]    && printf "Bun:    %s\n" "$("$BUN_BIN" --version)"
-[ "$HAVE_NODE" -eq 1 ]   && printf "Node:   %s\n" "$("$NODE_BIN" --version)"
-[ "$HAVE_FASTIFY" -eq 1 ] && printf "Fastify:%s\n" "$("$NODE_BIN" -e "console.log(require('fastify/package.json').version)")"
-[ "$HAVE_EXPRESS" -eq 1 ] && printf "Express:%s\n" "$("$NODE_BIN" -e "console.log(require('express/package.json').version)")"
+if [ "$HAVE_C" -eq 1 ];       then printf "C:      %s\n" "$("$GCC_BIN" --version | head -n 1)"; fi
+if [ "$HAVE_RUST" -eq 1 ];    then printf "Rust:   %s\n" "$("$RUSTC_BIN" --version)"; fi
+if [ "$HAVE_GO" -eq 1 ];      then printf "Go:     %s\n" "$("$GO_BIN" version)"; fi
+if [ "$HAVE_BUN" -eq 1 ];     then printf "Bun:    %s\n" "$("$BUN_BIN" --version)"; fi
+if [ "$HAVE_NODE" -eq 1 ];    then printf "Node:   %s\n" "$("$NODE_BIN" --version)"; fi
+if [ "$HAVE_FASTIFY" -eq 1 ]; then printf "Fastify:%s\n" "$("$NODE_BIN" -e "console.log(require('fastify/package.json').version)")"; fi
+if [ "$HAVE_EXPRESS" -eq 1 ]; then printf "Express:%s\n" "$("$NODE_BIN" -e "console.log(require('express/package.json').version)")"; fi
 if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
   printf "Python: %s\n" "$("$PYTHON_BIN" --version 2>&1)"
 fi
@@ -211,14 +216,42 @@ if [ -n "$RUBY_BIN" ] && [ -x "$RUBY_BIN" ]; then
   fi
 fi
 
+# Fetch /table/0 via HTTP/1.0 and hash the body after normalizing equivalent HTML entity
+# spellings (&#34; -> &quot;, &#39; -> &#x27;) so all W4 stacks are cross-checked against one
+# canonical reference regardless of template-engine entity spelling.
+fetch_w4_page0_norm_sha() {
+  local port="$1"
+  local body="$WORK_DIR/w4_p0.body"
+  exec 3<>"/dev/tcp/127.0.0.1/$port"
+  printf 'GET /table/0 HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3
+  local line cl=""
+  while IFS= read -r -t 5 line <&3; do
+    line="${line%$'\r'}"
+    [ -z "$line" ] && break
+    case "${line,,}" in
+      content-length:*) cl="${line#*:}"; cl="${cl// /}" ;;
+    esac
+  done
+  if [ -n "$cl" ] && [ "$cl" -gt 0 ] 2>/dev/null; then
+    head -c "$cl" <&3 > "$body"
+  else
+    timeout 5 cat <&3 > "$body"
+  fi
+  exec 3<&-
+  exec 3>&-
+  sed -e 's/&#34;/\&quot;/g' -e 's/&#39;/\&#x27;/g' "$body" | sha256sum | awk '{print $1}'
+}
+
 run_arm() {
   local label="$1" mode="$2" clients="$3" reqs="$4"
   shift 4
   local log="$WORK_DIR/srv_${label}_${mode}.log"
-  rm -f "$log"
+  local lg_out="$WORK_DIR/lg_out.txt"
+  local arm_out="$WORK_DIR/arm_out.txt"
+  rm -f "$log" "$lg_out" "$arm_out"
   env "$@" > "$log" 2>&1 &
   local spid=$!
-  CUR_SPID="$spid"
+  printf '%s\n' "$spid" > "$WORK_DIR/cur.pid"
   local ready=""
   local i
   for i in $(seq 1 300); do
@@ -235,17 +268,47 @@ run_arm() {
     echo "FAIL [$label/$mode]: failed to start" >&2
     cat "$log" >&2
     kill_tree "$spid"
-    CUR_SPID=""
+    rm -f "$WORK_DIR/cur.pid"
     return 1
   fi
   local port svc_id sh
   read -r _ port svc_id sh <<< "$ready"
-  local out
   if [ "$mode" = "w3" ]; then
-    out="$("$WORK_DIR/loadgen" w3 "$port" "$clients" "$reqs" "$svc_id" "$sh")"
+    "$WORK_DIR/loadgen" w3 "$port" "$clients" "$reqs" "$svc_id" "$sh" > "$lg_out" &
   else
-    out="$("$WORK_DIR/loadgen" "$mode" "$port" "$clients" "$reqs")"
+    "$WORK_DIR/loadgen" "$mode" "$port" "$clients" "$reqs" > "$lg_out" &
   fi
+  local lg_pid=$!
+  printf '%s\n' "$lg_pid" > "$WORK_DIR/cur_lg.pid"
+  local lg_rc=0
+  wait "$lg_pid" || lg_rc=$?
+  rm -f "$WORK_DIR/cur_lg.pid"
+  if [ "$lg_rc" -ne 0 ]; then
+    echo "FAIL [$label/$mode]: loadgen exited with status $lg_rc" >&2
+    kill_tree "$spid"
+    rm -f "$WORK_DIR/cur.pid"
+    return 1
+  fi
+  local out
+  out="$(cat "$lg_out")"
+  if [ "$mode" = "w4" ]; then
+    local norm_sha
+    norm_sha="$(fetch_w4_page0_norm_sha "$port")"
+    local norm_ref="$WORK_DIR/ck_w4_page0_norm.txt"
+    if [ -f "$norm_ref" ]; then
+      local prev_norm
+      prev_norm="$(cat "$norm_ref")"
+      if [ "$norm_sha" != "$prev_norm" ]; then
+        echo "FAIL [$label/w4]: normalized /table/0 mismatch ($norm_sha != $prev_norm)" >&2
+        kill_tree "$spid"
+        rm -f "$WORK_DIR/cur.pid"
+        return 1
+      fi
+    else
+      printf '%s\n' "$norm_sha" > "$norm_ref"
+    fi
+  fi
+  # Sum per-process VmHWM across the server tree (upper bound when forked workers share pages).
   local hwm=0
   local pids p k
   pids="$(collect_tree_pids "$spid")"
@@ -254,10 +317,16 @@ run_arm() {
     hwm=$((hwm + ${k:-0}))
   done
   kill_tree "$spid"
-  CUR_SPID=""
-  echo "$out vmhwm_kb=$hwm"
+  rm -f "$WORK_DIR/cur.pid"
+  printf '%s vmhwm_kb=%s\n' "$out" "$hwm" > "$arm_out"
 }
 
+# W4 full-workload FNV-1a checksums fall into three entity-spelling groups:
+#   w4_quot_x27: &quot; / &#x27; (AlienWeb, C, Rust, Bun, Node, Fastify, Express, Django)
+#   w4_e34_e39:  &#34;  / &#39;  (Go html/template, Jinja2 in FastAPI/aiohttp/Flask)
+#   w4_quot_e39: &quot; / &#39;  (Ruby CGI.escapeHTML)
+# In addition, fetch_w4_page0_norm_sha cross-checks every W4 stack against a single
+# normalized /table/0 reference.
 w4_checksum_group() {
   case "$1" in
     Go|Py-FastAPI|Py-aiohttp|Py-Flask) echo "w4_e34_e39" ;;
@@ -277,8 +346,9 @@ run_median() {
   fi
   local r
   for r in $(seq 1 "$RUNS"); do
+    run_arm "$label" "$mode" "$clients" "$reqs" "$@"
     local line
-    line="$(run_arm "$label" "$mode" "$clients" "$reqs" "$@")"
+    line="$(cat "$WORK_DIR/arm_out.txt")"
     echo "$line" >> "$f"
     local ck
     ck="$(printf '%s\n' "$line" | sed -n 's/.*checksum=\([^ ]*\).*/\1/p')"
@@ -303,6 +373,14 @@ run_median() {
   printf "%-20s | %s\n" "$label" "$med"
 }
 
+run_if() {
+  local flag="$1"
+  shift
+  if [ "$flag" -eq 1 ]; then
+    "$@"
+  fi
+}
+
 run_ruby_cmd() {
   local label="$1" mode="$2" clients="$3" reqs="$4" fw="$5"
   if [ -n "$RUBY_YJIT_FLAG" ]; then
@@ -314,60 +392,62 @@ run_ruby_cmd() {
 
 echo ""
 echo "=== W1: Dynamic Routed JSON API (64x500=32k reqs, W=4, median of $RUNS) ==="
-[ "$HAVE_ALIEN" -eq 1 ]        && run_median "AlienWeb-O2"       w1 64 500 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- http 0
-[ "$HAVE_C" -eq 1 ]            && run_median "C-gcc-O3"          w1 64 500 "$WORK_DIR/bench_web_c" http 0
-[ "$HAVE_RUST" -eq 1 ]         && run_median "Rust-O3"           w1 64 500 "$WORK_DIR/bench_web_rust" http 0
-[ "$HAVE_GO" -eq 1 ]           && run_median "Go"                w1 64 500 "$WORK_DIR/bench_web_go" http 0
-[ "$HAVE_BUN" -eq 1 ]          && run_median "Bun"               w1 64 500 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
-[ "$HAVE_NODE" -eq 1 ]         && run_median "Node.js-raw"       w1 64 500 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
-[ "$HAVE_FASTIFY" -eq 1 ]      && run_median "Node-Fastify"      w1 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
-[ "$HAVE_EXPRESS" -eq 1 ]      && run_median "Node-Express"      w1 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
-[ "$HAVE_FASTAPI" -eq 1 ]      && run_median "Py-FastAPI"        w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
-[ "$HAVE_AIOHTTP" -eq 1 ]      && run_median "Py-aiohttp"        w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
-[ "$HAVE_FLASK" -eq 1 ]        && run_median "Py-Flask"          w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
-[ "$HAVE_DJANGO" -eq 1 ]       && run_median "Py-Django"         w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
-[ "$HAVE_RUBY_RACK" -eq 1 ]    && run_ruby_cmd "Ruby-Puma-Rack"    w1 64 500 rack
-[ "$HAVE_RUBY_SINATRA" -eq 1 ] && run_ruby_cmd "Ruby-Puma-Sinatra" w1 64 500 sinatra
+run_if "$HAVE_ALIEN"        run_median "AlienWeb-O2"       w1 64 500 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- http 0
+run_if "$HAVE_C"            run_median "C-gcc-O3"          w1 64 500 "$WORK_DIR/bench_web_c" http 0
+run_if "$HAVE_RUST"         run_median "Rust-O3"           w1 64 500 "$WORK_DIR/bench_web_rust" http 0
+run_if "$HAVE_GO"           run_median "Go"                w1 64 500 "$WORK_DIR/bench_web_go" http 0
+run_if "$HAVE_BUN"          run_median "Bun"               w1 64 500 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
+run_if "$HAVE_NODE"         run_median "Node.js-raw"       w1 64 500 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
+run_if "$HAVE_FASTIFY"      run_median "Node-Fastify"      w1 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
+run_if "$HAVE_EXPRESS"      run_median "Node-Express"      w1 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
+run_if "$HAVE_FASTAPI"      run_median "Py-FastAPI"        w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
+run_if "$HAVE_AIOHTTP"      run_median "Py-aiohttp"        w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
+run_if "$HAVE_FLASK"        run_median "Py-Flask"          w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
+run_if "$HAVE_DJANGO"       run_median "Py-Django"         w1 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
+run_if "$HAVE_RUBY_RACK"    run_ruby_cmd "Ruby-Puma-Rack"    w1 64 500 rack
+run_if "$HAVE_RUBY_SINATRA" run_ruby_cmd "Ruby-Puma-Sinatra" w1 64 500 sinatra
 
 echo ""
 echo "=== W3: Typed Binary RPC ALNR v1 (32x1000=32k RPCs, W=4, median of $RUNS) ==="
-[ "$HAVE_ALIEN" -eq 1 ] && run_median "AlienWeb-O2" w3 32 1000 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- alnr 0
-[ "$HAVE_C" -eq 1 ]     && run_median "C-gcc-O3"    w3 32 1000 "$WORK_DIR/bench_web_c" alnr 0
-[ "$HAVE_RUST" -eq 1 ]  && run_median "Rust-O3"     w3 32 1000 "$WORK_DIR/bench_web_rust" alnr 0
-[ "$HAVE_GO" -eq 1 ]    && run_median "Go"          w3 32 1000 "$WORK_DIR/bench_web_go" alnr 0
-[ "$HAVE_BUN" -eq 1 ]   && run_median "Bun"         w3 32 1000 "$BUN_BIN" bench/web/bench_web_bun.mjs alnr 0
-[ "$HAVE_NODE" -eq 1 ]  && run_median "Node.js-raw" w3 32 1000 "$NODE_BIN" bench/web/bench_web_node.mjs alnr 0
+run_if "$HAVE_ALIEN" run_median "AlienWeb-O2" w3 32 1000 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- alnr 0
+run_if "$HAVE_C"     run_median "C-gcc-O3"    w3 32 1000 "$WORK_DIR/bench_web_c" alnr 0
+run_if "$HAVE_RUST"  run_median "Rust-O3"     w3 32 1000 "$WORK_DIR/bench_web_rust" alnr 0
+run_if "$HAVE_GO"    run_median "Go"          w3 32 1000 "$WORK_DIR/bench_web_go" alnr 0
+run_if "$HAVE_BUN"   run_median "Bun"         w3 32 1000 "$BUN_BIN" bench/web/bench_web_bun.mjs alnr 0
+run_if "$HAVE_NODE"  run_median "Node.js-raw" w3 32 1000 "$NODE_BIN" bench/web/bench_web_node.mjs alnr 0
 
 echo ""
 echo "=== W4: Auto-Escaped SSR HTML 100-Row Table (32x100=3.2k pages, W=4, median of $RUNS) ==="
-[ "$HAVE_ALIEN" -eq 1 ]        && run_median "AlienWeb-O2"       w4 32 100 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- http 0
-[ "$HAVE_C" -eq 1 ]            && run_median "C-gcc-O3"          w4 32 100 "$WORK_DIR/bench_web_c" http 0
-[ "$HAVE_RUST" -eq 1 ]         && run_median "Rust-O3"           w4 32 100 "$WORK_DIR/bench_web_rust" http 0
-[ "$HAVE_GO" -eq 1 ]           && run_median "Go"                w4 32 100 "$WORK_DIR/bench_web_go" http 0
-[ "$HAVE_BUN" -eq 1 ]          && run_median "Bun"               w4 32 100 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
-[ "$HAVE_NODE" -eq 1 ]         && run_median "Node.js-raw"       w4 32 100 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
-[ "$HAVE_FASTIFY" -eq 1 ]      && run_median "Node-Fastify"      w4 32 100 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
-[ "$HAVE_EXPRESS" -eq 1 ]      && run_median "Node-Express"      w4 32 100 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
-[ "$HAVE_FASTAPI" -eq 1 ]      && run_median "Py-FastAPI"        w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
-[ "$HAVE_AIOHTTP" -eq 1 ]      && run_median "Py-aiohttp"        w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
-[ "$HAVE_FLASK" -eq 1 ]        && run_median "Py-Flask"          w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
-[ "$HAVE_DJANGO" -eq 1 ]       && run_median "Py-Django"         w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
-[ "$HAVE_RUBY_RACK" -eq 1 ]    && run_ruby_cmd "Ruby-Puma-Rack"    w4 32 100 rack
-[ "$HAVE_RUBY_SINATRA" -eq 1 ] && run_ruby_cmd "Ruby-Puma-Sinatra" w4 32 100 sinatra
+run_if "$HAVE_ALIEN"        run_median "AlienWeb-O2"       w4 32 100 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- http 0
+run_if "$HAVE_C"            run_median "C-gcc-O3"          w4 32 100 "$WORK_DIR/bench_web_c" http 0
+run_if "$HAVE_RUST"         run_median "Rust-O3"           w4 32 100 "$WORK_DIR/bench_web_rust" http 0
+run_if "$HAVE_GO"           run_median "Go"                w4 32 100 "$WORK_DIR/bench_web_go" http 0
+run_if "$HAVE_BUN"          run_median "Bun"               w4 32 100 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
+run_if "$HAVE_NODE"         run_median "Node.js-raw"       w4 32 100 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
+run_if "$HAVE_FASTIFY"      run_median "Node-Fastify"      w4 32 100 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
+run_if "$HAVE_EXPRESS"      run_median "Node-Express"      w4 32 100 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
+run_if "$HAVE_FASTAPI"      run_median "Py-FastAPI"        w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
+run_if "$HAVE_AIOHTTP"      run_median "Py-aiohttp"        w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
+run_if "$HAVE_FLASK"        run_median "Py-Flask"          w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
+run_if "$HAVE_DJANGO"       run_median "Py-Django"         w4 32 100 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
+run_if "$HAVE_RUBY_RACK"    run_ruby_cmd "Ruby-Puma-Rack"    w4 32 100 rack
+run_if "$HAVE_RUBY_SINATRA" run_ruby_cmd "Ruby-Puma-Sinatra" w4 32 100 sinatra
 
 echo ""
 echo "=== W8a: Full-Stack HTTP + 10k In-Memory KV (64x500=32k reqs, W=4, median of $RUNS) ==="
-[ "$HAVE_ALIEN" -eq 1 ]        && run_median "AlienWeb-O2"       w8 64 500 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- kv 0
-[ "$HAVE_C" -eq 1 ]            && run_median "C-gcc-O3"          w8 64 500 "$WORK_DIR/bench_web_c" http 0
-[ "$HAVE_RUST" -eq 1 ]         && run_median "Rust-O3"           w8 64 500 "$WORK_DIR/bench_web_rust" http 0
-[ "$HAVE_GO" -eq 1 ]           && run_median "Go"                w8 64 500 "$WORK_DIR/bench_web_go" http 0
-[ "$HAVE_BUN" -eq 1 ]          && run_median "Bun"               w8 64 500 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
-[ "$HAVE_NODE" -eq 1 ]         && run_median "Node.js-raw"       w8 64 500 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
-[ "$HAVE_FASTIFY" -eq 1 ]      && run_median "Node-Fastify"      w8 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
-[ "$HAVE_EXPRESS" -eq 1 ]      && run_median "Node-Express"      w8 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
-[ "$HAVE_FASTAPI" -eq 1 ]      && run_median "Py-FastAPI"        w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
-[ "$HAVE_AIOHTTP" -eq 1 ]      && run_median "Py-aiohttp"        w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
-[ "$HAVE_FLASK" -eq 1 ]        && run_median "Py-Flask"          w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
-[ "$HAVE_DJANGO" -eq 1 ]       && run_median "Py-Django"         w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
-[ "$HAVE_RUBY_RACK" -eq 1 ]    && run_ruby_cmd "Ruby-Puma-Rack"    w8 64 500 rack
-[ "$HAVE_RUBY_SINATRA" -eq 1 ] && run_ruby_cmd "Ruby-Puma-Sinatra" w8 64 500 sinatra
+run_if "$HAVE_ALIEN"        run_median "AlienWeb-O2"       w8 64 500 ALIEN_ACR_WORKERS=4 "$WORK_DIR/bench_web_alien" -- kv 0
+run_if "$HAVE_C"            run_median "C-gcc-O3"          w8 64 500 "$WORK_DIR/bench_web_c" http 0
+run_if "$HAVE_RUST"         run_median "Rust-O3"           w8 64 500 "$WORK_DIR/bench_web_rust" http 0
+run_if "$HAVE_GO"           run_median "Go"                w8 64 500 "$WORK_DIR/bench_web_go" http 0
+run_if "$HAVE_BUN"          run_median "Bun"               w8 64 500 "$BUN_BIN" bench/web/bench_web_bun.mjs http 0
+run_if "$HAVE_NODE"         run_median "Node.js-raw"       w8 64 500 "$NODE_BIN" bench/web/bench_web_node.mjs http 0
+run_if "$HAVE_FASTIFY"      run_median "Node-Fastify"      w8 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=fastify --port=0 --workers=4
+run_if "$HAVE_EXPRESS"      run_median "Node-Express"      w8 64 500 "$NODE_BIN" bench/web/bench_web_node_frameworks.mjs --framework=express --port=0 --workers=4
+run_if "$HAVE_FASTAPI"      run_median "Py-FastAPI"        w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=fastapi --port=0 --workers=4
+run_if "$HAVE_AIOHTTP"      run_median "Py-aiohttp"        w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=aiohttp --port=0 --workers=4
+run_if "$HAVE_FLASK"        run_median "Py-Flask"          w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=flask --port=0 --workers=4
+run_if "$HAVE_DJANGO"       run_median "Py-Django"         w8 64 500 "$PYTHON_BIN" bench/web/bench_web_python.py --framework=django --port=0 --workers=4
+run_if "$HAVE_RUBY_RACK"    run_ruby_cmd "Ruby-Puma-Rack"    w8 64 500 rack
+run_if "$HAVE_RUBY_SINATRA" run_ruby_cmd "Ruby-Puma-Sinatra" w8 64 500 sinatra
+
+exit 0
