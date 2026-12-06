@@ -2743,6 +2743,8 @@ xrt_fmt_check_bench_files() ->
         "bench/bzip2_xz/worker.aln",
         "bench/audio/run.aln",
         "bench/audio/bench_audio.aln",
+        "bench/ot/run.aln",
+        "bench/ot/alien_arm.aln",
         "bench/tsdb/run.aln",
         "bench/tsdb/driver.aln",
         "bench/tsdb/fixtures.aln",
@@ -3029,6 +3031,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_audio_oracle_test.aln",
         "tests/exp_audio_regress_test.aln",
         "tests/exp_audio_mem_test.aln",
+        "tests/exp_ot_test.aln",
+        "tests/exp_ot_edge_test.aln",
+        "tests/exp_ot_regress_test.aln",
         "tests/exp_tsdb_test.aln",
         "tests/exp_tsdb_hostile_test.aln",
         "tests/exp_tsdb_regress_test.aln",
@@ -3891,6 +3896,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-audio-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["audio"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-ot-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["ot"]),
             EnvS,
             Wd,
             nil

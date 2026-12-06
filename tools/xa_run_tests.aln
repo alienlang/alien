@@ -1742,6 +1742,7 @@
                          "bench/linalg_fft/run_bench.aln"
                          "bench/bzip2_xz/run.aln" "bench/bzip2_xz/worker.aln"
                          "bench/audio/run.aln" "bench/audio/bench_audio.aln"
+                         "bench/ot/run.aln" "bench/ot/alien_arm.aln"
                          "bench/tsdb/run.aln" "bench/tsdb/driver.aln" "bench/tsdb/fixtures.aln"
                          "bench/search/run.aln"
                          "bench/search/bm25_alien.aln"
@@ -1857,6 +1858,7 @@
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
                         "tests/exp_audio_regress_test.aln" "tests/exp_audio_mem_test.aln"
+                        "tests/exp_ot_test.aln" "tests/exp_ot_edge_test.aln" "tests/exp_ot_regress_test.aln"
                         "tests/exp_tsdb_test.aln" "tests/exp_tsdb_hostile_test.aln" "tests/exp_tsdb_regress_test.aln"
                         "tests/exp_search_test.aln" "tests/exp_search_hostile_test.aln"
                         "tests/exp_geo_test.aln" "tests/exp_geo_hostile_test.aln" "tests/exp_geo_regress_test.aln"
@@ -2121,6 +2123,7 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "binfmt")) env-s wd nil)
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
     (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
+    (xrt-cmd-job "exp-ot-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ot")) env-s wd nil)
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
     (xrt-cmd-job "exp-cp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cp")) env-s wd nil)
     (xrt-cmd-job "exp-smt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "smt")) env-s wd nil)

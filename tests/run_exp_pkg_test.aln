@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot] ...
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, and 56,000 bounded edge trials per heap mode.
@@ -2873,6 +2873,24 @@
       (progn (print (cat "[FAIL] experimental README package catalog count: expected " expected " and " scripts))
         (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; Runs the OT numerical and hostile corpora, pinning the same raw result digest on both architectures.
+(def- run-ot ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((marker "OT_SHA256=9a957fbb23ead778a662f43c976a2f4b2acd0022924bbde7b1f6a77ff8dfce1e")
+        (edge "OT_EDGE_OK trials=60000 accepted=1935 rejected=58065 raises=0 ALL_TESTS_PASSED")
+        (review "(t t t t t t t) OT_REVIEW_OK ALL_TESTS_PASSED"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir (list "ot_emd" "ot_sinkhorn" "ot"))
+      (run-modes repo-dir alien "OT mathematical oracles" "tests/exp_ot_test.aln"
+        (list "--strict-types" "--caps" "none") marker (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_ot" "tests/exp_ot_test.aln" marker)
+      (run-modes repo-dir alien "OT 60,000 validation trials" "tests/exp_ot_edge_test.aln"
+        (list "--strict-types" "--caps" "none") edge (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_ot_edge" "tests/exp_ot_edge_test.aln" edge)
+      (run-modes repo-dir alien "OT review regressions (seven minimal reproducers)" "tests/exp_ot_regress_test.aln"
+        (list "--strict-types" "--caps" "none") review (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_ot_regress" "tests/exp_ot_regress_test.aln" review))))
+
 ;; Checks the strict zero-capability stats and optim surfaces plus the independent numerical reference.
 (def run-stats (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
@@ -4533,7 +4551,8 @@
          (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
          (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62) t62))
-         (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63) t63))
+         (t63ot (if (or all-p (equal section "ot")) (run-ot repo-dir alien tmp-dir t63) t63))
+         (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63ot) t63ot))
          (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64))
          (t66 (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65))
          (t67 (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66))
@@ -4873,7 +4892,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "cfd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "ot" "all" "pkg" "fs" "pure" "cfd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -4956,7 +4975,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -1,0 +1,283 @@
+;;; Dense discrete transport by the transportation network simplex.
+(module exp.ot_emd
+  (import result :as r)
+  (import exp.stats_num :as num)
+  (export OtLimits make-OtLimits ot-default-limits ot-size? ot-iterations? ot-mass ot-unit?
+          OtEmd ot-emd OtEmd-plan OtEmd-cost OtEmd-u OtEmd-v OtEmd-pivots)
+
+  ;; Limits both allocation size (in lanes) and the number of solver iterations.
+  (struct OtLimits (cells int) (iterations int))
+
+  ;; Leaves room for dense matrices while bounding iterations independently of input size.
+  (def ot-default-limits () -> OtLimits
+    (make-OtLimits 1048576 20000))
+
+  ;; Guards the complete limit record, including values outside the fixnum range.
+  (def- valid-limits? ((lim OtLimits)) -> bool
+    (let ((cells (OtLimits-cells lim)) (iters (OtLimits-iterations lim)))
+      (and (fixnump cells) (fixnump iters) (fx>= cells 1) (fx<= cells 33554432)
+        (fx>= iters 1) (fx<= iters 33554432))))
+
+  ;; Checks a product without multiplying dimensions or narrowing unvalidated integers.
+  (def ot-size? ((rows int) (cols int) (lim OtLimits)) -> bool
+    (let ((cells (OtLimits-cells lim)))
+      (and (valid-limits? lim) (fixnump rows) (fixnump cols) (fixnump cells) (fx>= rows 1) (fx>= cols 1)
+        (fx<= rows (fx/ cells cols)))))
+
+  ;; Checks iteration requests against the validated caller budget.
+  (def ot-iterations? ((n int) (lim OtLimits)) -> bool
+    (and (valid-limits? lim) (fixnump n) (fx>= n 1) (<= n (OtLimits-iterations lim))))
+
+  ;; Sums nonnegative mass with compensation; a negative sentinel denotes an invalid lane.
+  (def- mass-loop ((v f64-vec) (i i64) (end i64) (s f64) (err f64)) -> f64
+    (if (fx= i end) s
+      (let ((w (f64-vec-ref v i)))
+        (if (or (not (num/finite? w)) (f64< w 0.0)) -1.0
+          (let* ((y (f64- w err)) (t0 (f64+ s y)))
+            (if (num/finite? t0) (mass-loop v (fx+ i 1) end t0 (f64- (f64- t0 s) y)) -1.0))))))
+
+  ;; Answers with total mass, or a negative sentinel for non-finite, negative or overflowing input.
+  (def ot-mass ((v f64-vec)) -> f64
+    (mass-loop v 0 (f64-vec-len v) 0.0 0.0))
+
+  ;; Allows only rounding-level deviation from one; balanced solvers do not renormalize.
+  (def ot-unit? ((mass f64)) -> bool
+    (f64< (num/abs (f64- mass 1.0)) 5.0e-14))
+
+  ;; Certified optimal plan and duals, with the number of basis exchanges for diagnostics.
+  (struct OtEmd (plan f64-vec) (cost f64) (u f64-vec) (v f64-vec) (pivots int))
+
+  ;; Builds the northwest spanning tree, including zero-flow edges at ties and empty bins.
+  (def- northwest ((a f64-vec) (b f64-vec) (ids !i64-vec) (flow !f64-vec)
+                   (m i64) (n i64) (i i64) (j i64) (k i64) (ai f64) (bj f64))
+    -> (values i64-vec f64-vec)
+    (let* ((x (num/min-f ai bj)) ((ids1 !i64-vec) (i64-vec-set ids k (fx+ (fx* i n) j)))
+           ((flow1 !f64-vec) (f64-vec-set flow k x)))
+      (cond
+        ((and (fx= (fx+ i 1) m) (fx= (fx+ j 1) n)) (values ids1 flow1))
+        ((and (fx< (fx+ i 1) m) (or (fx= (fx+ j 1) n) (not (f64> ai bj))))
+         (northwest a b ids1 flow1 m n (fx+ i 1) j (fx+ k 1) (f64-vec-ref a (fx+ i 1)) (f64- bj x)))
+        (t (northwest a b ids1 flow1 m n i (fx+ j 1) (fx+ k 1) (f64- ai x) (f64-vec-ref b (fx+ j 1)))))))
+
+  ;; Packs the two directed incidence lists for the current undirected basis tree.
+  (def- incidences ((ids i64-vec) (head !i64-vec) (next !i64-vec) (m i64) (n i64) (k i64) (end i64))
+    -> (values i64-vec i64-vec)
+    (if (fx= k end) (values head next)
+      (let* ((e (i64-vec-ref ids k)) (i (fx/ e n)) (j (fx+ m (fxmod e n))) (h (fx* k 2))
+             ((next1 !i64-vec) (i64-vec-set (i64-vec-set next h (i64-vec-ref head i)) (fx+ h 1) (i64-vec-ref head j))))
+        (incidences ids (i64-vec-set (i64-vec-set head i h) j (fx+ h 1)) next1 m n (fx+ k 1) end))))
+
+  ;; Immutable view of the incidence lists while rooting the tree.
+  (struct Graph (ids i64-vec) (head i64-vec) (next i64-vec) (cost f64-vec) (m i64) (n i64))
+
+  ;; Roots the tree at row zero and propagates parent, depth, slot and dual information in BFS order.
+  (def- root-tree ((g Graph) (queue !i64-vec) (parent !i64-vec) (slots !i64-vec) (depth !i64-vec) (dual !f64-vec)
+                    (front i64) (tail i64) (v i64) (arc i64)) -> (values i64-vec i64-vec i64-vec f64-vec)
+    (cond
+      ((fx>= arc 0)
+       (let* ((k (fxshr arc 1)) (e (i64-vec-ref (Graph-ids g) k))
+              (w (if (fx< v (Graph-m g)) (fx+ (Graph-m g) (fxmod e (Graph-n g))) (fx/ e (Graph-n g))))
+              (after (i64-vec-ref (Graph-next g) arc)))
+         (if (fx= w (i64-vec-ref parent v))
+           (root-tree g queue parent slots depth dual front tail v after)
+           (root-tree g (i64-vec-set queue tail w) (i64-vec-set parent w v) (i64-vec-set slots w k)
+             (i64-vec-set depth w (fx+ 1 (i64-vec-ref depth v)))
+             (f64-vec-set dual w (f64- (f64-vec-ref (Graph-cost g) e) (f64-vec-ref dual v)))
+             front (fx+ tail 1) v after))))
+      ((fx= front tail) (values parent slots depth dual))
+      (t (let ((w (i64-vec-ref queue front)))
+           (root-tree g queue parent slots depth dual (fx+ front 1) tail w (i64-vec-ref (Graph-head g) w))))))
+
+  ;; Scans one row of nonbasic arcs; Bland mode takes the first eligible arc, not the cheapest.
+  (def- price-row ((c f64-vec) (dual f64-vec) (par i64-vec) (i i64) (off i64) (j i64) (end i64)
+                   (ui f64) (best i64) (rc f64) (bland bool)) -> (values i64 f64)
+    (if (fx= j end) (values best rc)
+      (let* ((e (fx+ off j)) (d (f64- (f64-vec-ref c e) (f64+ ui (f64-vec-ref dual j)))))
+        (if (and (f64< d rc) (not (fx= (i64-vec-ref par i) j)) (not (fx= (i64-vec-ref par j) i)))
+          (if bland (values e d) (price-row c dual par i off (fx+ j 1) end ui e d bland))
+          (price-row c dual par i off (fx+ j 1) end ui best rc bland)))))
+
+  ;; Finds the entering arc in deterministic row-major order.
+  (def- price ((g Graph) (dual f64-vec) (par i64-vec) (i i64) (best i64) (rc f64) (bland bool)) -> i64
+    (if (or (fx= i (Graph-m g)) (and bland (fx>= best 0))) best
+      (let* ((m (Graph-m g)) (n (Graph-n g)))
+        (bind (e d) (price-row (Graph-cost g) dual par i (fx- (fx* i n) m) m (fx+ m n)
+                             (f64-vec-ref dual i) best rc bland)
+          (price g dual par (fx+ i 1) e d bland)))))
+
+  ;; Describes a rooted tree and its current flow during pivot selection.
+  (struct Tree (ids i64-vec) (flow f64-vec) (par i64-vec) (slots i64-vec) (depth i64-vec) (m i64))
+
+  ;; Ascends from the entering endpoints until their paths meet, recording an alternating signed cycle.
+  (def- cycle ((tree Tree) (path !i64-vec) (a i64) (b i64) (k i64) (leave i64) (step f64))
+    -> (values i64-vec i64 i64 f64)
+    (if (fx= a b) (values path k leave step)
+      (let* ((left (fx>= (i64-vec-ref (Tree-depth tree) a) (i64-vec-ref (Tree-depth tree) b)))
+             (v (if left a b)) (p (i64-vec-ref (Tree-par tree) v)) (s (i64-vec-ref (Tree-slots tree) v))
+             (minus (if left (fx< v (Tree-m tree)) (fx>= v (Tree-m tree))))
+             (f (f64-vec-ref (Tree-flow tree) s))
+             (wins (and minus (or (fx< leave 0) (f64< f step)
+                               (and (f64= f step) (fx< (i64-vec-ref (Tree-ids tree) s) (i64-vec-ref (Tree-ids tree) leave)))))))
+        (cycle tree (i64-vec-set path k (if minus (fx- -1 s) (fx+ s 1)))
+          (if left p a) (if left b p) (fx+ k 1) (if wins s leave) (if wins f step)))))
+
+  ;; Augments the tree flow by the maximum feasible step, replacing only the leaving slot.
+  (def- augment ((f !f64-vec) (path i64-vec) (i i64) (end i64) (leave i64) (step f64)) -> !f64-vec
+    (if (fx= i end) (f64-vec-set f leave step)
+      (let* ((h (i64-vec-ref path i)) (k (if (fx< h 0) (fx- -1 h) (fx- h 1))) (x (f64-vec-ref f k)))
+        (augment (f64-vec-set f k (if (fx< h 0) (f64- x step) (f64+ x step))) path (fx+ i 1) end leave step))))
+
+  ;; Accumulates basis flows into both marginals and the dense plan, using compensated cost summation.
+  (def- unpack ((g Graph) (flow f64-vec) (plan !f64-vec) (mass !f64-vec) (k i64) (end i64) (cost f64) (err f64))
+    -> (values f64-vec f64-vec f64)
+    (if (fx= k end) (values plan mass cost)
+      (let* ((e (i64-vec-ref (Graph-ids g) k)) (n (Graph-n g)) (i (fx/ e n)) (j (fx+ (Graph-m g) (fxmod e n)))
+             (f (f64-vec-ref flow k)) (y (f64- (f64* f (f64-vec-ref (Graph-cost g) e)) err)) (s (f64+ cost y))
+             (mi (f64+ (f64-vec-ref mass i) f)) (mj (f64+ (f64-vec-ref mass j) f)))
+        (unpack g flow (f64-vec-set plan e f)
+          (f64-vec-set (f64-vec-set mass i mi) j mj)
+          (fx+ k 1) end s (f64- (f64- s cost) y)))))
+
+  ;; Extracts a split of the rooted dual and accumulates its objective and a marginal residual.
+  (def- certify-side ((w f64-vec) (mass f64-vec) (dual f64-vec) (u !f64-vec) (i i64) (off i64) (end i64)
+                      (obj f64) (err f64) (resid f64)) -> (values f64-vec f64 f64)
+    (if (fx= i end) (values u obj resid)
+      (let* ((v (f64-vec-ref dual (fx+ off i))) (x (f64-vec-ref w i))
+             (y (f64- (f64* x v) err)) (s (f64+ obj y)))
+        (certify-side w mass dual (f64-vec-set u i v) (fx+ i 1) off end s (f64- (f64- s obj) y)
+          (f64+ resid (num/abs (f64- x (f64-vec-ref mass (fx+ off i)))))))))
+
+  ;; Checks every dual inequality, scaling the rounding budget for lifted empty-bin constraints.
+  (def- dual-cols? ((c f64-vec) (u f64) (v f64-vec) (off i64) (j i64) (n i64) (tol f64)) -> bool
+    (or (fx= j n)
+      (let* ((x (f64-vec-ref c (fx+ off j))) (d (f64- (f64+ u (f64-vec-ref v j)) x)))
+        (and (or (f64< d tol) (f64< d (f64* 1.0e-12 (num/abs x))))
+          (dual-cols? c u v off (fx+ j 1) n tol)))))
+
+  ;; Visits the dual inequalities in the same flat order as the input cost matrix.
+  (def- dual-rows? ((c f64-vec) (u f64-vec) (v f64-vec) (i i64) (m i64) (n i64) (tol f64)) -> bool
+    (or (fx= i m)
+      (and (dual-cols? c (f64-vec-ref u i) v (fx* i n) 0 n tol) (dual-rows? c u v (fx+ i 1) m n tol))))
+
+  ;; Returns a result only after independently certifying primal feasibility and strong duality.
+  (def- finish ((a f64-vec) (b f64-vec) (g Graph) (flow f64-vec) (dual f64-vec) (pivots i64)) -> (r/Result OtEmd str)
+    (let* ((m (Graph-m g)) (n (Graph-n g)) (size (fx+ m n)))
+      (bind (plan mass cost) (unpack g flow (f64-vec-make (fx* m n) 0.0) (f64-vec-make size 0.0) 0 (fx- size 1) 0.0 0.0)
+        (bind (u ua er) (certify-side a mass dual (f64-vec-make m 0.0) 0 0 m 0.0 0.0 0.0)
+          (bind (v vb ec) (certify-side b mass dual (f64-vec-make n 0.0) 0 m n 0.0 0.0 0.0)
+            (if (and (num/finite? cost) (f64< er 1.0e-12) (f64< ec 1.0e-12)
+                  (f64< (num/abs (f64- cost (f64+ ua vb))) 1.0e-11)
+                  (dual-rows? (Graph-cost g) u v 0 m n 1.0e-12))
+              (r/Ok (make-OtEmd plan cost u v pivots))
+              (r/Err "ot-emd: numerical certificate failed")))))))
+
+  ;; Uses Bland throughout a run of degenerate pivots, resuming steepest pricing after a nondegenerate step.
+  (def- simplex ((a f64-vec) (b f64-vec) (c f64-vec) (ids i64-vec) (flow f64-vec) (m i64) (n i64)
+                   (k i64) (max-pivots i64) (bland bool)) -> (r/Result OtEmd str)
+    (let* ((size (fx+ m n)) (edges (fx- size 1)))
+      (bind (head next) (incidences ids (i64-vec-make size -1) (i64-vec-make (fx* edges 2) -1) m n 0 edges)
+        (let ((g (make-Graph ids head next c m n)))
+          (bind (par slots depth dual) (root-tree g (i64-vec-make size 0) (i64-vec-make size -1)
+                                         (i64-vec-make size -1) (i64-vec-make size 0) (f64-vec-make size 0.0) 0 1 0 -1)
+            (let ((enter (price g dual par 0 -1 -2.5e-14 bland)))
+              (cond
+                ((fx< enter 0) (finish a b g flow dual k))
+                ((fx= k max-pivots) (r/Err "ot-emd: pivot limit reached"))
+                (t (bind (path cnt leave step) (cycle (make-Tree ids flow par slots depth m) (i64-vec-make size 0)
+                                                  (fx/ enter n) (fx+ m (fxmod enter n)) 0 -1 0.0)
+                     (simplex a b c (i64-vec-set ids leave enter) (augment (f64-vec-scale flow 1.0) path 0 cnt leave step)
+                       m n (fx+ k 1) max-pivots (f64< step 1.0e-16)))))))))))
+
+  ;; Divides in cost units, rather than multiplying by a reciprocal that can overflow for subnormal scales.
+  (def- normalize-cost ((c f64-vec) (out !f64-vec) (i i64) (n i64) (scale f64)) -> !f64-vec
+    (if (fx= i n) out
+      (normalize-cost c (f64-vec-set out i (f64/ (f64-vec-ref c i) scale)) (fx+ i 1) n scale)))
+
+  ;; Maps a certified unit-cost solution to the caller's units without returning nonfinite outputs.
+  (def- unscale ((res (r/Result OtEmd str)) (scale f64)) -> (r/Result OtEmd str)
+    (match res
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok x)
+       (if (or (f64= scale 0.0) (f64= scale 1.0)) res
+         (let* ((u (f64-vec-scale (OtEmd-u x) scale)) (v (f64-vec-scale (OtEmd-v x) scale))
+                (cost (f64* (OtEmd-cost x) scale)))
+           (if (and (num/finite? cost) (num/finite-vector? u) (num/finite-vector? v))
+             (r/Ok (make-OtEmd (OtEmd-plan x) cost u v (OtEmd-pivots x)))
+             (r/Err "ot-emd: cost or dual overflow after rescaling")))))))
+
+  ;; Bounds scratch, prices in unit cost scale and skips division entirely for an all-zero ground cost.
+  (def- solve-support ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (scale f64) (lim OtLimits)) -> (r/Result OtEmd str)
+    (let ((edges (fx- (fx+ m n) 1)))
+      (if (not (ot-size? 2 edges lim)) (r/Err "ot-emd: tree scratch exceeds the allocation limit")
+        (bind (ids flow) (northwest a b (i64-vec-make edges 0) (f64-vec-make edges 0.0) m n 0 0 0
+                           (f64-vec-ref a 0) (f64-vec-ref b 0))
+          (let* ((iters (OtLimits-iterations lim)) (size (fx* m n))
+                 (cn (if (or (f64= scale 0.0) (f64= scale 1.0)) c (normalize-cost c (f64-vec-make size 0.0) 0 size scale))))
+            (unscale (simplex a b cn ids flow m n 0 (if (fixnump iters) iters 0) nil) scale))))))
+
+  ;; Counts positive bins in a validated probability histogram.
+  (def- support-size ((a f64-vec) (i i64) (n i64) (k i64)) -> i64
+    (if (fx= i n) k
+      (support-size a (fx+ i 1) n (if (f64> (f64-vec-ref a i) 0.0) (fx+ k 1) k))))
+
+  ;; Compacts masses in stable order and records the corresponding original indices.
+  (def- support ((a f64-vec) (out !f64-vec) (ids !i64-vec) (i i64) (n i64) (k i64)) -> (values f64-vec i64-vec)
+    (if (fx= i n) (values out ids)
+      (let ((x (f64-vec-ref a i)))
+        (if (f64> x 0.0)
+          (support a (f64-vec-set out k x) (i64-vec-set ids k i) (fx+ i 1) n (fx+ k 1))
+          (support a out ids (fx+ i 1) n k)))))
+
+  ;; Gathers costs into the restricted support, or scatters its plan back into the zero-filled dense output.
+  (def- remap ((src f64-vec) (out !f64-vec) (rows i64-vec) (cols i64-vec) (n i64) (w i64) (k i64) (size i64) (gather bool))
+    -> !f64-vec
+    (if (fx= k size) out
+      (let* ((i (i64-vec-ref rows (fx/ k w))) (j (i64-vec-ref cols (fxmod k w))) (full (fx+ (fx* i n) j)))
+        (remap src (f64-vec-set out (if gather k full) (f64-vec-ref src (if gather full k))) rows cols n w (fx+ k 1) size gather))))
+
+  ;; Finds an admissible potential for an empty bin by minimizing C - opposite dual on the chosen neighbors.
+  (def- bound ((c f64-vec) (v f64-vec) (ids i64-vec) (base i64) (stride i64) (i i64) (n i64) (best f64) (mapped bool)) -> f64
+    (if (fx= i n) best
+      (let* ((j (if mapped (i64-vec-ref ids i) i)) (d (f64- (f64-vec-ref c (fx+ base (fx* j stride))) (f64-vec-ref v i))))
+        (bound c v ids base stride (fx+ i 1) n (num/min-f d best) mapped))))
+
+  ;; Lifts a restricted dual. First completes empty rows against active columns, then empty columns against all rows.
+  (def- lift ((a f64-vec) (c f64-vec) (own f64-vec) (other f64-vec) (ids i64-vec) (out !f64-vec)
+               (i i64) (k i64) (n i64) (width i64) (rows bool)) -> !f64-vec
+    (cond
+      ((fx= i n) out)
+      ((f64> (f64-vec-ref a i) 0.0)
+       (lift a c own other ids (f64-vec-set out i (f64-vec-ref own k)) (fx+ i 1) (fx+ k 1) n width rows))
+      (t
+       (let ((x (bound c other ids (if rows (fx* i width) i) (if rows 1 width) 0 (f64-vec-len other) (f64/ 1.0 0.0) rows)))
+         (lift a c own other ids (f64-vec-set out i x) (fx+ i 1) k n width rows)))))
+
+  ;; Expands a sparse-support solution without wasting basis pivots on zero weights.
+  (def- solve-sparse ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (mm i64) (nn i64) (lim OtLimits))
+    -> (r/Result OtEmd str)
+    (if (not (ot-size? 2 (fx- (fx+ mm nn) 1) lim)) (r/Err "ot-emd: tree scratch exceeds the allocation limit")
+      (bind (ap ar) (support a (f64-vec-make mm 0.0) (i64-vec-make mm 0) 0 m 0)
+        (bind (bp br) (support b (f64-vec-make nn 0.0) (i64-vec-make nn 0) 0 n 0)
+          (let* ((size (fx* mm nn)) (cs (remap c (f64-vec-make size 0.0) ar br n nn 0 size t))
+                 (scale (num/max-abs cs)) (tol (f64* 1.0e-12 (num/max-f 1.0 scale))))
+            (match (solve-support ap bp cs mm nn scale lim)
+              ((r/Err s) (r/Err s))
+              ((r/Ok sol)
+               (let* ((v0 (OtEmd-v sol)) (u (lift a c (OtEmd-u sol) v0 br (f64-vec-make m 0.0) 0 0 m n t))
+                      (v (lift b c v0 u ar (f64-vec-make n 0.0) 0 0 n n nil)))
+                 (if (and (num/finite-vector? u) (num/finite-vector? v) (dual-rows? c u v 0 m n tol))
+                   (r/Ok (make-OtEmd (remap (OtEmd-plan sol) (f64-vec-make (fx* m n) 0.0) ar br n nn 0 size nil)
+                           (OtEmd-cost sol) u v (OtEmd-pivots sol)))
+                   (r/Err "ot-emd: numerical certificate failed when extending the dual"))))))))))
+
+  ;; Solves balanced unit-mass transport for a row-major cost matrix, or reports invalid input or exhausted budget.
+  (def ot-emd ((a f64-vec) (b f64-vec) (c f64-vec) (lim OtLimits)) -> (r/Result OtEmd str)
+    (let ((m (f64-vec-len a)) (n (f64-vec-len b)))
+      (cond
+        ((not (and (ot-size? m n lim) (fx= (f64-vec-len c) (fx* m n))))
+         (r/Err "ot-emd: invalid dimensions or allocation limit"))
+        ((not (and (ot-unit? (ot-mass a)) (ot-unit? (ot-mass b)) (num/finite-vector? c)))
+         (r/Err "ot-emd: expected finite costs and nonnegative unit masses"))
+        (t (let ((mm (support-size a 0 m 0)) (nn (support-size b 0 n 0)))
+             (if (and (fx= mm m) (fx= nn n)) (solve-support a b c m n (num/max-abs c) lim)
+               (solve-sparse a b c m n mm nn lim))))))))
