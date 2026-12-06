@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -172,6 +172,9 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         }
         42 | 44 | 187 => {
             al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+        }
+        196 | 197 => {
+            al_wrap((xa_xidx_rex_len(ins) + al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), nth(4, ins))))))
         }
         46 | 47 => {
             8
@@ -1135,6 +1138,12 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         188 => {
             xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
         }
+        196 => {
+            xa_enc_pfx_xidx_raw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        }
+        197 => {
+            xa_enc_pfx_xidx_raw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
         }
@@ -1908,6 +1917,42 @@ pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: 
             let d32 = xa_chk_i32(disp, "idxop-disp32");
             cons(xa_pk_u32(d32), cons(xa_pk4(rex, opc, xa_modrm(2, rl, 4), sib), acc))
         }
+    }
+}
+
+/// Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
+/// register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+pub fn xa_xidx_rex_len(ins: Val) -> Val {
+    if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8) || (nth(3, ins) >= 8)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
+/// rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+pub fn xa_enc_pfx_xidx_raw(pfx: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "pfx-xidx");
+    let b = xa_chk_reg16(base, "pfx-xidx");
+    let i = xa_chk_reg16(idx, "pfx-xidx");
+    let _i = (if (i == 4) { panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)") } else { i });
+    let _sc = if ((sc >= 0) && (sc <= 3)) {
+        sc
+    } else {
+        panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()))
+    };
+    let rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b));
+    let rl = xa_reg_lo(x);
+    let bl = xa_reg_lo(b);
+    let sib = al_wrap((al_wrap((al_wrap((_sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + bl));
+    let a1 = (if (rex == 64) { cons(xa_pk3(pfx, 15, 16), acc) } else { cons(xa_pk4(pfx, rex, 15, 16), acc) });
+    if ((disp == 0) && (!(bl == 5))) {
+        cons(xa_pk2(xa_modrm(0, rl, 4), sib), a1)
+    } else if al_truthy(&(xa_i8_fits(disp))) {
+        cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), a1)
+    } else {
+        cons(xa_pk_u32(xa_chk_i32(disp, "xidx-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), a1))
     }
 }
 

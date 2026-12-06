@@ -261,7 +261,7 @@
        (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) limit)))
       ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151)
        (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) limit)))
-      ((148 40 42 44 187 120)
+      ((148 40 42 44 187 196 197 120)
        (or (equal (nth 2 ins) 5) (equal (nth 3 ins) 5)))
       ((41 43 45 188 190)
        (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5)))
@@ -354,7 +354,7 @@
          (if (and (fx= (nth 1 ins) 5) (has cs-off-m (nth 2 ins)))
            (cons nil nil)
            (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
-        ((40 42 44 187 120)
+        ((40 42 44 187 196 197 120)
          (if (fx= (nth 2 ins) 5) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
         ((41 43 45 188 190 72 73 74)
          (if (fx= (nth 1 ins) 5) (cons nil nil) (xa-be-x64-rcs-check (cdr xs) cs-off-m has-call)))
@@ -380,7 +380,7 @@
         92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118
         119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154
         155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184
-        185 192 193 194 195)
+        185 192 193 194 195 196 197)
        0)
       ((7 8) (if (and (not (null lbl-to-bid)) (not (null (get lbl-to-bid (nth 1 ins))))) 0 4039))
       ((9 59) 4039)
@@ -510,6 +510,8 @@
              (xa-be-x64-rcs-r (nth 3 ins) remap-m)))))
       ((81 95 97 106 111 114 121 126 127 134 171)
        (list op (nth 1 ins) (xa-be-x64-rcs-r (nth 2 ins) remap-m) (nth 3 ins)))
+      ((196 197)
+       (list op (nth 1 ins) (xa-be-x64-rcs-r (nth 2 ins) remap-m) (xa-be-x64-rcs-r (nth 3 ins) remap-m) (nth 4 ins) (nth 5 ins)))
       ((96 98 107 115 122 128 151)
        (list op (xa-be-x64-rcs-r (nth 1 ins) remap-m) (nth 2 ins) (nth 3 ins)))
       (190

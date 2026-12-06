@@ -907,6 +907,8 @@ export function xcbStepMem(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 8n, null);
   } else if ((op === 120n)) {
     return xcbLd(c, st, idx, nth(1n, ins), nth(2n, ins), nth(3n, ins), xcbIdxDisp(ins), 4n, true);
+  } else if (((op === 196n) || (op === 197n))) {
+    return xcbLd(c, st, idx, al_wrap((16n + nth(1n, ins))), nth(2n, ins), nth(3n, ins), nth(4n, ins), ((op === 196n) ? 8n : 4n), null);
   } else if (al_truthy(xcbXmmLoadW(op))) {
     return xcbLdX(c, st, ins, idx);
   } else if ((op === 3n)) {
@@ -1607,6 +1609,8 @@ export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): u
       45n,
       188n,
       190n,
+      196n,
+      197n,
       81n,
       95n,
       96n,

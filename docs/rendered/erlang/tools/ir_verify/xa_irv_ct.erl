@@ -1053,30 +1053,34 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                 true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 8, nil);
                                 false -> case (Op =:= 120) of
                                     true -> xcb_ld(C, St, Idx, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xcb_idx_disp(Ins), 4, true);
-                                    false -> case al_truthy(xcb_xmm_load_w(Op)) of
-                                        true -> xcb_ld_x(C, St, Ins, Idx);
-                                        false -> case (Op =:= 3) of
-                                            true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 8, xcb_reg(St, al_nth(3, Ins)));
-                                            false -> case (Op =:= 39) of
-                                                true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 1, xcb_reg(St, al_nth(3, Ins)));
-                                                false -> case (Op =:= 136) of
-                                                    true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 4, xcb_reg(St, al_nth(3, Ins)));
-                                                    false -> case (Op =:= 144) of
-                                                        true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 2, xcb_reg(St, al_nth(3, Ins)));
-                                                        false -> case (Op =:= 142) of
-                                                            true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 8, xct_const(al_nth(3, Ins)));
-                                                            false -> case (Op =:= 41) of
-                                                                true -> xcb_st(
-                                                                    C,
-                                                                    St,
-                                                                    Idx,
-                                                                    al_nth(1, Ins),
-                                                                    al_nth(2, Ins),
-                                                                    xcb_idx_disp(Ins),
-                                                                    1,
-                                                                    xcb_reg(St, al_nth(3, Ins))
-                                                                );
-                                                                false -> case (Op =:= 43) of
+                                    false -> case ((Op =:= 196) orelse (Op =:= 197)) of
+                                        true -> xcb_ld(
+                                            C,
+                                            St,
+                                            Idx,
+                                            al_wrap((16 + al_nth(1, Ins))),
+                                            al_nth(2, Ins),
+                                            al_nth(3, Ins),
+                                            al_nth(4, Ins),
+                                            case (Op =:= 196) of
+                                                true -> 8;
+                                                false -> 4
+                                            end,
+                                            nil
+                                        );
+                                        false -> case al_truthy(xcb_xmm_load_w(Op)) of
+                                            true -> xcb_ld_x(C, St, Ins, Idx);
+                                            false -> case (Op =:= 3) of
+                                                true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 8, xcb_reg(St, al_nth(3, Ins)));
+                                                false -> case (Op =:= 39) of
+                                                    true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 1, xcb_reg(St, al_nth(3, Ins)));
+                                                    false -> case (Op =:= 136) of
+                                                        true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 4, xcb_reg(St, al_nth(3, Ins)));
+                                                        false -> case (Op =:= 144) of
+                                                            true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 2, xcb_reg(St, al_nth(3, Ins)));
+                                                            false -> case (Op =:= 142) of
+                                                                true -> xcb_st(C, St, Idx, al_nth(1, Ins), -1, al_nth(2, Ins), 8, xct_const(al_nth(3, Ins)));
+                                                                false -> case (Op =:= 41) of
                                                                     true -> xcb_st(
                                                                         C,
                                                                         St,
@@ -1084,10 +1088,10 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                         al_nth(1, Ins),
                                                                         al_nth(2, Ins),
                                                                         xcb_idx_disp(Ins),
-                                                                        4,
+                                                                        1,
                                                                         xcb_reg(St, al_nth(3, Ins))
                                                                     );
-                                                                    false -> case ((Op =:= 45) orelse (Op =:= 188)) of
+                                                                    false -> case (Op =:= 43) of
                                                                         true -> xcb_st(
                                                                             C,
                                                                             St,
@@ -1095,23 +1099,35 @@ xcb_step_mem(C, St, Ins, Idx) ->
                                                                             al_nth(1, Ins),
                                                                             al_nth(2, Ins),
                                                                             xcb_idx_disp(Ins),
-                                                                            8,
+                                                                            4,
                                                                             xcb_reg(St, al_nth(3, Ins))
                                                                         );
-                                                                        false -> case al_truthy(xcb_xmm_store_w(Op)) of
+                                                                        false -> case ((Op =:= 45) orelse (Op =:= 188)) of
                                                                             true -> xcb_st(
                                                                                 C,
                                                                                 St,
                                                                                 Idx,
                                                                                 al_nth(1, Ins),
-                                                                                -1,
                                                                                 al_nth(2, Ins),
-                                                                                xcb_xmm_store_w(Op),
-                                                                                xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
+                                                                                xcb_idx_disp(Ins),
+                                                                                8,
+                                                                                xcb_reg(St, al_nth(3, Ins))
                                                                             );
-                                                                            false -> case (Op =:= 190) of
-                                                                                true -> xcb_step_rmw(C, St, Ins, Idx);
-                                                                                false -> xcb_step_stack(C, St, Ins, Idx)
+                                                                            false -> case al_truthy(xcb_xmm_store_w(Op)) of
+                                                                                true -> xcb_st(
+                                                                                    C,
+                                                                                    St,
+                                                                                    Idx,
+                                                                                    al_nth(1, Ins),
+                                                                                    -1,
+                                                                                    al_nth(2, Ins),
+                                                                                    xcb_xmm_store_w(Op),
+                                                                                    xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))
+                                                                                );
+                                                                                false -> case (Op =:= 190) of
+                                                                                    true -> xcb_step_rmw(C, St, Ins, Idx);
+                                                                                    false -> xcb_step_stack(C, St, Ins, Idx)
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1872,6 +1888,8 @@ xcb_step(C, St, Ins, Idx) ->
                                                     45,
                                                     188,
                                                     190,
+                                                    196,
+                                                    197,
                                                     81,
                                                     95,
                                                     96,

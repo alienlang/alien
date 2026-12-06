@@ -685,6 +685,8 @@ function xaBeX64InsRbpBelowP(ins, limit) {
       case 42n:
       case 44n:
       case 187n:
+      case 196n:
+      case 197n:
       case 120n:
       {
         return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
@@ -857,6 +859,8 @@ function xaBeX64RcsCheck(xs, csOffM, hasCall) {
       case 42n:
       case 44n:
       case 187n:
+      case 196n:
+      case 197n:
       case 120n:
       {
         if ((nth(2n, ins) === 5n)) {
@@ -1021,6 +1025,8 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 193n:
     case 194n:
     case 195n:
+    case 196n:
+    case 197n:
     {
       return 0n;
     }
@@ -1504,6 +1510,18 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 171n:
     {
       return [op, nth(1n, ins), xaBeX64RcsR(nth(2n, ins), remapM), nth(3n, ins)];
+    }
+    case 196n:
+    case 197n:
+    {
+      return [
+        op,
+        nth(1n, ins),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        xaBeX64RcsR(nth(3n, ins), remapM),
+        nth(4n, ins),
+        nth(5n, ins)
+      ];
     }
     case 96n:
     case 98n:

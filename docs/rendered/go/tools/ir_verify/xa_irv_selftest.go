@@ -1299,7 +1299,7 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
-// Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
+// Positive MIR fixtures 03, entries 32-48 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
 	return []any{
@@ -1661,6 +1661,19 @@ func xavAirMirPosGroup03() []any {
 			[]any{190, 7, 6, 1, 16, 26},
 			[]any{190, 7, 6, 2, 0, 23},
 			[]any{1, 0, 1},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-t18f1-sse-sib",
+			"xfn_t18f1_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_t18f1_pos_1"},
+			[]any{196, 0, 7, 6, 11, 0},
+			[]any{196, 15, 12, 13, 0, 3},
+			[]any{197, 8, 13, 12, -8, 2},
+			[]any{197, 9, 7, 1, 0, 1},
+			[]any{1, 0, 7},
 			[]any{21},
 		),
 		xavAmirPos(
@@ -2493,7 +2506,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..195: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..197: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -2508,6 +2521,13 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-p1c-rmw-rsp-index", "xfn_p1c_688@2: forbidden rsp (reg 4) as SIB index in op 190"),
 		alCons("air-mir-neg-p1c-tzcnt-arity", "xfn_p1c_689@2: invalid tzcnt-rr operands"),
 		alCons("air-mir-neg-p1c-rmw-float-alu", "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190"),
+		alCons("air-mir-neg-t18f1-sse-sib-rsp-index", "xfn_t18f1_691@2: forbidden rsp (reg 4) as SIB index in op 196"),
+		alCons("air-mir-neg-t18f1-sse-sib-scale", "xfn_t18f1_692@2: invalid SSE SIB load operand in op 197"),
+		alCons("air-mir-neg-t18f1-sse-sib-arity", "xfn_t18f1_693@2: invalid SSE SIB load operand in op 196"),
+		alCons("air-mir-neg-t18f1-sse-sib-float-scale", "xfn_t18f1_694@2: invalid SSE SIB load operand in op 197"),
+		alCons("air-mir-neg-t18f1-sse-sib-handler-xmm", "xfn_t18f1_695@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-t18f1-sse-sib-frame-xmm", "xfn_t18f1_696@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-t18f1-sse-sib-jtbl-xmm", "xfn_t18f1_697@6: unscaled SIB load from a jump table"),
 	}
 }
 

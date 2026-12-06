@@ -1874,7 +1874,8 @@ xa_air_l_cw_ret_kind_rk(Sig, Rk) ->
     end.
 
 %% Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-%% rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
+%% rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+%% `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
 %% where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 %% `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 xa_air_l_cw_ctx_set(Ctx, I, V) ->
@@ -1918,6 +1919,14 @@ xa_air_l_cw_ctx_set(Ctx, I, V) ->
         case (I =:= 9) of
             true -> V;
             false -> al_at(Ctx, 9)
+        end,
+        case (I =:= 10) of
+            true -> V;
+            false -> al_at(Ctx, 10)
+        end,
+        case (I =:= 11) of
+            true -> V;
+            false -> al_at(Ctx, 11)
         end
     ]).
 
@@ -1944,12 +1953,15 @@ xa_air_l_cw_ctx_set_logged(Ctx, I, V, Ev) ->
             false -> [log | al_cons(Ev, al_cdr(Lg))]
         end,
         al_at(Ctx, 8),
-        al_at(Ctx, 9)
+        al_at(Ctx, 9),
+        al_at(Ctx, 10),
+        al_at(Ctx, 11)
     ]).
 
-%% Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
+%% Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
+%% mismatched arity).
 xa_air_l_cw_escape(Nm, Ctx) ->
-    case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) of
+    case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
         true -> xa_air_l_cw_ctx_set_logged(Ctx, 3, xa_sb_put(Nm, true, al_at(Ctx, 3)), al_cons(esc, Nm));
         false -> Ctx
     end.
@@ -2111,7 +2123,7 @@ xa_air_l_cw_sym_kind(E, Env, Ctx) ->
             true -> al_cons(Vk, Ctx);
             false -> case (E =:= true) of
                 true -> al_cons("symbol", Ctx);
-                false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) of
+                false -> case (al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 0))) orelse al_truthy(xa_cwh_elig_p(Nm, Ctx))) of
                     true -> al_cons("closure", xa_air_l_cw_escape(Nm, Ctx));
                     false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 1))) of
                         true -> al_cons("closure", Ctx);
@@ -2896,11 +2908,15 @@ xa_air_l_cw_and_proofs(Pg, Kinds, Old, Acc) ->
             )
     end.
 
-%% Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
-xa_air_l_cw_record(Nm, Kinds, Ctx) ->
+%% Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+xa_air_l_cw_record(Nm, Kinds, Ctx0) ->
+    Ctx = xa_cwh_note(Nm, Kinds, Ctx0),
     Pg = xa_sb_get_val(Nm, al_at(Ctx, 0)),
     case (Pg =:= nil orelse Pg =:= []) of
-        true -> Ctx;
+        true -> case al_truthy(xa_cwh_elig_p(Nm, Ctx)) of
+            true -> xa_air_l_cw_ctx_set_logged(Ctx, 2, al_at(Ctx, 2), [rec | al_cons(Nm, Kinds)]);
+            false -> Ctx
+        end;
         false -> case al_truthy(xa_sb_has_p(Nm, al_at(Ctx, 3))) of
             true -> case al_null(al_at(Ctx, 7)) of
                 true -> Ctx;
@@ -3158,7 +3174,7 @@ xa_air_l_cw_mark_names(Rnames, Ctx) ->
 xa_air_l_cw_walk_def_sq(D, Sq, Ctx) ->
     Body = al_nth(4, D),
     Rnames = al_nth(9, D),
-    Env = al_cons(xa_air_l_cw_param_env(Rnames, xa_air_l_cw_guards(D), Sq, #{}), Sq),
+    Env = al_cons(xa_air_l_cw_param_env(Rnames, xa_cwh_guards(al_nth(0, D), xa_air_l_cw_guards(D), Ctx), Sq, #{}), Sq),
     R = xa_air_l_cw_run(xa_air_l_cw_push_seq(Body, Env, nil), nil, xa_air_l_cw_mark_names(Rnames, Ctx)),
     al_cons(case al_pairp(al_car(R)) of
     true -> al_car(al_car(R));
@@ -5027,38 +5043,27 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                 true -> [FnSigs, xa_air_l_cw_strip_defs(Defs, nil)];
                 false ->
                     Sqs = xa_air_l_cw_setq_sets(Defs, nil),
-                    Ir = xa_air_l_cw_infer_defs(Defs, Sqs, #{}, nil),
-                    Names = al_cdr(Ir),
-                    Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
-                    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}]),
-                    Fx = xa_air_l_cw_fix(
-                        Names,
-                        Bottoms,
-                        al_car(Ir),
-                        Ctx0,
-                        al_wrap((al_wrap((8 * xa_list_len(Names))) + 64)),
-                        #{}
-                    ),
-                    Ctx1 = al_car(Fx),
-                    Sctx = al_vec([
+                    Sr = xa_cwh_solve(
+                        Defs,
+                        Sqs,
                         Cands,
                         FnSigs,
-                        xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
-                        #{},
-                        al_at(Ctx1, 4),
-                        #{},
-                        nil,
-                        nil,
-                        al_at(Ctx1, 8),
-                        al_at(Ctx1, 9)
-                    ]),
-                    Sr = case al_null(al_cdr(Fx)) of
-                        true -> xa_air_l_cw_scan_defs(Defs, Sqs, Sctx, #{});
-                        false -> xa_air_l_cw_scan_logged(Defs, Sqs, al_car(Ir), al_cdr(Fx), Sctx, #{})
-                    end,
+                        xa_cwh_elig(
+                            Defs,
+                            xa_cmod_xcmlocals(Cmod),
+                            xa_air_l_cw_export_set(xa_cmod_xcmexports(Cmod), #{}),
+                            Tfn,
+                            #{}
+                        )
+                    ),
                     [
                         xa_air_l_rcc_apply(Defs, al_car(Sr), xa_air_l_rcc_fp_cap(Cmod), FnSigs),
-                        xa_air_l_cw_rewrite_defs(Defs, al_car(Sr), al_cdr(Sr), Cmod, Tfn, nil)
+                        xa_cwh_apply_defs(
+                            xa_air_l_cw_rewrite_defs(Defs, al_car(Sr), al_cdr(Sr), Cmod, Tfn, nil),
+                            Sqs,
+                            al_at(al_car(Sr), 10),
+                            nil
+                        )
                     ]
             end
     end.

@@ -594,7 +594,7 @@ xav_air_mir_pos_group_02() ->
         )
     ].
 
-%% Positive MIR fixtures 03, entries 32-47 of xav-air-mir-positive-tests, in original suite order.
+%% Positive MIR fixtures 03, entries 32-48 of xav-air-mir-positive-tests, in original suite order.
 % local
 % -spec xav_air_mir_pos_group_03() -> list().
 xav_air_mir_pos_group_03() ->
@@ -784,6 +784,13 @@ xav_air_mir_pos_group_03() ->
             0,
             true,
             [[0, "xfn_p1c_pos_1"], [187, 0, 7, 6], [188, 7, 6, 0, 8], [189, 1, 0], [190, 7, 6, 1, 16, 26], [190, 7, 6, 2, 0, 23], [1, 0, 1], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-t18f1-sse-sib",
+            "xfn_t18f1_pos_1",
+            0,
+            true,
+            [[0, "xfn_t18f1_pos_1"], [196, 0, 7, 6, 11, 0], [196, 15, 12, 13, 0, 3], [197, 8, 13, 12, -8, 2], [197, 9, 7, 1, 0, 1], [1, 0, 7], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-s2-io-fence-op186",
@@ -1583,7 +1590,7 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..195: 182"),
+        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..197: 182"),
         al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -1597,7 +1604,14 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-p1c-rmw-cmp-alu", "xfn_p1c_687@2: invalid SIB read-modify-write operand in op 190"),
         al_cons("air-mir-neg-p1c-rmw-rsp-index", "xfn_p1c_688@2: forbidden rsp (reg 4) as SIB index in op 190"),
         al_cons("air-mir-neg-p1c-tzcnt-arity", "xfn_p1c_689@2: invalid tzcnt-rr operands"),
-        al_cons("air-mir-neg-p1c-rmw-float-alu", "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190")
+        al_cons("air-mir-neg-p1c-rmw-float-alu", "xfn_p1c_690@2: invalid SIB read-modify-write operand in op 190"),
+        al_cons("air-mir-neg-t18f1-sse-sib-rsp-index", "xfn_t18f1_691@2: forbidden rsp (reg 4) as SIB index in op 196"),
+        al_cons("air-mir-neg-t18f1-sse-sib-scale", "xfn_t18f1_692@2: invalid SSE SIB load operand in op 197"),
+        al_cons("air-mir-neg-t18f1-sse-sib-arity", "xfn_t18f1_693@2: invalid SSE SIB load operand in op 196"),
+        al_cons("air-mir-neg-t18f1-sse-sib-float-scale", "xfn_t18f1_694@2: invalid SSE SIB load operand in op 197"),
+        al_cons("air-mir-neg-t18f1-sse-sib-handler-xmm", "xfn_t18f1_695@25: frame, thread-context or code-label word escapes into an XMM register"),
+        al_cons("air-mir-neg-t18f1-sse-sib-frame-xmm", "xfn_t18f1_696@25: frame, thread-context or code-label word escapes into an XMM register"),
+        al_cons("air-mir-neg-t18f1-sse-sib-jtbl-xmm", "xfn_t18f1_697@6: unscaled SIB load from a jump table")
     ].
 
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative

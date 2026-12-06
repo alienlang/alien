@@ -84,7 +84,7 @@
        (if (and (fx= (nth 2 ins) 5) (xa-be-x64-sh-overlap-p (nth 3 ins) 32 off)) 'use nil))
       (14
        (if (fx= (nth 2 ins) 5) 'use nil))
-      ((148 40 42 44 187 120)
+      ((148 40 42 44 187 196 197 120)
        (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'use nil))
       ((41 43 45 188 190)
        (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
@@ -1268,6 +1268,35 @@
         (xa-be-x64-load-op-gpr x 11 (at ctx 2) (at ctx 3) (at ctx 4) nil (at ctx 1))
         (xa-be-x64-emit (list 190 (nth 0 e) (nth 1 e) 11 0 (nth 3 e)))))))
 
+;; Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
+(def xa-be-x64-pred-sets (blks b nb bmap acc)
+  (if (fx>= b nb)
+    acc
+    (xa-be-x64-pred-sets blks (fx+ b 1) nb bmap
+      (xa-be-x64-pred-add b (xa-air-opt-blk-succs (xa-air-v-blk-at blks b) bmap) acc))))
+
+;; Record block `b` as a predecessor of every successor id in `ss`.
+(def xa-be-x64-pred-add (b ss acc)
+  (if (null ss)
+    acc
+    (xa-be-x64-pred-add b (cdr ss) (put acc (car ss) (cons b (if (has acc (car ss)) (get acc (car ss)) nil))))))
+
+;; Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
+;; block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
+;; xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+(def xa-be-x64-ft-align-m (ord blks bmap align-m)
+  (xa-be-x64-ft-align-loop ord nil (xa-be-x64-pred-sets blks 0 (xa-air-v-nblks blks) bmap (map)) align-m))
+
+;; Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
+(def xa-be-x64-ft-align-loop (ord prev pc align-m)
+  (if (null ord)
+    align-m
+    (let* ((bid (car ord))
+           (ps (if (has pc bid) (get pc bid) nil))
+           (ft (and (not (null prev)) (pairp ps) (null (cdr ps)) (equal (car ps) prev)
+                    (or (null align-m) (not (has align-m bid))))))
+      (xa-be-x64-ft-align-loop (cdr ord) bid pc (if ft (put (if (null align-m) (map) align-m) bid 'ft) align-m)))))
+
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 ;; `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 (def xa-be-x64-emit-fn-body-sv-td (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
@@ -1287,7 +1316,8 @@
          (jtbl-blk-m (car jbl-res))
          (cmod2 (cdr jbl-res))
          (layout (xa-air-opt-loop-layout emit-ord blks bmap nil nil))
-         (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m (cdr layout)
+         (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m
+                 (xa-be-x64-ft-align-m (car layout) blks bmap (cdr layout))
                  (xa-be-x64-save-plan-map (xa-air-ra-res-save-plan ra-res) (map))
                  jtbl-blk-m td (xa-be-x64-nz-ctz-map air-l-fn) nil))
          (ctx (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)))

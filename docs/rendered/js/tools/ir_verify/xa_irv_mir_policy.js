@@ -2583,7 +2583,8 @@ function xavAmirClobSlotErr(ins, mkind, base, disp, width, rsp, framed, fpm, rsl
   if ((!al_truthy(framed))) {
     return "";
   } else if (((mkind === 6n) || (mkind === 7n))) {
-    if ((xavFpBaseEa(base, rsp, framed, fpm) === null)) {
+    if (((xavFpBaseEa(base, rsp, framed, fpm) === null) &&
+      (xavFpBaseEa(((mkind === 6n) ? xavI3(ins) : xavI2(ins)), rsp, framed, fpm) === null))) {
       return "";
     } else {
       return "SIB access through a frame address while a call-clobbered spill is live";

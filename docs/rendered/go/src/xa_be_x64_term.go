@@ -2971,6 +2971,20 @@ func xaBeX64TrySibMemTail(insts any, mIdx any, n any, pname any, bg any, ig any,
 				)
 				return xaBeX64StoreGpr(dx, rd, __th_2)
 			}())
+		} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+			alEqual(mty, dty) &&
+			(xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)) >= 0)) {
+			return alCons(1, xaBeX64Emit(
+				[]any{
+					func() any { if alEqual(mty, "f64") { return 196 }; return 197 }(),
+					xaBeX64OpXmmId(xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)),
+					bg,
+					ig,
+					disp,
+					k,
+				},
+				st,
+			))
 		} else if ((k == 2) && alEqual(mty, "i32") && alEqual(dty, "i32")) {
 			ek := func() any { if (alWrap((mIdx + 1)) < n) { return xaBeX64FusibleLoadExtKind(ins, xaAirVInstAt(insts, alWrap((mIdx + 1))), alAt(ctx, 8)) }; return nil }()
 			dIns := func() any { if (ek == nil) { return ins }; return xaAirVInstAt(insts, alWrap((mIdx + 1))) }()
@@ -3739,8 +3753,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 195) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..195 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 197) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..197 at #", alStr(idx)), errs)
 		} else if (op == 191) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4082,6 +4096,23 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		} else {
 			return errs
 		}
+	} else if ((op == 196) || (op == 197)) {
+		if (!((xaListLen(ins) == 6) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(3, ins))) &&
+			numberp(nth(4, ins)) &&
+			alTruthy(xaBeX64I32Fits(nth(4, ins))) &&
+			numberp(nth(5, ins)) &&
+			(!(f64p(nth(5, ins)))) &&
+			(nth(5, ins) >= 0) &&
+			(nth(5, ins) <= 3))) {
+			return alCons(alCat("invalid SSE SIB load operand at #", alStr(idx)), errs)
+		} else if (nth(3, ins) == 4) {
+			return alCons(alCat("illegal rsp SIB index at #", alStr(idx)), errs)
+		} else {
+			return errs
+		}
 	} else if (op == 190) {
 		if (!((xaListLen(ins) == 6) &&
 			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
@@ -4154,7 +4185,7 @@ func xaBeX64ChkNegRbpP(ins any) any {
 			return (alEqual(nth(1, ins), 5) && numberp(nth(2, ins)) && (nth(2, ins) < 0))
 		case 148:
 			return (alEqual(nth(2, ins), 5) && numberp(nth(5, ins)) && (nth(5, ins) < 0))
-		case 40, 42, 44, 187, 120:
+		case 40, 42, 44, 187, 196, 197, 120:
 			t4 := alTail(alTail(alTail(alTail(ins))))
 			return (alEqual(nth(2, ins), 5) && pairp(t4) && numberp(alHead(t4)) && (alHead(t4) < 0))
 		case 41, 43, 45, 188, 190:

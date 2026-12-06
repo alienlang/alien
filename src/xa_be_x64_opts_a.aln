@@ -115,6 +115,7 @@
          (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
       ((41 43 45 188 190)
        (fxor live (fxor (fxshl 1 (cadr ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
+      ((196 197) (fxor live (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
       (52 (fxor (fxand live (fxxor 131071 4)) 1))
       ((54 55) (fxor live 194))
       ((56 77 78 189 139)
@@ -247,6 +248,7 @@
         (91 (xa-be-x64-lv-body-ud rem (fxand u 65535) (fxor k 65536) call-arity-m))
         ((81 95 97 106 111 114 121 126 127 134 171)
          (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (nth 2 ins))) k call-arity-m))
+        ((196 197) (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) k call-arity-m))
         (else (xa-be-x64-lv-body-ud rem 131071 k call-arity-m))))))
 
 ;; Split a flat x86-64 IR list into basic blocks at labels and unconditional terminators (keeping mid-block jccs
@@ -597,6 +599,7 @@
          -1
          (fxshl 1 (nth 1 ins))))
       ((40 42 44 187 120) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      ((196 197) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
       (148
        (if (and (fx= (nth 2 ins) 5) (fx< (nth 5 ins) 0))
          -1
@@ -750,6 +753,7 @@
      (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))))
     ((40 41 42 43 44 187 45 188 190 120 148)
      (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+    ((196 197) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
     ((76 145)
      (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
     ((150) 0)
@@ -1677,7 +1681,7 @@
          (if (and (fx= (nth 2 ins) 5) (fx< (if (fx= op 14) (nth 3 ins) (nth 5 ins)) 0))
            'bail
            (xa-be-x64-dss-scan (cdr xs) used-m)))
-        ((40 42 44 187 120)
+        ((40 42 44 187 196 197 120)
          (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
         ((41 43 45 188 190 72 73 74)
          (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-dss-scan (cdr xs) used-m)))
@@ -1783,7 +1787,7 @@
         ((case op
            ((79 81 82 83 85 86 87 88 89 90 92 94 95 97 99 100 101 102 105 106 108 109 110 111 112 113 114 116 117 118 119
              121 123 124 125 126 127 129 130 131 133 134 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168
-             169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195) t)
+             169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195 196 197) t)
            (else nil))
          (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
         (t (xa-be-x64-lea-cse r1 ref nil (cons ins acc)))))))

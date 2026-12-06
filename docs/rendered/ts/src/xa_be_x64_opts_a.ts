@@ -332,6 +332,11 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     {
       return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))));
     }
+    case 196n:
+    case 197n:
+    {
+      return (live | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
     case 52n:
     {
       return ((live & (131071n ^ 4n)) | 1n);
@@ -825,6 +830,11 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 171n:
       {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (nth(2n, ins) & 63n)))), k, callArityM);
+      }
+      case 196n:
+      case 197n:
+      {
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
       }
       default:
       {
@@ -1648,6 +1658,11 @@ export function xaBeX64LvScRwMask(ins: unknown, off: unknown): unknown {
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
     }
+    case 196n:
+    case 197n:
+    {
+      return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
+    }
     case 148n:
     {
       if (((nth(2n, ins) === 5n) && (nth(5n, ins) < 0n))) {
@@ -1980,6 +1995,11 @@ function xaBeX64LvStraightRwMask(ins: unknown): unknown {
     case 148n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
+    case 196n:
+    case 197n:
+    {
+      return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
     }
     case 76n:
     case 145n:
@@ -3703,6 +3723,8 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
       case 42n:
       case 44n:
       case 187n:
+      case 196n:
+      case 197n:
       case 120n:
       {
         if ((nth(2n, ins) === 5n)) {
@@ -4004,6 +4026,8 @@ export function xaBeX64LeaCse(xs: unknown, ref: unknown, lm: unknown, acc: unkno
         case 193n:
         case 194n:
         case 195n:
+        case 196n:
+        case 197n:
         {
           return true;
         }

@@ -713,7 +713,8 @@ func xavAmirRtDataLblP(lbl any) bool {
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 // Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
+// SSE SIB movsd/movss 196/197; rejects Win64
 // probe 182); label ops route to `xav-amir-check-inst-labels`.
 func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
 	if (!pairp(ins)) {
@@ -723,12 +724,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 195) ||
+			(op > 197) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..195: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..197: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -773,6 +774,21 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 					alTruthy(xavRegOkP(xavI3(ins))) &&
 					((alen == 4) || alTruthy(xavI32OkP(xavI4(ins)))))) {
 					return alCat(fnName, "@", alStr(idx), ": invalid SIB load operand in op ", alStr(op))
+				} else if (xavI3(ins) == 4) {
+					return alCat(fnName, "@", alStr(idx), ": forbidden rsp (reg 4) as SIB index in op ", alStr(op))
+				} else {
+					return nil
+				}
+			case 196, 197:
+				if (!((alen == 6) &&
+					alTruthy(xavRegOkP(xavI1(ins))) &&
+					alTruthy(xavRegOkP(xavI2(ins))) &&
+					alTruthy(xavRegOkP(xavI3(ins))) &&
+					alTruthy(xavI32OkP(xavI4(ins))) &&
+					alTruthy(fixnump(nth(5, ins))) &&
+					(nth(5, ins) >= 0) &&
+					(nth(5, ins) <= 3))) {
+					return alCat(fnName, "@", alStr(idx), ": invalid SSE SIB load operand in op ", alStr(op))
 				} else if (xavI3(ins) == 4) {
 					return alCat(fnName, "@", alStr(idx), ": forbidden rsp (reg 4) as SIB index in op ", alStr(op))
 				} else {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 240 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 244 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -258,6 +258,8 @@ export function xaBeX64ShSlotTouch(ins: unknown, off: unknown, groot: unknown): 
     case 42n:
     case 44n:
     case 187n:
+    case 196n:
+    case 197n:
     case 120n:
     {
       if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
@@ -2466,6 +2468,54 @@ export function xaBeX64EmitRmw(e: unknown, ctx: unknown, st: unknown): unknown {
   }
 }
 
+/** Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors). */
+export function xaBeX64PredSets(blks: unknown, b: unknown, nb: unknown, bmap: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    return xaBeX64PredSets(blks, al_wrap((b + 1n)), nb, bmap, xaBeX64PredAdd(b, xaAirOptBlkSuccs(xaAirVBlkAt(blks, b), bmap), acc));
+  }
+}
+
+/** Record block `b` as a predecessor of every successor id in `ss`. */
+export function xaBeX64PredAdd(b: unknown, ss: unknown, acc: unknown): unknown {
+  if ((ss === null)) {
+    return acc;
+  } else {
+    return xaBeX64PredAdd(b, tail(ss), mapPut(acc, head(ss), cons(b, (acc.has(head(ss)) ? (acc.get(head(ss)) ?? null) : null))));
+  }
+}
+
+/**
+ * Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
+ * block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
+ * xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+ */
+export function xaBeX64FtAlignM(ord: unknown, blks: unknown, bmap: unknown, alignM: unknown): unknown {
+  return xaBeX64FtAlignLoop(ord, null, xaBeX64PredSets(blks, 0n, xaAirVNblks(blks), bmap, new Map()), alignM);
+}
+
+/** Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record. */
+export function xaBeX64FtAlignLoop(ord: unknown, prev: unknown, pc: unknown, alignM: unknown): unknown {
+  if ((ord === null)) {
+    return alignM;
+  } else {
+    const bid = head(ord);
+    const ps = (pc.has(bid) ? (pc.get(bid) ?? null) : null);
+    const ft = (
+      al_bool((!(prev === null))) &&
+      (
+        pairp(ps) &&
+        (
+          al_bool((tail(ps) === null)) &&
+          (al_equal(head(ps), prev) && (al_bool((alignM === null)) || al_bool((!alignM.has(bid)))))
+        )
+      )
+    );
+    return xaBeX64FtAlignLoop(tail(ord), bid, pc, (al_truthy(ft) ? mapPut(((alignM === null) ? new Map() : alignM), bid, sym("ft")) : alignM));
+  }
+}
+
 /**
  * Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
  * `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
@@ -2509,7 +2559,7 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
     bmap,
     useCntM,
     bjoinM,
-    tail(layout),
+    xaBeX64FtAlignM(head(layout), blks, bmap, tail(layout)),
     xaBeX64SavePlanMap(xaAirRaResSavePlan(raRes), new Map()),
     jtblBlkM,
     td,

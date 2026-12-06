@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2362,7 +2362,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197:
 		return nil
 	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
@@ -2405,7 +2405,7 @@ func xaPeepEflagsDeadP(xs any, depth any) any {
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 56, 70, 71, 135, 136, 142, 150:
+			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 196, 197, 56, 70, 71, 135, 136, 142, 150:
 				return xaPeepEflagsDeadP(alTail(xs), alWrap((depth - 1)))
 			default:
 				return nil
@@ -3284,7 +3284,7 @@ func xaGcdMemop(ins any) any {
 		return []any{nth(1, ins), nth(2, ins), 8, 3}
 	case 14:
 		return []any{nth(2, ins), nth(3, ins), 0, 4}
-	case 40, 42, 44, 187, 120, 148:
+	case 40, 42, 44, 187, 196, 197, 120, 148:
 		return []any{nth(2, ins), nil, nil, 5}
 	case 41, 43, 45, 188, 190:
 		return []any{nth(1, ins), nil, nil, 5}
@@ -3311,6 +3311,8 @@ func xaGcdRegpos(op any) any {
 		return []any{2}
 	case 40, 42, 44, 187, 120, 148:
 		return []any{1, 3}
+	case 196, 197:
+		return []any{3}
 	case 41, 43, 45, 188, 190:
 		return []any{2, 3}
 	case 76, 145:
@@ -4681,6 +4683,10 @@ func xaGasInstHigh(op any, ins any) any {
 			xaIdxDisp(ins),
 			xaRegName(nth(3, ins)),
 		)
+	case 196:
+		return xaGasXidx("  movsd ", "qword ptr ", ins)
+	case 197:
+		return xaGasXidx("  movss ", "dword ptr ", ins)
 	case 191:
 		if pairp(alTail(ins)) {
 			return alCat("  .skip ", alStr(nth(1, ins)), ", 0x90\n")
@@ -4925,6 +4931,12 @@ func xaGasMr(pfx any, base any, disp any, rname any) any {
 func xaGasRxDisp(pfx any, rname any, mid any, base any, idx any, sc any, disp any) any {
 	m := xaGasIdxmemDisp(base, idx, sc, disp)
 	return xaCat5(pfx, rname, mid, m, "\n")
+}
+
+// Render a scalar SSE SIB load `(196|197 xmm base idx disp sc)` as `movsd/movss xmmN, ptr [base + idx*2^sc + disp]`.
+func xaGasXidx(pfx any, ptr any, ins any) any {
+	m := xaGasIdxmemDisp(nth(2, ins), nth(3, ins), alWrap(alShl(1, nth(5, ins))), nth(4, ins))
+	return xaCat5(pfx, xaXmmName(nth(1, ins)), alCat(", ", ptr), m, "\n")
 }
 
 // Render an indexed SIB register-to-memory store with optional displacement in GAS.

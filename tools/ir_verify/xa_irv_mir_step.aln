@@ -22,6 +22,14 @@
           ((and (fx> (map-len fpm0) 0) (has fpm0 39)) (del fpm0 39))
           (t fpm0))))))
 
+;; True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+;; code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
+;; no mark follows (op 95's XMM escape checks, for an unknown offset).
+(def xav-amir-xidx-taint-p ((fpm xai-fp-map) (rsp i64) (framed bool) (b i64) (i i64)) -> bool
+  (or (not (null (xav-fp-base-ea b rsp framed fpm))) (not (null (xav-fp-base-ea i rsp framed fpm)))
+      (not (null (xav-fpm-tc-prov fpm b))) (not (null (xav-fpm-tc-prov fpm i)))
+      (xav-amir-llbl-reg-p fpm b) (xav-amir-llbl-reg-p fpm i)))
+
 ;; Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
 (def xav-amir-step-inst ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (is-jtbl-last bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set))
   (let* ((op (car ins))
@@ -84,6 +92,8 @@
                   (or (xav-amir-llbl-reg-p fpm base)
                       (xav-tc-handler-load-p (xav-fpm-tc-prov fpm base) disp width)))
              (values nil st (cat fn-name "@" (str idx) ": local code label escapes into an XMM register")))
+            ((and (or (fx= op 196) (fx= op 197)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
+             (values nil st (cat fn-name "@" (str idx) ": frame, thread-context or code-label word escapes into an XMM register")))
             ((and is-sib-wr (not (null be)))
              (values nil st (cat fn-name "@" (str idx) ": forbidden SIB store via " (xav-reg-name base))))
             ((and is-sib-wr (not (null (xav-fp-base-ea (xav-i2 ins) rsp framed fpm))))
@@ -1108,7 +1118,7 @@
              (xav-amir-jtbl-bounds-err ins st tlbl (get jspan-map tlbl) fn-name idx)
              (cat fn-name "@" (str idx) ": jump-table load " tlbl " missing jump-table metadata")))
          "")))
-    ((and (fx= op 187) (not (null lrip))
+    ((and (or (fx= op 187) (fx= op 196) (fx= op 197)) (not (null lrip))
           (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
      (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
@@ -1690,7 +1700,7 @@
 
 ;; AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 ;; nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-;; instruction (opcodes in 0..195), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+;; instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 (def xav-amir-shape-err (fents)
   (if (not (pairp fents))
     nil
@@ -1704,7 +1714,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 195)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 197)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))

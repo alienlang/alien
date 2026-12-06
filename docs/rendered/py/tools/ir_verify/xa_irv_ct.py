@@ -761,6 +761,8 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     elif al_num_eq(op, 120):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, True)
+    elif (al_num_eq(op, 196) or al_num_eq(op, 197)):
+        return xcb_ld(c, st, idx, al_wrap((16 + nth(1, ins))), nth(2, ins), nth(3, ins), nth(4, ins), (8 if al_num_eq(op, 196) else 4), None)
     elif al_truthy(xcb_xmm_load_w(op)):
         return xcb_ld_x(c, st, ins, idx)
     elif al_num_eq(op, 3):
@@ -1338,6 +1340,8 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
             45,
             188,
             190,
+            196,
+            197,
             81,
             95,
             96,

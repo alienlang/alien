@@ -1692,7 +1692,8 @@ pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
 }
 
 /// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-/// rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
+/// rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+/// `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
 /// where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 /// `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
@@ -1706,7 +1707,9 @@ pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
         (if (i == 6) { v } else { ctx[6] }),
         (if (i == 7) { v } else { ctx[7] }),
         (if (i == 8) { v } else { ctx[8] }),
-        (if (i == 9) { v } else { ctx[9] })
+        (if (i == 9) { v } else { ctx[9] }),
+        (if (i == 10) { v } else { ctx[10] }),
+        (if (i == 11) { v } else { ctx[11] })
     ]
 }
 
@@ -1724,13 +1727,16 @@ pub fn xa_air_l_cw_ctx_set_logged(ctx: Val, i: Val, v: Val, ev: Val) -> Val {
         ctx[6],
         (if lg.is_none() { None } else { cons(sym("log"), cons(ev, tail(lg))) }),
         ctx[8],
-        ctx[9]
+        ctx[9],
+        ctx[10],
+        ctx[11]
     ]
 }
 
-/// Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
+/// Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
+/// mismatched arity).
 pub fn xa_air_l_cw_escape(nm: Val, ctx: Val) -> Val {
-    if al_truthy(&(xa_sb_has_p(nm, ctx[0]))) {
+    if (al_truthy(&(xa_sb_has_p(nm, ctx[0]))) || al_truthy(&(xa_cwh_elig_p(nm, ctx)))) {
         xa_air_l_cw_ctx_set_logged(ctx, 3, xa_sb_put(nm, true, ctx[3]), cons(sym("esc"), nm))
     } else {
         ctx
@@ -1844,7 +1850,7 @@ pub fn xa_air_l_cw_sym_kind(e: Val, env: Val, ctx: Val) -> Val {
         cons(vk, ctx)
     } else if al_eq(e, true) {
         cons("symbol", ctx)
-    } else if al_truthy(&(xa_sb_has_p(nm, ctx[0]))) {
+    } else if (al_truthy(&(xa_sb_has_p(nm, ctx[0]))) || al_truthy(&(xa_cwh_elig_p(nm, ctx)))) {
         cons("closure", xa_air_l_cw_escape(nm, ctx))
     } else if al_truthy(&(xa_sb_has_p(nm, ctx[1]))) {
         cons("closure", ctx)
@@ -2497,11 +2503,16 @@ pub fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
     }
 }
 
-/// Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
-pub fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx: Val) -> Val {
+/// Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+pub fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx0: Val) -> Val {
+    let ctx = xa_cwh_note(nm, kinds, ctx0);
     let pg = xa_sb_get_val(nm, ctx[0]);
     if pg.is_none() {
-        ctx
+        if al_truthy(&(xa_cwh_elig_p(nm, ctx))) {
+            xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], cons(sym("rec"), cons(nm, kinds)))
+        } else {
+            ctx
+        }
     } else if al_truthy(&(xa_sb_has_p(nm, ctx[3]))) {
         if ctx[7].is_none() {
             ctx
@@ -2667,7 +2678,10 @@ pub fn xa_air_l_cw_mark_names(rnames: Val, ctx: Val) -> Val {
 pub fn xa_air_l_cw_walk_def_sq(d: Val, sq: Val, ctx: Val) -> Val {
     let body = nth(4, d);
     let rnames = nth(9, d);
-    let env = cons(xa_air_l_cw_param_env(rnames, xa_air_l_cw_guards(d), sq, HashMap::new()), sq);
+    let env = cons(
+        xa_air_l_cw_param_env(rnames, xa_cwh_guards(nth(0, d), xa_air_l_cw_guards(d), ctx), sq, HashMap::new()),
+        sq
+    );
     let r = xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, None), None, xa_air_l_cw_mark_names(rnames, ctx));
     cons((if pairp(head(r)) { head(head(r)) } else { sym("none") }), tail(r))
 }
@@ -4163,43 +4177,27 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
             vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
         } else {
             let sqs = xa_air_l_cw_setq_sets(defs, None);
-            let ir = xa_air_l_cw_infer_defs(defs, sqs, HashMap::new(), None);
-            let names = tail(ir);
-            let bottoms = xa_air_l_cw_bot_kinds(names, HashMap::new());
-            let ctx0 = vec![
+            let sr = xa_cwh_solve(
+                defs,
+                sqs,
                 cands,
                 fn_sigs,
-                HashMap::new(),
-                HashMap::new(),
-                bottoms,
-                HashMap::new(),
-                None,
-                None,
-                HashMap::new(),
-                HashMap::new()
-            ];
-            let fx = xa_air_l_cw_fix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), HashMap::new());
-            let ctx1 = head(fx);
-            let sctx = vec![
-                cands,
-                fn_sigs,
-                xa_air_l_cw_init_proofs(map_keys(cands), cands, HashMap::new()),
-                HashMap::new(),
-                ctx1[4],
-                HashMap::new(),
-                None,
-                None,
-                ctx1[8],
-                ctx1[9]
-            ];
-            let sr = if tail(fx).is_none() {
-                xa_air_l_cw_scan_defs(defs, sqs, sctx, HashMap::new())
-            } else {
-                xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, HashMap::new())
-            };
+                xa_cwh_elig(
+                    defs,
+                    xa_cmod_xcmlocals(cmod),
+                    xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new()),
+                    tfn,
+                    HashMap::new()
+                )
+            );
             vec![
                 xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
-                xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
+                xa_cwh_apply_defs(
+                    xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None),
+                    sqs,
+                    head(sr)[10],
+                    None
+                )
             ]
         }
     }
