@@ -858,19 +858,23 @@
         (verify-correlation a b (fx+ i 4) mx my (f64+ dot (f64* x y))
                             (f64+ xx (f64* x x)) (f64+ yy (f64* y y))))))
 
-  ;; Checks elementwise tolerance and relative L2, then correlation. A 1e-4 absolute floor allows
-  ;; rounding after cancellation in large GEMMs, even where the final reference element is small.
-  (def- verify-f32 ((a str) (b str) (i i64) (sx f64) (sy f64) (err2 f64) (ref2 f64)) -> bool
+  ;; Checks the elementwise error left after the local relative allowance against a tensor-wide floor.
+  ;; The reference peak scales that floor for cancellation in wide GEMMs; L2 and Pearson stay tight.
+  (def- verify-f32 ((a str) (b str) (i i64) (sx f64) (sy f64) (err2 f64) (ref2 f64)
+                    (atol f64) (worst f64)) -> bool
     (if (fx= i (len a))
-      (or (f64= ref2 0.0) ; Zero reference: relative L2 and correlation are undefined.
-          (and (num/f64-le err2 (f64* ref2 1.0e-10))
-               (let ((n (f64 (fx/ i 4))))
-                 (verify-correlation a b 0 (f64/ sx n) (f64/ sy n) 0.0 0.0 0.0))))
+      (and (num/f64-le worst atol)
+           (or (f64= ref2 0.0) ; Zero reference: relative L2 and correlation are undefined.
+               (and (num/f64-le err2 (f64* ref2 1.0e-10))
+                    (let ((n (f64 (fx/ i 4))))
+                      (verify-correlation a b 0 (f64/ sx n) (f64/ sy n) 0.0 0.0 0.0)))))
       (let* ((x (bc/bits-to-f32 (bytes-u32-at a i))) (y (bc/bits-to-f32 (bytes-u32-at b i)))
-             (d (f64- x y)))
-        (and (num/f64-le (num/f64-abs d) (f64+ 1.0e-4 (f64* 1.0e-5 (num/f64-abs y))))
-             (verify-f32 a b (fx+ i 4) (f64+ sx x) (f64+ sy y)
-                         (f64+ err2 (f64* d d)) (f64+ ref2 (f64* y y)))))))
+             (d (f64- x y)) (local-tol (f64* 1.0e-5 (num/f64-abs y)))
+             (excess (f64- (num/f64-abs d) local-tol)))
+        (verify-f32 a b (fx+ i 4) (f64+ sx x) (f64+ sy y)
+                    (f64+ err2 (f64* d d)) (f64+ ref2 (f64* y y))
+                    (if (f64> local-tol atol) local-tol atol)
+                    (if (f64> excess worst) excess worst)))))
 
   ;; Checks all outputs (including exact integer outputs) against the corresponding descriptor.
   (def- parity ((ds (list Desc)) (actual (list str)) (gold Blobs)) -> (pair sym any)
@@ -879,11 +883,12 @@
           (t (let* ((d (car ds)) (k (desc-id d)) (a (car actual)) (b (blob-raw (get gold k))))
                (if (and (fx= (len a) (len b))
                         (if (equal (desc-dtype d) "f32")
-                          (and (finite-bytes a 0) (verify-f32 a b 0 0.0 0.0 0.0 0.0)) (equal a b)))
+                          (and (finite-bytes a 0) (verify-f32 a b 0 0.0 0.0 0.0 0.0 1.0e-4 0.0)) (equal a b)))
                  (parity (cdr ds) (cdr actual) gold)
                  (err (cat "golden parity failed for " k)))))))
 
-  ;; Uses atol=1e-4, rtol=1e-5, relative L2 <= 1e-5 for nonzero references, and Pearson >= 0.99999 when std(ref) > 1e-6.
+  ;; Uses atol=max(1e-4, 1e-5 * max|ref|) per output and rtol=1e-5 for each element.
+  ;; Requires relative L2 <= 1e-5 for nonzero references and centered Pearson >= 0.99999 when std(ref) > 1e-6.
   (def fx-verify ((p FxPlan) (actual (list str)) (gold Blobs)) -> (pair sym any) !try
     (let* ((ds (fxplan-outputs p)) (ck (check-data ds gold)))
       (if (eq (car ck) 'err) ck (parity ds actual gold))))
