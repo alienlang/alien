@@ -393,8 +393,9 @@ func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, see
 			} else {
 				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				rest := alTail(bnds)
-				ng := xaeGenvMarkHotIf(vsym, ng0)
+				ng1 := xaeGenvMarkHotIf(vsym, ng0)
 				nextEnv := alCons(alCons(vsym, v), bodyEnv)
+				_ok, ng := xaeT12CheckTypedBinder(alHead(b), alCons(alCons(vsym, v), lenv), ng1, who)
 				if (rest == nil) {
 					return alValues(nextEnv, ng)
 				} else {
@@ -429,7 +430,10 @@ func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 			vsym := func() any { if symbolp(lhs) { return lhs }; return xaeExtractBindLhs(lhs) }()
 			if (!(vsym == nil)) {
 				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
-				return xaeEvalLetstarBndsD(alTail(bnds), alCons(alCons(vsym, v), lenv), xaeGenvMarkHotIf(vsym, ng0), d)
+				nlenv := alCons(alCons(vsym, v), lenv)
+				ng1 := xaeGenvMarkHotIf(vsym, ng0)
+				_ok, ng2 := xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*")
+				return xaeEvalLetstarBndsD(alTail(bnds), nlenv, ng2, d)
 			} else {
 				return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
 			}
@@ -931,8 +935,7 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 					}
 				} else {
 					res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
-					sres := xaeSingle(res)
-					ensLenv := alCons(alCons(alSym("result"), sres), callLenv)
+					ensLenv := xaeT12BindEnsResults(res, callLenv)
 					_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
 					return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(useGenv, gSync, ng4) }; return genv }())
 				}

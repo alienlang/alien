@@ -778,9 +778,17 @@ xa_gtyp_fresh_uvs_cont(Val, Tmap, Uvmap, Kstk, Gid) ->
                                     false -> case (Kind =:= 9) of
                                         true -> Ndone_3 = al_cons(Val, al_nth(1, Fr)),
                                         Todo_3 = al_nth(2, Fr),
+                                        Inf = al_nth(3, Fr),
                                         case (Todo_3 =:= nil orelse Todo_3 =:= []) of
-                                            true -> xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_or(lists:reverse(Ndone_3)), Tmap, Uvmap, Rem, Gid);
-                                            false -> xa_gtyp_fresh_uvs_eval(al_car(Todo_3), Tmap, Uvmap, al_cons([9, Ndone_3, al_cdr(Todo_3)], Rem), Gid)
+                                            true -> xa_gtyp_fresh_uvs_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_3), Inf), Tmap, Uvmap, Rem, Gid);
+                                            false ->
+                                                xa_gtyp_fresh_uvs_eval(
+                                                    al_car(Todo_3),
+                                                    Tmap,
+                                                    Uvmap,
+                                                    al_cons([9, Ndone_3, al_cdr(Todo_3), Inf], Rem),
+                                                    Gid
+                                                )
                                         end;
                                         false -> case (Kind =:= 10) of
                                             true -> xa_gtyp_fresh_uvs_cont(
@@ -850,7 +858,13 @@ xa_gtyp_fresh_uvs_eval(Tp, Tmap, Uvmap, Kstk, Gid) ->
                     );
                     false -> case al_truthy(xa_gtyp_or_p(Tp)) of
                         true -> Ms = al_nth(1, Tp),
-                        xa_gtyp_fresh_uvs_eval(al_car(Ms), Tmap, Uvmap, al_cons([9, nil, al_cdr(Ms)], Kstk), Gid);
+                        xa_gtyp_fresh_uvs_eval(
+                            al_car(Ms),
+                            Tmap,
+                            Uvmap,
+                            al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, Tp)], Kstk),
+                            Gid
+                        );
                         false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "?")) of
                             true -> xa_gtyp_fresh_uvs_eval(al_nth(1, Tp), Tmap, Uvmap, al_cons([6], Kstk), Gid);
                             false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "fn")) of
@@ -974,14 +988,15 @@ xa_gtyp_inst_poly_cont(Val, MinGid, Uvmap, Kstk, Gid) ->
                                     false -> case (Kind =:= 9) of
                                         true -> Ndone_3 = al_cons(Val, al_nth(1, Fr)),
                                         Todo_3 = al_nth(2, Fr),
+                                        Inf = al_nth(3, Fr),
                                         case (Todo_3 =:= nil orelse Todo_3 =:= []) of
-                                            true -> xa_gtyp_inst_poly_cont(xa_gtyp_mk_or(lists:reverse(Ndone_3)), MinGid, Uvmap, Rem, Gid);
+                                            true -> xa_gtyp_inst_poly_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_3), Inf), MinGid, Uvmap, Rem, Gid);
                                             false ->
                                                 xa_gtyp_inst_poly_eval(
                                                     al_car(Todo_3),
                                                     MinGid,
                                                     Uvmap,
-                                                    al_cons([9, Ndone_3, al_cdr(Todo_3)], Rem),
+                                                    al_cons([9, Ndone_3, al_cdr(Todo_3), Inf], Rem),
                                                     Gid
                                                 )
                                         end;
@@ -1041,7 +1056,13 @@ xa_gtyp_inst_poly_eval(Tp, MinGid, Uvmap, Kstk, Gid) ->
                 );
                 false -> case al_truthy(xa_gtyp_or_p(Tp)) of
                     true -> Ms = al_nth(1, Tp),
-                    xa_gtyp_inst_poly_eval(al_car(Ms), MinGid, Uvmap, al_cons([9, nil, al_cdr(Ms)], Kstk), Gid);
+                    xa_gtyp_inst_poly_eval(
+                        al_car(Ms),
+                        MinGid,
+                        Uvmap,
+                        al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, Tp)], Kstk),
+                        Gid
+                    );
                     false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "?")) of
                         true -> xa_gtyp_inst_poly_eval(al_nth(1, Tp), MinGid, Uvmap, al_cons([6], Kstk), Gid);
                         false -> case ((is_list(Tp) andalso Tp =/= []) andalso (al_car(Tp) =:= "fn")) of
@@ -1528,7 +1549,14 @@ xa_gtyp_rw_eff_eval(Ty, Fneff, Emap, Mode, Kstk) ->
                                 true -> Ms = al_nth(1, Ty),
                                 case al_null((is_list(Ms) andalso Ms =/= [])) of
                                     true -> xa_gtyp_rw_eff_cont(Ty, Fneff, Emap, Mode, Kstk);
-                                    false -> xa_gtyp_rw_eff_eval(al_car(Ms), Fneff, Emap, Mode, al_cons([5, nil, al_cdr(Ms)], Kstk))
+                                    false ->
+                                        xa_gtyp_rw_eff_eval(
+                                            al_car(Ms),
+                                            Fneff,
+                                            Emap,
+                                            Mode,
+                                            al_cons([5, nil, al_cdr(Ms), xa_nth_safe(2, Ty)], Kstk)
+                                        )
                                 end;
                                 false -> case (Tg =:= "u") of
                                     true -> xa_gtyp_rw_eff_eval(al_nth(1, Ty), Fneff, Emap, Mode, al_cons([6, al_nth(2, Ty)], Kstk));
@@ -1624,9 +1652,17 @@ xa_gtyp_rw_eff_cont(Val, Fneff, Emap, Mode, Kstk) ->
                             false -> case (K =:= 5) of
                                 true -> Ndone_2 = al_cons(Val, al_nth(1, Fr)),
                                 Todo_2 = al_nth(2, Fr),
+                                Inf_1 = al_nth(3, Fr),
                                 case (Todo_2 =:= nil orelse Todo_2 =:= []) of
-                                    true -> xa_gtyp_rw_eff_cont(xa_gtyp_mk_or(lists:reverse(Ndone_2)), Fneff, Emap, Mode, Rem);
-                                    false -> xa_gtyp_rw_eff_eval(al_car(Todo_2), Fneff, Emap, Mode, al_cons([5, Ndone_2, al_cdr(Todo_2)], Rem))
+                                    true -> xa_gtyp_rw_eff_cont(xa_gtyp_mk_or_k(lists:reverse(Ndone_2), Inf_1), Fneff, Emap, Mode, Rem);
+                                    false ->
+                                        xa_gtyp_rw_eff_eval(
+                                            al_car(Todo_2),
+                                            Fneff,
+                                            Emap,
+                                            Mode,
+                                            al_cons([5, Ndone_2, al_cdr(Todo_2), Inf_1], Rem)
+                                        )
                                 end;
                                 false -> case (K =:= 6) of
                                     true -> xa_gtyp_rw_eff_eval(al_nth(1, Fr), Fneff, Emap, Mode, al_cons([7, Val], Rem));

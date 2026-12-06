@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -180,6 +180,8 @@ pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
                     xal_vt_add_nz_from_pred(head(iargs), vt)
                 } else if al_eq(ihd, sym("or")) {
                     xal_vt_add_nz_from_not_or(iargs, vt)
+                } else if ((al_eq(ihd, sym("eq")) || al_eq(ihd, sym("equal"))) && (ilen == 2)) {
+                    xal_t12_vt_narrow_sym_eq(nth(0, iargs), nth(1, iargs), None, vt)
                 } else if ((al_eq(ihd, sym("=")) || al_eq(ihd, sym("fx="))) && (ilen == 2)) {
                     let a = nth(0, iargs);
                     let b = nth(1, iargs);
@@ -215,7 +217,7 @@ pub fn xal_vt_add_nz_from_pred(pred: Val, vt: Val) -> Val {
             let a = nth(0, args);
             let b = nth(1, args);
             let is_fx = xal_fx_cmp_op_p(hd);
-            let vt1 = (if (al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= -1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= -1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) { (if (symbolp(a) && al_truthy(&(xal_nonzero_lit_p(b, is_fx)))) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_nonzero_lit_p(a, is_fx)))) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { vt }) }) }) }) });
+            let vt1 = (if (al_eq(hd, sym(">")) || al_eq(hd, sym("fx>"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<")) || al_eq(hd, sym("fx<"))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= 0)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 0)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym(">=")) || al_eq(hd, sym("fx>="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b >= 1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a <= -1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("<=")) || al_eq(hd, sym("fx<="))) { (if (symbolp(a) && al_truthy(&(xal_safe_const_for_cmp(b, is_fx))) && (b <= -1)) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_safe_const_for_cmp(a, is_fx))) && (a >= 1)) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("=")) || al_eq(hd, sym("fx="))) { (if (symbolp(a) && al_truthy(&(xal_nonzero_lit_p(b, is_fx)))) { xal_vt_mark_nz(vt, a, is_fx) } else { (if (symbolp(b) && al_truthy(&(xal_nonzero_lit_p(a, is_fx)))) { xal_vt_mark_nz(vt, b, is_fx) } else { vt }) }) } else { (if (al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) { xal_t12_vt_narrow_sym_eq(a, b, true, vt) } else { vt }) }) }) }) }) });
             xal_vt_add_cmp_bounds(hd, a, b, is_fx, vt1)
         } else {
             vt
@@ -2839,15 +2841,61 @@ pub fn xal_typed_match(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val,
     }
 }
 
-/// Identifies typed packed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
+/// Identifies typed packed-vector and length-indexed boxed-vector kinds whose `(len v)` lowers to `Int.ofNat v.length`.
 pub fn xal_typed_vec_len_kind_p(k: Val) -> Val {
     (
         al_eq(k, sym("i64vec")) ||
         (
             al_eq(k, sym("f64vec")) ||
-            (al_eq(k, sym("f32vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
+            (
+                al_eq(k, sym("f32vec")) ||
+                (al_eq(k, sym("i32vec")) || (al_eq(k, sym("u8vec")) || al_eq(k, sym("bvec"))))
+            )
         )
     )
+}
+
+/// Wraps a translated non-optional value of kind `ik` into `(some ...)` when expected kind is `(opt ik)`.
+pub fn xal_opt_coerce_res(r: Val, exp_k: Val) -> Val {
+    if r.is_none() {
+        None
+    } else if (al_truthy(&(xal_opt_kind_p(exp_k))) &&
+        (!al_truthy(&(xal_opt_kind_p(xal_strip_utd(head(r)))))) &&
+        al_truthy(&(xal_kind_boundary_ok_p(head(r), head(tail(exp_k)), None)))) {
+        cons(exp_k, concat("(some ", tail(r), ")"))
+    } else {
+        r
+    }
+}
+
+/// Recognizes an `if` condition testing nullness of an `(opt ik)` variable in `vt`, returning `(vec var ik null-is-then)` or nil.
+pub fn xal_opt_if_var(cond_e: Val, vt: Val) -> Val {
+    if (symbolp(cond_e) &&
+        (!cond_e.is_none()) &&
+        vt.contains_key(cond_e) &&
+        al_truthy(&(xal_opt_kind_p(vt.get(cond_e))))) {
+        vec![cond_e, head(tail(vt.get(cond_e))), None]
+    } else if (pairp(cond_e) &&
+        al_truthy(&(xal_proper_list_p(cond_e))) &&
+        (xal_proper_list_len(cond_e) == 2) &&
+        al_eq(head(cond_e), sym("null")) &&
+        symbolp(head(tail(cond_e))) &&
+        vt.contains_key(head(tail(cond_e))) &&
+        al_truthy(&(xal_opt_kind_p(vt.get(head(tail(cond_e))))))) {
+        vec![head(tail(cond_e)), head(tail(vt.get(head(tail(cond_e))))), true]
+    } else if (pairp(cond_e) &&
+        al_truthy(&(xal_proper_list_p(cond_e))) &&
+        (xal_proper_list_len(cond_e) == 2) &&
+        al_eq(head(cond_e), sym("not"))) {
+        let in_ = xal_opt_if_var(head(tail(cond_e)), vt);
+        if in_.is_none() {
+            None
+        } else {
+            vec![al_at(in_, 0), al_at(in_, 1), (!(al_truthy(&(al_at(in_, 2)))))]
+        }
+    } else {
+        None
+    }
 }
 
 /// Translates an f32 operation's input, rounding integers to f32 before widening for the typed model.
@@ -2995,7 +3043,8 @@ pub fn xal_emit_par_let_temps(pnames: Val, vstrs: Val, bstr: Val, idx: Val, tnam
 
 /// Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
 pub fn xal_typed_expr(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: Val, expected_k: Val) -> Val {
-    xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, xal_strip_utd(expected_k)))
+    let ek = xal_strip_utd(expected_k);
+    xal_opt_coerce_res(xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek)), ek)
 }
 
 /// Verify argument kinds and emit the selected ADT constructor.
@@ -3563,13 +3612,21 @@ fn xal_typed_expr_u8_vectors(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val
 fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: Val, expected_k: Val, vmap: Val, sop: Val, smap: Val, dmap: Val) -> Val {
     if (al_eq(hd, sym("null")) && (len_2 == 1)) {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
-        if ((!r.is_none()) && al_truthy(&(xal_list_kind_p(head(r))))) {
+        if r.is_none() {
+            None
+        } else if al_truthy(&(xal_list_kind_p(head(r)))) {
             let em = concat("(", tail(r), ").isEmpty");
+            cons(sym("bool"), (if al_truthy(&(prop_ctx)) { concat(em, " = true") } else { em }))
+        } else if al_truthy(&(xal_opt_kind_p(head(r)))) {
+            let em = concat("(", tail(r), ").isNone");
             cons(sym("bool"), (if al_truthy(&(prop_ctx)) { concat(em, " = true") } else { em }))
         } else {
             None
         }
-    } else if ((al_eq(hd, sym("length")) || al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))) &&
+    } else if ((al_eq(hd, sym("length")) ||
+            al_eq(hd, sym("len")) ||
+            al_eq(hd, sym("string-length")) ||
+            al_eq(hd, sym("vec-len"))) &&
         (len_2 == 1)) {
         let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
         if r.is_none() {
@@ -3577,6 +3634,8 @@ fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
         } else if (al_truthy(&(xaln_tag_p(r, sym("str")))) &&
             (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length")))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").utf8ByteSize)"))
+        } else if (al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec"))) {
+            cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
         } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
             (al_eq(hd, sym("len")) && al_truthy(&(xal_typed_vec_len_kind_p(head(r)))))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
@@ -3631,28 +3690,55 @@ fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
         }
     } else if (al_eq(hd, sym("if")) && (len_2 == 3)) {
         let cond_e = nth(0, args);
-        let rc = xal_typed_expr(cond_e, vt, tsigs, tenv, true, sym("bool"));
-        let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
-        let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
-        let rt0 = xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, expected_k);
-        let exp_b = (if (!expected_k.is_none()) { expected_k } else { (if rt0.is_none() { None } else { head(rt0) }) });
-        let rf = xal_typed_expr(nth(2, args), vt_f, tsigs, tenv, None, exp_b);
-        let rt = if (rt0.is_none() && (!rf.is_none()) && expected_k.is_none()) {
-            xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, head(rf))
+        let ov = xal_opt_if_var(cond_e, vt);
+        if (!ov.is_none()) {
+            let v = al_at(ov, 0);
+            let ik = al_at(ov, 1);
+            let null_then = al_at(ov, 2);
+            let lv = xal_lean_var(v);
+            let e_none = (if al_truthy(&(null_then)) { nth(1, args) } else { nth(2, args) });
+            let e_some = (if al_truthy(&(null_then)) { nth(2, args) } else { nth(1, args) });
+            let vt_some = map_put(vt, v, ik);
+            let rn0 = xal_typed_expr(e_none, vt, tsigs, tenv, None, expected_k);
+            let exp_s = (if (!expected_k.is_none()) { expected_k } else { (if rn0.is_none() { None } else { head(rn0) }) });
+            let rs = xal_typed_expr(e_some, vt_some, tsigs, tenv, None, exp_s);
+            let rn = if (rn0.is_none() && (!rs.is_none()) && expected_k.is_none()) {
+                xal_typed_expr(e_none, vt, tsigs, tenv, None, head(rs))
+            } else {
+                rn0
+            };
+            if ((!rn.is_none()) && (!rs.is_none()) && (!(xal_kind_join(head(rn), head(rs))).is_none())) {
+                cons(
+                    xal_kind_join(head(rn), head(rs)),
+                    concat("(match ", lv, " with | none => ", tail(rn), " | some ", lv, " => ", tail(rs), ")")
+                )
+            } else {
+                None
+            }
         } else {
-            rt0
-        };
-        if ((!rc.is_none()) &&
-            (!rt.is_none()) &&
-            (!rf.is_none()) &&
-            al_truthy(&(xal_boolish_p(rc))) &&
-            (!(xal_kind_join(head(rt), head(rf))).is_none())) {
-            cons(
-                xal_kind_join(head(rt), head(rf)),
-                concat("(if _h : ", tail(rc), " then ", tail(rt), " else ", tail(rf), ")")
-            )
-        } else {
-            None
+            let rc = xal_typed_expr(cond_e, vt, tsigs, tenv, true, sym("bool"));
+            let vt_t = xal_vt_add_nz_from_pred(cond_e, vt);
+            let vt_f = xal_vt_add_nz_from_pred(vec![sym("not"), cond_e], vt);
+            let rt0 = xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, expected_k);
+            let exp_b = (if (!expected_k.is_none()) { expected_k } else { (if rt0.is_none() { None } else { head(rt0) }) });
+            let rf = xal_typed_expr(nth(2, args), vt_f, tsigs, tenv, None, exp_b);
+            let rt = if (rt0.is_none() && (!rf.is_none()) && expected_k.is_none()) {
+                xal_typed_expr(nth(1, args), vt_t, tsigs, tenv, None, head(rf))
+            } else {
+                rt0
+            };
+            if ((!rc.is_none()) &&
+                (!rt.is_none()) &&
+                (!rf.is_none()) &&
+                al_truthy(&(xal_boolish_p(rc))) &&
+                (!(xal_kind_join(head(rt), head(rf))).is_none())) {
+                cons(
+                    xal_kind_join(head(rt), head(rf)),
+                    concat("(if _h : ", tail(rc), " then ", tail(rt), " else ", tail(rf), ")")
+                )
+            } else {
+                None
+            }
         }
     } else if (al_eq(hd, sym("progn")) || al_eq(hd, sym("with-arena"))) {
         xal_typed_progn(args, vt, tsigs, tenv, expected_k)
@@ -3723,7 +3809,11 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
     } else if al_eq(expr, true) {
         cons(sym("bool"), "true")
     } else if expr.is_none() {
-        cons(sym("bool"), "false")
+        if al_truthy(&(xal_opt_kind_p(expected_k))) {
+            cons(expected_k, concat("(none : ", xal_kind_lean_type(expected_k), ")"))
+        } else {
+            cons(sym("bool"), "false")
+        }
     } else if stringp(expr) {
         cons(sym("str"), xal_lean_str(expr))
     } else if (!xal_t12_symlit_name(expr).is_none()) {
@@ -3874,8 +3964,8 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
                 };
                 if ((!r0.is_none()) &&
                     (!r1.is_none()) &&
-                    (head(r0) == head(r1)) &&
-                    al_truthy(&(xal_comparison_kind_p(hd, head(r0), tenv)))) {
+                    (al_truthy(&(xal_t12_sym_cmp_ok_p(head(r0), head(r1)))) ||
+                        ((head(r0) == head(r1)) && al_truthy(&(xal_comparison_kind_p(hd, head(r0), tenv)))))) {
                     let cmp = concat(tail(r0), " = ", tail(r1));
                     cons(sym("bool"), (if al_truthy(&(prop_ctx)) { cmp } else { concat("(decide (", cmp, "))") }))
                 } else {
