@@ -998,6 +998,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'fsqrt-d' -> xa_be_a64_dproc2_word(509722624, A1, A2, 0);
         'fmadd-d' -> xa_be_a64_dproc3_word(524288000, A1, A2, A3, A4);
         'fcmp-d' -> xa_be_a64_dproc2_word(509616128, 0, A1, A2);
+        'fcsel-d' -> xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, A1, A2, A3) bor al_wrap((xa_be_a64_cc_code(A4) bsl 12))));
         'fmov-dd' -> xa_be_a64_dproc2_word(509624320, A1, A2, 0);
         'fmov-dx' -> xa_be_a64_dproc2_word(2657550336, A1, A2, 0);
         'fmov-xd' -> xa_be_a64_dproc2_word(2657484800, A1, A2, 0);

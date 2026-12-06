@@ -226,7 +226,7 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "f64"
     } else if (rtn == "rt_b_f64_vec_make") {
         "f64-vec"
-    } else if (rtn == "rt_b_vec_make") {
+    } else if ((rtn == "rt_b_vec_make") || (rtn == "rt_b_list_to_vec")) {
         "vec"
     } else if al_truthy(&(xa_str_in(
         rtn,
@@ -342,6 +342,7 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
             rtn,
             "rt_b_bytes_ascii_upcase",
             "rt_b_bytes_ascii_downcase",
+            "rt_b_list_to_vec",
             "rt_w1d_strbuf_writable",
             "rt_w1d_vec_writable",
             "rt_w1d_in_nursery",
