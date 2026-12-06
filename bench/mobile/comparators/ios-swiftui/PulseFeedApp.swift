@@ -1,86 +1,92 @@
-// bench/mobile/comparators/ios-swiftui/PulseFeedApp.swift
-//
-// Standalone SwiftUI `pulse_feed` comparator for the docs/EXP-MOBILE.md §9
-// matched device benchmark (iPhone 120 Hz). Semantically identical to the
-// matched Alien/C11/C++/ObjC/Java/Go/RN implementations: 10,000 virtualized
-// rows inside a LazyVStack, header + filter Toggle + search TextField, and
-// row 0 bumping a Likes counter on tap.
-//
-// This file is a source-only scaffold. It is NOT compiled or linked by the
-// Linux prototype benchmark runner; see bench_build.sh for the macOS/Xcode
-// build + run path that produces real on-device cold / incremental / edit-
-// to-first-frame numbers.
-
+// Match examples/mobile/pulse_feed.aln: 10,000 lazy 40 pt rows, no controls.
+import Combine
 import SwiftUI
+import UIKit
 
-struct PulseFeedState {
-    var bumped: Int64 = 0
-    var filterOn: Bool = true
-    var query: String = ""
-}
-
-struct PulseRow: View {
-    let idx: Int
-    let bumped: Int64
-
-    var body: some View {
-        HStack {
-            if idx == 0 {
-                Text("Likes: \(bumped)").font(.system(size: 14, weight: .semibold))
-            } else {
-                Text("Pulse \(idx)").font(.system(size: 14))
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 40)
+private struct FeedOffset: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        value = nextValue() ?? value
     }
 }
 
-struct PulseFeedView: View {
-    @State private var state = PulseFeedState()
-    #if BENCH_SCROLL
-    @State private var frames: Int = 0
-    #endif
+@MainActor
+private final class ScrollProbe: ObservableObject {
+    var offset: CGFloat?
+
+    private var hasKeyWindow: Bool {
+        UIApplication.shared.connectedScenes.contains {
+            guard let scene = $0 as? UIWindowScene else { return false }
+            return scene.activationState == .foregroundActive && scene.windows.contains {
+                $0.isKeyWindow && !$0.isHidden && !$0.bounds.isEmpty
+            }
+        }
+    }
+
+    private func waitForPosition(_ expected: CGFloat) async -> Bool {
+        for _ in 0..<100 {
+            if Task.isCancelled { return false }
+            if hasKeyWindow, let y = offset, abs(y - expected) < 1 { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return false
+    }
+
+    func run(_ proxy: ScrollViewProxy) async {
+        guard await waitForPosition(0) else { return }
+        var accepted = 0
+        for row in [80, 160, 40, 0] {
+            proxy.scrollTo(row, anchor: .top)
+            guard await waitForPosition(CGFloat(row) * 40) else { return }
+            accepted += 1
+        }
+        // The runner reads this atomic report from this launch's data container.
+        // This is a geometry/readiness check, not a SwiftUI frame-time sample.
+        let report = "{\"first_window_ready\":true,\"accepted_scroll_turns\":\(accepted)}\n"
+        let path = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Documents/sim-smoke.json")
+        do {
+            try Data(report.utf8).write(to: path, options: .atomic)
+        } catch {
+            NSLog("SwiftUI smoke report: %@", error.localizedDescription)
+        }
+    }
+}
+
+@MainActor
+private struct PulseFeedView: View {
+    private let smoke = ProcessInfo.processInfo.arguments.contains("--sim-smoke")
+    @StateObject private var probe = ScrollProbe()
+    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 14
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text("Pulse Feed (\(state.bumped) likes)")
-                .font(.headline)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-
-            Toggle("Filter", isOn: $state.filterOn)
-                .padding(.horizontal, 12)
-
-            TextField("Search", text: $state.query)
-                .textFieldStyle(.roundedBorder)
-                .padding(.horizontal, 12)
-
+        ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(0..<10_000, id: \.self) { idx in
-                        PulseRow(idx: idx, bumped: state.bumped)
-                            .onTapGesture {
-                                if idx == 0 { state.bumped += 1 }
-                            }
+                        Text("Pulse \(idx)").font(.system(size: labelSize))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 40)
+                    }
+                }
+                .background {
+                    if smoke {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: FeedOffset.self,
+                                value: -geometry.frame(in: .named("feed-viewport")).minY)
+                        }
                     }
                 }
             }
+            .coordinateSpace(name: "feed-viewport")
+            .onPreferenceChange(FeedOffset.self) { y in
+                Task { @MainActor in probe.offset = y }
+            }
+            .task {
+                if smoke { await probe.run(proxy) }
+            }
         }
-        #if BENCH_SCROLL
-        .onAppear { runBenchHarness() }
-        #endif
     }
-
-    #if BENCH_SCROLL
-    // --bench-scroll harness: scroll 500 frames at 60 fps and report p50/p95.
-    private func runBenchHarness() {
-        // Hook into CADisplayLink in the real build; here we just stub the
-        // cadence so the scaffold compiles without a UIKit dependency in the
-        // design-time preview path.
-    }
-    #endif
 }
 
 @main
