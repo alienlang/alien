@@ -2154,48 +2154,51 @@ export function xaO2F64abiGprBiP(hn: unknown, args: unknown, argc: unknown, kenv
     );
   } else if (al_equal(argc, 2n)) {
     return al_or(
-      xaStrIn(
-        hn,
-        "fx+",
-        "fx-",
-        "fx*",
-        "fx/",
-        "fxmod",
-        "fxand",
-        "fxor",
-        "fxxor",
-        "fxshl",
-        "fxshr",
-        "fx<",
-        "fx>",
-        "fx<=",
-        "fx>=",
-        "fx=",
-        "eq",
-        "u8-vec-ref",
-        "i32-vec-ref",
-        "char-code-at",
-        "byte"
-      ),
+      xaWordPure2P(hn),
       () => al_or(
-        (
-          al_equal(hn, "vec-ref")
-            ? (() => {
-              const at = xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn);
-              return xaO2F64abiNonrawVecP(at, stypes, hasraw);
-            })()
-            : null
+        xaStrIn(
+          hn,
+          "fx+",
+          "fx-",
+          "fx*",
+          "fx/",
+          "fxmod",
+          "fxand",
+          "fxor",
+          "fxxor",
+          "fxshl",
+          "fxshr",
+          "fx<",
+          "fx>",
+          "fx<=",
+          "fx>=",
+          "fx=",
+          "eq",
+          "u8-vec-ref",
+          "i32-vec-ref",
+          "char-code-at",
+          "byte"
         ),
-        () => (
-          al_equal(hn, "at")
-            ? (() => {
-              const at = xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn);
-              return al_or(
-                xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
-                () => xaO2F64abiNonrawVecP(at, stypes, hasraw)
-              );
-            })()
-            : null
+        () => al_or(
+          (
+            al_equal(hn, "vec-ref")
+              ? (() => {
+                const at = xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn);
+                return xaO2F64abiNonrawVecP(at, stypes, hasraw);
+              })()
+              : null
+          ),
+          () => (
+            al_equal(hn, "at")
+              ? (() => {
+                const at = xaO2F64abiExprTyp(head(args), tenv, ftypes, stypes, funs, fn);
+                return al_or(
+                  xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair"),
+                  () => xaO2F64abiNonrawVecP(at, stypes, hasraw)
+                );
+              })()
+              : null
+          )
         )
       )
     );

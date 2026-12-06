@@ -3648,8 +3648,8 @@ function xaBeA64ParFusedChunkLoop(hfuncs, dataKinds, funs, topFn, prof, svM, fnL
         : al_or(
           xaAirRtJitFnNameP(xaAirFnName(afn4)),
           () => al_or(
-            xaAirRtAnyJitRefP(fnRefs),
-            () => ((!(al_eq(nbAcc, bcloAcc))) ? xaAirRtAnyJitRefP(nbAcc) : null)
+            xaAirM4bAnyFullRuntimeRefP(fnRefs),
+            () => ((!(al_eq(nbAcc, bcloAcc))) ? xaAirM4bAnyFullRuntimeRefP(nbAcc) : null)
           )
         )
     );
@@ -3717,7 +3717,7 @@ function xaBeA64ParFusedChunk(task) {
     const b2 = (al_truthy(jit0) ? b1 : xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, head(b1), tail(b1)));
     const b3 = (al_truthy(jit0) ? b2 : xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, head(b2), tail(b2)));
     const bcloRefs = (al_truthy(jit0) ? null : reverse(tail(b3)));
-    const usesJitP = (al_truthy(jit0) ? jit0 : xaAirRtAnyJitRefP(bcloRefs));
+    const usesJitP = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bcloRefs));
     const uRefs = (al_truthy(usesJitP) ? null : rtRefs);
     return xaAirOk([chunk, mf, uRefs, bcloRefs, usesJitP]);
   }

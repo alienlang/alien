@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -260,8 +260,8 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 						}
 					}(),
 				)
-			case "rt_w1d_in_nursery":
-				return xaireReqArity(1, "rt_w1d_in_nursery", vals, alValues(true, []any{xaireMkI64(0)}))
+			case "rt_w1d_in_nursery", "rt_w1d_strbuf_writable":
+				return xaireReqArity(1, rname, vals, alValues(true, []any{xaireMkI64(0)}))
 			case "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div":
 				return xaireReqArity(
 					2,
@@ -1280,6 +1280,13 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 			}
 		} else if (stringp(dv) && alEqual(mty, "i64") && (off >= 14) && ((off - 14) < alLen(dv))) {
 			return true, xaireMkI64(xaireStrWord(dv, (off - 14), 0, 1, 0))
+		} else if (stringp(dv) && (alEqual(mty, "i16") || alEqual(mty, "i32") || alEqual(mty, "i64"))) {
+			word := xaireHostStrLoad(dv, (off + 2), xaireTypeBytes(mty), 0, 0)
+			if (word == nil) {
+				return nil, nil
+			} else {
+				return true, xaireMkIntTyped(word, mty)
+			}
 		} else if (mapp(dv) && (off == 3)) {
 			return true, xaireMkI64(xaireMapCount(dv))
 		} else if (mapp(dv) && (off == 11)) {
@@ -1320,7 +1327,42 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 	}
 }
 
-// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14).
+// Byte at object offset `o` of a host string's heap image (header word, length word, payload, NUL terminator), or nil
+// outside the object.
+// local
+func xaireHostStrByte(s string, o int64) any {
+	n := alLen(s)
+	if ((o < 0) || (o > (16 + n))) {
+		return nil
+	} else if (o < 8) {
+		return alMod(alDiv(((((n + 24) - alMod((n + 24), 8)) * 256) + 16), xairePow2((8 * o))), 256)
+	} else if (o < 16) {
+		return alMod(alDiv(n, xairePow2((8 * (o - 8)))), 256)
+	} else if (o < (16 + n)) {
+		return alAt(s, (o - 16))
+	} else {
+		return 0
+	}
+}
+
+// Little-endian `w`-byte word at object offset `o` of a host string's heap image (the unaligned word loads read the
+// length word and payload), or nil when any byte lies outside the object.
+// local
+func xaireHostStrLoad(s string, o int64, w int64, k int64, acc any) any {
+	if (k >= w) {
+		return acc
+	} else {
+		b := xaireHostStrByte(s, (o + k))
+		if (b == nil) {
+			return nil
+		} else {
+			return xaireHostStrLoad(s, o, w, (k + 1), (acc + (b * xairePow2((8 * k)))))
+		}
+	}
+}
+
+// Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
+// words anywhere in the string object).
 func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dgen XaaeGenSet) any {
 	okd, dv := xaireDeref(base, dgen)
 	if (okd == nil) {
@@ -1353,6 +1395,13 @@ func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dge
 		(idx >= 0) &&
 		(idx <= alLen(dv))) {
 		return alValues(true, xaireMkIntTyped(func() any { if (idx < alLen(dv)) { return alAt(dv, idx) }; return 0 }(), "i8"))
+	} else if (stringp(dv) && (alEqual(mty, "i16") || alEqual(mty, "i32") || alEqual(mty, "i64"))) {
+		word := xaireHostStrLoad(dv, ((idx * scale) + (disp + 2)), xaireTypeBytes(mty), 0, 0)
+		if (word == nil) {
+			return alValues(alSym("err"), []any{alSym("trap"), "bounds", alCat("l.loadx ", alStr(mty), " outside the string object")})
+		} else {
+			return alValues(true, xaireMkIntTyped(word, mty))
+		}
 	} else {
 		return alValues(nil, nil)
 	}

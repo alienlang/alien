@@ -605,7 +605,7 @@ def xa_gtyp_or_filter_may(bn, ms, acc):
         return reverse(acc)
     else:
         return xa_gtyp_or_filter_may(bn, tail(ms), (
-            cons(head(ms), acc)
+            cons(xa_gtyp_or_refine_mem(bn, head(ms)), acc)
             if al_truthy(xa_gtyp_pred_kind_may_p(bn, xa_gtyp_member_kind(head(ms))))
             else acc
         ))
@@ -804,7 +804,6 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth):
                 (al_equal(bn, "f64p") and al_equal(inner, "f64")) or
                 (al_equal(bn, "numberp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
                 (al_equal(bn, "integerp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
-                (al_equal(bn, "fixnump") and al_equal(inner, "i64")) or
                 (al_equal(bn, "symbolp") and al_equal(inner, "sym")) or
                 (al_equal(bn, "slicep") and al_equal(inner, "slice")) or
                 (al_equal(bn, "strbufp") and al_equal(inner, "strbuf")) or

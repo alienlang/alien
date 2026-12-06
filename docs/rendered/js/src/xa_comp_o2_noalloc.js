@@ -146,30 +146,33 @@ function xaO2NoallocBuiltin2P(hn, args, hasraw) {
   if (al_equal(hn, "vec-ref")) {
     return al_equal(nth(1n, args), 0n);
   } else {
-    return xaStrIn(
-      hn,
-      "eq",
-      "fx+",
-      "fx-",
-      "fx*",
-      "fx/",
-      "fxmod",
-      "fx<",
-      "fx>",
-      "fx<=",
-      "fx>=",
-      "fx=",
-      "fxand",
-      "fxor",
-      "fxxor",
-      "fxshl",
-      "fxshr",
-      "char-code-at",
-      "byte",
-      "bytes-skip-ws",
-      "bytes-scan-atom",
-      "i32-vec-ref",
-      "u8-vec-ref"
+    return al_or(
+      xaWordPure2P(hn),
+      () => xaStrIn(
+        hn,
+        "eq",
+        "fx+",
+        "fx-",
+        "fx*",
+        "fx/",
+        "fxmod",
+        "fx<",
+        "fx>",
+        "fx<=",
+        "fx>=",
+        "fx=",
+        "fxand",
+        "fxor",
+        "fxxor",
+        "fxshl",
+        "fxshr",
+        "char-code-at",
+        "byte",
+        "bytes-skip-ws",
+        "bytes-scan-atom",
+        "i32-vec-ref",
+        "u8-vec-ref"
+      )
     );
   }
 }

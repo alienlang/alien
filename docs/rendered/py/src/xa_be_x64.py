@@ -376,6 +376,8 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
         return None
     elif al_equal(rt_name, "rt_w1d_in_nursery"):
         return True
+    elif al_truthy(xa_word_rt_nogc_p(rt_name)):
+        return True
     elif (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95)):
         __xar_case_k = al_at(rt_name, 5)
         if al_equal(__xar_case_k, 98):
@@ -3258,24 +3260,16 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
             if al_truthy(rt_call_p)
             else None
         )
-        call_p = (
-            None
-            if al_truthy(in_nurs_p)
-            else (
+        call_p = (None if al_truthy(in_nurs_p) else ((
+            al_equal(opstr, "call") or
+            (
+                al_equal(opstr, "call.u") or
                 (
-                    al_equal(opstr, "call") or
-                    (
-                        al_equal(opstr, "call.u") or
-                        (
-                            al_equal(opstr, "call.clo") or
-                            (al_equal(opstr, "call.rt") or (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")))
-                        )
-                    )
+                    al_equal(opstr, "call.clo") or
+                    (al_equal(opstr, "call.rt") or (al_equal(opstr, "call.ext") or al_equal(opstr, "call.ext.raw")))
                 )
-                if al_num_eq(c0, 99)
-                else al_equal(opstr, "h.mv.call")
             )
-        )
+        ) if al_num_eq(c0, 99) else al_equal(opstr, "h.mv.call")))
         clo_call_p = (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call"))
         rt_gc_p = (True if (rt_callee is None) else al_bool((not al_truthy(xa_be_x64_rt_nogc_p(rt_callee)))))
         nogc_call_p = (

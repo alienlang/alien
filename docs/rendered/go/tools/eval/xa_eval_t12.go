@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -644,22 +645,26 @@ func xaeT12RejectQuotedKey(k any) any {
 }
 
 // Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
-// duplicates, whether they repeat across arms or inside one arm's key list.
-func xaeT12ChkCaseKeys(keys any, mems any, seen any) any {
+// duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+// singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+// and repeated keys.
+func xaeT12ChkCaseKeys(keys any, mems any, seen any, open any) any {
 	if (!pairp(keys)) {
 		return true
 	} else {
 		k := alHead(keys)
 		if alTruthy(xaeT12QuoteTypeP(k)) {
 			return xaeT12RejectQuotedKey(k)
+		} else if (alTruthy(open) && (!(symbolp(k) && (!(k == nil))))) {
+			return xaeT12ChkCaseKeys(alTail(keys), mems, seen, open)
 		} else if (!(symbolp(k) && (!(k == nil)))) {
 			return xaeRaise(alCat("Type error: unreachable case arm key ", xaeFormatSexp(k), ": not a member of ", xaeT12MemsName(mems, "")))
-		} else if (!(alTruthy(xaeT12MemP(stringDowncase(alStr(k)), mems)))) {
-			return xaeRaise(alCat("Type error: unreachable case arm key '", stringDowncase(alStr(k)), ": not a member of ", xaeT12MemsName(mems, "")))
 		} else if alHas(seen, stringDowncase(alStr(k))) {
 			return xaeRaise(alCat("Type error: duplicate case arm key '", stringDowncase(alStr(k))))
+		} else if ((!alTruthy(open)) && (!(alTruthy(xaeT12MemP(stringDowncase(alStr(k)), mems))))) {
+			return xaeRaise(alCat("Type error: unreachable case arm key '", stringDowncase(alStr(k)), ": not a member of ", xaeT12MemsName(mems, "")))
 		} else {
-			return xaeT12ChkCaseKeys(alTail(keys), mems, alPut(seen, stringDowncase(alStr(k)), true))
+			return xaeT12ChkCaseKeys(alTail(keys), mems, alPut(seen, stringDowncase(alStr(k)), true), open)
 		}
 	}
 }
@@ -674,10 +679,16 @@ func xaeT12KeyNames(keys any, acc any) any {
 }
 
 // Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-// absorbs the remaining members.
+// absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+// (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
 func xaeT12ChkCaseArms(mems any, cls any) any {
 	keys, dflt := xaeT12CaseKeys(cls, nil, nil)
-	xaeT12ChkCaseKeys(keys, mems, map[any]any{})
+	xaeT12ChkCaseKeys(
+		keys,
+		mems,
+		map[any]any{},
+		alAnd(dflt, func() any { return (!pairp(alTail(mems))) }),
+	)
 	if alTruthy(dflt) {
 		return true
 	} else {

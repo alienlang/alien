@@ -634,7 +634,7 @@ xa_acr_compile_user_forms(Forms, O2P, PreemptP) ->
                         true -> URefs1;
                         false -> xa_append_fast(AsmRefs, URefs1)
                     end,
-                    S2 = xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, nil, BcloRefs1, nil, nil),
+                    S2 = xa_air_m4b_stage2_rt_from_refs(URefs, Cmod0b, nil, BcloRefs1, nil, nil, nil),
                     Cmod0d = al_nth(0, S2),
                     Sst2 = al_nth(1, S2),
                     BcloRefs = al_nth(2, S2),
@@ -1040,14 +1040,17 @@ xa_acr_lib_stop_routines() ->
                             ['<', i, n],
                             [
                                 'let*',
-                                [
-                                    [ep, i64, ['+', tab, [shl, i, 4]]],
-                                    [tc, i64, [load, i64, ['i64->ptr', ep], 8]],
-                                    [etc, i64, [load, i64, ['i64->ptr', ['+', tc, 124104]], 0]]
-                                ],
+                                [[ep, i64, ['+', tab, [shl, i, 4]]], [tc, i64, [load, i64, ['i64->ptr', ep], 8]]],
                                 ['call-ext-raw-void', "pthread_join", 0, [load, i64, ['i64->ptr', ep], 0], 0],
-                                ['call-void', "rt_lib_tc_free", tc],
-                                ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
+                                [
+                                    'let',
+                                    [[etc, i64, [load, i64, ['i64->ptr', ['+', tc, 124104]], 0]]],
+                                    ['call-void', "rt_acr_lib_drain_cap_list", [load, i64, ['i64->ptr', ['+', tc, 127520]], 0]],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127520]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 127520]], 8, 0],
+                                    ['call-void', "rt_lib_tc_free", tc],
+                                    ['if', ['!=', etc, 0], ['call-void', "rt_pal_munmap_raw", etc, 131072]]
+                                ]
                             ],
                             ['set!', i, ['+', i, 1]]
                         ],
@@ -1111,6 +1114,7 @@ xa_acr_lib_free_routines() ->
                     [nsh, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0]],
                     [fst, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0]],
                     [tbl, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]],
+                    [rbufs, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0]],
                     [i, i64, 0]
                 ],
                 [
@@ -1127,6 +1131,7 @@ xa_acr_lib_free_routines() ->
                     ['call-void', "rt_pal_munmap_raw", shs, ['and', ['+', [shl, nsh, 7], 4095], -4096]]
                 ],
                 ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
+                ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 12451840]],
                 [
                     'if',
                     ['!=', tbl, 0],
@@ -1151,6 +1156,7 @@ xa_acr_lib_free_routines() ->
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_ctrl_inited"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_dio_inited"]], 0, 0],
@@ -1175,6 +1181,29 @@ xa_acr_lib_free_routines() ->
                     ['<', i, n],
                     ['store-rel', i64, ['i64->ptr', ['+', addr, [shl, i, 3]]], 0, 0],
                     ['set!', i, ['+', i, 1]]
+                ],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_lib_drain_cap_list",
+            [[hd, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[pgz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]]],
+                [
+                    while,
+                    ['!=', hd, 0],
+                    [
+                        'let',
+                        [[nx, i64, [load, i64, ['i64->ptr', hd], 0]]],
+                        ['call-void', "rt_pal_munmap_raw", hd, pgz],
+                        ['set!', hd, nx]
+                    ]
                 ],
                 [ret]
             ]
@@ -1261,10 +1290,16 @@ xa_acr_lib_free_routines() ->
                     ]
                 ],
                 [
+                    'call-void',
+                    "rt_acr_lib_drain_cap_list",
+                    [load, i64, ['i64->ptr', ['sym-addr', "acr_cap_free"]], 0]
+                ],
+                [
                     'let',
                     [[tab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]]],
                     ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
                 ],
+                ['call-void', "rt_acr_msg_pool_drain"],
                 [tailcall, "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -1311,8 +1346,12 @@ xa_acr_lib_gate_routines() ->
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_attached"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_ptr"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cblk_end"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_msg_cap"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_sleepers"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_nappers"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_idle_spinner"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_free"]], 0, 0],
+            ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_cnt"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_inited"]], 0, 0],
             [ret]
@@ -1533,6 +1572,7 @@ xa_acr_lib_expected_sigs() ->
         ["rt_acr_lib_free_shards", ["i64", "i64"], nil],
         ["rt_acr_lib_free_reactor", nil, nil],
         ["rt_acr_lib_zero_words", ["i64", "i64"], nil],
+        ["rt_acr_lib_drain_cap_list", ["i64"], nil],
         ["rt_acr_lib_free_sched", nil, nil],
         ["rt_acr_lib_reset_sched", nil, nil],
         ["rt_acr_lib_precheck", nil, ["i64"]],

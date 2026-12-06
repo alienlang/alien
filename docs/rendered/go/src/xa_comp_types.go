@@ -1780,7 +1780,12 @@ func xaStrbufUpdateP(hn any, argc any) any {
 		alAnd(
 			alEqual(argc, 2),
 			func() any {
-				return xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
+				return alOr(
+					xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
+					func() any {
+						return xaWordPushP(hn)
+					},
+				)
 			},
 		),
 		func() any {
@@ -1820,6 +1825,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 						"fxxor",
 						"fxshl",
 						"fxshr",
+						"fxmulhi",
 					)))) {
 				return 1
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "f64sqrt", "f64->int", "f64->str"))) ||
@@ -1899,7 +1905,11 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				} else if (alEqual(idx, 1) && alTruthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
 					return "str"
 				} else {
-					return 1
+					if alTruthy(xaWordPushP(hn)) {
+						return "int"
+					} else {
+						return 1
+					}
 				}
 			} else if ((alEqual(argc, 4) && alEqual(hn, "bytes-find-byte-in")) ||
 				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {

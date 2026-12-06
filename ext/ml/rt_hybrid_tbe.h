@@ -31,6 +31,7 @@ typedef struct {
     void *ptr;
     size_t bytes;
     bool file;
+    int fd;
     dev_t dev;
     ino_t ino;
 } HtMap;
@@ -141,11 +142,31 @@ static bool ht_open_map(HtMap *m, const char *path, size_t bytes, bool ro, HtErr
     }
     void *p = mmap(NULL, bytes, ro ? PROT_READ : PROT_READ | PROT_WRITE,
                    file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS, fd, 0);
-    if (fd >= 0) close(fd);
-    if (p == MAP_FAILED) return ht_fail(e, "ERR_IO", "cannot map hybrid backing");
+    if (p == MAP_FAILED) {
+        if (file) close(fd);
+        return ht_fail(e, "ERR_IO", "cannot map hybrid backing");
+    }
     if (file) (void)madvise(p, bytes, MADV_RANDOM);
-    *m = (HtMap){p, bytes, file, sb.st_dev, sb.st_ino};
+    *m = (HtMap){p, bytes, file, fd, sb.st_dev, sb.st_ino};
     return true;
+}
+
+static void ht_close_map(HtMap *m) {
+    if (m->ptr) (void)munmap(m->ptr, m->bytes);
+    if (m->file) close(m->fd);
+}
+
+/* mmap may zero-fill reads or lose writes past EOF within the last page
+ * without raising SIGBUS. Check the original inode, not its current path. */
+static bool ht_map_extent(const HtMap *m, HtError e) {
+    struct stat sb;
+    return !m->file ||
+           (fstat(m->fd, &sb) == 0 && sb.st_size >= 0 && (uint64_t)sb.st_size >= m->bytes) ||
+           ht_fail(e, "ERR_IO", "hybrid backing was shortened or cannot be stat'ed");
+}
+
+static bool ht_backing_extent(const HtTable *t, HtError e) {
+    return ht_map_extent(&t->weights, e) && ht_map_extent(&t->accum, e);
 }
 
 /* Only mmap copies enter the per-thread signal guard. Never expose a mapped
@@ -216,8 +237,8 @@ static void ht_release(RtState *st, HtTable *t) {
             (void)ss->cuMemFreeHost(t->stage);
         }
     } else if (!st->is_cuda) free(t->stage);
-    if (t->weights.ptr) (void)munmap(t->weights.ptr, t->weights.bytes);
-    if (t->accum.ptr) (void)munmap(t->accum.ptr, t->accum.bytes);
+    ht_close_map(&t->weights);
+    ht_close_map(&t->accum);
     free(t->cpu_cache);
     free(t->hash);
     free(t->slots);
@@ -298,13 +319,12 @@ static bool ht_writeback_batch(RtState *st, HtTable *t, uint32_t count, HtError 
 static bool ht_flush_rows(RtState *st, HtTable *t, HtError e) {
     /* Bound flush scratch even for caches larger than the staging limit.
      * Reserve before writing any IDs: growing staging discards its contents. */
-    uint32_t count = 0, chunk = (16u * 1024u * 1024u) / (4 + t->stride);
-    if (st->is_cuda) {
-        uint32_t reserve = 0;
-        for (uint32_t i = 0; i < t->cap && reserve < chunk; ++i) reserve += t->slots[i].dirty;
-        if (!reserve) return true;
-        if (!ht_stage_grow(st, t, (size_t)reserve * (4 + t->stride), e)) return false;
-    }
+    uint32_t count = 0, reserve = 0, chunk = (16u * 1024u * 1024u) / (4 + t->stride);
+    uint32_t target = st->is_cuda ? chunk : 1;
+    for (uint32_t i = 0; i < t->cap && reserve < target; ++i) reserve += t->slots[i].dirty;
+    if (!reserve) return true;
+    if (!ht_backing_extent(t, e) ||
+        (st->is_cuda && !ht_stage_grow(st, t, (size_t)reserve * (4 + t->stride), e))) return false;
     for (uint32_t i = 0; i < t->cap; ++i) {
         if (!t->slots[i].dirty) continue;
         if (!st->is_cuda) {
@@ -317,7 +337,7 @@ static bool ht_flush_rows(RtState *st, HtTable *t, HtError e) {
             count = 0;
         }
     }
-    return ht_writeback_batch(st, t, count, e);
+    return ht_writeback_batch(st, t, count, e) && ht_backing_extent(t, e);
 }
 
 static void ht_mark_clean(HtTable *t, HtRow *s) {
@@ -523,6 +543,7 @@ static uint32_t ht_reserve_victims(HtTable *t, HtBatch *b) {
 
 /* Finish every guarded copy before publishing replacements. */
 static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
+    if (!ht_backing_extent(t, e)) return false;
     uint32_t count = ht_reserve_victims(t, b);
     if (!ht_writeback_batch(st, t, count, e)) return false;
     uint8_t *dst = t->stage;
@@ -540,7 +561,7 @@ static bool ht_gather(RtState *st, HtTable *t, HtBatch *b, HtError e) {
                                              &t->accum, 4, e))) return false;
         dst += 4 + t->stride;
     }
-    return true;
+    return ht_backing_extent(t, e);
 }
 
 /* Each staging record is [slot:u32, weights, padding, accumulator:f32].

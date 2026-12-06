@@ -111,30 +111,33 @@ def xa_o2_noalloc_builtin2_p(hn, args, hasraw):
     if al_equal(hn, "vec-ref"):
         return al_equal(nth(1, args), 0)
     else:
-        return xa_str_in(
-            hn,
-            "eq",
-            "fx+",
-            "fx-",
-            "fx*",
-            "fx/",
-            "fxmod",
-            "fx<",
-            "fx>",
-            "fx<=",
-            "fx>=",
-            "fx=",
-            "fxand",
-            "fxor",
-            "fxxor",
-            "fxshl",
-            "fxshr",
-            "char-code-at",
-            "byte",
-            "bytes-skip-ws",
-            "bytes-scan-atom",
-            "i32-vec-ref",
-            "u8-vec-ref"
+        return al_or(
+            xa_word_pure2_p(hn),
+            lambda: xa_str_in(
+                hn,
+                "eq",
+                "fx+",
+                "fx-",
+                "fx*",
+                "fx/",
+                "fxmod",
+                "fx<",
+                "fx>",
+                "fx<=",
+                "fx>=",
+                "fx=",
+                "fxand",
+                "fxor",
+                "fxxor",
+                "fxshl",
+                "fxshr",
+                "char-code-at",
+                "byte",
+                "bytes-skip-ws",
+                "bytes-scan-atom",
+                "i32-vec-ref",
+                "u8-vec-ref"
+            )
         )
 
 # Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).

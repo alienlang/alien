@@ -293,9 +293,15 @@
                  ("fd_mmap_read_u8" 3) ("fd_mmap_read_i64" 2)
                  ("fd_mmap_read_i64_vec" 3) ("fd_mmap_read_f64_vec" 3)
                  ("uring_probe" 0) ("uring_batch_pwrite_sync" 4)
-                 ("uring_batch_pread_u8" 3))
-               m2)))
-    m3))
+                 ("uring_batch_pread_u8" 3)
+                 ("uring_open" 1) ("uring_close" 1)
+                 ("uring_ring_pwrite_sync" 5) ("uring_ring_pread_u8" 4))
+               m2))
+         (m4 (xa-air-rt-bclo-add-specs
+               '(("bytes_u16_at" 2) ("bytes_u56_at" 2) ("bytes_u16be_at" 2) ("bytes_u32be_at" 2) ("fxmulhi" 2)
+                 ("strbuf_push_u16" 2) ("strbuf_push_u32" 2) ("strbuf_push_u56" 2) ("strbuf_push_u64" 2))
+               m3)))
+    m4))
 
 ;; Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).
 (def xa-air-rt-new-bclo-p (lbl tbl seen)
@@ -805,9 +811,25 @@
         "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
         "rt_alloc_clo"))
 
-;; Select reachable raw routines and, for static x86 ELFs only, their portable data pre-interns (also dropping PAL-only
-;; data on static targets), keeping complete signatures and function label map for lowering and lookup.
-(def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots trim-data index)
+;; A stock static ELF without a JIT host cannot populate the JIT chain. Bind the same ABI names
+;; to the small diagnostic and no-op alternatives without retaining their unreachable JIT bodies.
+(def xa-air-rt-standalone-jit-alts ()
+  '(("rt_b_xa_jit_call" . "rt_aot_jit_call")
+    ("rt_w2s_jit_cli_exec" . "rt_aot_jit_cli_exec")
+    ("rt_w2s_unwind_try_jit" . "rt_aot_jit_unwind")))
+
+;; Override old entry names for the runtime dependency walk. When using template records,
+;; hide the old canonical record so the existing alias lookup takes precedence.
+(def xa-air-rt-standalone-jit-aliases (alts recs aliases)
+  (if (null alts)
+    (cons recs aliases)
+    (let ((edge (car alts)))
+      (xa-air-rt-standalone-jit-aliases (cdr alts) (if (null recs) nil (del recs (car edge)))
+        (xa-sb-put (car edge) (cdr edge) aliases)))))
+
+;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` additionally
+;; selects the no-JIT alternatives. Always preserve complete signatures and the original ABI labels.
+(def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
   (let* ((forms (xa-air-rt-full-merged-forms-for target))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -818,8 +840,12 @@
          (wl0 (xa-rev-prepend err-roots
                 (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend extra-roots u-refs))))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (visited (if trim-data
-                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
+         (visited (if link-mode
+                    (xa-air-rt-raw-worklist-indexed wl0 (map)
+                      (if (eq link-mode 'compact)
+                        (cdr (xa-air-rt-standalone-jit-aliases (xa-air-rt-standalone-jit-alts) nil alias-m))
+                        alias-m)
+                      body-m target bclo-tbl index)
                     (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
          (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
          (kept-forms (if (xa-air-rt-static-target-p target)
@@ -827,7 +853,7 @@
                          (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
                        kept-forms0))
          (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
-    (list (if trim-data (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map)))
+    (list (if link-mode (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map)))
 
 ;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
 (def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
@@ -1169,7 +1195,7 @@
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
-                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_mmap_tab"))
+                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_mmap_tab" "rt_uring_tab"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
                   (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))

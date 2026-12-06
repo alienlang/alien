@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -83,22 +83,38 @@ pub fn xa_tr_zdec_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
-/// (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
-/// the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
-pub fn xa_tr_helper_trait(nm: Val) -> Val {
+/// Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+/// (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
+pub fn xa_tr_helper_trait_off(nm: Val) -> Val {
     if ((nm.len() > 11) &&
         (al_at(nm, 0) == 95) &&
         (al_at(nm, 4) == 116) &&
         ((&nm[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_impl_")) {
-        let e = string_find(nm, "_", 11);
-        if (e < 12) {
+        11
+    } else if ((nm.len() > 12) &&
+        (al_at(nm, 0) == 95) &&
+        (al_at(nm, 4) == 116) &&
+        ((&nm[0..12] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_bimpl_")) {
+        12
+    } else {
+        0
+    }
+}
+
+/// Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+/// `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+/// or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+pub fn xa_tr_helper_trait(nm: Val) -> Val {
+    let off = xa_tr_helper_trait_off(nm);
+    if (off == 0) {
+        None
+    } else {
+        let e = string_find(nm, "_", off);
+        if (e <= off) {
             None
         } else {
-            xa_tr_zdec_loop((&nm[11..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, (e - 11), "")
+            xa_tr_zdec_loop((&nm[off..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, (e - off), "")
         }
-    } else {
-        None
     }
 }
 

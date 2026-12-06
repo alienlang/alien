@@ -503,6 +503,8 @@ func xaBeX64RtNogcP(rtName string) bool {
 		return nil
 	} else if alEqual(rtName, "rt_w1d_in_nursery") {
 		return true
+	} else if alTruthy(xaWordRtNogcP(rtName)) {
+		return true
 	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
 		__xar_case_k := alAt(rtName, 5)
 		switch __xar_case_k {

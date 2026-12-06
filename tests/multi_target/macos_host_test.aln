@@ -156,7 +156,7 @@
 
 ;; The evaluator shards in EVAL_MODULES concatenation order, so a Make-free run assembles the same unit.
 (def mh-eval-shards () -> (list str)
-  (list "tools/eval/xa_eval_scope.aln" "tools/xa_eval_ext.aln" "tools/eval/xa_eval_t12.aln"
+  (list "tools/eval/xa_eval_scope.aln" "tools/xa_eval_ext.aln" "tools/eval/xa_eval_word.aln" "tools/eval/xa_eval_t12.aln"
         "tools/eval/xa_eval_t11_tests.aln" "tools/eval/xa_eval_t12_tests.aln"))
 
 ;; Concatenates the evaluator shards in EVAL_MODULES order, one newline apart, exactly as the Makefile does.

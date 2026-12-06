@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -131,23 +131,41 @@ function xaTrZdecLoop(s, i, n, acc) {
 }
 
 /**
- * Trait an impl helper `__xat_impl_<trait>_<type>_<method>` implements a method of, decoded from the first component
- * (`mz2ford` -> `m/ord`), or nil for any other name: a z-encoded component never contains `_`, so the first `_` after
- * the prefix ends it. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+ * Returns the trait-name start offset in an impl helper (`__xat_impl_` -> 11) or parameterized-impl template
+ * (`__xat_bimpl_` -> 12), or 0 for any other symbol name.
  */
-function xaTrHelperTrait(nm) {
+function xaTrHelperTraitOff(nm) {
   if (((al_len(nm) > 11n) &&
     al_equal(al_at(nm, 0n), 95n) &&
     al_equal(al_at(nm, 4n), 116n) &&
     al_equal(al_sub(nm, 0n, 11n), "__xat_impl_"))) {
-    const e = stringFind(nm, "_", 11n);
-    if ((e < 12n)) {
+    return 11n;
+  } else if (((al_len(nm) > 12n) &&
+    al_equal(al_at(nm, 0n), 95n) &&
+    al_equal(al_at(nm, 4n), 116n) &&
+    al_equal(al_sub(nm, 0n, 12n), "__xat_bimpl_"))) {
+    return 12n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Trait an impl helper `__xat_impl_<trait>_<type>_<method>` or parameterized-impl template
+ * `__xat_bimpl_<trait>_<ctor>_<method>` implements a method of, decoded from the first component (`mz2ford` -> `m/ord`),
+ * or nil for any other name. Module privacy checks a helper reference as this trait (`xa-mod-priv-fail`).
+ */
+function xaTrHelperTrait(nm) {
+  const off = xaTrHelperTraitOff(nm);
+  if ((off === 0n)) {
+    return null;
+  } else {
+    const e = stringFind(nm, "_", off);
+    if ((e <= off)) {
       return null;
     } else {
-      return xaTrZdecLoop(al_sub(nm, 11n, e), 0n, (e - 11n), "");
+      return xaTrZdecLoop(al_sub(nm, off, e), 0n, (e - off), "");
     }
-  } else {
-    return null;
   }
 }
 

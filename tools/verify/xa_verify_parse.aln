@@ -639,10 +639,14 @@
     (len t) (at t)
     (else nil)))
 
-;; Reserve the native byte primitives without treating them as proved or exempting their range checks.
+;; Reserve the native byte and word primitives without treating them as proved or exempting their range checks.
 (def xan-reserved-op-p (sym)
   (or (xan-special-head-p sym) (xan-pure-builtin-p sym) (xan-impure-op-p sym)
-      (eq sym 'bytes-find-non-ascii) (eq sym 'u8-vec-copy-str)))
+      (eq sym 'bytes-find-non-ascii) (eq sym 'u8-vec-copy-str)
+      (case sym
+        ((bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
+          strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!) t)
+        (else nil))))
 
 ;; Module name validation & flattening
 ;; Validate the leading ASCII letter or underscore of a module-name path segment.
