@@ -358,87 +358,14 @@ pub fn xa_be_x64_rt_variadic_p(rt_name: String) -> bool {
     }
 }
 
-/// Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-/// do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+/// Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 // local
 fn xa_be_x64_ffi_nogc_p(nm: Val) -> Val {
-    (
-        (nm == "rt_ffi_find_json_special") ||
-        (
-            (nm == "rt_ffi_skip_json_ws") ||
-            (
-                (nm == "rt_ffi_span_eq") ||
-                (
-                    (nm == "rt_ffi_memeq") ||
-                    (
-                        (nm == "rt_ffi_copy_at") ||
-                        (
-                            (nm == "rt_ffi_memcpy") ||
-                            (
-                                (nm == "rt_ffi_memset") ||
-                                (
-                                    (nm == "rt_ffi_read_u8") ||
-                                    (
-                                        (nm == "rt_ffi_write_u8") ||
-                                        (
-                                            (nm == "rt_ffi_read_i64_fx") ||
-                                            (
-                                                (nm == "rt_ffi_read_i32") ||
-                                                (
-                                                    (nm == "rt_ffi_read_u32") ||
-                                                    (
-                                                        (nm == "rt_ffi_write_i32") ||
-                                                        (
-                                                            (nm == "rt_ffi_write_i64") ||
-                                                            (
-                                                                (nm == "rt_ffi_write_f64") ||
-                                                                (
-                                                                    (nm == "rt_ffi_scan_copy_json_str") ||
-                                                                    (
-                                                                        (nm == "rt_ffi_parse_i64_to") ||
-                                                                        (
-                                                                            (nm == "rt_ffi_parse_f64_to") ||
-                                                                            (
-                                                                                (nm == "rt_ffi_read_leb128_to") ||
-                                                                                (
-                                                                                    (nm == "rt_ffi_read_zigzag_to") ||
-                                                                                    (
-                                                                                        (nm == "rt_ffi_read_zigzag_array") ||
-                                                                                        (
-                                                                                            (nm == "rt_ffi_write_leb128") ||
-                                                                                            (
-                                                                                                (nm == "rt_ffi_write_zigzag") ||
-                                                                                                (
-                                                                                                    (nm == "rt_ffi_write_zigzag_from") ||
-                                                                                                    (
-                                                                                                        (nm == "rt_ffi_write_zigzag_array") ||
-                                                                                                        (
-                                                                                                            (nm == "rt_ffi_bmi2_probe") ||
-                                                                                                            ((nm == "rt_ffi_leb128_dec_bmi2") || (nm == "rt_ffi_leb128_enc_bmi2"))
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+    al_or(
+        xa_air_ffi_nogc_p(nm),
+        || (
+            (nm == "rt_ffi_bmi2_probe") ||
+            ((nm == "rt_ffi_leb128_dec_bmi2") || (nm == "rt_ffi_leb128_enc_bmi2"))
         )
     )
 }

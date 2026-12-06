@@ -4,6 +4,7 @@
 ;;; mismatch byte position, frameless LEB128/ZigZag codecs under qemu-aarch64 (-O1/-O2/-O2 GC64K), Android ELF64
 ;;; and Darwin Mach-O --lib object layouts, and SDK-free Vulkan ML Android C99 compilation.
 
+(import exp.sh :as sh)
 (import exp.str :as s)
 
 ;; Record a pass/fail/skip check result into state tuple (pass fail skip).
@@ -25,20 +26,166 @@
 (def- mt-sh ((cmd str)) -> any !exec
   (sys-exec (list "/bin/sh" "-c" cmd) ""))
 
-;; Find an objdump binary supporting AArch64 disassembly, or return "".
-(def- mt-find-objdump () -> str !exec
-  (let ((r (mt-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then echo \"$b\"; exit 0; fi; fi; done")))
-    (s/trim (nth 1 r))))
+;; True when SKIP must fail the suite: --no-skip on argv, ALIEN_NO_SKIP set (not "0"), or CI=1.
+(def- mt-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
+        (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
+        (equal ci "1"))))
 
-;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
-(def- mt-find-qemu () -> str !exec
-  (let ((r (mt-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
-    (s/trim (nth 1 r))))
+;; True when running on an x86-64 host (`uname -m` is "x86_64").
+(def- mt-host-x64-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-m") "")))
+    (and (fx= (nth 0 r) 0) (equal (s/trim (nth 1 r)) "x86_64"))))
 
-;; Find a C99 compiler (clang or gcc), or return "".
-(def- mt-find-cc () -> str !exec
-  (let ((r (mt-sh "for b in clang gcc cc; do if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
-    (s/trim (nth 1 r))))
+;; True when ASCII byte c is a hexadecimal digit.
+(def- mt-hex-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 70))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; True when ASCII byte c is a space or tab.
+(def- mt-ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9)))
+
+;; True when ASCII byte c is an ASCII letter.
+(def- mt-alpha-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+;; Advance index i past spaces and tabs in s.
+(def- mt-skip-ws ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (mt-ws-p (char-code-at s i)))
+    (mt-skip-ws s (fx+ i 1))
+    i))
+
+;; Advance index i past hex digits in s.
+(def- mt-skip-hex ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (mt-hex-p (char-code-at s i)))
+    (mt-skip-hex s (fx+ i 1))
+    i))
+
+;; True when line ln is an AArch64 disassembly instruction line (`<hex>: <8-hex-word> <mnemonic>...`).
+(def- mt-insn-line-p ((ln str)) -> bool
+  (let* ((n (len ln))
+         (i0 (mt-skip-ws ln 0))
+         (i1 (mt-skip-hex ln i0)))
+    (if (or (fx= i1 i0) (fx>= i1 n) (not (fx= (char-code-at ln i1) 58)))
+      nil
+      (let* ((i2 (mt-skip-ws ln (fx+ i1 1)))
+             (i3 (mt-skip-hex ln i2))
+             (i4 (mt-skip-ws ln i3)))
+        (and (fx= (fx- i3 i2) 8) (fx> i4 i3) (fx< i4 n) (mt-alpha-p (char-code-at ln i4)))))))
+
+;; True when any line in lines satisfies pred.
+(def- mt-any-line-p ((lines (list str)) (pred (fn (str) bool))) -> bool
+  (cond
+    ((null lines) nil)
+    ((funcall pred (car lines)) t)
+    (t (mt-any-line-p (cdr lines) pred))))
+
+;; True when disassembly output out contains at least one decoded AArch64 instruction line.
+(def- mt-disasm-has-insn-p ((out str)) -> bool
+  (mt-any-line-p (s/split-lines out) mt-insn-line-p))
+
+;; Resolve candidate tool name (absolute path or bare name via sh/which), returning "" if absent.
+(def- mt-resolve-tool ((name str)) -> str (!fs-ro !exec)
+  (if (and (fx> (len name) 0) (fx= (char-code-at name 0) 47))
+    (if (sh/safe-exe-p name) name "")
+    (let ((w (sh/which name)))
+      (if (stringp w) w ""))))
+
+;; Probe candidate (bin . disasm-flag) pairs by disassembling rt_ffi_memeq from obj-path, returning (bin . flag) or nil.
+(def- mt-probe-objdump-loop ((cands (list any)) (obj-path str)) -> any (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (let* ((cand (car cands))
+           (bin (mt-resolve-tool (car cand)))
+           (flag (cdr cand)))
+      (if (fx= (len bin) 0)
+        (mt-probe-objdump-loop (cdr cands) obj-path)
+        (let ((r (sys-exec (list bin "-d" (cat flag "rt_ffi_memeq") obj-path) "")))
+          (if (and (fx= (nth 0 r) 0) (mt-disasm-has-insn-p (nth 1 r)))
+            (cons bin flag)
+            (mt-probe-objdump-loop (cdr cands) obj-path)))))))
+
+;; Find an objdump or llvm-objdump binary that actually disassembles AArch64 symbols in obj-path.
+(def- mt-find-objdump ((obj-path str)) -> any (!fs-ro !exec)
+  (mt-probe-objdump-loop
+    (list (cons "llvm-objdump" "--disassemble-symbols=")
+          (cons "llvm-objdump-19" "--disassemble-symbols=")
+          (cons "llvm-objdump-18" "--disassemble-symbols=")
+          (cons "llvm-objdump-17" "--disassemble-symbols=")
+          (cons "/opt/llvm/bin/llvm-objdump" "--disassemble-symbols=")
+          (cons "/usr/lib/llvm-19/bin/llvm-objdump" "--disassemble-symbols=")
+          (cons "/usr/lib/llvm-18/bin/llvm-objdump" "--disassemble-symbols=")
+          (cons "/usr/lib/llvm-17/bin/llvm-objdump" "--disassemble-symbols=")
+          (cons "/usr/local/bin/objdump" "--disassemble=")
+          (cons "aarch64-linux-gnu-objdump" "--disassemble=")
+          (cons "/usr/bin/objdump" "--disassemble="))
+    obj-path))
+
+;; Find a safe qemu-aarch64 binary on system/PATH dirs or owner/mode-verified $HOME/.local/bin and $HOME/bin, or "".
+(def- mt-find-qemu () -> str (!fs-ro !exec)
+  (let ((q (sh/find-qemu-aarch64)))
+    (if (and (stringp q) (fx> (len q) 0))
+      q
+      (let ((home (sh/getenv "HOME")))
+        (if (or (null home) (not (stringp home)) (fx= (len home) 0))
+          ""
+          (let ((c1 (cat home "/.local/bin/qemu-aarch64"))
+                (c2 (cat home "/bin/qemu-aarch64")))
+            (cond
+              ((sh/safe-exe-p c1) c1)
+              ((sh/safe-exe-p c2) c2)
+              (t ""))))))))
+
+;; Find a C99 compiler (clang, gcc, or cc) via sh/which, or return "".
+(def- mt-find-cc () -> str (!fs-ro !exec)
+  (let ((c1 (sh/which "clang"))
+        (c2 (sh/which "gcc"))
+        (c3 (sh/which "cc")))
+    (cond
+      ((stringp c1) c1)
+      ((stringp c2) c2)
+      ((stringp c3) c3)
+      (t ""))))
+
+;; Read a little-endian unsigned 32-bit integer from byte string s at offset off.
+(def- mt-read-u32-le ((s str) (off i64)) -> i64
+  (fxor (char-code-at s off)
+        (fxor (fxshl (char-code-at s (fx+ off 1)) 8)
+              (fxor (fxshl (char-code-at s (fx+ off 2)) 16)
+                    (fxshl (char-code-at s (fx+ off 3)) 24)))))
+
+;; Audit each symbol in syms for non-empty AArch64 disassembly and absence of `stp ... x29` / `bmi2_probe`.
+(def- mt-audit-frameless-syms ((od any) (obj str) (syms (list str))) -> str !exec
+  (if (null syms)
+    ""
+    (let* ((sym (car syms))
+           (r (sys-exec (list (car od) "-d" (cat (cdr od) sym) obj) ""))
+           (out (nth 1 r)))
+      (cond
+        ((not (fx= (nth 0 r) 0)) (cat "objdump failed for " sym ": " (nth 2 r)))
+        ((not (mt-disasm-has-insn-p out)) (cat "empty disassembly (zero instructions) for " sym))
+        ((s/contains out "bmi2_probe") (cat "unexpected bmi2_probe reference in " sym))
+        ((mt-any-line-p (s/split-lines out) (lambda (ln) (and (s/contains ln "stp") (s/contains ln "x29"))))
+         (cat "unexpected frame save (stp x29) in " sym))
+        (t (mt-audit-frameless-syms od obj (cdr syms)))))))
+
+;; Audit `rt_w1d_eq_bytes_val` for non-empty AArch64 disassembly containing NEON `cmeq ... 16b` and `smaxv`.
+(def- mt-audit-neon-memeq ((od any) (obj str)) -> str !exec
+  (let* ((r (sys-exec (list (car od) "-d" (cat (cdr od) "rt_w1d_eq_bytes_val") obj) ""))
+         (out (nth 1 r))
+         (lines (s/split-lines out)))
+    (cond
+      ((not (fx= (nth 0 r) 0)) (cat "objdump failed for rt_w1d_eq_bytes_val: " (nth 2 r)))
+      ((not (mt-disasm-has-insn-p out)) "empty disassembly (zero instructions) for rt_w1d_eq_bytes_val")
+      ((not (mt-any-line-p lines (lambda (ln) (and (s/contains ln "cmeq") (s/contains ln "16b")))))
+       "missing NEON 16B cmeq instruction in rt_w1d_eq_bytes_val")
+      ((not (mt-any-line-p lines (lambda (ln) (s/contains ln "smaxv"))))
+       "missing NEON smaxv instruction in rt_w1d_eq_bytes_val")
+      (t ""))))
 
 ;; Build Wave-11 scalar + memeq + LEB128/ZigZag Alien test source for x86-64/AArch64 parity.
 (def- mt-w11-source () -> str
@@ -158,7 +305,7 @@
     "(main)\n"))
 
 ;; Pillar 1: Run Wave-11 FFI scalars, NEON ffi-memeq, and LEB128/ZigZag codecs on x86-64 and AArch64 (-O1/-O2/GC64K).
-(def- mt-test-w11-a64 ((st any) (od str) (qemu str) (tmp str)) -> any (!io !fs !exec)
+(def- mt-test-w11-a64 ((st any) (qemu str) (tmp str)) -> any (!io !fs !exec)
   (let* ((src-file (cat tmp "/w11_mt_parity.aln"))
          (x64-bin (cat tmp "/w11_x64"))
          (a64-o1 (cat tmp "/w11_a64_o1"))
@@ -172,28 +319,38 @@
          (s0 (mt-check st "compile Wave-11 FFI/memeq/LEB128 (x64 -O2, a64 -O1/-O2/.o)"
                (and (fx= (nth 0 rx) 0) (fx= (nth 0 ra1) 0) (fx= (nth 0 ra2) 0) (fx= (nth 0 rao) 0))
                (cat (nth 2 rx) " " (nth 2 ra1) " " (nth 2 ra2) " " (nth 2 rao))))
-         (s1 (if (fx= (len od) 0)
-               (mt-record s0 "SKIP" "AArch64 objdump frameless LEB128 & NEON memeq audit: objdump not found")
-               (let* ((chk-f (mt-sh (cat "for fn in rt_ffi_read_leb128_core rt_ffi_write_leb128_core rt_ffi_read_zigzag_arr_core rt_ffi_write_zigzag_arr_core rt_ffi_memeq; do if \"" od "\" -d --disassemble=$fn \"" a64-obj "\" | grep -Eq 'stp.*x29|bmi2_probe'; then echo FAIL:$fn; exit 1; fi; done")))
-                      (chk-n (mt-sh (cat "\"" od "\" -d --disassemble=rt_w1d_eq_bytes_val \"" a64-obj "\" | grep -Eq 'cmeq.*16b' && \"" od "\" -d --disassemble=rt_w1d_eq_bytes_val \"" a64-obj "\" | grep -Eq 'smaxv'")))
+         (od (if (fx= (nth 0 rao) 0) (mt-find-objdump a64-obj) nil))
+         (s1 (if (null od)
+               (mt-record s0 "SKIP" "AArch64 objdump frameless LEB128 & NEON memeq audit: AArch64 objdump/llvm-objdump not found")
+               (let* ((err-f (mt-audit-frameless-syms od a64-obj
+                               (list "rt_ffi_read_leb128_core" "rt_ffi_write_leb128_core"
+                                     "rt_ffi_read_zigzag_arr_core" "rt_ffi_write_zigzag_arr_core"
+                                     "rt_ffi_memeq")))
+                      (err-n (mt-audit-neon-memeq od a64-obj))
                       (sa (mt-check s0 "AArch64 LEB128/ZigZag & ffi-memeq leaves are 100% frameless (zero stp x29, zero bmi2_probe)"
-                            (fx= (nth 0 chk-f) 0) (nth 1 chk-f))))
+                            (fx= (len err-f) 0) err-f)))
                  (mt-check sa "AArch64 rt_w1d_eq_bytes_val emits NEON 16B cmeq + smaxv fastpath"
-                   (fx= (nth 0 chk-n) 0) (nth 2 chk-n))))))
+                   (fx= (len err-n) 0) err-n))))
+         (x64-host (mt-host-x64-p))
+         (s2 (if (not x64-host)
+               (mt-record s1 "SKIP" "native x86-64 Wave-11 baseline execution: host is not x86_64")
+               (let* ((ex (sys-exec (list "timeout" "30" x64-bin) ""))
+                      (out-x (s/trim (nth 1 ex))))
+                 (mt-check s1 "native x86-64 Wave-11 scalars/memeq/LEB128 baseline == (t t t)"
+                   (and (fx= (nth 0 ex) 0) (equal out-x "(t t t)"))
+                   (cat "rc=" (str (nth 0 ex)) " out=" out-x))))))
     (if (fx= (len qemu) 0)
-      (mt-record s1 "SKIP" "qemu-aarch64 Wave-11 parity (-O1/-O2/GC64K): qemu-aarch64 not found")
-      (let* ((ex (mt-sh (cat "timeout 30 \"" x64-bin "\"")))
-             (ea1 (mt-sh (cat "timeout 30 \"" qemu "\" \"" a64-o1 "\"")))
-             (ea2 (mt-sh (cat "timeout 30 \"" qemu "\" \"" a64-o2 "\"")))
-             (eag (mt-sh (cat "timeout 30 \"" qemu "\" \"" a64-o2 "\" --gc-size 65536")))
-             (out-x (s/trim (nth 1 ex)))
+      (mt-record s2 "SKIP" "qemu-aarch64 Wave-11 parity (-O1/-O2/GC64K): qemu-aarch64 not found")
+      (let* ((ea1 (sys-exec (list "timeout" "30" qemu a64-o1) ""))
+             (ea2 (sys-exec (list "timeout" "30" qemu a64-o2) ""))
+             (eag (sys-exec (list "timeout" "30" qemu a64-o2 "--gc-size" "65536") ""))
              (out-a1 (s/trim (nth 1 ea1)))
              (out-a2 (s/trim (nth 1 ea2)))
              (out-ag (s/trim (nth 1 eag))))
-        (mt-check s1 "qemu-aarch64 Wave-11 scalars/NEON-memeq/LEB128 parity (-O1 == -O2 == GC64K == x86-64 == (t t t))"
-          (and (fx= (nth 0 ex) 0) (fx= (nth 0 ea1) 0) (fx= (nth 0 ea2) 0) (fx= (nth 0 eag) 0)
-               (equal out-x "(t t t)") (equal out-a1 out-x) (equal out-a2 out-x) (equal out-ag out-x))
-          (cat "x64=" out-x " a64-O1=" out-a1 " a64-O2=" out-a2 " a64-GC64K=" out-ag))))))
+        (mt-check s2 "qemu-aarch64 Wave-11 scalars/NEON-memeq/LEB128 parity (-O1 == -O2 == GC64K == (t t t))"
+          (and (fx= (nth 0 ea1) 0) (fx= (nth 0 ea2) 0) (fx= (nth 0 eag) 0)
+               (equal out-a1 "(t t t)") (equal out-a2 "(t t t)") (equal out-ag "(t t t)"))
+          (cat "a64-O1=" out-a1 " a64-O2=" out-a2 " a64-GC64K=" out-ag))))))
 
 ;; Pillar 2: Verify --target aarch64-android --lib ELF64 and --target aarch64-darwin --lib Mach-O object layouts.
 (def- mt-test-android-darwin-lib ((st any) (tmp str)) -> any (!io !fs !exec)
@@ -222,7 +379,7 @@
                     (s/contains hdr "uint32_t jni_add_u32(uint32_t a, uint32_t b);")
                     (s/contains hdr "bool jni_memeq(int64_t p1, int64_t p2, int64_t n);"))
                "missing expected prototypes in header"))
-         (re-ok (fx= (nth 0 (mt-sh "command -v readelf >/dev/null 2>&1")) 0))
+         (re-ok (stringp (sh/which "readelf")))
          (s2 (if (not re-ok)
                (mt-record s1 "SKIP" "Android ELF64 readelf layout audit: readelf not found")
                (let* ((eh (mt-sh (cat "readelf -h \"" and-obj "\" | grep -q 'ELF64' && readelf -h \"" and-obj "\" | grep -q 'AArch64' && readelf -h \"" and-obj "\" | grep -q 'REL'")))
@@ -234,24 +391,29 @@
                    (and (fx= (nth 0 eh) 0) (fx= (nth 0 nx) 0) (fx= (nth 0 nr) 0) (fx= (nth 0 pr) 0) (fx= (nth 0 sy) 0))
                    (cat "eh=" (str (nth 0 eh)) " nx=" (str (nth 0 nx)) " nr=" (str (nth 0 nr))
                         " pr=" (str (nth 0 pr)) " sy=" (str (nth 0 sy)))))))
-         (py-ok (fx= (nth 0 (mt-sh "test -x /usr/bin/python3")) 0)))
-    (if (not py-ok)
-      (mt-record s2 "SKIP" "Darwin Mach-O 64-bit ARM64 header audit: /usr/bin/python3 not found")
-      (let ((mc (mt-sh (cat "/usr/bin/python3 -c 'import struct; d=open(\"" dar-obj "\",\"rb\").read(); m,ct,cs,ft=struct.unpack(\"<IIII\",d[:16]); assert m==0xfeedfacf and ct==0x0100000c and ft==1 and b\"_jni_add_i32\" in d and b\"_jni_memeq\" in d'"))))
-        (mt-check s2 "Darwin Mach-O .o: MH_MAGIC_64 (0xfeedfacf), CPU_TYPE_ARM64, MH_OBJECT, _-prefixed exports"
-          (fx= (nth 0 mc) 0) (nth 2 mc))))))
+         (d (read-file dar-obj))
+         (m-ok (and (fx>= (len d) 16)
+                    (fx= (mt-read-u32-le d 0) 4277009103)
+                    (fx= (mt-read-u32-le d 4) 16777228)
+                    (fx= (mt-read-u32-le d 12) 1)
+                    (fx>= (string-find d "_jni_add_i32" 0) 0)
+                    (fx>= (string-find d "_jni_memeq" 0) 0))))
+    (mt-check s2 "Darwin Mach-O .o: MH_MAGIC_64 (0xfeedfacf), CPU_TYPE_ARM64, MH_OBJECT, _-prefixed exports"
+      m-ok (cat "len=" (str (len d))))))
 
 ;; Pillar 3: Verify SDK-free Vulkan ML adapter compiles cleanly in C99 with -D__ANDROID__ and probes libvulkan.so only.
-(def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !exec)
+(def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !fs-ro !exec)
   (if (fx= (len cc) 0)
     (mt-record st "SKIP" "Vulkan ML Android C99 dry-run check: no C compiler found")
     (let* ((d-obj (cat tmp "/rt_vk_disp_and.o"))
            (o-obj (cat tmp "/rt_vk_ops_and.o"))
-           (c1 (mt-sh (cat "\"" cc "\" -std=c99 -Wall -Wextra -Werror -D__ANDROID__ -c ext/ml/rt_vulkan_dispatch.c -o \"" d-obj "\"")))
-           (c2 (mt-sh (cat "\"" cc "\" -std=c99 -Wall -Wextra -Werror -D__ANDROID__ -c ext/ml/rt_vulkan_ops.c -o \"" o-obj "\"")))
+           (c1 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                               "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj) ""))
+           (c2 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                               "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj) ""))
            (s0 (mt-check st "SDK-free Vulkan ML C99 compile with -D__ANDROID__ (zero <vulkan/...> headers)"
                  (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)) (cat (nth 2 c1) " " (nth 2 c2))))
-           (st-ok (fx= (nth 0 (mt-sh "command -v strings >/dev/null 2>&1")) 0)))
+           (st-ok (stringp (sh/which "strings"))))
       (if (not st-ok)
         (mt-record s0 "SKIP" "Vulkan Android libvulkan.so symbol probe: strings not found")
         (let ((pr (mt-sh (cat "strings \"" o-obj "\" | grep -qx 'libvulkan.so' && ! strings \"" o-obj "\" | grep -q 'libvulkan.so.1'"))))
@@ -261,15 +423,20 @@
 ;; Entrypoint for the P9-MT1 AArch64 / Android / Darwin hardening verification suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (print "=== P9-MT1 AArch64 Wave-11 FFI & Android/Darwin Hardening Suite ===")
-  (let* ((tmp (s/trim (nth 1 (mt-sh "mktemp -d /tmp/p9_mt1_XXXXXX"))))
-         (od (mt-find-objdump))
-         (qemu (mt-find-qemu))
-         (cc (mt-find-cc))
-         (st0 (list 0 0 0))
-         (st1 (mt-test-w11-a64 st0 od qemu tmp))
-         (st2 (mt-test-android-darwin-lib st1 tmp))
-         (st3 (mt-test-vulkan-android st2 cc tmp))
-         (_rm (mt-sh (cat "rm -rf \"" tmp "\"")))
-         (pass (nth 0 st3)) (fail (nth 1 st3)) (skip (nth 2 st3)))
-    (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
-    (if (fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")) 0)))
+  (let ((tmp (sh/mktemp-dir "p9_mt1")))
+    (if (or (null tmp) (not (stringp tmp)) (fx= (len tmp) 0))
+      (error "P9-MT1 suite: failed to create temporary directory")
+      (let* ((qemu (mt-find-qemu))
+             (cc (mt-find-cc))
+             (st0 (list 0 0 0))
+             (st1 (mt-test-w11-a64 st0 qemu tmp))
+             (st2 (mt-test-android-darwin-lib st1 tmp))
+             (st3 (mt-test-vulkan-android st2 cc tmp))
+             (_rm (sh/rm-rf tmp))
+             (pass (nth 0 st3)) (fail (nth 1 st3)) (skip (nth 2 st3)))
+        (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
+        (cond
+          ((fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")))
+          ((and (mt-no-skip-p) (fx> skip 0))
+           (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
+          (t 0))))))

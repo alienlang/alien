@@ -330,87 +330,14 @@ def xa_be_x64_rt_variadic_p(rt_name: str) -> bool:
         else:
             return None
 
-# Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-# do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+# Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 # local
 def xa_be_x64_ffi_nogc_p(nm):
-    return (
-        al_equal(nm, "rt_ffi_find_json_special") or
-        (
-            al_equal(nm, "rt_ffi_skip_json_ws") or
-            (
-                al_equal(nm, "rt_ffi_span_eq") or
-                (
-                    al_equal(nm, "rt_ffi_memeq") or
-                    (
-                        al_equal(nm, "rt_ffi_copy_at") or
-                        (
-                            al_equal(nm, "rt_ffi_memcpy") or
-                            (
-                                al_equal(nm, "rt_ffi_memset") or
-                                (
-                                    al_equal(nm, "rt_ffi_read_u8") or
-                                    (
-                                        al_equal(nm, "rt_ffi_write_u8") or
-                                        (
-                                            al_equal(nm, "rt_ffi_read_i64_fx") or
-                                            (
-                                                al_equal(nm, "rt_ffi_read_i32") or
-                                                (
-                                                    al_equal(nm, "rt_ffi_read_u32") or
-                                                    (
-                                                        al_equal(nm, "rt_ffi_write_i32") or
-                                                        (
-                                                            al_equal(nm, "rt_ffi_write_i64") or
-                                                            (
-                                                                al_equal(nm, "rt_ffi_write_f64") or
-                                                                (
-                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
-                                                                    (
-                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
-                                                                        (
-                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
-                                                                            (
-                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
-                                                                                (
-                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
-                                                                                    (
-                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
-                                                                                        (
-                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
-                                                                                            (
-                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
-                                                                                                (
-                                                                                                    al_equal(nm, "rt_ffi_write_zigzag_from") or
-                                                                                                    (
-                                                                                                        al_equal(nm, "rt_ffi_write_zigzag_array") or
-                                                                                                        (
-                                                                                                            al_equal(nm, "rt_ffi_bmi2_probe") or
-                                                                                                            (al_equal(nm, "rt_ffi_leb128_dec_bmi2") or al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+    return al_or(
+        xa_air_ffi_nogc_p(nm),
+        lambda: (
+            al_equal(nm, "rt_ffi_bmi2_probe") or
+            (al_equal(nm, "rt_ffi_leb128_dec_bmi2") or al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
         )
     )
 

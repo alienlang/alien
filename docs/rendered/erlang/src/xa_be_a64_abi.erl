@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan/3, xa_be_a64_build_mir/2]).
 
@@ -67,40 +67,10 @@ xa_be_a64_rt_variadic_p(RtName) ->
         _ -> nil
     end.
 
-%% Whitelist non-allocating FFI runtime helpers matching `xa-be-x64-ffi-nogc-p` so AArch64 and wasm32 call.rt sites
-%% omit safepoint flags and avoid forcing counted GC frames.
-% local
-xa_be_a64_ffi_nogc_p(Nm) ->
-    ((Nm =:= "rt_ffi_find_json_special") orelse
-        (Nm =:= "rt_ffi_skip_json_ws") orelse
-        (Nm =:= "rt_ffi_span_eq") orelse
-        (Nm =:= "rt_ffi_memeq") orelse
-        (Nm =:= "rt_ffi_copy_at") orelse
-        (Nm =:= "rt_ffi_memcpy") orelse
-        (Nm =:= "rt_ffi_memset") orelse
-        (Nm =:= "rt_ffi_read_u8") orelse
-        (Nm =:= "rt_ffi_write_u8") orelse
-        (Nm =:= "rt_ffi_read_i64_fx") orelse
-        (Nm =:= "rt_ffi_read_i32") orelse
-        (Nm =:= "rt_ffi_read_u32") orelse
-        (Nm =:= "rt_ffi_write_i32") orelse
-        (Nm =:= "rt_ffi_write_i64") orelse
-        (Nm =:= "rt_ffi_write_f64") orelse
-        (Nm =:= "rt_ffi_scan_copy_json_str") orelse
-        (Nm =:= "rt_ffi_parse_i64_to") orelse
-        (Nm =:= "rt_ffi_parse_f64_to") orelse
-        (Nm =:= "rt_ffi_read_leb128_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_to") orelse
-        (Nm =:= "rt_ffi_read_zigzag_array") orelse
-        (Nm =:= "rt_ffi_write_leb128") orelse
-        (Nm =:= "rt_ffi_write_zigzag") orelse
-        (Nm =:= "rt_ffi_write_zigzag_from") orelse
-        (Nm =:= "rt_ffi_write_zigzag_array")).
-
 %% Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 % -spec xa_be_a64_rt_nogc_p(string()) -> boolean().
 xa_be_a64_rt_nogc_p(RtName) ->
-    case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_be_a64_ffi_nogc_p(RtName))) of
+    case (al_truthy(xa_word_rt_nogc_p(RtName)) orelse al_truthy(xa_air_ffi_nogc_p(RtName))) of
         true -> true;
         false ->
             case al_len(RtName) of
