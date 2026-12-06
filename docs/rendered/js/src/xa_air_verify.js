@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -596,20 +596,23 @@ function xaAirVMemOpP(opstr) {
         (
           al_equal(opstr, "l.store") ||
           (
-            al_equal(opstr, "l.store.wb") ||
+            al_equal(opstr, "l.store.vol") ||
             (
-              al_equal(opstr, "v.load") ||
+              al_equal(opstr, "l.store.wb") ||
               (
-                al_equal(opstr, "v.store") ||
+                al_equal(opstr, "v.load") ||
                 (
-                  al_equal(opstr, "l.load.acq") ||
+                  al_equal(opstr, "v.store") ||
                   (
-                    al_equal(opstr, "l.load.sc") ||
+                    al_equal(opstr, "l.load.acq") ||
                     (
-                      al_equal(opstr, "l.store.rel") ||
+                      al_equal(opstr, "l.load.sc") ||
                       (
-                        al_equal(opstr, "l.store.sc") ||
-                        (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                        al_equal(opstr, "l.store.rel") ||
+                        (
+                          al_equal(opstr, "l.store.sc") ||
+                          (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+                        )
                       )
                     )
                   )
@@ -810,14 +813,17 @@ function xaAirVPtrMemStoreOpP(opstr) {
   return (
     al_equal(opstr, "l.store") ||
     (
-      al_equal(opstr, "l.storex") ||
+      al_equal(opstr, "l.store.vol") ||
       (
-        al_equal(opstr, "l.store.rel") ||
+        al_equal(opstr, "l.storex") ||
         (
-          al_equal(opstr, "l.store.sc") ||
+          al_equal(opstr, "l.store.rel") ||
           (
-            al_equal(opstr, "l.tc.store") ||
-            (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+            al_equal(opstr, "l.store.sc") ||
+            (
+              al_equal(opstr, "l.tc.store") ||
+              (al_equal(opstr, "l.cas") || (al_equal(opstr, "l.xchg") || al_equal(opstr, "l.xadd")))
+            )
           )
         )
       )
@@ -1009,7 +1015,9 @@ function xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src,
 
 /** Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op. */
 function xaAirVAtomicOrdBadP(opstr, ostr) {
-  if (al_equal(opstr, "l.load.acq")) {
+  if (al_truthy(xaAirIoOrdP(ostr))) {
+    return al_bool((!(al_equal(opstr, "l.fence"))));
+  } else if (al_equal(opstr, "l.load.acq")) {
     return (
       al_equal(ostr, "rel") ||
       (
@@ -1129,28 +1137,61 @@ function xaAirVValTagNum(bname, valtbl, blocks) {
   }
 }
 
+/** Resolves the order attribute or the legacy positional fence operand, returning an attribute pair. */
+function xaAirVExplicitOrd(opstr, args, attrs) {
+  const oa1 = xaAirVGetAttr(attrs, "ord");
+  const oa2 = ((oa1 === null) ? xaAirVGetAttr(attrs, "ordering") : oa1);
+  if (((oa2 === null) &&
+    al_equal(opstr, "l.fence") &&
+    pairp(args) &&
+    (al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) ||
+      al_eq(xaAirVOpTag(head(args)), sym("imm-str"))))) {
+    return cons(true, xaAirVOpArg1(head(args)));
+  } else {
+    return oa2;
+  }
+}
+
+/** Returns the hardware I/O fence order for both canonical attributes and positional spelling. */
+function xaAirVIoFenceOrd(args, attrs) {
+  const oa = xaAirVExplicitOrd("l.fence", args, attrs);
+  const ord = ((oa === null) ? null : al_str(tail(oa)));
+  if (al_truthy(xaAirIoOrdP(ord))) {
+    return ord;
+  } else {
+    return null;
+  }
+}
+
+/** Count both spellings so extra ordering clauses cannot be silently ignored. */
+function xaAirVOrdAttrCount(attrs) {
+  return al_wrap((xaAirVCountTag(attrs, "ord", 0n) + xaAirVCountTag(attrs, "ordering", 0n)));
+}
+
 /** Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers). */
 function xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, errs) {
   if (((flags & 8n) === 0n)) {
-    return errs;
+    if ((pairp(attrs) && (xaAirVOrdAttrCount(attrs) > 0n))) {
+      return xaAirVPushErr(
+        errs,
+        fnName,
+        blkName,
+        src,
+        "Ordering attributes are only valid on atomic ops and l.fence"
+      );
+    } else {
+      return errs;
+    }
   } else {
-    const ordCnt = al_wrap((xaAirVCountTag(attrs, "ord", 0n) + xaAirVCountTag(attrs, "ordering", 0n)));
-    const e0 = (
-      (ordCnt > 1n)
-        ? xaAirVPushErr(errs, fnName, blkName, src, ("Duplicate ord attribute on atomic op " + opstr))
-        : errs
-    );
-    const oa1 = xaAirVGetAttr(attrs, "ord");
-    const oa2 = ((oa1 === null) ? xaAirVGetAttr(attrs, "ordering") : oa1);
-    const oa = (
-      ((oa2 === null) &&
-        al_equal(opstr, "l.fence") &&
-        pairp(args) &&
-        (al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) ||
-          al_eq(xaAirVOpTag(head(args)), sym("imm-str"))))
-        ? cons(true, xaAirVOpArg1(head(args)))
-        : oa2
-    );
+    const ordCnt = xaAirVOrdAttrCount(attrs);
+    const e0 = ((ordCnt > 1n) ? xaAirVPushErr(errs, fnName, blkName, src, ("Duplicate ord attribute on atomic op " + opstr)) : ((al_equal(opstr, "l.fence") && pairp(args) && (ordCnt > 0n)) ? xaAirVPushErr(
+      errs,
+      fnName,
+      blkName,
+      src,
+      "l.fence cannot mix a positional ordering and an ordering attribute"
+    ) : errs));
+    const oa = xaAirVExplicitOrd(opstr, args, attrs);
     const e1 = ((oa === null) ? (
       al_truthy(xaAirVAtomicNeedsOrdP(opstr))
         ? xaAirVPushErr(
@@ -1712,10 +1753,13 @@ function xaAirVTypingMemOpP(opstr) {
               (
                 al_equal(opstr, "l.store") ||
                 (
-                  al_equal(opstr, "l.store.rel") ||
+                  al_equal(opstr, "l.store.vol") ||
                   (
-                    al_equal(opstr, "l.store.sc") ||
-                    (al_equal(opstr, "l.storex") || al_equal(opstr, "l.store.wb"))
+                    al_equal(opstr, "l.store.rel") ||
+                    (
+                      al_equal(opstr, "l.store.sc") ||
+                      (al_equal(opstr, "l.storex") || al_equal(opstr, "l.store.wb"))
+                    )
                   )
                 )
               )
@@ -1799,7 +1843,10 @@ function xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, f
     } else {
       return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64");
     }
-  } else if ((al_equal(opstr, "l.store") || al_equal(opstr, "l.store.rel") || al_equal(opstr, "l.store.sc"))) {
+  } else if ((al_equal(opstr, "l.store") ||
+    al_equal(opstr, "l.store.vol") ||
+    al_equal(opstr, "l.store.rel") ||
+    al_equal(opstr, "l.store.sc"))) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
     const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
     const rem = (al_truthy(hasTy) ? tail(args) : args);
@@ -3394,7 +3441,13 @@ function xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, f
 /** Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes. */
 function xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs) {
   const opstr = al_str(xaAirInstOp(inst));
-  if (al_truthy(xaAirVTypingMemOpP(opstr))) {
+  if (al_equal(opstr, "l.fence")) {
+    if ((xaAirInstDsts(inst) === null)) {
+      return errs;
+    } else {
+      return xaAirVPushErr(errs, fnName, blkName, xaAirInstSrc(inst), "l.fence cannot have dsts");
+    }
+  } else if (al_truthy(xaAirVTypingMemOpP(opstr))) {
     return xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
   } else if (al_truthy(xaAirVTypingConvOpP(opstr))) {
     return xaAirVCheckInstTypingConv(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
@@ -4064,7 +4117,13 @@ function xaAirVCheckTermStruct(term, blocks, blkidx, valtbl, dataMap, fnMap, fnR
           return eb;
         })()
     );
-    const e2a = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, null, e1);
+    const attrs = xaAirTermAttrs(term);
+    const e1a = (
+      (pairp(attrs) && (xaAirVOrdAttrCount(attrs) > 0n))
+        ? xaAirVPushErr(e1, fnName, blkName, src, "Ordering attributes are not valid on terminators")
+        : e1
+    );
+    const e2a = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, null, e1a);
     const e2 = (
       ((!al_truthy(xaAirVTailcallOpP(opstr))) &&
         (!(xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard") === null)))

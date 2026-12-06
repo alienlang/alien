@@ -4106,7 +4106,7 @@ xa_be_a64_chk_one_inst_g2(Ins, Idx, Errs, Op) ->
             true -> Errs;
             false -> al_cons(("invalid single-reg operand at #" ++ al_str(Idx)), Errs)
         end;
-        AlCase_7 when AlCase_7 =:= ret; AlCase_7 =:= nop; AlCase_7 =:= 'dmb-ish'; AlCase_7 =:= 'dsb-ish'; AlCase_7 =:= isb; AlCase_7 =:= yield; AlCase_7 =:= clrex -> Errs;
+        AlCase_7 when AlCase_7 =:= ret; AlCase_7 =:= nop; AlCase_7 =:= 'dmb-oshld'; AlCase_7 =:= 'dmb-osh'; AlCase_7 =:= 'dmb-ishld'; AlCase_7 =:= 'dmb-ish'; AlCase_7 =:= 'dsb-ish'; AlCase_7 =:= 'dsb-sy'; AlCase_7 =:= isb; AlCase_7 =:= yield; AlCase_7 =:= clrex -> Errs;
         AlCase_8 when AlCase_8 =:= svc; AlCase_8 =:= brk -> case (al_truthy(xa_be_a64_chk_fx_p(al_nth(1, Ins))) andalso
             (al_nth(1, Ins) >= 0) andalso
             (al_nth(1, Ins) =< 65535)) of

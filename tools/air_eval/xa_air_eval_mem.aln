@@ -546,7 +546,7 @@
 
 ;; Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
 (def xaire-op-takes-type0-p ((op str)) -> bool
-  (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
+  (or (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol") (equal op "l.store.vol")
       (equal op "l.store") (equal op "l.loadx") (equal op "l.storex")
       (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.store.rel")
       (equal op "l.store.sc") (equal op "l.cas") (equal op "l.xchg")

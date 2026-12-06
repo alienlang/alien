@@ -1338,7 +1338,7 @@
       ("l.addr"
        (let ((r (xa-be-wasm-op (car args) 126 nil fx mc acc)))
          (cons (xa-be-wasm-set d0 126 fx (cons 131 (xa-obj-wasm-i64-const -8 (car r)))) (cdr r))))
-      (("l.load" "l.load.imm" "l.load.vol" "l.load.acq" "l.load.sc")
+      (("l.load" "l.load.imm" "l.load.acq" "l.load.sc")
        (xa-be-wasm-emit-load ins fx mc acc))
       (("l.store" "l.store.rel" "l.store.sc")
        (xa-be-wasm-emit-store ins fx mc acc))
@@ -1383,7 +1383,11 @@
       ("l.rotr32" (xa-be-wasm-emit-rotr32 ins fx mc acc))
       ("l.cycles" (xa-be-wasm-emit-nullary-call ins "rt_wasm_clock_ns" (xa-obj-wasm-i64-const 1 nil) fx mc acc))
       ("l.cpu.has" (cons (xa-be-wasm-set d0 126 fx (xa-obj-wasm-i64-const 0 acc)) mc))
-      (("l.fence" "l.spin-hint" "l.icache.flush" "v.zeroupper") (cons acc mc))
+      ("l.fence"
+       (if (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins))
+         (error "unsupported on wasm32: native hardware I/O fence")
+         (cons acc mc)))
+      (("l.spin-hint" "l.icache.flush" "v.zeroupper") (cons acc mc))
       ("l.sys" (xa-be-wasm-emit-sys ins bi ii fx mc acc))
       (("call" "call.u" "call.rt") (xa-be-wasm-emit-call ins bi ii fx mc acc))
       (("call.clo" "h.mv.call") (xa-be-wasm-emit-call-clo ins bi ii fx mc acc))
@@ -1778,7 +1782,8 @@
       (equal op "call.ext") (equal op "call.ext.raw")
       (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper")
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
-           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn")))))
+           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
+           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")))))
 
 ;; Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 (def xa-be-wasm-fn-unsup (fn mc)
@@ -1812,6 +1817,8 @@
            (args (xa-air-inst-args ins))
            (m (cond
                 ((not (xa-be-wasm-op-supported-p op)) (cat "AIR-L op " op))
+                ((and (equal op "l.fence") (xa-air-v-io-fence-ord args (xa-air-inst-attrs ins)))
+                 "native hardware I/O fence")
                 ((equal op "call.ext.raw") (cat "native-only call.ext.raw " (str (xa-air-v-op-arg1 (car args)))))
                 ((equal op "call.ext")
                  (let* ((s (str (xa-air-v-op-arg1 (car args))))

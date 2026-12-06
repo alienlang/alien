@@ -1870,50 +1870,53 @@ def xa_be_x64_inst_may_use_tmp_p(ins):
                                                                                                                                 (
                                                                                                                                     al_equal(op, "l.store") or
                                                                                                                                     (
-                                                                                                                                        al_equal(op, "l.store.rel") or
+                                                                                                                                        al_equal(op, "l.store.vol") or
                                                                                                                                         (
-                                                                                                                                            al_equal(op, "l.store.sc") or
+                                                                                                                                            al_equal(op, "l.store.rel") or
                                                                                                                                             (
-                                                                                                                                                al_equal(op, "l.storex") or
+                                                                                                                                                al_equal(op, "l.store.sc") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(op, "l.tc.load") or
+                                                                                                                                                    al_equal(op, "l.storex") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(op, "l.tc.store") or
+                                                                                                                                                        al_equal(op, "l.tc.load") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(op, "v.load") or
+                                                                                                                                                            al_equal(op, "l.tc.store") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(op, "v.store") or
+                                                                                                                                                                al_equal(op, "v.load") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(op, "v.add") or
+                                                                                                                                                                    al_equal(op, "v.store") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(op, "v.mul") or
+                                                                                                                                                                        al_equal(op, "v.add") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(op, "v.fma") or
+                                                                                                                                                                            al_equal(op, "v.mul") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(op, "v.cmpeq") or
+                                                                                                                                                                                al_equal(op, "v.fma") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(op, "v.cmpgt") or
+                                                                                                                                                                                    al_equal(op, "v.cmpeq") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(op, "v.movemask") or
+                                                                                                                                                                                        al_equal(op, "v.cmpgt") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(op, "v.broadcast") or
+                                                                                                                                                                                            al_equal(op, "v.movemask") or
                                                                                                                                                                                             (
-                                                                                                                                                                                                al_equal(op, "v.reduce") or
+                                                                                                                                                                                                al_equal(op, "v.broadcast") or
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    al_equal(op, "l.eq") or
+                                                                                                                                                                                                    al_equal(op, "v.reduce") or
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        al_equal(op, "l.ne") or
+                                                                                                                                                                                                        al_equal(op, "l.eq") or
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            al_equal(op, "l.lt") or
+                                                                                                                                                                                                            al_equal(op, "l.ne") or
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                al_equal(op, "l.le") or
+                                                                                                                                                                                                                al_equal(op, "l.lt") or
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    al_equal(op, "l.gt") or
+                                                                                                                                                                                                                    al_equal(op, "l.le") or
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        al_equal(op, "l.ge") or
+                                                                                                                                                                                                                        al_equal(op, "l.gt") or
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            al_equal(op, "l.ult") or
-                                                                                                                                                                                                                            (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                                                                                                                                                                                                                            al_equal(op, "l.ge") or
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                al_equal(op, "l.ult") or
+                                                                                                                                                                                                                                (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                                                                                                                                                                                                                            )
                                                                                                                                                                                                                         )
                                                                                                                                                                                                                     )
                                                                                                                                                                                                                 )

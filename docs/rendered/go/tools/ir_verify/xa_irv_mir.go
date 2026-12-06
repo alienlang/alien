@@ -664,8 +664,8 @@ func xavAmirRtDataLblP(lbl any) bool {
 }
 
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
-// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183;
-// rejects Win64 page probe 182); label-bearing ops route to `xav-amir-check-inst-labels`, others straight to `xav-check-inst-bounds`.
+// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
+// I/O fences 186; rejects Win64 probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
 func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
@@ -674,12 +674,14 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 183) ||
+			(op > 186) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
-			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..183: ", alStr(op))
+			(op == 182) ||
+			(op == 184) ||
+			(op == 185)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..186: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -868,6 +870,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": rotate immediate out of 0..63 in op 183")
 				}
+			case 186:
+				if ((alen == 2) && alTruthy(fixnump(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 2)) {
+					return nil
+				} else {
+					return alCat(fnName, "@", alStr(idx), ": fence kind out of 0..2 in op 186")
+				}
 			default:
 				return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
 			}
@@ -1050,7 +1058,7 @@ func xavAmirRwMasks(ins any) any {
 		return alValues(xavBitm(xavI3(ins)), xavBitm(xavI2(ins)), 0, 0)
 	case 148:
 		return alValues((xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0, 0)
-	case 150:
+	case 150, 186:
 		return alValues(0, 0, 0, 0)
 	default:
 		return xavInstRwMasks(ins)

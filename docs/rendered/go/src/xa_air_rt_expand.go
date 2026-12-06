@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1415,6 +1415,9 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
 			return alCons(alSym("i64"), []any{alSym("xa-s-load-w"), w, 0, mode, alHead(sl), nth(1, sl), idx})
+		} else if ((alEq(op, alSym("mmio-load-u32")) || alEq(op, alSym("mmio-load-u64"))) &&
+			alTruthy(xaAirRtSFormP(x, 3))) {
+			return alCons(alSym("i64"), xaAirRtSMmioForm(x, env, fs, nil))
 		} else if (alEq(op, alSym("sizeof")) && alTruthy(xaAirRtSFormP(x, 2))) {
 			return alCons(alSym("i64"), nth(0, xaAirRtSLookupStruct(nth(1, x), env)))
 		} else if (alEq(op, alSym("offsetof")) && alTruthy(xaAirRtSFormP(x, 3))) {
@@ -1752,6 +1755,20 @@ func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any) any {
 	}
 }
 
+// Keeps the slice's raw ABI base for alignment; `ptr` is exactly that same word reinterpreted as a pointer.
+func xaAirRtSMmioForm(x any, env any, fs any, writeP any) any {
+	op := alHead(x)
+	w := func() any { if (alEq(op, alSym("mmio-load-u32")) || alEq(op, alSym("mmio-put-u32!"))) { return 4 }; return 8 }()
+	sl := func() any { if alTruthy(writeP) { return xaAirRtSMutSlice(nth(1, x), env) }; return xaAirRtSSlice(nth(1, x), env) }()
+	idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+	args := []any{w, alHead(sl), nth(1, sl), nth(3, sl), idx}
+	if alTruthy(writeP) {
+		return alCons(alSym("xa-s-mmio-put"), append(args, []any{xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)}))
+	} else {
+		return alCons(alSym("xa-s-mmio-load"), args)
+	}
+}
+
 // Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 // of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
 func xaAirRtSStmt(x any, env any, fs any, brk any) any {
@@ -1803,6 +1820,27 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			return []any{
 				[]any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val},
 				xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs),
+				nil,
+				brk,
+			}
+		} else if ((alEq(op, alSym("mmio-put-u32!")) || alEq(op, alSym("mmio-put-u64!"))) && (n == 4)) {
+			return []any{xaAirRtSMmioForm(x, env, fs, true), fs, nil, brk}
+		} else if ((n == 1) &&
+			alTruthy(xaAirRtInListP(op, []any{alSym("fence-acq"), alSym("fence-rel"), alSym("fence-seq")}))) {
+			return []any{
+				[]any{
+					alSym("fence"),
+					func() any {
+						if alEq(op, alSym("fence-acq")) {
+							return alSym("io-acq")
+						} else if alEq(op, alSym("fence-rel")) {
+							return alSym("io-rel")
+						} else {
+							return alSym("io-seq")
+						}
+					}(),
+				},
+				fs,
 				nil,
 				brk,
 			}
@@ -2057,7 +2095,7 @@ func xaAirRtSCallArgs(args any, kinds any, env any, fs any, seenSl any, acc any)
 	}
 }
 
-// Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+// Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 func xaAirRtSExpandCallLeaf(callee any, args any, env any, fs any) any {
 	cnm := xaAirRtSName(callee)
 	ftbl := xaSbGetVal("xa-s-fns", env)
@@ -2065,29 +2103,79 @@ func xaAirRtSExpandCallLeaf(callee any, args any, env any, fs any) any {
 	if (e == nil) {
 		panic(alCat("Alien-S: unknown call-leaf callee ", cnm))
 	} else {
-		return alCons(alSym("xa-s-call-leaf"), alCons(cnm, xaAirRtSCallArgs(args, alTail(e), env, fs, map[any]any{}, nil)))
+		syncs := xaSbGetVal("xa-s-syncs", env)
+		op := func() any { if alEq(xaSbGetVal(cnm, syncs), alSym("sync")) { return alSym("xa-s-call-leaf-sync") }; return alSym("xa-s-call-leaf") }()
+		return alCons(op, alCons(cnm, xaAirRtSCallArgs(args, alTail(e), env, fs, map[any]any{}, nil)))
 	}
 }
 
-// Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
-func xaAirRtSCollectCalls(stk any, acc any) any {
-	if (stk == nil) {
-		return acc
-	} else if (!pairp(alHead(stk))) {
-		return xaAirRtSCollectCalls(alTail(stk), acc)
-	} else if (alTruthy(xaAirProperListP(alHead(stk))) &&
-		(xaListLen(alHead(stk)) >= 2) &&
-		alEq(alHead(alHead(stk)), alSym("call-leaf")) &&
-		symbolp(nth(1, alHead(stk)))) {
-		cnm := symbolToString(nth(1, alHead(stk)))
-		acc1 := func() any { if alTruthy(xaAirRtInListP(cnm, acc)) { return acc }; return alCons(cnm, acc) }()
-		return xaAirRtSCollectCalls(xaAppendFast(alTail(alTail(alHead(stk))), alTail(stk)), acc1)
+// Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+func xaAirRtSIoOpP(op any) any {
+	return (alEq(op, alSym("fence-acq")) ||
+		alEq(op, alSym("fence-rel")) ||
+		alEq(op, alSym("fence-seq")) ||
+		alEq(op, alSym("mmio-load-u32")) ||
+		alEq(op, alSym("mmio-load-u64")) ||
+		alEq(op, alSym("mmio-put-u32!")) ||
+		alEq(op, alSym("mmio-put-u64!")))
+}
+
+// Pushes let initializers, not bindings themselves: a variable name is not an operator.
+func xaAirRtSPushInits(bindings any, stk any) any {
+	if (!pairp(bindings)) {
+		return stk
 	} else {
-		return xaAirRtSCollectCalls(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+		b := alHead(bindings)
+		return xaAirRtSPushInits(
+			alTail(bindings),
+			func() any { if (pairp(b) && alTruthy(xaAirProperListP(b)) && (xaListLen(b) == 3)) { return alCons(nth(2, b), stk) }; return stk }(),
+		)
 	}
 }
 
-// Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+// Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
+func xaAirRtSCollectDeps(stk any, callees any, sync any) any {
+	if (stk == nil) {
+		return alCons(callees, sync)
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if (!(pairp(x) && alTruthy(xaAirProperListP(x)))) {
+			return xaAirRtSCollectDeps(rest, callees, sync)
+		} else {
+			op := alHead(x)
+			args := alTail(x)
+			if ((alEq(op, alSym("let")) || alEq(op, alSym("let*"))) && pairp(args)) {
+				return xaAirRtSCollectDeps(
+					xaAirRtSPushInits(alHead(args), xaAppendFast(alTail(args), rest)),
+					callees,
+					sync,
+				)
+			} else if (alEq(op, alSym("call-leaf")) && pairp(args) && symbolp(alHead(args))) {
+				nm := symbolToString(alHead(args))
+				cs := func() any { if alTruthy(xaAirRtInListP(nm, callees)) { return callees }; return alCons(nm, callees) }()
+				return xaAirRtSCollectDeps(xaAppendFast(alTail(args), rest), cs, sync)
+			} else {
+				tail := xaAppendFast(args, rest)
+				todo := func() any { if pairp(op) { return alCons(op, tail) }; return tail }()
+				return xaAirRtSCollectDeps(todo, callees, alOr(sync, func() any { return xaAirRtSIoOpP(op) }))
+			}
+		}
+	}
+}
+
+// Queries already-completed callees in dependency order to propagate synchronization transitively.
+func xaAirRtSSyncCalleeP(callees any, state any) any {
+	if (callees == nil) {
+		return nil
+	} else if alEq(xaSbGetVal(alHead(callees), state), alSym("sync")) {
+		return true
+	} else {
+		return xaAirRtSSyncCalleeP(alTail(callees), state)
+	}
+}
+
+// Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
 func xaAirRtSDagDfs(stk any, edges any, state any) any {
 	if (stk == nil) {
 		return state
@@ -2095,16 +2183,35 @@ func xaAirRtSDagDfs(stk any, edges any, state any) any {
 		top := alHead(stk)
 		kind := alHead(top)
 		nm := alTail(top)
+		mark := xaSbGetVal(nm, state)
 		if alEq(kind, alSym("done")) {
-			return xaAirRtSDagDfs(alTail(stk), edges, xaSbPut(nm, alSym("black"), state))
-		} else if alEq(xaSbGetVal(nm, state), alSym("gray")) {
+			dep := xaSbGetVal(nm, edges)
+			sync := alAnd(
+				pairp(dep),
+				func() any {
+					return alOr(alTail(dep), func() any { return xaAirRtSSyncCalleeP(alHead(dep), state) })
+				},
+			)
+			return xaAirRtSDagDfs(
+				alTail(stk),
+				edges,
+				xaSbPut(
+					nm,
+					func() any { if alTruthy(sync) { return alSym("sync") }; return alSym("nosync") }(),
+					state,
+				),
+			)
+		} else if alEq(mark, alSym("gray")) {
 			panic(alCat("Alien-S: recursive call-leaf cycle involving ", nm))
-		} else if alEq(xaSbGetVal(nm, state), alSym("black")) {
+		} else if (!(mark == nil)) {
 			return xaAirRtSDagDfs(alTail(stk), edges, state)
 		} else {
-			callees := xaSbGetVal(nm, edges)
+			dep := xaSbGetVal(nm, edges)
 			return xaAirRtSDagDfs(
-				xaAirRtSPushVisits(callees, alCons(alCons(alSym("done"), nm), alTail(stk))),
+				xaAirRtSPushVisits(
+					func() any { if pairp(dep) { return alHead(dep) }; return nil }(),
+					alCons(alCons(alSym("done"), nm), alTail(stk)),
+				),
 				edges,
 				xaSbPut(nm, alSym("gray"), state),
 			)
@@ -2121,10 +2228,10 @@ func xaAirRtSPushVisits(cs any, stk any) any {
 	}
 }
 
-// Checks every leaf in `names` for acyclicity in `edges`.
+// Checks every leaf and returns the finalized name-to-sync-mark map.
 func xaAirRtSCheckDag(names any, edges any, state any) any {
 	if (names == nil) {
-		return true
+		return state
 	} else {
 		return xaAirRtSCheckDag(
 			alTail(names),
@@ -2153,12 +2260,12 @@ func xaAirRtSScanMod(forms any, stbl any, ftbl any, edges any, defs any, names a
 			dup := func() any { if (xaSbGet(nm, ftbl) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate leaf def ", nm)) }() }()
 			kinds := xaAirRtSParamKinds(nth(2, f), nil, 0)
 			src := alTail(alTail(alTail(alTail(alTail(f)))))
-			cs := xaAirRtSCollectCalls(src, nil)
+			dep := xaAirRtSCollectDeps(src, nil, nil)
 			return xaAirRtSScanMod(
 				alTail(forms),
 				stbl,
 				xaSbPut(nm, kinds, ftbl),
-				xaSbPut(nm, cs, edges),
+				xaSbPut(nm, dep, edges),
 				alCons(f, defs),
 				alCons(nm, names),
 			)
@@ -2169,7 +2276,7 @@ func xaAirRtSScanMod(forms any, stbl any, ftbl any, edges any, defs any, names a
 }
 
 // Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-func xaAirRtSExpandIn(form any, stbl any, ftbl any) any {
+func xaAirRtSExpandIn(form any, stbl any, ftbl any, syncs any) any {
 	if (!(pairp(form) &&
 		alTruthy(xaAirProperListP(form)) &&
 		(xaListLen(form) >= 6) &&
@@ -2184,7 +2291,7 @@ func xaAirRtSExpandIn(form any, stbl any, ftbl any) any {
 		src := alTail(alTail(alTail(alTail(alTail(form)))))
 		env0 := xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2, form), nil)), nth(0, p))
 		env1 := func() any { if (stbl == nil) { return env0 }; return xaSbPut("xa-s-structs", stbl, env0) }()
-		env := func() any { if (ftbl == nil) { return env1 }; return xaSbPut("xa-s-fns", ftbl, env1) }()
+		env := func() any { if (ftbl == nil) { return env1 }; return xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)) }()
 		body := nth(0, xaAirRtSStmts(src, env, nil, alSym("none"), nil, nil))
 		ptrs := nth(2, p)
 		stmts := func() any { if (ptrs == nil) { return body }; return []any{alCons(alSym("let"), alCons(ptrs, body))} }()
@@ -2204,11 +2311,11 @@ func xaAirRtSExpandIn(form any, stbl any, ftbl any) any {
 
 // Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
 func xaAirRtSExpand(form any) any {
-	return xaAirRtSExpandIn(form, nil, nil)
+	return xaAirRtSExpandIn(form, nil, nil, nil)
 }
 
 // Expands all def forms in a scanned module into routine ASTs in declaration order.
-func xaAirRtSExpandDefs(defs any, stbl any, ftbl any, acc any) any {
+func xaAirRtSExpandDefs(defs any, stbl any, ftbl any, syncs any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
 	} else {
@@ -2216,7 +2323,8 @@ func xaAirRtSExpandDefs(defs any, stbl any, ftbl any, acc any) any {
 			alTail(defs),
 			stbl,
 			ftbl,
-			alCons(xaAirRtSExpandIn(alHead(defs), stbl, ftbl), acc),
+			syncs,
+			alCons(xaAirRtSExpandIn(alHead(defs), stbl, ftbl, syncs), acc),
 		)
 	}
 }
@@ -2229,7 +2337,7 @@ func xaAirRtSExpandMod(forms any) any {
 	edges := nth(2, sc)
 	defs := nth(3, sc)
 	names := nth(4, sc)
-	dagOk := xaAirRtSCheckDag(names, edges, map[any]any{})
-	return xaAirRtSExpandDefs(defs, stbl, ftbl, nil)
+	syncs := xaAirRtSCheckDag(names, edges, map[any]any{})
+	return xaAirRtSExpandDefs(defs, stbl, ftbl, syncs, nil)
 }
 

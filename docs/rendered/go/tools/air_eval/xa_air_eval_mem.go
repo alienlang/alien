@@ -1000,6 +1000,7 @@ func xaireOpTakesType0P(op string) bool {
 	return (alEqual(op, "l.load") ||
 		alEqual(op, "l.load.imm") ||
 		alEqual(op, "l.load.vol") ||
+		alEqual(op, "l.store.vol") ||
 		alEqual(op, "l.store") ||
 		alEqual(op, "l.loadx") ||
 		alEqual(op, "l.storex") ||

@@ -710,6 +710,7 @@ func xaAirOpTakesType0P(op any) any {
 		alEqual(op, "l.load.imm") ||
 		alEqual(op, "l.load.vol") ||
 		alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
 		alEqual(op, "l.loadx") ||
 		alEqual(op, "l.storex") ||
 		alEqual(op, "l.load.acq") ||

@@ -2236,7 +2236,7 @@ func xaireEvalLMem(inst XaaeAnyList, st XaaeState) any {
 						}(),
 					)
 				}
-			case "l.store", "l.store.rel", "l.store.sc", "l.store.wb":
+			case "l.store", "l.store.vol", "l.store.rel", "l.store.sc", "l.store.wb":
 				mr := xaireExtractMtyAndRest(
 					args,
 					func() any { if alEqual(op, "l.store.wb") { return "val" }; return nil }(),

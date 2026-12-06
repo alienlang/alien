@@ -625,6 +625,7 @@ def xav_air_mir_pos_group_03() -> list[Any]:
         xav_amir_pos("air-mir-pos-o2r37-prefixed-value-slots", "xfn_o2r37_pos_3", 2, True, [0, "xfn_o2r37_pos_3"], [18, 5], [1, 5, 4], [20, 2], [12, 4, 16], [142, 5, -16, 7], [142, 5, -24, 7], [16, 0, "std_xsym_1"], [3, 5, -16, 0], [16, 0, "o1a2b3c4d_2_xq_3"], [3, 5, -24, 0], [9, "rt_b_cons"], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0, True, [0, "xfn_o2r37_pos_4"], [18, 5], [1, 5, 4], [20, 0], [15, 11, "xfn:foo_xjtbl_1"], [59, 11], [15, 11, "std_xfn:foo_xclo_1"], [59, 11], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0, True, [0, "xfn_r16r_pos_1"], [1, 0, 7], [183, 0, 33], [1, 1, 6], [183, 1, 1], [183, 1, 63], [21]),
+        xav_amir_pos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0, True, [0, "xfn_s2_pos_1"], [1, 0, 7], [186, 0], [186, 1], [186, 2], [21]),
         xav_amir_pos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0, True, [0, "xfn_o2r37_pos_5"], [18, 5], [1, 5, 4], [20, 0], [7, 30], [0, ".Ldat_o2r37_pos_5"], [47, "xstr_0"], [47, "xfn_o2r37_pos_5"], [47, "std_xclo:foo_xfn_1"], [0, 30], [1, 4, 5], [19, 5], [21]),
         cons(
             "air-pos-r28-builtin-clo-strbuf-fd",
@@ -3082,7 +3083,7 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..186: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
         cons(
@@ -3104,7 +3105,10 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
         cons(
             "air-mir-neg-w10-nhr-trap-before-save",
             "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"
-        )
+        ),
+        cons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
+        cons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
+        cons("air-mir-neg-s2-fence-extra-arg", "xfn_s2_686@2: fence kind out of 0..2 in op 186")
     ]
 
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
