@@ -402,19 +402,22 @@
              (ty (unify-col-type (car cs) (cdr cs) (s/DwI64))))
         (if (null ty) nil (unify-types-lp lr rr (fx+ c 1) n (pvec-push acc ty))))))
 
-  ;; Types and rows of a set-operation result: every column gets the type unified over both operands lr and rr (so
-  ;; INTERSECT and EXCEPT type their output like UNION does) and every value of combined is converted to it, so a
-  ;; column never mixes integer and float variants (which a CTE would then store as zeros); an incompatible mixture
-  ;; is a type error.
-  (def unify-setop-rows ((lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal))) (combined (list (pvec s/DwVal))) (n i64))
-    -> (res/Result (pair (pvec s/DwType) (list (pvec s/DwVal))) s/DwErr)
+  ;; Types and converted operands of a set operation: every column gets the type unified over both operands lr and rr
+  ;; (so INTERSECT and EXCEPT type their output like UNION does) and the values of both operands are converted to it
+  ;; before any rows are compared, as SQL casts set-operation operands to the result column type first. Integers
+  ;; beyond 2^53 that become the same float are then one value (no duplicate UNION rows, no EXCEPT row equal to an
+  ;; excluded one), and a column never mixes integer and float variants (which a CTE would store as zeros). An
+  ;; incompatible mixture is a type error. Returns (types . (converted-lr . converted-rr)).
+  (def unify-setop-rows ((lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal))) (n i64))
+    -> (res/Result (pair (pvec s/DwType) (pair (list (pvec s/DwVal)) (list (pvec s/DwVal)))) s/DwErr)
     (let ((tys (unify-types-lp lr rr 0 n (pvec-empty))))
       (if (null tys)
         (res/Err (s/DwErrTypeError "set operation operands have incompatible column types"))
-        (res/Ok (cons tys (coerce-rows-lp combined tys n nil))))))
+        (res/Ok (cons tys (cons (coerce-rows-lp lr tys n nil) (coerce-rows-lp rr tys n nil)))))))
 
   ;; True when exp.dw.column/dw-build-table-from-rows stores every class in mask losslessly in a column of type ty
-  ;; (other values would silently become 0, 0.0, false or "").
+  ;; (other values would silently become 0, 0.0, false or "", F64 values would be rounded or overflow to infinity in
+  ;; an F32 column, and strings and bytes would silently share one column).
   (def- type-holds-mask ((ty s/DwType) (mask i64) (sc i64)) -> bool
     (match ty
       (s/DwI64 (mask-within mask 6))
@@ -422,11 +425,11 @@
       (s/DwI32 (mask-within mask 2))
       (s/DwDate32 (mask-within mask 2))
       (s/DwF64 (mask-within mask 30))
-      (s/DwF32 (mask-within mask 24))
+      (s/DwF32 (mask-within mask 8))
       (s/DwBool (mask-within mask 32))
-      (s/DwStrDict (mask-within mask 192))
-      (s/DwStrView (mask-within mask 192))
-      (s/DwBytes (mask-within mask 192))
+      (s/DwStrDict (mask-within mask 64))
+      (s/DwStrView (mask-within mask 64))
+      (s/DwBytes (mask-within mask 128))
       ((s/DwDec64 s0) (and (mask-within mask 256) (or (fx= sc -1) (fx= sc s0))))
       (_ (fx= mask 0))))
 

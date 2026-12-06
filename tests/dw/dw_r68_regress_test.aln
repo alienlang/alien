@@ -10,6 +10,12 @@
 ;;; than seven set operations failed as "nesting"; and ORDER BY over set-op, window and sketch results reordered equal
 ;;; keys.
 ;;; "control:" checks pin the unchanged neighbouring behaviour; "guard:" checks pin the new fail-closed bounds.
+;;;
+;;; Groups 8 and 9 hold the round-70 reproducers, which failed on the round-68 fix (commit b2bf17e85): set operations
+;;; compared rows before converting them to the unified column type, so integers beyond 2^53 that become the same
+;;; float stayed distinct (duplicate UNION rows, EXCEPT keeping a value equal to an excluded one, INTERSECT missing
+;;; it); and dw-sql-materialize-table kept an F32 column for F64 values (1e100 became +inf) and let strings and
+;;; bytes share a string or bytes column.
 
 (import result :as res)
 (import exp.dw.schema :as s)
@@ -377,6 +383,77 @@
            "[I1,I1,I1][I2,I1,I2][I3,I1,I3][I4,I2,I4][I5,I2,I5][I6,I3,I6]"))))
 
 ;; ---------------------------------------------------------------------------
+;; 8. Round 70: set operations compare values after numeric promotion
+;; ---------------------------------------------------------------------------
+
+;; Both operands are converted to the unified column type before rows are compared (SQL casts set-operation operands
+;; to the result type first), so integers beyond 2^53 that become the same float are one value.
+(def- t-setop-promote-first ((cat0 (map str c/DwTable)) (tl Tally)) -> Tally
+  (->> tl
+    (ckq "repro: UNION of 2^53 + 1 and 2^53 as a float is one F64 row" cat0
+         "SELECT 9007199254740993 AS x UNION SELECT 9007199254740992.0 AS x" "[F9.007199254740992e+15]")
+    (ckq "repro: a UNION chain yields no duplicate rows after promotion" cat0
+         "SELECT 1152921504606846975 AS x UNION SELECT 1152921504606846974 AS x UNION SELECT 1.5 AS x"
+         "[F1.152921504606847e+18][F1.5]")
+    (ckq "repro: EXCEPT removes a value equal to the right operand after promotion" cat0
+         "SELECT 9007199254740993 AS x EXCEPT SELECT 9007199254740992.0 AS x" "")
+    (ckq "repro: INTERSECT keeps a value equal to the right operand after promotion" cat0
+         "SELECT 9007199254740993 AS x INTERSECT SELECT 9007199254740992.0 AS x" "[F9.007199254740992e+15]")
+    (ckq "repro: EXCEPT ALL removes one promoted copy per right row" cat0
+         "SELECT 9007199254740993 AS x UNION ALL SELECT 9007199254740993 AS x EXCEPT ALL SELECT 9007199254740992.0 AS x"
+         "[F9.007199254740992e+15]")
+    (ckq "repro: a CTE over the promoted UNION holds one row" cat0
+         "WITH u AS (SELECT 9007199254740993 AS x UNION SELECT 9007199254740992.0 AS x) SELECT COUNT(*) AS n FROM u" "[I1]")
+    (ckq "control: UNION ALL keeps both promoted rows" cat0
+         "SELECT 9007199254740993 AS x UNION ALL SELECT 9007199254740992.0 AS x" "[F9.007199254740992e+15][F9.007199254740992e+15]")
+    (ckq "control: an integer-only UNION keeps distinct integers beyond 2^53" cat0
+         "SELECT 9007199254740993 AS x UNION SELECT 9007199254740992 AS x" "[I9007199254740993][I9007199254740992]")
+    (ckq "control: an integer-only EXCEPT keeps an integer that differs beyond 2^53" cat0
+         "SELECT 9007199254740993 AS x EXCEPT SELECT 9007199254740992 AS x" "[I9007199254740993]")))
+
+;; ---------------------------------------------------------------------------
+;; 9. Round 70: materialization keeps a declared type only when it is lossless
+;; ---------------------------------------------------------------------------
+
+;; One single-value row per value.
+(def- one-rows ((vs (list s/DwVal)) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (null vs) (reverse acc) (one-rows (cdr vs) (cons (s/dw-pvec-from-list (list (car vs))) acc))))
+
+;; A one-column result named x declared ty, one row per value of vs.
+(def- one-col ((ty s/DwType) (vs (list s/DwVal))) -> e/DwSqlResult
+  (e/make-dwsqlresult (s/dw-pvec-from-list (list "x")) (s/dw-pvec-from-list (list ty)) (one-rows vs nil)))
+
+;; Rows of materialized table nm read back through SQL and the column type it was built with ("<rows> <type>"), or
+;; ERR <message>.
+(def- materialize-typed ((nm str) (qr e/DwSqlResult)) -> str
+  (match (e/dw-sql-materialize-table nm qr)
+    ((res/Err er) (cat "ERR " (s/dw-err-msg er)))
+    ((res/Ok tbl) (cat (q (map-put (make-map) nm tbl) (cat "SELECT * FROM " nm)) " "
+                       (show-type (s/dwcoldef-type (pvec-ref (s/dwschema-cols (c/dwtable-schema tbl)) 0)))))))
+
+;; F32 never narrows an F64 value (1e100 would become +inf), and strings and bytes never share a column.
+(def- t-materialize-lossless ((tl Tally)) -> Tally
+  (->> tl
+    (ck "repro: an F32-declared column holding 1e100 materializes as F64 instead of +inf"
+        (equal (materialize-typed "m3" (one-col (s/DwF32) (list (vf 1.0e100)))) "[F1.0e+100] F64"))
+    (ck "repro: an F32-declared column holding an F64 value that f32 would round is promoted to F64"
+        (equal (materialize-typed "m4" (one-col (s/DwF32) (list (vf 0.1)))) "[F0.1] F64"))
+    (ck "control: an F32-declared column holding F32 values stays F32"
+        (equal (materialize-typed "m5" (one-col (s/DwF32) (list (s/DwValF32 1.5)))) "[G1.5] F32"))
+    (ck "repro: a STR-declared column holding bytes materializes as BYTES"
+        (equal (materialize-typed "m6" (one-col (s/DwStrView) (list (s/DwValBytes "abc")))) "[Yabc] BYTES"))
+    (ck "repro: a STR-declared column mixing strings and bytes fails closed"
+        (fx>= (string-find (materialize-typed "m7" (one-col (s/DwStrView) (list (s/DwValStr "abc") (s/DwValBytes "def"))))
+                           "ERR type-error" 0)
+              0))
+    (ck "repro: a BYTES-declared column holding a string materializes as a string column"
+        (equal (materialize-typed "m8" (one-col (s/DwBytes) (list (s/DwValStr "xyz")))) "[Sxyz] STR"))
+    (ck "control: a DICT-declared string column keeps its type and strings"
+        (equal (materialize-typed "m9" (one-col (s/DwStrDict) (list (s/DwValStr "k")))) "[Sk] DICT"))
+    (ck "control: a BYTES-declared column holding bytes stays BYTES"
+        (equal (materialize-typed "m10" (one-col (s/DwBytes) (list (s/DwValBytes "b")))) "[Yb] BYTES"))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -399,7 +476,9 @@
                (t-lag-default cat0)
                (t-lag-null cat0)
                (t-setop-chain cat0)
-               (t-stable-sort cat0))))
+               (t-stable-sort cat0)
+               (t-setop-promote-first cat0)
+               (t-materialize-lossless))))
     (if (null (tally-fails tl))
       (cat "DW_R68_OK ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "dw_r68_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
