@@ -19,10 +19,10 @@ For updates follow [@yarivs](http://x.com/yarivs).
 ## Highlights
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **20.4x–59.7x faster** than C `-O2` / Rust `-O` (~43 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **5.95x**, Node.js by up to **9.65x**, Go by up to **3.21x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([compile & runtime benchmarks](#compile-time--runtime)).
+- **Fast Compilation & Native Speed**: Compiles **30.5x–58.9x faster** than C `-O2` / Rust `-O` (~37 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **5.80x**, Node.js by up to **9.25x**, Go by up to **3.13x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([compile & runtime benchmarks](#compile-time--runtime)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (fewest of all 7 benchmarked languages, including Python) and keeping cold compiles around **~43 ms** ([token charts](#verifiability--token-efficiency), [compile benchmarks](#compile-time--runtime)).
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs eliminate parser ceremony and ownership boilerplate, using **1.5x–1.9x fewer LLM tokens** than Node.js, Go, Rust, and C11 (fewest of all 7 benchmarked languages, including Python) and keeping cold compiles around **~37 ms** ([token charts](#verifiability--token-efficiency), [compile benchmarks](#compile-time--runtime)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** concurrency benchmarks across 6 languages (**71.0 ns/hop** ping-pong, **633.0k req/s** HTTP/1.1 keep-alive, **50,000** live actors at **1.54 KB/actor**), unifying zero-copy fork-join (`par-let`/`pmap`/`pfold`), distributed actors, and opt-in ACR networking (TLS 1.3, HTTP/1.1/2/3, QUIC, WebSocket, gRPC, Raft, CRDTs; [Concurrency Guide](docs/concurrency-guide.md), [concurrency benchmarks](#concurrency---acr-vs-go-erlang-nodejs-c--rust)).
