@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 34 fns, 0 structs | 0 effectful]
 
 /// Stage-0 tail-recursive reverse-prepend helper for assembling Wave 2 Sandbox routine lists.
 pub fn xa_air_rt_w2s_rev_prepend(xs: Val, acc: Val) -> Val {
@@ -5638,6 +5638,233 @@ pub fn xa_air_rt_w2s_pool_routines() -> Val {
     xa_air_rt_w2s_concat(vec![xa_air_rt_w2s_pool_part_01(), xa_air_rt_w2s_pool_part_02()])
 }
 
+/// Returns the soft main-nursery huge-page routines: the soft young space of a program that stays small keeps 4 KiB
+/// pages instead of faulting a partly used 2 MiB page past the hinted boundary of the main nursery reservation.
+pub fn xa_air_rt_w2s_nursery_thp_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w2s_nursery_soft_init",
+            vec![vec![sym("base"), sym("i64")], vec![sym("nb"), sym("i64")], vec![sym("nsz"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("e"),
+                        sym("i64"),
+                        vec![sym("+"), sym("nb"), vec![sym("call"), "rt_w1s_nursery_soft0", sym("nsz")]]
+                    ],
+                    vec![sym("thp"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("base"), 4194303], -2097152]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("u<="), sym("e"), sym("thp")],
+                        vec![sym("u>="), sym("e"), vec![sym("+"), sym("nb"), sym("nsz")]]
+                    ],
+                    vec![sym("ret"), sym("e")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("u>="), sym("thp"), vec![sym("+"), sym("nb"), 65536]],
+                    vec![sym("ret"), sym("thp")]
+                ],
+                vec![
+                    sym("call-void"),
+                    "rt_w2s_thp_advise",
+                    vec![sym("and"), vec![sym("+"), sym("nb"), 2097151], -2097152],
+                    vec![sym("and"), vec![sym("+"), sym("e"), 2097151], -2097152],
+                    15
+                ],
+                vec![sym("ret"), sym("e")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_thp_advise",
+            vec![vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")], vec![sym("advice"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("linux-kernel"),
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("tcb"), sym("i64"), vec![sym("tc-load"), sym("base")]]],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("u<"), sym("lo"), sym("hi")],
+                                vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                vec![
+                                    sym("=="),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tcb"), 122888]], 0],
+                                    0
+                                ],
+                                vec![
+                                    sym("=="),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tcb"), 123000]], 0],
+                                    0
+                                ],
+                                vec![
+                                    sym("=="),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                                    0
+                                ]
+                            ],
+                            vec![
+                                sym("sys-void"),
+                                sym("madvise"),
+                                sym("lo"),
+                                vec![sym("-"), sym("hi"), sym("lo")],
+                                sym("advice")
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("portable"), vec![sym("ret")]]
+            ]
+        ]
+    ]
+}
+
+/// Returns the static quote image prefault routines that a program's `xa-qs-prefault-ir` / `xa_qs_chk` stubs call.
+pub fn xa_air_rt_w2s_qs_prefault_routines() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w2s_qs_prefault",
+            vec![vec![sym("pf"), sym("i64")], vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("or"),
+                    vec![
+                        sym("!="),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_opt_sbworker"]], 0],
+                        0
+                    ],
+                    vec![
+                        sym("!="),
+                        vec![sym("call"), "rt_w1s_env_flag1", vec![sym("data"), "rt_d_w1s_env_noprefault"], 18],
+                        0
+                    ]
+                ],
+                vec![sym("ret")]
+            ],
+            vec![
+                sym("store"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 176]],
+                0,
+                1
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("rb"),
+                        sym("i64"),
+                        vec![
+                            sym("load-acq"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_base"]],
+                            0
+                        ]
+                    ],
+                    vec![
+                        sym("re"),
+                        sym("i64"),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                    ],
+                    vec![sym("start"), sym("i64"), vec![sym("+"), sym("rb"), 524288]],
+                    vec![
+                        sym("e0"),
+                        sym("i64"),
+                        vec![
+                            sym("+"),
+                            vec![
+                                sym("+"),
+                                sym("rb"),
+                                vec![sym("call"), "rt_w1s_nursery_soft0", vec![sym("tc-load"), sym("nursery-size")]]
+                            ],
+                            1048576
+                        ]
+                    ],
+                    vec![
+                        sym("e1"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("u<"), sym("e0"), sym("re")], sym("e0"), sym("re")]
+                    ],
+                    vec![
+                        sym("end"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![sym("u<"), vec![sym("+"), sym("start"), 67108864], sym("e1")],
+                            vec![sym("+"), sym("start"), 67108864],
+                            sym("e1")
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("!="), sym("rb"), 0],
+                        vec![sym("u<"), sym("start"), sym("end")],
+                        vec![sym("=="), vec![sym("call"), "rt_w1s_init_code_span"], 0]
+                    ],
+                    vec![sym("call-void"), "rt_w1s_helper_spawn", 1, sym("start"), sym("end")]
+                ]
+            ],
+            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("pf")], 0, 1],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_w1s_compile_run_p"], 0],
+                vec![sym("call-void"), "rt_w2s_qs_pf_kick", sym("pf"), sym("lo"), sym("hi")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w2s_qs_pf_kick",
+            vec![vec![sym("pf"), sym("i64")], vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("pf")], 0], 1],
+                    vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2]
+                ],
+                vec![
+                    sym("let-mv"),
+                    vec![vec![sym("old"), sym("i64")], vec![sym("ok"), sym("b1")]],
+                    vec![sym("cas"), sym("i64"), vec![sym("i64->ptr"), sym("pf")], 0, 1, 2],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("old"), 1],
+                        vec![sym("call-void"), "rt_w1s_helper_spawn", 1, sym("lo"), sym("hi")]
+                    ]
+                ]
+            ],
+            vec![sym("ret")]
+        ]
+    ]
+}
+
 /// Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
 /// Groups guard, jev, and sb live in xa_air_rt_w2_sb_iso.aln; the rest live here.
 pub fn xa_air_rt_w2s_routines() -> Val {
@@ -5649,7 +5876,9 @@ pub fn xa_air_rt_w2s_routines() -> Val {
             xa_air_rt_w2s_sb_routines(),
             xa_air_rt_w2s_iso_codec_routines(),
             xa_air_rt_w2s_iso_routines(),
-            xa_air_rt_w2s_pool_routines()
+            xa_air_rt_w2s_pool_routines(),
+            xa_air_rt_w2s_nursery_thp_routines(),
+            xa_air_rt_w2s_qs_prefault_routines()
         ]
     ), None)
 }

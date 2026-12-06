@@ -1,0 +1,335 @@
+;;; tests/exp_git_scale_test.aln -- Hostile bomb/cycle/deep-chain and scale timing gates for exp.git*
+;;; Run: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/exp_git_scale_test.aln --run main
+
+(import result :as res)
+(import exp.deflate :as zlib)
+(import exp.crypto_hash :as ch)
+(import exp.git_obj :as obj)
+(import exp.git_pack :as pk)
+(import exp.git_index :as ix)
+(import exp.git_rev :as rev)
+(import exp.git :as g)
+
+;; Assert condition ok, raising label on failure.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "exp_git_scale_test failed: " label))))
+
+;; Append a big-endian u16 to an affine strbuf.
+(def- push-be16 ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+;; Append a big-endian u32 to an affine strbuf.
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Append a LEB128 unsigned integer to an affine strbuf.
+(def- push-leb128 ((sb !strbuf) (v i64)) -> !strbuf
+  (let ((lo (fxand v 127))
+        (rest (fxshr v 7)))
+    (if (fx= rest 0)
+      (strbuf-push-byte! sb lo)
+      (push-leb128 (strbuf-push-byte! sb (fxor lo 128)) rest))))
+
+;; Encode a pack entry header (3-bit type code + variable-length uncompressed size).
+(def- encode-pack-hdr ((tcode i64) (sz i64)) -> str
+  (let* ((b0 (fxor (fxshl (fxand tcode 7) 4) (fxand sz 15)))
+         (rest (fxshr sz 4)))
+    (if (fx= rest 0)
+      (bytes-byte b0)
+      (strbuf-to-str (push-leb128 (strbuf-push-byte! (strbuf-new 10) (fxor b0 128)) rest)))))
+
+;; Encode a Git OFS_DELTA negative base offset into bytes.
+(def- encode-ofs-bytes ((v i64) (acc (list i64))) -> (list i64)
+  (let ((rem (fx- (fxshr v 7) 1)))
+    (if (fx< rem 0) acc (encode-ofs-bytes rem (cons (fxor (fxand rem 127) 128) acc)))))
+
+;; Append a list of byte values to sb.
+(def- push-blist ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-blist (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+;; Encode a positive OFS_DELTA negative offset.
+(def- encode-ofs-delta ((neg i64)) -> str
+  (strbuf-to-str (push-blist (strbuf-new 10) (encode-ofs-bytes neg (list (fxand neg 127))))))
+
+;; Double string s k times to produce 2^k repetitions quickly.
+(def- double-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+
+;; Build a synthetic delta stream copying n bytes from base[0..n).
+(def- make-copy-delta ((n i64)) -> str
+  (let* (((sb !strbuf) (push-leb128 (push-leb128 (strbuf-new 32) n) n))
+         ((sb !strbuf) (strbuf-push-byte! sb 144))
+         ((sb !strbuf) (strbuf-push-byte! sb n)))
+    (strbuf-to-str sb)))
+
+;; Finalize a packfile body by appending its 20-byte SHA-1 trailer.
+(def- finish-pack ((cnt i64) (entries str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 32 (len entries))))
+         ((sb !strbuf) (strbuf-push-str! sb "PACK"))
+         ((sb !strbuf) (push-be32 sb 2))
+         ((sb !strbuf) (push-be32 sb cnt))
+         ((sb !strbuf) (strbuf-push-str! sb entries))
+         (body (strbuf-to-str sb)))
+    (cat body (ch/sha1 body))))
+
+;; Append n chained OFS_DELTA entries of identity delta onto sb, returning (entries-bytes . last-offset).
+(def- build-deep-chain ((i i64) (n i64) (prev-off i64) (cur-off i64) (delta-z str) (delta-len i64)
+                        (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i n)
+    (cons (strbuf-to-str sb) prev-off)
+    (let* ((ent (cat (encode-pack-hdr 6 delta-len) (encode-ofs-delta (fx- cur-off prev-off)) delta-z))
+           (next-off (fx+ cur-off (len ent))))
+      (build-deep-chain (fx+ i 1) n cur-off next-off delta-z delta-len (strbuf-push-str! sb ent)))))
+
+;; Verify all hostile bomb, cycle, and deep-chain inputs are rejected quickly without raising.
+(def- run-bombs () -> str !io
+  (let* ((zeros-16m (double-str "0000000000000000" 20))
+         (loose-bomb (zlib/zlib-compress (cat "blob 16777216" (bytes-byte 0) zeros-16m)))
+         (zlib-bomb (zlib/zlib-compress zeros-16m))
+         (pack-bomb (finish-pack 1 (cat (encode-pack-hdr 3 100) zlib-bomb)))
+         (pack-hdr-bomb (cat "PACK" (strbuf-to-str (push-be32 (push-be32 (strbuf-new 8) 2) 100000000))
+                             (double-str "A" 4) "AAAA"))
+         (d10 (make-copy-delta 10))
+         (dz (zlib/zlib-compress d10))
+         (base-ent (cat (encode-pack-hdr 3 10) (zlib/zlib-compress "0123456789")))
+         (chain-pr (build-deep-chain 0 120 12 (fx+ 12 (len base-ent)) dz (len d10)
+                                     (strbuf-push-str! (strbuf-new 4096) base-ent)))
+         (deep-pack (finish-pack 121 (car chain-pr)))
+         (deep-last-off (cdr chain-pr))
+         (oa (g/git-hash-object (obj/GitBlob) "cycA"))
+         (ob (g/git-hash-object (obj/GitBlob) "cycB"))
+         (oc (g/git-hash-object (obj/GitBlob) "cycC"))
+         (ce0 (cat (encode-pack-hdr 7 (len d10)) ob dz))
+         (ce1 (cat (encode-pack-hdr 7 (len d10)) oc dz))
+         (ce2 (cat (encode-pack-hdr 7 (len d10)) oa dz))
+         (cyc-pack (finish-pack 3 (cat ce0 ce1 ce2)))
+         (delta-size-bomb (strbuf-to-str (push-leb128 (push-leb128 (strbuf-new 16) 10) 67108865)))
+         (dirc-bomb (cat "DIRC" (strbuf-to-str (push-be32 (push-be32 (strbuf-new 8) 2) 50000000))
+                         (double-str "0" 5)))
+         (idx-bomb (cat (strbuf-to-str (push-be32 (push-be32 (strbuf-new 8) 4285812579) 2))
+                        (double-str (strbuf-to-str (push-be32 (strbuf-new 4) 100000000)) 8)
+                        (double-str "0" 6)))
+         (lim64k (obj/limits-with-max-decompressed-bytes (g/default-limits) 65536))
+         (t0 (sys-time-ns))
+         (r1 (g/parse-loose-object-with loose-bomb nil lim64k))
+         (t1 (sys-time-ns))
+         (r2 (g/pack-list-entries pack-bomb))
+         (t2 (sys-time-ns))
+         (r3 (g/pack-parse-header pack-hdr-bomb))
+         (t3 (sys-time-ns))
+         (r4 (pk/pack-read-at-with deep-pack 0 deep-last-off nil (g/fast-limits) (pk/pack-cache-new 32 65536) 0
+                                   (lambda ((s0 i64) (o str) (d i64) (ao (map i64 bool)) (ai (map str bool))
+                                            (c pk/GitPackCache))
+                                     -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+                                     (res/Err "git: no ref"))))
+         (t4 (sys-time-ns))
+         (r5 (g/pack-list-entries cyc-pack))
+         (t5 (sys-time-ns))
+         (r6 (g/apply-delta "0123456789" delta-size-bomb 67108864))
+         (t6 (sys-time-ns))
+         (r7 (g/index-parse dirc-bomb))
+         (t7 (sys-time-ns))
+         (r8 (g/idx-parse idx-bomb))
+         (t8 (sys-time-ns))
+         (b1 (fx- t1 t0)) (b2 (fx- t2 t1)) (b3 (fx- t3 t2)) (b4 (fx- t4 t3))
+         (b5 (fx- t5 t4)) (b6 (fx- t6 t5)) (b7 (fx- t7 t6)) (b8 (fx- t8 t7)))
+    (and
+      (check (res/err-p r1) "loose zlib bomb err")
+      (check (res/err-p r2) "pack zlib bomb err")
+      (check (res/err-p r3) "pack header count bomb err")
+      (check (res/err-p r4) "deep ofs-delta chain err")
+      (check (res/err-p r5) "3-node ref-delta cycle err")
+      (check (res/err-p r6) "delta size bomb err")
+      (check (res/err-p r7) "dirc count bomb err")
+      (check (res/err-p r8) "idx count bomb err")
+      (check (fx< b1 25000000) "loose bomb < 25ms")
+      (check (fx< b2 25000000) "pack bomb < 25ms")
+      (check (fx< b3 5000000) "pack hdr bomb < 5ms")
+      (check (fx< b4 50000000) "deep chain < 50ms")
+      (check (fx< b5 10000000) "ref cycle < 10ms")
+      (check (fx< b6 5000000) "delta size bomb < 5ms")
+      (check (fx< b7 5000000) "dirc bomb < 5ms")
+      (check (fx< b8 5000000) "idx bomb < 5ms"))
+    (cat "bombs_us=(" (str (fx/ b1 1000)) "," (str (fx/ b2 1000)) "," (str (fx/ b3 1000)) ","
+         (str (fx/ b4 1000)) "," (str (fx/ b5 1000)) "," (str (fx/ b6 1000)) ","
+         (str (fx/ b7 1000)) "," (str (fx/ b8 1000)) ")")))
+
+;; Build a synthetic sorted 4096-object .idx v2 (16 entries per first byte 0..255) for binary-search throughput testing.
+(def- build-idx-4096 () -> (pair str (vec str))
+  (let* (((sb !strbuf) (strbuf-new 120000))
+         ((sb !strbuf) (push-be32 sb 4285812579))
+         ((sb !strbuf) (push-be32 sb 2))
+         ((sb !strbuf) (push-fanout-4096 sb 0))
+         ((sb !strbuf) (push-oids-4096 sb 0))
+         ((sb !strbuf) (push-zero-u32s sb 4096))
+         ((sb !strbuf) (push-offs-4096 sb 0))
+         ((sb !strbuf) (strbuf-push-str! sb (double-str "0123456789" 1)))
+         (body (strbuf-to-str sb)))
+    (cons (cat body (ch/sha1 body)) (apply vec (collect-samples-256 0 nil)))))
+
+;; Push uniform 256-entry fanout for 4096 entries (16 per bucket).
+(def- push-fanout-4096 ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx= i 256) sb (push-fanout-4096 (push-be32 sb (fx* (fx+ i 1) 16)) (fx+ i 1))))
+
+;; Construct the i-th synthetic 20-byte OID of the 4096-entry table.
+(def- synth-oid-4096 ((i i64)) -> str
+  (let* (((osb !strbuf) (strbuf-new 20))
+         ((osb !strbuf) (strbuf-push-byte! osb (fxshr i 4)))
+         ((osb !strbuf) (strbuf-push-byte! osb (fxand i 15)))
+         ((osb !strbuf) (push-be32 osb i))
+         ((osb !strbuf) (push-be32 osb (fx* i 7)))
+         ((osb !strbuf) (push-be32 osb 0))
+         ((osb !strbuf) (push-be32 osb 0))
+         ((osb !strbuf) (push-be16 osb 0)))
+    (strbuf-to-str osb)))
+
+;; Push 4096 sorted 20-byte OIDs onto sb.
+(def- push-oids-4096 ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx= i 4096) sb (push-oids-4096 (strbuf-push-str! sb (synth-oid-4096 i)) (fx+ i 1))))
+
+;; Collect one sample OID per first-byte bucket (0..255) for binary-search throughput testing.
+(def- collect-samples-256 ((b i64) (acc (list str))) -> (list str)
+  (if (fx= b 256)
+    (reverse acc)
+    (collect-samples-256 (fx+ b 1) (cons (synth-oid-4096 (fx+ (fxshl b 4) 7)) acc))))
+
+;; Push n zero u32 words to sb.
+(def- push-zero-u32s ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-zero-u32s (push-be32 sb 0) (fx- n 1))))
+
+;; Push 4096 distinct pack offsets to sb.
+(def- push-offs-4096 ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx= i 4096) sb (push-offs-4096 (push-be32 sb (fx+ 12 (fx* i 100))) (fx+ i 1))))
+
+;; Execute n binary searches against idx cycling through samples and sum found offsets.
+(def- bench-idx-lookups ((idx pk/GitIdx) (samples (vec str)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (match (pk/idx-find-offset idx (vec-ref samples (fxand i 255)))
+      ((res/Ok opt)
+       (match opt
+         ((res/Some off) (bench-idx-lookups idx samples (fx+ i 1) n (fx+ acc off)))
+         ((res/None) -1)))
+      ((res/Err _) -1))))
+
+;; Build a synthetic 10,000-entry DIRC v2 index file for parse-throughput gating.
+(def- build-dirc-10k ((i i64) (n i64) (oid str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (let ((pre (strbuf-to-str sb))) (cat pre (ch/sha1 pre)))
+    (let* (((sb !strbuf) (push-be32 sb 1700000000))
+           ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 1700000000))
+           ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 1))
+           ((sb !strbuf) (push-be32 sb i))
+           ((sb !strbuf) (push-be32 sb 33188))
+           ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 100))
+           ((sb !strbuf) (strbuf-push-str! sb oid))
+           ((sb !strbuf) (push-be16 sb 9))
+           ((sb !strbuf) (strbuf-push-str! sb "f/a000000"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0)))
+      (build-dirc-10k (fx+ i 1) n oid sb))))
+
+;; Execute n apply-delta calls on a 16 KiB base and sum output lengths.
+(def- bench-delta-loop ((base str) (delta str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (match (g/apply-delta base delta 65536)
+      ((res/Ok out) (bench-delta-loop base delta (fx+ i 1) n (fx+ acc (len out))))
+      ((res/Err _) -1))))
+
+;; Put one loose object into an in-memory GitStore for scale bomb tests.
+(def- store-put ((st rev/GitStore) (k obj/GitObjType) (b str)) -> (pair str rev/GitStore)
+  (let ((o (g/git-hash-object k b)))
+    (cons o (g/store-add-loose st o (zlib/zlib-compress (cat (obj/obj-type-name k) " " (str (len b)) (bytes-byte 0) b))))))
+
+;; Build a depth-d binary DAG tree bomb (2 subdirs per level pointing to child).
+(def- make-dag-bomb ((st rev/GitStore) (d i64) (child str)) -> (pair str rev/GitStore)
+  (if (fx<= d 0)
+    (cons child st)
+    (let ((p (store-put st (obj/GitTree) (cat "40000 a" (bytes-byte 0) child "40000 b" (bytes-byte 0) child))))
+      (make-dag-bomb (cdr p) (fx- d 1) (car p)))))
+
+;; Build k single-copy 16 MiB OFS_DELTA entries referencing offset 12.
+(def- make-amp-deltas ((i i64) (k i64) (cur-off i64) (dz str) (dlen i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (let* ((ent (cat (encode-pack-hdr 6 dlen) (encode-ofs-delta (fx- cur-off 12)) dz))
+           (nxt (fx+ cur-off (len ent))))
+      (make-amp-deltas (fx+ i 1) k nxt dz dlen (strbuf-push-str! sb ent)))))
+
+;; Verify H1 depth-30 tree bombs (under default-limits) and M1 64x16MiB pack amplification bomb fail fast.
+(def- run-h1-m1-bombs () -> str !io
+  (let* ((s0 (g/store-new (g/default-limits)))
+         (pe (store-put s0 (obj/GitTree) ""))
+         (empty-t (car pe)) (s1 (cdr pe))
+         (pb (make-dag-bomb s1 30 empty-t))
+         (t0 (sys-time-ns))
+         (rl (g/store-ls-tree-recursive (cdr pb) (car pb)))
+         (t1 (sys-time-ns))
+         (rd (g/store-diff-trees (cdr pb) empty-t (car pb)))
+         (t2 (sys-time-ns))
+         (z16m (sub (double-str "0000000000000000" 20) 0 16777215))
+         (base-e (cat (encode-pack-hdr 3 16777215) (zlib/zlib-compress z16m)))
+         (d16m (strbuf-to-str (strbuf-push-str!
+                                (push-leb128 (push-leb128 (strbuf-new 16) 16777215) 16777215)
+                                (cat (bytes-byte 240) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))))
+         (d16m-z (zlib/zlib-compress d16m))
+         (amp-pack (finish-pack 65 (make-amp-deltas 0 64 (fx+ 12 (len base-e)) d16m-z (len d16m)
+                                                    (strbuf-push-str! (strbuf-new 32768) base-e))))
+         (t3 (sys-time-ns))
+         (rp (g/pack-list-entries amp-pack))
+         (t4 (sys-time-ns))
+         (ls-ms (fx/ (fx- t1 t0) 1000000))
+         (df-ms (fx/ (fx- t2 t1) 1000000))
+         (pk-ms (fx/ (fx- t4 t3) 1000000)))
+    (and
+      (check (res/err-p rl) "H1 depth-30 ls-tree bomb err")
+      (check (res/err-p rd) "H1 depth-30 diff-trees bomb err")
+      (check (res/err-p rp) "M1 64x16MiB pack bomb err")
+      (check (fx< ls-ms 500) "H1 ls-tree bomb < 500ms")
+      (check (fx< df-ms 500) "H1 diff-trees bomb < 500ms")
+      (check (fx< pk-ms 500) "M1 pack amp bomb < 500ms"))
+    (cat "h1_ls_ms=" (str ls-ms) " h1_df_ms=" (str df-ms) " m1_pk_ms=" (str pk-ms))))
+
+;; Entry point verifying hostile bomb rejections and native scale budgets.
+(def main () -> str !io
+  (let* ((bomb-msg (run-bombs))
+         (hm-msg (run-h1-m1-bombs))
+         (idx-pr (build-idx-4096))
+         (idx (match (g/idx-parse (car idx-pr)) ((res/Ok v) v) ((res/Err m) (error m))))
+         (samples (cdr idx-pr))
+         (t0 (sys-time-ns))
+         (lk-sum (bench-idx-lookups idx samples 0 100000 0))
+         (t1 (sys-time-ns))
+         (oid (g/git-hash-object (obj/GitBlob) "x"))
+         ((dirc-hdr !strbuf) (push-be32 (push-be32 (strbuf-push-str! (strbuf-new 730000) "DIRC") 2) 10000))
+         (dirc-raw (build-dirc-10k 0 10000 oid dirc-hdr))
+         (t2 (sys-time-ns))
+         (dirc-res (g/index-parse dirc-raw))
+         (t3 (sys-time-ns))
+         (base16k (double-str "0123456789abcdef" 10))
+         (d16k (strbuf-to-str (strbuf-push-str!
+                                (push-leb128 (push-leb128 (strbuf-new 32) 16384) 16388)
+                                (cat (bytes-byte 160) (bytes-byte 64) (bytes-byte 4) "TAIL"))))
+         (t4 (sys-time-ns))
+         (d-sum (bench-delta-loop base16k d16k 0 2000 0))
+         (t5 (sys-time-ns))
+         (idx-ms (fx/ (fx- t1 t0) 1000000))
+         (dirc-ms (fx/ (fx- t3 t2) 1000000))
+         (delta-ms (fx/ (fx- t5 t4) 1000000)))
+    (and
+      (check (fx> lk-sum 0) "100k idx lookups ok")
+      (check (match dirc-res ((res/Ok ix0) (fx= (ix/gitindex-entry-count ix0) 10000)) ((res/Err _) nil))
+             "10k dirc parse ok")
+      (check (fx= d-sum (fx* 2000 16388)) "2k 16KiB deltas ok")
+      (check (fx< idx-ms 1000) "100k idx lookups < 1000ms")
+      (check (fx< dirc-ms 1000) "10k dirc parse < 1000ms")
+      (check (fx< delta-ms 1000) "2k 16KiB deltas < 1000ms"))
+    (cat "GIT_SCALE_OK " bomb-msg " " hm-msg " idx100k_ms=" (str idx-ms) " dirc10k_ms=" (str dirc-ms)
+         " delta2k_ms=" (str delta-ms))))

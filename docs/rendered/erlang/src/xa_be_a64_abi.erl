@@ -167,7 +167,9 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_bytes_skip_ws") orelse
                     (RtName =:= "rt_arena_unwind_to") orelse
                     (RtName =:= "rt_b_recv_deadline"));
-                19 -> ((RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_shm_ring_close"));
+                19 -> ((RtName =:= "rt_b_recv_stash_put") orelse
+                    (RtName =:= "rt_b_shm_ring_close") orelse
+                    (RtName =:= "rt_w1d_vec_writable"));
                 20 -> ((RtName =:= "rt_map_get_str_range") orelse
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
                     (RtName =:= "rt_b_map_has_sym_raw") orelse

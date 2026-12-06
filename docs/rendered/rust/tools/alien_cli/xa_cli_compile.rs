@@ -283,7 +283,7 @@ pub fn xac_air_dbg_args(opts: XacOpts, spec: String) -> String {
     concat((&full[0..al_wrap((full.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), " ", spec, ")")
 }
 
-/// Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+/// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
 /// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
 pub fn xac_debug_info_err(opts: XacOpts) -> Val {
     let bad_map = xac_debug_bad_map(opts.get("debug-prefix-map-rev"));
@@ -293,8 +293,8 @@ pub fn xac_debug_info_err(opts: XacOpts) -> Val {
         concat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", bad_map)
     } else if opts.get("debug-info").is_none() {
         None
-    } else if al_truthy(&(xac_non_x64_target_p(opts))) {
-        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)")
+    } else if (al_truthy(&(xac_non_x64_target_p(opts))) && (!al_truthy(&(xac_a64_target_p(opts))))) {
+        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
     } else if al_truthy(&(opts.get("acr"))) {
         "-g is not supported with --acr yet"
     } else if (al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) {
@@ -561,7 +561,11 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             let entry = (if al_truthy(&(opts.get("acr-rt-qos"))) { xac_acr_rt_qos_entry(base) } else { base });
             append(vec![compiler, "--call", entry], in_flags, tail_2)
         } } else { (if al_truthy(&(opts.get("debug-spec"))) { append(
-            vec![compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+            vec![
+                compiler,
+                "--call",
+                (if al_truthy(&(is_a64)) { "xa-compile-air-a64-elf-dbg" } else { "xa-compile-air-m4b-elf-dbg" })
+            ],
             in_flags,
             vec!["--args", xac_air_dbg_args(opts, opts.get("debug-spec"))],
             tail_2

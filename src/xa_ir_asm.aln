@@ -1098,12 +1098,15 @@
            (xa-peep-loop r1 (cons i1 acc))
            'xa-need-norm))))))
 
-;; Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
+;; Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+;; statement labels are kept out of its way by `xa-dws-peep`).
 (def xa-peephole (insts)
-  (let ((res (xa-peep-loop insts nil)))
-    (if (eq res 'xa-need-norm)
-      (xa-peep-loop (xa-norm-insts-loop insts nil) nil)
-      res)))
+  (if (xa-dws-ir-marked-p insts)
+    (xa-dws-peep insts nil)
+    (let ((res (xa-peep-loop insts nil)))
+      (if (eq res 'xa-need-norm)
+        (xa-peep-loop (xa-norm-insts-loop insts nil) nil)
+        res))))
 
 ;; Test whether an instruction is a direct jmp or jcc targeting a specific label.
 (def xa-o2-branch-to-p (ins lbl)
@@ -1728,10 +1731,13 @@
 (def xa-peep-o2-pass (insts)
   (car (xa-peep-o2-pass-chg insts)))
 
-;; Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+;; Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+;; are kept out of their way by `xa-dws-peep`).
 (def xa-peephole-o2 (insts)
-  (let ((p1 (xa-peep-o2-pass-chg insts)))
-    (if (cdr p1) (xa-peep-o2-pass (car p1)) (car p1))))
+  (if (xa-dws-ir-marked-p insts)
+    (xa-dws-peep insts t)
+    (let ((p1 (xa-peep-o2-pass-chg insts)))
+      (if (cdr p1) (xa-peep-o2-pass (car p1)) (car p1)))))
 
 ;;; ============================================================================
 ;;; GC-slot liveness pass (gcd): running frame slot counts instead of prologue nil-fill

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3592,6 +3592,12 @@ fn xa_be_a64_bind_bss_labels(labels: Val, base: Val, tbl: Val) -> Val {
 /// Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
 // local
 fn xa_be_a64_par_merge_packed_bss(code_chunks: Val, data_forms: Val, bss_size: Val, jit_note_p: Val, rt_bss_size: Val, rt_bss_labels: Val) -> Val {
+    al_at(xa_be_a64_par_merge_packed_parts(code_chunks, data_forms, bss_size, jit_note_p, rt_bss_size, rt_bss_labels), 0)
+}
+
+/// Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
+/// jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+pub fn xa_be_a64_par_merge_packed_parts(code_chunks: Val, data_forms: Val, bss_size: Val, jit_note_p: Val, rt_bss_size: Val, rt_bss_labels: Val) -> Val {
     let vbase = 4194304;
     let code_off = (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { 176 });
     let sh = xa_be_a64_shift_chunks_loop(code_chunks, code_off, vbase, HashMap::new(), None);
@@ -3624,7 +3630,16 @@ fn xa_be_a64_par_merge_packed_bss(code_chunks: Val, data_forms: Val, bss_size: V
     let r4 = xa_push_zeros_raw(gap, r3);
     let r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4);
     let tot_bytes = (data_off + data_sz);
-    cons(tot_bytes, reverse(r5))
+    vec![
+        cons(tot_bytes, reverse(r5)),
+        tbl3,
+        code_end,
+        data_off,
+        data_sz,
+        dmemsz,
+        jit_note_p,
+        data_vaddr
+    ]
 }
 
 /// Link parallel-assembled AArch64 packed chunks into a static ELF64 image, optionally with the AIR JIT note.
@@ -3636,6 +3651,12 @@ pub fn xa_be_a64_par_merge_packed_opts(code_chunks: Val, data_forms: Val, bss_si
 pub fn xa_be_a64_link_runtime_packed(code_chunks: Val, rt_data: Val, user_data: Val, jit_note_p: Val) -> Val {
     let split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
     xa_be_a64_par_merge_packed_bss(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
+}
+
+/// `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
+pub fn xa_be_a64_link_runtime_parts(code_chunks: Val, rt_data: Val, user_data: Val, jit_note_p: Val) -> Val {
+    let split = xa_rt_bss_split(rt_data, sym("lbl"), sym("zeros"));
+    xa_be_a64_par_merge_packed_parts(code_chunks, xa_append_fast(head(split), user_data), 0, jit_note_p, head(tail(split)), tail(tail(split)))
 }
 
 /// Apply the same runtime-buffer layout to ACR, leaving its extra data untouched.

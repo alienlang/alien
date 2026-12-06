@@ -421,7 +421,10 @@ export function xaBeA64RtNogcP(rtName: string): boolean {
       }
       case 19n:
       {
-        return (al_equal(rtName, "rt_b_recv_stash_put") || al_equal(rtName, "rt_b_shm_ring_close"));
+        return (
+          al_equal(rtName, "rt_b_recv_stash_put") ||
+          (al_equal(rtName, "rt_b_shm_ring_close") || al_equal(rtName, "rt_w1d_vec_writable"))
+        );
       }
       case 20n:
       {

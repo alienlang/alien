@@ -2716,10 +2716,11 @@ pub fn xa_be_x64_try_mul_mulh(ins0: Val, ins1: Val, ctx: Val, st: Val) -> Val {
 
 /// Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 /// Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.
-pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
+pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st0: Val) -> Val {
     if (i >= n) {
-        st
+        xa_dws_x64_ckpt_end(insts, n, st0)
     } else {
+        let st = xa_dws_x64_ckpt_at(insts, i, st0);
         let ins = xa_air_v_inst_at(insts, i);
         let op0_raw = xa_air_inst_op(ins);
         let opstr = (if stringp(op0_raw) { op0_raw } else { op0_raw.to_string() });

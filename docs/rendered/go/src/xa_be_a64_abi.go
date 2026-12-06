@@ -327,7 +327,9 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_arena_unwind_to") ||
 				alEqual(rtName, "rt_b_recv_deadline"))
 		case 19:
-			return (alEqual(rtName, "rt_b_recv_stash_put") || alEqual(rtName, "rt_b_shm_ring_close"))
+			return (alEqual(rtName, "rt_b_recv_stash_put") ||
+				alEqual(rtName, "rt_b_shm_ring_close") ||
+				alEqual(rtName, "rt_w1d_vec_writable"))
 		case 20:
 			return (alEqual(rtName, "rt_map_get_str_range") ||
 				alEqual(rtName, "rt_b_map_get_sym_raw") ||

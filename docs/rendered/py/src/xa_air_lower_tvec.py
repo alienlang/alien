@@ -412,7 +412,7 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     owner = xa_air_h2l_emit_fresh(
         "i64",
         "call.rt",
-        [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]],
+        [[sym("imm-sym"), "rt_w1d_vec_writable"], [sym("var"), head(obj)]],
         tail(obj)
     )
     s3 = xa_air_h2l_guard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0]], fail, src, tail(owner))

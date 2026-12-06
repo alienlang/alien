@@ -17566,8 +17566,8 @@ function xaQsSrcItems(lbls, acc) {
 }
 
 /**
- * User-data records of the static images, appended after the ordinary user data: images, descriptors and the
- * source table, bracketed by the `xa_qs_lo` / `xa_qs_hi` range that the startup pre-COW helper write-faults.
+ * User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
+ * range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
  */
 function xaQsData(imgs, srcs, mod) {
   return reverse(
@@ -17578,7 +17578,10 @@ function xaQsData(imgs, srcs, mod) {
       const __th_4 = xaQsDescItems(imgs, mod, __th_3);
       const __th_5 = cons([0n, "xa_qs_src"], __th_4);
       const __th_6 = xaQsSrcItems(srcs, __th_5);
-      return cons([0n, "xa_qs_hi"], __th_6);
+      const __th_7 = cons([0n, "xa_qs_hi"], __th_6);
+      const __th_8 = cons([50n], __th_7);
+      const __th_9 = cons([0n, "xa_qs_pf"], __th_8);
+      return cons([46n, 0n], __th_9);
     })()
   );
 }
@@ -17623,8 +17626,10 @@ function xaQsFixFieldIr(off, sfx, acc) {
 /**
  * Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
  * descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
- * already did, publishes the flag and unlocks, saving the flags and every register it touches. `xa_qs_fix` fixes
- * every car and cdr of the image, then stores the tagged root (image + 1) into the quote slot.
+ * already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
+ * the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
+ * thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
+ * then stores the tagged root (image + 1) into the quote slot.
  */
 function xaQsRoutinesIr() {
   const pushfq = bytesByte(156n);
@@ -17648,6 +17653,19 @@ function xaQsRoutinesIr() {
     push(9n),
     push(10n),
     push(11n),
+    movRrip(0n, "xa_qs_pf"),
+    cmpRi(0n, 1n),
+    jcc("ne", ".Lxa_qs_retry"),
+    push(7n),
+    movRgs(0n, 224n),
+    push(0n),
+    leaRip(7n, "xa_qs_pf"),
+    leaRip(6n, "xa_qs_lo"),
+    leaRip(2n, "xa_qs_hi"),
+    call("rt_w2s_qs_pf_kick"),
+    pop(0n),
+    movGsr(224n, 0n),
+    pop(7n),
     label(".Lxa_qs_retry"),
     movRm(0n, 7n, 0n),
     testRr(0n, 0n),
@@ -17706,56 +17724,19 @@ function xaQsRoutinesIr() {
 }
 
 /**
- * Startup IR run first in `xa_init_program` when static images exist (skipped for sandbox workers and under
- * ALIEN_NO_PREFAULT=1): a kind-1 runtime helper write-faults the image range `[xa_qs_lo, xa_qs_hi)` with
- * value-preserving CAS, and, because the small init program no longer trips the runtime's own init-time prefault
- * (`rt_w1s_init_code_span` is 0), a second helper prefaults the fresh nursery the compile allocates into
- * (`rt_nur_rsv_base` + 512 KiB up to nursery size + 1 MiB, capped at the reservation end and 64 MiB).
+ * Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
+ * rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
+ * pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
+ * sandbox workers nor under ALIEN_NO_PREFAULT=1.
  */
-function xaQsPrefaultIr(envlbl) {
+function xaQsPrefaultIr() {
   return reverse(
     xaAsm(
       null,
-      movRrip(0n, "rt_opt_sbworker"),
-      cmpRi(0n, 0n),
-      jcc("ne", ".Lxa_qs_pf_done"),
-      leaRip(7n, envlbl),
-      addRi(7n, 2n),
-      movRi(6n, 18n),
-      call("rt_w1s_env_flag1"),
-      cmpRi(0n, 0n),
-      jcc("ne", ".Lxa_qs_pf_done"),
-      call("rt_w1s_init_code_span"),
-      cmpRi(0n, 0n),
-      jcc("ne", ".Lxa_qs_pf_img"),
-      movRrip(6n, "rt_nur_rsv_base"),
-      cmpRi(6n, 0n),
-      jcc("e", ".Lxa_qs_pf_img"),
-      movRgs(2n, 32n),
-      addRr(2n, 6n),
-      addRi(2n, 1048576n),
-      addRi(6n, 524288n),
-      movRrip(0n, "rt_nur_rsv_end"),
-      cmpRr(2n, 0n),
-      jcc("be", ".Lxa_qs_pf_e1"),
-      movRr(2n, 0n),
-      label(".Lxa_qs_pf_e1"),
-      movRr(0n, 6n),
-      addRi(0n, 67108864n),
-      cmpRr(2n, 0n),
-      jcc("be", ".Lxa_qs_pf_e2"),
-      movRr(2n, 0n),
-      label(".Lxa_qs_pf_e2"),
-      cmpRr(6n, 2n),
-      jcc("ae", ".Lxa_qs_pf_img"),
-      movRi(7n, 1n),
-      call("rt_w1s_helper_spawn"),
-      label(".Lxa_qs_pf_img"),
-      movRi(7n, 1n),
+      leaRip(7n, "xa_qs_pf"),
       leaRip(6n, "xa_qs_lo"),
       leaRip(2n, "xa_qs_hi"),
-      call("rt_w1s_helper_spawn"),
-      label(".Lxa_qs_pf_done")
+      call("rt_w2s_qs_prefault")
     )
   );
 }
@@ -17776,13 +17757,8 @@ function xaAirM4bCompileInitProgramQs(cmod, topFn, sst) {
     const st0 = [qmod0, new Map(), null, 0n, bytesU64(6152n)];
     const ir = xaQsImagesLoop(sq, null, st0);
     const st1 = al_at(ir, 1n);
-    const epr = xaCmodInternStr("ALIEN_NO_PREFAULT=", al_at(st1, 0n));
-    const qmod1 = tail(epr);
-    const preIr = (
-      al_truthy(xaQsPrefaultP(al_at(ir, 0n), 0n))
-        ? xaQsPrefaultIr(xaObjSym("xstr_", head(epr), qmod1))
-        : null
-    );
+    const qmod1 = al_at(st1, 0n);
+    const preIr = (al_truthy(xaQsPrefaultP(al_at(ir, 0n), 0n)) ? xaQsPrefaultIr() : null);
     const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, null);
     const ipr = xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr);
     const sst2 = xaStreamAddIr(xaQsRoutinesIr(), 4194304n, tail(ipr));
@@ -18812,7 +18788,7 @@ function xaAirM4bWorkerCmod(mod, prof) {
     xaCmodXcmpure(mod),
     xaCmodO2P(mod),
     xaCmodXcmqlbls(mod),
-    null
+    xaCmodXcmdbg(mod)
   );
 }
 
@@ -18959,7 +18935,13 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
     const er0 = xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null);
     const extraRoots = (
       al_truthy(hasQuosP)
-        ? cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+        ? cons(
+          "rt_w2s_qs_prefault",
+          cons(
+            "rt_w2s_qs_pf_kick",
+            cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0))))
+          )
+        )
         : er0
     );
     const roots = (

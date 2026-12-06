@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -115,6 +115,18 @@
 ;;;            under qemu-aarch64, the bit-exact C SQLite oracle (tests/exp_sqlite_oracle_test.aln: a Python sqlite3
 ;;;            corpus generated once, then checked in every mode and on AArch64; [SKIP] without python3 sqlite3) and the
 ;;;            mutation-fuzz, cycle/bomb and C SQLite head-to-head gates (tests/exp_sqlite_scale_test.aln, -O1/-O2).
+;;;   git      exp.git (--caps none --strict-types) and exp.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
+;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
+;;;         bomb/cycle/deep-chain and scale timing gates (tests/exp_git_scale_test.aln), and live system git
+;;;         differential oracle (tests/exp_git_oracle_test.aln, [SKIP] only if git is missing).
+;;;   flatbuffers exp.flatbuffers reader and builder: zero-caps compile check and its suite (--strict-types --caps none)
+;;;         in every mode and AArch64 -O2 under qemu-aarch64.
+;;;   arrow    exp.arrow_ipc Streaming/File reader and writer: zero-caps compile checks of every module, the fixture/API
+;;;         suite (--strict-types --caps io,fs-ro) and the hostile-input suite with its mutation harness
+;;;         (--caps io,fs-ro,try, no mutant may raise, 25 ms per-input bound) and the review regression suite
+;;;         (--caps io,try) in every mode and AArch64 -O2 under qemu-aarch64, the 1M-row scale, compressed-stream and
+;;;         bomb gates and the pyarrow differential oracle in every mode and on AArch64 ([SKIP] without python3 +
+;;;         pyarrow; Python from ALIEN_PYTHON_BIN or PATH).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -819,8 +831,13 @@
                   (list (list "fixture" "zstd-entropy.zst" "zstd-entropy.expected")
                         (list "dictionary-fixture" "zstd-dict.zst" "zstd-dict.expected" "zstd-trained.dict")
                         (list "dictionary-fixture" "zstd-raw-dict.zst" "zstd-raw-dict.expected" "zstd-raw.dict"))
-                  (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected")))))
-    (->> tally
+                  (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected"))))
+         (bounded (if (equal kind "lz4")
+                    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_lz4 empty block allocation" file
+                      (list "--strict-types" "--caps" "none") (list "empty-block-allocation")
+                      "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0) (all-modes) tally)
+                    tally)))
+    (->> bounded
       (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
         (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" kind ".aln")
               "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
@@ -1908,6 +1925,104 @@
     (run-sqlite-modes repo-dir alien tmp-dir "exp_sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/exp_sqlite_scale_test.aln"
       nil "main" "SQLITE_SCALE_OK" (list 'o1 'o2))))
 
+;; Runs the live system git differential oracle in every mode; [SKIP] (git missing) passes through uncounted.
+(def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (argv (append (cons alien (mode-flags m))
+                         (list "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_git_oracle_test.aln" "--run" "main")))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (out (cat (at res 1) (at res 2)))
+           (desc (cat "exp_git_oracle --strict-types " (mode-label m))))
+      (cond
+        ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_SKIP"))
+         (progn (print-skips (skip-lines out)) (run-git-oracle-modes repo-dir alien (cdr modes) tally)))
+        ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_OK"))
+         (progn (print (cat "[PASS] " desc))
+                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+        (t
+         (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out))
+                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+
+;; Section git: strict zero-capability compile of exp.git and !fs-ro !try compile of exp.git_fs, pure unit/synthetic
+;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
+(def run-git ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.git compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/git.aln"
+        "--bin" (sh/path-join tmp-dir "git_core")) nil nil)
+    (run-marker-check repo-dir "exp.git_fs compiles with --caps fs-ro,try --strict-types -O2"
+      (list alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/git_fs.aln"
+        "--bin" (sh/path-join tmp-dir "git_fs")) nil nil)
+    (run-modes repo-dir alien "exp_git --strict-types --caps none" "tests/exp_git_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_git" "tests/exp_git_test.aln")
+    (run-modes repo-dir alien "exp_git_scale bombs/cycles/deep-chains and scale gates" "tests/exp_git_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "GIT_SCALE_OK" (list 'o1 'o2))
+    (run-git-oracle-modes repo-dir alien (all-modes))))
+;; Section flatbuffers: zero-caps compile check of exp.flatbuffers, then its suite in every mode and on AArch64.
+(def run-flatbuffers ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.flatbuffers compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/flatbuffers.aln"
+            "--bin" (sh/path-join tmp-dir "flatbuffers_core")) nil nil)
+    (run-modes repo-dir alien "exp_flatbuffers --strict-types --caps none" "tests/exp_flatbuffers_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_flatbuffers" "tests/exp_flatbuffers_test.aln")))
+
+;; Checks that one exp.arrow_ipc module compiles with --caps none --strict-types -O2.
+(def- arrow-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp." name " compiles with --caps none --strict-types -O2")
+    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" name ".aln")
+          "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
+
+;; Runs the pyarrow oracle in one mode: PASS on ARROW_ORACLE_OK, FAIL otherwise.
+(def- arrow-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_arrow_ipc_oracle pyarrow differential (read, projection, write) " (mode-label mode))
+    (append (cons alien (mode-flags mode)) (list "--lib-dir" "lib" "--file" "tests/exp_arrow_ipc_oracle_test.aln" "--run" "main"))
+    nil "ARROW_ORACLE_OK" tally))
+
+;; Runs the pyarrow oracle: probes once at -O2 (without Python or pyarrow only its [SKIP] lines are printed and
+;; nothing is counted), then every other mode and AArch64 -O2 under qemu-aarch64 ([SKIP] without it).
+(def run-arrow-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_arrow_ipc_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv "")) (out (cat (at res 1) (at res 2))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "ARROW_ORACLE_SKIP")) (progn (print-skips (skip-lines out)) tally))
+      (t (let* ((t1 (run-marker-check repo-dir "exp_arrow_ipc_oracle pyarrow differential (read, projection, write) -O2" argv nil "ARROW_ORACLE_OK" tally))
+                (t2 (->> t1 (arrow-oracle-mode repo-dir alien 'o1) (arrow-oracle-mode repo-dir alien 'o1gc) (arrow-oracle-mode repo-dir alien 'o2gc)))
+                (qemu (sh/find-qemu-aarch64)))
+           (if (null qemu) (progn (print "[SKIP] exp_arrow_ipc_oracle aarch64 -O2: qemu-aarch64 not found") t2)
+             (let* ((bin (sh/path-join tmp-dir "exp_arrow_ipc_oracle_a64"))
+                    (t3 (run-marker-check repo-dir "exp_arrow_ipc_oracle build aarch64 -O2"
+                          (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" "tests/exp_arrow_ipc_oracle_test.aln" "--bin" bin) nil nil t2)))
+               (if (sh/file-p bin)
+                 (run-marker-check repo-dir "exp_arrow_ipc_oracle pyarrow differential aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil "ARROW_ORACLE_OK" t3)
+                 t3))))))))
+
+;; Section arrow: zero-caps compile checks, the fixture/API and hostile suites in every mode and on AArch64, the
+;; scale and bomb gates and the pyarrow oracle.
+(def run-arrow ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc")
+    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_write")
+    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_dump")
+    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_lz4")
+    (arrow-core-check repo-dir alien tmp-dir "arrow_ipc_concat")
+    (run-modes repo-dir alien "exp_arrow_ipc --strict-types --caps io,fs-ro" "tests/exp_arrow_ipc_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_arrow_ipc" "tests/exp_arrow_ipc_test.aln" "io,fs-ro")
+    (run-modes repo-dir alien "exp_arrow_ipc_hostile crafted cases + 1,500 mutants (no raise, <25 ms each)"
+      "tests/exp_arrow_ipc_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_arrow_ipc_hostile" "tests/exp_arrow_ipc_hostile_test.aln" "io,fs-ro,try")
+    (run-modes repo-dir alien "exp_arrow_ipc_regress review regressions (H1-H7, M1-M4, FlatBuffers notes)"
+      "tests/exp_arrow_ipc_regress_test.aln" (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_arrow_ipc_regress" "tests/exp_arrow_ipc_regress_test.aln" "io,try")
+    (run-modes repo-dir alien "exp_arrow_ipc_scale 1M rows, 20k batches, 4,096 deltas, 64 MiB bomb"
+      "tests/exp_arrow_ipc_scale_test.aln" (list "--strict-types" "--caps" "io") "ARROW_SCALE_OK" (list 'o2))
+    (run-arrow-oracle repo-dir alien tmp-dir)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1960,8 +2075,11 @@
          (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
          (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
          (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48))
-         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
-    (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50)))
+         (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49))
+         (t51 (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50))
+         (t52 (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51) t51))
+         (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52)))
+    (if (or all-p (equal section "arrow")) (run-arrow repo-dir alien tmp-dir t53) t53)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -1969,7 +2087,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -1993,7 +2111,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

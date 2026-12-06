@@ -1563,11 +1563,7 @@ func xaAirRtW2pLockPart04() any {
 						0,
 						alSym("p"),
 					},
-					[]any{
-						alSym("tc-store"),
-						alSym("weak-sym-dirty"),
-						[]any{alSym("or"), []any{alSym("tc-load"), alSym("weak-sym-dirty")}, 1},
-					},
+					[]any{alSym("call-void"), "rt_w2p_sym_young", alSym("bkt")},
 					[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 3}}},
 				},
 			},
@@ -1958,7 +1954,7 @@ func xaAirRtW2pLockPart05() any {
 							},
 						},
 						[]any{alSym("tc-store"), alSym("weak-sym-head"), 0},
-						[]any{alSym("tc-store"), alSym("weak-sym-dirty"), 0},
+						[]any{alSym("call-void"), "rt_w2p_sym_young_clear"},
 					},
 					[]any{
 						alSym("let"),

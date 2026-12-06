@@ -1,29 +1,33 @@
-# Debug Info (`alien -g`): DWARF Lines, CFI & Symbols
+# Debug Info (`alien -g`): DWARF Lines, CFI, Parameters & Symbols
 
-`alien -g` (long form `--debug-info`) makes x86-64 Linux output (static ELF, `--out-obj` objects and `--link-*`
-builds) debuggable and profilable with standard tools:
-`gdb` breaks on `def` lines and unwinds through Alien frames, `addr2line` maps addresses to functions and source
-lines, and `perf record --call-graph=dwarf` produces symbolized call chains with per-line attribution. Without `-g`
-nothing changes: the compiler output is byte-identical to a build that never heard of `-g`.
+`alien -g` (long form `--debug-info`) makes x86-64 and AArch64 Linux output (static ELF, `--out-obj` objects and
+`--link-*` builds) debuggable and profilable with standard tools:
+`gdb` breaks on functions and lines, steps a function statement by statement with `next`/`step`, shows parameters
+with `info args`, and unwinds through Alien frames; `addr2line` maps addresses to functions and source lines; and
+`perf report --sort srcline` attributes the samples of a hot loop to the exact source lines inside a large function.
+Without `-g` nothing changes: the compiler output is byte-identical to a build that never heard of `-g`, and a `-g`
+build loads exactly the bytes of the plain build.
 
 ```sh
 build/alien --file prog.aln --bin prog -g
-gdb -batch -ex 'break prog.aln:11' -ex run -ex bt ./prog
-addr2line -f -e prog 0x42a99d
-perf record -g --call-graph=dwarf ./prog && perf report --sort srcline
+gdb -batch -ex 'break sum-steps' -ex run -ex 'info args' -ex next -ex next ./prog
+addr2line -f -e prog 0x429dfb
+perf record ./prog && perf report --sort srcline
+build/alien --file prog.aln --bin prog-a64 -g --target aarch64-linux
 ```
 
 ## Table of Contents
 
 1. [What `-g` Adds](#1-what--g-adds)
-2. [Where Source Positions Live Today](#2-where-source-positions-live-today)
+2. [Statement-Level Lines](#2-statement-level-lines)
 3. [Design: Post-Layout Debug Info](#3-design-post-layout-debug-info)
 4. [CFI Model for Alien Frames](#4-cfi-model-for-alien-frames)
-5. [Relocatable Objects (`--out-obj -g`, `--link-* -g`)](#5-relocatable-objects---out-obj--g---link---g)
-6. [Paths & Reproducible Builds (`--debug-prefix-map`)](#6-paths--reproducible-builds---debug-prefix-map)
-7. [Zero Cost Without `-g`](#7-zero-cost-without--g)
-8. [Tool Results](#8-tool-results)
-9. [Scope, Limits & Next Steps](#9-scope-limits--next-steps)
+5. [Formal Parameters](#5-formal-parameters)
+6. [Relocatable Objects (`--out-obj -g`, `--link-* -g`)](#6-relocatable-objects---out-obj--g---link---g)
+7. [Paths & Reproducible Builds (`--debug-prefix-map`)](#7-paths--reproducible-builds---debug-prefix-map)
+8. [Zero Cost Without `-g`](#8-zero-cost-without--g)
+9. [Tool Results](#9-tool-results)
+10. [Scope, Limits & Next Steps](#10-scope-limits--next-steps)
 
 ## 1. What `-g` Adds
 
@@ -32,11 +36,12 @@ The loaded image is left exactly as an ordinary build produces it. Only four ELF
 
 | Section | Contents |
 |---|---|
-| `.text`, `.data`, `.bss` | Headers over the existing code, data and zero-fill regions (no bytes added). |
-| `.debug_info`, `.debug_abbrev` | DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. |
-| `.debug_line` | One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and one sequence per contiguous run of functions. |
+| `.text`, `.data`, `.bss` | Headers over the existing code, data and zero-fill regions (no bytes added; on AArch64 `.data` sits at the data segment's 64 KiB-congruent address). |
+| `.debug_info`, `.debug_abbrev` | DWARF 4, two compile units: the program (named after its main source) and `<alien-runtime>`. Each holds one `DW_TAG_subprogram` per function (name, `low_pc`/`high_pc`, and `decl_file`/`decl_line` when known) and covers exactly its functions through `DW_AT_ranges`. On x86-64 a program function's parameters are `DW_TAG_formal_parameter` children of type `aln_value` ([section 5](#5-formal-parameters)). |
+| `.debug_line` | One DWARF 4 line program per compile unit: a row at every function entry (its definition line) and, on x86-64, a row wherever the code moves to another source line inside a function ([section 2](#2-statement-level-lines)); one sequence per contiguous run of functions. |
+| `.debug_loc` | Location lists of the parameters (x86-64). |
 | `.debug_ranges`, `.debug_aranges` | Address ranges of each compile unit. |
-| `.debug_frame` | One CIE and one FDE per function with instruction-exact CFA rules ([section 4](#4-cfi-model-for-alien-frames)). |
+| `.debug_frame` | One CIE and one FDE per function with instruction-exact CFA rules, including the callee-saved registers on x86-64 ([section 4](#4-cfi-model-for-alien-frames)). |
 | `.symtab`, `.strtab` | A local `STT_FUNC` symbol with its size for every code label (user functions, lifted lambdas, runtime routines and trampolines). |
 
 Names follow the source: `main`, `geo/area` for a function of `(module geo ...)`, `make-point` / `point-x` for
@@ -61,55 +66,67 @@ The compile unit language is `DW_LANG_lo_user` (`0x8000`), so consumers treat Al
 reports `source language minimal`) instead of applying C or assembler rules. Breakpoints work by `file:line` and by
 name: `break c-level`, `break a-level.lambda0`, and `break 'geo/area'` (quote names that contain `/`).
 
-## 2. Where Source Positions Live Today
+## 2. Statement-Level Lines
 
-Nowhere past the reader. The shared reader (`xa-std-parse-lisp`, [`src/xa_stdlib.aln`](../src/xa_stdlib.aln)) turns
-source text into plain conses, symbols and literals with no position attached, and every later stage works on those
-values:
+The shared reader (`xa-std-parse-lisp`, [`src/xa_stdlib.aln`](../src/xa_stdlib.aln)) attaches no positions to the
+forms it builds, and macro expansion, module qualification and `struct` expansion rebuild forms, so cons identity is
+gone long before code generation. `-g` therefore carries positions by *structure* and by the AIR instructions'
+optional `src` field, and only under `-g`:
 
-| Stage | Positions? |
-|---|---|
-| Reader (`parse-lisp`) | Byte offsets are known while scanning and then dropped. |
-| CLI input preparation | The compiled file may be a bundle of imported modules or a macro-expanded copy in a temp directory (`orig-file` keeps the user's path). |
-| Macro expansion, module qualification (`m/f`), `struct` expansion, lambda lifting (`xfn_lam_<idx>`) | Forms are rebuilt; cons identity does not survive. |
-| AIR-H, AIR-L, register allocation, the x86-64 kit, the streaming assembler | Instructions carry no source reference. |
-| Final layout | The label table maps every label (`xfn_<fid>`, `xfn_lam_<idx>`, `rt_*`, jump-table landing labels `xjta_*`/`xjtd_*`) to its address. |
+1. **Position tables** ([`src/xa_dwarf_stmt.aln`](../src/xa_dwarf_stmt.aln)): the `-g` entry reads every program
+   source once more with the compiler's own reader and walks the text beside the forms, so each list form gets the
+   line of its opening parenthesis (or quote prefix). Dotted pairs are followed whatever the reader folded them
+   into (`(a . nil)` reads as `(a)`, `(a . ,x)` as `(a unquote x)`), and a top-level form the walk cannot follow is
+   skipped on its own without costing the rest of the file its positions. Forms are grouped by the function they occur
+   in, named as the compiler names it (`m/name` inside a module, the `__xat_impl_*` helper inside an `impl`), and
+   bucketed by head symbol, length and a short signature of their first arguments. A source position packs
+   `file * 2^24 + line`.
+2. **AST lowering**: the function's table rides on its definition record. Lowering a list form looks it up
+   structurally (the candidate nearest at or after the current line wins; the comparison is iterative, level by level,
+   and gives up after 4,096 nodes, so arbitrarily deep expressions compile) and, when it starts another line, moves the
+   current position there behind a `dbg-src` continuation frame that restores the enclosing position once the form's
+   value or terminator is delivered; branch conditions get the same treatment. Every instruction and terminator
+   emitted while a position is current is stamped with it. Forms the expander synthesized (a `->>` thread's steps,
+   guards, macro templates) match nothing and keep the enclosing form's line.
+3. **AIR to AIR-L**: the inliner (an inlined instruction keeps its own `src`), H-to-L legalization, the AIR-L
+   optimizers and the register allocator already carry `src` unchanged. No optimization decision reads it.
+4. **x86-64 code**: the instruction lowering records a checkpoint before each AIR-L instruction that has a position;
+   every x86 IR instruction pushed after it comes from that position. After the function's IR passes (peephole,
+   callee-save remapping, frame trimming, cold-call wrapping, shrink wrapping), each final instruction is found again
+   by identity (content bucket, then `eq`), and a zero-size label `xdbg_<fn>_<k>_<pos>` goes before each instruction
+   whose position differs from the one in effect.
+5. **Keeping the code identical**: labels are barriers to the production peephole (a jump to the next label is
+   dropped; dead code after a jump runs to the next label) and to the encoder's tail-call store fusion. A marker
+   label tells `xa-peephole-o2` / `xa-peephole` to take the statement labels out, anchored to the instructions they
+   precede, run unchanged, and put them back; no label is placed directly before a tail-call store. The labels encode
+   no bytes, so the image stays byte-identical (checked for every compilable program of the corpus,
+   [section 8](#8-zero-cost-without--g)).
+6. **Line rows**: `xa-dwarf-elf-from-capture` reads the `xdbg_*` labels from the final label table (they never become
+   function boundaries or symbols) and emits a row wherever the line changes inside a function; the function's entry
+   row keeps its definition line. Lambdas lifted by the parallel lowering workers of programs with 64 or more
+   definitions (labels `_c<k>_xfn_lam_<idx>`) are named and lined like the others (`<owner>.lambda<idx>`).
 
-**Cheap now, function level**: the final label table plus the module's function table (`xcmfuns`, name -> fid)
-name every function, and the definition line of each top-level form can be recovered from the original source
-without the reader's help: `xa-dw-scan-source` ([`src/xa_dwarf.aln`](../src/xa_dwarf.aln)) walks the text with the
-reader's lexical rules (whitespace, `;` comments, strings and `|...|` symbols with escapes, `#(`, quote prefixes, a
-line-1 shebang) and records the line of every `def`/`def-`/`defun`/`defun-local`, every definition inside a
-`(module M ...)` body (as `m/name`), every generated `struct` function, and the first top-level code form (the line
-of `__air_top_init`). A lifted lambda takes its owner's line through its closure label (`xclo_lam_f<fid>_<idx>`).
-
-**Statement level needs position threading** through every stage above, which is M1 work:
-
-1. The reader records an offset side table for list forms when `-g` is on (off by default, so ordinary builds keep
-   their reader output).
-2. Macro expansion and the other form rebuilders copy a source position from the form they replace to the forms
-   they produce (an explicit position wrapper the expander strips, since cons identity is lost).
-3. AIR-H nodes carry a position attribute; lowering propagates it to AIR-L instructions; the register allocator and
-   the x86-64 kit keep it on emitted instructions.
-4. The streaming assembler records `(address . position)` when the position changes; the line program then has a
-   row per change instead of per function.
+`gdb next` then steps through `if`, `let`, call and argument lines, and `perf report --sort srcline` splits a hot
+function by line ([section 9](#9-tool-results)). AArch64 builds carry function-level lines
+([section 10](#10-scope-limits--next-steps)).
 
 ## 3. Design: Post-Layout Debug Info
 
 `-g` computes everything after layout from the finished image instead of instrumenting code generation:
 
-1. The CLI calls `xa-compile-air-m4b-elf-dbg`, the twin of `xa-compile-air-m4b-elf-full-prof`, with the same
-   flag arguments plus a source description: the compilation directory, the program sources (the original entry
-   file and its imports, or the manifest's files) and the runtime sources.
-2. The entry flags the module (`:dbg`, slot 23 of the compiler module metadata) and compiles exactly as the
-   full-prof entry does. Every M4b x86-64 finisher call site goes through `xa-dwarf-finish-elf`: for a flagged module
-   it calls `xa-stream-finish-elf-parts` and returns the packed image together with the final label table and
-   layout instead of the image alone.
+1. The CLI calls `xa-compile-air-m4b-elf-dbg` (x86-64) or `xa-compile-air-a64-elf-dbg` (AArch64), the twins of the
+   `*-full-prof` entries, with the same flag arguments plus a source description: the compilation directory, the
+   program sources (the original entry file and its imports, or the manifest's files) and the runtime sources.
+2. The entry flags the module (`:dbg`, slot 23 of the compiler module metadata, holding the position tables) and
+   compiles exactly as the full-prof entry does. Every M4b x86-64 finisher call site goes through
+   `xa-dwarf-finish-elf`, and the AArch64 linker through `xa-dwarf-a64-link`: for a flagged module they return the
+   packed image together with the final label table and layout instead of the image alone.
 3. `xa-dwarf-elf-from-capture` flattens the image, groups code labels by address into functions (skipping dot
-   labels and the `xjta_`/`xjtd_` jump-table landing labels, which sit inside their function), names and lines them,
-   computes CFI by decoding the final code ([section 4](#4-cfi-model-for-alien-frames)), and appends the sections.
+   labels, the `xjta_`/`xjtd_` jump-table landing labels and the `xdbg_*` statement labels, which sit inside their
+   function), names and lines them, computes CFI by decoding the final code ([section 4](#4-cfi-model-for-alien-frames))
+   and parameter locations ([section 5](#5-formal-parameters)), and appends the sections.
 
-This keeps the codegen paths untouched, so the ordinary output cannot drift, and makes the debug info describe the
+This keeps the code bytes untouched, so the ordinary output cannot drift, and makes the debug info describe the
 bytes that actually run (peephole rewrites, shrink-wrapped prologues, tail calls and runtime templates included).
 
 ## 4. CFI Model for Alien Frames
@@ -144,17 +161,79 @@ and the only functions with an undefined region are `_start` and the four stack-
 gdb unwinds from inside an `ffi-callback`'s error handler through the C function that called it, the `export-c`
 entry and the C host up to its `main`.
 
-Only `rbp` and the return address are described: the C callee-saved registers the wrappers save (`rbx`,
-`r12`..`r15`) have no rules yet, so a debugger shows their current values, not the saved ones, in C frames above an
-Alien frame. Unwinding itself is unaffected (every CFA is `rsp`- or `rbp`-based).
+### Callee-saved registers (x86-64)
 
-AArch64 is not covered yet; its frame record (`stp x29, x30, [sp, #-16]!; mov x29, sp`) and fixed-width encoding
-make the same post-layout approach simpler there.
+A framed function saves the root registers it uses (`rbx`, `r14`, `r15`; `r12`/`r13` are pinned) as GC-root slots
+right after building its frame: `push %rbp; mov %rsp,%rbp; push $n; push %rbx; push %r14; push %r15`, contiguous, with
+only conditional branches out of the function (the stack check) before it. The epilogue reloads them from those
+slots before `mov %rbp,%rsp; pop %rbp`, so the pushed values are the caller's. The scan of the leading events finds
+this prologue, marks the push that completes the set, and the dataflow carries a *saved* bit from that push until the
+frame is torn down (`mov %rbp,%rsp`, `leave`, `pop %rbp` or any other write to `rbp`), so the bit follows control flow,
+not address order. While it is set each register is `DW_CFA_offset` at its slot (for example `rbx` at `cfa-32`,
+`r14` at `cfa-40`, `r15` at `cfa-48`), and `DW_CFA_restore` follows the teardown (and any region whose CFA is
+unknown). Blocks reached from inside the frame (cold error paths) get the rules again, and so do blocks entered only
+by an indirect jump (`case` jump-table arms): their fallback frame state is never taken from an epilogue that has
+already restored the registers. The C callee-saved registers the FFI wrappers save before their frame
+(`export-c`, `ffi-callback`) are still undescribed, so a debugger shows their current values in C frames above such
+a wrapper; unwinding itself is unaffected.
 
-## 5. Relocatable Objects (`--out-obj -g`, `--link-* -g`)
+### AArch64
+
+[`src/xa_dwarf_a64.aln`](../src/xa_dwarf_a64.aln) classifies each 32-bit instruction into the same event kinds the
+x86-64 decoder produces, plus the frame-record pair: `stp x29, x30, [sp, #-N]!` (the pair saved at the new top) and
+`ldp x29, x30, [sp], #N`; `mov x29, sp`, `mov sp, x29`, `sub`/`add sp, sp, #imm`, any other write to `sp` or `x29`,
+`b`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`, `br`, `bl`/`blr`, `ret` and `brk`/`udf`. The shared dataflow runs unchanged
+with an entry state of CFA = `sp` (the return address is in `x30`); a call made while `x30` still holds the return
+address marks it lost, and an internal `bl` (a non-tail self-recursive call) feeds its target the AArch64 entry
+state. The CIE has code alignment 4, data alignment -8 and return address column 30 (`x30`), with
+CFA = `sp` and `x30` unchanged at entry; inside a frame the rules are CFA = `x29+16`, `x29` at `cfa-16` and `x30` at
+`cfa-8`, which follows shrink-wrapped prologues that start after a function's fast-path checks:
+
+```
+pc=004240cc...004241a4
+  DW_CFA_advance_loc: 48 to 0x4240fc
+  DW_CFA_def_cfa: WSP +16
+  DW_CFA_offset: W29 -16
+  DW_CFA_offset: W30 -8
+  DW_CFA_advance_loc: 4 to 0x424100
+  DW_CFA_def_cfa: W29 +16
+  DW_CFA_advance_loc: 120 to 0x424178
+  DW_CFA_def_cfa: WSP +0
+  DW_CFA_restore: W29
+  DW_CFA_restore: W30
+```
+
+AArch64 callee-saved registers (`x19`..`x28`, stored into frame slots after `mov x29, sp`) have no rules yet.
+
+## 5. Formal Parameters
+
+[`src/xa_dwarf_loc.aln`](../src/xa_dwarf_loc.aln) gives every program function of an x86-64 static ELF its
+parameters, named from the compiler's own function table (so arity and names match the code), as
+`DW_TAG_formal_parameter` children typed `aln_value` (a signed 64-bit word). Parameter k (k < 6) arrives in the k-th
+argument register (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`). A function with an `f64` parameter gets none: a `def-` may
+take it unboxed in an xmm register and shift the others, so the type table is checked (aliases and refinements
+included); destructuring parameters get none either.
+
+Locations are what the final code proves. From the function entry, each argument is followed through the
+straight-line code: a 64-bit register move copies it (`mov %rsi,%rbx` puts the parameter in `rbx` too), a write ends
+a register's copy, a call ends the caller-saved ones, and any instruction the classifier does not recognize ends all
+of them. A caller-saved copy ends at the call instruction itself, not after it: a debugger looks a caller frame up
+at its return address - 1, inside the call, where those registers already hold the callee's values, so the
+callee-saved copy (`rbx`, `r14`, `r15`) takes over from there or the parameter shows `<optimized out>`. The walk stops at the first internal branch target (another path may arrive there with other values, such
+as a self-tail-call loop's back edge), at the first instruction with no fall-through, or at an undecodable byte.
+Each parameter's `.debug_loc` list covers exactly that region, register by register. The location expression shows
+fixnums untagged: `DW_OP_breg<r> 0; dup; lit7; and; bra +2; lit3; shra; stack_value`, so a word whose low three bits
+are clear prints as `word >> 3` and any other value as the raw tagged word.
+
+gdb stops at a function's first instruction (it does no prologue skipping for an unknown producer), so
+`break f` then `info args` or `print x` shows the arguments; outside the proven region gdb says `<optimized out>`
+rather than show a stale register. Let-bound locals and frame-slot homes are not described yet.
+
+## 6. Relocatable Objects (`--out-obj -g`, `--link-* -g`)
 
 [`src/xa_dwarf_obj.aln`](../src/xa_dwarf_obj.aln) is a post-pass over the finished object that the Alien object
-writer produced (its fixed ten-section x86-64 ELF layout), so object code generation is untouched as well:
+writer produced (its fixed ten-section ELF layout, the same for x86-64 and AArch64), so object code generation is untouched
+as well:
 
 - **Function model from the object itself**: function symbols of `.text` give the boundaries; `xfn_<fid>` labels are
   named through the `xen_<fid>` name strings in `.data`, lifted lambdas through their `xclo_lam_*` closure labels,
@@ -163,7 +242,8 @@ writer produced (its fixed ten-section x86-64 ELF layout), so object code genera
   `.rela.debug_info`, `.rela.debug_line`, `.rela.debug_aranges` and `.rela.debug_frame`: `R_X86_64_64` against the
   `.text` section symbol for every address (CU bases, subprogram `low_pc`, line-program `set_address`, aranges
   tuples, FDE initial locations) and `R_X86_64_32` against the debug section symbols for cross-section offsets (the
-  abbreviation table, `stmt_list`, `DW_AT_ranges`, the aranges CU offset and each FDE's CIE pointer). Range lists
+  abbreviation table, `stmt_list`, `DW_AT_ranges`, the aranges CU offset and each FDE's CIE pointer); AArch64 objects
+  use `R_AARCH64_ABS64` and `R_AARCH64_ABS32` and the AArch64 CFI of [section 4](#4-cfi-model-for-alien-frames). Range lists
   stay relative to their CU's relocated base. Relocated fields hold zero and the value lives in the RELA addend, as
   assemblers write it: a linker that adds the field's contents to the addend (the host linker here does, for debug
   sections) then agrees with one that does not.
@@ -173,9 +253,11 @@ writer produced (its fixed ten-section x86-64 ELF layout), so object code genera
   are renamed to their source names so profilers that read `.symtab` show `c-level` rather than `xfn_3`.
 
 `--link-exe`, `--link-shared` and `--link-staticlib` compile through the same object, so the host linker carries the
-debug info into the final binary; gdb, addr2line and perf work on it as on a static `-g` build.
+debug info into the final binary; gdb, addr2line and perf work on it as on a static `-g` build. Objects carry
+function-level lines and no parameters: statement rows and location lists are static-ELF features
+([section 10](#10-scope-limits--next-steps)).
 
-## 6. Paths & Reproducible Builds (`--debug-prefix-map`)
+## 7. Paths & Reproducible Builds (`--debug-prefix-map`)
 
 Sources are read through their real paths, and the names written into the debug info are:
 
@@ -201,18 +283,75 @@ The temporary build directory of `--link-*` builds is never written: the debug i
 object's `STT_FILE` symbol replaces the one a linker would derive from the temporary object (an ordinary
 `--link-exe` build without `-g` still gets that linker-derived name).
 
-## 7. Zero Cost Without `-g`
+## 8. Zero Cost Without `-g`
 
-The only changes on the ordinary path are a function call and one metadata slot read at the ELF finisher, and one
-option check after an object is written. The
-compiler output is byte-identical with and without the `-g` support compiled in: programs built by the previous
-compiler and by this one compare equal (`cmp`), the Stage-2 == Stage-3 fixed point holds, and
-[`tests/dwarf_debuginfo_test.aln`](../tests/dwarf_debuginfo_test.aln) checks that a `-g` image equals the plain
-image of the same program in every loaded byte, and that a `-g` object keeps the plain object's `.text` and `.data`.
+Without `-g` the AIR carries no positions, no checkpoint is recorded, no label is inserted and no parameter or CFI
+analysis runs; the ordinary path pays a nil check per lowered list form and per emitted AIR instruction, one per
+AIR-L instruction in the x86-64 lowering, one per function at the peephole entry, a function call at the ELF
+finishers and the AArch64 linker, and one option check after an object is written. The output is byte-identical with
+and without the `-g` support compiled in:
 
-## 8. Tool Results
+- Every source under `examples/`, `bench/` and `tests/regress/` (2,426 files) was compiled by `origin/main`'s
+  compiler and by this one at `-O1`, at `-O2` and for `--target aarch64-linux`: all 1,295 programs that compile
+  produce identical binaries in all three builds (`cmp`), and the 1,131 intentional compile-error tests fail under
+  both.
+- For each of those 1,295 programs and builds, the `-g` image equals the plain image in every loaded byte (only the
+  four ELF header fields above differ).
+- The Stage-2 == Stage-3 fixed point holds, and
+  [`tests/dwarf_debuginfo_test.aln`](../tests/dwarf_debuginfo_test.aln) checks image identity at `-O1`, `-O2` and on
+  AArch64, and that a `-g` object keeps the plain object's `.text` and `.data` on both targets.
 
-Sample output (absolute paths shortened). gdb, breaking on a `def` line and unwinding through three distinct
+## 9. Tool Results
+
+Sample output (absolute paths shortened). gdb on a two-function loop program (`collatz-steps` called from
+`sum-steps`), breaking on a function, showing its arguments and stepping it line by line:
+
+```
+Breakpoint 1, sum-steps (i=1, lim=300000, total=0) at prog.aln:9
+9	(def sum-steps (i lim total)
+(gdb) info args
+i = 1
+lim = 300000
+total = 0
+(gdb) next
+10	  (if (fx> i lim)
+(gdb) next
+12	    (sum-steps (fx+ i 1) lim
+(gdb) bt 3
+#0  collatz-steps () at prog.aln:4
+#1  0x0000000000429e3f in sum-steps () at prog.aln:13
+#2  0x0000000000429eb9 in main () at prog.aln:16
+```
+
+`perf report --sort srcline` on the same program with a larger bound splits `collatz-steps` by line: the halving
+step, the tail call and the `3n+1` step take the samples, not the function's `def` line:
+
+```
+    37.68%  prog.aln:5
+    25.72%  prog.aln:7
+    23.29%  prog.aln:6
+     6.11%  prog.aln:2
+     2.99%  prog.aln:4
+```
+
+The FDE of `sum-steps`, with its callee-saved registers:
+
+```
+  DW_CFA_def_cfa: RBP +16
+  DW_CFA_advance_loc: 7 to 0x429e18
+  DW_CFA_offset: RBX -32
+  DW_CFA_offset: R14 -40
+  DW_CFA_offset: R15 -48
+  DW_CFA_advance_loc1: 104 to 0x429e80
+  DW_CFA_restore: RBX
+  DW_CFA_restore: R14
+  DW_CFA_restore: R15
+```
+
+AArch64 (`--target aarch64-linux -g`): `llvm-dwarfdump --verify` reports no errors, `addr2line -f -e prog-a64 0x4240cc`
+prints `sum-steps` and `prog.aln:9`, and `qemu-aarch64` runs the `-g` binary with the plain binary's output.
+
+The M0 function-level views are unchanged: Sample output (absolute paths shortened). gdb, breaking on a `def` line and unwinding through three distinct
 Alien functions (`set backtrace past-main on` shows the frames below `main` too):
 
 ```
@@ -259,8 +398,6 @@ srcline` (default addr2line style) attributes samples to source lines:
      5.49%  xa_air_rt_w1_data_hamt_a.aln:1823
 ```
 
-`perf annotate` shows the disassembly of each symbol; until statement-level lines land it carries one source line
-per function.
 
 gdb stopped in the error path of an `ffi-callback` inside a `--lib --link-shared -g` library loaded by a C host:
 
@@ -275,21 +412,25 @@ gdb stopped in the error path of an `ffi-callback` inside a `--lib --link-shared
 ```
 
 `readelf --debug-dump=info,line,frames,aranges` decodes every section without warnings, and `llvm-dwarfdump --verify`
-reports no errors on static `-g` binaries (the compiler itself included), objects, `--link-exe` executables and
-`--link-shared` libraries; the regression test runs both when they are installed.
+reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itself included), objects of both targets,
+`--link-exe` executables and `--link-shared` libraries; the regression test runs both when they are installed.
 
-## 9. Scope, Limits & Next Steps
+## 10. Scope, Limits & Next Steps
 
-- **Covered**: x86-64 Linux static ELF from the M4b pipeline (`-O1`, `-O2`, `--caps`, `--check-contracts`,
-  `--trace`, `--no-shake`, `--profile`, `--run`), x86-64 Linux objects and `--link-*` builds, single files with
+- **Covered**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`, `--trace`,
+  `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux objects and `--link-*` builds, single files with
   imports, and manifests.
-- **Rejected with a clear message**: `--target` other than `x86-64-linux`, `--acr`, `--xao-cache` / `--auto-xao`, and
-  `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`,
-  `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped
-  (a cold compile serves `-g`).
-- **Function-level lines only**; no variables, types or `DW_AT_frame_base` yet.
-- No rules for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
+- **Statement-level lines** on x86-64 static ELF; AArch64 and objects carry function-level lines.
+- **Parameters** on x86-64 static ELF, over the straight-line entry region; none for functions with `f64` parameters;
+  no let-bound locals, frame-slot homes or types beyond `aln_value`.
+- **Callee-saved CFI** for the x86-64 root registers; not yet for AArch64 `x19`..`x28` or the C callee-saved
+  registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
+- **Rejected with a clear message**: `--target` other than `x86-64-linux` and `aarch64-linux`, `--acr`,
+  `--xao-cache` / `--auto-xao`, and `-g` in any mode that builds nothing (`--render`, `--lean`, `--verify`,
+  `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`, `--jit-aln`, `--compile-daemon`, `--daemon-*`,
+  `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
-- **Next**: statement-level lines ([section 2](#2-where-source-positions-live-today)), AArch64 CFI (static ELF and
-  objects), and `DW_TAG_variable` for parameters once the register allocator can report locations.
+- **Next**: statement lines for AArch64 (the same checkpoint and label scheme in its kit) and objects, parameter
+  locations that follow the register allocator's homes across blocks, `DW_TAG_variable` for let-bound values, and
+  AArch64 callee-saved rules.

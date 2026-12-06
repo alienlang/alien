@@ -8,7 +8,7 @@
 
 (module exp.dw.format
   (export
-    ENC-PLAIN ENC-DICT ENC-RLE CODEC-NONE CODEC-DEFLATE
+    ENC-PLAIN ENC-DICT ENC-RLE CODEC-NONE CODEC-DEFLATE CODEC-LZ4
     LOCK-MODE-M1 LOCK-MODE-M2
     COMMIT-NON-CDC COMMIT-BASELINE COMMIT-DELTA
     DwTrustTier TrustWarehouse TrustUntrusted
@@ -23,7 +23,7 @@
     DwStripeHandle make-dwstripehandle dwstripehandle-bytes dwstripehandle-row-count
     dwstripehandle-schema-hash dwstripehandle-col-metas dwstripehandle-zones
     dwstripehandle-blooms dwstripehandle-trust
-    dw-stripe-encode dw-stripe-validate dw-stripe-open dw-stripe-open-parts dw-stripe-decode-col-chunk dw-stripe-decode
+    dw-stripe-encode dw-stripe-encode-codec dw-stripe-validate dw-stripe-open dw-stripe-open-parts dw-stripe-decode-col-chunk dw-stripe-decode
     dw-stripe-verify-all dw-import-verify
     DwDelEntry make-dwdelentry dwdelentry-pk-bytes dwdelentry-tx-id dwdelentry-seq
     dw-pk-encode-canonical dw-pk-decode-verify dw-delvec-encode dw-delvec-decode
@@ -37,6 +37,7 @@
 
   (import result :as res)
   (import exp.deflate :as z)
+  (import exp.lz4 :as lz4)
   (import exp.ml.bin_codec :as binc)
   (import exp.dw.schema :as s)
   (import exp.dw.column :as c)
@@ -59,6 +60,9 @@
 
   ;; Column page compression codec: DEFLATE (RFC 1951).
   (def CODEC-DEFLATE () -> i64 1)
+
+  ;; Column page compression codec: LZ4 block (via pure exp.lz4).
+  (def CODEC-LZ4 () -> i64 2)
 
   ;; Persistent TABLE_META lock_mode: M1_LOCKDIR.
   (def LOCK-MODE-M1 () -> i64 1)
@@ -97,27 +101,14 @@
   (def dw-crc32c-make-table () -> i64-vec
     (crc32c-fill (i64-vec-make 256 0) 0))
 
-  ;; 4x-unrolled Castagnoli CRC32C inner loop over bs[i..end).
-  (def- crc32c-loop ((tb i64-vec) (bs str) (i i64) (end i64) (crc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* ((c1 (fxxor (fxshr crc 8) (i64-vec-ref tb (fxand (fxxor crc (byte bs i)) 255))))
-              (c2 (fxxor (fxshr c1 8) (i64-vec-ref tb (fxand (fxxor c1 (byte bs (fx+ i 1))) 255))))
-              (c3 (fxxor (fxshr c2 8) (i64-vec-ref tb (fxand (fxxor c2 (byte bs (fx+ i 2))) 255))))
-              (c4 (fxxor (fxshr c3 8) (i64-vec-ref tb (fxand (fxxor c3 (byte bs (fx+ i 3))) 255)))))
-         (crc32c-loop tb bs (fx+ i 4) end c4)))
-      ((fx>= i end) crc)
-      (t
-       (let ((c1 (fxxor (fxshr crc 8) (i64-vec-ref tb (fxand (fxxor crc (byte bs i)) 255)))))
-         (crc32c-loop tb bs (fx+ i 1) end c1)))))
-
-  ;; Compute Castagnoli CRC32C over byte slice bs[start..end) using table tb.
+  ;; Compute Castagnoli CRC32C over byte slice bs[start..end) using native slicing-by-8 runtime builtin.
   (def dw-crc32c-slice ((tb i64-vec) (bs str) (start i64) (end i64)) -> i64
-    (fxxor (crc32c-loop tb bs start end 4294967295) 4294967295))
+    (let ((_ tb))
+      (if (fx>= start end) 0 (bytes-crc32c bs start (fx- end start)))))
 
   ;; Compute Castagnoli CRC32C over full byte string bs ("123456789" -> 0xE3069283).
   (def dw-crc32c ((bs str)) -> i64
-    (dw-crc32c-slice (dw-crc32c-make-table) bs 0 (len bs)))
+    (bytes-crc32c bs 0 (len bs)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Subtraction-Safe Bounded Little-Endian Helpers
@@ -232,57 +223,51 @@
   ;; 4. ALNDW1 Page Encoders (PLAIN, DICT, RLE + NONE/DEFLATE fallback)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode an i64-vec[i..n) to LE byte string.
-  (def- enc-i64-vec-loop ((v i64-vec) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (enc-i64-vec-loop v (fx+ i 1) n (cons (bytes-u64 (i64-vec-ref v i)) acc))))
-
-  ;; Encode an i32-vec[i..n) to LE byte string.
-  (def- enc-i32-vec-loop ((v i32-vec) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (enc-i32-vec-loop v (fx+ i 1) n (cons (bytes-u32 (i32-vec-ref v i)) acc))))
-
   ;; Encode a ChunkStrView / ChunkBytes payload: offsets[0..n] (u32) || raw bytes.
   (def- enc-str-offs-loop ((offs i64-vec) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx> i n)
       (reverse acc)
       (enc-str-offs-loop offs (fx+ i 1) n (cons (bytes-u32 (i64-vec-ref offs i)) acc))))
 
-  ;; Encode one column chunk data body to uncompressed raw bytes.
+  ;; Encode one column chunk data body to uncompressed raw bytes via bulk bytes-from-tvec memcpy.
   (def- encode-col-chunk-raw ((col c/DwColChunk)) -> str
     (match col
-      ((c/ChunkI64 d _) (enc-i64-vec-loop d 0 (i64-vec-len d) nil))
-      ((c/ChunkI32 d _) (enc-i32-vec-loop d 0 (i32-vec-len d) nil))
-      ((c/ChunkF64 d _) (u8-vec->str (binc/pack-f64-vec-le d)))
-      ((c/ChunkF32 d _) (u8-vec->str (binc/pack-f32-vec-le d)))
-      ((c/ChunkBool d _) (u8-vec->str d))
-      ((c/ChunkStrDict codes _ _) (enc-i32-vec-loop codes 0 (i32-vec-len codes) nil))
+      ((c/ChunkI64 d _) (bytes-from-tvec d 0 (i64-vec-len d)))
+      ((c/ChunkI32 d _) (bytes-from-tvec d 0 (i32-vec-len d)))
+      ((c/ChunkF64 d _) (bytes-from-tvec d 0 (f64-vec-len d)))
+      ((c/ChunkF32 d _) (bytes-from-tvec d 0 (f32-vec-len d)))
+      ((c/ChunkBool d _) (bytes-from-tvec d 0 (u8-vec-len d)))
+      ((c/ChunkStrDict codes _ _) (bytes-from-tvec codes 0 (i32-vec-len codes)))
       ((c/ChunkStrView offs bs _ _)
        (let ((n (fx- (i64-vec-len offs) 1)))
          (bytes-concat (append (enc-str-offs-loop offs 0 n nil) (list bs)))))
       ((c/ChunkBytes offs bs _)
        (let ((n (fx- (i64-vec-len offs) 1)))
          (bytes-concat (append (enc-str-offs-loop offs 0 n nil) (list bs)))))
-      ((c/ChunkFixedF32 _ d _) (u8-vec->str (binc/pack-f32-vec-le d)))
+      ((c/ChunkFixedF32 _ d _) (bytes-from-tvec d 0 (f32-vec-len d)))
       ((c/ChunkListI64 offs vals _)
        (let ((n (fx- (i64-vec-len offs) 1)))
          (bytes-concat (append (enc-str-offs-loop offs 0 n nil)
-                               (list (enc-i64-vec-loop vals 0 (i64-vec-len vals) nil))))))))
+                               (list (bytes-from-tvec vals 0 (i64-vec-len vals)))))))))
 
   ;; Encode an optional 56-bit validity bitmap as n_words * 8B LE bytes (empty if NotNull).
   (def- encode-valid-raw ((bm (? i64-vec))) -> str
-    (if (null bm) "" (enc-i64-vec-loop bm 0 (i64-vec-len bm) nil)))
+    (if (null bm) "" (bytes-from-tvec bm 0 (i64-vec-len bm))))
 
-  ;; Compress raw bytes with DEFLATE if requested, falling back to NONE whenever DEFLATE expands.
-  (def- maybe-compress ((raw str) (want-deflate bool)) -> (pair i64 str)
-    (if (or (not want-deflate) (fx< (len raw) 64))
-      (cons (CODEC-NONE) raw)
-      (let ((comp (z/deflate-compress raw)))
-        (if (fx< (len comp) (len raw))
-          (cons (CODEC-DEFLATE) comp)
-          (cons (CODEC-NONE) raw)))))
+  ;; Compress raw bytes with requested codec (NONE/DEFLATE/LZ4), falling back to NONE if compressed >= raw.
+  (def- maybe-compress ((raw str) (req-codec i64)) -> (pair i64 str)
+    (cond
+      ((or (fx= req-codec (CODEC-NONE)) (fx< (len raw) 64))
+       (cons (CODEC-NONE) raw))
+      ((fx= req-codec (CODEC-LZ4))
+       (match (lz4/block-compress raw)
+         ((res/Ok comp) (if (fx< (len comp) (len raw)) (cons (CODEC-LZ4) comp) (cons (CODEC-NONE) raw)))
+         ((res/Err _) (cons (CODEC-NONE) raw))))
+      (t
+       (let ((comp (z/deflate-compress raw)))
+         (if (fx< (len comp) (len raw))
+           (cons (CODEC-DEFLATE) comp)
+           (cons (CODEC-NONE) raw))))))
 
   ;; Serialize a local string dictionary as count:u32 || (len:u32 || bytes)...
   (def- enc-dict-loop ((dict (pvec str)) (i i64) (n i64) (acc (list str))) -> str
@@ -293,7 +278,7 @@
 
   ;; Encode all chunks of column col-idx into pages, returning (chunks-bytes . ColMeta).
   (def- encode-col-pages-loop ((tb i64-vec) (chunks (pvec c/DwChunk)) (col-idx i64) (ci i64) (nc i64)
-                               (cur-off i64) (want-deflate bool) (use-codec i64) (uncomp-tot i64)
+                               (cur-off i64) (req-codec i64) (use-codec i64) (uncomp-tot i64)
                                (pmetas (pvec DwChunkPageMeta)) (bacc (list str)))
                                -> (tuple (list str) i64 i64 i64 (pvec DwChunkPageMeta))
     (if (fx>= ci nc)
@@ -307,16 +292,16 @@
              (cur1 (fx+ cur-off nlen))
              (raw (encode-col-chunk-raw col))
              (ulen (len raw))
-             (cpr (maybe-compress raw want-deflate))
+             (cpr (maybe-compress raw req-codec))
              (c-used (car cpr))
              (payload (cdr cpr))
              (dlen (len payload))
              (dcrc (dw-crc32c-slice tb payload 0 dlen))
              (pm (make-dwchunkpagemeta noff nlen ncrc cur1 dlen ulen dcrc (c/dwchunk-rows ch) c-used))
              (bacc1 (if (fx> nlen 0) (cons payload (cons nbm bacc)) (cons payload bacc)))
-             (codec2 (if (fx= c-used (CODEC-DEFLATE)) (CODEC-DEFLATE) use-codec)))
+             (codec2 (if (not (fx= c-used (CODEC-NONE))) c-used use-codec)))
         (encode-col-pages-loop tb chunks col-idx (fx+ ci 1) nc (fx+ cur1 dlen)
-                               want-deflate codec2 (fx+ uncomp-tot (fx+ nlen ulen))
+                               req-codec codec2 (fx+ uncomp-tot (fx+ nlen ulen))
                                (pvec-push pmetas pm) bacc1))))
 
   ;; Encode a DwZoneMap into canonical LE bytes.
@@ -375,7 +360,7 @@
 
   ;; Encode all columns [c..ncols) of stripe st, checking per-column 16 MiB & aggregate 32 MiB caps.
   (def- encode-stripe-cols ((tb i64-vec) (sc s/DwSchema) (st c/DwStripe) (ci i64) (ncols i64)
-                            (cur-off i64) (want-deflate bool) (agg-uncomp i64)
+                            (cur-off i64) (req-codec i64) (agg-uncomp i64)
                             (cmetas (pvec DwColMeta)) (bacc (list str)))
                             -> (res/Result (tuple (list str) i64 (pvec DwColMeta)) s/DwErr)
     (if (fx>= ci ncols)
@@ -396,7 +381,7 @@
                      (dcrc (dw-crc32c-slice tb dbs 0 dlen))
                      (doff cur-off)
                      (res-p (encode-col-pages-loop tb chunks ci 0 nc (fx+ cur-off dlen)
-                                                   want-deflate (CODEC-NONE) dlen (pvec-empty) (cons dbs bacc)))
+                                                   req-codec (CODEC-NONE) dlen (pvec-empty) (cons dbs bacc)))
                      (col-u (vec-ref res-p 3)))
                 (if (fx> col-u (s/DW-MAX-COL-UNCOMP))
                   (res/Err (s/DwErrValueTooLarge "column uncomp_len exceeds 16 MiB"))
@@ -404,17 +389,17 @@
                                             (pvec-ref (c/dwstripe-dict-modes st) ci)
                                             doff dlen dcrc (pvec-len dict) (vec-ref res-p 4))))
                     (encode-stripe-cols tb sc st (fx+ ci 1) ncols (vec-ref res-p 1)
-                                        want-deflate (fx+ agg-uncomp col-u)
+                                        req-codec (fx+ agg-uncomp col-u)
                                         (pvec-push cmetas cm) (vec-ref res-p 0)))))))
           (let* ((res-p (encode-col-pages-loop tb chunks ci 0 nc cur-off
-                                               want-deflate (CODEC-NONE) 0 (pvec-empty) bacc))
+                                               req-codec (CODEC-NONE) 0 (pvec-empty) bacc))
                  (col-u (vec-ref res-p 3)))
             (if (fx> col-u (s/DW-MAX-COL-UNCOMP))
               (res/Err (s/DwErrValueTooLarge "column uncomp_len exceeds 16 MiB"))
               (let ((cm (make-dwcolmeta (ENC-PLAIN) (vec-ref res-p 2) col-u
                                         (c/DictLocal) 0 0 0 0 (vec-ref res-p 4))))
                 (encode-stripe-cols tb sc st (fx+ ci 1) ncols (vec-ref res-p 1)
-                                    want-deflate (fx+ agg-uncomp col-u)
+                                    req-codec (fx+ agg-uncomp col-u)
                                     (pvec-push cmetas cm) (vec-ref res-p 0)))))))))
 
   ;; Serialize footer col-metas, zone maps, and SBBFs (enforcing 8 MiB total SBBF cap).
@@ -565,43 +550,49 @@
       (let ((b (pvec-ref bfs i)))
         (if (null b) (infer-bloom-blocks bfs (fx+ i 1) n) (c/dwsbbf-n-blocks b)))))
 
+  ;; Serialize a validated DwStripe into ALNDW1 bytes with explicit codec (CODEC-NONE/CODEC-DEFLATE/CODEC-LZ4).
+  (def dw-stripe-encode-codec ((sc s/DwSchema) (st c/DwStripe) (req-codec i64)) -> (res/Result str s/DwErr)
+    (if (and (not (fx= req-codec (CODEC-NONE))) (not (fx= req-codec (CODEC-DEFLATE)))
+             (not (fx= req-codec (CODEC-LZ4))))
+      (res/Err (s/DwErrInvalidArg "unsupported ALNDW1 compression codec"))
+      (match (dw-stripe-validate sc st)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((tb (i64-vec-make 0 0))
+                (ncols (s/dw-schema-col-count sc))
+                (nb (infer-bloom-blocks (c/dwstripe-blooms st) 0 ncols))
+                (sbbf-t (if (fx> nb 0) (s/dw-sbbf-make-table) (i64-vec-make 0 0)))
+                (truth-st (c/dw-stripe-from-chunks sbbf-t sc (c/dwstripe-chunks st) nb))
+                (nrows (c/dwstripe-rows truth-st)))
+           (match (encode-stripe-cols tb sc truth-st 0 ncols 64 req-codec 0 (pvec-empty) nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (let* ((body-rev (vec-ref pr 0))
+                     (footer-off (vec-ref pr 1))
+                     (cmetas (vec-ref pr 2))
+                     (footer (cat (bytes-u64 (s/dwschema-hash sc))
+                                  (encode-footer-parts cmetas (c/dwstripe-zones truth-st)
+                                                       (c/dwstripe-blooms truth-st) 0 ncols 0 nil nil nil)))
+                     (footer-len (len footer))
+                     (footer-crc (dw-crc32c-slice tb footer 0 footer-len))
+                     (hdr-pre (bytes-concat
+                                (list (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))
+                                      (enc-u16 1) (enc-u16 0) (bytes-u32 0)
+                                      (bytes-u64 nrows) (bytes-u32 ncols) (bytes-u32 (s/DW-VEC-LEN))
+                                      (bytes-u64 footer-off) (bytes-u32 footer-len))))
+                     (hdr-crc (dw-crc32c-slice tb hdr-pre 0 44))
+                     (header (cat hdr-pre (bytes-u32 hdr-crc) (zero16)))
+                     (trailer (bytes-concat
+                                (list (bytes-u32 footer-len) (bytes-u32 footer-crc)
+                                      (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0)))))
+                     (out (bytes-concat (cons header (append (reverse body-rev) (list footer trailer))))))
+                (if (fx> (len out) (s/DW-MAX-STRIPE-ENC))
+                  (res/Err (s/DwErrValueTooLarge "encoded ALNDW1 stripe exceeds 64 MiB"))
+                  (res/Ok out))))))))))
+
   ;; Serialize a validated DwStripe into ALNDW1 bytes, ALWAYS recomputing truthful zones & blooms from chunks!
-  ;; Guarantees persisted pruning metadata can NEVER disagree with chunk payloads or silently drop rows.
   (def dw-stripe-encode ((sc s/DwSchema) (st c/DwStripe) (want-deflate bool)) -> (res/Result str s/DwErr)
-    (match (dw-stripe-validate sc st)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _)
-       (let* ((tb (dw-crc32c-make-table))
-              (ncols (s/dw-schema-col-count sc))
-              (nb (infer-bloom-blocks (c/dwstripe-blooms st) 0 ncols))
-              (sbbf-t (if (fx> nb 0) (s/dw-sbbf-make-table) (i64-vec-make 0 0)))
-              (truth-st (c/dw-stripe-from-chunks sbbf-t sc (c/dwstripe-chunks st) nb))
-              (nrows (c/dwstripe-rows truth-st)))
-         (match (encode-stripe-cols tb sc truth-st 0 ncols 64 want-deflate 0 (pvec-empty) nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (let* ((body-rev (vec-ref pr 0))
-                   (footer-off (vec-ref pr 1))
-                   (cmetas (vec-ref pr 2))
-                   (footer (cat (bytes-u64 (s/dwschema-hash sc))
-                                (encode-footer-parts cmetas (c/dwstripe-zones truth-st)
-                                                     (c/dwstripe-blooms truth-st) 0 ncols 0 nil nil nil)))
-                   (footer-len (len footer))
-                   (footer-crc (dw-crc32c-slice tb footer 0 footer-len))
-                   (hdr-pre (bytes-concat
-                              (list (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))
-                                    (enc-u16 1) (enc-u16 0) (bytes-u32 0)
-                                    (bytes-u64 nrows) (bytes-u32 ncols) (bytes-u32 (s/DW-VEC-LEN))
-                                    (bytes-u64 footer-off) (bytes-u32 footer-len))))
-                   (hdr-crc (dw-crc32c-slice tb hdr-pre 0 44))
-                   (header (cat hdr-pre (bytes-u32 hdr-crc) (zero16)))
-                   (trailer (bytes-concat
-                              (list (bytes-u32 footer-len) (bytes-u32 footer-crc)
-                                    (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0)))))
-                   (out (bytes-concat (cons header (append (reverse body-rev) (list footer trailer))))))
-              (if (fx> (len out) (s/DW-MAX-STRIPE-ENC))
-                (res/Err (s/DwErrValueTooLarge "encoded ALNDW1 stripe exceeds 64 MiB"))
-                (res/Ok out)))))))))
+    (dw-stripe-encode-codec sc st (if want-deflate (CODEC-DEFLATE) (CODEC-NONE))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. ALNDW1 Fail-Closed Open, Lazy Chunk Decode & Full Verification
@@ -614,63 +605,48 @@
       ((not (fx= (byte bs i) 0)) nil)
       (t (check-zero-loop bs (fx+ i 1) end))))
 
-  ;; Parse one 41-byte DwChunkPageMeta at off inside footer, rejecting unknown codec tags.
-  (def- parse-page-meta ((bs str) (off i64) (data-end i64)) -> (res/Result (pair DwChunkPageMeta i64) s/DwErr)
-    (if (not (dw-bounds-ok-p off 41 (len bs)))
-      (res/Err (s/DwErrCorrupt "truncated page meta"))
-      (match (dw-read-u56 bs off)
-        ((res/Err e) (res/Err e))
-        ((res/Ok noff)
-         (let ((nlen (bytes-u32-at bs (fx+ off 8)))
-               (ncrc (bytes-u32-at bs (fx+ off 12))))
-           (match (dw-read-u56 bs (fx+ off 16))
-             ((res/Err e) (res/Err e))
-             ((res/Ok doff)
-              (let ((dlen (bytes-u32-at bs (fx+ off 24)))
-                    (ulen (bytes-u32-at bs (fx+ off 28)))
-                    (dcrc (bytes-u32-at bs (fx+ off 32)))
-                    (rows (bytes-u32-at bs (fx+ off 36)))
-                    (pcodec (byte bs (fx+ off 40))))
-                (cond
-                  ((and (not (fx= pcodec (CODEC-NONE))) (not (fx= pcodec (CODEC-DEFLATE))))
-                   (res/Err (s/DwErrCorrupt "unknown per-page codec tag")))
-                  ((and (fx> nlen 0) (or (fx< noff 64) (not (dw-bounds-ok-p noff nlen data-end))))
-                   (res/Err (s/DwErrCorrupt "null bitmap page out of bounds")))
-                  ((or (fx< doff 64) (not (dw-bounds-ok-p doff dlen data-end)))
-                   (res/Err (s/DwErrCorrupt "data page out of bounds")))
-                  ((or (fx<= rows 0) (fx> rows (s/DW-VEC-LEN)))
-                   (res/Err (s/DwErrCorrupt "page chunk rows outside 1..2048")))
-                  (t (res/Ok (cons (make-dwchunkpagemeta noff nlen ncrc doff dlen ulen dcrc rows pcodec)
-                                   (fx+ off 41)))))))))))))
-
-  ;; Parse npage consecutive DwChunkPageMeta records enforcing canonical 2048-row grid & non-overlapping ranges!
+  ;; Parse npage consecutive 41-byte DwChunkPageMeta records with zero intermediate Result allocations.
   (def- parse-pages-loop ((bs str) (off i64) (rem i64) (data-end i64) (min-off i64)
                           (row-acc i64) (u-acc i64) (acc (pvec DwChunkPageMeta)))
                           -> (res/Result (tuple (pvec DwChunkPageMeta) i64 i64 i64 i64) s/DwErr)
-    (if (fx<= rem 0)
-      (res/Ok (vec acc off row-acc u-acc min-off))
-      (match (parse-page-meta bs off data-end)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let* ((pm (car pr))
-                (is-last (fx= rem 1))
-                (noff (dwchunkpagemeta-null-off pm))
-                (nlen (dwchunkpagemeta-null-len pm))
-                (doff (dwchunkpagemeta-data-off pm))
-                (dlen (dwchunkpagemeta-data-len pm))
-                (after-null (if (fx> nlen 0) (fx+ noff nlen) min-off)))
-           (cond
-             ((and (not is-last) (not (fx= (dwchunkpagemeta-rows pm) (s/DW-VEC-LEN))))
-              (res/Err (s/DwErrCorrupt "non-final chunk rows != 2048")))
-             ((and (fx> nlen 0) (fx< noff min-off))
-              (res/Err (s/DwErrCorrupt "overlapping null bitmap page range")))
-             ((fx< doff after-null)
-              (res/Err (s/DwErrCorrupt "overlapping data page range")))
-             (t
-              (parse-pages-loop bs (cdr pr) (fx- rem 1) data-end (fx+ doff dlen)
-                                (fx+ row-acc (dwchunkpagemeta-rows pm))
-                                (fx+ u-acc (fx+ nlen (dwchunkpagemeta-uncomp-len pm)))
-                                (pvec-push acc pm)))))))))
+    (cond
+      ((fx<= rem 0) (res/Ok (vec acc off row-acc u-acc min-off)))
+      ((not (dw-bounds-ok-p off 41 (len bs)))
+       (res/Err (s/DwErrCorrupt "truncated page meta")))
+      ((or (not (fx= (byte bs (fx+ off 7)) 0)) (not (fx= (byte bs (fx+ off 23)) 0)))
+       (res/Err (s/DwErrCorrupt "u64 field exceeds 56-bit safe wire range")))
+      (t
+       (let* ((noff (s/dw-u56-from-le8 bs off))
+              (nlen (bytes-u32-at bs (fx+ off 8)))
+              (ncrc (bytes-u32-at bs (fx+ off 12)))
+              (doff (s/dw-u56-from-le8 bs (fx+ off 16)))
+              (dlen (bytes-u32-at bs (fx+ off 24)))
+              (ulen (bytes-u32-at bs (fx+ off 28)))
+              (dcrc (bytes-u32-at bs (fx+ off 32)))
+              (rows (bytes-u32-at bs (fx+ off 36)))
+              (pcodec (byte bs (fx+ off 40)))
+              (is-last (fx= rem 1))
+              (after-null (if (fx> nlen 0) (fx+ noff nlen) min-off)))
+         (cond
+           ((and (not (fx= pcodec (CODEC-NONE))) (not (fx= pcodec (CODEC-DEFLATE)))
+                 (not (fx= pcodec (CODEC-LZ4))))
+            (res/Err (s/DwErrCorrupt "unknown per-page codec tag")))
+           ((and (fx> nlen 0) (or (fx< noff 64) (not (dw-bounds-ok-p noff nlen data-end))))
+            (res/Err (s/DwErrCorrupt "null bitmap page out of bounds")))
+           ((or (fx< doff 64) (not (dw-bounds-ok-p doff dlen data-end)))
+            (res/Err (s/DwErrCorrupt "data page out of bounds")))
+           ((or (fx<= rows 0) (fx> rows (s/DW-VEC-LEN)))
+            (res/Err (s/DwErrCorrupt "page chunk rows outside 1..2048")))
+           ((and (not is-last) (not (fx= rows (s/DW-VEC-LEN))))
+            (res/Err (s/DwErrCorrupt "non-final chunk rows != 2048")))
+           ((and (fx> nlen 0) (fx< noff min-off))
+            (res/Err (s/DwErrCorrupt "overlapping null bitmap page range")))
+           ((fx< doff after-null)
+            (res/Err (s/DwErrCorrupt "overlapping data page range")))
+           (t
+            (parse-pages-loop bs (fx+ off 41) (fx- rem 1) data-end (fx+ doff dlen)
+                              (fx+ row-acc rows) (fx+ u-acc (fx+ nlen ulen))
+                              (pvec-push acc (make-dwchunkpagemeta noff nlen ncrc doff dlen ulen dcrc rows pcodec)))))))))
 
   ;; Parse one DwColMeta from footer starting at off, enforcing valid enc/codec, non-overlapping ranges & page-sum == uncomp_len.
   (def- parse-col-meta ((bs str) (off i64) (data-end i64) (min-off i64) (expected-rows i64)
@@ -690,7 +666,8 @@
            (res/Err (s/DwErrCorrupt "ENC-DICT used on non-DwStrDict column")))
           ((and is-dict-ty (not (fx= enc (ENC-DICT))))
            (res/Err (s/DwErrCorrupt "DwStrDict column requires ENC-DICT in M1a")))
-          ((and (not (fx= codec (CODEC-NONE))) (not (fx= codec (CODEC-DEFLATE))))
+          ((and (not (fx= codec (CODEC-NONE))) (not (fx= codec (CODEC-DEFLATE)))
+                (not (fx= codec (CODEC-LZ4))))
            (res/Err (s/DwErrCorrupt "unknown column codec tag")))
           ((fx> ulen (s/DW-MAX-COL-UNCOMP))
            (res/Err (s/DwErrCorrupt "column uncomp_len exceeds 16 MiB")))
@@ -931,70 +908,69 @@
   ;; Zero-copy header+trailer+footer validator for mmap ALNDW1 readers (avoids loading entire stripe!).
   (def dw-stripe-open-parts ((sc s/DwSchema) (hdr64 str) (trl16 str) (fstr str)
                              (flen i64) (trust DwTrustTier)) -> (res/Result DwStripeHandle s/DwErr)
-    (let ((tb (dw-crc32c-make-table)))
-      (cond
-        ((or (not (fx= (len hdr64) 64)) (not (fx= (len trl16) 16))
-             (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
-         (res/Err (s/DwErrCorrupt "ALNDW1 parts length invalid")))
-        ((not (equal (sub hdr64 0 8) (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))))
-         (res/Err (s/DwErrCorrupt "bad ALNDW1 header magic")))
-        ((not (equal (sub trl16 8 16) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))
-         (res/Err (s/DwErrCorrupt "bad ALNDW1 trailer magic")))
-        ((not (check-zero-loop hdr64 48 64))
-         (res/Err (s/DwErrCorrupt "non-zero reserved header bytes")))
-        ((not (fx= (dw-crc32c-slice tb hdr64 0 44) (bytes-u32-at hdr64 44)))
-         (res/Err (s/DwErrCorrupt "ALNDW1 header CRC32C mismatch")))
-        (t
-         (let* ((maj (fxor (byte hdr64 8) (fxshl (byte hdr64 9) 8)))
-                (mflags (bytes-u32-at hdr64 12))
-                (ncols (bytes-u32-at hdr64 24))
-                (ch-rows (bytes-u32-at hdr64 28))
-                (flen-hdr (bytes-u32-at hdr64 40))
-                (flen-trl (bytes-u32-at trl16 0))
-                (fcrc-trl (bytes-u32-at trl16 4)))
-           (cond
-             ((not (fx= maj 1)) (res/Err (s/DwErrCorrupt "unsupported ALNDW1 major_ver")))
-             ((not (fx= mflags 0)) (res/Err (s/DwErrCorrupt "unknown must_understand_flags")))
-             ((not (fx= ch-rows (s/DW-VEC-LEN))) (res/Err (s/DwErrCorrupt "chunk_rows != 2048")))
-             ((or (not (fx= flen-hdr flen-trl)) (not (fx= flen-hdr (len fstr))))
-              (res/Err (s/DwErrCorrupt "header/trailer footer_len mismatch")))
-             ((not (fx= ncols (s/dw-schema-col-count sc)))
-              (res/Err (s/DwErrSchemaMismatch "stripe col_count != schema col_count")))
-             (t
-              (match (dw-read-u56 hdr64 16)
-                ((res/Err e) (res/Err e))
-                ((res/Ok nrows)
-                 (match (dw-read-u56 hdr64 32)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok foff)
-                    (cond
-                      ((or (fx<= nrows 0) (fx> nrows (s/DW-STRIPE-ROWS)))
-                       (res/Err (s/DwErrCorrupt "row_count outside 1..65536")))
-                      ((or (fx< foff 64) (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
-                       (res/Err (s/DwErrCorrupt "footer range mismatch")))
-                      ((not (fx= (dw-crc32c-slice tb fstr 0 flen-hdr) fcrc-trl))
-                       (res/Err (s/DwErrCorrupt "footer CRC32C mismatch")))
-                      (t
-                       (match (dw-read-i64 fstr 0)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok shash)
-                          (if (not (fx= shash (s/dwschema-hash sc)))
-                            (res/Err (s/DwErrSchemaMismatch "stripe schema_hash mismatch"))
-                            (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok cmpr)
-                               (match (parse-zones-loop fstr (cdr cmpr) ncols (pvec-empty))
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok zmpr)
-                                  (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok bfpr)
-                                     (if (not (fx= (cdr bfpr) (len fstr)))
-                                       (res/Err (s/DwErrCorrupt "trailing bytes in ALNDW1 footer"))
-                                       (let ((safe-zms (match trust (TrustUntrusted (pvec-empty)) (_ (car zmpr))))
-                                             (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
-                                         (res/Ok (make-dwstripehandle "" nrows shash (car cmpr)
-                                                                      safe-zms safe-bfs trust))))))))))))))))))))))))))
+    (cond
+      ((or (not (fx= (len hdr64) 64)) (not (fx= (len trl16) 16))
+           (fx< flen 80) (fx> flen (s/DW-MAX-STRIPE-ENC)))
+       (res/Err (s/DwErrCorrupt "ALNDW1 parts length invalid")))
+      ((not (equal (sub hdr64 0 8) (cat "ALNDW1" (bytes-byte 0) (bytes-byte 0))))
+       (res/Err (s/DwErrCorrupt "bad ALNDW1 header magic")))
+      ((not (equal (sub trl16 8 16) (cat "1WDNLA" (bytes-byte 0) (bytes-byte 0))))
+       (res/Err (s/DwErrCorrupt "bad ALNDW1 trailer magic")))
+      ((not (check-zero-loop hdr64 48 64))
+       (res/Err (s/DwErrCorrupt "non-zero reserved header bytes")))
+      ((not (fx= (bytes-crc32c hdr64 0 44) (bytes-u32-at hdr64 44)))
+       (res/Err (s/DwErrCorrupt "ALNDW1 header CRC32C mismatch")))
+      (t
+       (let* ((maj (fxor (byte hdr64 8) (fxshl (byte hdr64 9) 8)))
+              (mflags (bytes-u32-at hdr64 12))
+              (ncols (bytes-u32-at hdr64 24))
+              (ch-rows (bytes-u32-at hdr64 28))
+              (flen-hdr (bytes-u32-at hdr64 40))
+              (flen-trl (bytes-u32-at trl16 0))
+              (fcrc-trl (bytes-u32-at trl16 4)))
+         (cond
+           ((not (fx= maj 1)) (res/Err (s/DwErrCorrupt "unsupported ALNDW1 major_ver")))
+           ((not (fx= mflags 0)) (res/Err (s/DwErrCorrupt "unknown must_understand_flags")))
+           ((not (fx= ch-rows (s/DW-VEC-LEN))) (res/Err (s/DwErrCorrupt "chunk_rows != 2048")))
+           ((or (not (fx= flen-hdr flen-trl)) (not (fx= flen-hdr (len fstr))))
+            (res/Err (s/DwErrCorrupt "header/trailer footer_len mismatch")))
+           ((not (fx= ncols (s/dw-schema-col-count sc)))
+            (res/Err (s/DwErrSchemaMismatch "stripe col_count != schema col_count")))
+           (t
+            (match (dw-read-u56 hdr64 16)
+              ((res/Err e) (res/Err e))
+              ((res/Ok nrows)
+               (match (dw-read-u56 hdr64 32)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok foff)
+                  (cond
+                    ((or (fx<= nrows 0) (fx> nrows (s/DW-STRIPE-ROWS)))
+                     (res/Err (s/DwErrCorrupt "row_count outside 1..65536")))
+                    ((or (fx< foff 64) (not (fx= (fx+ foff flen-hdr) (fx- flen 16))))
+                     (res/Err (s/DwErrCorrupt "footer range mismatch")))
+                    ((not (fx= (bytes-crc32c fstr 0 flen-hdr) fcrc-trl))
+                     (res/Err (s/DwErrCorrupt "footer CRC32C mismatch")))
+                    (t
+                     (match (dw-read-i64 fstr 0)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok shash)
+                        (if (not (fx= shash (s/dwschema-hash sc)))
+                          (res/Err (s/DwErrSchemaMismatch "stripe schema_hash mismatch"))
+                          (match (parse-cmetas-loop sc fstr 8 0 ncols foff 64 nrows trust 0 (pvec-empty))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cmpr)
+                             (match (parse-zones-loop fstr (cdr cmpr) ncols (pvec-empty))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok zmpr)
+                                (match (parse-blooms-loop fstr (cdr zmpr) ncols 0 (pvec-empty))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok bfpr)
+                                   (if (not (fx= (cdr bfpr) (len fstr)))
+                                     (res/Err (s/DwErrCorrupt "trailing bytes in ALNDW1 footer"))
+                                     (let ((safe-zms (match trust (TrustUntrusted (pvec-empty)) (_ (car zmpr))))
+                                           (safe-bfs (match trust (TrustUntrusted (pvec-empty)) (_ (car bfpr)))))
+                                       (res/Ok (make-dwstripehandle "" nrows shash (car cmpr)
+                                                                    safe-zms safe-bfs trust)))))))))))))))))))))))))
 
   ;; Decode local dictionary payload verifying CRC32C, exact length, and strict bijection.
   (def- decode-local-dict ((tb i64-vec) (bs str) (cm DwColMeta)) -> (res/Result (pvec str) s/DwErr)
@@ -1032,14 +1008,6 @@
       (match (dw-read-i64 raw (fxshl i 3))
         ((res/Err e) (res/Err e))
         ((res/Ok v) (dec-i64-vec-loop raw (i64-vec-set out i v) (fx+ i 1) n)))))
-
-  ;; Decode i32-vec of n elements from LE byte string raw (signed 32-bit sign-extension).
-  (def- dec-i32-vec-loop ((raw str) (out !i32-vec) (i i64) (n i64)) -> i32-vec
-    (if (fx>= i n)
-      out
-      (let* ((u (bytes-u32-at raw (fxshl i 2)))
-             (v (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-        (dec-i32-vec-loop raw (i32-vec-set out i v) (fx+ i 1) n))))
 
   ;; Validate decoded Bool bytes are strictly 0 or 1.
   (def- check-bool-bytes-loop ((uv u8-vec) (i i64) (n i64)) -> bool
@@ -1100,6 +1068,20 @@
       ((let ((code (i32-vec-ref codes i))) (or (fx< code 0) (fx>= code dcnt))) nil)
       (t (check-codes-loop codes bm (fx+ i 1) n dcnt))))
 
+  ;; Verify every element of i64-vec v[i..n) fits in 61-bit fixnum range.
+  (def- check-i64-fix-loop ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fixnump (i64-vec-ref v i))) nil)
+      (t (check-i64-fix-loop v (fx+ i 1) n))))
+
+  ;; Bulk-decode i64-vec from LE byte string raw verifying 61-bit fixnum domain.
+  (def- dec-i64-vec-fast ((raw str) (n i64)) -> (res/Result i64-vec s/DwErr)
+    (let ((v (bytes-to-i64-vec raw 0 n)))
+      (if (check-i64-fix-loop v 0 n)
+        (res/Ok v)
+        (res/Err (s/DwErrCorrupt "i64 value outside 61-bit fixnum range")))))
+
   ;; Decode raw bytes of one chunk page into a typed DwColChunk (reusing pre-decoded dict when supplied!).
   (def- decode-page-body ((tb i64-vec) (bs str) (ty s/DwType) (cm DwColMeta) (cached-dict (? (pvec str)))
                           (raw str) (rows i64) (bm (? i64-vec))) -> (res/Result c/DwColChunk s/DwErr)
@@ -1108,19 +1090,19 @@
         (s/DwI64
          (if (not (fx= rlen (fxshl rows 3)))
            (res/Err (s/DwErrCorrupt "i64 page length mismatch"))
-           (match (dec-i64-vec-loop raw (i64-vec-make rows 0) 0 rows)
+           (match (dec-i64-vec-fast raw rows)
              ((res/Err e) (res/Err e))
              ((res/Ok v) (res/Ok (c/ChunkI64 v bm))))))
         (s/DwTsUs
          (if (not (fx= rlen (fxshl rows 3)))
            (res/Err (s/DwErrCorrupt "ts_us page length mismatch"))
-           (match (dec-i64-vec-loop raw (i64-vec-make rows 0) 0 rows)
+           (match (dec-i64-vec-fast raw rows)
              ((res/Err e) (res/Err e))
              ((res/Ok v) (res/Ok (c/ChunkI64 v bm))))))
         ((s/DwDec64 _)
          (if (not (fx= rlen (fxshl rows 3)))
            (res/Err (s/DwErrCorrupt "dec64 page length mismatch"))
-           (match (dec-i64-vec-loop raw (i64-vec-make rows 0) 0 rows)
+           (match (dec-i64-vec-fast raw rows)
              ((res/Err e) (res/Err e))
              ((res/Ok v)
               (if (not (check-dec64-domain-loop v 0 rows))
@@ -1129,19 +1111,19 @@
         (s/DwI32
          (if (not (fx= rlen (fxshl rows 2)))
            (res/Err (s/DwErrCorrupt "i32 page length mismatch"))
-           (res/Ok (c/ChunkI32 (dec-i32-vec-loop raw (i32-vec-make rows 0) 0 rows) bm))))
+           (res/Ok (c/ChunkI32 (bytes-to-i32-vec raw 0 rows) bm))))
         (s/DwDate32
          (if (not (fx= rlen (fxshl rows 2)))
            (res/Err (s/DwErrCorrupt "date32 page length mismatch"))
-           (res/Ok (c/ChunkI32 (dec-i32-vec-loop raw (i32-vec-make rows 0) 0 rows) bm))))
+           (res/Ok (c/ChunkI32 (bytes-to-i32-vec raw 0 rows) bm))))
         (s/DwF64
          (if (not (fx= rlen (fxshl rows 3)))
            (res/Err (s/DwErrCorrupt "f64 page length mismatch"))
-           (res/Ok (c/ChunkF64 (binc/unpack-f64-vec-le (str-slice->u8-vec raw 0 rlen)) bm))))
+           (res/Ok (c/ChunkF64 (bytes-to-f64-vec raw 0 rows) bm))))
         (s/DwF32
          (if (not (fx= rlen (fxshl rows 2)))
            (res/Err (s/DwErrCorrupt "f32 page length mismatch"))
-           (res/Ok (c/ChunkF32 (binc/unpack-f32-vec-le (str-slice->u8-vec raw 0 rlen)) bm))))
+           (res/Ok (c/ChunkF32 (bytes-to-f32-vec raw 0 rows) bm))))
         (s/DwBool
          (if (not (fx= rlen rows))
            (res/Err (s/DwErrCorrupt "bool page length mismatch"))
@@ -1156,7 +1138,7 @@
              (match dres
                ((res/Err e) (res/Err e))
                ((res/Ok dict)
-                (let ((codes (dec-i32-vec-loop raw (i32-vec-make rows 0) 0 rows)))
+                (let ((codes (bytes-to-i32-vec raw 0 rows)))
                   (if (not (check-codes-loop codes bm 0 rows (pvec-len dict)))
                     (res/Err (s/DwErrCorrupt "dict code out of bounds"))
                     (res/Ok (c/ChunkStrDict codes dict bm)))))))))
@@ -1183,7 +1165,7 @@
         ((s/DwFixedF32 dim)
          (if (not (fx= rlen (fxshl (fx* rows dim) 2)))
            (res/Err (s/DwErrCorrupt "fixed_f32 page length mismatch"))
-           (res/Ok (c/ChunkFixedF32 dim (binc/unpack-f32-vec-le (str-slice->u8-vec raw 0 rlen)) bm))))
+           (res/Ok (c/ChunkFixedF32 dim (bytes-to-f32-vec raw 0 (fx* rows dim)) bm))))
         (s/DwListI64
          (let ((obytes (fxshl (fx+ rows 1) 2)))
            (if (fx< rlen obytes)
@@ -1195,7 +1177,7 @@
                  (match (dec-offs-loop raw (i64-vec-make (fx+ rows 1) 0) 0 rows 0 nv 524288)
                    ((res/Err e) (res/Err e))
                    ((res/Ok offs)
-                    (match (dec-i64-vec-loop (sub raw obytes rlen) (i64-vec-make nv 0) 0 nv)
+                    (match (dec-i64-vec-fast (sub raw obytes rlen) nv)
                       ((res/Err e) (res/Err e))
                       ((res/Ok vals) (res/Ok (c/ChunkListI64 offs vals bm))))))))))))))
 
@@ -1243,11 +1225,16 @@
                                         (res/Err (s/DwErrCorrupt "dirty padding bits in validity bitmap")))))))
                          (payload (sub bs doff (fx+ doff dlen)))
                          (raw-res
-                           (if (fx= (dwchunkpagemeta-codec pm) (CODEC-NONE))
-                             (res/Ok payload)
-                             (match (z/deflate-decompress-limit payload ulen)
-                               ((res/Ok dec) (res/Ok dec))
-                               ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate decode failed: " msg))))))))
+                           (cond
+                             ((fx= (dwchunkpagemeta-codec pm) (CODEC-NONE)) (res/Ok payload))
+                             ((fx= (dwchunkpagemeta-codec pm) (CODEC-LZ4))
+                              (match (lz4/block-decompress-limit payload ulen)
+                                ((res/Ok dec) (res/Ok dec))
+                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lz4 decode failed: " msg))))))
+                             (t
+                              (match (z/deflate-decompress-limit payload ulen)
+                                ((res/Ok dec) (res/Ok dec))
+                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate decode failed: " msg)))))))))
                     (match bm-res
                       ((res/Err e) (res/Err e))
                       ((res/Ok bm)

@@ -1886,12 +1886,16 @@ func xaAirRtW2sGuardPart05() any {
 								[]any{
 									alSym("if"),
 									[]any{
-										alSym("not"),
+										alSym("and"),
 										[]any{
-											alSym("and"),
-											[]any{alSym("u>="), alSym("n1"), alSym("c1")},
-											[]any{alSym("u<="), alSym("n1"), alSym("l1")},
+											alSym("not"),
+											[]any{
+												alSym("and"),
+												[]any{alSym("u>="), alSym("n1"), alSym("c1")},
+												[]any{alSym("u<="), alSym("n1"), alSym("l1")},
+											},
 										},
+										[]any{alSym("=="), []any{alSym("call"), "rt_w1s_nursery_lift", alSym("n1")}, 0},
 									},
 									[]any{
 										alSym("progn"),
@@ -7003,7 +7007,7 @@ func xaAirRtW2sSbPart04() any {
 									alSym("let"),
 									[]any{
 										[]any{alSym("cur_hp"), alSym("i64"), []any{alSym("hp-get")}},
-										[]any{alSym("cur_hl"), alSym("i64"), []any{alSym("hl-get")}},
+										[]any{alSym("cur_hl"), alSym("i64"), []any{alSym("call"), "rt_w1s_nursery_unsoft"}},
 									},
 									[]any{
 										alSym("store"),

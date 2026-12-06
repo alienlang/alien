@@ -240,7 +240,7 @@
          (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list v) s1))
          (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
          (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
-                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
+                  (list (list 'imm-sym "rt_w1d_vec_writable") (list 'var (car obj))) (cdr obj)))
          (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
          (s4 (if known-i s3 (xa-air-h2l-emit-fix-guard idx fail src s3)))
          (iw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list idx) s4))

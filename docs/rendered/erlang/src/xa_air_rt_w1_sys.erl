@@ -2535,6 +2535,7 @@ xa_air_rt_w1s_cli_routines_part_06() ->
                 [
                     static,
                     ['if', ['and', ['==', kind, 1], ['u>=', start, 'end']], [ret, -1]],
+                    ['call-void', "rt_w1s_helper_reap", 0],
                     [
                         'let',
                         [[m, i64, [sys, mmap, 0, 131072, 3, 34, -1, 0]]],
@@ -2722,12 +2723,17 @@ xa_air_rt_w1s_cli_routines_part_07() ->
                                 'if',
                                 ['==', kind, 1],
                                 [
-                                    while,
-                                    ['u<', p, 'end'],
-                                    ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0], 0], [break]],
-                                    ['if', ['and', ['==', ['and', p, 1048575], 0], ['!=', [sys, getppid], ppid]], [break]],
-                                    ['let-mv', [[old, i64], [ok, b1]], [cas, i64, ['i64->ptr', p], 0, 0, 0], ['set!', n, ['+', n, 1]]],
-                                    ['set!', p, ['+', p, 4096]]
+                                    progn,
+                                    ['let-mv', [[old0, i64], [ok0, b1]], [cas, i64, ['i64->ptr', p], 0, 0, 0], ['set!', n, ['+', n, 1]]],
+                                    ['set!', p, ['+', ['and', p, -4096], 4096]],
+                                    [
+                                        while,
+                                        ['u<', p, 'end'],
+                                        ['if', ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0], 0], [break]],
+                                        ['if', ['and', ['==', ['and', p, 1048575], 0], ['!=', [sys, getppid], ppid]], [break]],
+                                        ['let-mv', [[old, i64], [ok, b1]], [cas, i64, ['i64->ptr', p], 0, 0, 0], ['set!', n, ['+', n, 1]]],
+                                        ['set!', p, ['+', p, 4096]]
+                                    ]
                                 ]
                             ],
                             [
@@ -2791,11 +2797,12 @@ xa_air_rt_w1s_cli_routines_part_07() ->
                     [ret]
                 ],
                 ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0], [ret]],
+                [store, i64, ['i64->ptr', ['+', ['tc-load', base], 176]], 0, 1],
                 [
                     'let*',
                     [
                         [start, i64, ['+', base, 524288]],
-                        [end0, i64, ['+', base, ['+', ['+', span, [shr, span, 1]], sz]]],
+                        [end0, i64, ['+', base, ['+', ['+', span, [shr, span, 1]], [call, "rt_w1s_nursery_soft0", sz]]]],
                         [end1, i64, ['if', ['u<', end0, re], end0, re]],
                         ['end', i64, ['if', ['u<', ['+', start, 67108864], end1], ['+', start, 67108864], end1]]
                     ],
@@ -2824,6 +2831,7 @@ xa_air_rt_w1s_cli_routines_part_07() ->
                 [ret]
             ],
             ['if', ['!=', [call, "rt_w1s_env_flag1", [data, "rt_d_w1s_env_noprefault"], 18], 0], [ret]],
+            [store, i64, ['i64->ptr', ['+', ['tc-load', base], 176]], 0, 1],
             [
                 'let*',
                 [
@@ -2837,10 +2845,46 @@ xa_air_rt_w1s_cli_routines_part_07() ->
         ]
     ].
 
-%% Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 2 routines.
+%% Part 8 of the xa-air-rt-w1s-cli-routines Alien-S routine bundle: 3 routines.
 % local
 xa_air_rt_w1s_cli_routines_part_08() ->
     [
+        [
+            routine,
+            "rt_w1s_compile_run_p",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [argc, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argc"]], 0]],
+                    [argv, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0]],
+                    [i, i64, 1]
+                ],
+                ['if', ['==', argv, 0], [ret, 0]],
+                [
+                    while,
+                    ['<', i, argc],
+                    [
+                        'let',
+                        [[a, i64, [load, i64, ['i64->ptr', ['+', argv, [shl, i, 3]]], 0]]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['!=', [call, "rt_cli_cstr_eq_str", a, [data, "rt_d_w1s_fl_outelf"]], 0],
+                                ['!=', [call, "rt_cli_cstr_eq_str", a, [data, "rt_d_w1s_fl_outhex"]], 0]
+                            ],
+                            [ret, 1]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, 0]
+            ]
+        ],
         [
             routine,
             "rt_w1s_exit_detach",
@@ -3036,7 +3080,8 @@ xa_air_rt_w1s_routines() ->
         xa_air_rt_w1s_unix_routines(),
         xa_air_rt_w1s_proc_routines(),
         xa_air_rt_w1s_lisp_io_routines(),
-        xa_air_rt_w1s_cli_routines()
+        xa_air_rt_w1s_cli_routines(),
+        xa_air_rt_w1s_nursery_routines()
     ).
 
 %% Alien semantics helpers

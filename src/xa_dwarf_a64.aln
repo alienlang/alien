@@ -1,0 +1,119 @@
+;;; xa_dwarf_a64.aln
+;;; `alien -g` for AArch64: the fixed-width decoder that feeds the shared CFA dataflow of `xa_dwarf_cfi.aln`, the
+;;; post-layout capture hook of the AArch64 static ELF linker, and the `-g` AArch64 compiler entry point.
+
+;; ---------------------------------------------------------------------------
+;; Instruction classification
+;; ---------------------------------------------------------------------------
+;; Every instruction is one little-endian 32-bit word, classified into the packed records of the x86-64 decoder
+;; (`xa-dwc-pk`, length 4) so the same block dataflow runs over it: kind 3/4 `sub`/`add sp, sp, #imm`, 5
+;; `mov x29, sp`, 6 `mov sp, x29`, 8 `ret`, 9 `b`, 10 conditional branches (`b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`),
+;; 11 `br`, 12 `brk`/`udf`, 13/14 any other write to sp / x29, 18 `bl`/`blr`, and the AArch64 frame records 19
+;; `stp x29, x30, [sp, #-N]!` and 20 `ldp x29, x30, [sp], #N` (arg N). Branch arguments are displacements from the
+;; end of the instruction, as on x86-64.
+
+;; The 32-bit word at offset `i` of `s`.
+(def xa-dwa-word (s i)
+  (fxor (char-code-at s i)
+        (fxor (fxshl (char-code-at s (fx+ i 1)) 8)
+              (fxor (fxshl (char-code-at s (fx+ i 2)) 16) (fxshl (char-code-at s (fx+ i 3)) 24)))))
+
+;; Sign-extend the low `n` bits of `v`.
+(def xa-dwa-sext (v n)
+  (let ((m (fxshl 1 (fx- n 1))))
+    (if (fx= (fxand v m) 0) v (fx- v (fxshl m 1)))))
+
+;; Branch record of kind `k` whose `n`-bit word offset field starts at bit `lo` of `w`.
+(def xa-dwa-branch (w k lo n)
+  (xa-dwc-pk 4 k (fx- (fx* 4 (xa-dwa-sext (fxand (fxshr w lo) (fx- (fxshl 1 n) 1)) n)) 4)))
+
+;; Amount of an `add`/`sub` (immediate) word: imm12, shifted left 12 when bit 22 is set.
+(def xa-dwa-addsub-imm (w)
+  (let ((imm (fxand (fxshr w 10) 4095))) (if (fx= (fxand w 4194304) 0) imm (fxshl imm 12))))
+
+;; Classify a branch, exception or system word, or nil when it is none of them.
+(def xa-dwa-cls-branch (w)
+  (cond
+    ((fx= (fxand w 4227858432) 335544320) (xa-dwa-branch w 9 0 26))
+    ((fx= (fxand w 4227858432) 2483027968) (xa-dwa-branch w 18 0 26))
+    ((fx= (fxand w 4278190096) 1409286144) (xa-dwa-branch w 10 5 19))
+    ((fx= (fxand w 2113929216) 872415232) (xa-dwa-branch w 10 5 19))
+    ((fx= (fxand w 2113929216) 905969664) (xa-dwa-branch w 10 5 14))
+    ((fx= (fxand w 4294966303) 3592355840) (xa-dwc-pk 4 11 0))
+    ((fx= (fxand w 4294966303) 3594452992) (xa-dwc-pk 4 18 (xa-dwc-no-target)))
+    ((fx= (fxand w 4294966303) 3596550144) (xa-dwc-pk 4 8 0))
+    ((fx= (fxand w 4292870175) 3558866944) (xa-dwc-pk 4 12 0))
+    ((fx= (fxshr w 16) 0) (xa-dwc-pk 4 12 0))
+    (t nil)))
+
+;; Classify an `add`/`sub` (immediate) or logical (immediate) word that may name sp: the tracked frame forms, any
+;; other write to sp (kind 13) or to x29 (kind 14), or nil.
+(def xa-dwa-cls-imm (w)
+  (let ((rd (fxand w 31)))
+    (cond
+      ((fx= w 2432697341) (xa-dwc-pk 4 5 0))
+      ((fx= w 2432697279) (xa-dwc-pk 4 6 0))
+      ((fx= (fxand w 4286579711) 3506439167) (xa-dwc-pk 4 3 (xa-dwa-addsub-imm w)))
+      ((fx= (fxand w 4286579711) 2432697343) (xa-dwc-pk 4 4 (xa-dwa-addsub-imm w)))
+      ((and (fx= (fxand w 520093696) 285212672) (fx= (fxand w 536870912) 0) (fx= rd 31)) (xa-dwc-pk 4 13 0))
+      ((and (fx= (fxand w 528482304) 301989888) (not (fx= (fxand w 1610612736) 1610612736)) (fx= rd 31))
+       (xa-dwc-pk 4 13 0))
+      ((and (fx= (fxand w 469762048) 268435456) (fx= rd 29)) (xa-dwc-pk 4 14 0))
+      (t nil))))
+
+;; Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
+;; (kind 13), or nil (plain).
+(def xa-dwa-cls-ldst (w)
+  (let ((rt (fxand w 31))
+        (rn (fxand (fxshr w 5) 31))
+        (rt2 (fxand (fxshr w 10) 31))
+        (pair (fx= (fxand w 973078528) 671088640))
+        (load (not (fx= (fxand w 4194304) 0))))
+    (cond
+      ((fx= (fxand w 4290805759) 2843769853)
+       (xa-dwc-pk 4 19 (fx* -8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+      ((fx= (fxand w 4290805759) 2831186941)
+       (xa-dwc-pk 4 20 (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+      ((and pair load (or (fx= rt 29) (fx= rt2 29))) (xa-dwc-pk 4 14 0))
+      ((and (not pair) load (fx= rt 29) (fx= (fxand w 1006632960) 939524096)) (xa-dwc-pk 4 14 0))
+      ((and (fx= rn 31) pair (not (fx= (fxand w 25165824) 16777216)) (not (fx= (fxand w 25165824) 0)))
+       (xa-dwc-pk 4 13 0))
+      ((and (fx= rn 31) (not pair) (fx= (fxand w 1006632960) 939524096) (fx= (fxand w 16777216) 0)
+            (fx= (fxand w 2097152) 0) (fx= (fxand w 1024) 1024))
+       (xa-dwc-pk 4 13 0))
+      (t nil))))
+
+;; Decode the AArch64 instruction at offset `i` of `s` into a packed record (0 when it runs past `end`).
+(def xa-dwa-decode (s i end)
+  (if (fx> (fx+ i 4) end)
+    0
+    (let* ((w (xa-dwa-word s i))
+           (op0 (fxand (fxshr w 25) 15)))
+      (cond
+        ((fx= (fxand op0 14) 10) (let ((b (xa-dwa-cls-branch w))) (if (null b) (xa-dwc-pk 4 0 0) b)))
+        ((fx= (fxand op0 14) 8) (let ((b (xa-dwa-cls-imm w))) (if (null b) (xa-dwc-pk 4 0 0) b)))
+        ((fx= (fxand op0 5) 4) (let ((b (xa-dwa-cls-ldst w))) (if (null b) (xa-dwc-pk 4 0 0) b)))
+        ((and (fx= (fxand op0 7) 5) (fx= (fxand w 31) 29)) (xa-dwc-pk 4 14 0))
+        (t (if (fx= (fxshr w 16) 0) (xa-dwc-pk 4 12 0) (xa-dwc-pk 4 0 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; `-g` AArch64 static ELF: link hook and compiler entry point
+;; ---------------------------------------------------------------------------
+
+;; Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
+;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+(def xa-dwarf-a64-link (cmod code-chunks rt-data udata jit-note-p)
+  (if (null (xa-cmod-xcmdbg cmod))
+    (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
+    (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod))))
+
+;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
+;; appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
+;; `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+(def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
+  (let* ((cmod0 (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+                  (xa-be-a64-cli-lse-p)))
+         (cap (xa-be-a64-build-elf-from-cmod (xa-cmod-upd cmod0 :dbg t) prof)))
+    (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
+      (xa-dwarf-elf-from-capture cap dbg t)
+      (error "-g: internal error: the AArch64 pipeline dropped the debug-info request"))))

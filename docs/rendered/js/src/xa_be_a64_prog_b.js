@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 125 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1004,7 +1004,7 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
   const udata = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const rtData = xaBeA64RtDataForOpts(bcloRefsF, jitSyms);
   const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
-  return xaBeA64LinkRuntimePacked(codeChunks, rtData, udata, jitNoteP);
+  return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP);
 }
 
 /** Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks. */
@@ -1082,10 +1082,18 @@ function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs) {
  */
 /** @caps (!jit !io !try) */
 function xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
-  const cmod0 = xaBeA64CmodWithLse(
+  return xaBeA64BuildElfFromCmod(xaBeA64CmodWithLse(
     xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
     xaBeA64CliLseP()
-  );
+  ), prof);
+}
+
+/**
+ * Compile the prepared module `cmod0` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
+ * fused parallel pipeline for >=64 definitions.
+ */
+/** @caps (!jit !io !try) */
+function xaBeA64BuildElfFromCmod(cmod0, prof) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);

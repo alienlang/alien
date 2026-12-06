@@ -792,7 +792,11 @@ xa_air_rt_w2s_guard_part_05() ->
                                 [[c1, i64, ['hp-get']], [l1, i64, ['hl-get']], [n1, i64, ['+', c1, sz]]],
                                 [
                                     'if',
-                                    ['not', ['and', ['u>=', n1, c1], ['u<=', n1, l1]]],
+                                    [
+                                        'and',
+                                        ['not', ['and', ['u>=', n1, c1], ['u<=', n1, l1]]],
+                                        ['==', [call, "rt_w1s_nursery_lift", n1], 0]
+                                    ],
                                     [
                                         progn,
                                         ['call-void', "rt_gc_grow_for", sz],
@@ -3141,7 +3145,7 @@ xa_air_rt_w2s_sb_part_04() ->
                                 [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
                                 [
                                     'let',
-                                    [[cur_hp, i64, ['hp-get']], [cur_hl, i64, ['hl-get']]],
+                                    [[cur_hp, i64, ['hp-get']], [cur_hl, i64, [call, "rt_w1s_nursery_unsoft"]]],
                                     [store, i64, ['i64->ptr', ['+', tc, 328]], 0, max_steps],
                                     [store, i64, ['i64->ptr', ['+', tc, 336]], 0, mem_bytes],
                                     [store, i64, ['i64->ptr', ['+', tc, 368]], 0, cur_hl],

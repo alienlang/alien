@@ -1758,13 +1758,18 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
     let def_vids = xa_air_ra_bridge_dst_vids(xa_air_inst_dsts(ins), vmap, None);
     let attrs = xa_air_inst_attrs(ins);
     let in_nurs_p = if al_truthy(&(x64_p)) {
-        (
-            (opstr == "call.rt") &&
-            (
-                (xa_air_v_callee_name(raw_args) == "rt_w1d_in_nursery") &&
+        if (opstr == "call.rt") {
+            if al_truthy(&({
+                    let cn = xa_air_v_callee_name(raw_args);
+                    ((cn == "rt_w1d_in_nursery") || (cn == "rt_w1d_vec_writable"))
+                })) {
                 ((xa_list_len(raw_args) == 2) && (xa_list_len(def_vids) == 1))
-            )
-        )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 91 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -93,7 +93,73 @@ def xa_air_opt_licm_pure_ops():
         "h.const"
     ]
 
-# Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault) or nil (never hoisted).
+# True when an AIR fact list proves a packed typed vector kind (whose +8 length word is immutable forever).
+def xa_air_opt_licm_pvec_kind_p(facts):
+    if (facts is None):
+        return None
+    elif (pairp(head(facts)) and al_equal(head(head(facts)), "kind") and pairp(tail(head(facts)))):
+        k = nth(1, head(facts))
+        if (al_equal(k, "i64-vec") or
+            al_equal(k, "f64-vec") or
+            al_equal(k, "i32-vec") or
+            al_equal(k, "f32-vec") or
+            al_equal(k, "u8-vec")):
+            return True
+        else:
+            return xa_air_opt_licm_pvec_kind_p(tail(facts))
+    else:
+        return xa_air_opt_licm_pvec_kind_p(tail(facts))
+
+# True when `l.tc.load` reads the immutable process-wide `sandbox` slot.
+def xa_air_opt_licm_sandbox_tc_p(op, args):
+    return (
+        al_equal(op, "l.tc.load") and
+        (
+            pairp(args) and
+            (
+                pairp(tail(args)) and
+                (al_eq(head(nth(1, args)), sym("imm-sym")) and al_equal(str(nth(1, nth(1, args))), "sandbox"))
+            )
+        )
+    )
+
+# True when `l.load` reads offset 3 (+8 untagged length word) of a `val` with proven packed-vector kind.
+def xa_air_opt_licm_vec_len_args_p(args, valtbl):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xa_air_opt_licm_pvec_kind_p(xa_air_opt_licm_facts_of(nth(1, nth(1, args)), valtbl))
+                                    if al_num_eq(nth(1, nth(2, args)), 3)
+                                    else None
+                                )
+                                if al_eq(head(nth(2, args)), sym("imm-i"))
+                                else None
+                            )
+                            if al_truthy(xa_air_opt_licm_var_p(nth(1, args)))
+                            else None
+                        )
+                        if al_equal(str(nth(1, nth(0, args))), "i64")
+                        else None
+                    )
+                    if al_eq(head(nth(0, args)), sym("imm-type"))
+                    else None
+                )
+                if pairp(tail(tail(args)))
+                else None
+            )
+            if pairp(tail(args))
+            else None
+        )
+        if pairp(args)
+        else None
+    )
+
+# Classifies an opcode as 'pure, 'div (traps only on a zero divisor), 'load (may fault), 'tc-load or nil.
 def xa_air_opt_licm_op_class(op):
     if al_truthy(xa_air_opt_licm_str_in_p(op, xa_air_opt_licm_pure_ops())):
         return sym("pure")
@@ -104,6 +170,8 @@ def xa_air_opt_licm_op_class(op):
         return sym("div")
     elif (al_equal(op, "l.load") or al_equal(op, "l.load.imm")):
         return sym("load")
+    elif al_equal(op, "l.tc.load"):
+        return sym("tc-load")
     else:
         return None
 
@@ -592,18 +660,40 @@ def xa_air_opt_licm_cand(ins, cx, sel, prefix_ok):
         return xa_air_opt_licm_cand_op(ins, dsts, dty, xa_air_opt_licm_opstr(xa_air_inst_op(ins)), cx, sel, prefix_ok)
 
 # Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
+# Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
+# and immutable packed-vector lengths `(l.load i64 v 3)` when `prefix-ok` and `v` has a proven packed-vector kind.
 def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
     cls = xa_air_opt_licm_op_class(op)
     args = xa_air_inst_args(ins)
+    sb_p = (
+        (xa_air_opt_licm_sandbox_tc_p(op, args) if al_eq(cls, sym("tc-load")) else None)
+        if (not al_truthy(cx[5]))
+        else None
+    )
+    vl_p = (
+        (
+            (xa_air_opt_licm_vec_len_args_p(args, cx[3]) if al_equal(dty, "i64") else None)
+            if al_equal(op, "l.load")
+            else None
+        )
+        if al_truthy(prefix_ok)
+        else None
+    )
     if ((cls is None) or
-        (not al_truthy(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok))) or
+        ((not al_truthy(sb_p)) and
+            (not al_truthy(vl_p)) and
+            (not al_truthy(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok)))) or
         (not al_truthy(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(ins), cx, sel)))):
         return None
     else:
         nargs = xa_air_opt_licm_map_args(args, cx, sel, None)
         if al_eq(nargs, sym("no")):
             return None
-        elif (al_truthy(cx[5]) and
+        elif (al_truthy(vl_p) and (not al_truthy(xa_air_opt_licm_vec_len_args_p(nargs, cx[3])))):
+            return None
+        elif ((not al_truthy(sb_p)) and
+            (not al_truthy(vl_p)) and
+            al_truthy(cx[5]) and
             (not al_equal(dty, "val")) and
             (not al_truthy(xa_air_opt_licm_all_stable_p(args, nargs, cx)))):
             return None
@@ -694,7 +784,11 @@ def xa_air_opt_licm_keep(sel_rev, need, acc):
         op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
         dn = nth(0, head(xa_air_inst_dsts(ins)))
         free = (
-            al_or(xa_air_opt_licm_no_vars_p(args), lambda: xa_air_opt_licm_free_op_p(op))
+            (
+                al_or(xa_air_opt_licm_no_vars_p(args), lambda: xa_air_opt_licm_free_op_p(op))
+                if (not al_eq(xa_air_opt_licm_op_class(op), sym("tc-load")))
+                else None
+            )
             if (not al_eq(xa_air_opt_licm_op_class(op), sym("load")))
             else None
         )

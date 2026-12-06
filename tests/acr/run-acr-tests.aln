@@ -191,6 +191,16 @@
                   (run-fixture-bin bin nil (list (cons "T56_PROBE_ONLY" (if dedicated-p "1" "multi"))) 10)
                   nil))
          (ring-p (and probe-p (fx= (at probe 0) 0) (equal (s/trim (at probe 1)) "1")))
+         ;; t60 tiers: "O2 uring" (default 256-buffer ring), "O2 uring pbuf=0" (Wave 7B parity), "O2 uring pbuf=8"
+         ;; (tiny ring: ENOBUFS fallback, every write through SEND ops) and "O2 uring retire" (ring retirement with
+         ;; stashed bytes, T60_RETIRE), each under the 64 KiB GC minimum; t60 itself reports
+         ;; [SKIP] when the kernel offers no multishot io_uring.
+         (t60-ring (cond ((not (equal name "t60_acr_uring_pbuf")) nil)
+                         ((equal tier "O2 uring") "1")
+                         ((equal tier "O2 uring pbuf=0") "0")
+                         ((equal tier "O2 uring pbuf=8") "8")
+                         ((equal tier "O2 uring retire") "1")
+                         (t nil)))
          (env (cond
                 (t56-p
                  (append (list (cons "ALIEN_ACR_IO_URING" (if epoll-p "0" "1"))
@@ -208,10 +218,18 @@
                 (t61-p
                  (append (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0")
                                (cons "ALIEN_ACR_TC_CACHE" "2")) base-env))
+                (t60-ring
+                 (append (list (cons "ALIEN_ACR_IO_URING" "1") (cons "ALIEN_ACR_URING_PBUF" t60-ring)
+                               (cons "T60_REQUIRE_PBUF" (if (equal t60-ring "0") "0" "1"))
+                               (cons "T60_EXPECT_PBUF" (if (equal t60-ring "0") "0" ""))
+                               (cons "ALIEN_ACR_URING_SEND_ALL" (if (equal tier "O2 uring pbuf=8") "1" ""))
+                               (cons "T60_RETIRE" (if (equal tier "O2 uring retire") "1" ""))
+                               (cons "ALIEN_ACR_TEST_URING_FAIL_AFTER" (if (equal tier "O2 uring retire") "1000000" "")))
+                         base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p t61-p r47-p) (list "--gc-size" "65536") nil))
+         (args (if (or budget1-p t56-p t61-p r47-p t60-ring) (list "--gc-size" "65536") nil))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
-                   (if (or budget1-p t61-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
+                   (if (or budget1-p t61-p t60-ring) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
          (probe-failed (and probe-p (not (fx= (at probe 0) 0))))
          (skip (and t56-p migration-p (not ring-p)
@@ -309,6 +327,15 @@
                      (c4 (run-acr-matrix-cell (car c1) name "O2 uring coop" bin-o2 4 nil verbose (cdr c1)))
                      (e1 (run-acr-matrix-cell (car c4) name "O2 epoll" bin-o2 1 nil verbose (cdr c4))))
                 (car (run-acr-matrix-cell (car e1) name "O2 epoll" bin-o2 4 nil verbose (cdr e1)))))
+             ((equal name "t60_acr_uring_pbuf")
+              (let* ((u1 (run-acr-matrix-cell (car r) name "O2 uring" bin-o2 1 nil verbose (cdr r)))
+                     (u4 (run-acr-matrix-cell (car u1) name "O2 uring" bin-o2 4 nil verbose (cdr u1)))
+                     (p1 (run-acr-matrix-cell (car u4) name "O2 uring pbuf=0" bin-o2 1 nil verbose (cdr u4)))
+                     (p4 (run-acr-matrix-cell (car p1) name "O2 uring pbuf=0" bin-o2 4 nil verbose (cdr p1)))
+                     (s1 (run-acr-matrix-cell (car p4) name "O2 uring pbuf=8" bin-o2 1 nil verbose (cdr p4)))
+                     (s4 (run-acr-matrix-cell (car s1) name "O2 uring pbuf=8" bin-o2 4 nil verbose (cdr s1)))
+                     (x1 (run-acr-matrix-cell (car s4) name "O2 uring retire" bin-o2 1 nil verbose (cdr s4))))
+                (car (run-acr-matrix-cell (car x1) name "O2 uring retire" bin-o2 4 nil verbose (cdr x1)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -691,6 +718,7 @@
                                  "t56_acr_io_uring_reactor"
                                  "t_r16_iouring_shutwr_udp_rebind"
                                  "t_r47_acr_uring_close_release"
+                                 "t60_acr_uring_pbuf"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
                                  "t20_acr_hardening_regress"

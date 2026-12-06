@@ -831,9 +831,27 @@ xa_builtin_info_b(Name) ->
                                                                     true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
                                                                     false -> case (Name =:= "bytes-span-eq") of
                                                                         true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                        false -> case (Name =:= "bytes-i64-at") of
-                                                                            true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                            false -> xa_word_builtin_info(Name)
+                                                                        false -> case (Name =:= "bytes-crc32c") of
+                                                                            true -> [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"];
+                                                                            false -> case (Name =:= "bytes-to-i64-vec") of
+                                                                                true -> [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"];
+                                                                                false -> case (Name =:= "bytes-to-f64-vec") of
+                                                                                    true -> [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"];
+                                                                                    false -> case (Name =:= "bytes-to-i32-vec") of
+                                                                                        true -> [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"];
+                                                                                        false -> case (Name =:= "bytes-to-f32-vec") of
+                                                                                            true -> [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"];
+                                                                                            false -> case (Name =:= "bytes-from-tvec") of
+                                                                                                true -> [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"];
+                                                                                                false -> case (Name =:= "bytes-i64-at") of
+                                                                                                    true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
+                                                                                                    false -> xa_word_builtin_info(Name)
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -1003,7 +1021,28 @@ xa_builtin_info_f64(Name) ->
                                                                                             true -> [3, "rt_b_f64_vec_set", "rt_clo_f64_vec_set"];
                                                                                             false -> case (Name =:= "f64-vecp") of
                                                                                                 true -> [1, "rt_b_f64_vecp", "rt_clo_f64_vecp"];
-                                                                                                false -> nil
+                                                                                                false -> case (Name =:= "f64-vec-filter-sel") of
+                                                                                                    true -> [5, "rt_b_f64_vec_filter_sel", "rt_clo_f64_vec_filter_sel"];
+                                                                                                    false -> case (Name =:= "f64-vec-scatter-add") of
+                                                                                                        true -> [5, "rt_b_f64_vec_scatter_add", "rt_clo_f64_vec_scatter_add"];
+                                                                                                        false -> case (Name =:= "f64-vec-mul-add1") of
+                                                                                                            true -> [3, "rt_b_f64_vec_mul_add1", "rt_clo_f64_vec_mul_add1"];
+                                                                                                            false -> case (Name =:= "f64-vec-scatter-add2") of
+                                                                                                                true -> [6, "rt_b_f64_vec_scatter_add2", "rt_clo_f64_vec_scatter_add2"];
+                                                                                                                false -> case (Name =:= "f64-vec-dot-sel") of
+                                                                                                                    true -> [3, "rt_b_f64_vec_dot_sel", "rt_clo_f64_vec_dot_sel"];
+                                                                                                                    false -> case (Name =:= "f64-vec-mask-filter") of
+                                                                                                                        true -> [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"];
+                                                                                                                        false -> case (Name =:= "f64-vec-mask-dot") of
+                                                                                                                            true -> [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"];
+                                                                                                                            false -> nil
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -1238,7 +1277,13 @@ xa_builtin_info_fd(Name) ->
                                                                             true -> [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
                                                                             false -> case (Name =:= "fd-mmap-read-f64-vec") of
                                                                                 true -> [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
-                                                                                false -> nil
+                                                                                false -> case (Name =:= "fd-mmap-read-i32-vec") of
+                                                                                    true -> [3, "rt_b_fd_mmap_read_i32_vec", "rt_clo_fd_mmap_read_i32_vec"];
+                                                                                    false -> case (Name =:= "fd-mmap-read-f32-vec") of
+                                                                                        true -> [3, "rt_b_fd_mmap_read_f32_vec", "rt_clo_fd_mmap_read_f32_vec"];
+                                                                                        false -> nil
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -1634,7 +1679,22 @@ xa_builtin_info_i32(Name) ->
                                     true -> [2, "rt_b_i32_vec_dot", "rt_clo_i32_vec_dot"];
                                     false -> case (Name =:= "i32-vec-sum") of
                                         true -> [1, "rt_b_i32_vec_sum", "rt_clo_i32_vec_sum"];
-                                        false -> nil
+                                        false -> case (Name =:= "i32-vec-filter-range") of
+                                            true -> [5, "rt_b_i32_vec_filter_range", "rt_clo_i32_vec_filter_range"];
+                                            false -> case (Name =:= "i32-vec-hist") of
+                                                true -> [4, "rt_b_i32_vec_hist", "rt_clo_i32_vec_hist"];
+                                                false -> case (Name =:= "i32-vec-pack-cond") of
+                                                    true -> [7, "rt_b_i32_vec_pack_cond", "rt_clo_i32_vec_pack_cond"];
+                                                    false -> case (Name =:= "i32-vec-filter-sel") of
+                                                        true -> [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"];
+                                                        false -> case (Name =:= "i32-vec-mask-range") of
+                                                            true -> [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
+                                                            false -> nil
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1665,7 +1725,16 @@ xa_builtin_info_i(Name) ->
                                     true -> [1, "rt_b_i64_vec_sum", "rt_clo_i64_vec_sum"];
                                     false -> case (Name =:= "i64-vecp") of
                                         true -> [1, "rt_b_i64_vecp", "rt_clo_i64_vecp"];
-                                        false -> xa_builtin_info_i32(Name)
+                                        false -> case (Name =:= "i64-vec-radix-part8") of
+                                            true -> [4, "rt_b_i64_vec_radix_part8", "rt_clo_i64_vec_radix_part8"];
+                                            false -> case (Name =:= "i64-vec-count-distinct-sel") of
+                                                true -> [2, "rt_b_i64_vec_count_distinct_sel", "rt_clo_i64_vec_count_distinct_sel"];
+                                                false -> case (Name =:= "i64-vec-hash-sum") of
+                                                    true -> [4, "rt_b_i64_vec_hash_sum", "rt_clo_i64_vec_hash_sum"];
+                                                    false -> xa_builtin_info_i32(Name)
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -3785,7 +3854,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
                     al_truthy(xa_str_in(
                         Hname,
-                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"]
                     ))) of
                     true -> 1;
                     false -> 0
@@ -3793,7 +3862,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 false -> case (Argc =:= 3) of
                     true -> case al_truthy(xa_str_in(
                         Hname,
-                        ["string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
+                        ["string-find", "bytes-find-byte", "bytes-crc32c", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"]
                     )) of
                         true -> 1;
                         false -> 0
@@ -3860,7 +3929,7 @@ xa_typ_builtin_ret_str(Hname, Argc) ->
                     false -> 0
                 end;
                 false -> case (Argc =:= 3) of
-                    true -> case al_truthy(xa_str_in(Hname, ["substring", "sub"])) of
+                    true -> case al_truthy(xa_str_in(Hname, ["substring", "sub", "bytes-from-tvec"])) of
                         true -> "str";
                         false -> 0
                     end;
@@ -3893,33 +3962,48 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                         Hname,
                                         ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"]
                                     ))) orelse
-                                ((Argc =:= 3) andalso (Hname =:= "ffi-f64-dot-ptr"))) of
+                                ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
+                                ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot"))) of
                                 true -> "f64";
                                 false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
                                     ((Argc =:= 2) andalso
                                         al_truthy(xa_str_in(Hname, ["f64-vec-add", "f64-vec-mul", "f64-vec-scale"]))) orelse
                                     ((Argc =:= 2) andalso (Hname =:= "ffi-read-f64-vec")) orelse
                                     ((Argc =:= 3) andalso
-                                        al_truthy(xa_str_in(Hname, ["f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"])))) of
+                                        al_truthy(xa_str_in(
+                                            Hname,
+                                            ["f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"]
+                                        ))) orelse
+                                    ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add"))) of
                                     true -> "f64-vec";
                                     false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
                                         ((Argc =:= 2) andalso
                                             al_truthy(xa_str_in(Hname, ["f32-vec-make", "f32-vec-add", "f32-vec-scale"]))) orelse
-                                        ((Argc =:= 3) andalso (Hname =:= "f32-vec-set"))) of
+                                        ((Argc =:= 3) andalso
+                                            al_truthy(xa_str_in(Hname, ["f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"])))) of
                                         true -> "f32-vec";
                                         false -> case (((Argc =:= 2) andalso (Hname =:= "i64-vec-make")) orelse
                                             ((Argc =:= 1) andalso (Hname =:= "i64-vec-from-list")) orelse
                                             ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
-                                            ((Argc =:= 3) andalso (Hname =:= "i64-vec-set"))) of
+                                            ((Argc =:= 3) andalso
+                                                al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
+                                            ((Argc =:= 4) andalso (Hname =:= "i32-vec-hist"))) of
                                             true -> "i64-vec";
                                             false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
                                                 ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse
-                                                ((Argc =:= 3) andalso (Hname =:= "i32-vec-set"))) of
+                                                ((Argc =:= 3) andalso
+                                                    al_truthy(xa_str_in(Hname, ["i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]))) orelse
+                                                ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
+                                                ((Argc =:= 5) andalso
+                                                    al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel"]))) orelse
+                                                ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond"))) of
                                                 true -> "i32-vec";
                                                 false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
                                                     ((Argc =:= 2) andalso
                                                         al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
-                                                    ((Argc =:= 3) andalso (Hname =:= "u8-vec-set"))) of
+                                                    ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["u8-vec-set", "fd-mmap-read-u8"]))) orelse
+                                                    ((Argc =:= 5) andalso (Hname =:= "i32-vec-mask-range")) orelse
+                                                    ((Argc =:= 6) andalso (Hname =:= "f64-vec-mask-filter"))) of
                                                     true -> "u8-vec";
                                                     false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of
                                                         true -> "opt:str";

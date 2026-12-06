@@ -4,9 +4,10 @@
 ;;;   1. Streaming FFI chain (`ffi-read-u8` -> `ffi-find-json-special` -> `ffi-read-u8` ->
 ;;;      `ffi-copy-at` -> `ffi-read-u8`) reduces `(l.tc.load (type i64) (sym sandbox))` from 3 to 1
 ;;;      and `(l.gt ... (i 0))` on `p` from 3 to 1.
-;;;   2. Diamond soundness: an unknown call (`barrier-call`) or inline raw store (`ffi-write-i64`)
-;;;      on one arm clears `sb-not2` after the merge (2 sandbox loads), while `p > 0` (`pos-vals`)
-;;;      still folds to 1 check.
+;;;   2. Diamond soundness: an unknown call (`barrier-call`) on one arm clears `sb-not2` after the
+;;;      merge (2 sandbox loads), while an inline FFI store (`ffi-write-i64` -> `l.store`, not
+;;;      `l.tc.store`) preserves `sb-not2` (1 sandbox load, per W9A store-burst folding); `p > 0`
+;;;      (`pos-vals`) still folds to 1 check in both.
 ;;;   3. Loop fixpoint: establishing `sandbox != 2` and `p > 0` before a loop folds both checks
 ;;;      inside the loop body when the loop has no sandbox-mutating op (1 sandbox load, 1 `p > 0`).
 ;;;   4. Live Tier-1 sandbox refusal (`sandbox == 2` traps on the very first inline FFI op),
@@ -134,7 +135,7 @@
       (progn (print "[FAIL] --emit-air-l failed") (print-err (at lr 2)) nil)
       (and (check-fn-counts air "scan-chain" 1 1)
            (check-fn-counts air "diamond-call" 2 1)
-           (check-fn-counts air "diamond-store" 2 1)
+           (check-fn-counts air "diamond-store" 1 1)
            (check-fn-counts air "loop-scan" 1 1)))))
 
 ;; Compile and run `src` on one target/optimization lane and check for `needle` in stdout.

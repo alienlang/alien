@@ -915,7 +915,7 @@ func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp 
 	} else {
 		vn := xaAirVOpArg1(opnd)
 		db := xaSbGetVal(vn, defBlk)
-		if (((db == nil) || (!(db == b))) && (!(alTruthy(xaSbHasP(vn, pbox))))) {
+		if (((db == nil) || (db > b)) && (!(alTruthy(xaSbHasP(vn, pbox))))) {
 			return xaSbPut(vn, true, mb0)
 		} else if (alTruthy(isBin) &&
 			(!(alTruthy(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) ||
@@ -1024,13 +1024,14 @@ func xaAirH2lFpMarkEdgeArgs(args any, qs any, b any, subst any, defBlk any, conv
 		a := alHead(args)
 		q := func() any { if pairp(qs) { return alHead(qs) }; return nil }()
 		rv := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0) }; return nil }()
+		db := func() any { if (rv == nil) { return nil }; return xaSbGetVal(rv, defBlk) }()
 		keep := alAnd(
 			(!(rv == nil)),
 			func() any {
 				return alAnd(
 					pairp(q),
 					func() any {
-						return alAnd(xaSbHasP(nth(0, q), conv), func() any { return alEqual(xaSbGetVal(rv, defBlk), b) })
+						return alAnd(xaSbHasP(nth(0, q), conv), func() any { return ((!(db == nil)) && (db <= b)) })
 					},
 				)
 			},
@@ -1878,7 +1879,8 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, s
 		battrs := xaAirBlkAttrs(blk)
 		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
-		st1 := xaAirH2lStSetF64map(xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st)), seed)
+		st0 := xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st))
+		st1 := func() any { if (b == 0) { return xaAirH2lStSetF64map(st0, seed) }; return st0 }()
 		vs1 := xaAirH2lStVs(st1)
 		fz := func() any { if (vs1 == nil) { return nil }; return xaSbGetVal(b, alVecRef(vs1, 7)) }()
 		if (!(fz == nil)) {

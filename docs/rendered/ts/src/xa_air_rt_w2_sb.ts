@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 34 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5044,6 +5044,196 @@ export function xaAirRtW2sPoolRoutines(): unknown {
 }
 
 /**
+ * Returns the soft main-nursery huge-page routines: the soft young space of a program that stays small keeps 4 KiB
+ * pages instead of faulting a partly used 2 MiB page past the hinted boundary of the main nursery reservation.
+ */
+export function xaAirRtW2sNurseryThpRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w2s_nursery_soft_init",
+      [[sym("base"), sym("i64")], [sym("nb"), sym("i64")], [sym("nsz"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("e"), sym("i64"), [sym("+"), sym("nb"), [sym("call"), "rt_w1s_nursery_soft0", sym("nsz")]]],
+          [sym("thp"), sym("i64"), [sym("and"), [sym("+"), sym("base"), 4194303n], -2097152n]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("u<="), sym("e"), sym("thp")],
+            [sym("u>="), sym("e"), [sym("+"), sym("nb"), sym("nsz")]]
+          ],
+          [sym("ret"), sym("e")]
+        ],
+        [sym("if"), [sym("u>="), sym("thp"), [sym("+"), sym("nb"), 65536n]], [sym("ret"), sym("thp")]],
+        [
+          sym("call-void"),
+          "rt_w2s_thp_advise",
+          [sym("and"), [sym("+"), sym("nb"), 2097151n], -2097152n],
+          [sym("and"), [sym("+"), sym("e"), 2097151n], -2097152n],
+          15n
+        ],
+        [sym("ret"), sym("e")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2s_thp_advise",
+      [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")], [sym("advice"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [
+          sym("linux-kernel"),
+          [
+            sym("let"),
+            [[sym("tcb"), sym("i64"), [sym("tc-load"), sym("base")]]],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("u<"), sym("lo"), sym("hi")],
+                [sym("!="), [sym("tc-load"), sym("sandbox")], 2n],
+                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 122888n]], 0n], 0n],
+                [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcb"), 123000n]], 0n], 0n],
+                [
+                  sym("=="),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0n],
+                  0n
+                ]
+              ],
+              [sym("sys-void"), sym("madvise"), sym("lo"), [sym("-"), sym("hi"), sym("lo")], sym("advice")]
+            ]
+          ]
+        ],
+        [sym("portable"), [sym("ret")]]
+      ]
+    ]
+  ];
+}
+
+/** Returns the static quote image prefault routines that a program's `xa-qs-prefault-ir` / `xa_qs_chk` stubs call. */
+export function xaAirRtW2sQsPrefaultRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w2s_qs_prefault",
+      [[sym("pf"), sym("i64")], [sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [
+            sym("!="),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_opt_sbworker"]], 0n],
+            0n
+          ],
+          [sym("!="), [sym("call"), "rt_w1s_env_flag1", [sym("data"), "rt_d_w1s_env_noprefault"], 18n], 0n]
+        ],
+        [sym("ret")]
+      ],
+      [
+        sym("store"),
+        sym("i64"),
+        [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 176n]],
+        0n,
+        1n
+      ],
+      [
+        sym("let*"),
+        [
+          [
+            sym("rb"),
+            sym("i64"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n]
+          ],
+          [
+            sym("re"),
+            sym("i64"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0n]
+          ],
+          [sym("start"), sym("i64"), [sym("+"), sym("rb"), 524288n]],
+          [
+            sym("e0"),
+            sym("i64"),
+            [
+              sym("+"),
+              [sym("+"), sym("rb"), [sym("call"), "rt_w1s_nursery_soft0", [sym("tc-load"), sym("nursery-size")]]],
+              1048576n
+            ]
+          ],
+          [sym("e1"), sym("i64"), [sym("if"), [sym("u<"), sym("e0"), sym("re")], sym("e0"), sym("re")]],
+          [
+            sym("end"),
+            sym("i64"),
+            [
+              sym("if"),
+              [sym("u<"), [sym("+"), sym("start"), 67108864n], sym("e1")],
+              [sym("+"), sym("start"), 67108864n],
+              sym("e1")
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("!="), sym("rb"), 0n],
+            [sym("u<"), sym("start"), sym("end")],
+            [sym("=="), [sym("call"), "rt_w1s_init_code_span"], 0n]
+          ],
+          [sym("call-void"), "rt_w1s_helper_spawn", 1n, sym("start"), sym("end")]
+        ]
+      ],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("pf")], 0n, 1n],
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_w1s_compile_run_p"], 0n],
+        [sym("call-void"), "rt_w2s_qs_pf_kick", sym("pf"), sym("lo"), sym("hi")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w2s_qs_pf_kick",
+      [[sym("pf"), sym("i64")], [sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("pf")], 0n], 1n],
+          [sym("!="), [sym("tc-load"), sym("sandbox")], 2n]
+        ],
+        [
+          sym("let-mv"),
+          [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+          [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("pf")], 0n, 1n, 2n],
+          [
+            sym("if"),
+            [sym("=="), sym("old"), 1n],
+            [sym("call-void"), "rt_w1s_helper_spawn", 1n, sym("lo"), sym("hi")]
+          ]
+        ]
+      ],
+      [sym("ret")]
+    ]
+  ];
+}
+
+/**
  * Public export concatenating all Wave 2 Sandbox Alien-S v2 routine groups for AIR runtime assembly.
  * Groups guard, jev, and sb live in xa_air_rt_w2_sb_iso.aln; the rest live here.
  */
@@ -5056,7 +5246,9 @@ export function xaAirRtW2sRoutines(): unknown {
       xaAirRtW2sSbRoutines(),
       xaAirRtW2sIsoCodecRoutines(),
       xaAirRtW2sIsoRoutines(),
-      xaAirRtW2sPoolRoutines()
+      xaAirRtW2sPoolRoutines(),
+      xaAirRtW2sNurseryThpRoutines(),
+      xaAirRtW2sQsPrefaultRoutines()
     ]
   ), null);
 }

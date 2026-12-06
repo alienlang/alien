@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -747,9 +747,24 @@ pub fn xa_dwc_st_weak_p(st: Val) -> Val {
     (!((st & 144115188075855872) == 0))
 }
 
-/// State without its weak bit.
+/// State without its weak bit (the saved bit stays).
 pub fn xa_dwc_st_strip(st: Val) -> Val {
-    (st & 144115188075855871)
+    (st & 432345564227567615)
+}
+
+/// True when the callee-saved registers of the function are in their save slots.
+pub fn xa_dwc_st_cs_p(st: Val) -> Val {
+    (!((st & 288230376151711744) == 0))
+}
+
+/// State `st` with the saved bit set (`on`) or clear.
+pub fn xa_dwc_st_with_cs(st: Val, on: Val) -> Val {
+    let b = (st & 288230376151711743);
+    if al_truthy(&(on)) {
+        (b | 288230376151711744)
+    } else {
+        b
+    }
 }
 
 /// Weak copy of a state.
@@ -788,9 +803,9 @@ pub fn xa_dwc_st_pop(sp: Val, fp: Val, sv: Val, r: Val) -> Val {
 }
 
 /// Transfer one decoded instruction `pk` over a state; a weak state stays weak, so a path that only exists if a call
-/// returns (such as the jump after a call to an error trap) never overrides a real edge.
-pub fn xa_dwc_step(st0: Val, pk: Val) -> Val {
-    let r = xa_dwc_step_strong(xa_dwc_st_strip(st0), pk);
+/// returns (such as the jump after a call to an error trap) never overrides a real edge. `a64` selects AArch64.
+pub fn xa_dwc_step(st0: Val, pk: Val, a64: Val) -> Val {
+    let r = xa_dwc_step_strong(xa_dwc_st_strip(st0), pk, a64);
     if al_truthy(&(xa_dwc_st_weak_p(st0))) {
         xa_dwc_st_weak(r)
     } else {
@@ -798,8 +813,41 @@ pub fn xa_dwc_step(st0: Val, pk: Val) -> Val {
     }
 }
 
-/// Transfer one decoded instruction `pk` over a strong state.
-pub fn xa_dwc_step_strong(st: Val, pk: Val) -> Val {
+/// AArch64 frame-record push `stp x29, x30, [sp, #-n]!`: sp moves `n` bytes further from the CFA and, while x29 still
+/// holds the caller's value, the pair is saved at the new top (x29 there, x30 above it).
+pub fn xa_dwc_st_pair_push(sp: Val, fp: Val, sv: Val, n: Val) -> Val {
+    let sp2 = (if (sp < 0) { -1 } else { al_wrap((sp + n)) });
+    xa_dwc_st(sp2, fp, (if ((sv == 0) && (sp2 > 0)) { sp2 } else { sv }))
+}
+
+/// AArch64 frame-record pop `ldp x29, x30, [sp], #n`: reloading the pair from its save slot restores it; any other
+/// reload of x29 ends the frame pointer.
+pub fn xa_dwc_st_pair_pop(sp: Val, fp: Val, sv: Val, n: Val) -> Val {
+    let sp2 = (if (sp < n) { -1 } else { al_wrap((sp - n)) });
+    if ((sp >= n) && (sv == sp)) {
+        xa_dwc_st(sp2, -1, 0)
+    } else {
+        xa_dwc_st(sp2, -1, (if (sv == 0) { -1 } else { sv }))
+    }
+}
+
+/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
+/// completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+pub fn xa_dwc_step_strong(st: Val, pk: Val, a64: Val) -> Val {
+    let k = xa_dwc_pk_kind(pk);
+    let r = xa_dwc_step_frame(st, pk, a64);
+    if (k == 21) {
+        xa_dwc_st_with_cs(r, true)
+    } else if ((k == 6) || (k == 7) || (k == 14) || (k == 15) || ((k == 2) && (xa_dwc_pk_arg(pk) == 5))) {
+        xa_dwc_st_with_cs(r, None)
+    } else {
+        xa_dwc_st_with_cs(r, xa_dwc_st_cs_p(st))
+    }
+}
+
+/// Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
+/// overwrites it, so the pair's rule is lost.
+pub fn xa_dwc_step_frame(st: Val, pk: Val, a64: Val) -> Val {
     let a = xa_dwc_pk_arg(pk);
     let sp = xa_dwc_st_sp(st);
     let fp = xa_dwc_st_fp(st);
@@ -807,6 +855,9 @@ pub fn xa_dwc_step_strong(st: Val, pk: Val) -> Val {
     let lost = (if (sv == 0) { -1 } else { sv });
     match xa_dwc_pk_kind(pk) {
         1 => {
+            xa_dwc_st_push(sp, fp, sv, a)
+        }
+        21 => {
             xa_dwc_st_push(sp, fp, sv, a)
         }
         2 => {
@@ -842,6 +893,19 @@ pub fn xa_dwc_step_strong(st: Val, pk: Val) -> Val {
         17 => {
             xa_dwc_st(sp, (if (sp < 0) { -1 } else { al_wrap((sp - a)) }), lost)
         }
+        18 => {
+            if (al_truthy(&(a64)) && (sv == 0)) {
+                xa_dwc_st(sp, fp, -1)
+            } else {
+                st
+            }
+        }
+        19 => {
+            xa_dwc_st_pair_push(sp, fp, sv, a)
+        }
+        20 => {
+            xa_dwc_st_pair_pop(sp, fp, sv, a)
+        }
         _ => {
             st
         }
@@ -859,7 +923,7 @@ pub fn xa_dwc_meet(a: Val, b: Val) -> Val {
     let sp = xa_dwc_st_sp(a);
     let fp = xa_dwc_st_fp(a);
     let sv = xa_dwc_st_sv(a);
-    xa_dwc_st((if (sp == xa_dwc_st_sp(b)) { sp } else { -1 }), (if (fp == xa_dwc_st_fp(b)) { fp } else { -1 }), (if (sv == xa_dwc_st_sv(b)) { sv } else { -1 }))
+    xa_dwc_st_with_cs(xa_dwc_st((if (sp == xa_dwc_st_sp(b)) { sp } else { -1 }), (if (fp == xa_dwc_st_fp(b)) { fp } else { -1 }), (if (sv == xa_dwc_st_sv(b)) { sv } else { -1 })), (if al_truthy(&(xa_dwc_st_cs_p(a))) { xa_dwc_st_cs_p(b) } else { None }))
 }
 
 /// Join an incoming state into a block's state (-1 = none yet): a weak state never overrides a strong one, a strong
@@ -883,15 +947,15 @@ pub fn xa_dwc_merge(old: Val, new: Val) -> Val {
 /// Decode `[i, end)` of `s`, collecting the non-plain instructions as reversed `(rel . pk)` events (offsets
 /// relative to `base`). Returns `(ok . events)`: ok is false when a byte sequence does not decode or the last
 /// instruction overruns `end`.
-pub fn xa_dwc_fn_decode(s: Val, i: Val, end: Val, base: Val, evs: Val) -> Val {
+pub fn xa_dwc_fn_decode(s: Val, i: Val, end: Val, base: Val, evs: Val, a64: Val) -> Val {
     if (i >= end) {
         cons((i == end), evs)
     } else {
-        let pk = xa_dwc_decode(s, i, end);
+        let pk = (if al_truthy(&(a64)) { xa_dwa_decode(s, i, end) } else { xa_dwc_decode(s, i, end) });
         if (pk == 0) {
             cons(None, evs)
         } else {
-            xa_dwc_fn_decode(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, (if (xa_dwc_pk_kind(pk) == 0) { evs } else { cons(cons(al_wrap((i - base)), pk), evs) }))
+            xa_dwc_fn_decode(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, (if (xa_dwc_pk_kind(pk) == 0) { evs } else { cons(cons(al_wrap((i - base)), pk), evs) }), a64)
         }
     }
 }
@@ -899,21 +963,21 @@ pub fn xa_dwc_fn_decode(s: Val, i: Val, end: Val, base: Val, evs: Val) -> Val {
 /// True when every offset of the ascending list `tgts` (relative to `base`) is the start of an instruction of
 /// `[i, end)`: re-decodes the function, so a branch into the middle of an instruction (a desynchronised decode)
 /// is caught.
-pub fn xa_dwc_fn_check_targets(s: Val, i: Val, end: Val, base: Val, tgts: Val) -> Val {
+pub fn xa_dwc_fn_check_targets(s: Val, i: Val, end: Val, base: Val, tgts: Val, a64: Val) -> Val {
     if tgts.is_none() {
         true
     } else if (head(tgts) < al_wrap((i - base))) {
         None
     } else if (head(tgts) == al_wrap((i - base))) {
-        xa_dwc_fn_check_targets(s, i, end, base, tail(tgts))
+        xa_dwc_fn_check_targets(s, i, end, base, tail(tgts), a64)
     } else if (i >= end) {
         None
     } else {
-        let pk = xa_dwc_decode(s, i, end);
+        let pk = (if al_truthy(&(a64)) { xa_dwa_decode(s, i, end) } else { xa_dwc_decode(s, i, end) });
         if (pk == 0) {
             None
         } else {
-            xa_dwc_fn_check_targets(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, tgts)
+            xa_dwc_fn_check_targets(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, tgts, a64)
         }
     }
 }
@@ -1045,13 +1109,18 @@ pub fn xa_dwc_join_in(cur: Val, pd: Val) -> Val {
 
 /// Record the state flowing along an event's internal edge into `pending` (target -> joined state); returns
 /// `(pending . changed-behind)`, where changed-behind is true when a target at or before `p` (already visited in
-/// this sweep) received new information.
-pub fn xa_dwc_record_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val) -> Val {
+/// this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
+/// (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
+pub fn xa_dwc_record_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val, a64: Val) -> Val {
     let tg = xa_dwc_ev_target(ev, fnlen);
     if (tg < 0) {
         cons(pending, None)
     } else {
-        let st = (if (xa_dwc_pk_kind(tail(ev)) == 18) { xa_dwc_st_entry() } else { out });
+        let st = if (xa_dwc_pk_kind(tail(ev)) == 18) {
+            (if al_truthy(&(a64)) { xa_dwc_st_entry_a64() } else { xa_dwc_st_entry() })
+        } else {
+            out
+        };
         let old = pending.get(tg);
         let nw = (if old.is_none() { st } else { xa_dwc_merge(old, st) });
         if ((!old.is_none()) && (old == nw)) {
@@ -1094,7 +1163,7 @@ pub fn xa_dwc_sp_walk(work: Val, all: Val, fnlen: Val, fuel: Val, res: Val) -> V
         let a = xa_dwc_pk_arg(pk);
         let tg = xa_dwc_ev_target(head(es), fnlen);
         let f = al_wrap((fuel - 1));
-        if (k == 1) {
+        if ((k == 1) || (k == 21)) {
             xa_dwc_sp_walk(cons(cons(tail(es), al_wrap((d + 8))), rest), all, fnlen, f, res)
         } else if (k == 2) {
             xa_dwc_sp_walk(cons(cons(tail(es), al_wrap((d - 8))), rest), all, fnlen, f, res)
@@ -1143,12 +1212,12 @@ pub fn xa_dwc_evs_from(all: Val, t2: Val) -> Val {
     }
 }
 
-/// State after event `pk` of kind `kind` from state `in`: `xa-dwc-step`, except that an rsp overwrite whose depth
-/// `xa-dwc-sp-lookahead` recovers from the following events `rest` (of the function's events `all`) keeps a known
-/// stack depth (weakness preserved).
-pub fn xa_dwc_step_ev(in_: Val, pk: Val, kind: Val, rest: Val, all: Val, fnlen: Val) -> Val {
-    let out = xa_dwc_step(in_, pk);
-    if (!(kind == 13)) {
+/// State after event `pk` of kind `kind` from state `in`: `xa-dwc-step`, except that an x86-64 rsp overwrite whose
+/// depth `xa-dwc-sp-lookahead` recovers from the following events `rest` (of the function's events `all`) keeps a
+/// known stack depth (weakness preserved).
+pub fn xa_dwc_step_ev(in_: Val, pk: Val, kind: Val, rest: Val, all: Val, fnlen: Val, a64: Val) -> Val {
+    let out = xa_dwc_step(in_, pk, a64);
+    if (al_truthy(&(a64)) || (!(kind == 13))) {
         out
     } else {
         let v = xa_dwc_sp_lookahead(rest, all, fnlen, 0, 64);
@@ -1164,9 +1233,13 @@ pub fn xa_dwc_step_ev(in_: Val, pk: Val, kind: Val, rest: Val, all: Val, fnlen: 
 
 /// The fallback state for blocks no edge reaches, updated from the state `in` entering a block: the latest strong
 /// frame-pointer state, or the first weak one while no frame-pointer state is known (code after a call that runs
-/// before the frame is built, such as `rt_lib_enter` in the `export-c` wrappers, is all weak).
+/// before the frame is built, such as `rt_lib_enter` in the `export-c` wrappers, is all weak). A state whose
+/// callee-saved registers are back in place (an epilogue between `mov %rbp,%rsp` and `pop %rbp`) never replaces one
+/// that has them saved: blocks entered only by an indirect jump (`case` jump-table arms) run inside the frame body.
 pub fn xa_dwc_body_next(in_: Val, body: Val) -> Val {
     if (xa_dwc_st_fp(in_) < 0) {
+        body
+    } else if (al_truthy(&(xa_dwc_st_cs_p(body))) && (!al_truthy(&(xa_dwc_st_cs_p(in_))))) {
         body
     } else if (!al_truthy(&(xa_dwc_st_weak_p(in_)))) {
         xa_dwc_st_strip(in_)
@@ -1182,7 +1255,7 @@ pub fn xa_dwc_body_next(in_: Val, body: Val) -> Val {
 /// indirect jump, such as a catch handler, or dead) gets the fallback frame-pointer state of `xa-dwc-body-next`,
 /// weakly. Rows for every change of the visible rule are pushed onto `ops`. Returns `#(ops pending changed)`;
 /// changed means a backward edge brought new information.
-pub fn xa_dwc_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Val, cur: Val, prev: Val, loc: Val, body: Val, changed: Val, ops: Val) -> Val {
+pub fn xa_dwc_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Val, cur: Val, prev: Val, loc: Val, body: Val, changed: Val, ops: Val, a64: Val, cs: Val) -> Val {
     if pts.is_none() {
         vec![ops, pending, changed]
     } else {
@@ -1192,28 +1265,28 @@ pub fn xa_dwc_sweep(pts: Val, evs: Val, all: Val, pending: Val, fnlen: Val, cur:
         let rule = xa_dwc_rule(in_);
         let moved = (!(rule == prev));
         let ops2 = if al_truthy(&(moved)) {
-            xa_dwc_emit_rule(prev, rule, xa_dwc_emit_advance(al_wrap((p - loc)), ops))
+            xa_dwc_emit_rule(prev, rule, xa_dwc_emit_advance((if al_truthy(&(a64)) { (al_wrap((p - loc)) >> 2) } else { al_wrap((p - loc)) }), ops), a64, cs)
         } else {
             ops
         };
         let body2 = xa_dwc_body_next(in_, body);
         if (!(pairp(evs) && (head(head(evs)) == p))) {
-            xa_dwc_sweep(tail(pts), evs, all, pending, fnlen, in_, rule, (if al_truthy(&(moved)) { p } else { loc }), body2, changed, ops2)
+            xa_dwc_sweep(tail(pts), evs, all, pending, fnlen, in_, rule, (if al_truthy(&(moved)) { p } else { loc }), body2, changed, ops2, a64, cs)
         } else {
             let pk = tail(head(evs));
             let kind = xa_dwc_pk_kind(pk);
-            let out = xa_dwc_step_ev(in_, pk, kind, tail(evs), all, fnlen);
-            let rec = xa_dwc_record_edge(pending, head(evs), fnlen, p, out);
+            let out = xa_dwc_step_ev(in_, pk, kind, tail(evs), all, fnlen, a64);
+            let rec = xa_dwc_record_edge(pending, head(evs), fnlen, p, out, a64);
             let cur2 = (if al_truthy(&(xa_dwc_path_end_p(kind))) { -1 } else { (if (kind == 18) { xa_dwc_st_weak(out) } else { out }) });
-            xa_dwc_sweep(tail(pts), tail(evs), all, head(rec), fnlen, cur2, rule, (if al_truthy(&(moved)) { p } else { loc }), body2, (if al_truthy(&(changed)) { changed } else { tail(rec) }), ops2)
+            xa_dwc_sweep(tail(pts), tail(evs), all, head(rec), fnlen, cur2, rule, (if al_truthy(&(moved)) { p } else { loc }), body2, (if al_truthy(&(changed)) { changed } else { tail(rec) }), ops2, a64, cs)
         }
     }
 }
 
 /// Sweep until no backward edge changes a state (at most `left` more times); returns the reversed call-frame
 /// instructions (a single nop when the rule never changes), or nil when the states do not settle.
-pub fn xa_dwc_sweep_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, seed: Val, left: Val) -> Val {
-    let r = xa_dwc_sweep(pts, evs, evs, pending, fnlen, seed, xa_dwc_rule_entry(), 0, xa_dwc_st_strip(seed), None, None);
+pub fn xa_dwc_sweep_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, seed: Val, left: Val, a64: Val, cs: Val) -> Val {
+    let r = xa_dwc_sweep(pts, evs, evs, pending, fnlen, seed, xa_dwc_rule_entry(a64), 0, xa_dwc_st_strip(seed), None, None, a64, cs);
     if (!(al_truthy(&(al_at(r, 2))))) {
         if (al_at(r, 0)).is_none() {
             vec![0]
@@ -1223,26 +1296,113 @@ pub fn xa_dwc_sweep_fix(pts: Val, evs: Val, pending: Val, fnlen: Val, seed: Val,
     } else if (left <= 0) {
         None
     } else {
-        xa_dwc_sweep_fix(pts, evs, al_at(r, 1), fnlen, seed, al_wrap((left - 1)))
+        xa_dwc_sweep_fix(pts, evs, al_at(r, 1), fnlen, seed, al_wrap((left - 1)), a64, cs)
     }
 }
 
 /// Reversed call-frame instructions of the function `[off, off+fnlen)` of `s` from entry state `seed`, or nil when
 /// its decode is not trustworthy (undecodable bytes, an overrun of its end, or a branch into an instruction).
-pub fn xa_dwc_fn_rows(s: Val, off: Val, fnlen: Val, seed: Val) -> Val {
-    let dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None);
-    let evs = reverse(tail(dec));
+pub fn xa_dwc_fn_rows(s: Val, off: Val, fnlen: Val, seed: Val, a64: Val) -> Val {
+    let dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, a64);
+    let evs0 = reverse(tail(dec));
     let tgts = if al_truthy(&(head(dec))) {
-        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs, fnlen, None)), -1, None)
+        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, None)), -1, None)
     } else {
         None
     };
+    let csr = if (al_truthy(&(a64)) || (!al_truthy(&(head(dec))))) {
+        None
+    } else {
+        xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts)
+    };
+    let evs = (if csr.is_none() { evs0 } else { xa_dwc_cs_mark(evs0, tail(csr), None) });
     if ((!al_truthy(&(head(dec)))) ||
-        (!(al_truthy(&(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts)))))) {
+        (!(al_truthy(&(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))))) {
         None
     } else {
         let pts = xa_dwc_dedup(xa_dwc_merge_asc(cons(0, xa_dwc_ev_points(evs, fnlen, None)), tgts, None), -1, None);
-        xa_dwc_sweep_fix(pts, evs, HashMap::new(), fnlen, seed, 8)
+        xa_dwc_sweep_fix(pts, evs, HashMap::new(), fnlen, seed, 8, a64, (if csr.is_none() { None } else { head(csr) }))
+    }
+}
+
+/// True for a register a prologue push may save: rbx (3) or r12-r15.
+pub fn xa_dwc_cs_reg_p(r: Val) -> Val {
+    ((r == 3) || ((r >= 12) && (r <= 15)))
+}
+
+/// Scan the leading events of a function for the frame prologue: `phase` 0 before `push rbp`, 1 after it, 2 after
+/// `mov rbp, rsp` (the optional slot-count push allowed), 3 among the register pushes; `sp` = CFA - rsp after the
+/// previous event, `end` = offset just past it (-1 before the prologue), `acc` the reversed `(dwarf-reg . slot)` saves,
+/// `tgts` the internal branch targets (none may land inside the prologue). Returns `(saves . completing-offset)`.
+pub fn xa_dwc_cs_scan(evs: Val, phase: Val, sp: Val, end: Val, acc: Val, tgts: Val) -> Val {
+    if evs.is_none() {
+        xa_dwc_cs_result(acc)
+    } else {
+        let ev = head(evs);
+        let k = xa_dwc_pk_kind(tail(ev));
+        let a = xa_dwc_pk_arg(tail(ev));
+        let adj = (head(ev) == end);
+        let nend = al_wrap((head(ev) + xa_dwc_pk_len(tail(ev))));
+        if ((phase == 0) && (k == 10)) {
+            xa_dwc_cs_scan(tail(evs), 0, 8, -1, None, tgts)
+        } else if ((phase == 0) && (k == 1) && (a == 5)) {
+            xa_dwc_cs_scan(tail(evs), 1, 16, nend, None, tgts)
+        } else if (phase == 0) {
+            None
+        } else if (!al_truthy(&(adj))) {
+            xa_dwc_cs_result(acc)
+        } else if al_truthy(&(xa_dwc_cs_target_in_p(tgts, head(ev)))) {
+            None
+        } else if ((phase == 1) && (k == 5)) {
+            xa_dwc_cs_scan(tail(evs), 2, sp, nend, None, tgts)
+        } else if ((phase == 2) && (k == 1) && (a == 16)) {
+            xa_dwc_cs_scan(tail(evs), 3, al_wrap((sp + 8)), nend, None, tgts)
+        } else if ((phase >= 2) && (k == 1) && al_truthy(&(xa_dwc_cs_reg_p(a)))) {
+            xa_dwc_cs_scan(tail(evs), 3, al_wrap((sp + 8)), nend, cons(vec![a, al_wrap((sp + 8)), head(ev)], acc), tgts)
+        } else {
+            xa_dwc_cs_result(acc)
+        }
+    }
+}
+
+/// True when an internal branch target equals offset `p`.
+pub fn xa_dwc_cs_target_in_p(tgts: Val, p: Val) -> Val {
+    if tgts.is_none() {
+        None
+    } else if (head(tgts) == p) {
+        true
+    } else {
+        xa_dwc_cs_target_in_p(tail(tgts), p)
+    }
+}
+
+/// `(saves . completing-offset)` from the reversed `#(reg slot offset)` pushes, or nil when there are none.
+pub fn xa_dwc_cs_result(acc: Val) -> Val {
+    if acc.is_none() {
+        None
+    } else {
+        cons(xa_dwc_cs_saves(acc, None), al_at(head(acc), 2))
+    }
+}
+
+/// `(dwarf-reg . slot)` of the pushes (DWARF numbers equal hardware numbers for rbx and r12-r15).
+pub fn xa_dwc_cs_saves(acc: Val, out: Val) -> Val {
+    if acc.is_none() {
+        out
+    } else {
+        xa_dwc_cs_saves(tail(acc), cons(cons(al_at(head(acc), 0), al_at(head(acc), 1)), out))
+    }
+}
+
+/// Events with the push at offset `p` re-kinded 21 (completes the callee-saved set).
+pub fn xa_dwc_cs_mark(evs: Val, p: Val, acc: Val) -> Val {
+    if evs.is_none() {
+        reverse(acc)
+    } else if (head(head(evs)) == p) {
+        let pk = tail(head(evs));
+        xa_dwc_rev_onto(cons(cons(p, xa_dwc_pk(xa_dwc_pk_len(pk), 21, xa_dwc_pk_arg(pk))), acc), tail(evs))
+    } else {
+        xa_dwc_cs_mark(tail(evs), p, cons(head(evs), acc))
     }
 }
 
@@ -1266,26 +1426,72 @@ pub fn xa_dwc_uint(v: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Visible CFA rule of a state: 0 when the CFA is unknown, else `reg | off << 3 | (sv-rule + 1) << 24`, where reg
-/// is 6 (rbp) or 7 (rsp) and the rbp rule is its save slot, 0 (same value) or -1 (undefined).
+/// Visible CFA rule of a state: 0 when the CFA is unknown, else `reg | off << 3 | (sv-rule + 1) << 24 | saved << 44`,
+/// where reg is 6 (rbp) or 7 (rsp), the rbp rule is its save slot, 0 (same value) or -1 (undefined), and saved tells
+/// whether the callee-saved registers are in their slots.
 pub fn xa_dwc_rule(st0: Val) -> Val {
     let st = xa_dwc_st_strip(st0);
     let sp = xa_dwc_st_sp(st);
     let fp = xa_dwc_st_fp(st);
     let sv = xa_dwc_st_sv(st);
     let svr = (if ((sv > 0) && (!((sv & 7) == 0))) { -1 } else { sv });
+    let cs = (if al_truthy(&(xa_dwc_st_cs_p(st))) { 17592186044416 } else { 0 });
     if (fp >= 0) {
-        al_wrap((al_wrap((6 + al_wrap((fp << 3)))) + al_wrap((al_wrap((svr + 1)) << 24))))
+        al_wrap((al_wrap((al_wrap((6 + al_wrap((fp << 3)))) + al_wrap((al_wrap((svr + 1)) << 24)))) + cs))
     } else if (sp >= 0) {
-        al_wrap((al_wrap((7 + al_wrap((sp << 3)))) + al_wrap((al_wrap((svr + 1)) << 24))))
+        al_wrap((al_wrap((al_wrap((7 + al_wrap((sp << 3)))) + al_wrap((al_wrap((svr + 1)) << 24)))) + cs))
     } else {
         0
     }
 }
 
-/// Rule of the CIE's initial instructions: CFA = rsp + 8, rbp unchanged.
-pub fn xa_dwc_rule_entry() -> Val {
-    xa_dwc_rule(xa_dwc_st_entry())
+/// True when rule `r` has the callee-saved registers in their slots.
+pub fn xa_dwc_rule_cs_p(r: Val) -> Val {
+    (!((r & 17592186044416) == 0))
+}
+
+/// Frame-pointer rule field of rule `r` (save slot + 1).
+pub fn xa_dwc_rule_sv(r: Val) -> Val {
+    ((r >> 24) & 524287)
+}
+
+/// Push the rules of the callee-saved registers `cs` (`(dwarf-reg . slot)`): in their slots, or restored.
+pub fn xa_dwc_emit_cs(cs: Val, on: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        acc
+    } else {
+        xa_dwc_emit_cs(tail(cs), on, if al_truthy(&(on)) {
+            xa_dwc_uleb(al_wrap(al_div(tail(head(cs)), 8)), cons((128 | head(head(cs))), acc))
+        } else {
+            cons((192 | head(head(cs))), acc)
+        })
+    }
+}
+
+/// Rule of the CIE's initial instructions: CFA = rsp + 8 (x86-64) or sp + 0 (AArch64), frame pointer unchanged.
+pub fn xa_dwc_rule_entry(a64: Val) -> Val {
+    xa_dwc_rule((if al_truthy(&(a64)) { xa_dwc_st_entry_a64() } else { xa_dwc_st_entry() }))
+}
+
+/// AArch64 function-entry state: CFA = sp (the return address is in x30), caller's x29 still in x29.
+pub fn xa_dwc_st_entry_a64() -> Val {
+    xa_dwc_st(0, -1, 0)
+}
+
+/// Push the AArch64 rule of DWARF register `r` for save slot `slot` (0 = same value, -1 = undefined).
+pub fn xa_dwc_emit_a64_reg(r: Val, slot: Val, acc: Val) -> Val {
+    if (slot > 0) {
+        xa_dwc_uleb(al_wrap(al_div(slot, 8)), cons((128 | r), acc))
+    } else if (slot == 0) {
+        cons((192 | r), acc)
+    } else {
+        cons(r, cons(7, acc))
+    }
+}
+
+/// Push the AArch64 rules of the frame record for x29 save slot `svr`: x29 there and x30 eight bytes above it.
+pub fn xa_dwc_emit_a64_pair(svr: Val, acc: Val) -> Val {
+    xa_dwc_emit_a64_reg(30, (if (svr > 0) { al_wrap((svr - 8)) } else { svr }), xa_dwc_emit_a64_reg(29, svr, acc))
 }
 
 /// Push the rbp rule `svr` (save slot, 0 = same value, -1 = undefined).
@@ -1299,32 +1505,41 @@ pub fn xa_dwc_emit_rbp(svr: Val, acc: Val) -> Val {
     }
 }
 
-/// Push the call-frame instructions that change rule `prev` into rule `cur`.
-pub fn xa_dwc_emit_rule(prev: Val, cur: Val, acc: Val) -> Val {
+/// Push the call-frame instructions that change rule `prev` into rule `cur` (AArch64 when `a64`: the CFA register is
+/// x29 or sp, and the frame-record rules cover x29 and the return-address register x30), including the rules of the
+/// function's callee-saved registers `cs` when their saved state changes. An unknown CFA also restores them, so a
+/// `prev` of 0 always means that none are described.
+pub fn xa_dwc_emit_rule(prev: Val, cur: Val, acc: Val, a64: Val, cs: Val) -> Val {
     if (cur == 0) {
         if (prev == 0) {
             acc
+        } else if al_truthy(&(xa_dwc_rule_cs_p(prev))) {
+            xa_dwc_emit_cs(cs, None, cons((if al_truthy(&(a64)) { 30 } else { 16 }), cons(7, acc)))
         } else {
-            cons(16, cons(7, acc))
+            cons((if al_truthy(&(a64)) { 30 } else { 16 }), cons(7, acc))
         }
     } else {
-        let a1 = (if (prev == 0) { cons(1, cons(144, acc)) } else { acc });
+        let a1 = (if ((prev == 0) && (!al_truthy(&(a64)))) { cons(1, cons(144, acc)) } else { acc });
         let cfa_same = ((!(prev == 0)) && ((prev & 16777215) == (cur & 16777215)));
+        let reg = (if al_truthy(&(a64)) { (if ((cur & 7) == 6) { 29 } else { 31 }) } else { (cur & 7) });
         let a2 = if al_truthy(&(cfa_same)) {
             a1
         } else {
-            xa_dwc_uleb(((cur >> 3) & 2097151), xa_dwc_uleb((cur & 7), cons(12, a1)))
+            xa_dwc_uleb(((cur >> 3) & 2097151), xa_dwc_uleb(reg, cons(12, a1)))
         };
-        let svr = al_wrap(((cur >> 24) - 1));
-        if ((!(prev == 0)) && ((prev >> 24) == (cur >> 24))) {
-            a2
+        let svr = al_wrap((xa_dwc_rule_sv(cur) - 1));
+        let a3 = (if ((!(prev == 0)) && (xa_dwc_rule_sv(prev) == xa_dwc_rule_sv(cur))) { a2 } else { (if al_truthy(&(a64)) { xa_dwc_emit_a64_pair(svr, a2) } else { xa_dwc_emit_rbp(svr, a2) }) });
+        let csp = (if (!(prev == 0)) { xa_dwc_rule_cs_p(prev) } else { None });
+        if al_eq(csp, xa_dwc_rule_cs_p(cur)) {
+            a3
         } else {
-            xa_dwc_emit_rbp(svr, a2)
+            xa_dwc_emit_cs(cs, xa_dwc_rule_cs_p(cur), a3)
         }
     }
 }
 
-/// Push a `DW_CFA_advance_loc*` moving the location forward by `d` bytes.
+/// Push a `DW_CFA_advance_loc*` moving the location forward by `d` code-alignment units (bytes on x86-64, 4-byte
+/// instructions on AArch64).
 pub fn xa_dwc_emit_advance(d: Val, acc: Val) -> Val {
     if (d <= 0) {
         acc
@@ -1340,13 +1555,15 @@ pub fn xa_dwc_emit_advance(d: Val, acc: Val) -> Val {
 }
 
 /// Reversed call-frame instructions of one function at offset `off` of `s`, or nil when it cannot be described.
-/// Seed kinds: 0 ordinary entry, 1 continuation label inside an established rbp frame, 2 outermost (the process
-/// entry: there is no return address, so unwinding stops here).
-pub fn xa_dwc_fn_ops(s: Val, off: Val, fnlen: Val, seed_kind: Val) -> Val {
+/// Seed kinds: 0 ordinary entry, 1 continuation label inside an established frame, 2 outermost (the process entry:
+/// there is no return address, so unwinding stops here).
+pub fn xa_dwc_fn_ops(s: Val, off: Val, fnlen: Val, seed_kind: Val, a64: Val) -> Val {
     if (seed_kind == 2) {
-        vec![16, 7]
+        vec![(if al_truthy(&(a64)) { 30 } else { 16 }), 7]
+    } else if (seed_kind == 1) {
+        xa_dwc_fn_rows(s, off, fnlen, xa_dwc_st_frame(), a64)
     } else {
-        xa_dwc_fn_rows(s, off, fnlen, (if (seed_kind == 1) { xa_dwc_st_frame() } else { xa_dwc_st_entry() }))
+        xa_dwc_fn_rows(s, off, fnlen, (if al_truthy(&(a64)) { xa_dwc_st_entry_a64() } else { xa_dwc_st_entry() }), a64)
     }
 }
 
@@ -1377,10 +1594,17 @@ pub fn xa_dwc_pad8(n: Val, acc: Val) -> Val {
     }
 }
 
-/// The CIE: version 1, empty augmentation, code alignment 1, data alignment -8, return address column 16, initial
-/// rule CFA = rsp + 8 with the return address at CFA - 8 (24 bytes with its padding).
-pub fn xa_dwc_cie() -> Val {
-    let body = reverse(vec![255, 255, 255, 255, 1, 0, 1, 120, 16, 12, 7, 8, 144, 1]);
+/// The CIE: version 1, empty augmentation, data alignment -8; x86-64: code alignment 1, return address column 16,
+/// initial rule CFA = rsp + 8 with the return address at CFA - 8; AArch64: code alignment 4, return address column
+/// 30 (x30), initial rule CFA = sp with x30 unchanged (24 bytes with the padding).
+pub fn xa_dwc_cie(a64: Val) -> Val {
+    let body = reverse(
+        if al_truthy(&(a64)) {
+            vec![255, 255, 255, 255, 1, 0, 4, 120, 30, 12, 31, 0, 8, 30]
+        } else {
+            vec![255, 255, 255, 255, 1, 0, 1, 120, 16, 12, 7, 8, 144, 1]
+        }
+    );
     let n = al_wrap((4 + body.len()));
     let padded = xa_dwc_pad8(n, body);
     let total = al_wrap((n + al_wrap((padded.len() - body.len()))));
@@ -1398,29 +1622,29 @@ pub fn xa_dwc_fde(addr: Val, flen: Val, ops: Val) -> Val {
 /// Build the FDEs of `funcs` (each `(off len seed-kind)`, `off` into `s`, address `base + off`); returns
 /// `#(fde-bytes count failed relocs)` where relocs lists `(field-offset . code-offset)` for every initial-location
 /// field, measured from the start of the FDE list (the CIE precedes it).
-pub fn xa_dwc_frames_loop(s: Val, base: Val, funcs: Val, pos: Val, acc: Val, rel: Val, nf: Val, nbad: Val) -> Val {
+pub fn xa_dwc_frames_loop(s: Val, base: Val, funcs: Val, pos: Val, acc: Val, rel: Val, nf: Val, nbad: Val, a64: Val) -> Val {
     if funcs.is_none() {
         vec![(if acc.is_none() { "" } else { bytes_concat(reverse(acc)) }), nf, nbad, reverse(rel)]
     } else {
         let f = head(funcs);
         let off = nth(0, f);
         let flen = nth(1, f);
-        let ops = (if (flen <= 0) { None } else { xa_dwc_fn_ops(s, off, flen, nth(2, f)) });
+        let ops = (if (flen <= 0) { None } else { xa_dwc_fn_ops(s, off, flen, nth(2, f), a64) });
         if ops.is_none() {
-            xa_dwc_frames_loop(s, base, tail(funcs), pos, acc, rel, nf, (if (flen <= 0) { nbad } else { al_wrap((nbad + 1)) }))
+            xa_dwc_frames_loop(s, base, tail(funcs), pos, acc, rel, nf, (if (flen <= 0) { nbad } else { al_wrap((nbad + 1)) }), a64)
         } else {
             let fde = xa_dwc_fde(al_wrap((base + off)), flen, ops);
-            xa_dwc_frames_loop(s, base, tail(funcs), al_wrap((pos + fde.len())), cons(fde, acc), cons(cons(al_wrap((pos + 8)), off), rel), al_wrap((nf + 1)), nbad)
+            xa_dwc_frames_loop(s, base, tail(funcs), al_wrap((pos + fde.len())), cons(fde, acc), cons(cons(al_wrap((pos + 8)), off), rel), al_wrap((nf + 1)), nbad, a64)
         }
     }
 }
 
-/// Assemble `.debug_frame` for `funcs` over the code string `s` mapped at address `base`: the CIE followed by one
-/// FDE per describable function. Returns `#(section fde-count failed-count loc-relocs)` with relocation field
-/// offsets relative to the section start.
-pub fn xa_dwc_debug_frame(s: Val, base: Val, funcs: Val) -> Val {
-    let cie = xa_dwc_cie();
-    let r = xa_dwc_frames_loop(s, base, funcs, cie.len(), None, None, 0, 0);
+/// Assemble `.debug_frame` for `funcs` over the code string `s` mapped at address `base` (AArch64 code when `a64`):
+/// the CIE followed by one FDE per describable function. Returns `#(section fde-count failed-count loc-relocs)` with
+/// relocation field offsets relative to the section start.
+pub fn xa_dwc_debug_frame(s: Val, base: Val, funcs: Val, a64: Val) -> Val {
+    let cie = xa_dwc_cie(a64);
+    let r = xa_dwc_frames_loop(s, base, funcs, cie.len(), None, None, 0, 0, a64);
     vec![bytes_concat(vec![cie, al_at(r, 0)]), al_at(r, 1), al_at(r, 2), al_at(r, 3)]
 }
 

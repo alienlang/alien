@@ -832,7 +832,7 @@ fn xa_air_rt_pal_lib_thread_contexts() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 131072]]],
+                    vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
                     vec![
                         sym("if"),
                         vec![sym("or"), vec![sym("<="), sym("tab"), 0], vec![sym("u>"), sym("tab"), -4096]],
@@ -903,7 +903,7 @@ fn xa_air_rt_pal_lib_init_and_rollback() -> Val {
             ],
             vec![
                 sym("let"),
-                vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 131072]]],
+                vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
                 vec![
                     sym("if"),
                     vec![sym("or"), vec![sym("<="), sym("tab"), 0], vec![sym("u>"), sym("tab"), -4096]],
@@ -976,7 +976,7 @@ fn xa_air_rt_pal_lib_init_and_rollback() -> Val {
                             vec![
                                 sym("progn"),
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0, 0],
-                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 131072]
+                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("sb"), 135168]
                             ]
                         ]
                     ],

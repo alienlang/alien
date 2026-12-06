@@ -433,11 +433,13 @@
   (xa-dwc-dec-pfx s i i end 0 0))
 
 ;; ---------------------------------------------------------------------------
-;; Frame state: one fixnum `(sp+1) | (fp+1) << 19 | (sv+1) << 38 | weak << 57`
+;; Frame state: one fixnum `(sp+1) | (fp+1) << 19 | (sv+1) << 38 | weak << 57 | saved << 58`
 ;; ---------------------------------------------------------------------------
 ;; sp = CFA - rsp and fp = CFA - rbp when known (-1 unknown; fp is -1 whenever rbp is not a frame pointer), sv = the
 ;; CFA-relative slot holding the caller's rbp (0 = still in rbp, -1 = lost). The weak bit marks a state that only
-;; reached its block through the fall-through of a call (the callee may never return). State 0 is "CFA unknown".
+;; reached its block through the fall-through of a call (the callee may never return); the saved bit marks a state
+;; inside the frame whose prologue has saved the function's callee-saved registers (`xa-dwc-cs-scan`). State 0 is
+;; "CFA unknown".
 
 ;; Clamp a state field to its 19-bit range, mapping anything out of range to -1 (unknown).
 (def xa-dwc-st-fld (x)
@@ -459,8 +461,15 @@
 ;; True when a state reached its block only through a call's fall-through.
 (def xa-dwc-st-weak-p (st) (not (fx= (fxand st 144115188075855872) 0)))
 
-;; State without its weak bit.
-(def xa-dwc-st-strip (st) (fxand st 144115188075855871))
+;; State without its weak bit (the saved bit stays).
+(def xa-dwc-st-strip (st) (fxand st 432345564227567615))
+
+;; True when the callee-saved registers of the function are in their save slots.
+(def xa-dwc-st-cs-p (st) (not (fx= (fxand st 288230376151711744) 0)))
+
+;; State `st` with the saved bit set (`on`) or clear.
+(def xa-dwc-st-with-cs (st on)
+  (let ((b (fxand st 288230376151711743))) (if on (fxor b 288230376151711744) b)))
 
 ;; Weak copy of a state.
 (def xa-dwc-st-weak (st) (fxor st 144115188075855872))
@@ -487,13 +496,36 @@
       (t (xa-dwc-st sp2 -1 (if (fx= sv 0) -1 sv))))))
 
 ;; Transfer one decoded instruction `pk` over a state; a weak state stays weak, so a path that only exists if a call
-;; returns (such as the jump after a call to an error trap) never overrides a real edge.
-(def xa-dwc-step (st0 pk)
-  (let ((r (xa-dwc-step-strong (xa-dwc-st-strip st0) pk)))
+;; returns (such as the jump after a call to an error trap) never overrides a real edge. `a64` selects AArch64.
+(def xa-dwc-step (st0 pk a64)
+  (let ((r (xa-dwc-step-strong (xa-dwc-st-strip st0) pk a64)))
     (if (xa-dwc-st-weak-p st0) (xa-dwc-st-weak r) r)))
 
-;; Transfer one decoded instruction `pk` over a strong state.
-(def xa-dwc-step-strong (st pk)
+;; AArch64 frame-record push `stp x29, x30, [sp, #-n]!`: sp moves `n` bytes further from the CFA and, while x29 still
+;; holds the caller's value, the pair is saved at the new top (x29 there, x30 above it).
+(def xa-dwc-st-pair-push (sp fp sv n)
+  (let ((sp2 (if (fx< sp 0) -1 (fx+ sp n))))
+    (xa-dwc-st sp2 fp (if (and (fx= sv 0) (fx> sp2 0)) sp2 sv))))
+
+;; AArch64 frame-record pop `ldp x29, x30, [sp], #n`: reloading the pair from its save slot restores it; any other
+;; reload of x29 ends the frame pointer.
+(def xa-dwc-st-pair-pop (sp fp sv n)
+  (let ((sp2 (if (fx< sp n) -1 (fx- sp n))))
+    (if (and (fx>= sp n) (fx= sv sp)) (xa-dwc-st sp2 -1 0) (xa-dwc-st sp2 -1 (if (fx= sv 0) -1 sv)))))
+
+;; Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
+;; completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+(def xa-dwc-step-strong (st pk a64)
+  (let* ((k (xa-dwc-pk-kind pk))
+         (r (xa-dwc-step-frame st pk a64)))
+    (cond
+      ((fx= k 21) (xa-dwc-st-with-cs r t))
+      ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5))) (xa-dwc-st-with-cs r nil))
+      (t (xa-dwc-st-with-cs r (xa-dwc-st-cs-p st))))))
+
+;; Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
+;; overwrites it, so the pair's rule is lost.
+(def xa-dwc-step-frame (st pk a64)
   (let* ((a (xa-dwc-pk-arg pk))
          (sp (xa-dwc-st-sp st))
          (fp (xa-dwc-st-fp st))
@@ -501,6 +533,7 @@
          (lost (if (fx= sv 0) -1 sv)))
     (case (xa-dwc-pk-kind pk)
       (1 (xa-dwc-st-push sp fp sv a))
+      (21 (xa-dwc-st-push sp fp sv a))
       (2 (xa-dwc-st-pop sp fp sv a))
       (3 (xa-dwc-st (if (fx< sp 0) -1 (fx+ sp a)) fp sv))
       (4 (xa-dwc-st (if (fx< sp a) -1 (fx- sp a)) fp sv))
@@ -512,6 +545,9 @@
       (15 (xa-dwc-st -1 -1 lost))
       (16 (xa-dwc-st (if (fx< fp 0) -1 (fx- fp a)) fp sv))
       (17 (xa-dwc-st sp (if (fx< sp 0) -1 (fx- sp a)) lost))
+      (18 (if (and a64 (fx= sv 0)) (xa-dwc-st sp fp -1) st))
+      (19 (xa-dwc-st-pair-push sp fp sv a))
+      (20 (xa-dwc-st-pair-pop sp fp sv a))
       (else st))))
 
 ;; True for an instruction kind after which execution never falls through (return, jump, trap).
@@ -524,9 +560,11 @@
   (let ((sp (xa-dwc-st-sp a))
         (fp (xa-dwc-st-fp a))
         (sv (xa-dwc-st-sv a)))
-    (xa-dwc-st (if (fx= sp (xa-dwc-st-sp b)) sp -1)
-               (if (fx= fp (xa-dwc-st-fp b)) fp -1)
-               (if (fx= sv (xa-dwc-st-sv b)) sv -1))))
+    (xa-dwc-st-with-cs
+      (xa-dwc-st (if (fx= sp (xa-dwc-st-sp b)) sp -1)
+                 (if (fx= fp (xa-dwc-st-fp b)) fp -1)
+                 (if (fx= sv (xa-dwc-st-sv b)) sv -1))
+      (and (xa-dwc-st-cs-p a) (xa-dwc-st-cs-p b)))))
 
 ;; Join an incoming state into a block's state (-1 = none yet): a weak state never overrides a strong one, a strong
 ;; one replaces a weak one, and two states of equal strength meet field-wise.
@@ -547,27 +585,27 @@
 ;; Decode `[i, end)` of `s`, collecting the non-plain instructions as reversed `(rel . pk)` events (offsets
 ;; relative to `base`). Returns `(ok . events)`: ok is false when a byte sequence does not decode or the last
 ;; instruction overruns `end`.
-(def xa-dwc-fn-decode (s i end base evs)
+(def xa-dwc-fn-decode (s i end base evs a64)
   (if (fx>= i end)
     (cons (fx= i end) evs)
-    (let ((pk (xa-dwc-decode s i end)))
+    (let ((pk (if a64 (xa-dwa-decode s i end) (xa-dwc-decode s i end))))
       (if (fx= pk 0)
         (cons nil evs)
         (xa-dwc-fn-decode s (fx+ i (xa-dwc-pk-len pk)) end base
-          (if (fx= (xa-dwc-pk-kind pk) 0) evs (cons (cons (fx- i base) pk) evs)))))))
+          (if (fx= (xa-dwc-pk-kind pk) 0) evs (cons (cons (fx- i base) pk) evs)) a64)))))
 
 ;; True when every offset of the ascending list `tgts` (relative to `base`) is the start of an instruction of
 ;; `[i, end)`: re-decodes the function, so a branch into the middle of an instruction (a desynchronised decode)
 ;; is caught.
-(def xa-dwc-fn-check-targets (s i end base tgts)
+(def xa-dwc-fn-check-targets (s i end base tgts a64)
   (cond
     ((null tgts) t)
     ((fx< (car tgts) (fx- i base)) nil)
-    ((fx= (car tgts) (fx- i base)) (xa-dwc-fn-check-targets s i end base (cdr tgts)))
+    ((fx= (car tgts) (fx- i base)) (xa-dwc-fn-check-targets s i end base (cdr tgts) a64))
     ((fx>= i end) nil)
     (t
-     (let ((pk (xa-dwc-decode s i end)))
-       (if (fx= pk 0) nil (xa-dwc-fn-check-targets s (fx+ i (xa-dwc-pk-len pk)) end base tgts))))))
+     (let ((pk (if a64 (xa-dwa-decode s i end) (xa-dwc-decode s i end))))
+       (if (fx= pk 0) nil (xa-dwc-fn-check-targets s (fx+ i (xa-dwc-pk-len pk)) end base tgts a64))))))
 
 ;; Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
 ;; `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
@@ -646,12 +684,13 @@
 
 ;; Record the state flowing along an event's internal edge into `pending` (target -> joined state); returns
 ;; `(pending . changed-behind)`, where changed-behind is true when a target at or before `p` (already visited in
-;; this sweep) received new information.
-(def xa-dwc-record-edge (pending ev fnlen p out)
+;; this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
+;; (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
+(def xa-dwc-record-edge (pending ev fnlen p out a64)
   (let ((tg (xa-dwc-ev-target ev fnlen)))
     (if (fx< tg 0)
       (cons pending nil)
-      (let* ((st (if (fx= (xa-dwc-pk-kind (cdr ev)) 18) (xa-dwc-st-entry) out))
+      (let* ((st (if (fx= (xa-dwc-pk-kind (cdr ev)) 18) (if a64 (xa-dwc-st-entry-a64) (xa-dwc-st-entry)) out))
              (old (get pending tg))
              (nw (if (null old) st (xa-dwc-merge old st))))
         (if (and (not (null old)) (fx= old nw)) (cons pending nil) (cons (put pending tg nw) (fx<= tg p)))))))
@@ -682,7 +721,7 @@
             (tg (xa-dwc-ev-target (car es) fnlen))
             (f (fx- fuel 1)))
        (cond
-         ((fx= k 1) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d 8)) rest) all fnlen f res))
+         ((or (fx= k 1) (fx= k 21)) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d 8)) rest) all fnlen f res))
          ((fx= k 2) (xa-dwc-sp-walk (cons (cons (cdr es) (fx- d 8)) rest) all fnlen f res))
          ((fx= k 3) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d a)) rest) all fnlen f res))
          ((fx= k 4) (xa-dwc-sp-walk (cons (cons (cdr es) (fx- d a)) rest) all fnlen f res))
@@ -706,12 +745,12 @@
     ((fx>= (car (car all)) t2) all)
     (t (xa-dwc-evs-from (cdr all) t2))))
 
-;; State after event `pk` of kind `kind` from state `in`: `xa-dwc-step`, except that an rsp overwrite whose depth
-;; `xa-dwc-sp-lookahead` recovers from the following events `rest` (of the function's events `all`) keeps a known
-;; stack depth (weakness preserved).
-(def xa-dwc-step-ev (in pk kind rest all fnlen)
-  (let ((out (xa-dwc-step in pk)))
-    (if (not (fx= kind 13))
+;; State after event `pk` of kind `kind` from state `in`: `xa-dwc-step`, except that an x86-64 rsp overwrite whose
+;; depth `xa-dwc-sp-lookahead` recovers from the following events `rest` (of the function's events `all`) keeps a
+;; known stack depth (weakness preserved).
+(def xa-dwc-step-ev (in pk kind rest all fnlen a64)
+  (let ((out (xa-dwc-step in pk a64)))
+    (if (or a64 (not (fx= kind 13)))
       out
       (let ((v (xa-dwc-sp-lookahead rest all fnlen 0 64)))
         (cond
@@ -721,10 +760,13 @@
 
 ;; The fallback state for blocks no edge reaches, updated from the state `in` entering a block: the latest strong
 ;; frame-pointer state, or the first weak one while no frame-pointer state is known (code after a call that runs
-;; before the frame is built, such as `rt_lib_enter` in the `export-c` wrappers, is all weak).
+;; before the frame is built, such as `rt_lib_enter` in the `export-c` wrappers, is all weak). A state whose
+;; callee-saved registers are back in place (an epilogue between `mov %rbp,%rsp` and `pop %rbp`) never replaces one
+;; that has them saved: blocks entered only by an indirect jump (`case` jump-table arms) run inside the frame body.
 (def xa-dwc-body-next (in body)
   (cond
     ((fx< (xa-dwc-st-fp in) 0) body)
+    ((and (xa-dwc-st-cs-p body) (not (xa-dwc-st-cs-p in))) body)
     ((not (xa-dwc-st-weak-p in)) (xa-dwc-st-strip in))
     ((fx< (xa-dwc-st-fp body) 0) (xa-dwc-st-strip in))
     (t body)))
@@ -734,7 +776,7 @@
 ;; indirect jump, such as a catch handler, or dead) gets the fallback frame-pointer state of `xa-dwc-body-next`,
 ;; weakly. Rows for every change of the visible rule are pushed onto `ops`. Returns `#(ops pending changed)`;
 ;; changed means a backward edge brought new information.
-(def xa-dwc-sweep (pts evs all pending fnlen cur prev loc body changed ops)
+(def xa-dwc-sweep (pts evs all pending fnlen cur prev loc body changed ops a64 cs)
   (if (null pts)
     (vec ops pending changed)
     (let* ((p (car pts))
@@ -742,40 +784,99 @@
            (in (if (fx< in0 0) (xa-dwc-st-weak body) in0))
            (rule (xa-dwc-rule in))
            (moved (not (fx= rule prev)))
-           (ops2 (if moved (xa-dwc-emit-rule prev rule (xa-dwc-emit-advance (fx- p loc) ops)) ops))
+           (ops2 (if moved (xa-dwc-emit-rule prev rule (xa-dwc-emit-advance (if a64 (fxshr (fx- p loc) 2) (fx- p loc)) ops) a64 cs) ops))
            (body2 (xa-dwc-body-next in body)))
       (if (not (and (pairp evs) (fx= (car (car evs)) p)))
-        (xa-dwc-sweep (cdr pts) evs all pending fnlen in rule (if moved p loc) body2 changed ops2)
+        (xa-dwc-sweep (cdr pts) evs all pending fnlen in rule (if moved p loc) body2 changed ops2 a64 cs)
         (let* ((pk (cdr (car evs)))
                (kind (xa-dwc-pk-kind pk))
-               (out (xa-dwc-step-ev in pk kind (cdr evs) all fnlen))
-               (rec (xa-dwc-record-edge pending (car evs) fnlen p out))
+               (out (xa-dwc-step-ev in pk kind (cdr evs) all fnlen a64))
+               (rec (xa-dwc-record-edge pending (car evs) fnlen p out a64))
                (cur2 (cond ((xa-dwc-path-end-p kind) -1) ((fx= kind 18) (xa-dwc-st-weak out)) (t out))))
           (xa-dwc-sweep (cdr pts) (cdr evs) all (car rec) fnlen cur2 rule (if moved p loc) body2
-            (or changed (cdr rec)) ops2))))))
+            (or changed (cdr rec)) ops2 a64 cs))))))
 
 ;; Sweep until no backward edge changes a state (at most `left` more times); returns the reversed call-frame
 ;; instructions (a single nop when the rule never changes), or nil when the states do not settle.
-(def xa-dwc-sweep-fix (pts evs pending fnlen seed left)
-  (let ((r (xa-dwc-sweep pts evs evs pending fnlen seed (xa-dwc-rule-entry) 0 (xa-dwc-st-strip seed) nil nil)))
+(def xa-dwc-sweep-fix (pts evs pending fnlen seed left a64 cs)
+  (let ((r (xa-dwc-sweep pts evs evs pending fnlen seed (xa-dwc-rule-entry a64) 0 (xa-dwc-st-strip seed) nil nil a64 cs)))
     (cond
       ((not (at r 2)) (if (null (at r 0)) (list 0) (at r 0)))
       ((fx<= left 0) nil)
-      (t (xa-dwc-sweep-fix pts evs (at r 1) fnlen seed (fx- left 1))))))
+      (t (xa-dwc-sweep-fix pts evs (at r 1) fnlen seed (fx- left 1) a64 cs)))))
 
 ;; Reversed call-frame instructions of the function `[off, off+fnlen)` of `s` from entry state `seed`, or nil when
 ;; its decode is not trustworthy (undecodable bytes, an overrun of its end, or a branch into an instruction).
-(def xa-dwc-fn-rows (s off fnlen seed)
-  (let* ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil))
-         (evs (reverse (cdr dec)))
-         (tgts (if (car dec) (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs fnlen nil)) -1 nil) nil)))
-    (if (or (not (car dec)) (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts)))
+(def xa-dwc-fn-rows (s off fnlen seed a64)
+  (let* ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil a64))
+         (evs0 (reverse (cdr dec)))
+         (tgts (if (car dec) (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs0 fnlen nil)) -1 nil) nil))
+         (csr (if (or a64 (not (car dec))) nil (xa-dwc-cs-scan evs0 0 0 -1 nil tgts)))
+         (evs (if (null csr) evs0 (xa-dwc-cs-mark evs0 (cdr csr) nil))))
+    (if (or (not (car dec)) (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts a64)))
       nil
       (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))
-        (xa-dwc-sweep-fix pts evs (map) fnlen seed 8)))))
+        (xa-dwc-sweep-fix pts evs (map) fnlen seed 8 a64 (if (null csr) nil (car csr)))))))
 
 ;; ---------------------------------------------------------------------------
-;; `.debug_frame` encoding (CIE version 1, x86-64 DWARF registers: rbp 6, rsp 7, return address 16)
+;; Callee-saved registers (x86-64)
+;; ---------------------------------------------------------------------------
+;; A framed function saves the root registers it uses (rbx, r14, r15; r12 and r13 are pinned) as GC-root slots
+;; right after building its frame: `push rbp; mov rbp, rsp; [push imm32 slot count;] push reg...`, contiguous, from
+;; the entry (only conditional branches out of the function, such as the stack check, may come first). The pushed
+;; values are the caller's (the epilogue reloads them before tearing the frame down), so once the last push has run
+;; each register is described as saved at its slot until the frame goes away.
+
+;; True for a register a prologue push may save: rbx (3) or r12-r15.
+(def xa-dwc-cs-reg-p (r) (or (fx= r 3) (and (fx>= r 12) (fx<= r 15))))
+
+;; Scan the leading events of a function for the frame prologue: `phase` 0 before `push rbp`, 1 after it, 2 after
+;; `mov rbp, rsp` (the optional slot-count push allowed), 3 among the register pushes; `sp` = CFA - rsp after the
+;; previous event, `end` = offset just past it (-1 before the prologue), `acc` the reversed `(dwarf-reg . slot)` saves,
+;; `tgts` the internal branch targets (none may land inside the prologue). Returns `(saves . completing-offset)`.
+(def xa-dwc-cs-scan (evs phase sp end acc tgts)
+  (if (null evs)
+    (xa-dwc-cs-result acc)
+    (let* ((ev (car evs))
+           (k (xa-dwc-pk-kind (cdr ev)))
+           (a (xa-dwc-pk-arg (cdr ev)))
+           (adj (fx= (car ev) end))
+           (nend (fx+ (car ev) (xa-dwc-pk-len (cdr ev)))))
+      (cond
+        ((and (fx= phase 0) (fx= k 10)) (xa-dwc-cs-scan (cdr evs) 0 8 -1 nil tgts))
+        ((and (fx= phase 0) (fx= k 1) (fx= a 5)) (xa-dwc-cs-scan (cdr evs) 1 16 nend nil tgts))
+        ((fx= phase 0) nil)
+        ((not adj) (xa-dwc-cs-result acc))
+        ((xa-dwc-cs-target-in-p tgts (car ev)) nil)
+        ((and (fx= phase 1) (fx= k 5)) (xa-dwc-cs-scan (cdr evs) 2 sp nend nil tgts))
+        ((and (fx= phase 2) (fx= k 1) (fx= a 16)) (xa-dwc-cs-scan (cdr evs) 3 (fx+ sp 8) nend nil tgts))
+        ((and (fx>= phase 2) (fx= k 1) (xa-dwc-cs-reg-p a))
+         (xa-dwc-cs-scan (cdr evs) 3 (fx+ sp 8) nend (cons (vec a (fx+ sp 8) (car ev)) acc) tgts))
+        (t (xa-dwc-cs-result acc))))))
+
+;; True when an internal branch target equals offset `p`.
+(def xa-dwc-cs-target-in-p (tgts p)
+  (cond ((null tgts) nil) ((fx= (car tgts) p) t) (t (xa-dwc-cs-target-in-p (cdr tgts) p))))
+
+;; `(saves . completing-offset)` from the reversed `#(reg slot offset)` pushes, or nil when there are none.
+(def xa-dwc-cs-result (acc)
+  (if (null acc) nil (cons (xa-dwc-cs-saves acc nil) (at (car acc) 2))))
+
+;; `(dwarf-reg . slot)` of the pushes (DWARF numbers equal hardware numbers for rbx and r12-r15).
+(def xa-dwc-cs-saves (acc out)
+  (if (null acc) out (xa-dwc-cs-saves (cdr acc) (cons (cons (at (car acc) 0) (at (car acc) 1)) out))))
+
+;; Events with the push at offset `p` re-kinded 21 (completes the callee-saved set).
+(def xa-dwc-cs-mark (evs p acc)
+  (cond
+    ((null evs) (reverse acc))
+    ((fx= (car (car evs)) p)
+     (let ((pk (cdr (car evs))))
+       (xa-dwc-rev-onto (cons (cons p (xa-dwc-pk (xa-dwc-pk-len pk) 21 (xa-dwc-pk-arg pk))) acc) (cdr evs))))
+    (t (xa-dwc-cs-mark (cdr evs) p (cons (car evs) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; `.debug_frame` encoding (CIE version 1; x86-64: rbp 6, rsp 7, return address 16; AArch64: x29, sp 31, x30)
 ;; ---------------------------------------------------------------------------
 
 ;; Push the ULEB128 encoding of a non-negative integer onto a reversed byte list.
@@ -788,21 +889,52 @@
 (def xa-dwc-uint (v n acc)
   (if (fx<= n 0) acc (xa-dwc-uint (fxshr v 8) (fx- n 1) (cons (fxand v 255) acc))))
 
-;; Visible CFA rule of a state: 0 when the CFA is unknown, else `reg | off << 3 | (sv-rule + 1) << 24`, where reg
-;; is 6 (rbp) or 7 (rsp) and the rbp rule is its save slot, 0 (same value) or -1 (undefined).
+;; Visible CFA rule of a state: 0 when the CFA is unknown, else `reg | off << 3 | (sv-rule + 1) << 24 | saved << 44`,
+;; where reg is 6 (rbp) or 7 (rsp), the rbp rule is its save slot, 0 (same value) or -1 (undefined), and saved tells
+;; whether the callee-saved registers are in their slots.
 (def xa-dwc-rule (st0)
   (let* ((st (xa-dwc-st-strip st0))
          (sp (xa-dwc-st-sp st))
          (fp (xa-dwc-st-fp st))
          (sv (xa-dwc-st-sv st))
-         (svr (if (and (fx> sv 0) (not (fx= (fxand sv 7) 0))) -1 sv)))
+         (svr (if (and (fx> sv 0) (not (fx= (fxand sv 7) 0))) -1 sv))
+         (cs (if (xa-dwc-st-cs-p st) 17592186044416 0)))
     (cond
-      ((fx>= fp 0) (fx+ (fx+ 6 (fxshl fp 3)) (fxshl (fx+ svr 1) 24)))
-      ((fx>= sp 0) (fx+ (fx+ 7 (fxshl sp 3)) (fxshl (fx+ svr 1) 24)))
+      ((fx>= fp 0) (fx+ (fx+ (fx+ 6 (fxshl fp 3)) (fxshl (fx+ svr 1) 24)) cs))
+      ((fx>= sp 0) (fx+ (fx+ (fx+ 7 (fxshl sp 3)) (fxshl (fx+ svr 1) 24)) cs))
       (t 0))))
 
-;; Rule of the CIE's initial instructions: CFA = rsp + 8, rbp unchanged.
-(def xa-dwc-rule-entry () (xa-dwc-rule (xa-dwc-st-entry)))
+;; True when rule `r` has the callee-saved registers in their slots.
+(def xa-dwc-rule-cs-p (r) (not (fx= (fxand r 17592186044416) 0)))
+
+;; Frame-pointer rule field of rule `r` (save slot + 1).
+(def xa-dwc-rule-sv (r) (fxand (fxshr r 24) 524287))
+
+;; Push the rules of the callee-saved registers `cs` (`(dwarf-reg . slot)`): in their slots, or restored.
+(def xa-dwc-emit-cs (cs on acc)
+  (if (null cs)
+    acc
+    (xa-dwc-emit-cs (cdr cs) on
+      (if on
+        (xa-dwc-uleb (fx/ (cdr (car cs)) 8) (cons (fxor 128 (car (car cs))) acc))
+        (cons (fxor 192 (car (car cs))) acc)))))
+
+;; Rule of the CIE's initial instructions: CFA = rsp + 8 (x86-64) or sp + 0 (AArch64), frame pointer unchanged.
+(def xa-dwc-rule-entry (a64) (xa-dwc-rule (if a64 (xa-dwc-st-entry-a64) (xa-dwc-st-entry))))
+
+;; AArch64 function-entry state: CFA = sp (the return address is in x30), caller's x29 still in x29.
+(def xa-dwc-st-entry-a64 () (xa-dwc-st 0 -1 0))
+
+;; Push the AArch64 rule of DWARF register `r` for save slot `slot` (0 = same value, -1 = undefined).
+(def xa-dwc-emit-a64-reg (r slot acc)
+  (cond
+    ((fx> slot 0) (xa-dwc-uleb (fx/ slot 8) (cons (fxor 128 r) acc)))
+    ((fx= slot 0) (cons (fxor 192 r) acc))
+    (t (cons r (cons 7 acc)))))
+
+;; Push the AArch64 rules of the frame record for x29 save slot `svr`: x29 there and x30 eight bytes above it.
+(def xa-dwc-emit-a64-pair (svr acc)
+  (xa-dwc-emit-a64-reg 30 (if (fx> svr 0) (fx- svr 8) svr) (xa-dwc-emit-a64-reg 29 svr acc)))
 
 ;; Push the rbp rule `svr` (save slot, 0 = same value, -1 = undefined).
 (def xa-dwc-emit-rbp (svr acc)
@@ -811,18 +943,32 @@
     ((fx= svr 0) (cons 198 acc))
     (t (cons 6 (cons 7 acc)))))
 
-;; Push the call-frame instructions that change rule `prev` into rule `cur`.
-(def xa-dwc-emit-rule (prev cur acc)
+;; Push the call-frame instructions that change rule `prev` into rule `cur` (AArch64 when `a64`: the CFA register is
+;; x29 or sp, and the frame-record rules cover x29 and the return-address register x30), including the rules of the
+;; function's callee-saved registers `cs` when their saved state changes. An unknown CFA also restores them, so a
+;; `prev` of 0 always means that none are described.
+(def xa-dwc-emit-rule (prev cur acc a64 cs)
   (cond
-    ((fx= cur 0) (if (fx= prev 0) acc (cons 16 (cons 7 acc))))
+    ((fx= cur 0)
+     (cond
+       ((fx= prev 0) acc)
+       ((xa-dwc-rule-cs-p prev) (xa-dwc-emit-cs cs nil (cons (if a64 30 16) (cons 7 acc))))
+       (t (cons (if a64 30 16) (cons 7 acc)))))
     (t
-     (let* ((a1 (if (fx= prev 0) (cons 1 (cons 144 acc)) acc))
+     (let* ((a1 (if (and (fx= prev 0) (not a64)) (cons 1 (cons 144 acc)) acc))
             (cfa-same (and (not (fx= prev 0)) (fx= (fxand prev 16777215) (fxand cur 16777215))))
-            (a2 (if cfa-same a1 (xa-dwc-uleb (fxand (fxshr cur 3) 2097151) (xa-dwc-uleb (fxand cur 7) (cons 12 a1)))))
-            (svr (fx- (fxshr cur 24) 1)))
-       (if (and (not (fx= prev 0)) (fx= (fxshr prev 24) (fxshr cur 24))) a2 (xa-dwc-emit-rbp svr a2))))))
+            (reg (if a64 (if (fx= (fxand cur 7) 6) 29 31) (fxand cur 7)))
+            (a2 (if cfa-same a1 (xa-dwc-uleb (fxand (fxshr cur 3) 2097151) (xa-dwc-uleb reg (cons 12 a1)))))
+            (svr (fx- (xa-dwc-rule-sv cur) 1))
+            (a3 (cond
+                  ((and (not (fx= prev 0)) (fx= (xa-dwc-rule-sv prev) (xa-dwc-rule-sv cur))) a2)
+                  (a64 (xa-dwc-emit-a64-pair svr a2))
+                  (t (xa-dwc-emit-rbp svr a2))))
+            (csp (and (not (fx= prev 0)) (xa-dwc-rule-cs-p prev))))
+       (if (eq csp (xa-dwc-rule-cs-p cur)) a3 (xa-dwc-emit-cs cs (xa-dwc-rule-cs-p cur) a3))))))
 
-;; Push a `DW_CFA_advance_loc*` moving the location forward by `d` bytes.
+;; Push a `DW_CFA_advance_loc*` moving the location forward by `d` code-alignment units (bytes on x86-64, 4-byte
+;; instructions on AArch64).
 (def xa-dwc-emit-advance (d acc)
   (cond
     ((fx<= d 0) acc)
@@ -832,12 +978,13 @@
     (t (xa-dwc-uint d 4 (cons 4 acc)))))
 
 ;; Reversed call-frame instructions of one function at offset `off` of `s`, or nil when it cannot be described.
-;; Seed kinds: 0 ordinary entry, 1 continuation label inside an established rbp frame, 2 outermost (the process
-;; entry: there is no return address, so unwinding stops here).
-(def xa-dwc-fn-ops (s off fnlen seed-kind)
-  (if (fx= seed-kind 2)
-    (list 16 7)
-    (xa-dwc-fn-rows s off fnlen (if (fx= seed-kind 1) (xa-dwc-st-frame) (xa-dwc-st-entry)))))
+;; Seed kinds: 0 ordinary entry, 1 continuation label inside an established frame, 2 outermost (the process entry:
+;; there is no return address, so unwinding stops here).
+(def xa-dwc-fn-ops (s off fnlen seed-kind a64)
+  (cond
+    ((fx= seed-kind 2) (list (if a64 30 16) 7))
+    ((fx= seed-kind 1) (xa-dwc-fn-rows s off fnlen (xa-dwc-st-frame) a64))
+    (t (xa-dwc-fn-rows s off fnlen (if a64 (xa-dwc-st-entry-a64) (xa-dwc-st-entry)) a64))))
 
 ;; Byte string of a reversed byte list (head = last byte).
 (def xa-dwc-bytes (rev)
@@ -851,10 +998,13 @@
 (def xa-dwc-pad8 (n acc)
   (if (fx= (fxand n 7) 0) acc (xa-dwc-pad8 (fx+ n 1) (cons 0 acc))))
 
-;; The CIE: version 1, empty augmentation, code alignment 1, data alignment -8, return address column 16, initial
-;; rule CFA = rsp + 8 with the return address at CFA - 8 (24 bytes with its padding).
-(def xa-dwc-cie ()
-  (let* ((body (reverse (list 255 255 255 255 1 0 1 120 16 12 7 8 144 1)))
+;; The CIE: version 1, empty augmentation, data alignment -8; x86-64: code alignment 1, return address column 16,
+;; initial rule CFA = rsp + 8 with the return address at CFA - 8; AArch64: code alignment 4, return address column
+;; 30 (x30), initial rule CFA = sp with x30 unchanged (24 bytes with the padding).
+(def xa-dwc-cie (a64)
+  (let* ((body (reverse (if a64
+                          (list 255 255 255 255 1 0 4 120 30 12 31 0 8 30)
+                          (list 255 255 255 255 1 0 1 120 16 12 7 8 144 1))))
          (n (fx+ 4 (length body)))
          (padded (xa-dwc-pad8 n body))
          (total (fx+ n (fx- (length padded) (length body)))))
@@ -870,23 +1020,23 @@
 ;; Build the FDEs of `funcs` (each `(off len seed-kind)`, `off` into `s`, address `base + off`); returns
 ;; `#(fde-bytes count failed relocs)` where relocs lists `(field-offset . code-offset)` for every initial-location
 ;; field, measured from the start of the FDE list (the CIE precedes it).
-(def xa-dwc-frames-loop (s base funcs pos acc rel nf nbad)
+(def xa-dwc-frames-loop (s base funcs pos acc rel nf nbad a64)
   (if (null funcs)
     (vec (if (null acc) "" (bytes-concat (reverse acc))) nf nbad (reverse rel))
     (let* ((f (car funcs))
            (off (nth 0 f))
            (flen (nth 1 f))
-           (ops (if (fx<= flen 0) nil (xa-dwc-fn-ops s off flen (nth 2 f)))))
+           (ops (if (fx<= flen 0) nil (xa-dwc-fn-ops s off flen (nth 2 f) a64))))
       (if (null ops)
-        (xa-dwc-frames-loop s base (cdr funcs) pos acc rel nf (if (fx<= flen 0) nbad (fx+ nbad 1)))
+        (xa-dwc-frames-loop s base (cdr funcs) pos acc rel nf (if (fx<= flen 0) nbad (fx+ nbad 1)) a64)
         (let ((fde (xa-dwc-fde (fx+ base off) flen ops)))
           (xa-dwc-frames-loop s base (cdr funcs) (fx+ pos (string-length fde)) (cons fde acc)
-            (cons (cons (fx+ pos 8) off) rel) (fx+ nf 1) nbad))))))
+            (cons (cons (fx+ pos 8) off) rel) (fx+ nf 1) nbad a64))))))
 
-;; Assemble `.debug_frame` for `funcs` over the code string `s` mapped at address `base`: the CIE followed by one
-;; FDE per describable function. Returns `#(section fde-count failed-count loc-relocs)` with relocation field
-;; offsets relative to the section start.
-(def xa-dwc-debug-frame (s base funcs)
-  (let* ((cie (xa-dwc-cie))
-         (r (xa-dwc-frames-loop s base funcs (string-length cie) nil nil 0 0)))
+;; Assemble `.debug_frame` for `funcs` over the code string `s` mapped at address `base` (AArch64 code when `a64`):
+;; the CIE followed by one FDE per describable function. Returns `#(section fde-count failed-count loc-relocs)` with
+;; relocation field offsets relative to the section start.
+(def xa-dwc-debug-frame (s base funcs a64)
+  (let* ((cie (xa-dwc-cie a64))
+         (r (xa-dwc-frames-loop s base funcs (string-length cie) nil nil 0 0 a64)))
     (vec (bytes-concat (list cie (at r 0))) (at r 1) (at r 2) (at r 3))))

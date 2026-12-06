@@ -1731,12 +1731,17 @@ xa_peep_loop(Xs, Acc) ->
             end
     end.
 
-%% Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand.
+%% Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand (`-g`
+%% statement labels are kept out of its way by `xa-dws-peep`).
 xa_peephole(Insts) ->
-    Res = xa_peep_loop(Insts, nil),
-    case (Res =:= 'xa-need-norm') of
-        true -> xa_peep_loop(xa_norm_insts_loop(Insts, nil), nil);
-        false -> Res
+    case al_truthy(xa_dws_ir_marked_p(Insts)) of
+        true -> xa_dws_peep(Insts, nil);
+        false ->
+            Res = xa_peep_loop(Insts, nil),
+            case (Res =:= 'xa-need-norm') of
+                true -> xa_peep_loop(xa_norm_insts_loop(Insts, nil), nil);
+                false -> Res
+            end
     end.
 
 %% Test whether an instruction is a direct jmp or jcc targeting a specific label.
@@ -2725,12 +2730,17 @@ xa_peep_o2_pass_chg(Insts) ->
 xa_peep_o2_pass(Insts) ->
     al_car(xa_peep_o2_pass_chg(Insts)).
 
-%% Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge.
+%% Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge (`-g` statement labels
+%% are kept out of their way by `xa-dws-peep`).
 xa_peephole_o2(Insts) ->
-    P1 = xa_peep_o2_pass_chg(Insts),
-    case al_truthy(al_cdr(P1)) of
-        true -> xa_peep_o2_pass(al_car(P1));
-        false -> al_car(P1)
+    case al_truthy(xa_dws_ir_marked_p(Insts)) of
+        true -> xa_dws_peep(Insts, true);
+        false ->
+            P1 = xa_peep_o2_pass_chg(Insts),
+            case al_truthy(al_cdr(P1)) of
+                true -> xa_peep_o2_pass(al_car(P1));
+                false -> al_car(P1)
+            end
     end.
 
 %% Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.

@@ -398,7 +398,7 @@ export function xaAirH2lEmitPackedSet(ek: unknown, args: unknown, knownV: unknow
   const owner = xaAirH2lEmitFresh(
     "i64",
     "call.rt",
-    [[sym("imm-sym"), "rt_w1d_in_nursery"], [sym("var"), head(obj)]],
+    [[sym("imm-sym"), "rt_w1d_vec_writable"], [sym("var"), head(obj)]],
     tail(obj)
   );
   const s3 = xaAirH2lGuard("l.ne", [[sym("var"), head(owner)], [sym("imm-i"), 0n]], fail, src, tail(owner));

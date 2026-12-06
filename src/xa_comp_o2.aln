@@ -1882,7 +1882,7 @@
        "fx<" "fx>" "fx<=" "fx>=" "fx="
        "fxand" "fxor" "fxxor" "fxshl" "fxshr"
        "eq" "equal" "<" ">" "<=" ">=" "="
-       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at")))))
+       "bytes-skip-ws" "bytes-scan-atom" "bytes-u32-at" "bytes-crc32c")))))
 
 ;; Limits `-O2` CSE to scalar, pure non-allocating calls so a temporary cannot drop secondary values.
 (def xa-o2-cse-op-ok-p (opname args argc oshad rtenv mset ctxinfo)
