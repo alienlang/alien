@@ -3,6 +3,9 @@
 
 #include "rt_common.h"
 #include "rt_cuda_streams.h"
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 /* One flattened table with CSR sum/mean bags. The mmap files contain raw native
  * f32/bf16 weights and optional f32 row accumulators, with no header. Exclusive
@@ -759,17 +762,64 @@ static void ht_store_weight(const HtTable *t, uint8_t *row, uint32_t d, float v)
     } else memcpy(row + 4u * d, &v, 4);
 }
 
-static void ht_fwd_cpu(const HtTable *t, const HtBatch *b, int mean, float *out) {
-    for (uint32_t i = 0; i < b->bags; ++i) {
+#if defined(__AVX512F__)
+/* Widen BF16 bit patterns without hardware BF16 arithmetic or re-rounding. */
+static inline __m512 ht_widen_bf16(const uint8_t *src) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const void *)src)), 16));
+}
+#endif
+
+/* Vectorize across features, keeping the order of additions within each lane.
+ * As with scalar builds on different ISAs, NaN payload selection is unspecified. */
+static inline void ht_add_row(float *restrict dst, const uint8_t *row, uint32_t dim, bool bf16) {
+    uint32_t d = 0;
+    if (bf16) {
+#if defined(__AVX512F__)
+        for (; d + 16 <= dim; d += 16)
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), ht_widen_bf16(row + 2u * d)));
+#endif
+        for (; d < dim; ++d) {
+            uint16_t bits;
+            memcpy(&bits, row + 2u * d, 2);
+            dst[d] += rt_bf16_to_f32(bits);
+        }
+    } else {
+#if defined(__AVX512F__)
+        for (; d + 16 <= dim; d += 16)
+            _mm512_storeu_ps(dst + d, _mm512_add_ps(_mm512_loadu_ps(dst + d), _mm512_loadu_ps(row + 4u * d)));
+#endif
+        for (; d < dim; ++d) {
+            float v;
+            memcpy(&v, row + 4u * d, 4);
+            dst[d] += v;
+        }
+    }
+}
+
+typedef struct {
+    const HtTable *table;
+    const HtBatch *batch;
+    float *out;
+    int mean;
+} HtFwdCpu;
+
+/* Each worker writes whole bags and reads only already-resident cache rows. */
+static void ht_fwd_cpu(void *ctx, int tid, int nt) {
+    const HtFwdCpu *c = ctx;
+    const HtTable *t = c->table;
+    const HtBatch *b = c->batch;
+    uint32_t first = b->bags * (unsigned)tid / (unsigned)nt;
+    uint32_t last = b->bags * (unsigned)(tid + 1) / (unsigned)nt;
+    for (uint32_t i = first; i < last; ++i) {
         uint32_t beg = b->offsets[i], end = b->offsets[i + 1];
-        float *dst = out + (size_t)i * t->dim;
+        float *dst = c->out + (size_t)i * t->dim;
         memset(dst, 0, 4u * t->dim);
         for (uint32_t j = beg; j < end; ++j) {
             size_t slot = (size_t)(b->unique[b->refs[j]].slot - t->slots);
-            const uint8_t *row = (uint8_t *)t->cpu_cache + slot * t->stride;
-            for (uint32_t d = 0; d < t->dim; ++d) dst[d] += ht_load_weight(t, row, d);
+            const uint8_t *row = (const uint8_t *)t->cpu_cache + slot * t->stride;
+            ht_add_row(dst, row, t->dim, t->bf16);
         }
-        if (mean && end > beg) {
+        if (c->mean && end > beg) {
             float inv = 1.0f / (float)(end - beg);
             for (uint32_t d = 0; d < t->dim; ++d) dst[d] *= inv;
         }
@@ -793,6 +843,42 @@ static void ht_link(HtBatch *b, uint32_t *unique, uint32_t *links, const HtTable
     }
 }
 
+#if defined(__AVX512F__)
+/* Integer RNE matches rt_f32_to_bf16, including quieting NaNs and retaining
+ * sign/payload. Masked stores leave zero-gradient weights bit-identical. */
+static inline void ht_store_bf16(uint8_t *dst, __mmask16 active, __m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    __m512i hi = _mm512_srli_epi32(u, 16);
+    __m512i abs = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
+    __mmask16 nan = _mm512_cmpgt_epi32_mask(abs, _mm512_set1_epi32(0x7f800000));
+    __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x7fff), _mm512_and_si512(hi, _mm512_set1_epi32(1)));
+    __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);
+    __m512i bits = _mm512_mask_or_epi32(rounded, nan, hi, _mm512_set1_epi32(0x40));
+    _mm512_mask_cvtepi32_storeu_epi16(dst, active, bits);
+}
+
+/* Only the ordinary finite, nonzero step can use multiplication in place
+ * of the scalar fallback. Mask arithmetic on inactive (including -0) lanes. */
+static uint32_t ht_update_simd(uint8_t *row, const float *g, uint32_t dim, bool bf16, float step) {
+    __m512 rate = _mm512_set1_ps(step), zero = _mm512_setzero_ps();
+    uint32_t d = 0;
+    for (; d + 16 <= dim; d += 16) {
+        __m512 grad = _mm512_loadu_ps(g + d);
+        __mmask16 active = _mm512_cmp_ps_mask(grad, zero, _CMP_NEQ_UQ);
+        if (!active) continue;
+        __m512 delta = _mm512_maskz_mul_ps(active, grad, rate);
+        if (bf16) {
+            uint8_t *p = row + 2u * d;
+            ht_store_bf16(p, active, _mm512_maskz_sub_ps(active, ht_widen_bf16(p), delta));
+        } else {
+            uint8_t *p = row + 4u * d;
+            _mm512_mask_storeu_ps(p, active, _mm512_maskz_sub_ps(active, _mm512_loadu_ps(p), delta));
+        }
+    }
+    return d;
+}
+#endif
+
 static void ht_bwd_row(const HtTable *t, uint8_t *row, const float *g, float lr, float eps) {
     float ss = 0.0f, acc;
     for (uint32_t d = 0; d < t->dim; ++d) ss += g[d] * g[d];
@@ -801,26 +887,107 @@ static void ht_bwd_row(const HtTable *t, uint8_t *row, const float *g, float lr,
     memcpy(row + t->stride - 4, &acc, 4);
     float denom = sqrtf(acc) + eps;
     float step = lr / denom;
-    for (uint32_t d = 0; d < t->dim; ++d) {
+    bool fast = isfinite(step) && step != 0.0f;
+    uint32_t d = 0;
+#if defined(__AVX512F__)
+    if (fast) d = ht_update_simd(row, g, t->dim, t->bf16, step);
+#endif
+    for (; d < t->dim; ++d) {
         if (g[d] == 0.0f) continue;
-        float change = isfinite(step) && step != 0.0f ? g[d] * step : lr * (g[d] / denom);
+        float change = fast ? g[d] * step : lr * (g[d] / denom);
         ht_store_weight(t, row, d, ht_load_weight(t, row, d) - change);
     }
 }
 
-static void ht_bwd_cpu(const HtTable *t, const HtBatch *b, const uint32_t *unique, const uint32_t *links,
-                       int mean, const float *grad, float lr, float eps) {
-    float sum[HT_MAX_DIM];
-    for (uint32_t i = 0; i < b->used; ++i) {
-        memset(sum, 0, 4u * t->dim);
-        for (uint32_t j = unique[2u * i + 1]; j != HT_NIL; j = links[2u * j + 1]) {
-            uint32_t bag = links[2u * j];
-            float scale = mean ? 1.0f / (float)(b->offsets[bag + 1] - b->offsets[bag]) : 1.0f;
-            const float *src = grad + (size_t)bag * t->dim;
-            for (uint32_t d = 0; d < t->dim; ++d) sum[d] += src[d] * scale;
-        }
-        ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)unique[2u * i] * t->stride, sum, lr, eps);
+/* Widen the feature loop without changing either multiply/add order or
+ * the number of FP32 roundings. The caller preserves occurrence order. */
+static inline void ht_add_grad(float *restrict sum, const float *src, uint32_t dim, float scale) {
+    uint32_t d = 0;
+#if defined(__AVX512F__)
+    __m512 factor = _mm512_set1_ps(scale);
+    for (; d + 16 <= dim; d += 16) {
+        __m512 product = _mm512_mul_ps(_mm512_loadu_ps(src + d), factor);
+        _mm512_storeu_ps(sum + d, _mm512_add_ps(_mm512_loadu_ps(sum + d), product));
     }
+#endif
+    for (; d < dim; ++d) sum[d] += src[d] * scale;
+}
+
+/* Reuse the scaled gradient when every occurrence in a bag updates the
+ * same row. Accumulate each occurrence separately, never multiply by count. */
+static void ht_add_repeated_grad(float *restrict sum, const float *src, uint32_t dim, float scale, uint32_t count) {
+    uint32_t d = 0;
+#if defined(__AVX512F__)
+    __m512 factor = _mm512_set1_ps(scale);
+    for (; d + 16 <= dim; d += 16) {
+        __m512 val = _mm512_mul_ps(_mm512_loadu_ps(src + d), factor);
+        __m512 acc = _mm512_loadu_ps(sum + d);
+        for (uint32_t j = 0; j < count; ++j) acc = _mm512_add_ps(acc, val);
+        _mm512_storeu_ps(sum + d, acc);
+    }
+#endif
+    for (; d < dim; ++d) {
+        float val = src[d] * scale, acc = sum[d];
+        for (uint32_t j = 0; j < count; ++j) acc += val;
+        sum[d] = acc;
+    }
+}
+
+/* A batch with one distinct row needs neither occurrence chains nor a pool
+ * dispatch. Its offsets already encode the complete ordered traversal. */
+static void ht_bwd_single_cpu(const HtTable *t, const HtBatch *b, const float *grad, int mean, float lr, float eps) {
+    float sum[HT_MAX_DIM];
+    memset(sum, 0, 4u * t->dim);
+    for (uint32_t bag = 0; bag < b->bags; ++bag) {
+        uint32_t count = b->offsets[bag + 1] - b->offsets[bag];
+        if (!count) continue;
+        const float *src = grad + (size_t)bag * t->dim;
+        if (count == 1) ht_add_grad(sum, src, t->dim, 1.0f);
+        else ht_add_repeated_grad(sum, src, t->dim, mean ? 1.0f / (float)count : 1.0f, count);
+    }
+    HtRow *slot = b->unique[0].slot;
+    ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)(slot - t->slots) * t->stride, sum, lr, eps);
+    slot->dirty = true;
+}
+
+typedef struct {
+    const HtTable *table;
+    const HtBatch *batch;
+    const uint32_t *unique, *links;
+    const float *grad;
+    float lr, eps;
+    int mean;
+} HtBwdCpu;
+
+/* Each worker owns disjoint cache slots. Keep the linked CSR order for every
+ * feature and keep the accumulator's sum of squares in scalar order. */
+static void ht_bwd_cpu(void *ctx, int tid, int nt) {
+    const HtBwdCpu *c = ctx;
+    const HtTable *t = c->table;
+    const HtBatch *b = c->batch;
+    const uint32_t *links = c->links;
+    float sum[HT_MAX_DIM];
+    uint32_t first = b->used * (unsigned)tid / (unsigned)nt;
+    uint32_t last = b->used * (unsigned)(tid + 1) / (unsigned)nt;
+    for (uint32_t i = first; i < last; ++i) {
+        memset(sum, 0, 4u * t->dim);
+        for (uint32_t j = c->unique[2u * i + 1]; j != HT_NIL; j = links[2u * j + 1]) {
+            uint32_t bag = links[2u * j];
+            float scale = c->mean ? 1.0f / (float)(b->offsets[bag + 1] - b->offsets[bag]) : 1.0f;
+            const float *src = c->grad + (size_t)bag * t->dim;
+            ht_add_grad(sum, src, t->dim, scale);
+        }
+        ht_bwd_row(t, (uint8_t *)t->cpu_cache + (size_t)c->unique[2u * i] * t->stride, sum, c->lr, c->eps);
+    }
+}
+
+/* Amortize a pool dispatch over enough feature work, and don't start more
+ * workers than there are independent units. The pool also caps the fanout. */
+static int ht_cpu_workers(uint64_t features, uint32_t units) {
+    uint32_t nt = (uint32_t)(features / 262144u);
+    if (nt > units) nt = units;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+    return nt > 1 ? (int)nt : 1;
 }
 
 /* Launch over remapped slot indices only. Readiness is a device-side wait;
@@ -873,18 +1040,31 @@ static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtS
 static bool ht_compute(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtSlot *io,
                        int mean, bool backward, float lr, float eps, HtError e) {
     if (backward && b->used == 0) return true;
-    if (!st->is_cuda && !backward) { ht_fwd_cpu(t, b, mean, io->host_ptr); return true; }
+    if (!st->is_cuda && !backward) {
+        HtFwdCpu ctx = {t, b, io->host_ptr, mean};
+        int nt = ht_cpu_workers((uint64_t)(b->n + b->bags) * t->dim, b->bags);
+        rt_pool_run(&st->pool, nt, ht_fwd_cpu, &ctx);
+        return true;
+    }
+    if (!st->is_cuda && b->used == 1) {
+        ht_bwd_single_cpu(t, b, io->host_ptr, mean, lr, eps);
+        return true;
+    }
     size_t off = (size_t)b->bags + 1;
     size_t rest = backward ? (size_t)(b->used + b->n) * 2 : b->n;
     uint32_t *work = malloc((off + rest) * sizeof(uint32_t));
     if (!work) return ht_fail(e, "ERR_OOM", "cannot allocate hybrid compute scratch");
-    memcpy(work, b->offsets, off * sizeof(uint32_t));
+    if (st->is_cuda) memcpy(work, b->offsets, off * sizeof(uint32_t));
     if (backward) ht_link(b, work + off, work + off + 2u * b->used, t);
     else for (uint32_t j = 0; j < b->n; ++j)
         work[off + j] = (uint32_t)(b->unique[b->refs[j]].slot - t->slots);
     bool ok = true;
     if (st->is_cuda) ok = ht_compute_gpu(st, hs, t, b, io, (uint32_t)mean, work, backward, lr, eps, e);
-    else ht_bwd_cpu(t, b, work + off, work + off + 2u * b->used, mean, io->host_ptr, lr, eps);
+    else {
+        HtBwdCpu ctx = {t, b, work + off, work + off + 2u * b->used, io->host_ptr, lr, eps, mean};
+        int nt = ht_cpu_workers((uint64_t)(b->n + b->used) * t->dim, b->used);
+        rt_pool_run(&st->pool, nt, ht_bwd_cpu, &ctx);
+    }
     free(work);
     if (ok && backward) for (uint32_t i = 0; i < b->used; ++i) b->unique[i].slot->dirty = true;
     return ok;
