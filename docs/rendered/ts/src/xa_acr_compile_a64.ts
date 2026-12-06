@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 62 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 63 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -984,14 +984,18 @@ function xaAcrA64CompileUserChunks(funcs: unknown, fnLblMap: unknown, dataMap: u
  * static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
  * the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
  * verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+ * caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-a64-link` capture.
  */
 /** @caps (!jit !io !try) */
-export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP: unknown): unknown {
-  const fr = xaAcrFront(
+export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP: unknown, capsStr: unknown, contracts: unknown, dbg: unknown): unknown {
+  const fr = xaAcrFrontOpts(
     forms,
     o2P,
     preemptP,
-    "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime"
+    "acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+    capsStr,
+    contracts,
+    dbg
   );
   const topFn = nth(0n, fr);
   const fnLblMap0 = nth(1n, fr);
@@ -1091,7 +1095,7 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
         xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(head(dataSplit), mf, null), null)
       );
       const udata = xaBeA64X86dataToA64Loop(xaAppendFast(xaBuildUserData(modf), tail(dataSplit)), null);
-      return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata));
+      return xaDwarfA64Link(modf, codeChunks, rtData, xaAppendFast(acrData, udata), null);
     }
   }
 }
@@ -1099,19 +1103,35 @@ export function xaAcrCompileUserFormsA64(forms: unknown, o2P: unknown, preemptP:
 /** Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ElfPacked(forms: unknown): unknown {
-  return xaAcrCompileUserFormsA64(forms, null, true);
+  return xaAcrCompileUserFormsA64(forms, null, true, "all", null, null);
 }
 
 /** Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ElfO2Packed(forms: unknown): unknown {
-  return xaAcrCompileUserFormsA64(forms, true, true);
+  return xaAcrCompileUserFormsA64(forms, true, true, "all", null, null);
 }
 
 /** Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1. */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ElfCoopPacked(forms: unknown): unknown {
-  return xaAcrCompileUserFormsA64(forms, null, null);
+  return xaAcrCompileUserFormsA64(forms, null, null, "all", null, null);
+}
+
+/**
+ * Options entry of the AArch64 ACR ELF build, with the arguments of `xa-acr-compile-elf-opts`; `-g` flags the module
+ * `:dbg` as the stock AArch64 `-g` build does and returns the ELF bytes with DWARF 4, AArch64 CFI and `.symtab`.
+ */
+/** @caps (!jit !io !fs-ro !try) */
+export function xaAcrCompileA64ElfOpts(forms: unknown, o2P: unknown, preemptP: unknown, rtQosP: unknown, capsStr: unknown, contracts: unknown, dbg: unknown): unknown {
+  const r = xaAcrCompileUserFormsA64((al_truthy(rtQosP) ? xaAcrRtQosStampForms(forms) : forms), o2P, preemptP, (stringp(capsStr) ? capsStr : "all"), contracts, al_bool((!(dbg === null))));
+  if ((dbg === null)) {
+    return r;
+  } else if ((vecp(r) && al_eq(al_at(r, 0n), sym("xa-dwarf-capture")))) {
+    return xaDwarfElfFromCapture(r, dbg, true);
+  } else {
+    throw new Error("-g: internal error: the ACR AArch64 pipeline dropped the debug-info request");
+  }
 }
 
 /** Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed. */
@@ -1362,7 +1382,7 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
         null
       );
       const rtSplit = xaRtBssSplit(
-        xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefsF, null, td1, null), xaBeA64RtDataPal(appleP)),
+        xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, null), xaBeA64RtDataPal(appleP)),
         sym("lbl"),
         sym("zeros")
       );

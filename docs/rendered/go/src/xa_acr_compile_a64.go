@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 63 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1144,13 +1144,17 @@ func xaAcrA64CompileUserChunks(funcs any, fnLblMap any, dataMap any, cmod any, p
 // static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
 // the AArch64 ACR manifest + ASM IR, live-lowers only reachable optional Alien-S v2 routines for "aarch64",
 // verifies AIR + ASM call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+// caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-a64-link` capture.
 // !caps: (!jit !io !try)
-func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
-	fr := xaAcrFront(
+func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any, capsStr any, contracts any, dbg any) any {
+	fr := xaAcrFrontOpts(
 		forms,
 		o2P,
 		preemptP,
 		"acr-compile-a64: JIT-host compilation is not supported by the ACR runtime",
+		capsStr,
+		contracts,
+		dbg,
 	)
 	topFn := nth(0, fr)
 	fnLblMap0 := nth(1, fr)
@@ -1253,7 +1257,7 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 			dataSplit := xaAcrUringSplitData(dataNorm)
 			acrData := alCons([]any{alSym("align8")}, xaBeA64X86dataToA64Loop(xaAcrA64PatchMaxFrame(alHead(dataSplit), mf, nil), nil))
 			udata := xaBeA64X86dataToA64Loop(xaAppendFast(xaBuildUserData(modf), alTail(dataSplit)), nil)
-			return xaBeA64LinkAcrPacked(codeChunks, rtData, xaAppendFast(acrData, udata))
+			return xaDwarfA64Link(modf, codeChunks, rtData, xaAppendFast(acrData, udata), nil)
 		}
 	}
 }
@@ -1261,19 +1265,40 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any) any {
 // Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ElfPacked(forms any) any {
-	return xaAcrCompileUserFormsA64(forms, nil, true)
+	return xaAcrCompileUserFormsA64(forms, nil, true, "all", nil, nil)
 }
 
 // Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ElfO2Packed(forms any) any {
-	return xaAcrCompileUserFormsA64(forms, true, true)
+	return xaAcrCompileUserFormsA64(forms, true, true, "all", nil, nil)
 }
 
 // Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1.
 // !caps: (!jit !io !try)
 func xaAcrCompileA64ElfCoopPacked(forms any) any {
-	return xaAcrCompileUserFormsA64(forms, nil, nil)
+	return xaAcrCompileUserFormsA64(forms, nil, nil, "all", nil, nil)
+}
+
+// Options entry of the AArch64 ACR ELF build, with the arguments of `xa-acr-compile-elf-opts`; `-g` flags the module
+// `:dbg` as the stock AArch64 `-g` build does and returns the ELF bytes with DWARF 4, AArch64 CFI and `.symtab`.
+// !caps: (!jit !io !fs-ro !try)
+func xaAcrCompileA64ElfOpts(forms any, o2P any, preemptP any, rtQosP any, capsStr any, contracts any, dbg any) any {
+	r := xaAcrCompileUserFormsA64(
+		func() any { if alTruthy(rtQosP) { return xaAcrRtQosStampForms(forms) }; return forms }(),
+		o2P,
+		preemptP,
+		func() any { if stringp(capsStr) { return capsStr }; return "all" }(),
+		contracts,
+		(!(dbg == nil)),
+	)
+	if (dbg == nil) {
+		return r
+	} else if (vecp(r) && alEq(alAt(r, 0), alSym("xa-dwarf-capture"))) {
+		return xaDwarfElfFromCapture(r, dbg, true)
+	} else {
+		panic("-g: internal error: the ACR AArch64 pipeline dropped the debug-info request")
+	}
 }
 
 // Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed.
@@ -1545,7 +1570,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				nil,
 			)
 			rtSplit := xaRtBssSplit(
-				xaAppendFast(xaBeA64RtDataForOptsTgt(bcloRefsF, nil, td1, nil), xaBeA64RtDataPal(appleP)),
+				xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, nil), xaBeA64RtDataPal(appleP)),
 				alSym("lbl"),
 				alSym("zeros"),
 			)
