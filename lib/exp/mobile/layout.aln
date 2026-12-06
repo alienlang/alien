@@ -443,12 +443,13 @@
   (def- tree-admit-err ((profile i64) (root ui/VNode)) -> i64
     (if (null (ui/vnode-children root)) (node-admit-err profile root) (admit-subtree profile root 0)))
 
-  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A LAZY_LIST at or
-  ;; below a materialized lazy row (in-row) is INVALID, as in am_layout.c lay_fill, so rows never nest lists.
-  ;; Every node was already admitted (tree-admit-err) before its tree reached layout.
+  ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A node below
+  ;; depth AM_MAX_TREE_DEPTH (roots are depth 1) and a LAZY_LIST at or below a materialized lazy row (in-row)
+  ;; are INVALID, as in am_layout.c lay_fill, so rows never nest lists. Every node was already admitted
+  ;; (tree-admit-err) before its tree reached layout.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
     (cond
-      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-INVALID)))
       ((and in-row (or (= (ui/vnode-kind n) (p/AM-VIEW-LAZY-LIST))
                        (= (ui/vnode-kind n) (p/AM-VIEW-NATIVE))))
        (res/Err (p/AM-ERR-INVALID)))
@@ -1163,7 +1164,7 @@
     (let ((w (nodeplan-width plan))
           (node (widthplan-node (nodeplan-width-plan plan))))
     (cond
-      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-STACK)))
+      ((> depth (p/AM-MAX-TREE-DEPTH)) (res/Err (p/AM-ERR-INVALID)))
       ((or (< w 0) (< h 0)
            (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
            (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
@@ -1202,9 +1203,11 @@
       (p/am-clamp-i64 (- vp-h-q4 (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       vp-h-q4))
 
-  ;; Roots fill the host viewport; explicit dimensions and constraints apply to children. The view builds the
-  ;; whole tree before am_layout_run sees it, so root's tree is first admitted under the ctx profile in that order
-  ;; (tree-admit-err), as is each lazy row when it is rendered: no layout error can mask a construction error.
+  ;; Roots fill the host viewport at depth 1, as lay_build_roots passes them to lay_fill, so a tree deeper than
+  ;; AM_MAX_TREE_DEPTH levels is INVALID like on every host; explicit dimensions and constraints apply to children.
+  ;; The view builds the whole tree before am_layout_run sees it, so root's tree is first admitted under the ctx
+  ;; profile in that order (tree-admit-err), as is each lazy row when it is rendered: no layout error can mask a
+  ;; construction error.
   (def layout-tree ((root ui/VNode) (vp-w-q4 i64) (vp-h-q4 i64) (ctx LayoutCtx)) -> (res/Result LayoutNode i64)
     (let ((scale (layoutctx-display-scale-q4 ctx))
           (profile (layoutctx-profile ctx)))
@@ -1212,4 +1215,4 @@
               (< vp-w-q4 0) (< vp-h-q4 0))
         (res/Err (p/AM-ERR-INVALID))
         (let ((e (tree-admit-err profile root)))
-          (if (= e 0) (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 0 nil) (res/Err e)))))))
+          (if (= e 0) (layout-node root 0 0 vp-w-q4 vp-h-q4 ctx 1 nil) (res/Err e)))))))
