@@ -1772,6 +1772,7 @@
                          "bench/jsonschema/run.aln" "bench/jsonschema/alien_arm.aln" "bench/jsonschema/fixtures.aln"
                          "bench/datalog/fixtures.aln" "bench/datalog/datalog_alien.aln" "bench/datalog/run.aln"
                          "bench/geom3d/alien_arm.aln" "bench/geom3d/run.aln"
+                         "bench/nbody/alien_arm.aln" "bench/nbody/run.aln"
                          "bench/cheb/alien_arm.aln" "bench/cheb/run.aln"
                          "bench/ann/alien_arm.aln" "bench/ann/run.aln"
                          "bench/ddg/alien_arm.aln" "bench/ddg/run.aln"
@@ -1840,6 +1841,7 @@
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln" "tests/exp_ddg_test.aln" "tests/exp_ddg_edge_test.aln" "tests/exp_ddg_review_test.aln"
         "tests/exp_slam_test.aln" "tests/exp_slam_edge_test.aln" "tests/exp_slam_review_test.aln"
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
+                         "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln"
                         "tests/exp_ann_test.aln" "tests/exp_ann_edge_test.aln"
                         "tests/exp_binfmt_test.aln" "tests/exp_binfmt_hostile_test.aln" "tests/exp_binfmt_oracle_test.aln"
                         "tests/exp_audio_test.aln" "tests/exp_audio_hostile_test.aln" "tests/exp_audio_oracle_test.aln"
@@ -2090,6 +2092,7 @@
     (xrt-cmd-job "exp-linalg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "linalg")) env-s wd nil)
     (xrt-cmd-job "exp-autodiff-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "autodiff")) env-s wd nil)
     (xrt-cmd-job "exp-geom3d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geom3d")) env-s wd nil)
+    (xrt-cmd-job "exp-nbody-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "nbody")) env-s wd nil)
     (xrt-cmd-job "exp-ann-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ann")) env-s wd nil)
     (xrt-cmd-job "exp-ddg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ddg")) env-s wd nil)
     (xrt-cmd-job "exp-binfmt-test" ""
