@@ -664,6 +664,38 @@
                   (res/Err (s/DwErrCorrupt "short io_uring pread on ALNDW1 footer"))
                   (f/dw-stripe-open-parts sc hdr trl (u8-vec-to-str fu8) sz (f/TrustWarehouse))))))))))
 
+  ;; Evaluate Q1 over one open stripe fd through ring rh: (cnt sum-amt sum-qty scanned pruned) for the stripe. A failed
+  ;; ring batch raises out of uring-ring-pread-u8; q1-stripes-range-uring traps it.
+  (def- q1-stripe-uring ((rh i64) (fd i64) (sc s/DwSchema) (sz i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
+                         (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64))
+                         -> (res/Result (tuple i64 f64 i64 i64 i64) s/DwErr) (!fs-ro)
+    (match (open-stripe-parts-uring rh fd sc sz)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((zs (f/dwstripehandle-zones h)))
+         (cond
+           ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
+            (res/Ok (vec 0 0.0 0 0 1)))
+           ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
+                (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
+            (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns")))
+           (t
+            (let* ((cms (f/dwstripehandle-col-metas h))
+                   (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
+                   (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
+                   (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
+                   (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
+                   (nc (pvec-len pts))
+                   (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi)))
+              (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
+                      (not (fx= (pvec-len pqty) nc)))
+                (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))
+                (match (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
+                                               ts-lo ts-hi reg-eq min-amt 0 0.0 0)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok t3)
+                   (res/Ok (vec (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) 1 0))))))))))))
+
   ;; Stream stripes [si..se) using ONE persistent io_uring ring handle rh across all stripes!
   (def- q1-stripes-range-uring ((rh i64) (sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (se i64)
                                 (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
@@ -677,33 +709,14 @@
         (if (fx< fd 0)
           (res/Err (s/DwErrIo (cat "uring stream open stripe failed: " spath)))
           (let* ((sz (fd-size fd))
+                 ;; A failed ring batch raises: fold it into DwErrIo so the stripe fd is closed below and the
+                 ;; ring and reader lease are released by dw-stream-q1-uring.
                  (res-one
-                   (match (open-stripe-parts-uring rh fd sc sz)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok h)
-                      (let ((zs (f/dwstripehandle-zones h)))
-                        (cond
-                          ((q1-zone-prune-p zs c-ts c-reg c-amt ts-lo ts-hi reg-eq min-amt)
-                           (res/Ok (vec 0 0.0 0 0 1)))
-                          ((or (zm-has-nulls-p (pvec-ref zs c-ts)) (zm-has-nulls-p (pvec-ref zs c-reg))
-                               (zm-has-nulls-p (pvec-ref zs c-amt)) (zm-has-nulls-p (pvec-ref zs c-qty)))
-                           (res/Err (s/DwErrUnsupported "streaming Q1 requires non-null columns")))
-                          (t
-                           (let* ((cms (f/dwstripehandle-col-metas h))
-                                  (pts (f/dwcolmeta-pages (pvec-ref cms c-ts)))
-                                  (preg (f/dwcolmeta-pages (pvec-ref cms c-reg)))
-                                  (pamt (f/dwcolmeta-pages (pvec-ref cms c-amt)))
-                                  (pqty (f/dwcolmeta-pages (pvec-ref cms c-qty)))
-                                  (nc (pvec-len pts))
-                                  (ts-full (ts-full-included-p (pvec-ref zs c-ts) ts-lo ts-hi)))
-                             (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
-                                     (not (fx= (pvec-len pqty) nc)))
-                               (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))
-                               (match (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
-                                                              ts-lo ts-hi reg-eq min-amt 0 0.0 0)
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok t3)
-                                  (res/Ok (vec (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) 1 0))))))))))))
+                   (match (res/from-try
+                            (xa-try (lambda () -> (res/Result (tuple i64 f64 i64 i64 i64) s/DwErr)
+                                      (q1-stripe-uring rh fd sc sz c-ts c-reg c-amt c-qty ts-lo ts-hi reg-eq min-amt))))
+                     ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring stripe read failed: " spath ": " msg))))
+                     ((res/Ok r) r)))
                  (_c (fd-close fd)))
             (match res-one
               ((res/Err e) (res/Err e))
@@ -733,9 +746,14 @@
                      (sc (f/dwmanifest-schema m))
                      (snames (f/dwmanifest-stripes m))
                      (sdir (pjoin tdir "stripes"))
-                     (qres (q1-stripes-range-uring rh sdir sc snames 0 (pvec-len snames)
-                                                   c-ts c-reg c-amt c-qty ts-lo ts-hi reg-eq min-amt
-                                                   0 0.0 0 0 0))
+                     ;; Any raise still lands here as DwErrIo, so the ring and the lease below are always released.
+                     (qres (match (res/from-try
+                                    (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+                                              (q1-stripes-range-uring rh sdir sc snames 0 (pvec-len snames)
+                                                                      c-ts c-reg c-amt c-qty ts-lo ts-hi reg-eq min-amt
+                                                                      0 0.0 0 0 0))))
+                             ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring streaming Q1 failed: " msg))))
+                             ((res/Ok r) r)))
                      (_uc (if (fx> rh 0) (uring-close rh) 0))
                      (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
                 qres))))))))
