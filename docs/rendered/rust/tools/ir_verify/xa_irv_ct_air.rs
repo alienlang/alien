@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1889,13 +1889,33 @@ pub fn xct_eval_inst(c: XaiCfgMap, ins: Val) -> XaiCfgMap {
     }
 }
 
-/// Multi-destination arithmetic (overflow/carry pairs): every result carries the joined operand taint.
+/// True when multiplying signed 61-bit fixnum a by small non-negative constant b (0..8) cannot overflow signed i64.
+pub fn xct_fix_mul_no_ovf_p(a: Val, b: Val) -> bool {
+    if al_truthy(&(xct_fx(a))) {
+        (if al_truthy(&(xct_known_p(b))) { ((xct_ko(b) >= 0) && (xct_ko(b) <= 8)) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Multi-destination arithmetic (overflow/carry pairs): l.mul.ovf of a proven fixnum by 0..8 cannot overflow signed i64
+/// (the RT-4 i64-vec lane tag check `l.mul.ovf lane 8`), so its overflow flag is public 0; other pairs join taint.
 pub fn xct_eval_multi(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -> Val {
     let avs = xct_opnds(c, args);
-    if al_truthy(&(xct_all_p(avs))) {
-        xct_def_dsts(c, dsts, xct_data(avs))
-    } else {
+    if (!al_truthy(&(xct_all_p(avs)))) {
         c
+    } else if ((op == "l.mul.ovf") &&
+        (xav_list_len(dsts) == 2) &&
+        (xav_list_len(avs) == 2) &&
+        (al_truthy(&(xct_fix_mul_no_ovf_p(nth(0, avs), nth(1, avs)))) ||
+            al_truthy(&(xct_fix_mul_no_ovf_p(nth(1, avs), nth(0, avs)))))) {
+        let a = nth(0, avs);
+        let b = nth(1, avs);
+        let prod = (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) });
+        let c1 = xct_def(c, head(nth(0, dsts)), prod);
+        xct_def(c1, head(nth(1, dsts)), xct_const(0))
+    } else {
+        xct_def_dsts(c, dsts, xct_data(avs))
     }
 }
 

@@ -215,9 +215,18 @@ xcb_decide(Cc0, Src) ->
                         false -> -1
                     end
                 end;
-                false -> case (K =:= "vals") of
-                    true -> xcb_decide_vals(Cc, al_nth(1, Src), al_nth(2, Src));
-                    false -> -1
+                false -> case (K =:= "no-ovf") of
+                    true -> case (Cc =:= "o") of
+                        true -> 0;
+                        false -> case (Cc =:= "no") of
+                            true -> 1;
+                            false -> -1
+                        end
+                    end;
+                    false -> case (K =:= "vals") of
+                        true -> xcb_decide_vals(Cc, al_nth(1, Src), al_nth(2, Src));
+                        false -> -1
+                    end
                 end
             end
         end
@@ -896,28 +905,38 @@ xcb_step_unary(C, St, Ins, Idx) ->
                     false -> case (Op =:= 52) of
                         true -> {values, C, xcb_set(St, 2, xct_mk(xct_s(xcb_reg(St, 0)), 0, 0, nil, true, nil, nil)), 0, nil};
                         false -> case (Op =:= 77) of
-                            true -> {values, C, xcb_set_flags(
-    xcb_set(St, al_nth(1, Ins), xct_mul(xcb_reg(St, al_nth(2, Ins)), xct_const(al_nth(3, Ins)))),
+                            true -> A_2 = xcb_reg(St, al_nth(2, Ins)),
+                            Imm = al_nth(3, Ins),
+                            NoOvf = case al_truthy(xct_fx(A_2)) of true -> ((Imm >= 0) andalso (Imm =< 8)); false -> nil end,
+                            Res = case (Imm =:= 8) of
+                                true -> xct_shl_k(A_2, 3);
+                                false -> xct_mul(A_2, xct_const(Imm))
+                            end,
+                            {values, C, xcb_set_flags(
+    xcb_set(St, al_nth(1, Ins), Res),
     case al_at(xcb_flags(St), 0) of
         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
         _ ->
-            xct_s(xcb_reg(St, al_nth(2, Ins)))
+            xct_s(A_2)
     end,
-    nil
+    case al_truthy(NoOvf) of
+        true -> ["no-ovf"];
+        false -> nil
+    end
 ), 0, nil};
                             false -> case (Op =:= 69) of
-                                true -> A_2 = xcb_reg(St, al_nth(2, Ins)),
+                                true -> A_3 = xcb_reg(St, al_nth(2, Ins)),
                                 {values, C, xcb_set_flags(
-    xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A_2), 65408, 0, true, true, nil, nil)),
-    xct_s(A_2),
+    xcb_set(St, al_nth(1, Ins), xct_mk(xct_s(A_3), 65408, 0, true, true, nil, nil)),
+    xct_s(A_3),
     nil
 ), 0, nil};
                                 false -> case ((Op =:= 78) orelse (Op =:= 189) orelse (Op =:= 139)) of
-                                    true -> A_3 = xcb_reg(St, al_nth(2, Ins)),
+                                    true -> A_4 = xcb_reg(St, al_nth(2, Ins)),
                                     Old = xcb_reg(St, al_nth(1, Ins)),
-                                    R_1 = case (xct_ko(A_3) =:= 0) of
-                                        true -> xct_join(Old, xct_mk(xct_s(A_3), 65408, 0, true, true, nil, nil));
-                                        false -> xct_mk(xct_s(A_3), 65408, 0, true, true, nil, nil)
+                                    R_1 = case (xct_ko(A_4) =:= 0) of
+                                        true -> xct_join(Old, xct_mk(xct_s(A_4), 65408, 0, true, true, nil, nil));
+                                        false -> xct_mk(xct_s(A_4), 65408, 0, true, true, nil, nil)
                                     end,
                                     {values, C, xcb_set_flags(
     xcb_set(
@@ -925,13 +944,13 @@ xcb_step_unary(C, St, Ins, Idx) ->
         al_nth(1, Ins),
         xct_with_s(
             R_1,
-            case xct_s(R_1) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xct_s(A_3) end
+            case xct_s(R_1) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xct_s(A_4) end
         )
     ),
     case al_at(xcb_flags(St), 0) of
         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
         _ ->
-            xct_s(A_3)
+            xct_s(A_4)
     end,
     nil
 ), 0, nil};

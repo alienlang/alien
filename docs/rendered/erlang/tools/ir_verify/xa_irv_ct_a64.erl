@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_wide_av/2, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
+-export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_wide_av/2, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
 
 %% Value of operand register r where 31 encodes xzr.
 % -spec xca_rz(any(), integer()) -> any().
@@ -547,14 +547,35 @@ xca_step_bits(C, St, Ins, Idx) ->
     end,
     {values, C, xca_wz(St, al_nth(1, Ins), R, xcb_fresh(Idx)), 0, nil}.
 
+%% Record block-local fixnum*k (0..8) multiply tag so smulh+mul+cmp-r-asr63 proves no signed 64-bit overflow.
+% -spec xca_mul_fix_tag(any(), integer(), any(), integer(), any()) -> any().
+xca_mul_fix_tag(St, Rn, A, Rm, B) ->
+    Vn = case (Rn =:= 31) of
+        true -> nil;
+        false -> xcb_vn(St, Rn)
+    end,
+    Vm = case (Rm =:= 31) of
+        true -> nil;
+        false -> xcb_vn(St, Rm)
+    end,
+    case ((not (Vn =:= nil orelse Vn =:= [])) andalso al_truthy(xct_fix_mul_no_ovf_p(A, B))) of
+        true -> [Vn, xct_ko(B)];
+        false -> case ((not (Vm =:= nil orelse Vm =:= [])) andalso al_truthy(xct_fix_mul_no_ovf_p(B, A))) of
+            true -> [Vm, xct_ko(A)];
+            false -> nil
+        end
+    end.
+
 %% Multiply, multiply-add/sub, high multiplies (constant time on AArch64), divisions (a sink on secrets), variable
 %% shifts and rotates (a secret count is a sink, matching the x86-64 cl rule) and CRC32C (data flow).
 % -spec xca_step_mul(xai_cfg_map(), any(), any(), integer()) -> any().
 xca_step_mul(C, St, Ins, Idx) ->
     Op = al_car(Ins),
     D = al_nth(1, Ins),
-    A = xca_rz(St, al_nth(2, Ins)),
-    B = xca_rz(St, al_nth(3, Ins)),
+    Rn = al_nth(2, Ins),
+    Rm = al_nth(3, Ins),
+    A = xca_rz(St, Rn),
+    B = xca_rz(St, Rm),
     Acc = case ((Op =:= madd) orelse (Op =:= msub)) of
         true -> xca_rz(St, al_nth(4, Ins));
         false -> nil
@@ -572,8 +593,18 @@ xca_step_mul(C, St, Ins, Idx) ->
             false -> C
         end
     end,
+    Ftag = case ((Op =:= mul) orelse (Op =:= smulh)) of
+        true -> xca_mul_fix_tag(St, Rn, A, Rm, B);
+        false -> nil
+    end,
     R = case (Op =:= mul) of
-        true -> xct_mul(A, B);
+        true -> case (al_truthy(xct_known_p(B)) andalso (xct_ko(B) =:= 8)) of
+            true -> xct_shl_k(A, 3);
+            false -> case (al_truthy(xct_known_p(A)) andalso (xct_ko(A) =:= 8)) of
+                true -> xct_shl_k(B, 3);
+                false -> xct_mul(A, B)
+            end
+        end;
         false -> case (Op =:= madd) of
             true -> xct_addsub(Acc, xct_mul(A, B), nil);
             false -> case (Op =:= msub) of
@@ -595,7 +626,22 @@ xca_step_mul(C, St, Ins, Idx) ->
             end
         end
     end,
-    {values, C1, xca_wz(St, D, R, xcb_fresh(Idx)), 0, nil}.
+    Nvn = xcb_fresh(Idx),
+    St1 = xca_wz(St, D, R, Nvn),
+    St2 = case ((not (Ftag =:= nil orelse Ftag =:= [])) andalso (not (D =:= 31))) of
+        true ->
+            al_vec([
+                al_at(St1, 0),
+                al_at(St1, 1),
+                al_at(St1, 2),
+                al_put(al_at(St1, 3), (case (Op =:= smulh) of
+                    true -> "mh";
+                    false -> "ml"
+                end ++ al_str(Nvn)), Ftag)
+            ]);
+        false -> St1
+    end,
+    {values, C1, St2, 0, nil}.
 
 %% A variable shift whose count is a known constant k.
 % -spec xca_vshift_k(any(), any(), integer()) -> any().
@@ -694,24 +740,37 @@ xca_step_cmp(C, St, Ins, Idx) ->
         (not (Vm =:= nil orelse Vm =:= [])) andalso
         (not (Va =:= nil orelse Va =:= [])) andalso
         (maps:get(("h" ++ al_str(Vm)), al_at(St, 3), nil) =:= Va)),
+    Mh = case ((Op =:= 'cmp-r-asr63') andalso (not (Va =:= nil orelse Va =:= []))) of
+        true -> maps:get(("mh" ++ al_str(Va)), al_at(St, 3), nil);
+        false -> nil
+    end,
+    Ml = case ((Op =:= 'cmp-r-asr63') andalso (not (Vm =:= nil orelse Vm =:= []))) of
+        true -> maps:get(("ml" ++ al_str(Vm)), al_at(St, 3), nil);
+        false -> nil
+    end,
+    Movf = ((not (Mh =:= nil orelse Mh =:= [])) andalso (Mh =:= Ml)),
     Same = case Sh3 of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            (((not al_truthy(ImmP)) andalso
-                    (not al_truthy(BmP)) andalso
-                    (Kind =:= nil orelse Kind =:= []) andalso
-                    (N =:= al_nth(2, Ins)) andalso
-                    (not (N =:= 31))) orelse
-                ((Kind =:= nil orelse Kind =:= []) andalso
-                    (not (Va =:= nil orelse Va =:= [])) andalso
-                    (Va =:= Vm)))
+            case Movf of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    (((not al_truthy(ImmP)) andalso
+                            (not al_truthy(BmP)) andalso
+                            (Kind =:= nil orelse Kind =:= []) andalso
+                            (N =:= al_nth(2, Ins)) andalso
+                            (not (N =:= 31))) orelse
+                        ((Kind =:= nil orelse Kind =:= []) andalso
+                            (not (Va =:= nil orelse Va =:= [])) andalso
+                            (Va =:= Vm)))
+            end
     end,
-    Fs = case xct_s(A) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xct_s(B) end,
+    Fs = case xct_s(A) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xct_s(B) end,
     case (Op =:= 'ccmp-i') of
         true -> {values, C, xcb_set_flags(
     St,
     case Fs of
-        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
         _ ->
             al_at(xcb_flags(St), 0)
     end,
