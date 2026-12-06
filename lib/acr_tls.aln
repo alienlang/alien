@@ -2,15 +2,18 @@
 ;;; Zero external dependencies: X25519, AES-128-GCM, ChaCha20-Poly1305, HKDF-SHA256, Ed25519,
 ;;; ECDSA-P256 (RFC 6979 signing and verification), RSA-PSS/PKCS1-SHA256, X.509/PEM validation,
 ;;; EC/PKCS8 private key parsing, ALPN, mutual TLS client authentication, TLS 1.3 records and HTTPS.
-;;; Secret X25519 and Ed25519 scalar multiplications use masked selection; Ed25519 scalar reduction,
+;;; Secret X25519 and Ed25519 scalar multiplications use masked selection. Base-point multiplications (Ed25519 keys,
+;;; signatures and the [s]B half of verification, and X25519 key generation through the Edwards map) read a
+;;; compile-time radix-16 comb table with full masked row scans. Ed25519 scalar reduction,
 ;;; ECDSA-P256 signing (a fixed-length Montgomery ladder over exact BigInts) and public signature
 ;;; verification use variable-time BigInt arithmetic. AES uses bounds-checked 256-byte S-box lookups (not
 ;;; cache-timing hardened) with arithmetic MixColumns; GHASH (masked integer-multiply carry-less products),
 ;;; ChaCha20, Poly1305 and every tag/Finished comparison are table-free and branch-free over secret data.
 ;;; Record ciphers keep their state in unrolled locals and read inputs in place, so a block allocates only
-;;; its output words and an AEAD call never copies the whole record.
-;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln. Macro-free helpers live in
-;;; lib/acr_tls_crypto.aln (primitives), lib/acr_tls_asn1.aln (PEM, DER, X.509) and lib/acr_tls_msg.aln (records,
+;;; its output words and an AEAD call never copies the whole record. Application records are sliced out of a read-ahead
+;;; buffer carried in TLSConnection, so queued records cost one socket read between them instead of two per record.
+;;; Built on lib/acr_net.aln (epoll reactor) and lib/acr_supervisor.aln. Helpers live in
+;;; lib/acr_tls_crypto.aln (primitives and constant tables), lib/acr_tls_asn1.aln (PEM, DER, X.509) and lib/acr_tls_msg.aln (records,
 ;;; handshake messages, HTTPS wire codec); the macro-unrolled ciphers, the handshake and the public API stay here.
 
 (module acr_tls
@@ -246,10 +249,12 @@
       (let ((coord (fp-load u)))
         (x25519-ladder (x25519-clamp-scalar k) coord 254 (fp-small 1) (fp-small 0) coord (fp-small 1) 0))))
 
-  ;; X25519 base-point multiplication (u = 9).
+  ;; X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
+  ;; comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
   (def x25519-base ((k str)) -> str
-    (let ((base9 (cat (bytes-byte 9) (zero-bytes 31))))
-      (x25519-scalarmult k base9)))
+    (if (not (fx= (len k) 32)) (error "X25519 requires 32-byte inputs")
+      (let* ((pt (ed-scalarmult-base (x25519-clamp-scalar k))) (y (nth 1 pt)) (z (nth 2 pt)))
+        (fp-to-bytes (fp-mul (fp-add z y) (fp-inv (fp-sub z y)))))))
 
   ;; ============================================================
   ;; 2. RFC 8439 ChaCha20-Poly1305 AEAD
@@ -778,12 +783,39 @@
   (def- ed-scalarmult ((scalar str) (tbl (i64-vec 640)) (secret bool)) -> (list Field)
     (ed-window-loop scalar tbl secret 63 (ed-identity)))
 
-  ;; The masked and direct table walks must agree, including the all-ones digit and [L]B = identity.
+  ;; Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
+  ;; swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
+  (def- ed-comb-madd ((p (list Field)) (entry (pair (list Field) i64))) -> (list Field)
+    (let* ((n (car entry)) (neg (cdr entry)) (ypx (nth 0 n)) (ymx (nth 1 n)) (t2d (nth 2 n))
+           (qp (fp-select ypx ymx neg)) (qm (fp-select ymx ypx neg)) (qt (fp-select t2d (fp-sub (fp-small 0) t2d) neg))
+           (x1 (nth 0 p)) (y1 (nth 1 p)) (z1 (nth 2 p))
+           (a (fp-mul (fp-sub y1 x1) qm)) (b (fp-mul (fp-add y1 x1) qp)) (c (fp-mul (nth 3 p) qt))
+           (dd (fp-add z1 z1)) (e (fp-sub b a)) (f (fp-sub dd c)) (g (fp-add dd c)) (h (fp-add b a)))
+      (list (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
+
+  ;; Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
+  (def- ed-comb-loop ((e (i64-vec 64)) (i i64) (acc (list Field))) -> (list Field)
+    (if (fx> i 63) acc
+      (ed-comb-loop e (fx+ i 2) (ed-comb-madd acc (ed-comb-entry (fxshr i 1) (i64-vec-ref e i))))))
+
+  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
+  ;; then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
+  (def- ed-scalarmult-base ((s str)) -> (list Field)
+    (let* ((e (ed-comb-digits s))
+           (odd (ed-comb-loop e 1 (ed-identity))))
+      (ed-comb-loop e 0 (ed-point-double (ed-point-double (ed-point-double (ed-point-double odd)))))))
+
+  ;; The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
+  ;; [L]B = identity.
   (def- ed-window-self-check () -> bool
     (let* ((tbl (ed-table (ed-B))) (k (cat (bytes-u64 -1) (bytes-u64 81985529216486895) (zero-bytes 15) (bytes-byte 15)))
-           (lb (decimal-to-le32 "7237005577332262213973186563042994240857116359379907606001950938285454250989")))
-      (and (equal (ed-encode-point (ed-scalarmult k tbl t)) (ed-encode-point (ed-scalarmult k tbl nil)))
-           (equal (ed-encode-point (ed-scalarmult lb tbl t)) (ed-encode-point (ed-identity))))))
+           (k2 (cat (bytes-u64 -1) (bytes-u64 -1) (bytes-u64 -1) (bytes-u64 9223372036854775807)))
+           (lb (decimal-to-le32 "7237005577332262213973186563042994240857116359379907606001950938285454250989"))
+           (kb (ed-encode-point (ed-scalarmult k tbl t))))
+      (and (equal kb (ed-encode-point (ed-scalarmult k tbl nil))) (equal kb (ed-encode-point (ed-scalarmult-base k)))
+           (equal (ed-encode-point (ed-scalarmult k2 tbl nil)) (ed-encode-point (ed-scalarmult-base k2)))
+           (equal (ed-encode-point (ed-scalarmult lb tbl t)) (ed-encode-point (ed-identity)))
+           (equal (ed-encode-point (ed-scalarmult-base lb)) (ed-encode-point (ed-identity))))))
 
   ;; ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
   ;; y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
@@ -833,7 +865,7 @@
   (def- ed25519-pubkey ((seed str)) -> str
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded)))
-      (ed-encode-point (ed-scalarmult a (ed-table (ed-B)) t))))
+      (ed-encode-point (ed-scalarmult-base a))))
 
   ;; Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed.
   (def ed25519-sign ((seed str) (msg str)) -> str
@@ -846,11 +878,10 @@
     (let* ((expanded (ed-expand-secret seed))
            (a (car expanded))
            (prefix (cdr expanded))
-           (btbl (ed-table (ed-B)))
-           (pub (if (null pub) (ed-encode-point (ed-scalarmult a btbl t)) pub))
+           (pub (if (null pub) (ed-encode-point (ed-scalarmult-base a)) pub))
            (r-hash (sha512 (cat prefix msg)))
            (r-sc (ed-hash-to-scalar r-hash))
-           (r-enc (ed-encode-point (ed-scalarmult r-sc btbl t)))
+           (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
            (k-hash (sha512 (cat r-enc pub msg)))
            (k (ed-hash-to-scalar k-hash))
            (sv (decimal-to-le32
@@ -878,7 +909,7 @@
           (let* ((r-bytes (sub sig 0 32)) (r (ed-decode-point r-bytes)) (a (ed-decode-point pub)))
             (if (or (null r) (null a) (ed-small-order r) (ed-small-order a)) nil
               (let* ((k (ed-hash-to-scalar (sha512 (cat r-bytes pub msg))))
-                     (sb (ed-scalarmult sv (ed-table (ed-B)) nil)) (ka (ed-scalarmult k (ed-table a) nil)))
+                     (sb (ed-scalarmult-base sv)) (ka (ed-scalarmult k (ed-table a) nil)))
                 (ed-point-eq sb (ed-point-add r ka)))))))))
 
   ;; ============================================================
@@ -935,12 +966,20 @@
   ;; 6. TLS 1.3 Record Layer & Handshake
   ;; ============================================================
 
+  ;; Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
+  ;; ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
+  ;; (unread bytes of rbuf from offset roff).
+  (struct TLSConnMeta (update-owed bool) (cipher i64) (alpn str) (peer-cert str) (rbuf str) (roff i64))
+
   ;; Opaque application traffic state; use only the latest returned state for each socket. It keeps
   ;; both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
-  ;; interface: lib/acr_http.aln and tests match all 11 positions to read fd.
+  ;; interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
+  ;; The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
+  ;; ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
+  ;; right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
   (struct TLSConnection
     (fd i64) (client bool) (c-key str) (c-iv str) (s-key str) (s-iv str) (c-seq Word64) (s-seq Word64)
-    (c-secret str) (s-secret str) (meta TLSMeta))
+    (c-secret str) (s-secret str) (meta TLSConnMeta))
 
   ;; Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
   ;; server preference order, client trust anchors (non-empty requests a client certificate), whether a
@@ -1097,8 +1136,8 @@
       (let* ((deadline (tls-deadline timeout-ms))
              (fd (acr-tcp-connect host port timeout-ms)))
         (if (null fd) nil
-          (let* ((priv (random32)) (pub (x25519-base priv))
-                 (ch (tls-build-client-hello (random32) pub (tlsclientcfg-sni cfg) (tlsclientcfg-ciphers cfg)
+          (let* ((rnd (random32-pair)) (priv (car rnd)) (pub (x25519-base priv))
+                 (ch (tls-build-client-hello (cdr rnd) pub (tlsclientcfg-sni cfg) (tlsclientcfg-ciphers cfg)
                        (tlsclientcfg-alpn cfg)))
                  (wr (tls-write-record fd 22 ch))
                  (rec (if (null wr) nil (tls-read-hs fd deadline "" "" (tls-seq-zero) "" 2 nil))))
@@ -1335,7 +1374,7 @@
   ;; Install application traffic keys and secrets only after the expected Finished is verified.
   (def- tls-app-connection ((fd i64) (ak (map sym str)) (client bool) (cipher i64) (alpn str) (peer str)) -> TLSConnection
     (make-tlsconnection fd client (get ak 'c-key) (get ak 'c-iv) (get ak 's-key) (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)
-      (get ak 'c-ap) (get ak 's-ap) (make-tlsmeta nil cipher alpn peer)))
+      (get ak 'c-ap) (get ak 's-ap) (make-tlsconnmeta nil cipher alpn peer "" 0)))
 
   ;; Send the client's second flight, then install application keys derived from the transcript through
   ;; server Finished (tr). After a CertificateRequest it first sends Certificate (empty when no identity is
@@ -1477,9 +1516,9 @@
   ;; retry already did) for a nonempty legacy session ID, then write the encrypted server flight.
   (def- tls-server-hello ((fd i64) (cfg TLSServerCfg) (deadline i64) (prefix str) (hello TLSHello) (cipher i64)
                           (ccs-sent bool)) -> (? TLSConnection) (!io !fs-ro)
-    (let* ((priv (random32)) (shared (tls-shared-secret priv (at hello 0))) (sid (at hello 1)))
+    (let* ((rnd (random32-pair)) (priv (car rnd)) (shared (tls-shared-secret priv (at hello 0))) (sid (at hello 1)))
       (if (null shared) (tls-abort fd)
-        (let* ((sh (tls-build-server-hello (random32) (x25519-base priv) sid cipher))
+        (let* ((sh (tls-build-server-hello (cdr rnd) (x25519-base priv) sid cipher))
                (tr (cat prefix sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr) (tls-cipher-key-len cipher))))
           (if (or (null (tls-write-record fd 22 sh))
                   (and (not ccs-sent) (not (equal sid "")) (null (tls-write-record fd 20 (bytes-byte 1)))))
@@ -1552,7 +1591,9 @@
   ;; ---- Application Data API ----
 
   ;; Whether this side still owes the peer its own KeyUpdate.
-  (def- tls-update-owed ((c TLSConnection)) -> bool (tlsmeta-update-owed (tlsconnection-meta c)))
+  (def- tls-update-owed ((c TLSConnection)) -> bool (tlsconnmeta-update-owed (tlsconnection-meta c)))
+
+
 
   ;; Copy the state with one direction's traffic secret, key, IV and sequence replaced.
   (def- tls-set-dir ((c TLSConnection) (client-dir bool) (secret str) (key str) (iv str) (seq Word64)
@@ -1562,8 +1603,7 @@
       (if client-dir (tlsconnection-s-key c) key) (if client-dir (tlsconnection-s-iv c) iv)
       (if client-dir seq (tlsconnection-c-seq c)) (if client-dir (tlsconnection-s-seq c) seq)
       (if client-dir secret (tlsconnection-c-secret c)) (if client-dir (tlsconnection-s-secret c) secret)
-      (let ((m (tlsconnection-meta c)))
-        (make-tlsmeta owed (tlsmeta-cipher m) (tlsmeta-alpn m) (tlsmeta-peer-cert m)))))
+      (tlsconnmeta-with-update-owed (tlsconnection-meta c) owed)))
 
   ;; Copy the state with one current direction's record sequence advanced.
   (def- tls-update-seq ((c TLSConnection) (client-dir bool) (seq Word64)) -> TLSConnection
@@ -1575,7 +1615,7 @@
   ;; sequence at zero, and record whether this side now owes the peer a KeyUpdate.
   (def- tls-rotate ((c TLSConnection) (client-dir bool) (owed bool)) -> TLSConnection
     (let ((next (hkdf-expand-label (if client-dir (tlsconnection-c-secret c) (tlsconnection-s-secret c)) "traffic upd" "" 32)))
-      (tls-set-dir c client-dir next (hkdf-expand-label next "key" "" (tls-cipher-key-len (tlsmeta-cipher (tlsconnection-meta c)))) (hkdf-expand-label next "iv" "" 12)
+      (tls-set-dir c client-dir next (hkdf-expand-label next "key" "" (tls-cipher-key-len (acr-tls-cipher c))) (hkdf-expand-label next "iv" "" 12)
         (tls-seq-zero) owed)))
 
   ;; This endpoint's write sequence (the client direction for a client).
@@ -1635,12 +1675,16 @@
     (let* ((client (tlsconnection-client conn))
            (seq (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn))))
       (if (or (fx<= budget 0) (not (tls-seq-ok seq))) nil
-        (let* ((rec (tls-read-record (tlsconnection-fd conn) deadline))
+        (let* ((m (tlsconnection-meta conn))
+               (rr (tls-buf-record (tlsconnection-fd conn) (tlsconnmeta-rbuf m) (tlsconnmeta-roff m) deadline))
+               (rec (if (null rr) nil (at rr 0)))
                (dec (if (null rec) nil
                       (tls-decrypt-record rec (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn))
                         (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)) seq))))
           (if (null dec) nil
-            (let ((ct (car dec)) (body (cdr dec)) (next (tls-update-seq conn (not client) (tls-seq-next seq))))
+            (let* ((ct (car dec)) (body (cdr dec)) (c1 (tls-update-seq conn (not client) (tls-seq-next seq)))
+                   (m1 (tlsconnmeta-with-rbuf (tlsconnection-meta c1) (if (null rr) "" (at rr 1))))
+                   (next (tlsconnection-with-meta c1 (tlsconnmeta-with-roff m1 (if (null rr) 0 (at rr 2))))))
               (cond
                 ((fx= ct 22)
                  (let ((sp (tls-ph-split body 0 pend have want nil client)))
@@ -1652,11 +1696,44 @@
                  (cons next (if (fx= ct 23) body 'eof)))
                 (t nil))))))))
 
+  ;; Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+  ;; timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+  ;; A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+  (def- tls-fill-loop ((fd i64) (have i64) (need i64) (deadline i64) (acc (list str))) -> (? str) !io
+    (if (fx>= have need) (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))
+      (let* ((miss (fx- need have))
+             (c (acr-tcp-read-opt fd (if (fx> miss 4096) (fx+ miss 4096) 4096) (tls-ms-left deadline))))
+        (if (or (null c) (fx= (len c) 0)) nil (tls-fill-loop fd (fx+ have (len c)) need deadline (cons c acc))))))
+
+  ;; Read-ahead buffer buf extended to at least need bytes.
+  (def- tls-fill ((fd i64) (buf str) (need i64) (deadline i64)) -> (? str) !io
+    (cond ((fx>= (len buf) need) buf)
+          ((fx= (len buf) 0) (tls-fill-loop fd 0 need deadline nil))
+          (t (tls-fill-loop fd (len buf) need deadline (list buf)))))
+
+  ;; The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+  (def- tls-fill-at ((fd i64) (buf str) (off i64) (need i64) (deadline i64)) -> (? str) !io
+    (tls-fill fd (if (fx= off 0) buf (sub buf off (len buf))) need deadline))
+
+  ;; Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+  ;; the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+  ;; two per record, and slicing never copies the unread tail.
+  (def- tls-buf-record ((fd i64) (buf str) (off i64) (deadline i64)) -> (? (tuple TLSRecord str i64)) !io
+    (let* ((ok5 (fx>= (fx- (len buf) off) 5))
+           (b0 (if ok5 buf (tls-fill-at fd buf off 5 deadline)))
+           ((b str) (if (null b0) "" b0)) (o (if ok5 off 0)) (hdr (if (null b0) "" (sub b o (fx+ o 5)))))
+      (if (not (tls-record-header-ok hdr)) nil
+        (let* ((n (fx+ 5 (u16-be-at hdr 3))) (okb (fx>= (fx- (len b) o) n))
+               (all (if okb b (tls-fill-at fd b o n deadline))) (o2 (if okb o 0)) (end (fx+ o2 n)))
+          (cond ((null all) nil)
+                ((fx= end (len all)) (vec (vec (byte hdr 0) hdr (sub all (fx+ o2 5) end)) "" 0))
+                (t (vec (vec (byte hdr 0) hdr (sub all (fx+ o2 5) end)) all end)))))))
+
   ;; Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
   ;; its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
   (def- tls-post-hs-self-check () -> bool
     (let* ((sec (zero-bytes 32)) (iv (zero-bytes 12))
-           (conn (make-tlsconnection -1 t sec iv sec iv (tls-seq-zero) (make-word64 0 7) sec sec (make-tlsmeta nil 4867 "" "")))
+           (conn (make-tlsconnection -1 t sec iv sec iv (tls-seq-zero) (make-word64 0 7) sec sec (make-tlsconnmeta nil 4867 "" "" "" 0)))
            (ku (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 1)))
            (nst (cat (bytes-byte 4) (bytes-u24-be 15) (bytes-u32-be 3600) (bytes-u32-be 0) (bytes-byte 1) "a"
                      (bytes-u16-be 1) "b" (bytes-u16-be 0)))
@@ -1698,17 +1775,17 @@
       (acr-tcp-close fd)))
 
   ;; Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
-  (def acr-tls-cipher ((conn TLSConnection)) -> i64 (tlsmeta-cipher (tlsconnection-meta conn)))
+  (def acr-tls-cipher ((conn TLSConnection)) -> i64 (tlsconnmeta-cipher (tlsconnection-meta conn)))
 
   ;; Negotiated ALPN protocol, or "" when none was agreed.
-  (def acr-tls-alpn ((conn TLSConnection)) -> str (tlsmeta-alpn (tlsconnection-meta conn)))
+  (def acr-tls-alpn ((conn TLSConnection)) -> str (tlsconnmeta-alpn (tlsconnection-meta conn)))
 
   ;; Whether this endpoint owes the peer a TLS 1.3 KeyUpdate response.
-  (def acr-tls-update-owed ((conn TLSConnection)) -> bool (tlsmeta-update-owed (tlsconnection-meta conn)))
+  (def acr-tls-update-owed ((conn TLSConnection)) -> bool (tls-update-owed conn))
 
   ;; DER leaf certificate the peer authenticated with: the server certificate on a client connection, the
   ;; verified client certificate on an mTLS server connection, or "" when the peer sent none.
-  (def acr-tls-peer-cert ((conn TLSConnection)) -> str (tlsmeta-peer-cert (tlsconnection-meta conn)))
+  (def acr-tls-peer-cert ((conn TLSConnection)) -> str (tlsconnmeta-peer-cert (tlsconnection-meta conn)))
 
   ;; ============================================================
   ;; 7. HTTPS Convenience API
