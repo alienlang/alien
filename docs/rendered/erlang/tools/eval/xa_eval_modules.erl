@@ -3218,12 +3218,11 @@ xae_mres_form_names(Hn, F, Nm) ->
         end
     end.
 
-%% Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+%% Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`).
 xae_mres_put_all(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
-        false -> case (((al_len(al_car(Names)) >= 8) andalso (al_sub(al_car(Names), 0, 8) =:= "__xa_mh_")) orelse
-            (string_find(al_car(Names), "\n", 0) >= 0)) of
+        false -> case ((al_len(al_car(Names)) >= 8) andalso (al_sub(al_car(Names), 0, 8) =:= "__xa_mh_")) of
             true -> xae_mres_put_all(al_cdr(Names), Acc);
             false -> xae_mres_put_all(al_cdr(Names), al_put(Acc, al_car(Names), true))
         end

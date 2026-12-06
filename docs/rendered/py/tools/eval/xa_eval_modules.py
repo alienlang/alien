@@ -2616,12 +2616,11 @@ def xae_mres_form_names(hn, f, nm):
     else:
         return [nm]
 
-# Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`) and names holding a newline.
+# Add each of `names` to the set `acc`, skipping macro-time helper copies (`__xa_mh_*`).
 def xae_mres_put_all(names, acc):
     if (names is None):
         return acc
-    elif (((al_len(head(names)) >= 8) and al_equal(al_sub(head(names), 0, 8), "__xa_mh_")) or
-        (string_find(head(names), "\n", 0) >= 0)):
+    elif ((al_len(head(names)) >= 8) and al_equal(al_sub(head(names), 0, 8), "__xa_mh_")):
         return xae_mres_put_all(tail(names), acc)
     else:
         return xae_mres_put_all(tail(names), map_put(acc, head(names), True))

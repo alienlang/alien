@@ -1434,7 +1434,8 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
 
 # Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
 # Macros expand once, under the node budget, and the scan takes that output as is (as on x86-64); the defmacro
-# expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`).
+# expander's scratch unit compiles only the functions its walker and user macros reach (`xa-umac-scratch-shake`) and
+# calls shadowed builtins from its generated code by their `__xa_b_` aliases (`xa-umac-shield-forms`).
 # !caps: !io
 def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
@@ -1453,8 +1454,14 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     expanded = xa_expand_macros_lim(mforms, (0 if al_truthy(mscratch) else 20000))
     _dchk2 = (True if al_truthy(mscratch) else xa_sbx_check_depth(expanded))
     _nstd = xa_sb_check_no_std_redef(expanded)
-    stdforms = xa_prep_std_forms(expanded)
-    pforms = xa_append_fast(stdforms, expanded)
+    snames = xa_prep_shadow_names(expanded, None)
+    uforms = (
+        xa_umac_shield_forms(expanded, snames)
+        if (al_truthy(mscratch) and (not (snames is None)))
+        else expanded
+    )
+    stdforms = xa_prep_std_forms_sn(snames)
+    pforms = xa_append_fast(stdforms, uforms)
     cspec = xa_sandbox_caps_spec(caps)
     cf = xa_cflags_with_tc(
         [None, cspec, True],
@@ -1466,7 +1473,7 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
     mod1s = (
-        xa_umac_scratch_shake(mod1u, expanded, stdforms)
+        xa_umac_scratch_shake(mod1u, uforms, stdforms)
         if al_truthy(mscratch)
         else xa_shake_mod(mod1u, None)
     )
