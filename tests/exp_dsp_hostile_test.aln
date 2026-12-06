@@ -352,6 +352,77 @@
   (and (is-err (dsp/dsp-butter-sos 2 1.0e-6 48000.0 'lowpass)) (is-err (dsp/dsp-butter-sos 2 23999.999999 48000.0 'lowpass))
        (match (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil))))
 
+;; M8: YIN pitch/track scale-invariance at 1e200 and 1e-200, biquad unit-circle stability guard, and RMS compressor 1e160 scaling.
+(def- reg-m8 () -> bool
+  (let* ((s0 (vv (dsp/dsp-osc-sine 440.0 48000.0 4096 0.0)))
+         (p0 (val (dsp/dsp-yin-pitch s0 48000.0 60.0 2000.0 0.1)))
+         (p-big (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e200) 48000.0 60.0 2000.0 0.1)))
+         (p-tiny (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e-200) 48000.0 60.0 2000.0 0.1)))
+         (t-big (vv (dsp/dsp-yin-track (f64-vec-scale s0 1.0e200) 48000.0 2048 1024 60.0 2000.0 0.1)))
+         (c-rms (dsp/dsp-compress (f64-vec-make 64 1.0e160) 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms)))
+    (and (near p0 440.0 0.5)
+         (f64= p-big p0)
+         (f64= p-tiny p0)
+         (near (f64-vec-ref t-big 0) 440.0 1.0)
+         (is-err (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1.0e-300 0.7071 0.0))
+         (is-err (dsp/dsp-biquad-coeffs 'highpass 48000.0 23999.999999999996 0.7071 0.0))
+         (is-err (dsp/dsp-biquad-coeffs 'lowshelf 48000.0 1.0e-12 1.0e6 -200.0))
+         (match (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.7071 0.0)
+           ((res/Ok c) (match (dsp/dsp-sos-new c) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil)))
+           ((res/Err _) nil))
+         (match c-rms
+           ((res/Ok y) (and (dc/dsp-all-finite-p y) (f64> (f64-vec-ref y 0) 0.0)))
+           ((res/Err _) nil)))))
+
+;; Fresh copy of x[0..n) for compressor causality reference checks.
+(def- copy-prefix ((x f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (copy-prefix x n (fx+ i 1) (f64-vec-set out i (f64-vec-ref x i)))))
+
+;; Fresh copy of x with lane p replaced by v.
+(def- set-spike ((x f64-vec) (p i64) (v f64)) -> f64-vec
+  (let ((n (f64-vec-len x)))
+    (f64-vec-set (f64-vec-scale x 1.0) p v)))
+
+;; t iff a[i..n) and b[i..n) are bit-identical f64 values.
+(def- prefix-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((f64= (f64-vec-ref a i) (f64-vec-ref b i)) (prefix-eq a b (fx+ i 1) n)) (t nil)))
+
+;; Checks that compressing s with a spike v at p matches ref on every lane in [0..p) and stays finite throughout.
+(def- comp-causal-ok ((s f64-vec) (ref f64-vec) (p i64) (v f64) (thr f64) (det sym)) -> bool
+  (match (dsp/dsp-compress (set-spike s p v) 48000.0 thr 4.0 0.0 5.0 80.0 0.0 det)
+    ((res/Ok y) (and (dc/dsp-all-finite-p y) (prefix-eq y ref 0 p)))
+    ((res/Err _) nil)))
+
+;; M9: RMS compressor prefix causality across mixed-magnitude spikes (S1 0 dBFS + 1e161/DBL_MAX, S2 -160 dBFS + 1e154,
+;; instant post-spike exponent shrink) and YIN lag-tail spike invariance (1e160/1e200/1e300, uniform 1e153, track).
+(def- reg-m9 () -> bool
+  (let* ((s1 (vv (dsp/dsp-osc-sine 1000.0 48000.0 2000 0.25)))
+         (p 1500)
+         (ref-rms (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+         (ref-pk (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'peak)))
+         (sq (f64-vec-scale s1 1.0e-8))
+         (ref-q (vv (dsp/dsp-compress (copy-prefix sq p 0 (f64-vec-make p 0.0)) 48000.0 -200.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+         (rec-in (f64-vec-set (f64-vec-make 16 1.0) 0 1.7976931348623157e308))
+         (rec-y (vv (dsp/dsp-compress rec-in 48000.0 -20.0 4.0 0.0 0.0 0.0 0.0 'rms)))
+         (s220 (vv (dsp/dsp-osc-sine 220.0 48000.0 4096 0.0)))
+         (p220 (val (dsp/dsp-yin-pitch s220 48000.0 60.0 2000.0 0.1)))
+         (tr-sp (vv (dsp/dsp-yin-track (set-spike s220 2000 1.0e300) 48000.0 2048 512 60.0 2000.0 0.1))))
+    (and (comp-causal-ok s1 ref-rms p 1.0e155 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.0e161 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.0e200 -20.0 'rms)
+         (comp-causal-ok s1 ref-rms p 1.7976931348623157e308 -20.0 'rms)
+         (comp-causal-ok s1 ref-pk p 1.7976931348623157e308 -20.0 'peak)
+         (comp-causal-ok sq ref-q p 1.0e154 -200.0 'rms)
+         (comp-causal-ok sq ref-q p 1.0e200 -200.0 'rms)
+         (dc/dsp-all-finite-p rec-y)
+         (near (f64-vec-ref rec-y 1) 0.1778279410038923 1.0e-6)
+         (near p220 220.0 0.5)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e160) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e200) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (set-spike s220 4090 1.0e300) 48000.0 60.0 2000.0 0.1)) p220)
+         (f64= (val (dsp/dsp-yin-pitch (f64-vec-scale s220 1.0e153) 48000.0 60.0 2000.0 0.1)) p220)
+         (near (f64-vec-ref tr-sp 0) 220.0 0.5))))
+
 ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
 (def- reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
   (let* ((r (xa-try f))
@@ -372,8 +443,10 @@
                  (reg-run "H2 yin short-frame refinement" (lambda () -> bool (reg-h2))))
             (fx+ (reg-run "H3 subnormal rms/dbfs/snr" (lambda () -> bool (reg-h3)))
                  (reg-run "H4 overflow-safe lufs/thd, Err on Inf power" (lambda () -> bool (reg-h4)))))
-       (fx+ (reg-run "M6 window validation before n = 1" (lambda () -> bool (reg-m6)))
-            (reg-run "M7 butterworth unit-circle poles" (lambda () -> bool (reg-m7))))))
+       (fx+ (fx+ (reg-run "M6 window validation before n = 1" (lambda () -> bool (reg-m6)))
+                 (reg-run "M7 butterworth unit-circle poles" (lambda () -> bool (reg-m7))))
+            (fx+ (reg-run "M8 yin scaling, biquad stability, rms compressor scaling" (lambda () -> bool (reg-m8)))
+                 (reg-run "M9 rms compressor causality and yin lag-tail spike invariance" (lambda () -> bool (reg-m9)))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)
