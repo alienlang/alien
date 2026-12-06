@@ -84,7 +84,7 @@
   (def- str-ends-with? ((src str) (suf str)) -> bool
     (let ((ns (len src))
           (nf (len suf)))
-      (and (>= ns nf) (equal (sub src (- ns nf) nf) suf))))
+      (and (>= ns nf) (equal (sub src (- ns nf) ns) suf))))
 
   ;; Validate that trimmed string val is non-empty.
   (def (validate-required a) ((cs (Changeset a)) (field str) (val str)) -> (Changeset a)
@@ -148,7 +148,7 @@
                  ((= b 13) "\\r")
                  ((= b 9) "\\t")
                  ((< b 32) " ")
-                 (t (sub src i 1)))))
+                 (t (sub src i (+ i 1))))))
         (json-esc-loop src (+ i 1) n (cons piece acc)))))
 
   ;; Quote s as a JSON string literal.
@@ -233,10 +233,10 @@
   (def- split-segs ((path str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
     (cond
       ((>= i n)
-       (let ((acc1 (if (> i start) (cons (sub path start (- i start)) acc) acc)))
+       (let ((acc1 (if (> i start) (cons (sub path start i) acc) acc)))
          (reverse acc1)))
       ((= (byte path i) 47)
-       (let ((acc1 (if (> i start) (cons (sub path start (- i start)) acc) acc)))
+       (let ((acc1 (if (> i start) (cons (sub path start i) acc) acc)))
          (split-segs path (+ i 1) n (+ i 1) acc1)))
       (t (split-segs path (+ i 1) n start acc))))
 
@@ -264,7 +264,7 @@
              (seg (car segs)))
          (cond
            ((and (> (len pat) 1) (= (byte pat 0) 58))
-            (let ((body (sub pat 1 (- (len pat) 1))))
+            (let ((body (sub pat 1 (len pat))))
               (if (str-ends-with? body ":i64")
                 (match (parse-uint seg)
                   ((res/None) (res/None))
@@ -321,7 +321,7 @@
       (let* ((pat (car pats))
              (seg
                (if (and (> (len pat) 1) (= (byte pat 0) 58))
-                 (let* ((body (sub pat 1 (- (len pat) 1)))
+                 (let* ((body (sub pat 1 (len pat)))
                         (pname (if (str-ends-with? body ":i64")
                                  (sub body 0 (- (len body) 4))
                                  body)))
