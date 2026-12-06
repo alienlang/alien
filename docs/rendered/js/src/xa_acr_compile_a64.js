@@ -1391,13 +1391,14 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMt(
+  const s1 = xaAirM4bStage1UserMtOpts(
     forms,
     "all",
     true,
     true,
     o2P,
-    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP())
+    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP()),
+    preemptP
   );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);

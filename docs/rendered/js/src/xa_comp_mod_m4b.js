@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 144 fns, 0 structs | 15 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2039,7 +2039,13 @@ function xaAirM4bStage1User(forms, capsStr, shk, pure, o2) {
 /** `xa-air-m4b-stage1-user` for a multi-target object build (`mt-opts` from xa-mt-opts-mk; nil = stock ELF64). */
 /** @caps (!jit !io !try) */
 function xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, mtOpts) {
-  const cmod0 = (
+  return xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, null);
+}
+
+/** `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization). */
+/** @caps (!jit !io !try) */
+function xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, preemptP) {
+  const cmod00 = (
     (mtOpts === null)
       ? xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true)
       : xaAirPrepCmodCore(
@@ -2058,6 +2064,7 @@ function xaAirM4bStage1UserMt(forms, capsStr, shk, pure, o2, mtOpts) {
         mtOpts
       )
   );
+  const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);

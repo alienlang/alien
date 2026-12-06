@@ -64,6 +64,12 @@
     "  (if (fx< i n) (ior v (fx+ i 1) n (fxor acc (i64-vec-ref v i))) acc))\n"
     "(def- bcount ((b u8-vec) (tgt i64) (i i64) (n i64) (c i64)) -> i64\n"
     "  (if (fx< i n) (bcount b tgt (fx+ i 1) n (if (fx= (u8-vec-ref b i) tgt) (fx+ c 1) c)) c))\n"
+    "(def- bcount-any ((b u8-vec) (tgt any) (i i64) (n i64) (c i64)) -> i64\n"
+    "  (if (fx< i n) (bcount-any b tgt (fx+ i 1) n (if (eq (u8-vec-ref b i) tgt) (fx+ c 1) c)) c))\n"
+    "(def- hdr-fx ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64 !io\n"
+    "  (progn\n"
+    "    (if (fx= i 4) (print \"hdr4\") nil)\n"
+    "    (if (fx< i n) (hdr-fx v (fx+ i 1) n (fx+ acc (i64-vec-ref v i))) acc)))\n"
     "(def- fadd-alias ((dst f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> f64-vec\n"
     "  (if (fx< i n) (fadd-alias (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) dst))\n"
     "(def- fadd-m ((dst !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
@@ -138,6 +144,9 @@
     "  (print (ior v 0 1000 0))\n"
     "  (print (bcount ba 300 0 1000 0))\n"
     "  (print (bcount ba -1 0 1000 0))\n"
+    "  (let ((bz (u8-vec-set (u8-vec-set (u8-vec-make 32 0) 5 97) 6 1)))\n"
+    "    (print (list (bcount-any bz nil 0 32 0) (bcount-any bz t 0 32 0) (bcount-any bz 'a 0 32 0) (bcount-any bz \"a\" 0 32 0) (bcount-any bz 0 0 32 0) (bcount-any bz 97 0 32 0))))\n"
+    "  (print (hdr-fx v 0 16 0))\n"
     "  (print (fcksum (fadd-m d1 fa fb 0 1000) 0 1000 0.0))\n"
     "  (print (fcksum (fsub-m d2 fa fb 0 1000) 0 1000 0.0))\n"
     "  (print (fcksum (fmul-m d3 fa fb 0 1000) 0 1000 0.0))\n"
@@ -227,7 +236,9 @@
                               (fx+ (check-fn air "bxor-m" "(v.xor " 1 -1 "bxor-m 16-wide v16i8 SIMD")
                                    (fx+ (check-fn air "band-m" "(v.and " 1 -1 "band-m 16-wide v16i8 SIMD")
                                         (check-fn air "bor-m" "(v.or " 1 -1 "bor-m 16-wide v16i8 SIMD"))))
-                         (check-irv irv comp out src)))))))))
+                         (fx+ (report (fx= (count-of (func-text air "hdr-fx") "(v.add " 0 0) 0)
+                                      "ir: hdr-fx impure header not vectorized" "unexpected v.add in hdr-fx")
+                              (check-irv irv comp out src))))))))))
 
 ;; Runs alien-ir-verify on the AIR-L dump and source (-O1/-O2 AIR + MIR).
 (def- check-irv ((irv str) (comp str) (dump str) (src str)) -> i64 (!io !fs-ro !exec)
@@ -248,22 +259,61 @@
         (sh/exec-cmd argv "")))))
 
 ;; Runs all corpus modes and checks exact parity against x86-64 -O1 and alien-eval.
-(def- run-corpus ((comp str) (ev str) (qemu (? str)) (src str) (work str)) -> i64 (!io !fs !exec)
+(def- run-corpus ((comp str) (alien str) (ev str) (qemu (? str)) (src str) (work str)) -> i64 (!io !fs !exec)
   (let* ((r0 (run-mode comp "x86-64" nil nil nil src (join-path work "c_o1")))
          (ref0 (if (and (not (stringp r0)) (fx= (at r0 0) 0)) (s/split-lines (s/rstrip-nl (at r0 1))) nil))
-         (f0 (report (and (not (null ref0)) (fx= (len ref0) 28)) "x86-64 -O1 baseline"
+         (f0 (report (and (not (null ref0)) (fx= (len ref0) 31)) "x86-64 -O1 baseline"
                      (if (stringp r0) r0 (cat "rc=" (str (at r0 0))))))
          (fev (if (not (sh/exec-p ev))
                 (progn (print (cat "[SKIP] alien-eval: " (cat ev " not found"))) 0)
                 (let* ((re (sh/exec-cmd (list ev "--eval-file" src) ""))
                        (ls (s/split-lines (s/rstrip-nl (at re 1))))
-                       (evl (if (fx< (len ls) 28) nil (take-n ls 28 nil))))
+                       (evl (if (fx< (len ls) 31) nil (take-n ls 31 nil))))
                   (report (equal evl ref0) "alien-eval == x86-64 -O1" (s/trunc (at re 1) 400 "...")))))
          (ms (list (list "x86-64 -O2" "x86-64" t nil nil)
                    (list "x86-64 -O2 GC64K" "x86-64" t t nil)
                    (list "aarch64 -O1" "aarch64" nil nil t)
-                   (list "aarch64 -O2" "aarch64" t nil t))))
-    (fx+ (fx+ f0 fev) (run-modes ms comp qemu src work ref0 1 0))))
+                   (list "aarch64 -O2" "aarch64" t nil t)))
+         (fm (run-modes ms comp qemu src work ref0 1 0))
+         (fw (check-wasm alien src work ref0))
+         (fa (check-acr alien src work ref0)))
+    (fx+ (fx+ f0 fev) (fx+ fm (fx+ fw fa)))))
+
+;; Compiles corpus to wasm32-wasi -O2 (and wasm32-unknown-unknown -O2) and checks node WASI parity.
+(def- check-wasm ((alien str) (src str) (work str) (ref any)) -> i64 (!io !fs !exec)
+  (let* ((wasi-out (join-path work "p9_wasi.wasm"))
+         (web-out (join-path work "p9_web.wasm"))
+         (c1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--file" src "--out-obj" wasi-out) ""))
+         (f1 (report (fx= (at c1 0) 0) "wasm32-wasi -O2 compile" (s/trunc (cat (at c1 1) (at c1 2)) 400 "...")))
+         (c2 (sh/exec-cmd (list alien "--target" "wasm32-unknown-unknown" "-O2" "--file" src "--out-obj" web-out) ""))
+         (f2 (report (fx= (at c2 0) 0) "wasm32-unknown-unknown -O2 compile" (s/trunc (cat (at c2 1) (at c2 2)) 400 "...")))
+         (node (sh/which "node"))
+         (f3 (cond
+               ((not (fx= (at c1 0) 0)) 0)
+               ((null node) (progn (print "[SKIP] wasm32-wasi -O2 node parity: node not found") 0))
+               (t
+                (let* ((js (join-path work "run_wasi.mjs"))
+                       (_ (write-file js
+                            (cat "import fs from 'node:fs';\n"
+                                 "import {WASI} from 'node:wasi';\n"
+                                 "const wasi = new WASI({version:'preview1', returnOnExit:true});\n"
+                                 "const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+                                 "const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"
+                                 "process.exit(wasi.start(inst));\n")))
+                       (r (sh/exec-cmd (list node js wasi-out) ""))
+                       (ok (and (fx= (at r 0) 0) (equal (s/split-lines (s/rstrip-nl (at r 1))) ref))))
+                  (report ok "wasm32-wasi -O2 node parity" (s/trunc (cat (at r 1) (at r 2)) 400 "...")))))))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; Compiles and runs corpus under --acr -O2 (preemptive) and checks exact parity.
+(def- check-acr ((alien str) (src str) (work str) (ref any)) -> i64 (!io !fs !exec)
+  (let* ((bin (join-path work "p9_acr_o2"))
+         (c (sh/exec-cmd (list alien "--acr" "-O2" "--file" src "--out-elf" bin) "")))
+    (if (not (fx= (at c 0) 0))
+      (report nil "x86-64 --acr -O2 compile" (s/trunc (cat (at c 1) (at c 2)) 400 "..."))
+      (let* ((r (sh/exec-cmd (list bin) ""))
+             (ok (and (fx= (at r 0) 0) (equal (s/split-lines (s/rstrip-nl (at r 1))) ref))))
+        (report ok "x86-64 --acr -O2 parity" (s/trunc (cat (at r 1) (at r 2)) 400 "..."))))))
 
 ;; Tail-recursive mode runner for run-corpus.
 (def- run-modes ((ms list) (comp str) (qemu (? str)) (src str) (work str) (ref any) (k i64) (fails i64)) -> i64 (!io !fs !exec)
@@ -309,7 +359,7 @@
          (src (join-path work "p9_corpus.aln"))
          (_ (write-file src (corpus-src)))
          (f1 (check-ir alien irv comp src work))
-         (f2 (run-corpus comp ev qemu src work))
+         (f2 (run-corpus comp alien ev qemu src work))
          (f3 (run-traps (trap-tails) comp qemu work 1 0))
          (tot (fx+ f1 (fx+ f2 f3))))
     (print (if (fx= tot 0) "p9_loop_v2_test: PASS" (cat "p9_loop_v2_test: FAIL (" (cat (str tot) " check(s))"))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2557,14 +2557,19 @@ export function xaAirOptLoopPhase(kind: unknown, fn: unknown, done: unknown, cnt
 }
 
 /**
- * Runs nested fact propagation, BCE, 128-bit SIMD vectorization, strength-reduction and unrolling phases: returns
- * (fn count). Versioned/vectorized functions are cleaned before later phases see them.
+ * Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
+ * wasm32, marked `no-loop-vec`), strength-reduction and unrolling phases: returns (fn count).
  */
 export function xaAirOptLoopPhases(fn: unknown): unknown {
   const f0 = xaAirOptLoopPropFacts(fn);
   const p1 = xaAirOptLoopPhase(sym("bce"), f0, new Map(), 0n, 6n);
   const f1 = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
-  const pv = xaAirOptLoopVecPhase(f1, nth(1n, p1), nth(2n, p1), 4n);
+  const noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec");
+  const pv = (
+    al_truthy(noVec)
+      ? [f1, nth(1n, p1), nth(2n, p1)]
+      : xaAirOptLoopVecPhase(f1, nth(1n, p1), nth(2n, p1), 4n)
+  );
   const f2 = ((nth(2n, pv) > nth(2n, p1)) ? xaAirOptLFnCore(nth(0n, pv)) : nth(0n, pv));
   const p2 = xaAirOptLoopPhase(sym("lsr"), f2, nth(1n, pv), nth(2n, pv), 6n);
   const p3 = xaAirOptLoopPhase(sym("unroll"), nth(0n, p2), nth(1n, p2), nth(2n, p2), 6n);
@@ -2732,6 +2737,32 @@ export function xaAirOptLoopStNoattr(m0: unknown): unknown {
   return (al_bool((!(bare === null))) && al_eq(xaAirOptLoopFn(bare), bare));
 }
 
+/** True when adding `extra-attr` to fixture `fname` prevents `xa-air-opt-loop-fn` from emitting `op`. */
+export function xaAirOptLoopStAttrNovec(m0: unknown, fname: unknown, extraAttr: unknown, op: unknown): unknown {
+  const fn = xaAirOptLicmStFindFn(m0, fname);
+  const fn1 = (
+    (fn === null)
+      ? null
+      : xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirFnBlocks(fn),
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        cons(extraAttr, xaAirFnAttrs(fn))
+      )
+  );
+  const out = ((fn1 === null) ? null : xaAirOptLoopFn(fn1));
+  return (
+    al_bool((!(out === null))) &&
+    al_bool((xaAirOptLoopStCount(xaAirFnBlocks(out), 0n, al_len(xaAirFnBlocks(out)), op, 0n) === 0n))
+  );
+}
+
 /**
  * Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
  * and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
@@ -2801,7 +2832,16 @@ export function xaAirOptLoopSelftest(): unknown {
           "loop-nested-len-prop-bce"
         ),
         xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_rev", "l.ult") === 1n)), "loop-affine-rev-bce"),
-        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 1n)), "loop-vec-fsub")
+        xaAirOptLicmStCheck(al_bool((xaAirOptLoopStN(m, "lp_fsub", "v.sub") === 1n)), "loop-vec-fsub"),
+        xaAirOptLicmStCheck(xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"), "loop-novec-red"),
+        xaAirOptLicmStCheck(
+          xaAirOptLoopStAttrNovec(m0, "lp_fsub", "no-loop-vec", "v.sub"),
+          "loop-novec-map"
+        ),
+        xaAirOptLicmStCheck(
+          xaAirOptLoopStAttrNovec(m0, "lp_fsub", "acr-preempt", "v.sub"),
+          "loop-acr-nomap"
+        )
       ],
       null
     );
