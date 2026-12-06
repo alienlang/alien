@@ -2003,14 +2003,18 @@ inductive RangeOutcome where
   | unsatisfiable
 deriving DecidableEq
 
-/-- RFC 9110 14.1.2 resolution; a syntactically invalid `a > b` spec is ignored (full 200 response). -/
+/-- RFC 9110 14.1.2 resolution; a syntactically invalid `a > b` spec is ignored (full 200 response), and so is a
+    non-zero suffix of an empty representation: satisfiable by 14.1.1, yet no 206 `Content-Range` can express it. -/
 def resolveRange (total : Nat) : RangeSpec → RangeOutcome
   | .fromTo a b =>
     if b < a then .full
     else if total ≤ a then .unsatisfiable
     else .part a (min b (total - 1))
   | .from_ a => if total ≤ a then .unsatisfiable else .part a (total - 1)
-  | .suffix n => if n = 0 ∨ total = 0 then .unsatisfiable else .part (total - min n total) (total - 1)
+  | .suffix n =>
+    if n = 0 then .unsatisfiable
+    else if total = 0 then .full
+    else .part (total - min n total) (total - 1)
 
 def wellFormed : RangeSpec → Prop
   | .fromTo a b => a ≤ b
@@ -2035,19 +2039,23 @@ theorem range_partial_valid (total : Nat) (r : RangeSpec) (s e : Nat) (h : resol
     simp only [resolveRange] at h
     split at h
     · cases h
-    · cases h; constructor <;> omega
+    · split at h
+      · cases h
+      · cases h; constructor <;> omega
 
 theorem range_content_length_bounded (total : Nat) (r : RangeSpec) (s e : Nat)
     (h : resolveRange total r = .part s e) : e - s + 1 ≤ total := by
   have := range_partial_valid total r s e h
   omega
 
+/-- On an empty representation every well-formed spec is unsatisfiable except a non-zero suffix-range, which
+    resolves to the full (empty) response. -/
 theorem empty_resource_unsatisfiable (r : RangeSpec) (hw : wellFormed r) :
-    resolveRange 0 r = .unsatisfiable := by
+    resolveRange 0 r = (match r with | .suffix (_ + 1) => .full | _ => .unsatisfiable) := by
   cases r with
   | fromTo a b => simp [wellFormed] at hw; simp [resolveRange]; omega
   | from_ a => simp [resolveRange]
-  | suffix n => simp [resolveRange]
+  | suffix n => cases n <;> simp [resolveRange]
 
 theorem empty_resource_never_partial (r : RangeSpec) (s e : Nat) : resolveRange 0 r ≠ .part s e := by
   intro h
@@ -2056,8 +2064,9 @@ theorem empty_resource_never_partial (r : RangeSpec) (s e : Nat) : resolveRange 
 
 theorem oversized_suffix_is_whole (total n : Nat) (ht : 0 < total) (hn : total ≤ n) :
     resolveRange total (.suffix n) = .part 0 (total - 1) := by
-  have h1 : ¬ (n = 0 ∨ total = 0) := by omega
-  simp [resolveRange, h1, Nat.min_eq_right hn]
+  have h1 : n ≠ 0 := by omega
+  have h2 : total ≠ 0 := by omega
+  simp [resolveRange, h1, h2, Nat.min_eq_right hn]
 
 structure Bucket where
   tokens : Nat
