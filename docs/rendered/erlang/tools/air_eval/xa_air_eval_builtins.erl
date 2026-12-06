@@ -405,6 +405,10 @@ xaire_builtin_rt_alias(Bname) ->
         "strbuf-push-slice!" -> "rt_b_strbuf_push_slice";
         "strbuf-push-i64!" -> "rt_b_strbuf_push_i64";
         "strbuf-push-backref!" -> "rt_b_strbuf_push_backref";
+        "strbuf-push-u16!" -> "rt_b_strbuf_push_u16";
+        "strbuf-push-u32!" -> "rt_b_strbuf_push_u32";
+        "strbuf-push-u56!" -> "rt_b_strbuf_push_u56";
+        "strbuf-push-u64!" -> "rt_b_strbuf_push_u64";
         "strbuf-clear!" -> "rt_b_strbuf_clear";
         "vec-len" -> "rt_b_vec_len";
         "length" -> "rt_b_length";
@@ -573,7 +577,7 @@ xaire_call_builtin_vals(Bname, Vals, St) ->
                         )
                     end
                 );
-                AlCase_4 when AlCase_4 =:= "fx+"; AlCase_4 =:= "fx-"; AlCase_4 =:= "fx*"; AlCase_4 =:= "fx/"; AlCase_4 =:= "fxmod"; AlCase_4 =:= "fx<"; AlCase_4 =:= "fx>"; AlCase_4 =:= "fx<="; AlCase_4 =:= "fx>="; AlCase_4 =:= "fx="; AlCase_4 =:= "fxand"; AlCase_4 =:= "fxor"; AlCase_4 =:= "fxxor"; AlCase_4 =:= "fxshl"; AlCase_4 =:= "fxshr" -> xaire_rt_fx(Bname, Vals, Dgen);
+                AlCase_4 when AlCase_4 =:= "fx+"; AlCase_4 =:= "fx-"; AlCase_4 =:= "fx*"; AlCase_4 =:= "fx/"; AlCase_4 =:= "fxmod"; AlCase_4 =:= "fx<"; AlCase_4 =:= "fx>"; AlCase_4 =:= "fx<="; AlCase_4 =:= "fx>="; AlCase_4 =:= "fx="; AlCase_4 =:= "fxand"; AlCase_4 =:= "fxor"; AlCase_4 =:= "fxxor"; AlCase_4 =:= "fxshl"; AlCase_4 =:= "fxshr"; AlCase_4 =:= "fxmulhi" -> xaire_rt_fx(Bname, Vals, Dgen);
                 _ -> Rname = xaire_packed_builtin_label(Bname, 0, nil),
                 Pspec = xaire_packed_rt_spec(Rname),
                 case (not (Pspec =:= nil orelse Pspec =:= [])) of

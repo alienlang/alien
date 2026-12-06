@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1718,182 +1718,6 @@ func xaAirH2lEmitStrByte(sOp any, idxOp any, isI64Idx any, knownStr any, knownFi
 		dst,
 		st,
 	)
-}
-
-// Share tag and index guards between byte reads and unaligned little-endian u32 reads.
-func xaAirH2lEmitStrWord(sOp any, idxOp any, isI64Idx any, knownStr any, knownFixIdx any, constK any, ty any, rtn any, dst any, st any) any {
-	src := xaAirH2lStSrc(st)
-	hasConstK := (!(constK == nil))
-	idxKnown := alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) })
-	brf := xaAirH2lFreshBlk(st)
-	fblk := alHead(brf)
-	brs := xaAirH2lFreshBlk(alTail(brf))
-	sblk := alHead(brs)
-	brj := xaAirH2lFreshBlk(alTail(brs))
-	jblk := alHead(brj)
-	st1 := alTail(brj)
-	st4 := func() any {
-		if (alTruthy(knownStr) && alTruthy(idxKnown)) {
-			return st1
-		} else if alTruthy(knownStr) {
-			brl := xaAirH2lFreshBlk(st1)
-			lblk := alHead(brl)
-			wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{idxOp}, alTail(brl))
-			itr := xaAirH2lEmitFresh(
-				"i64",
-				"l.and",
-				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 7}},
-				alTail(wir),
-			)
-			ifr := xaAirH2lEmitFresh(
-				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), alHead(itr)}, []any{alSym("imm-i"), 0}},
-				alTail(itr),
-			)
-			s0 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ifr), lblk, nil, sblk, nil, src), alTail(ifr))
-			return xaAirH2lOpenBlk(lblk, nil, nil, s0)
-		} else {
-			brl := xaAirH2lFreshBlk(st1)
-			lblk := alHead(brl)
-			wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{sOp}, alTail(brl))
-			tgr := xaAirH2lEmitFresh(
-				"i64",
-				"l.and",
-				[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
-				alTail(wr),
-			)
-			i2r := xaAirH2lEmitFresh(
-				"b1",
-				"l.eq",
-				[]any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 2}},
-				alTail(tgr),
-			)
-			s0 := func() any {
-				if alTruthy(idxKnown) {
-					return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(i2r), lblk, nil, sblk, nil, src), alTail(i2r))
-				} else {
-					brix := xaAirH2lFreshBlk(alTail(i2r))
-					ixblk := alHead(brix)
-					s0a := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(i2r), ixblk, nil, sblk, nil, src), alTail(brix))
-					s0b := xaAirH2lOpenBlk(ixblk, nil, nil, s0a)
-					wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{idxOp}, s0b)
-					itr := xaAirH2lEmitFresh(
-						"i64",
-						"l.and",
-						[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 7}},
-						alTail(wir),
-					)
-					ifr := xaAirH2lEmitFresh(
-						"b1",
-						"l.eq",
-						[]any{[]any{alSym("var"), alHead(itr)}, []any{alSym("imm-i"), 0}},
-						alTail(itr),
-					)
-					return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ifr), lblk, nil, sblk, nil, src), alTail(ifr))
-				}
-			}()
-			return xaAirH2lOpenBlk(lblk, nil, nil, s0)
-		}
-	}()
-	uir := func() any {
-		if alTruthy(hasConstK) {
-			return alCons([]any{alSym("imm-i"), constK}, st4)
-		} else if alTruthy(isI64Idx) {
-			return alCons(idxOp, st4)
-		} else {
-			wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{idxOp}, st4)
-			sr := xaAirH2lEmitFresh(
-				"i64",
-				"l.sar",
-				[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
-				alTail(wir),
-			)
-			return alCons([]any{alSym("var"), alHead(sr)}, alTail(sr))
-		}
-	}()
-	uiOp := alHead(uir)
-	lr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sOp, []any{alSym("imm-i"), 6}},
-		alTail(uir),
-	)
-	bndr := func() any {
-		if alEqual(ty, "i8") {
-			return xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
-		} else {
-			first := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
-			more := xaAirH2lFreshBlk(alTail(first))
-			sb := func() any {
-				__th_1 := alTail(more)
-				__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(first), alHead(more), nil, sblk, nil, src), __th_1)
-				return xaAirH2lOpenBlk(alHead(more), nil, nil, __th_2)
-			}()
-			last := xaAirH2lEmitFresh("i64", "l.add", []any{uiOp, []any{alSym("imm-i"), 3}}, sb)
-			return xaAirH2lEmitFresh(
-				"b1",
-				"l.ult",
-				[]any{[]any{alSym("var"), alHead(last)}, []any{alSym("var"), alHead(lr)}},
-				alTail(last),
-			)
-		}
-	}()
-	st5 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, sblk, nil, src), alTail(bndr))
-	st6 := xaAirH2lOpenBlk(fblk, nil, nil, st5)
-	b8r := func() any {
-		if alTruthy(hasConstK) {
-			return xaAirH2lEmitFresh(
-				ty,
-				"l.load",
-				[]any{[]any{alSym("imm-type"), ty}, sOp, []any{alSym("imm-i"), (14 + constK)}},
-				st6,
-			)
-		} else {
-			return xaAirH2lEmitFresh(
-				ty,
-				"l.loadx",
-				[]any{
-					[]any{alSym("imm-type"), ty},
-					sOp,
-					uiOp,
-					[]any{alSym("imm-i"), 1},
-					[]any{alSym("imm-i"), 14},
-				},
-				st6,
-			)
-		}
-	}()
-	zr := xaAirH2lEmitFresh(
-		"i64",
-		"l.zext",
-		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(b8r)}},
-		alTail(b8r),
-	)
-	shr := xaAirH2lEmitFresh(
-		"i64",
-		"l.shl",
-		[]any{[]any{alSym("var"), alHead(zr)}, []any{alSym("imm-i"), 3}},
-		alTail(zr),
-	)
-	fwr := xaAirH2lEmitFreshAttrs(
-		"val",
-		"l.fix.word",
-		[]any{[]any{alSym("var"), alHead(shr)}},
-		[]any{[]any{"tag0", true}},
-		alTail(shr),
-	)
-	st7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr)}, src), alTail(fwr))
-	st8 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st7)
-	boxr := func() any { if alTruthy(isI64Idx) { return xaAirH2lBoxI64Idx(idxOp, st8) }; return alCons(idxOp, st8) }()
-	svr := xaAirH2lEmitFresh(
-		"val",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), rtn}, sOp, alHead(boxr)},
-		alTail(boxr),
-	)
-	st9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
-	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st9)
 }
 
 // Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
@@ -3671,16 +3495,6 @@ func xaAirH2lLowerRtPushByte(args any, valtbl any, blocks any, st0 any, kmap any
 	return xaAirH2lEmitStrbufPushByte(args, kf, dst, st0)
 }
 
-// Fold a proven nonnegative index before lowering a four-byte string read.
-// local
-func xaAirH2lLowerRtU32At(args any, valtbl any, blocks any, st0 any, dst any, ak2 any, cname any) any {
-	idx := nth(2, args)
-	c := xaAirH2lConstFixnum(idx, valtbl, blocks)
-	ck := xaAirH2lConstNonnegIdx(idx, nil, c, 268435450)
-	kf := alOr(alEqual(ak2, "fix"), func() any { return xaAirH2lOpKnownFixP(idx, valtbl, blocks) })
-	return xaAirH2lEmitStrWord(nth(1, args), idx, nil, true, kf, ck, "i32", cname, dst, st0)
-}
-
 // Resolve string and fixnum kind facts before entering the inline whitespace scan.
 // local
 func xaAirH2lLowerRtSkipWs(origArgs any, args any, valtbl any, blocks any, st0 any, kmap any, dst any, ak1 any, ak2 any) any {
@@ -3928,12 +3742,8 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
 		alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
 		return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2)
-	} else if (alEqual(cname, "rt_b_bytes_u32_at") &&
-		(xaListLen(args) == 3) &&
-		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
-		alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
-		alTruthy(xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string"))) {
-		return xaAirH2lLowerRtU32At(args, valtbl, blocks, st0, dst, ak2, cname)
+	} else if alTruthy(xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst)) {
+		return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
 	} else if (alEqual(cname, "rt_b_bytes_skip_ws") &&
 		(xaListLen(args) == 3) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&

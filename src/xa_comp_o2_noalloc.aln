@@ -31,12 +31,12 @@
 (def xa-o2-noalloc-builtin2-p (hn args hasraw)
   (if (equal hn "vec-ref")
     (equal (nth 1 args) 0)
-    (xa-str-in hn
+    (or (xa-word-pure2-p hn) (xa-str-in hn
       "eq" "fx+" "fx-" "fx*" "fx/" "fxmod"
       "fx<" "fx>" "fx<=" "fx>=" "fx="
       "fxand" "fxor" "fxxor" "fxshl" "fxshr"
       "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-      "i32-vec-ref" "u8-vec-ref")))
+      "i32-vec-ref" "u8-vec-ref"))))
 
 ;; Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
 (def xa-o2-noalloc-builtin-p (hn args hasraw)

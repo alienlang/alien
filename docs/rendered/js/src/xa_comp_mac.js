@@ -949,7 +949,7 @@ function xaBuiltinInfoB(name) {
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1030,7 +1030,7 @@ function xaBuiltinInfoFx(name) {
   } else if (al_equal(name, "fxshr")) {
     return [2n, "rt_b_fxshr", "rt_clo_fxshr"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1449,7 +1449,7 @@ function xaBuiltinInfoSt(name) {
   } else if (al_equal(name, "string-join")) {
     return [2n, "rt_b_string_join", "rt_clo_string_join"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -3571,7 +3571,8 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
+    if ((al_truthy(xaWordPure2P(hname)) ||
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8")))) {
       return 1n;
     } else {
       return 0n;

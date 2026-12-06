@@ -927,6 +927,15 @@
         (if (!= (and (or wa wb) 7) 0) (tailcall "rt_err_not_num_val"))
         (ret (i64->val (shl (sar (sar wa 3) (sar wb 3)) 3)))))
 
+    ;; High half of the exact fixnum product, floor(a * b / 2^60): the tagged words multiply to 64 * a * b, so
+    ;; the signed high word is floor(a * b / 2^58); doubling it and clearing the low three bits retags it (the
+    ;; `and -8` form alien-ir-verify proves a fixnum). Only a = b = -2^60 wraps, to -2^60, like fx*.
+    (routine "rt_b_fxmulhi" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let ((wa i64 (val->i64 a)) (wb i64 (val->i64 b)))
+        (if (!= (and (or wa wb) 7) 0) (tailcall "rt_err_not_num_val"))
+        (ret (fix-word (and (shl (mulh wa wb) 1) -8)))))
+
     (routine "rt_b_numberp" ((x val)) -> (val)
       (attrs noguard)
       (let ((tg i64 (and (val->i64 x) 7)))

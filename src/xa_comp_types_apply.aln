@@ -891,7 +891,7 @@
                 (t1 (nth 1 arg_vals)))
             (if (and (or (null t0) (equal t0 "i64")) (or (null t1) (equal t1 "i64")))
               (cond
-                ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor" "fxshl" "fxshr") "i64")
+                ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor" "fxshl" "fxshr" "fxmulhi") "i64")
                 ((xa-str-in hn "fx=" "fx<" "fx>" "fx<=" "fx>=") "bool")
                 (t 'slow))
               'slow)))

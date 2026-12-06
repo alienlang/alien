@@ -964,12 +964,22 @@ func xalBuiltinArityProblem(hd any, args any) any {
 	}
 }
 
-// Reserve native byte primitives without admitting them to the Lean model (Alien strings can contain arbitrary bytes).
+// Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
+// bytes; the word loads, strbuf integer appends and fxmulhi have no AVal definition yet).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
 	return (alEq(op, alSym("bytes-find-non-ascii")) ||
 		alEq(op, alSym("u8-vec-copy-str")) ||
-		alEq(op, alSym("strbuf-push-backref!")))
+		alEq(op, alSym("strbuf-push-backref!")) ||
+		alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"):
+				return true
+			default:
+				return nil
+			}
+		}()))
 }
 
 // Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
@@ -1929,7 +1939,7 @@ func xalCheckPureRegularCall(hd any, expr any, bnd any, rem any, ctx any, allowe
 	if ((!(effects == nil)) && alHas(effects, hd)) {
 		return alCons(nil, alCat("purity violation in ", ctx, ": pure code cannot call effectful function ", alStr(hd), " (", alGet(effects, hd), ")"))
 	} else if (alTruthy(xalUnmodeledBytesP(hd)) && (!(alHas(bnd, hd)))) {
-		return alCons(nil, alCat("No Lean model for native byte primitive ", alStr(hd), " in ", ctx))
+		return alCons(nil, alCat("No Lean model for native primitive ", alStr(hd), " in ", ctx))
 	} else if (alEq(hd, alSym("ffi-callback")) && (!(alHas(bnd, hd)))) {
 		return alCons(nil, alCat("purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi"))
 	} else if (alTruthy(xalProperListP(alTail(expr))) &&

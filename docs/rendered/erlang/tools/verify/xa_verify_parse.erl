@@ -1135,7 +1135,7 @@ xan_pure_builtin_p(Op) ->
         _ -> nil
     end.
 
-%% Reserve the native byte primitives without treating them as proved or exempting their range checks.
+%% Reserve the native byte and word primitives without treating them as proved or exempting their range checks.
 xan_reserved_op_p(Sym) ->
     case xan_special_head_p(Sym) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1146,7 +1146,18 @@ xan_reserved_op_p(Sym) ->
                     case xan_impure_op_p(Sym) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            ((Sym =:= 'bytes-find-non-ascii') orelse (Sym =:= 'u8-vec-copy-str'))
+                            case (Sym =:= 'bytes-find-non-ascii') of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Sym =:= 'u8-vec-copy-str') of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case Sym of
+                                                AlCase_1 when AlCase_1 =:= 'bytes-u16-at'; AlCase_1 =:= 'bytes-u56-at'; AlCase_1 =:= 'bytes-u16be-at'; AlCase_1 =:= 'bytes-u32be-at'; AlCase_1 =:= fxmulhi; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!' -> true;
+                                                _ -> nil
+                                            end
+                                    end
+                            end
                     end
             end
     end.

@@ -1309,7 +1309,20 @@ function xaGtypApcvFastBi(hn: unknown, argc: unknown, arg_vals: unknown, state: 
           const t0 = nth(0n, arg_vals);
           const t1 = nth(1n, arg_vals);
           if ((((t0 === null) || al_equal(t0, "i64")) && ((t1 === null) || al_equal(t1, "i64")))) {
-            if (al_truthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr"))) {
+            if (al_truthy(xaStrIn(
+              hn,
+              "fx+",
+              "fx-",
+              "fx*",
+              "fx/",
+              "fxmod",
+              "fxand",
+              "fxor",
+              "fxxor",
+              "fxshl",
+              "fxshr",
+              "fxmulhi"
+            ))) {
               return "i64";
             } else if (al_truthy(xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>="))) {
               return "bool";

@@ -438,6 +438,14 @@ def xaire_builtin_rt_alias(bname: str) -> str | None:
             return "rt_b_strbuf_push_i64"
         case "strbuf-push-backref!":
             return "rt_b_strbuf_push_backref"
+        case "strbuf-push-u16!":
+            return "rt_b_strbuf_push_u16"
+        case "strbuf-push-u32!":
+            return "rt_b_strbuf_push_u32"
+        case "strbuf-push-u56!":
+            return "rt_b_strbuf_push_u56"
+        case "strbuf-push-u64!":
+            return "rt_b_strbuf_push_u64"
         case "strbuf-clear!":
             return "rt_b_strbuf_clear"
         case "vec-len":
@@ -641,7 +649,7 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
                             )
                     )((lambda __xar_k: ("closure" if al_equal(__xar_k, "functionp") else ("string" if al_equal(__xar_k, "stringp") else ("map" if al_equal(__xar_k, "mapp") else ("fix" if al_equal(__xar_k, "fixnump") else al_sub(bname, 0, al_wrap((al_len(bname) - 1))))))))(bname))
                 )
-            case "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr":
+            case "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr" | "fxmulhi":
                 return xaire_rt_fx(bname, vals, dgen)
             case _:
                 rname = xaire_packed_builtin_label(bname, 0, None)

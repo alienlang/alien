@@ -447,6 +447,18 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "strbuf-push-backref!" => {
             "rt_b_strbuf_push_backref"
         }
+        "strbuf-push-u16!" => {
+            "rt_b_strbuf_push_u16"
+        }
+        "strbuf-push-u32!" => {
+            "rt_b_strbuf_push_u32"
+        }
+        "strbuf-push-u56!" => {
+            "rt_b_strbuf_push_u56"
+        }
+        "strbuf-push-u64!" => {
+            "rt_b_strbuf_push_u64"
+        }
         "strbuf-clear!" => {
             "rt_b_strbuf_clear"
         }
@@ -742,7 +754,7 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeState) 
                     }
                 )
             }
-            "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr" => {
+            "fx+" | "fx-" | "fx*" | "fx/" | "fxmod" | "fx<" | "fx>" | "fx<=" | "fx>=" | "fx=" | "fxand" | "fxor" | "fxxor" | "fxshl" | "fxshr" | "fxmulhi" => {
                 xaire_rt_fx(bname, vals, dgen)
             }
             _ => {

@@ -667,7 +667,21 @@ func xaAirRtBcloTable() any {
 		},
 		m2,
 	)
-	return m3
+	m4 := xaAirRtBcloAddSpecs(
+		[]any{
+			[]any{"bytes_u16_at", 2},
+			[]any{"bytes_u56_at", 2},
+			[]any{"bytes_u16be_at", 2},
+			[]any{"bytes_u32be_at", 2},
+			[]any{"fxmulhi", 2},
+			[]any{"strbuf_push_u16", 2},
+			[]any{"strbuf_push_u32", 2},
+			[]any{"strbuf_push_u56", 2},
+			[]any{"strbuf_push_u64", 2},
+		},
+		m3,
+	)
+	return m4
 }
 
 // Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).

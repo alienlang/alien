@@ -215,420 +215,428 @@ func xaBeA64RtVariadicP(rtName string) bool {
 
 // Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 func xaBeA64RtNogcP(rtName string) bool {
-	__xar_case_k := alLen(rtName)
-	switch __xar_case_k {
-	case 6:
-		return alEqual(rtName, "rt_cmp")
-	case 7:
-		return (alEqual(rtName, "rt_b_eq") ||
-			alEqual(rtName, "rt_b_lt") ||
-			alEqual(rtName, "rt_b_gt") ||
-			alEqual(rtName, "rt_b_le") ||
-			alEqual(rtName, "rt_b_ge"))
-	case 8:
-		return (alEqual(rtName, "rt_b_not") ||
-			alEqual(rtName, "rt_cmp_i") ||
-			alEqual(rtName, "rt_b_len") ||
-			alEqual(rtName, "rt_b_nth"))
-	case 9:
-		return (alEqual(rtName, "rt_b_fxor") ||
-			alEqual(rtName, "rt_b_null") ||
-			alEqual(rtName, "rt_b_vecp") ||
-			alEqual(rtName, "rt_b_mapp") ||
-			alEqual(rtName, "rt_b_pidp") ||
-			alEqual(rtName, "rt_b_f64p"))
-	case 10:
-		return (alEqual(rtName, "rt_b_fx_lt") ||
-			alEqual(rtName, "rt_b_fx_gt") ||
-			alEqual(rtName, "rt_b_fx_le") ||
-			alEqual(rtName, "rt_b_fx_ge") ||
-			alEqual(rtName, "rt_b_fx_eq") ||
-			alEqual(rtName, "rt_b_fxand") ||
-			alEqual(rtName, "rt_b_fxxor") ||
-			alEqual(rtName, "rt_b_fxshl") ||
-			alEqual(rtName, "rt_b_fxshr") ||
-			alEqual(rtName, "rt_b_pairp") ||
-			alEqual(rtName, "rt_b_equal") ||
-			alEqual(rtName, "rt_el_core"))
-	case 11:
-		return (alEqual(rtName, "rt_b_fx_add") ||
-			alEqual(rtName, "rt_b_fx_sub") ||
-			alEqual(rtName, "rt_b_fx_mul") ||
-			alEqual(rtName, "rt_b_fx_div") ||
-			alEqual(rtName, "rt_b_fx_mod") ||
-			alEqual(rtName, "rt_b_slicep") ||
-			alEqual(rtName, "rt_b_length") ||
-			alEqual(rtName, "rt_b_f64_lt") ||
-			alEqual(rtName, "rt_b_f64_gt") ||
-			alEqual(rtName, "rt_b_f64_eq") ||
-			alEqual(rtName, "rt_rem_slot") ||
-			alEqual(rtName, "rt_b_num_eq") ||
-			alEqual(rtName, "rt_f64_both"))
-	case 12:
-		return (alEqual(rtName, "rt_b_symbolp") ||
-			alEqual(rtName, "rt_b_stringp") ||
-			alEqual(rtName, "rt_b_numberp") ||
-			alEqual(rtName, "rt_b_futurep") ||
-			alEqual(rtName, "rt_b_u8_vecp") ||
-			alEqual(rtName, "rt_b_vec_len") ||
-			alEqual(rtName, "rt_b_map_len") ||
-			alEqual(rtName, "rt_slice_chk") ||
-			alEqual(rtName, "rt_b_map_has") ||
-			alEqual(rtName, "rt_b_map_get") ||
-			alEqual(rtName, "rt_f64_unbox"))
-	case 13:
-		return (alEqual(rtName, "rt_b_fx_sub_v") ||
-			alEqual(rtName, "rt_b_f64_vecp") ||
-			alEqual(rtName, "rt_b_i64_vecp") ||
-			alEqual(rtName, "rt_b_f32_vecp") ||
-			alEqual(rtName, "rt_b_i32_vecp") ||
-			alEqual(rtName, "rt_equal_bool") ||
-			alEqual(rtName, "rt_b_slice_eq") ||
-			alEqual(rtName, "rt_val_to_i64") ||
-			alEqual(rtName, "rt_ryu_ent_mv") ||
-			alEqual(rtName, "rt_ryu_format"))
-	case 14:
-		return (alEqual(rtName, "rt_b_functionp") ||
-			alEqual(rtName, "rt_b_slice_len") ||
-			alEqual(rtName, "rt_b_char_code") ||
-			alEqual(rtName, "rt_b_slice_ref") ||
-			alEqual(rtName, "rt_arena_enter") ||
-			alEqual(rtName, "rt_big_cmp_abs"))
-	case 15:
-		return (alEqual(rtName, "rt_b_u8_vec_len") ||
-			alEqual(rtName, "rt_b_u8_vec_ref") ||
-			alEqual(rtName, "rt_b_u8_vec_sum") ||
-			alEqual(rtName, "rt_str_range_eq") ||
-			alEqual(rtName, "rt_b_bytes_byte") ||
-			alEqual(rtName, "rt_b_unix_close"))
-	case 16:
-		return (alEqual(rtName, "rt_b_f64_vec_len") ||
-			alEqual(rtName, "rt_b_i64_vec_len") ||
-			alEqual(rtName, "rt_b_f32_vec_len") ||
-			alEqual(rtName, "rt_b_i32_vec_len") ||
-			alEqual(rtName, "rt_b_string_find") ||
-			alEqual(rtName, "rt_b_i32_vec_ref") ||
-			alEqual(rtName, "rt_b_u8_vec_find") ||
-			alEqual(rtName, "rt_b_map_get_raw") ||
-			alEqual(rtName, "rt_b_map_has_raw") ||
-			alEqual(rtName, "rt_arena_exit_mv"))
-	case 17:
-		return (alEqual(rtName, "rt_b_char_code_at") ||
-			alEqual(rtName, "rt_b_string_eq_at") ||
-			alEqual(rtName, "rt_b_bytes_u32_at") ||
-			alEqual(rtName, "rt_val_to_raw_i64") ||
-			alEqual(rtName, "rt_w1d_in_nursery"))
-	case 18:
-		return (alEqual(rtName, "rt_b_string_length") ||
-			alEqual(rtName, "rt_b_bytes_skip_ws") ||
-			alEqual(rtName, "rt_arena_unwind_to") ||
-			alEqual(rtName, "rt_b_recv_deadline"))
-	case 19:
-		return (alEqual(rtName, "rt_b_recv_stash_put") || alEqual(rtName, "rt_b_shm_ring_close"))
-	case 20:
-		return (alEqual(rtName, "rt_map_get_str_range") ||
-			alEqual(rtName, "rt_b_map_get_sym_raw") ||
-			alEqual(rtName, "rt_b_map_has_sym_raw") ||
-			alEqual(rtName, "rt_b_bytes_find_byte") ||
-			alEqual(rtName, "rt_b_recv_stash_take") ||
-			alEqual(rtName, "rt_b_shm_ring_attach"))
-	case 22:
-		return alEqual(rtName, "rt_sha256_blocks_shani")
-	case 24:
-		return alEqual(rtName, "rt_arena_unwind_to_depth")
-	case 25:
-		return alEqual(rtName, "rt_b_bytes_find_non_ascii")
-	default:
-		return nil
+	if alTruthy(xaWordRtNogcP(rtName)) {
+		return true
+	} else {
+		__xar_case_k := alLen(rtName)
+		switch __xar_case_k {
+		case 6:
+			return alEqual(rtName, "rt_cmp")
+		case 7:
+			return (alEqual(rtName, "rt_b_eq") ||
+				alEqual(rtName, "rt_b_lt") ||
+				alEqual(rtName, "rt_b_gt") ||
+				alEqual(rtName, "rt_b_le") ||
+				alEqual(rtName, "rt_b_ge"))
+		case 8:
+			return (alEqual(rtName, "rt_b_not") ||
+				alEqual(rtName, "rt_cmp_i") ||
+				alEqual(rtName, "rt_b_len") ||
+				alEqual(rtName, "rt_b_nth"))
+		case 9:
+			return (alEqual(rtName, "rt_b_fxor") ||
+				alEqual(rtName, "rt_b_null") ||
+				alEqual(rtName, "rt_b_vecp") ||
+				alEqual(rtName, "rt_b_mapp") ||
+				alEqual(rtName, "rt_b_pidp") ||
+				alEqual(rtName, "rt_b_f64p"))
+		case 10:
+			return (alEqual(rtName, "rt_b_fx_lt") ||
+				alEqual(rtName, "rt_b_fx_gt") ||
+				alEqual(rtName, "rt_b_fx_le") ||
+				alEqual(rtName, "rt_b_fx_ge") ||
+				alEqual(rtName, "rt_b_fx_eq") ||
+				alEqual(rtName, "rt_b_fxand") ||
+				alEqual(rtName, "rt_b_fxxor") ||
+				alEqual(rtName, "rt_b_fxshl") ||
+				alEqual(rtName, "rt_b_fxshr") ||
+				alEqual(rtName, "rt_b_pairp") ||
+				alEqual(rtName, "rt_b_equal") ||
+				alEqual(rtName, "rt_el_core"))
+		case 11:
+			return (alEqual(rtName, "rt_b_fx_add") ||
+				alEqual(rtName, "rt_b_fx_sub") ||
+				alEqual(rtName, "rt_b_fx_mul") ||
+				alEqual(rtName, "rt_b_fx_div") ||
+				alEqual(rtName, "rt_b_fx_mod") ||
+				alEqual(rtName, "rt_b_slicep") ||
+				alEqual(rtName, "rt_b_length") ||
+				alEqual(rtName, "rt_b_f64_lt") ||
+				alEqual(rtName, "rt_b_f64_gt") ||
+				alEqual(rtName, "rt_b_f64_eq") ||
+				alEqual(rtName, "rt_rem_slot") ||
+				alEqual(rtName, "rt_b_num_eq") ||
+				alEqual(rtName, "rt_f64_both"))
+		case 12:
+			return (alEqual(rtName, "rt_b_symbolp") ||
+				alEqual(rtName, "rt_b_stringp") ||
+				alEqual(rtName, "rt_b_numberp") ||
+				alEqual(rtName, "rt_b_futurep") ||
+				alEqual(rtName, "rt_b_u8_vecp") ||
+				alEqual(rtName, "rt_b_vec_len") ||
+				alEqual(rtName, "rt_b_map_len") ||
+				alEqual(rtName, "rt_slice_chk") ||
+				alEqual(rtName, "rt_b_map_has") ||
+				alEqual(rtName, "rt_b_map_get") ||
+				alEqual(rtName, "rt_f64_unbox"))
+		case 13:
+			return (alEqual(rtName, "rt_b_fx_sub_v") ||
+				alEqual(rtName, "rt_b_f64_vecp") ||
+				alEqual(rtName, "rt_b_i64_vecp") ||
+				alEqual(rtName, "rt_b_f32_vecp") ||
+				alEqual(rtName, "rt_b_i32_vecp") ||
+				alEqual(rtName, "rt_equal_bool") ||
+				alEqual(rtName, "rt_b_slice_eq") ||
+				alEqual(rtName, "rt_val_to_i64") ||
+				alEqual(rtName, "rt_ryu_ent_mv") ||
+				alEqual(rtName, "rt_ryu_format"))
+		case 14:
+			return (alEqual(rtName, "rt_b_functionp") ||
+				alEqual(rtName, "rt_b_slice_len") ||
+				alEqual(rtName, "rt_b_char_code") ||
+				alEqual(rtName, "rt_b_slice_ref") ||
+				alEqual(rtName, "rt_arena_enter") ||
+				alEqual(rtName, "rt_big_cmp_abs"))
+		case 15:
+			return (alEqual(rtName, "rt_b_u8_vec_len") ||
+				alEqual(rtName, "rt_b_u8_vec_ref") ||
+				alEqual(rtName, "rt_b_u8_vec_sum") ||
+				alEqual(rtName, "rt_str_range_eq") ||
+				alEqual(rtName, "rt_b_bytes_byte") ||
+				alEqual(rtName, "rt_b_unix_close"))
+		case 16:
+			return (alEqual(rtName, "rt_b_f64_vec_len") ||
+				alEqual(rtName, "rt_b_i64_vec_len") ||
+				alEqual(rtName, "rt_b_f32_vec_len") ||
+				alEqual(rtName, "rt_b_i32_vec_len") ||
+				alEqual(rtName, "rt_b_string_find") ||
+				alEqual(rtName, "rt_b_i32_vec_ref") ||
+				alEqual(rtName, "rt_b_u8_vec_find") ||
+				alEqual(rtName, "rt_b_map_get_raw") ||
+				alEqual(rtName, "rt_b_map_has_raw") ||
+				alEqual(rtName, "rt_arena_exit_mv"))
+		case 17:
+			return (alEqual(rtName, "rt_b_char_code_at") ||
+				alEqual(rtName, "rt_b_string_eq_at") ||
+				alEqual(rtName, "rt_b_bytes_u32_at") ||
+				alEqual(rtName, "rt_val_to_raw_i64") ||
+				alEqual(rtName, "rt_w1d_in_nursery"))
+		case 18:
+			return (alEqual(rtName, "rt_b_string_length") ||
+				alEqual(rtName, "rt_b_bytes_skip_ws") ||
+				alEqual(rtName, "rt_arena_unwind_to") ||
+				alEqual(rtName, "rt_b_recv_deadline"))
+		case 19:
+			return (alEqual(rtName, "rt_b_recv_stash_put") || alEqual(rtName, "rt_b_shm_ring_close"))
+		case 20:
+			return (alEqual(rtName, "rt_map_get_str_range") ||
+				alEqual(rtName, "rt_b_map_get_sym_raw") ||
+				alEqual(rtName, "rt_b_map_has_sym_raw") ||
+				alEqual(rtName, "rt_b_bytes_find_byte") ||
+				alEqual(rtName, "rt_b_recv_stash_take") ||
+				alEqual(rtName, "rt_b_shm_ring_attach"))
+		case 22:
+			return alEqual(rtName, "rt_sha256_blocks_shani")
+		case 24:
+			return alEqual(rtName, "rt_arena_unwind_to_depth")
+		case 25:
+			return alEqual(rtName, "rt_b_bytes_find_non_ascii")
+		default:
+			return nil
+		}
 	}
 }
 
 // Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 func xaBeA64RtFixedArity1(rtName any) any {
-	__xar_case_k := alLen(rtName)
-	switch __xar_case_k {
-	case 6:
-		if alEqual(rtName, "rt_neg") {
-			return 1
-		} else if alEqual(rtName, "rt_cmp") {
-			return 2
-		} else {
-			return -1
+	if alTruthy(xaWordRtArity2P(rtName)) {
+		return 2
+	} else {
+		__xar_case_k := alLen(rtName)
+		switch __xar_case_k {
+		case 6:
+			if alEqual(rtName, "rt_neg") {
+				return 1
+			} else if alEqual(rtName, "rt_cmp") {
+				return 2
+			} else {
+				return -1
+			}
+		case 7:
+			if (alEqual(rtName, "rt_add2") ||
+				alEqual(rtName, "rt_b_at") ||
+				alEqual(rtName, "rt_b_eq") ||
+				alEqual(rtName, "rt_b_ge") ||
+				alEqual(rtName, "rt_b_gt") ||
+				alEqual(rtName, "rt_b_le") ||
+				alEqual(rtName, "rt_b_lt") ||
+				alEqual(rtName, "rt_div2") ||
+				alEqual(rtName, "rt_mod2") ||
+				alEqual(rtName, "rt_mul2") ||
+				alEqual(rtName, "rt_sub2")) {
+				return 2
+			} else {
+				return -1
+			}
+		case 8:
+			if (alEqual(rtName, "rt_alloc") ||
+				alEqual(rtName, "rt_b_car") ||
+				alEqual(rtName, "rt_b_cdr") ||
+				alEqual(rtName, "rt_b_f64") ||
+				alEqual(rtName, "rt_b_int") ||
+				alEqual(rtName, "rt_b_len") ||
+				alEqual(rtName, "rt_b_not") ||
+				alEqual(rtName, "rt_b_str") ||
+				alEqual(rtName, "rt_b_sym")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_elt") || alEqual(rtName, "rt_b_nth") || alEqual(rtName, "rt_cmp_i")) {
+				return 2
+			} else if alEqual(rtName, "rt_b_put") {
+				return 3
+			} else {
+				return -1
+			}
+		case 9:
+			if (alEqual(rtName, "rt_b_recv") || alEqual(rtName, "rt_b_self")) {
+				return 0
+			} else if (alEqual(rtName, "rt_b_caar") ||
+				alEqual(rtName, "rt_b_cadr") ||
+				alEqual(rtName, "rt_b_cdar") ||
+				alEqual(rtName, "rt_b_cddr") ||
+				alEqual(rtName, "rt_b_f64p") ||
+				alEqual(rtName, "rt_b_mapp") ||
+				alEqual(rtName, "rt_b_null") ||
+				alEqual(rtName, "rt_b_pidp") ||
+				alEqual(rtName, "rt_b_vecp")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_cons") ||
+				alEqual(rtName, "rt_b_fxor") ||
+				alEqual(rtName, "rt_b_pmap") ||
+				alEqual(rtName, "rt_b_send")) {
+				return 2
+			} else {
+				return -1
+			}
+		case 10:
+			if (alEqual(rtName, "rt_b_force") ||
+				alEqual(rtName, "rt_b_pairp") ||
+				alEqual(rtName, "rt_f64_box")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_assoc") ||
+				alEqual(rtName, "rt_b_equal") ||
+				alEqual(rtName, "rt_b_fx_eq") ||
+				alEqual(rtName, "rt_b_fx_ge") ||
+				alEqual(rtName, "rt_b_fx_gt") ||
+				alEqual(rtName, "rt_b_fx_le") ||
+				alEqual(rtName, "rt_b_fx_lt") ||
+				alEqual(rtName, "rt_b_fxand") ||
+				alEqual(rtName, "rt_b_fxshl") ||
+				alEqual(rtName, "rt_b_fxshr") ||
+				alEqual(rtName, "rt_b_fxxor") ||
+				alEqual(rtName, "rt_b_spawn")) {
+				return 2
+			} else if alEqual(rtName, "rt_b_slice") {
+				return 3
+			} else if alEqual(rtName, "rt_b_pfold") {
+				return 4
+			} else {
+				return -1
+			}
+		case 11:
+			if (alEqual(rtName, "rt_b_future") ||
+				alEqual(rtName, "rt_b_length") ||
+				alEqual(rtName, "rt_b_sha256") ||
+				alEqual(rtName, "rt_b_slicep") ||
+				alEqual(rtName, "rt_b_xa_try")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_f64_eq") ||
+				alEqual(rtName, "rt_b_f64_gt") ||
+				alEqual(rtName, "rt_b_f64_lt") ||
+				alEqual(rtName, "rt_b_fx_add") ||
+				alEqual(rtName, "rt_b_fx_div") ||
+				alEqual(rtName, "rt_b_fx_mod") ||
+				alEqual(rtName, "rt_b_fx_mul") ||
+				alEqual(rtName, "rt_b_fx_sub") ||
+				alEqual(rtName, "rt_b_member") ||
+				alEqual(rtName, "rt_b_num_eq") ||
+				alEqual(rtName, "rt_rem_slot")) {
+				return 2
+			} else if alEqual(rtName, "rt_call_clo") {
+				return 3
+			} else {
+				return -1
+			}
+		case 12:
+			if (alEqual(rtName, "rt_b_futurep") ||
+				alEqual(rtName, "rt_b_map_len") ||
+				alEqual(rtName, "rt_b_monitor") ||
+				alEqual(rtName, "rt_b_numberp") ||
+				alEqual(rtName, "rt_b_par_run") ||
+				alEqual(rtName, "rt_b_reverse") ||
+				alEqual(rtName, "rt_b_stringp") ||
+				alEqual(rtName, "rt_b_symbolp") ||
+				alEqual(rtName, "rt_b_u8_vecp") ||
+				alEqual(rtName, "rt_b_vec_len") ||
+				alEqual(rtName, "rt_f64_unbox")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_f64_add") ||
+				alEqual(rtName, "rt_b_f64_div") ||
+				alEqual(rtName, "rt_b_f64_mul") ||
+				alEqual(rtName, "rt_b_f64_sub") ||
+				alEqual(rtName, "rt_b_map_del") ||
+				alEqual(rtName, "rt_b_map_get") ||
+				alEqual(rtName, "rt_b_map_has") ||
+				alEqual(rtName, "rt_b_vec_ref") ||
+				alEqual(rtName, "rt_vref_f64s") ||
+				alEqual(rtName, "rt_vref_i64s") ||
+				alEqual(rtName, "rt_add2_fold") ||
+				alEqual(rtName, "rt_sub2_fold") ||
+				alEqual(rtName, "rt_mul2_fold")) {
+				return 2
+			} else if (alEqual(rtName, "rt_b_map_put") ||
+				alEqual(rtName, "rt_b_vec_set") ||
+				alEqual(rtName, "rt_slice_chk")) {
+				return 3
+			} else if alEqual(rtName, "rt_alloc_clo") {
+				return 4
+			} else {
+				return -1
+			}
+		case 13:
+			if (alEqual(rtName, "rt_b_cli_args") ||
+				alEqual(rtName, "rt_b_make_map") ||
+				alEqual(rtName, "rt_b_sys_argv")) {
+				return 0
+			} else if (alEqual(rtName, "rt_arena_exit") ||
+				alEqual(rtName, "rt_b_f32_vecp") ||
+				alEqual(rtName, "rt_b_f64_sqrt") ||
+				alEqual(rtName, "rt_b_f64_vecp") ||
+				alEqual(rtName, "rt_b_i32_vecp") ||
+				alEqual(rtName, "rt_b_i64_vecp") ||
+				alEqual(rtName, "rt_b_map_keys") ||
+				alEqual(rtName, "rt_b_sys_stat") ||
+				alEqual(rtName, "rt_i64_to_val") ||
+				alEqual(rtName, "rt_sb_longjmp") ||
+				alEqual(rtName, "rt_u64_to_val") ||
+				alEqual(rtName, "rt_val_to_i64")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_make_pid") ||
+				alEqual(rtName, "rt_b_pmap_vec") ||
+				alEqual(rtName, "rt_b_slice_eq") ||
+				alEqual(rtName, "rt_b_sys_exec") ||
+				alEqual(rtName, "rt_equal_bool")) {
+				return 2
+			} else if alEqual(rtName, "rt_ryu_format") {
+				return 3
+			} else {
+				return -1
+			}
+		case 14:
+			if (alEqual(rtName, "rt_arena_enter") || alEqual(rtName, "rt_b_read_line")) {
+				return 0
+			} else if (alEqual(rtName, "rt_b_bytes_u32") ||
+				alEqual(rtName, "rt_b_bytes_u64") ||
+				alEqual(rtName, "rt_b_char_code") ||
+				alEqual(rtName, "rt_b_functionp") ||
+				alEqual(rtName, "rt_b_mmap_file") ||
+				alEqual(rtName, "rt_b_proc_wait") ||
+				alEqual(rtName, "rt_b_read_file") ||
+				alEqual(rtName, "rt_b_slice_len") ||
+				alEqual(rtName, "rt_b_sys_lstat") ||
+				alEqual(rtName, "rt_b_sys_mkdir")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_map_merge") ||
+				alEqual(rtName, "rt_b_slice_ref") ||
+				alEqual(rtName, "rt_cstr_to_num") ||
+				alEqual(rtName, "rt_str_append2")) {
+				return 2
+			} else if alEqual(rtName, "rt_b_substring") {
+				return 3
+			} else {
+				return -1
+			}
+		case 15:
+			if alEqual(rtName, "rt_b_sys_getcwd") {
+				return 0
+			} else if (alEqual(rtName, "rt_b_bytes_byte") ||
+				alEqual(rtName, "rt_b_f64_to_int") ||
+				alEqual(rtName, "rt_b_f64_to_str") ||
+				alEqual(rtName, "rt_b_parse_lisp") ||
+				alEqual(rtName, "rt_b_proc_spawn") ||
+				alEqual(rtName, "rt_b_sys_unlink") ||
+				alEqual(rtName, "rt_b_u8_vec_len") ||
+				alEqual(rtName, "rt_b_u8_vec_sum") ||
+				alEqual(rtName, "rt_b_unix_close") ||
+				alEqual(rtName, "rt_f64_box_slow") ||
+				alEqual(rtName, "rt_fbip_reverse")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_proc_write") ||
+				alEqual(rtName, "rt_b_string_ref") ||
+				alEqual(rtName, "rt_b_sys_rename") ||
+				alEqual(rtName, "rt_b_u8_vec_ref") ||
+				alEqual(rtName, "rt_b_unix_write") ||
+				alEqual(rtName, "rt_b_write_file") ||
+				alEqual(rtName, "rt_call_clo_vec")) {
+				return 2
+			} else if (alEqual(rtName, "rt_b_u8_vec_set") ||
+				alEqual(rtName, "rt_fbip_map_put") ||
+				alEqual(rtName, "rt_fbip_vec_set")) {
+				return 3
+			} else if (alEqual(rtName, "rt_clone_thread") || alEqual(rtName, "rt_str_range_eq")) {
+				return 4
+			} else {
+				return -1
+			}
+		case 16:
+			if (alEqual(rtName, "rt_arena_exit_mv") || alEqual(rtName, "rt_b_sys_time_ns")) {
+				return 0
+			} else if (alEqual(rtName, "rt_b_f32_vec_len") ||
+				alEqual(rtName, "rt_b_f32_vec_sum") ||
+				alEqual(rtName, "rt_b_f64_vec_len") ||
+				alEqual(rtName, "rt_b_f64_vec_sum") ||
+				alEqual(rtName, "rt_b_format_sexp") ||
+				alEqual(rtName, "rt_b_i32_vec_len") ||
+				alEqual(rtName, "rt_b_i32_vec_sum") ||
+				alEqual(rtName, "rt_b_i64_vec_len") ||
+				alEqual(rtName, "rt_b_i64_vec_sum") ||
+				alEqual(rtName, "rt_b_sys_readdir") ||
+				alEqual(rtName, "rt_b_unix_accept") ||
+				alEqual(rtName, "rt_b_unix_listen") ||
+				alEqual(rtName, "rt_unwind_return")) {
+				return 1
+			} else if (alEqual(rtName, "rt_b_append_file") ||
+				alEqual(rtName, "rt_b_f32_vec_add") ||
+				alEqual(rtName, "rt_b_f32_vec_dot") ||
+				alEqual(rtName, "rt_b_f32_vec_ref") ||
+				alEqual(rtName, "rt_b_f64_vec_add") ||
+				alEqual(rtName, "rt_b_f64_vec_dot") ||
+				alEqual(rtName, "rt_b_f64_vec_mul") ||
+				alEqual(rtName, "rt_b_f64_vec_ref") ||
+				alEqual(rtName, "rt_b_hmac_sha256") ||
+				alEqual(rtName, "rt_b_i32_vec_add") ||
+				alEqual(rtName, "rt_b_i32_vec_dot") ||
+				alEqual(rtName, "rt_b_i32_vec_ref") ||
+				alEqual(rtName, "rt_b_i64_vec_ref") ||
+				alEqual(rtName, "rt_b_map_get_raw") ||
+				alEqual(rtName, "rt_b_map_has_raw") ||
+				alEqual(rtName, "rt_b_node_listen") ||
+				alEqual(rtName, "rt_b_string_join") ||
+				alEqual(rtName, "rt_b_u8_vec_make")) {
+				return 2
+			} else if (alEqual(rtName, "rt_b_f32_vec_set") ||
+				alEqual(rtName, "rt_b_f64_vec_set") ||
+				alEqual(rtName, "rt_b_i32_vec_set") ||
+				alEqual(rtName, "rt_b_i64_vec_set") ||
+				alEqual(rtName, "rt_b_string_find") ||
+				alEqual(rtName, "rt_b_u8_vec_find") ||
+				alEqual(rtName, "rt_b_xa_jit_call")) {
+				return 3
+			} else {
+				return -1
+			}
+		default:
+			return xaBeA64RtFixedArity1G2(rtName)
 		}
-	case 7:
-		if (alEqual(rtName, "rt_add2") ||
-			alEqual(rtName, "rt_b_at") ||
-			alEqual(rtName, "rt_b_eq") ||
-			alEqual(rtName, "rt_b_ge") ||
-			alEqual(rtName, "rt_b_gt") ||
-			alEqual(rtName, "rt_b_le") ||
-			alEqual(rtName, "rt_b_lt") ||
-			alEqual(rtName, "rt_div2") ||
-			alEqual(rtName, "rt_mod2") ||
-			alEqual(rtName, "rt_mul2") ||
-			alEqual(rtName, "rt_sub2")) {
-			return 2
-		} else {
-			return -1
-		}
-	case 8:
-		if (alEqual(rtName, "rt_alloc") ||
-			alEqual(rtName, "rt_b_car") ||
-			alEqual(rtName, "rt_b_cdr") ||
-			alEqual(rtName, "rt_b_f64") ||
-			alEqual(rtName, "rt_b_int") ||
-			alEqual(rtName, "rt_b_len") ||
-			alEqual(rtName, "rt_b_not") ||
-			alEqual(rtName, "rt_b_str") ||
-			alEqual(rtName, "rt_b_sym")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_elt") || alEqual(rtName, "rt_b_nth") || alEqual(rtName, "rt_cmp_i")) {
-			return 2
-		} else if alEqual(rtName, "rt_b_put") {
-			return 3
-		} else {
-			return -1
-		}
-	case 9:
-		if (alEqual(rtName, "rt_b_recv") || alEqual(rtName, "rt_b_self")) {
-			return 0
-		} else if (alEqual(rtName, "rt_b_caar") ||
-			alEqual(rtName, "rt_b_cadr") ||
-			alEqual(rtName, "rt_b_cdar") ||
-			alEqual(rtName, "rt_b_cddr") ||
-			alEqual(rtName, "rt_b_f64p") ||
-			alEqual(rtName, "rt_b_mapp") ||
-			alEqual(rtName, "rt_b_null") ||
-			alEqual(rtName, "rt_b_pidp") ||
-			alEqual(rtName, "rt_b_vecp")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_cons") ||
-			alEqual(rtName, "rt_b_fxor") ||
-			alEqual(rtName, "rt_b_pmap") ||
-			alEqual(rtName, "rt_b_send")) {
-			return 2
-		} else {
-			return -1
-		}
-	case 10:
-		if (alEqual(rtName, "rt_b_force") ||
-			alEqual(rtName, "rt_b_pairp") ||
-			alEqual(rtName, "rt_f64_box")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_assoc") ||
-			alEqual(rtName, "rt_b_equal") ||
-			alEqual(rtName, "rt_b_fx_eq") ||
-			alEqual(rtName, "rt_b_fx_ge") ||
-			alEqual(rtName, "rt_b_fx_gt") ||
-			alEqual(rtName, "rt_b_fx_le") ||
-			alEqual(rtName, "rt_b_fx_lt") ||
-			alEqual(rtName, "rt_b_fxand") ||
-			alEqual(rtName, "rt_b_fxshl") ||
-			alEqual(rtName, "rt_b_fxshr") ||
-			alEqual(rtName, "rt_b_fxxor") ||
-			alEqual(rtName, "rt_b_spawn")) {
-			return 2
-		} else if alEqual(rtName, "rt_b_slice") {
-			return 3
-		} else if alEqual(rtName, "rt_b_pfold") {
-			return 4
-		} else {
-			return -1
-		}
-	case 11:
-		if (alEqual(rtName, "rt_b_future") ||
-			alEqual(rtName, "rt_b_length") ||
-			alEqual(rtName, "rt_b_sha256") ||
-			alEqual(rtName, "rt_b_slicep") ||
-			alEqual(rtName, "rt_b_xa_try")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_f64_eq") ||
-			alEqual(rtName, "rt_b_f64_gt") ||
-			alEqual(rtName, "rt_b_f64_lt") ||
-			alEqual(rtName, "rt_b_fx_add") ||
-			alEqual(rtName, "rt_b_fx_div") ||
-			alEqual(rtName, "rt_b_fx_mod") ||
-			alEqual(rtName, "rt_b_fx_mul") ||
-			alEqual(rtName, "rt_b_fx_sub") ||
-			alEqual(rtName, "rt_b_member") ||
-			alEqual(rtName, "rt_b_num_eq") ||
-			alEqual(rtName, "rt_rem_slot")) {
-			return 2
-		} else if alEqual(rtName, "rt_call_clo") {
-			return 3
-		} else {
-			return -1
-		}
-	case 12:
-		if (alEqual(rtName, "rt_b_futurep") ||
-			alEqual(rtName, "rt_b_map_len") ||
-			alEqual(rtName, "rt_b_monitor") ||
-			alEqual(rtName, "rt_b_numberp") ||
-			alEqual(rtName, "rt_b_par_run") ||
-			alEqual(rtName, "rt_b_reverse") ||
-			alEqual(rtName, "rt_b_stringp") ||
-			alEqual(rtName, "rt_b_symbolp") ||
-			alEqual(rtName, "rt_b_u8_vecp") ||
-			alEqual(rtName, "rt_b_vec_len") ||
-			alEqual(rtName, "rt_f64_unbox")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_f64_add") ||
-			alEqual(rtName, "rt_b_f64_div") ||
-			alEqual(rtName, "rt_b_f64_mul") ||
-			alEqual(rtName, "rt_b_f64_sub") ||
-			alEqual(rtName, "rt_b_map_del") ||
-			alEqual(rtName, "rt_b_map_get") ||
-			alEqual(rtName, "rt_b_map_has") ||
-			alEqual(rtName, "rt_b_vec_ref") ||
-			alEqual(rtName, "rt_vref_f64s") ||
-			alEqual(rtName, "rt_vref_i64s") ||
-			alEqual(rtName, "rt_add2_fold") ||
-			alEqual(rtName, "rt_sub2_fold") ||
-			alEqual(rtName, "rt_mul2_fold")) {
-			return 2
-		} else if (alEqual(rtName, "rt_b_map_put") ||
-			alEqual(rtName, "rt_b_vec_set") ||
-			alEqual(rtName, "rt_slice_chk")) {
-			return 3
-		} else if alEqual(rtName, "rt_alloc_clo") {
-			return 4
-		} else {
-			return -1
-		}
-	case 13:
-		if (alEqual(rtName, "rt_b_cli_args") ||
-			alEqual(rtName, "rt_b_make_map") ||
-			alEqual(rtName, "rt_b_sys_argv")) {
-			return 0
-		} else if (alEqual(rtName, "rt_arena_exit") ||
-			alEqual(rtName, "rt_b_f32_vecp") ||
-			alEqual(rtName, "rt_b_f64_sqrt") ||
-			alEqual(rtName, "rt_b_f64_vecp") ||
-			alEqual(rtName, "rt_b_i32_vecp") ||
-			alEqual(rtName, "rt_b_i64_vecp") ||
-			alEqual(rtName, "rt_b_map_keys") ||
-			alEqual(rtName, "rt_b_sys_stat") ||
-			alEqual(rtName, "rt_i64_to_val") ||
-			alEqual(rtName, "rt_sb_longjmp") ||
-			alEqual(rtName, "rt_u64_to_val") ||
-			alEqual(rtName, "rt_val_to_i64")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_make_pid") ||
-			alEqual(rtName, "rt_b_pmap_vec") ||
-			alEqual(rtName, "rt_b_slice_eq") ||
-			alEqual(rtName, "rt_b_sys_exec") ||
-			alEqual(rtName, "rt_equal_bool")) {
-			return 2
-		} else if alEqual(rtName, "rt_ryu_format") {
-			return 3
-		} else {
-			return -1
-		}
-	case 14:
-		if (alEqual(rtName, "rt_arena_enter") || alEqual(rtName, "rt_b_read_line")) {
-			return 0
-		} else if (alEqual(rtName, "rt_b_bytes_u32") ||
-			alEqual(rtName, "rt_b_bytes_u64") ||
-			alEqual(rtName, "rt_b_char_code") ||
-			alEqual(rtName, "rt_b_functionp") ||
-			alEqual(rtName, "rt_b_mmap_file") ||
-			alEqual(rtName, "rt_b_proc_wait") ||
-			alEqual(rtName, "rt_b_read_file") ||
-			alEqual(rtName, "rt_b_slice_len") ||
-			alEqual(rtName, "rt_b_sys_lstat") ||
-			alEqual(rtName, "rt_b_sys_mkdir")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_map_merge") ||
-			alEqual(rtName, "rt_b_slice_ref") ||
-			alEqual(rtName, "rt_cstr_to_num") ||
-			alEqual(rtName, "rt_str_append2")) {
-			return 2
-		} else if alEqual(rtName, "rt_b_substring") {
-			return 3
-		} else {
-			return -1
-		}
-	case 15:
-		if alEqual(rtName, "rt_b_sys_getcwd") {
-			return 0
-		} else if (alEqual(rtName, "rt_b_bytes_byte") ||
-			alEqual(rtName, "rt_b_f64_to_int") ||
-			alEqual(rtName, "rt_b_f64_to_str") ||
-			alEqual(rtName, "rt_b_parse_lisp") ||
-			alEqual(rtName, "rt_b_proc_spawn") ||
-			alEqual(rtName, "rt_b_sys_unlink") ||
-			alEqual(rtName, "rt_b_u8_vec_len") ||
-			alEqual(rtName, "rt_b_u8_vec_sum") ||
-			alEqual(rtName, "rt_b_unix_close") ||
-			alEqual(rtName, "rt_f64_box_slow") ||
-			alEqual(rtName, "rt_fbip_reverse")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_proc_write") ||
-			alEqual(rtName, "rt_b_string_ref") ||
-			alEqual(rtName, "rt_b_sys_rename") ||
-			alEqual(rtName, "rt_b_u8_vec_ref") ||
-			alEqual(rtName, "rt_b_unix_write") ||
-			alEqual(rtName, "rt_b_write_file") ||
-			alEqual(rtName, "rt_call_clo_vec")) {
-			return 2
-		} else if (alEqual(rtName, "rt_b_u8_vec_set") ||
-			alEqual(rtName, "rt_fbip_map_put") ||
-			alEqual(rtName, "rt_fbip_vec_set")) {
-			return 3
-		} else if (alEqual(rtName, "rt_clone_thread") || alEqual(rtName, "rt_str_range_eq")) {
-			return 4
-		} else {
-			return -1
-		}
-	case 16:
-		if (alEqual(rtName, "rt_arena_exit_mv") || alEqual(rtName, "rt_b_sys_time_ns")) {
-			return 0
-		} else if (alEqual(rtName, "rt_b_f32_vec_len") ||
-			alEqual(rtName, "rt_b_f32_vec_sum") ||
-			alEqual(rtName, "rt_b_f64_vec_len") ||
-			alEqual(rtName, "rt_b_f64_vec_sum") ||
-			alEqual(rtName, "rt_b_format_sexp") ||
-			alEqual(rtName, "rt_b_i32_vec_len") ||
-			alEqual(rtName, "rt_b_i32_vec_sum") ||
-			alEqual(rtName, "rt_b_i64_vec_len") ||
-			alEqual(rtName, "rt_b_i64_vec_sum") ||
-			alEqual(rtName, "rt_b_sys_readdir") ||
-			alEqual(rtName, "rt_b_unix_accept") ||
-			alEqual(rtName, "rt_b_unix_listen") ||
-			alEqual(rtName, "rt_unwind_return")) {
-			return 1
-		} else if (alEqual(rtName, "rt_b_append_file") ||
-			alEqual(rtName, "rt_b_f32_vec_add") ||
-			alEqual(rtName, "rt_b_f32_vec_dot") ||
-			alEqual(rtName, "rt_b_f32_vec_ref") ||
-			alEqual(rtName, "rt_b_f64_vec_add") ||
-			alEqual(rtName, "rt_b_f64_vec_dot") ||
-			alEqual(rtName, "rt_b_f64_vec_mul") ||
-			alEqual(rtName, "rt_b_f64_vec_ref") ||
-			alEqual(rtName, "rt_b_hmac_sha256") ||
-			alEqual(rtName, "rt_b_i32_vec_add") ||
-			alEqual(rtName, "rt_b_i32_vec_dot") ||
-			alEqual(rtName, "rt_b_i32_vec_ref") ||
-			alEqual(rtName, "rt_b_i64_vec_ref") ||
-			alEqual(rtName, "rt_b_map_get_raw") ||
-			alEqual(rtName, "rt_b_map_has_raw") ||
-			alEqual(rtName, "rt_b_node_listen") ||
-			alEqual(rtName, "rt_b_string_join") ||
-			alEqual(rtName, "rt_b_u8_vec_make")) {
-			return 2
-		} else if (alEqual(rtName, "rt_b_f32_vec_set") ||
-			alEqual(rtName, "rt_b_f64_vec_set") ||
-			alEqual(rtName, "rt_b_i32_vec_set") ||
-			alEqual(rtName, "rt_b_i64_vec_set") ||
-			alEqual(rtName, "rt_b_string_find") ||
-			alEqual(rtName, "rt_b_u8_vec_find") ||
-			alEqual(rtName, "rt_b_xa_jit_call")) {
-			return 3
-		} else {
-			return -1
-		}
-	default:
-		return xaBeA64RtFixedArity1G2(rtName)
 	}
 }
 

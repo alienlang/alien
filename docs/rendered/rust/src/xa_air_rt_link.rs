@@ -572,7 +572,18 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["uring_batch_pwrite_sync", 4],
         vec!["uring_batch_pread_u8", 3]
     ], m2);
-    m3
+    let m4 = xa_air_rt_bclo_add_specs(vec![
+        vec!["bytes_u16_at", 2],
+        vec!["bytes_u56_at", 2],
+        vec!["bytes_u16be_at", 2],
+        vec!["bytes_u32be_at", 2],
+        vec!["fxmulhi", 2],
+        vec!["strbuf_push_u16", 2],
+        vec!["strbuf_push_u32", 2],
+        vec!["strbuf_push_u56", 2],
+        vec!["strbuf_push_u64", 2]
+    ], m3);
+    m4
 }
 
 /// Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).

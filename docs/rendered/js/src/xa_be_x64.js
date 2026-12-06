@@ -493,6 +493,8 @@ function xaBeX64RtNogcP(rtName) {
     return null;
   } else if (al_equal(rtName, "rt_w1d_in_nursery")) {
     return true;
+  } else if (al_truthy(xaWordRtNogcP(rtName))) {
+    return true;
   } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
     switch (al_at(rtName, 5n)) {
       case 98n:
