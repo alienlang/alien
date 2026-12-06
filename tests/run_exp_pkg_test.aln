@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch] ...
 ;;;   (default: all)
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
 ;;;   gp_bo  Strict pure Gaussian process and Bayesian optimization oracles, SHA-256 target parity, and 51,200 invalid inputs per heap mode.
 ;;;   spectral_pde Fourier PDE soliton/vortex oracles, raw-field SHA-256 parity, and 56,000 bounded edge trials per heap mode.
 ;;;   cone  Strict LP/QP/SOCP certificates, SHA-256 transcript parity, and 51,200 malformed inputs per mode.
+;;;   stoch Pure Itô SDE (Euler-Maruyama, Milstein, Platen SRK, pmap-vec ensembles) and Gillespie/Gibson-Bruck/Tau-Leaping SSA oracles, SHA-256 parity across all targets, and 60,000 wide-int/edge/absorbing trials at -O2/GC64K.
 ;;;   cheb Pure spectral math oracles, transcript parity and 50,000 bounded rejections per mode.
 ;;;   cfd   Strict LBM and MAC flow oracles, SHA-256 target/core parity, and 56k bounded validation trials.
 ;;;   control Pure state-space c2d/Bode/PID, DARE/CARE LQR/LQG, and ADMM MPC oracles, SHA-256 parity, and 50k hostile trials.
@@ -4617,6 +4618,25 @@
       (run-pure-a64-marker repo-dir alien tmp-dir "exp_multigrid_edge" "tests/exp_multigrid_edge_test.aln" edge)
       (run-multigrid-review repo-dir alien tmp-dir))))
 
+;; Checks strict pure compiles, strong-order/moment/CME oracles, review regressions, 4-mode raw IEEE SHA-256 parity, and 60k edge/wide-int trials.
+(def run-stoch ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((file "tests/exp_stoch_test.aln")
+         (review "tests/exp_stoch_review_test.aln")
+         (flags (list "--strict-types" "--caps" "none"))
+         (marker "STOCH_ORACLE_OK DIGEST=773ca1f0207bc8b4efb34a95bed5f6bae2b25debc95e1c9820d06baf064c9112")
+         (review-ok "STOCH_REVIEW_OK H1=PASS M1=PASS M2=PASS M4=PASS L1=PASS L2=PASS"))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir (list "stoch_sde" "stoch_ssa" "stoch"))
+      (run-modes repo-dir alien "exp.stoch SDE/CME oracles and raw IEEE SHA-256 parity" file flags marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.stoch raw IEEE SHA-256" file (list "main") marker)
+      (run-modes repo-dir alien "exp.stoch review regressions (H1/M1/M2/M4/L1/L2)" review flags review-ok (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp.stoch review regressions" review (list "main") review-ok)
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.stoch 60000 wide-int/edge/absorbing inputs"
+        "tests/exp_stoch_edge_test.aln" flags (list "main")
+        "STOCH_EDGE_OK trials=60000 raises=0 nonfinite_ok=0 hangs=0"
+        (vec 2097152 134217728 0 30) (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -4736,8 +4756,9 @@
          (t89 (if (or all-p (equal section "datalog")) (run-datalog repo-dir alien tmp-dir t88) t88))
          (cf (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t89) t89))
          (ct (if (or all-p (equal section "cfd")) (run-cfd repo-dir alien tmp-dir cf) cf))
-         (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct)))
-    (if (or all-p (equal section "wavelet")) (run-wavelet repo-dir alien tmp-dir st) st)))
+         (st (if (or all-p (equal section "slam")) (run-slam repo-dir alien tmp-dir ct) ct))
+         (wt (if (or all-p (equal section "wavelet")) (run-wavelet repo-dir alien tmp-dir st) st)))
+    (if (or all-p (equal section "stoch")) (run-stoch repo-dir alien tmp-dir wt) wt)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -5058,7 +5079,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet"))
+        "scicomp" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
