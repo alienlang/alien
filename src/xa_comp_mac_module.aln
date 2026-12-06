@@ -47,6 +47,9 @@
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one is a refinement
+;; whose head keeps the parameters and `result` in scope too (`xa-mod-rw-type-lex`): qualified with an empty scope,
+;; a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -56,14 +59,16 @@
           (null (cdr (cdr rawret))))
       (let* ((t0 (car rawret))
              (p0 (nth 1 rawret))
+             (rlex (xa-avl-put "result" t lex))
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
+          ((pairp t0) (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
              (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
-               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") (xa-avl-put "result" t lex) nil))
+               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
                        (and (not (null ar))
@@ -73,9 +78,9 @@
                          (null ment-res)
                          (null (xa-ret-pred-head-ctx-p p0 (list 'env env)))))
                    (xa-mod-rw-type rawret fntps env)
-                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))))
+                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))))
           (t
-           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))
+           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))
       (xa-mod-rw-type-lex rawret fntps env (xa-avl-put "result" t lex)))))
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
@@ -316,11 +321,13 @@
         (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
 
 ;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-;; the trait validator to report.
+;; the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+;; plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+;; impl was rejected for returning a different type.
 (def xa-mod-rw-trait-msig (rest lex env)
   (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xa-mod-rw-type-lex (nth 1 rest) (xa-nth-safe 11 env) env (xa-avl-put "result" t lex)))
+    (let* ((nret (xa-mod-rw-ret-sig (nth 1 rest) lex env))
            (tail (cdr (cdr rest)))
            (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
            (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))

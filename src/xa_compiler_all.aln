@@ -203026,7 +203026,9 @@ oF U2 ^ !oF0 xA8w
     ((pairp rawret) (xa-mac-has-match-loop (list rawret)))
     (t nil)))
 
-;; Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+;; Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+;; `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+;; module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 (def xa-mac-top-needs-p (forms)
   (if (null forms)
     nil
@@ -203055,7 +203057,8 @@ oF U2 ^ !oF0 xA8w
                       (xa-mac-has-match-loop (nth 4 sig))
                       (nth 2 sig)
                       (xa-mac-params-need-p (nth 2 f))
-                      (xa-mac-ret-needs-p (car sig) (nth 1 sig)))
+                      (xa-mac-ret-needs-p (car sig) (nth 1 sig))
+                      (xa-ref-needs-p (list f)))
                   t
                   (xa-mac-top-needs-p (cdr forms)))))
              ((xa-mac-has-match-loop (list f)) t)
@@ -208872,12 +208875,17 @@ oF U2 ^ !oF0 xA8w
 
 ;; Qualifies the type annotation on a typed `let` binder `((x T) init)` while leaving the bound variable name bare; a
 ;; malformed binder (no type, extra elements, or a dotted tail) keeps its shape so `xa-mac-rw-bnd-type-in` rejects it.
+;; The binder's own name is in scope for its spec, as in the check `xa-ref-rw-let-bnds` / `xa-ref-fold-letstar` emit:
+;; left out, `(let (((lim (i64 p (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`.
 (def xa-mod-rw-bnd-pair (b lex tpset env)
   (if (pairp b)
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
-        (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset)))
-          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env lex) (cdr (cdr lhs)))))
+        (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset))
+              (slex (if (and (symbolp (car lhs)) (not (null (car lhs))))
+                      (xa-avl-put (string-downcase (str (car lhs))) t lex)
+                      lex)))
+          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env slex) (cdr (cdr lhs)))))
         lhs))
     b))
 
@@ -209430,14 +209438,17 @@ oF U2 ^ !oF0 xA8w
         (t (xa-mtp-mentions-result-p rem))))))
 
 ;; Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
-;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly.
+;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
+;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so any non-hole `P` makes it a refinement.
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
          (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
-      ((or (null (pairp p0)) (xa-mtp-hole-p p0)) nil)
+      ((xa-mtp-hole-p p0) nil)
+      ((and (pairp t0) (null (xa-mtp-hole-p t0))) t)
+      ((null (pairp p0)) nil)
       ((xa-mtp-hole-p t0) (or ment-res (xa-ret-pred-head-ctx-p p0 (list 'env env))))
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
@@ -209452,13 +209463,15 @@ oF U2 ^ !oF0 xA8w
       (t t))))
 
 ;; Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
-;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type.
+;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
+;; heading a refinement goes through `xa-mtp-rtype` with that scope as well: rewritten as a plain type, the module
+;; helper in `-> ((i64 p (pos-p p)) (< result 10))` stayed bare and called a top-level `pos-p` at the use site.
 (def xa-mtp-ret (rawret sc mlex env tpset)
   (cond
     ((xa-mtp-hole-p rawret) (xa-mtp-hole rawret mlex env))
     ((and (pairp rawret) (xa-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret)))
           (xa-mtp-ret-refined-p rawret env tpset))
-     (list (xa-mtp-type (car rawret) tpset mlex env)
+     (list (xa-mtp-rtype (car rawret) tpset mlex env (xa-avl-put "result" t sc))
            (xa-mtp-expr-tp (nth 1 rawret) (xa-avl-put "result" t sc) mlex env tpset)))
     (t (xa-mtp-rtype rawret tpset mlex env (xa-avl-put "result" t sc)))))
 
@@ -209540,7 +209553,8 @@ oF U2 ^ !oF0 xA8w
          (xa-mtp-bnds-ok (cdr bnds))
          nil)))))
 
-;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+;; rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
+;; sees the binder itself as well (`xa-mod-rw-bnd-pair`).
 (def xa-mtp-bnds-loop (bnds sc isstar nsc mlex env tpset acc)
   (cond
     ((null (pairp bnds)) (cons (reverse acc) nsc))
@@ -209556,7 +209570,7 @@ oF U2 ^ !oF0 xA8w
                          ((xa-mtp-hole-p lhs) (xa-mtp-hole lhs mlex env))
                          ((pairp lhs)
                           (list (if (xa-mtp-hole-p (car lhs)) (xa-mtp-hole (car lhs) mlex env) (car lhs))
-                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (if isstar nsc sc))))
+                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (xa-mtp-bind lhs (if isstar nsc sc)))))
                          (t lhs))))
             (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind lhs nsc) mlex env tpset (cons (list nlhs init) acc))))
          (t (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind b nsc) mlex env tpset (cons b acc))))))))
@@ -210136,6 +210150,9 @@ oF U2 ^ !oF0 xA8w
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
+;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one is a refinement
+;; whose head keeps the parameters and `result` in scope too (`xa-mod-rw-type-lex`): qualified with an empty scope,
+;; a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -210145,14 +210162,16 @@ oF U2 ^ !oF0 xA8w
           (null (cdr (cdr rawret))))
       (let* ((t0 (car rawret))
              (p0 (nth 1 rawret))
+             (rlex (xa-avl-put "result" t lex))
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
+          ((pairp t0) (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
              (if (or (equal ts "values") (equal ts "fn") (equal ts "struct") (equal ts "?") (equal ts "tuple"))
-               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") (xa-avl-put "result" t lex) nil))
+               (xa-mod-rw-type-lex rawret fntps env (if (xa-str-in ts "values" "?") rlex nil))
                (let ((ar (xa-mod-type-arity t0 env)))
                  (if (or
                        (and (not (null ar))
@@ -210162,9 +210181,9 @@ oF U2 ^ !oF0 xA8w
                          (null ment-res)
                          (null (xa-ret-pred-head-ctx-p p0 (list 'env env)))))
                    (xa-mod-rw-type rawret fntps env)
-                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))))
+                   (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))))
           (t
-           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 (xa-avl-put "result" t lex) env)))))
+           (list (xa-mod-rw-type t0 fntps env) (xa-mod-rw-expr p0 rlex env)))))
       (xa-mod-rw-type-lex rawret fntps env (xa-avl-put "result" t lex)))))
 ;; Qualifies field type annotations on a `struct`/`defstruct` or ADT variant while preserving generic type parameters.
 ;; Extra spec elements and an improper tail are kept verbatim, so the field validator still rejects them after expansion.
@@ -210405,11 +210424,13 @@ oF U2 ^ !oF0 xA8w
         (xa-mod-rw-trait-ctrs (cdr cs) lex env (cons c acc))))))
 
 ;; Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
-;; the trait validator to report.
+;; the trait validator to report. The return goes through `xa-mod-rw-ret-sig`, as an impl method's does: read as a
+;; plain type, a `-> (i64 (pos-p result))` return left `pos-p` bare while the impl's became `m/pos-p`, and every
+;; impl was rejected for returning a different type.
 (def xa-mod-rw-trait-msig (rest lex env)
   (if (null (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
     rest
-    (let* ((nret (xa-mod-rw-type-lex (nth 1 rest) (xa-nth-safe 11 env) env (xa-avl-put "result" t lex)))
+    (let* ((nret (xa-mod-rw-ret-sig (nth 1 rest) lex env))
            (tail (cdr (cdr rest)))
            (has (and (pairp tail) (xa-tr-cap-spec-p (car tail))))
            (ctrs (xa-mod-rw-trait-ctrs (if has (cdr tail) tail) lex env nil))
@@ -217848,7 +217869,9 @@ oF U2 ^ !oF0 xA8w
 ;; Frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding stdlib
 ;; and allowing host stash ops in trusted evaluator builds. A program the scan finds nothing to expand in still
 ;; runs the expansion when `xa-tr-needs-p` sees trait syntax or a binder taking the reserved `__xat_` namespace, so
-;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too.
+;; Pass A's reserved-name check covers a program of plain `defun` / `defun-local` / `extern-c` forms too, and when
+;; `xa-ref-needs-p` sees refinement syntax: a `defun`-only unit, or one whose modules a user-macro expansion already
+;; flattened into `defun`s, skipped `xa-ref-desugar` and failed "Type i64 expects 0 type arguments" on valid specs.
 (def xa-prep-forms-opts (forms0 embed allow-stash)
   (let* ((proper-top (and (pairp forms0) (pairp (cdr forms0)) (not (symbolp (car forms0))) (xa-proper-list-p forms0)))
          (sr (if proper-top
@@ -217867,6 +217890,7 @@ oF U2 ^ !oF0 xA8w
              ((not (equal (fxand flags 4) 0))
               (xa-expand-macros-body modded 0))
              ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+             ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
              (t modded))))
     (if embed (xa-prep-embed-std expanded) (xa-prep-check-reserved-std expanded))))
 
@@ -258441,6 +258465,7 @@ oF U2 ^ !oF0 xA8w
                (hasmod (xa-expand-macros modded))
                ((not (equal (fxand flags 4) 0)) (xa-expand-macros-body modded 0))
                ((xa-tr-needs-p modded) (xa-expand-macros-body modded 0))
+               ((xa-ref-needs-p modded) (xa-expand-macros-body modded 0))
                (t modded)))
            (expanded (xa-mod-localize-gen-privs expanded0 pm)))
       (cons expanded (list uforms expanded pm)))))

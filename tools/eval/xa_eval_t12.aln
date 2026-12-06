@@ -443,14 +443,16 @@
     (let ((rsym (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx))))))
       (xae-t12-bind-ens-slots (cdr vals) (fx+ idx 1) (cons (cons rsym (car vals)) env)))))
 
-;; Conjoins the predicates of a refined alias heading a two-element `-> (Alias pred)` return ahead of its inline
-;; predicate, given the `(base . pred)` split of that return: `-> (Port (< result 100))` checks `Port` as well, as the
-;; compiler's `xa-ref-rw-ret` does, where only the inline bound was checked and `(f 0)` passed `--check-contracts`.
+;; Conjoins the predicates of a refined type heading a two-element `-> (T pred)` return ahead of its inline predicate,
+;; given the `(base . pred)` split of that return, and strips the refinement off the base: `-> (Port (< result 100))`
+;; checks `Port` as well, as the compiler's `xa-ref-rw-ret` does, where only the inline bound was checked and `(f 0)`
+;; passed `--check-contracts`. The head may be any refined type, an inline spec `(i64 q (> q 0))` or a nullable
+;; `(? Even)` / `(? (i64 q ...))` included: those were left out, so their predicates were silently dropped.
 (def xae-t12-ret-alias2 (rp smap tpset)
-  (if (or (null (cdr rp)) (not (symbolp (car rp))) (null (car rp)))
+  (if (null (cdr rp))
     rp
     (let ((ps (xae-t12-preds-for (car rp) smap tpset 'result)))
-      (if (null ps) rp (cons (car rp) (xae-t12-conj (append ps (list (cdr rp)))))))))
+      (if (null ps) rp (cons (xae-t12-unrefine (car rp) smap) (xae-t12-conj (append ps (list (cdr rp)))))))))
 
 ;; A type expression with every refinement replaced by its base type, at any depth: the type a trait or impl
 ;; signature check compares, since the compiler desugars `(x Port)` and `(x (i64 r (> r 0)))` to an `i64` parameter
@@ -533,13 +535,14 @@
   (if (not (pairp ps)) acc (xae-t12-reqs-onto (cdr ps) (cons (list 'requires (car ps)) acc))))
 
 ;; Base type and `result` predicate of a refined trait method return, the split the compiler's `xa-ref-trait-ret` makes: a
-;; refined alias or inline spec, or a two-element `(Alias pred)` over a refined alias; nil for any other return, a plain
-;; two-element `(T pred)` included, which stays in the signature as written.
+;; refined alias or inline spec, or a two-element `(T pred)` over a refined type `T` (an alias, an inline spec or a
+;; nullable `(? ...)` of either); nil for any other return, a plain two-element `(T pred)` included, which stays in the
+;; signature as written.
 (def xae-t12-trait-ret (ret smap tpset)
   (let ((rr (xae-t12-ret-refine ret smap tpset)))
     (cond
       ((not (null rr)) (cons (xae-t12-base-type ret smap tpset) (cdr rr)))
-      ((and (pairp ret) (fx= (xae-proper-list-len-loop ret 0) 2) (symbolp (car ret)) (not (null (car ret))))
+      ((and (pairp ret) (fx= (xae-proper-list-len-loop ret 0) 2) (not (null (car ret))))
        (let ((aps (xae-t12-preds-for (car ret) smap tpset 'result)))
          (if (null aps)
            nil
@@ -1977,27 +1980,36 @@
 
 ;; Pushes a definition's code under the scopes its contracts see: its parameters' inline refinements and its body
 ;; (each leading `ensures` clause under `result` too) under its parameters, and its `->` return refinement under those
-;; plus `result` (`xae-t12-sc-push-ret`). `rest` is everything after the parameter list.
+;; plus `result` (`xae-t12-sc-push-ret`). `rest` is everything after the parameter list; a capability clause between the
+;; return and the body is skipped as `xa-split-defun-sig` skips it, or the `ensures` behind `!io` lost `result`.
 (def xae-t12-sc-push-def (ps rest env stk smap)
   (let* ((penv (xae-t12-sc-env-add ps env))
          (s1 (xae-t12-sc-push-specs ps penv stk smap))
          (s2 (if (xae-t12-arrow-p rest) (xae-t12-sc-push-ret (cadr rest) penv nil s1 smap) s1)))
-    (xae-t12-sc-push-body (if (xae-t12-arrow-p rest) (cddr rest) rest) penv s2)))
+    (xae-t12-sc-push-body (xae-t12-skip-cap (if (xae-t12-arrow-p rest) (cddr rest) rest) t) penv s2)))
 
 ;; Pushes a `lambda`'s code under the scopes the compiler's lowering gives it (`xa-ref-hy-push-lam`): its parameters'
 ;; inline refinements and its body under its parameters, its return refinement under those plus the guard's `__xa_lrr`.
+;; A lambda carries no contract clauses, so a leading `(ensures ...)` in its body is a call, under no `result`.
 (def xae-t12-sc-push-lam (ps rest env stk smap)
   (let* ((penv (xae-t12-sc-env-add ps env))
          (s1 (xae-t12-sc-push-specs ps penv stk smap))
          (s2 (if (xae-t12-arrow-p rest)
                (xae-t12-sc-push-ret (cadr rest) (xae-t12-sc-env-put "__xa_lrr" penv) t s1 smap)
                s1)))
-    (xae-t12-sc-push-body (if (xae-t12-arrow-p rest) (cddr rest) rest) penv s2)))
+    (xae-t12-sc-push-list (xae-t12-skip-cap (if (xae-t12-arrow-p rest) (cddr rest) rest) t) penv s2)))
+
+;; A definition, `lambda` or required-method tail after its `->` return with a leading capability clause (`!io`,
+;; `(!io !fs)`) dropped. A definition or `lambda` (`more`) has one only when another form follows it, as
+;; `xa-defun-split-cap` reads it; a required method has no body, so its clause may end the tail (`xa-ref-sig-parts`).
+(def xae-t12-skip-cap (xs (more bool))
+  (if (and (pairp xs) (xae-trait-cap-form-p (car xs)) (or (not more) (pairp (cdr xs)))) (cdr xs) xs))
 
 ;; Pushes the code of a `->` return annotation as the compiler reads it after desugaring (`xa-ref-hy-push-ret`): each
 ;; slot spec of a definition's `(values ...)` return and an inline spec read through any `(? ...)` under `env` plus its
 ;; binder, and `result` for a definition, whose `ensures` binds it; the predicate of a two-element `(T pred)` return
-;; under `env` plus `result`.
+;; under `env` plus `result`, and for a definition the spec of a refined `T` under those too, which `xa-ref-rw-ret`
+;; conjoins into that predicate (left out, a nested refined `let` there escaped the hygiene and type-parameter checks).
 (def xae-t12-sc-push-ret (rawret env (lam bool) stk smap)
   (let ((u (xae-t12-unwrap-opt rawret))
         (renv (if lam env (xae-t12-sc-env-put "result" env))))
@@ -2005,7 +2017,8 @@
       ((and (not lam) (xae-t12-values-type-p rawret)) (xae-t12-sc-push-slots (cdr rawret) renv stk smap))
       ((xae-t12-refine-p u smap (cdr env)) (xae-t12-sc-push-spec u renv stk smap))
       ((and (not (xae-t12-opt-type-p rawret)) (pairp rawret) (fx= (xae-proper-list-len-loop rawret 0) 2))
-       (cons (cons (cadr rawret) (xae-t12-sc-env-put "result" env)) stk))
+       (let ((penv (xae-t12-sc-env-put "result" env)))
+         (cons (cons (cadr rawret) penv) (if lam stk (xae-t12-sc-push-spec (car rawret) penv stk smap)))))
       (t stk))))
 
 ;; Pushes the spec predicates of every slot of a `(values T0 T1 ...)` return under `env`.
@@ -2088,12 +2101,13 @@
 
 ;; Pushes a required trait method's code under the scopes of the impls it is carried onto: its parameters' inline
 ;; refinements and its contract clauses under its parameters (`ensures` under `result` too), and its return refinement
-;; under those plus `result`. Mirrors the compiler's `xa-ref-hy-push-sig`.
+;; under those plus `result`. Mirrors the compiler's `xa-ref-hy-push-sig`, which skips a capability clause before the
+;; contracts (`xa-ref-sig-parts`): read as a body form, `!io` ended the clause walk and left `result` out of `ensures`.
 (def xae-t12-sc-push-sig (m env stk smap)
   (let* ((penv (xae-t12-sc-env-add (cadr m) env))
          (s1 (xae-t12-sc-push-specs (cadr m) penv stk smap))
          (s2 (xae-t12-sc-push-ret (nth 3 m) penv nil s1 smap)))
-    (xae-t12-sc-push-body (append (xae-t12-tail 4 m) (list t)) penv s2)))
+    (xae-t12-sc-push-body (append (xae-t12-skip-cap (xae-t12-tail 4 m) nil) (list t)) penv s2)))
 
 ;; The declaration-scope checks one walked expression node owes: the parameter and return types of a `lambda` and the
 ;; type and hygiene of every refined typed binder (`xae-t12-tp-chk-type`, `xae-t12-sc-chk-bnd`).
