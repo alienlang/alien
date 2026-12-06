@@ -2940,6 +2940,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_fft_test.aln",
         "tests/exp_linalg_test.aln",
         "tests/exp_linalg_fft_oracle_test.aln",
+        "tests/exp_autodiff_test.aln",
+        "tests/exp_autodiff_edge_test.aln",
+        "tests/exp_autodiff_review_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
         "tests/exp_binfmt_oracle_test.aln",
@@ -3660,6 +3663,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-linalg-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["linalg"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-autodiff-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["autodiff"]),
             EnvS,
             Wd,
             nil
