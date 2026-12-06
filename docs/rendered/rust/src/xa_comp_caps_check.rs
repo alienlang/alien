@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1443,10 +1443,6 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     let argc = xa_list_len(args);
                     if ((bhn == "error") || (bhn == "__xa_contract_fail")) {
                         xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-err")], kstk), state)
-                    } else if ((argc == 2) && (bhn == "vec-make")) {
-                        xa_uq_eval_fn_args(vec![head(args)], 0, None, None, env, dead, uid, cons(vec![sym("vmk-init"), nth(1, args), env], kstk), state)
-                    } else if al_truthy(&(xa_uq_apply_vec_p(bhn, args, env, state))) {
-                        xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons(vec![sym("ret-fresh"), "vec"], kstk), state)
                     } else if (((argc == 1) && al_truthy(&(xa_uq_ro_1arg_p(bhn)))) ||
                         ((argc == 2) && al_truthy(&(xa_uq_ro_2arg_p(bhn)))) ||
                         ((argc == 3) &&
@@ -1482,101 +1478,6 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                 }
             }
         }
-    }
-}
-
-/// `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
-/// function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
-/// spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
-pub fn xa_uq_apply_vec_p(bhn: Val, args: Val, env: Val, state: Val) -> Val {
-    if (bhn == "apply") {
-        if pairp(args) {
-            if pairp(tail(args)) {
-                if symbolp(head(args)) {
-                    {
-                        let fnm = head(args).to_string();
-                        (
-                            (fnm == "__xa_b_vec") ||
-                            (
-                                (fnm == "vec") &&
-                                (
-                                    (xa_sb_has_p(fnm, xa_uq_env_vars(env))).is_none() &&
-                                    ((xa_sb_get_val(fnm, nth(0, state))).is_none() && (xa_sb_has_p(fnm, nth(2, state))).is_none())
-                                )
-                            )
-                        )
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
-/// `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
-/// vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
-pub fn xa_uq_plain_fresh_call_p(e: Val, env: Val, state: Val) -> Val {
-    if pairp(e) {
-        if symbolp(head(e)) {
-            if (!head(e).is_none()) {
-                {
-                    let hn = head(e).to_string();
-                    let bhn = xa_bi_name(hn);
-                    let args = tail(e);
-                    let argc = xa_list_len(args);
-                    if al_truthy(&(al_or(
-                            xa_bi_alias_p(hn),
-                            || (
-                                (xa_sb_has_p(hn, xa_uq_env_vars(env))).is_none() &&
-                                (xa_sb_get_val(hn, nth(0, state))).is_none()
-                            )
-                        ))) {
-                        if (!(xa_uq_fresh_prod_type(bhn, argc)).is_none()) {
-                            true
-                        } else {
-                            if ((argc == 2) && (bhn == "vec-make")) {
-                                true
-                            } else {
-                                xa_uq_apply_vec_p(bhn, args, env, state)
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
-/// unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
-/// handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
-pub fn xa_uq_cont_vmk(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, state: Val) -> Val {
-    if al_eq(kind, sym("vmk-init")) {
-        let c = xa_uq_consume_any(val, nth(2, fr), dead, nth(3, state));
-        let plain = xa_uq_plain_fresh_call_p(nth(1, fr), nth(2, fr), state);
-        xa_uq_eval(nth(1, fr), None, nth(2, fr), tail(c), uid, cons(vec![sym("vmk-chk"), nth(2, fr), plain], rem), state)
-    } else if (pairp(val) &&
-        (al_eq(head(val), sym("uvar")) || (al_eq(head(val), sym("ufresh")) && (nth(2, fr)).is_none()))) {
-        panic!("{}", concat("Uniqueness error: vec-make cannot replicate unique value !", concat((nth(1, val)).to_string(), " into every slot")));
-    } else {
-        let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
-        xa_uq_cont(vec![sym("ufresh"), "vec"], tail(c), uid, rem, state)
     }
 }
 
@@ -1879,8 +1780,6 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
             None
         };
         xa_uq_eval_fn_args(rest, 0, None, None, env, tail(c), uid, cons(vec![sym("upd-cmpd-done"), resbase], rem), state)
-    } else if (al_eq(kind, sym("vmk-init")) || al_eq(kind, sym("vmk-chk"))) {
-        xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state)
     } else {
         let resbase = nth(1, fr);
         xa_uq_cont((if resbase.is_none() { sym("shared") } else { vec![sym("ufresh"), resbase] }), dead, uid, rem, state)

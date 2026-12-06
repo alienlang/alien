@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 90 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
+-export([xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
 
 %% Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
 xa_be_a64_emit_recv_results_ex(Dsts, LocMap, Vmap, Fr, UseCntM, St) ->
@@ -980,6 +980,7 @@ xa_be_a64_parse_major_loop(S, I, N, Acc) ->
     end.
 
 %% Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
+% local
 xa_be_a64_minos_major(V) ->
     case (V =:= nil orelse V =:= []) of
         true -> 17;
@@ -1751,12 +1752,87 @@ xa_be_a64_simd_lane_loop(Opstr, Idx, Lanes, Tmp0, Tmp1, Tmp2, T0, St) ->
             )
     end.
 
-%% Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
-%% keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
+%% Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
+% local
+xa_be_a64_simd_cmpgt_step(Ety, Off, Tmp0, Tmp1, T0, St) ->
+    DA = al_wrap((Tmp0 + Off)),
+    DB = al_wrap((Tmp1 + Off)),
+    case ((Ety =:= "f32") orelse (Ety =:= "f64")) of
+        true ->
+            F32P = (Ety =:= "f32"),
+            Fk = case al_truthy(F32P) of
+                true -> s;
+                false -> d
+            end,
+            Fc = case al_truthy(F32P) of
+                true -> 'fcmp-s';
+                false -> 'fcmp-d'
+            end,
+            Sk = case al_truthy(F32P) of
+                true -> w;
+                false -> x
+            end,
+            _Th1 = St,
+            _Th2 = xa_be_a64_emit_load_off(Fk, 30, 29, DA, 17, _Th1),
+            _Th3 = xa_be_a64_emit_load_off(Fk, 31, 29, DB, 17, _Th2),
+            _Th4 = xa_be_a64_emit([Fc, 30, 31], _Th3),
+            _Th5 = xa_be_a64_emit([csinv, 16, 31, 31, "le"], _Th4),
+            xa_be_a64_emit_store_off(Sk, 16, 29, DA, 17, _Th5);
+        false ->
+            Lk = case (Ety =:= "i8") of
+                true -> sb;
+                false -> case (Ety =:= "i16") of
+                    true -> sh;
+                    false -> case (Ety =:= "i32") of
+                        true -> sw;
+                        false -> x
+                    end
+                end
+            end,
+            Sk_1 = case (Ety =:= "i8") of
+                true -> b;
+                false -> case (Ety =:= "i16") of
+                    true -> h;
+                    false -> case (Ety =:= "i32") of
+                        true -> w;
+                        false -> x
+                    end
+                end
+            end,
+            _Th1_1 = St,
+            _Th2_1 = xa_be_a64_emit_load_off(Lk, 16, 29, DA, 17, _Th1_1),
+            _Th3_1 = xa_be_a64_emit_load_off(Lk, T0, 29, DB, 17, _Th2_1),
+            _Th4_1 = xa_be_a64_emit(['cmp-r', 16, T0], _Th3_1),
+            _Th5_1 = xa_be_a64_emit([csinv, 16, 31, 31, "le"], _Th4_1),
+            xa_be_a64_emit_store_off(Sk_1, 16, 29, DA, 17, _Th5_1)
+    end.
+
+%% Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
+% local
+xa_be_a64_simd_cmpgt_loop(Ety, Eb, Idx, Lanes, Tmp0, Tmp1, T0, St) ->
+    case (Idx >= Lanes) of
+        true -> St;
+        false ->
+            xa_be_a64_simd_cmpgt_loop(
+                Ety,
+                Eb,
+                al_wrap((Idx + 1)),
+                Lanes,
+                Tmp0,
+                Tmp1,
+                T0,
+                xa_be_a64_simd_cmpgt_step(Ety, al_wrap((Idx * Eb)), Tmp0, Tmp1, T0, St)
+            )
+    end.
+
+%% Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+%% in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 xa_be_a64_emit_v_lane_op(Opstr, D0Xloc, Vty, OpA, OpB, OpC, LocMap, Vmap, Fr, DataMap, St) ->
     Vi = xa_be_a64_vec_info(Vty),
     Ety = al_nth(0, Vi),
-    Chk = case (Ety =:= "i64") of
+    Eb = al_nth(2, Vi),
+    CmpgtP = (Opstr =:= "v.cmpgt"),
+    Chk = case (al_truthy(CmpgtP) orelse (Ety =:= "i64")) of
         true -> true;
         false -> error(("xa_be_a64: no lane emulation for " ++ Opstr ++ " on " ++ Ety))
     end,
@@ -1780,7 +1856,10 @@ xa_be_a64_emit_v_lane_op(Opstr, D0Xloc, Vty, OpA, OpB, OpC, LocMap, Vmap, Fr, Da
             xa_be_a64_emit_store_off(q, 30, 29, Tmp2, 17, _Th2_1)
     end,
     S2a = xa_be_a64_emit_store_off(x, T0, 29, Tmp3, 17, S1),
-    S2b = xa_be_a64_simd_lane_loop(Opstr, 0, al_nth(1, Vi), Tmp0, Tmp1, Tmp2, T0, S2a),
+    S2b = case al_truthy(CmpgtP) of
+        true -> xa_be_a64_simd_cmpgt_loop(Ety, Eb, 0, al_nth(1, Vi), Tmp0, Tmp1, T0, S2a);
+        false -> xa_be_a64_simd_lane_loop(Opstr, 0, al_nth(1, Vi), Tmp0, Tmp1, Tmp2, T0, S2a)
+    end,
     S2 = xa_be_a64_emit_load_off(x, T0, 29, Tmp3, 17, S2b),
     Dx = xa_be_a64_op_fpr_id(D0Xloc),
     case (Dx >= 0) of
@@ -1854,10 +1933,7 @@ xa_be_a64_v_neon_mn(Opstr, Ety) ->
                     false -> 'v-cmeq'
                 end;
                 false -> case (Opstr =:= "v.cmpgt") of
-                    true -> case al_truthy(Fl) of
-                        true -> 'v-fcmgt';
-                        false -> 'v-cmgt'
-                    end;
+                    true -> nil;
                     false -> case (Opstr =:= "v.fma") of
                         true -> case al_truthy(Fl) of
                             true -> 'v-fmla';

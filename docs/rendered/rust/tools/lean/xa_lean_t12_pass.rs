@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -199,6 +199,8 @@ fn xal_t12_resolve_refine(ty: Val, amap: HashMap<Val, Val>, tmap: Val, active: H
         let own = tail(tail(ty));
         if active.contains_key(base) {
             xal_t12_err(concat("Type error: cyclic refinement type alias involving ", base.to_string()))
+        } else if al_eq(base, binder) {
+            xal_t12_err(concat("Type error: refinement type alias ", base.to_string(), " refines itself; its base may not be its own name"))
         } else if (amap.contains_key(base) && al_eq(head(amap.get(base)), sym("refine"))) {
             let inner = xal_t12_resolve_refine(tail(amap.get(base)), amap, tmap, map_put(active, base, true), al_wrap((depth - 1)));
             if head(inner).is_none() {
@@ -266,30 +268,6 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
                 sym("ok"),
                 head(tail(r)),
                 xal_t12_conj(xal_t12_subst_list(tail(tail(r)), head(tail(tail(al))), subject, None))
-            ]
-        }
-    } else if (pairp(ty) &&
-        al_truthy(&(xal_proper_list_p(ty))) &&
-        (xal_proper_list_len(ty) == 2) &&
-        symbolp(head(ty)) &&
-        (string_downcase(head(ty).to_string()) == "?") &&
-        (!(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none()) &&
-        al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))) {
-        let inner = head(tail(ty));
-        let ial = xal_t12_lookup_alias(inner, amap, tmap);
-        let r = xal_t12_resolve_refine(tail(ial), amap, tmap, map_put(HashMap::new(), inner, true), 32);
-        if head(r).is_none() {
-            vec![None, tail(r)]
-        } else {
-            vec![
-                sym("ok"),
-                vec![sym("?"), head(tail(r))],
-                vec![
-                    sym("if"),
-                    vec![sym("null"), subject],
-                    true,
-                    xal_t12_conj(xal_t12_subst_list(tail(tail(r)), head(tail(tail(ial))), subject, None))
-                ]
             ]
         }
     } else if (!xal_t12_symset_kind(ty).is_none()) {
@@ -375,26 +353,6 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
             vec![None, tail(r)]
         } else {
             vec![sym("ok"), head(tail(r)), head(tail(tail(al))), tail(tail(r))]
-        }
-    } else if (pairp(ty) &&
-        al_truthy(&(xal_proper_list_p(ty))) &&
-        (xal_proper_list_len(ty) == 2) &&
-        symbolp(head(ty)) &&
-        (string_downcase(head(ty).to_string()) == "?") &&
-        (!(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none()) &&
-        al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))) {
-        let inner = head(tail(ty));
-        let ial = xal_t12_lookup_alias(inner, amap, tmap);
-        let r = xal_t12_resolve_refine(tail(ial), amap, tmap, map_put(HashMap::new(), inner, true), 32);
-        if head(r).is_none() {
-            vec![None, tail(r)]
-        } else {
-            vec![
-                sym("ok"),
-                vec![sym("?"), head(tail(r))],
-                head(tail(tail(ial))),
-                vec![vec![sym("if"), vec![sym("null"), head(tail(tail(ial)))], true, xal_t12_conj(tail(tail(r)))]]
-            ]
         }
     } else if (!xal_t12_symset_kind(ty).is_none()) {
         vec![
@@ -1078,14 +1036,11 @@ fn xal_t12_first_uncovered(members: Val, seen: HashMap<String, bool>) -> Option<
     }
 }
 
-/// Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
-/// or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
-/// stays open under a catch-all while enforcing exact coverage without one.
+/// Checks one `case` whose scrutinee is a symbol-kinded parameter: a closed union must be covered
+/// by its arms or by a catch-all, and a plain `sym` scrutinee always needs a catch-all.
 // local
-fn xal_t12_check_one_case(e: Val, members: Val, closed: bool, inf: bool) -> Option<String> {
-    let hasdef = xal_t12_case_has_default_p(tail(tail(e)));
-    let strict_keys = (if al_truthy(&(closed)) { (!(al_truthy(&(hasdef)) && al_truthy(&(inf)))) } else { None });
-    let r = xal_t12_case_arms(tail(tail(e)), members, strict_keys, HashMap::new(), None);
+fn xal_t12_check_one_case(e: Val, members: Val, closed: bool) -> Option<String> {
+    let r = xal_t12_case_arms(tail(tail(e)), members, closed, HashMap::new(), None);
     if head(r).is_none() {
         tail(r)
     } else if al_truthy(&(tail(tail(r)))) {
@@ -1102,227 +1057,25 @@ fn xal_t12_check_one_case(e: Val, members: Val, closed: bool, inf: bool) -> Opti
     }
 }
 
-/// True when any clause of a `case` form is a `t`/`else` catch-all.
+/// Validates every `case` in a body whose scrutinee is a parameter of symbol or closed-union kind.
 // local
-fn xal_t12_case_has_default_p(cls: Val) -> bool {
-    if (!pairp(cls)) {
-        None
-    } else if (pairp(head(cls)) && (al_eq(head(head(cls)), true) || al_eq(head(head(cls)), sym("else")))) {
-        true
-    } else {
-        xal_t12_case_has_default_p(tail(cls))
-    }
-}
-
-/// Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity.
-// local
-fn xal_t12_narrow_symof(cond_e: Val, pol: bool, symof: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if (!(pairp(cond_e) && al_truthy(&(xal_proper_list_p(cond_e))) && symbolp(head(cond_e)))) {
-        symof
-    } else {
-        let hd = head(cond_e);
-        let args = tail(cond_e);
-        let n = xal_proper_list_len(tail(cond_e));
-        if (al_eq(hd, sym("not")) && (n == 1)) {
-            xal_t12_narrow_symof(head(args), (!al_truthy(&(pol))), symof)
-        } else if (al_eq(hd, sym("and")) && al_truthy(&(pol))) {
-            xal_t12_narrow_symof_list(args, true, symof)
-        } else if (al_eq(hd, sym("or")) && (!al_truthy(&(pol)))) {
-            xal_t12_narrow_symof_list(args, None, symof)
-        } else if ((al_eq(hd, sym("eq")) || al_eq(hd, sym("equal"))) && (n == 2)) {
-            let a = nth(0, args);
-            let b = nth(1, args);
-            let an = xal_t12_symlit_name(a);
-            let bn = xal_t12_symlit_name(b);
-            let v = (if (symbolp(a) && (!bn.is_none())) { a } else { (if (symbolp(b) && (!an.is_none())) { b } else { None }) });
-            let nm = (if an.is_none() { bn } else { an });
-            if (v.is_none() || nm.is_none() || (!symof.contains_key(v))) {
-                symof
-            } else {
-                let ent = symof.get(v);
-                if (al_at(ent, 0)).is_none() {
-                    if al_truthy(&(pol)) {
-                        map_put(symof, v, vec![true, vec![nm], true])
-                    } else {
-                        symof
-                    }
-                } else {
-                    let ms = al_at(ent, 1);
-                    if al_truthy(&(pol)) {
-                        if al_truthy(&(xal_t12_member_p(nm, ms))) {
-                            map_put(symof, v, vec![true, vec![nm], true])
-                        } else {
-                            symof
-                        }
-                    } else {
-                        let rest = xal_t12_drop_member(nm, ms, None);
-                        if rest.is_none() {
-                            symof
-                        } else {
-                            map_put(symof, v, vec![true, rest, true])
-                        }
-                    }
-                }
-            }
-        } else {
-            symof
-        }
-    }
-}
-
-/// Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts.
-// local
-fn xal_t12_narrow_symof_list(cs: Val, pol: bool, symof: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if (!pairp(cs)) {
-        symof
-    } else {
-        xal_t12_narrow_symof_list(tail(cs), pol, xal_t12_narrow_symof(head(cs), pol, symof))
-    }
-}
-
-/// Walks an expression list validating every `case` with flow-sensitive `symof` narrowing.
-// local
-fn xal_t12_check_cases_list(es: Val, symof: HashMap<Val, Val>) -> Option<String> {
-    if (!pairp(es)) {
+fn xal_t12_check_cases(nodes: Vec<Val>, symof: HashMap<Val, Val>) -> Option<String> {
+    if nodes.is_none() {
         None
     } else {
-        let m = xal_t12_check_cases_expr(head(es), symof);
-        if m.is_none() {
-            xal_t12_check_cases_list(tail(es), symof)
+        let e = head(nodes);
+        if (!(al_truthy(&(xal_t12_case_form_p(e))) &&
+            symbolp(head(tail(e))) &&
+            symof.contains_key(head(tail(e))))) {
+            xal_t12_check_cases(tail(nodes), symof)
         } else {
-            m
-        }
-    }
-}
-
-/// Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses.
-// local
-fn xal_t12_check_cases_cond(cls: Val, symof: HashMap<Val, Val>) -> Option<String> {
-    if (!pairp(cls)) {
-        None
-    } else {
-        let cl = head(cls);
-        if (!pairp(cl)) {
-            xal_t12_check_cases_cond(tail(cls), symof)
-        } else {
-            let test = head(cl);
-            let m1 = xal_t12_check_cases_expr(test, symof);
-            if (!m1.is_none()) {
-                m1
+            let ent = symof.get(head(tail(e)));
+            let msg = xal_t12_check_one_case(e, tail(ent), head(ent));
+            if msg.is_none() {
+                xal_t12_check_cases(tail(nodes), symof)
             } else {
-                let m2 = xal_t12_check_cases_list(tail(cl), xal_t12_narrow_symof(test, true, symof));
-                if (!m2.is_none()) {
-                    m2
-                } else {
-                    xal_t12_check_cases_cond(tail(cls), xal_t12_narrow_symof(test, None, symof))
-                }
+                msg
             }
-        }
-    }
-}
-
-/// Walks `case` clause bodies without descending into datum key lists.
-// local
-fn xal_t12_check_cases_cls(cls: Val, symof: HashMap<Val, Val>) -> Option<String> {
-    if (!pairp(cls)) {
-        None
-    } else {
-        let cl = head(cls);
-        if (pairp(cl) && pairp(tail(cl))) {
-            let m = xal_t12_check_cases_list(tail(cl), symof);
-            if m.is_none() {
-                xal_t12_check_cases_cls(tail(cls), symof)
-            } else {
-                m
-            }
-        } else {
-            xal_t12_check_cases_cls(tail(cls), symof)
-        }
-    }
-}
-
-/// Walks `match` clause guards and bodies, skipping patterns.
-// local
-fn xal_t12_check_cases_match(cls: Val, symof: HashMap<Val, Val>) -> Option<String> {
-    if (!pairp(cls)) {
-        None
-    } else {
-        let sr = xal_split_match_clause(head(cls));
-        if (al_at(sr, 0)).is_none() {
-            xal_t12_check_cases_match(tail(cls), symof)
-        } else {
-            let m1 = (if al_truthy(&(al_at(sr, 2))) { xal_t12_check_cases_expr(al_at(sr, 3), symof) } else { None });
-            if (!m1.is_none()) {
-                m1
-            } else {
-                let m2 = xal_t12_check_cases_list(al_at(sr, 4), symof);
-                if m2.is_none() {
-                    xal_t12_check_cases_match(tail(cls), symof)
-                } else {
-                    m2
-                }
-            }
-        }
-    }
-}
-
-/// Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`.
-// local
-fn xal_t12_check_cases_expr(e: Val, symof: HashMap<Val, Val>) -> Option<String> {
-    if (!(pairp(e) && al_truthy(&(xal_proper_list_p(e))))) {
-        None
-    } else {
-        let hd = head(e);
-        let args = tail(e);
-        if (!symbolp(hd)) {
-            xal_t12_check_cases_list(e, symof)
-        } else if al_eq(hd, sym("quote")) {
-            None
-        } else if (al_eq(hd, sym("if")) && (xal_proper_list_len(args) >= 2)) {
-            let c = nth(0, args);
-            let m1 = xal_t12_check_cases_expr(c, symof);
-            if (!m1.is_none()) {
-                m1
-            } else {
-                let m2 = xal_t12_check_cases_expr(nth(1, args), xal_t12_narrow_symof(c, true, symof));
-                if (!m2.is_none()) {
-                    m2
-                } else if (xal_proper_list_len(args) >= 3) {
-                    xal_t12_check_cases_expr(nth(2, args), xal_t12_narrow_symof(c, None, symof))
-                } else {
-                    None
-                }
-            }
-        } else if al_eq(hd, sym("cond")) {
-            xal_t12_check_cases_cond(args, symof)
-        } else if al_truthy(&(xal_t12_case_form_p(e))) {
-            let m1 = xal_t12_check_cases_expr(head(tail(e)), symof);
-            if (!m1.is_none()) {
-                m1
-            } else {
-                let m2 = if (symbolp(head(tail(e))) && symof.contains_key(head(tail(e)))) {
-                    {
-                        let ent = symof.get(head(tail(e)));
-                        xal_t12_check_one_case(e, al_at(ent, 1), al_at(ent, 0), al_at(ent, 2))
-                    }
-                } else {
-                    None
-                };
-                if (!m2.is_none()) {
-                    m2
-                } else {
-                    xal_t12_check_cases_cls(tail(tail(e)), symof)
-                }
-            }
-        } else if al_truthy(&(xal_t12_match_form_p(e))) {
-            let m1 = xal_t12_check_cases_expr(head(tail(e)), symof);
-            if m1.is_none() {
-                xal_t12_check_cases_match(tail(tail(e)), symof)
-            } else {
-                m1
-            }
-        } else {
-            xal_t12_check_cases_list(args, symof)
         }
     }
 }
@@ -1446,22 +1199,22 @@ fn xal_t12_type_env(names: Val, types: Val, acc: HashMap<Val, Val>) -> HashMap<V
     }
 }
 
-/// Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
-/// union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+/// Resolves one parameter's symbol-kind entry: `(t . members)` for a closed singleton symbol
+/// union, `(nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
 // local
 fn xal_t12_sym_entry(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Val {
     let al = xal_t12_lookup_alias(ty, amap, tmap);
     let eff = (if ((!al.is_none()) && al_eq(head(al), sym("symset"))) { tail(al) } else { ty });
     let k = xal_t12_symset_kind(eff);
     if (!k.is_none()) {
-        vec![true, xal_t12_symset_members(k), None]
+        cons(true, xal_t12_symset_members(k))
     } else if (symbolp(ty) &&
         (!ty.is_none()) &&
         al_truthy(&({
             let s = xal_unbang_type_str(ty);
             ((s == "sym") || (s == "symbol"))
         }))) {
-        vec![None, None, None]
+        cons(None, None)
     } else {
         None
     }
@@ -1502,11 +1255,11 @@ fn xal_t12_contract_forms(kw: Symbol, xs: Val, acc: Vec<Val>) -> Vec<Val> {
     }
 }
 
-/// Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
+/// Runs the three body audits of one function: `case` well-formedness over symbol scrutinees,
 /// the raw positional write guard, and static call-site length agreement.
 // local
-fn xal_t12_body_audits(bforms: Val, nodes: Vec<Val>, symof: HashMap<Val, Val>, tyof: HashMap<Val, Val>, decls: HashMap<Val, bool>, lvsigs: HashMap<Val, Val>, tparams: Val, denv: HashMap<Val, Val>) -> Option<String> {
-    let m1 = xal_t12_check_cases_list(bforms, symof);
+fn xal_t12_body_audits(nodes: Vec<Val>, symof: HashMap<Val, Val>, tyof: HashMap<Val, Val>, decls: HashMap<Val, bool>, lvsigs: HashMap<Val, Val>, tparams: Val, denv: HashMap<Val, Val>) -> Option<String> {
+    let m1 = xal_t12_check_cases(nodes, symof);
     if (!m1.is_none()) {
         m1
     } else {
@@ -1574,7 +1327,7 @@ fn xal_t12_rw_defun_in(f: Val, hr: Val, praw: Val, tparams: Val, hasret: bool, r
         let tyof = xal_t12_scope_env(xal_t12_type_env(names, types, HashMap::new()), counts, als, 4);
         let denv = xal_t12_scope_env(xal_t12_decl_env(names, types, HashMap::new()), counts, als, 4);
         let symof = xal_t12_scope_env(xal_t12_sym_env(names, types, amap, tmap, HashMap::new()), counts, als, 4);
-        let audit = xal_t12_body_audits(bforms, nodes, symof, tyof, decls, lvsigs, tparams, denv);
+        let audit = xal_t12_body_audits(nodes, symof, tyof, decls, lvsigs, tparams, denv);
         let ctor = if audit.is_none() {
             xal_t12_collect_ctor_ens(nodes, crefs, pset, None)
         } else {
@@ -1944,8 +1697,8 @@ fn xal_t12_scope_env_loop(env: HashMap<Val, Val>, als: HashMap<Val, Val>, counts
     }
 }
 
-/// Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
-/// `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
+/// Names a refinement binder may not shadow: every declared type, struct and ADT name plus every
+/// data variant name.  Builtin operations are tested separately, from the operator tables.
 // local
 fn xal_t12_collect_blocked(forms: Val, acc: HashMap<Val, bool>) -> HashMap<Val, bool> {
     if (!pairp(forms)) {
@@ -1953,7 +1706,8 @@ fn xal_t12_collect_blocked(forms: Val, acc: HashMap<Val, bool>) -> HashMap<Val, 
     } else {
         let f = head(forms);
         let hn = xal_t12_head_name(f);
-        if (!((xal_proper_list_len(f) >= 2) && ((hn == "struct") || (hn == "defstruct") || (hn == "data")))) {
+        if (!((xal_proper_list_len(f) >= 2) &&
+            ((hn == "type") || (hn == "struct") || (hn == "defstruct") || (hn == "data")))) {
             xal_t12_collect_blocked(tail(forms), acc)
         } else {
             let hdr = xal_parse_type_header(head(tail(f)));

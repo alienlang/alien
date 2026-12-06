@@ -257,16 +257,10 @@
         (cons (string-downcase (str (cadr et))) (cddr et))
         nil))))
 
-;; Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
-;; or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
+;; Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
 (def xae-t12-preds-for (texpr smap tpset to)
-  (if (and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr)))
-           (equal (string-downcase (str (car texpr))) "?")
-           (pairp (cdr texpr)) (null (cddr texpr)))
-    (let ((inner (xae-t12-preds-for (cadr texpr) smap tpset to)))
-      (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
-    (let ((r (xae-t12-refine-of texpr smap tpset)))
-      (if (null r) nil (xae-t12-subst-preds (cdr r) (car r) to nil)))))
+  (let ((r (xae-t12-refine-of texpr smap tpset)))
+    (if (null r) nil (xae-t12-subst-preds (cdr r) (car r) to nil))))
 
 ;; Conjoins a refinement's predicates into one expression (implicit conjunction), or nil when there are none.
 (def xae-t12-conj (ps)
@@ -275,59 +269,13 @@
     ((null (cdr ps)) (car ps))
     (t (cons 'and ps))))
 
-;; Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation.
-(def xae-t12-values-ret-preds (slots (idx i64) smap tpset acc)
-  (if (not (pairp slots))
-    (reverse acc)
-    (let* ((rsym (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx)))))
-           (ps (xae-t12-preds-for (car slots) smap tpset rsym)))
-      (xae-t12-values-ret-preds (cdr slots) (fx+ idx 1) smap tpset (xae-rev-append ps acc)))))
-
-;; Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
-;; base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+;; Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
+;; conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
 (def xae-t12-ret-refine (rawret smap tpset)
-  (if (and (pairp rawret) (symbolp (car rawret)) (not (null (car rawret)))
-           (equal (string-downcase (str (car rawret))) "values")
-           (pairp (cdr rawret)))
-    (let ((vps (xae-t12-values-ret-preds (cdr rawret) 0 smap tpset nil)))
-      (if (null vps) nil (cons rawret (xae-t12-conj vps))))
-    (let ((ps (xae-t12-preds-for rawret smap tpset 'result)))
-      (if (null ps)
-        nil
-        (cons (if (xae-t12-refine-p rawret smap tpset) (car rawret) rawret) (xae-t12-conj ps))))))
-
-;; Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`.
-(def xae-t12-check-typed-binder (lhs (lenv xae-lenv) genv (who str)) (!io !fs !net !exec !actors !jit !try)
-  (if (and (xae-genv-ctr genv) (pairp lhs) (symbolp (car lhs)) (not (null (car lhs)))
-           (pairp (cdr lhs)) (null (cddr lhs)))
-    (let* ((smap (xae-genv-structs genv))
-           (tsent (xae-lenv-find '__xa_tscope lenv))
-           (tpset (if (null tsent) (map) (car (cdr tsent))))
-           (ps (xae-t12-preds-for (cadr lhs) smap tpset (car lhs))))
-      (if (null ps)
-        (values t genv)
-        (xae-check-contract-list ps lenv genv who who)))
-    (values t genv)))
-
-;; Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`.
-(def xae-t12-check-bind-list (raw-vars (lenv xae-lenv) genv (who str)) (!io !fs !net !exec !actors !jit !try)
-  (if (or (not (xae-genv-ctr genv)) (not (pairp raw-vars)))
-    (values t genv)
-    (bind (_ok ng) (xae-t12-check-typed-binder (car raw-vars) lenv genv who)
-      (xae-t12-check-bind-list (cdr raw-vars) lenv ng who))))
-
-;; Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking.
-(def xae-t12-bind-ens-results (res (call-lenv xae-lenv)) -> xae-lenv
-  (if (xae-mvp res)
-    (xae-t12-bind-ens-slots (cdr res) 0 call-lenv)
-    (cons (cons 'result (xae-single res)) call-lenv)))
-
-;; Helper binding positional multi-value slots into `env` for `ensures` evaluation.
-(def xae-t12-bind-ens-slots (vals (idx i64) (env xae-lenv)) -> xae-lenv
-  (if (not (pairp vals))
-    env
-    (let ((rsym (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx))))))
-      (xae-t12-bind-ens-slots (cdr vals) (fx+ idx 1) (cons (cons rsym (car vals)) env)))))
+  (let ((ps (xae-t12-preds-for rawret smap tpset 'result)))
+    (if (null ps)
+      nil
+      (cons (if (xae-t12-refine-p rawret smap tpset) (car rawret) rawret) (xae-t12-conj ps)))))
 
 ;; Constructor `requires` clauses for a declaration's fields: each refined field's predicates rewritten onto that
 ;; field's own constructor parameter, in field order.
@@ -380,34 +328,20 @@
      (let ((nm (xae-t12-singleton-name (car ms))))
        (if (null nm) nil (xae-t12-singleton-members (cdr ms) (cons nm acc)))))))
 
-;; Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
-;; wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
+;; Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
 (def xae-t12-static-ty (texpr smap tpset noms)
   (let ((et (xae-expand-type texpr smap tpset (map) (map))))
     (cond
       ((xae-t12-quote-type-p et)
        (let ((nm (xae-t12-singleton-name et)))
          (if (null nm) nil (cons 'syms (list nm)))))
-      ((and (pairp et) (symbolp (car et)) (not (null (car et))))
-       (let ((hd (string-downcase (str (car et)))))
-         (cond
-           ((equal hd "or")
-            (let ((ms (xae-t12-singleton-members (cdr et) nil)))
-              (if (null ms)
-                (let ((nm (xae-t12-union-nom (cdr et) noms)))
-                  (if (null nm) nil (cons 'nom nm)))
-                (cons 'syms ms))))
-           ((and (equal hd "?") (pairp (cdr et)) (null (cddr et)))
-            (let ((in (xae-t12-static-ty (cadr et) smap tpset noms)))
-              (if (null in) nil (cons 'opt in))))
-           ((and (or (equal hd "list") (equal hd "vec") (equal hd "pvec")) (pairp (cdr et)))
-            (let ((el (xae-t12-static-ty (cadr et) smap tpset noms)))
-              (if (null el) nil (cons 'cont el))))
-           ((and (equal hd "pair") (pairp (cdr et)) (pairp (cddr et)) (null (cdr (cddr et))))
-            (let ((a (xae-t12-static-ty (cadr et) smap tpset noms))
-                  (b (xae-t12-static-ty (nth 2 et) smap tpset noms)))
-              (if (and (null a) (null b)) nil (cons 'pair (cons a b)))))
-           (t nil))))
+      ((and (pairp et) (symbolp (car et)) (not (null (car et)))
+            (equal (string-downcase (str (car et))) "or"))
+       (let ((ms (xae-t12-singleton-members (cdr et) nil)))
+         (if (null ms)
+           (let ((nm (xae-t12-union-nom (cdr et) noms)))
+             (if (null nm) nil (cons 'nom nm)))
+           (cons 'syms ms))))
       ((and (symbolp et) (not (null et)) (has noms (string-downcase (str et))))
        (cons 'nom (string-downcase (str et))))
       (t nil))))
@@ -471,12 +405,12 @@
     (xae-t12-key-names (cdr keys) (cons (string-downcase (str (car keys))) acc))))
 
 ;; Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-;; absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
-;; while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
-(def xae-t12-chk-case-arms (mems cls (inf bool))
+;; absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+;; (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
+(def xae-t12-chk-case-arms (mems cls)
   (bind (keys dflt) (xae-t12-case-keys cls nil nil)
     (progn
-      (xae-t12-chk-case-keys keys mems (map) (and dflt (or inf (not (pairp (cdr mems))))))
+      (xae-t12-chk-case-keys keys mems (map) (and dflt (not (pairp (cdr mems)))))
       (if dflt
         t
         (let ((miss (xae-t12-missing mems (xae-t12-key-names keys nil) nil)))
@@ -489,174 +423,15 @@
 (def xae-t12-env-ty (x env)
   (if (and (symbolp x) (not (null x))) (get env (string-downcase (str x))) nil))
 
-;; Drops one member name from a closed singleton member list.
-(def xae-t12-drop-mem ((nm str) mems acc)
-  (cond
-    ((not (pairp mems)) (reverse acc))
-    ((equal (car mems) nm) (xae-t12-drop-mem nm (cdr mems) acc))
-    (t (xae-t12-drop-mem nm (cdr mems) (cons (car mems) acc)))))
-
-;; Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil.
-(def xae-t12-eq-pair (args)
-  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
-    nil
-    (let* ((a (car args))
-           (b (cadr args))
-           (an (if (xae-t12-quote-type-p a) (xae-t12-singleton-name a) nil))
-           (bn (if (xae-t12-quote-type-p b) (xae-t12-singleton-name b) nil)))
-      (cond
-        ((and (null an) (not (null bn)) (symbolp a) (not (null a)))
-         (cons (string-downcase (str a)) bn))
-        ((and (null bn) (not (null an)) (symbolp b) (not (null b)))
-         (cons (string-downcase (str b)) an))
-        (t nil)))))
-
-;; Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity.
-(def xae-t12-narrow-sym-ty (ty (nm str) (pol bool))
-  (cond
-    ((not (pairp ty)) ty)
-    ((eq (car ty) 'opt)
-     (let ((in (xae-t12-narrow-sym-ty (cdr ty) nm pol)))
-       (cond
-         (pol in)
-         ((null in) nil)
-         (t (cons 'opt in)))))
-    ((or (eq (car ty) 'syms) (eq (car ty) 'syms-inf))
-     (let ((ms (cdr ty)))
-       (if pol
-         (if (xae-t12-mem-p nm ms) (cons 'syms-inf (list nm)) ty)
-         (let ((rest (xae-t12-drop-mem nm ms nil)))
-           (if (null rest) ty (cons 'syms-inf rest))))))
-    (t ty)))
-
-;; Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`.
-(def xae-t12-narrow-env (cond-e (pol bool) env)
-  (cond
-    ((and (symbolp cond-e) (not (null cond-e)))
-     (let* ((k (string-downcase (str cond-e)))
-            (ty (get env k)))
-       (if (and pol (pairp ty) (eq (car ty) 'opt)) (put env k (cdr ty)) env)))
-    ((not (and (pairp cond-e) (symbolp (car cond-e)) (not (null (car cond-e))))) env)
-    (t
-     (let ((hn (string-downcase (str (car cond-e))))
-           (args (cdr cond-e)))
-       (cond
-         ((has env hn) env)
-         ((and (equal hn "not") (pairp args) (null (cddr cond-e)))
-          (xae-t12-narrow-env (car args) (not pol) env))
-         ((and (equal hn "and") pol) (xae-t12-narrow-list args t env))
-         ((and (equal hn "or") (not pol)) (xae-t12-narrow-list args nil env))
-         ((and (equal hn "null") (pairp args) (null (cdr args)) (symbolp (car args)) (not (null (car args))))
-          (let* ((k (string-downcase (str (car args))))
-                 (ty (get env k)))
-            (if (and (not pol) (pairp ty) (eq (car ty) 'opt)) (put env k (cdr ty)) env)))
-         ((or (equal hn "eq") (equal hn "equal"))
-          (let ((pr (xae-t12-eq-pair args)))
-            (if (null pr)
-              env
-              (let ((ty (get env (car pr))))
-                (if (null ty) env (put env (car pr) (xae-t12-narrow-sym-ty ty (cdr pr) pol)))))))
-         (t env))))))
-
-;; Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests.
-(def xae-t12-narrow-list (cs (pol bool) env)
-  (if (not (pairp cs))
-    env
-    (xae-t12-narrow-list (cdr cs) pol (xae-t12-narrow-env (car cs) pol env))))
-
-;; Finds the parameter index whose raw type equals generic type parameter `tp`, or -1.
-(def xae-t12-find-tparam-idx (ptys (tp str) (idx i64)) -> i64
-  (cond
-    ((not (pairp ptys)) -1)
-    ((and (symbolp (car ptys)) (not (null (car ptys)))
-          (equal (string-downcase (str (car ptys))) tp))
-     idx)
-    (t (xae-t12-find-tparam-idx (cdr ptys) tp (fx+ idx 1)))))
-
-;; Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
-;; or unshadowed annotated/generic call.
-(def xae-t12-expr-ty (e env fsigs smap noms)
-  (cond
-    ((and (symbolp e) (not (null e))) (get env (string-downcase (str e))))
-    ((not (and (pairp e) (symbolp (car e)) (not (null (car e))))) nil)
-    (t
-     (let ((hn (string-downcase (str (car e))))
-           (args (cdr e)))
-       (cond
-         ((has env hn) nil)
-         ((and (equal hn "car") (pairp args) (null (cdr args)))
-          (let ((ct (xae-t12-expr-ty (car args) env fsigs smap noms)))
-            (cond ((and (pairp ct) (eq (car ct) 'cont)) (cdr ct))
-                  ((and (pairp ct) (eq (car ct) 'pair)) (car (cdr ct)))
-                  (t nil))))
-         ((and (equal hn "cdr") (pairp args) (null (cdr args)))
-          (let ((ct (xae-t12-expr-ty (car args) env fsigs smap noms)))
-            (if (and (pairp ct) (eq (car ct) 'pair)) (cdr (cdr ct)) nil)))
-         ((and (or (equal hn "vec-ref") (equal hn "pvec-ref") (equal hn "at")) (pairp args))
-          (let ((ct (xae-t12-expr-ty (car args) env fsigs smap noms)))
-            (if (and (pairp ct) (eq (car ct) 'cont)) (cdr ct) nil)))
-         ((and (equal hn "nth") (pairp args) (pairp (cdr args)))
-          (let ((ct (xae-t12-expr-ty (cadr args) env fsigs smap noms)))
-            (if (and (pairp ct) (eq (car ct) 'cont)) (cdr ct) nil)))
-         ((has fsigs hn)
-          (let* ((sig (get fsigs hn))
-                 (tpset (at sig 0))
-                 (ptys (at sig 1))
-                 (rty (at sig 2)))
-            (cond
-              ((null rty) nil)
-              ((and (symbolp rty) (has tpset (string-downcase (str rty))))
-               (let ((ix (xae-t12-find-tparam-idx ptys (string-downcase (str rty)) 0)))
-                 (if (and (fx>= ix 0) (fx< ix (xae-proper-list-len-loop args 0)))
-                   (xae-t12-expr-ty (nth ix args) env fsigs smap noms)
-                   nil)))
-              (t (xae-t12-static-ty rty smap tpset noms)))))
-         (t nil))))))
-
-;; Collects raw parameter/return types of top-level function definitions for call-return auditing.
-(def xae-t12-collect-fsigs (forms acc)
-  (if (not (pairp forms))
-    acc
-    (let ((f (car forms)))
-      (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
-        (xae-t12-collect-fsigs (cdr forms) acc)
-        (let ((hn (string-downcase (str (car f)))))
-          (cond
-            ((and (or (equal hn "progn") (equal hn "module")) (xae-proper-list-p f))
-             (xae-t12-collect-fsigs (cdr forms) (xae-t12-collect-fsigs (cdr f) acc)))
-            ((and (equal hn "__xa_mod_top") (fx>= (xae-proper-list-len-loop f 0) 3))
-             (xae-t12-collect-fsigs (cdr forms) (xae-t12-collect-fsigs (list (nth 2 f)) acc)))
-            ((and (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-                  (pairp (cdr f)) (pairp (cddr f)))
-             (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
-                    (fnm (string-downcase (str (at hinfo 0))))
-                    (tpset (at hinfo 2))
-                    (ptys (xae-t12-raw-param-tys (nth 2 f) nil))
-                    (rest (cdr (cddr f)))
-                    (rty (if (and (pairp rest) (symbolp (car rest)) (equal (string-downcase (str (car rest))) "->")
-                                  (pairp (cdr rest)))
-                           (cadr rest)
-                           nil)))
-               (xae-t12-collect-fsigs (cdr forms) (put acc fnm (vec tpset ptys rty)))))
-            (t (xae-t12-collect-fsigs (cdr forms) acc))))))))
-
-;; Extracts raw parameter type expressions (nil for untyped params) in positional order.
-(def xae-t12-raw-param-tys (ps acc)
-  (if (not (pairp ps))
-    (reverse acc)
-    (let ((p (car ps)))
-      (xae-t12-raw-param-tys (cdr ps)
-        (cons (if (and (pairp p) (pairp (cdr p))) (cadr p) nil) acc)))))
-
 ;;; ---- the static walker ----
 
 ;; Walks a list of expressions for the T12 static audits.
-(def xae-t12-walk-list (xs env noms smap fsigs)
+(def xae-t12-walk-list (xs env noms smap)
   (cond
     ((pairp xs)
      (progn
-       (xae-t12-walk (car xs) env noms smap fsigs)
-       (xae-t12-walk-list (cdr xs) env noms smap fsigs)))
+       (xae-t12-walk (car xs) env noms smap)
+       (xae-t12-walk-list (cdr xs) env noms smap)))
     (t t)))
 
 ;; Records one typed binder's audited static type, forgetting any outer name it shadows.
@@ -674,48 +449,34 @@
     (xae-t12-bind-params (cdr ps) (xae-t12-bind-one (car ps) env noms smap tpset) noms smap tpset)))
 
 ;; Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
-(def xae-t12-walk-def (args env noms smap fsigs)
+(def xae-t12-walk-def (args env noms smap)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
     t
     (let* ((hinfo (xae-parse-fn-hdr (car args)))
            (tpset (at hinfo 2)))
-      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (cadr args) env noms smap tpset) noms smap fsigs))))
+      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (cadr args) env noms smap tpset) noms smap))))
 
 ;; Audits a `lambda` body under a scope extended with its own binders.
-(def xae-t12-walk-lambda (args env noms smap fsigs)
+(def xae-t12-walk-lambda (args env noms smap)
   (if (not (pairp args))
     t
-    (xae-t12-walk-list (cdr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap fsigs)))
+    (xae-t12-walk-list (cdr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap)))
 
-;; Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`.
-(def xae-t12-walk-let (hn args env noms smap fsigs)
-  (cond
-    ((not (pairp args)) t)
-    ((equal hn "let*")
-     (xae-t12-walk-letstar-bnds (car args) (cdr args) env noms smap fsigs))
-    (t
-     (progn
-       (xae-t12-walk-bnd-inits (car args) env noms smap fsigs)
-       (xae-t12-walk-list (cdr args) (xae-t12-bind-bnds (car args) env noms smap) noms smap fsigs)))))
-
-;; Walks `let*` bindings sequentially so each binding's static type is visible to later initializers.
-(def xae-t12-walk-letstar-bnds (bnds body env noms smap fsigs)
-  (if (not (pairp bnds))
-    (xae-t12-walk-list body env noms smap fsigs)
-    (let ((b (car bnds)))
-      (progn
-        (if (pairp b) (xae-t12-walk-list (cdr b) env noms smap fsigs) t)
-        (xae-t12-walk-letstar-bnds (cdr bnds) body
-          (if (pairp b) (xae-t12-bind-one (car b) env noms smap (map)) env)
-          noms smap fsigs)))))
+;; Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
+(def xae-t12-walk-let (args env noms smap)
+  (if (not (pairp args))
+    t
+    (progn
+      (xae-t12-walk-bnd-inits (car args) env noms smap)
+      (xae-t12-walk-list (cdr args) (xae-t12-bind-bnds (car args) env noms smap) noms smap))))
 
 ;; Walks the initializer expressions of a binding list.
-(def xae-t12-walk-bnd-inits (bnds env noms smap fsigs)
+(def xae-t12-walk-bnd-inits (bnds env noms smap)
   (if (not (pairp bnds))
     t
     (progn
-      (if (pairp (car bnds)) (xae-t12-walk-list (cdr (car bnds)) env noms smap fsigs) t)
-      (xae-t12-walk-bnd-inits (cdr bnds) env noms smap fsigs))))
+      (if (pairp (car bnds)) (xae-t12-walk-list (cdr (car bnds)) env noms smap) t)
+      (xae-t12-walk-bnd-inits (cdr bnds) env noms smap))))
 
 ;; Extends a scope with every binding-list left-hand side, typed `(x T)` forms included.
 (def xae-t12-bind-bnds (bnds env noms smap)
@@ -726,118 +487,76 @@
       noms smap)))
 
 ;; Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
-(def xae-t12-walk-bind (args env noms smap fsigs)
+(def xae-t12-walk-bind (args env noms smap)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
     t
     (progn
-      (xae-t12-walk (cadr args) env noms smap fsigs)
-      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap fsigs))))
+      (xae-t12-walk (cadr args) env noms smap)
+      (xae-t12-walk-list (cddr args) (xae-t12-bind-params (car args) env noms smap (map)) noms smap))))
 
 ;; Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
 ;; pattern variable can never be mistaken for an outer binding.
-(def xae-t12-walk-cl-bodies (cls env noms smap fsigs (clear bool))
+(def xae-t12-walk-cl-bodies (cls env noms smap (clear bool))
   (if (not (pairp cls))
     t
     (progn
       (if (pairp (car cls))
-        (xae-t12-walk-list (cdr (car cls)) (if clear (map) env) noms smap fsigs)
+        (xae-t12-walk-list (cdr (car cls)) (if clear (map) env) noms smap)
         t)
-      (xae-t12-walk-cl-bodies (cdr cls) env noms smap fsigs clear))))
-
-;; Audits `if` with flow-sensitive narrowing on the true and false branches.
-(def xae-t12-walk-if (args env noms smap fsigs)
-  (if (not (pairp args))
-    t
-    (let ((c (car args)))
-      (progn
-        (xae-t12-walk c env noms smap fsigs)
-        (if (pairp (cdr args))
-          (xae-t12-walk (cadr args) (xae-t12-narrow-env c t env) noms smap fsigs)
-          t)
-        (if (pairp (cddr args))
-          (xae-t12-walk (nth 2 args) (xae-t12-narrow-env c nil env) noms smap fsigs)
-          t)))))
-
-;; Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms.
-(def xae-t12-walk-cond (cls env noms smap fsigs)
-  (if (not (pairp cls))
-    t
-    (let ((cl (car cls)))
-      (if (not (pairp cl))
-        (xae-t12-walk-cond (cdr cls) env noms smap fsigs)
-        (let ((test (car cl)))
-          (progn
-            (xae-t12-walk test env noms smap fsigs)
-            (xae-t12-walk-list (cdr cl) (xae-t12-narrow-env test t env) noms smap fsigs)
-            (xae-t12-walk-cond (cdr cls) (xae-t12-narrow-env test nil env) noms smap fsigs)))))))
+      (xae-t12-walk-cl-bodies (cdr cls) env noms smap clear))))
 
 ;; Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
 ;; every arm body.
-(def xae-t12-walk-case (args env noms smap fsigs)
+(def xae-t12-walk-case (args env noms smap)
   (if (not (pairp args))
     t
-    (let ((ty (xae-t12-expr-ty (car args) env fsigs smap noms)))
+    (let ((ty (xae-t12-env-ty (car args) env)))
       (progn
-        (xae-t12-walk (car args) env noms smap fsigs)
-        (cond
-          ((and (pairp ty) (eq (car ty) 'syms)) (xae-t12-chk-case-arms (cdr ty) (cdr args) nil))
-          ((and (pairp ty) (eq (car ty) 'syms-inf)) (xae-t12-chk-case-arms (cdr ty) (cdr args) t))
-          (t t))
-        (xae-t12-walk-cl-bodies (cdr args) env noms smap fsigs nil)))))
+        (xae-t12-walk (car args) env noms smap)
+        (if (and (pairp ty) (eq (car ty) 'syms)) (xae-t12-chk-case-arms (cdr ty) (cdr args)) t)
+        (xae-t12-walk-cl-bodies (cdr args) env noms smap nil)))))
 
 ;; Statically rejects `(vec-set s i v)` / `(put s i v)` on a value whose static type is a declared struct or
 ;; ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
 ;; a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
 ;; `alien-verify` and `alien-lean`.
-(def xae-t12-walk-store (op args env noms smap fsigs)
+(def xae-t12-walk-store (op args env noms smap)
   (let ((ty (if (pairp args) (xae-t12-env-ty (car args) env) nil)))
     (progn
       (if (and (pairp ty) (eq (car ty) 'nom))
         (xae-raise (cat "Type error: " (cat op (cat " on a value of struct or ADT type " (cat (cdr ty)
                         " is not allowed (it would bypass that type's declared field invariants)")))))
         t)
-      (xae-t12-walk-list args env noms smap fsigs))))
-
-;; Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward.
-(def xae-t12-walk-sc (args (pol bool) env noms smap fsigs)
-  (if (not (pairp args))
-    t
-    (progn
-      (xae-t12-walk (car args) env noms smap fsigs)
-      (xae-t12-walk-sc (cdr args) pol (xae-t12-narrow-env (car args) pol env) noms smap fsigs))))
+      (xae-t12-walk-list args env noms smap))))
 
 ;; Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
 ;; closed singleton union or a declared struct/ADT.
-(def xae-t12-walk (e env noms smap fsigs)
+(def xae-t12-walk (e env noms smap)
   (cond
     ((not (pairp e)) t)
-    ((not (and (symbolp (car e)) (not (null (car e))))) (xae-t12-walk-list e env noms smap fsigs))
+    ((not (and (symbolp (car e)) (not (null (car e))))) (xae-t12-walk-list e env noms smap))
     (t
      (let ((hn (string-downcase (str (car e))))
            (args (cdr e)))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "quasiquote")) t)
          ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-          (xae-t12-walk-def args env noms smap fsigs))
-         ((equal hn "lambda") (xae-t12-walk-lambda args env noms smap fsigs))
-         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-t12-walk-let hn args env noms smap fsigs))
-         ((or (equal hn "bind") (equal hn "mv-let")) (xae-t12-walk-bind args env noms smap fsigs))
-         ((equal hn "if") (xae-t12-walk-if args env noms smap fsigs))
-         ((equal hn "cond") (xae-t12-walk-cond args env noms smap fsigs))
-         ((and (equal hn "and") (not (has env "and"))) (xae-t12-walk-sc args t env noms smap fsigs))
-         ((and (equal hn "or") (not (has env "or"))) (xae-t12-walk-sc args nil env noms smap fsigs))
-         ((equal hn "case") (xae-t12-walk-case args env noms smap fsigs))
-         ((equal hn "vec-set") (xae-t12-walk-store "vec-set" args env noms smap fsigs))
-         ((equal hn "put") (xae-t12-walk-store "put" args env noms smap fsigs))
+          (xae-t12-walk-def args env noms smap))
+         ((equal hn "lambda") (xae-t12-walk-lambda args env noms smap))
+         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-t12-walk-let args env noms smap))
+         ((or (equal hn "bind") (equal hn "mv-let")) (xae-t12-walk-bind args env noms smap))
+         ((equal hn "case") (xae-t12-walk-case args env noms smap))
+         ((equal hn "vec-set") (xae-t12-walk-store "vec-set" args env noms smap))
+         ((equal hn "put") (xae-t12-walk-store "put" args env noms smap))
          ((equal hn "match")
           (progn
-            (if (pairp args) (xae-t12-walk (car args) env noms smap fsigs) t)
-            (xae-t12-walk-cl-bodies (cdr args) env noms smap fsigs t)))
-         ((equal hn "recv-match") (xae-t12-walk-cl-bodies args env noms smap fsigs t))
+            (if (pairp args) (xae-t12-walk (car args) env noms smap) t)
+            (xae-t12-walk-cl-bodies (cdr args) env noms smap t)))
+         ((equal hn "recv-match") (xae-t12-walk-cl-bodies args env noms smap t))
          ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
               (equal hn "trait") (equal hn "export") (equal hn "import") (equal hn "defmacro"))
           t)
-         (t (xae-t12-walk-list args env noms smap fsigs)))))))
+         (t (xae-t12-walk-list args env noms smap)))))))
 
 ;;; ---- declaration collection and the program entry point ----
 
@@ -1074,5 +793,4 @@
 (def xae-t12-static-program (forms smap)
   (progn
     (xae-t12-chk-aliases forms smap (xae-t12-collect-ref-aliases forms smap (map)))
-    (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap
-      (xae-t12-collect-fsigs forms (map)))))
+    (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap)))

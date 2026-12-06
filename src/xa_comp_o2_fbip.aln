@@ -503,7 +503,7 @@
 
 ;;; --- FBIP Flat-Vector Linear-Ownership Analysis ---
 
-;; Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+;; Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
 ;; `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
 (def xa-o2-fresh-vec-p (expr shad mod)
   (let ((uexpr
@@ -522,15 +522,11 @@
           (let ((argc (xa-list-len (cdr uexpr))))
             (cond
               ((equal hn "vec") t)
-              ((and (equal hn "apply") (>= argc 2) (symbolp (nth 1 uexpr)))
-               (let ((fnm (str (nth 1 uexpr))))
-                 (or (equal fnm "__xa_b_vec")
-                     (and (equal fnm "vec") (null (xa-sb-has-p fnm shad)) (null (xa-sb-get fnm funs))))))
               ((equal argc 1)
                (xa-str-in hn "i64-vec-from-list" "f64-vec-from-list"
                  "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list"))
               ((equal argc 2)
-               (xa-str-in hn "vec-make" "i64-vec-make" "f64-vec-make" "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
+               (xa-str-in hn "i64-vec-make" "f64-vec-make" "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
                  "f32-vec-make" "f32-vec-add" "f32-vec-scale" "i32-vec-make" "i32-vec-add" "u8-vec-make"))
               ((equal argc 3)
                (xa-str-in hn "i64-vec-set" "vec-set" "f64-vec-set" "f64-vec-axpy"

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2244,12 +2244,10 @@ pub fn xa_be_a64_norm_term_bjoin(term: Val, bjoin_m: Val) -> Val {
     }
 }
 
-/// Classify a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext`/`l.sext` as `'zext`
-/// (zero-extending load) or `'sext` (sign-extending `ldrsb`/`ldrsh`/`ldrsw` load), else nil.
-pub fn xa_be_a64_fusible_load_ext_kind(ins0: Val, ins1: Val, use_cnt_m: Val) -> Val {
+/// Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
+pub fn xa_be_a64_fusible_load_zext_p(ins0: Val, ins1: Val, use_cnt_m: Val) -> Val {
     let op1 = xa_air_inst_op(ins1).to_string();
-    let ek = (if (op1 == "l.zext") { sym("zext") } else { (if (op1 == "l.sext") { sym("sext") } else { None }) });
-    if ek.is_none() {
+    if (!(op1 == "l.zext")) {
         None
     } else {
         let op0 = xa_air_inst_op(ins0).to_string();
@@ -2276,38 +2274,28 @@ pub fn xa_be_a64_fusible_load_ext_kind(ins0: Val, ins1: Val, use_cnt_m: Val) -> 
                 let has_ty1 = (pairp(args1) && al_eq(xa_air_v_op_tag(head(args1)), sym("imm-type")));
                 let src1 = (if al_truthy(&(has_ty1)) { nth(1, args1) } else { head(args1) });
                 let dty1 = xa_air_v_dst_type(head(d1s)).to_string();
-                if ((xa_be_a64_use_cnt_get(use_cnt_m, vname) == 1) &&
-                    al_eq(xa_air_v_op_tag(src1), sym("var")) &&
-                    (xa_air_v_op_arg1(src1) == vname) &&
-                    al_truthy(&(if al_eq(ek, sym("zext")) {
+                (
+                    (xa_be_a64_use_cnt_get(use_cnt_m, vname) == 1) &&
+                    (
+                        al_eq(xa_air_v_op_tag(src1), sym("var")) &&
                         (
+                            (xa_air_v_op_arg1(src1) == vname) &&
                             (
-                                (mty0 == "i8") &&
-                                ((dty0 == "i8") && ((dty1 == "i64") || ((dty1 == "i32") || (dty1 == "i16"))))
-                            ) ||
-                            (
-                                ((mty0 == "i16") && ((dty0 == "i16") && ((dty1 == "i64") || (dty1 == "i32")))) ||
-                                ((mty0 == "i32") && ((dty0 == "i32") && (dty1 == "i64")))
+                                (
+                                    (mty0 == "i8") &&
+                                    ((dty0 == "i8") && ((dty1 == "i64") || ((dty1 == "i32") || (dty1 == "i16"))))
+                                ) ||
+                                (
+                                    ((mty0 == "i16") && ((dty0 == "i16") && ((dty1 == "i64") || (dty1 == "i32")))) ||
+                                    ((mty0 == "i32") && ((dty0 == "i32") && (dty1 == "i64")))
+                                )
                             )
                         )
-                    } else {
-                        (
-                            (mty0 == dty0) &&
-                            ((dty1 == "i64") && ((mty0 == "i8") || ((mty0 == "i16") || (mty0 == "i32"))))
-                        )
-                    }))) {
-                    ek
-                } else {
-                    None
-                }
+                    )
+                )
             }
         }
     }
-}
-
-/// Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
-pub fn xa_be_a64_fusible_load_zext_p(ins0: Val, ins1: Val, use_cnt_m: Val) -> Val {
-    al_eq(xa_be_a64_fusible_load_ext_kind(ins0, ins1, use_cnt_m), sym("zext"))
 }
 
 /// Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`).
@@ -2882,7 +2870,8 @@ fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn:
             let loc_map = al_at(ctx, 2);
             let vmap = al_at(ctx, 3);
             let fr = al_at(ctx, 4);
-            if ((((c21 == 122) && (op1 == "l.zext")) || ((c21 == 115) && (op1 == "l.sext"))) &&
+            if ((c21 == 122) &&
+                (op1 == "l.zext") &&
                 (c20 == 108) &&
                 ((op0 == "l.load") ||
                     (op0 == "l.load.imm") ||
@@ -2890,8 +2879,7 @@ fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn:
                     (op0 == "l.load.acq") ||
                     (op0 == "l.load.sc") ||
                     (op0 == "l.loadx")) &&
-                (!(xa_be_a64_fusible_load_ext_kind(ins, ins1, use_cnt_m)).is_none())) {
-                let zext_p = (op1 == "l.zext");
+                al_truthy(&(xa_be_a64_fusible_load_zext_p(ins, ins1, use_cnt_m)))) {
                 let zd0 = head(xa_air_inst_dsts(ins1));
                 let zd0_xloc = xa_be_a64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr);
                 let dty0 = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)));
@@ -2900,7 +2888,7 @@ fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn:
                         zd0_xloc,
                         xa_air_inst_args(ins),
                         dty0,
-                        zext_p,
+                        true,
                         loc_map,
                         vmap,
                         fr,
@@ -2913,7 +2901,7 @@ fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn:
                         xa_air_inst_args(ins),
                         dty0,
                         ((op0 == "l.load.acq") || (op0 == "l.load.sc")),
-                        zext_p,
+                        true,
                         loc_map,
                         vmap,
                         fr,
@@ -3149,7 +3137,6 @@ pub fn xa_be_a64_partition_cold_order_ex(ord: Val, blks: Val, bjoin_m: Val, hot_
     } else {
         let bid = head(ord);
         let blk = xa_air_v_blk_at(blks, bid);
-        let top = xa_air_inst_op(xa_air_blk_term(blk));
         let cold_p = if (!(bid == 0)) {
             al_or(
                 if pairp(xa_air_blk_attrs(blk)) {
@@ -3157,16 +3144,7 @@ pub fn xa_be_a64_partition_cold_order_ex(ord: Val, blks: Val, bjoin_m: Val, hot_
                 } else {
                     None
                 },
-                || (
-                    al_eq(top, sym("trap")) ||
-                    (
-                        (top == "trap") ||
-                        (
-                            al_eq(top, sym("unreachable")) ||
-                            ((top == "unreachable") || ((!bjoin_m.is_none()) && bjoin_m.contains_key(xa_air_blk_name(blk))))
-                        )
-                    )
-                )
+                || ((!bjoin_m.is_none()) && bjoin_m.contains_key(xa_air_blk_name(blk)))
             )
         } else {
             None
@@ -3350,7 +3328,7 @@ pub fn xa_be_a64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             } else {
                 cons(concat("invalid stlxr operand at #", idx.to_string()), errs)
             }
-        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su1") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
             if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
                 al_truthy(&(xa_be_a64_chk_reg31_p(nth(2, ins)))) &&
                 al_truthy(&(xa_be_a64_chk_reg31_p(nth(3, ins))))) {
@@ -3617,7 +3595,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
         } else {
             cons(concat("invalid svc/brk imm at #", idx.to_string()), errs)
         }
-    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") {
+    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-orr") {
         if (al_truthy(&(xa_be_a64_chk_v_arr_p(op, nth(1, ins)))) &&
             al_truthy(&(xa_be_a64_chk_reg31_p(nth(2, ins)))) &&
             al_truthy(&(xa_be_a64_chk_reg31_p(nth(3, ins)))) &&
@@ -3626,7 +3604,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
         } else {
             cons(concat("invalid NEON 3-reg operand at #", idx.to_string()), errs)
         }
-    } else if __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256su0") {
+    } else if __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") {
         if (al_truthy(&(xa_be_a64_chk_reg31_p(nth(1, ins)))) &&
             al_truthy(&(xa_be_a64_chk_reg31_p(nth(2, ins))))) {
             errs
@@ -3695,7 +3673,7 @@ fn xa_be_a64_chk_one_inst_g2(ins: Val, idx: Val, errs: Val, op: Val) -> Val {
 /// xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 pub fn xa_be_a64_chk_v_arr_p(op: Val, arr: Val) -> Val {
     let __xar_case_k = op;
-    if __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
+    if __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fcmeq") {
         (al_eq(arr, sym("s2")) || (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2"))))
     } else if __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") {
         (

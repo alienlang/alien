@@ -189,20 +189,12 @@
         (sub t0 2 (len t0))
         t0)))
 
-  ;; Index of the first ',' at or after pos outside a quoted entity-tag (etagc admits ',' inside the quotes), or n.
-  (def- etag-list-end ((s str) (pos i64) (n i64) (in-q bool)) -> i64
-    (cond
-      ((fx>= pos n) n)
-      ((fx= (byte s pos) 34) (etag-list-end s (fx+ pos 1) n (not in-q)))
-      ((and (not in-q) (fx= (byte s pos) 44)) pos)
-      (t (etag-list-end s (fx+ pos 1) n in-q))))
-
-  ;; Scan comma-separated If-None-Match tags for a match against want or wildcard "*", splitting only on commas outside
-  ;; quotes so a tag such as "v1,2" is compared whole.
+  ;; Scan comma-separated If-None-Match tags for a match against want or wildcard "*".
   (def- etag-match-loop ((inm str) (pos i64) (n i64) (want str)) -> bool
     (if (fx>= pos n)
       nil
-      (let* ((end (etag-list-end inm pos n nil))
+      (let* ((c0 (bytes-find-byte inm pos 44))
+             (end (if (fx< c0 0) n c0))
              (tok (strip-weak-etag (sub inm pos end))))
         (if (or (equal tok "*") (equal tok want))
           t
@@ -235,7 +227,6 @@
         req-path)))
 
   ;; Parse an RFC 9110 qvalue string ("0".."1" with up to 3 decimal digits) into milli-units 0..1000, or -1 if invalid.
-  ;; The grammar allows an empty fraction ("0." and "1."), so "br;q=0." is a valid exclusion, not a malformed item.
   (def- parse-qvalue ((s str)) -> i64
     (let* ((t0 (wt/trim-ows s))
            (n (len t0)))
@@ -243,9 +234,9 @@
         ((fx= n 0) -1)
         ((equal t0 "1") 1000)
         ((equal t0 "0") 0)
-        ((and (fx>= n 2) (fx<= n 5) (string-eq-at t0 0 "1."))
+        ((and (fx>= n 3) (fx<= n 5) (string-eq-at t0 0 "1."))
          (if (all-zero-digits-p t0 2 n) 1000 -1))
-        ((and (fx>= n 2) (fx<= n 5) (string-eq-at t0 0 "0."))
+        ((and (fx>= n 3) (fx<= n 5) (string-eq-at t0 0 "0."))
          (parse-qfrac t0 2 n 0 100))
         (t -1))))
 
@@ -277,9 +268,7 @@
                 (v (sub param (fx+ eq0 1) (len param))))
             (if (equal k "q") (parse-qvalue v) -1))))))
 
-  ;; Scan comma-separated Accept-Encoding header tracking explicit qvalues for br, gzip, and wildcard *. A listed coding
-  ;; whose weight is malformed is recorded as q=0 (excluded) rather than dropped, so a bad weight never lets the
-  ;; wildcard re-enable a coding the client named.
+  ;; Scan comma-separated Accept-Encoding header tracking explicit qvalues for br, gzip, and wildcard *.
   (def- scan-accept-enc ((s str) (pos i64) (n i64) (q-br i64) (q-gz i64) (q-star i64)) -> (vec i64)
     (if (fx>= pos n)
       (vec q-br q-gz q-star)
@@ -292,9 +281,10 @@
                  (coding (wt/ascii-lower (wt/trim-ows (if (fx< semi0 0) item (sub item 0 semi0)))))
                  (qv (parse-enc-q item semi0)))
             (cond
-              ((equal coding "br") (scan-accept-enc s (fx+ end 1) n (if (fx< qv 0) 0 qv) q-gz q-star))
-              ((equal coding "gzip") (scan-accept-enc s (fx+ end 1) n q-br (if (fx< qv 0) 0 qv) q-star))
-              ((equal coding "*") (scan-accept-enc s (fx+ end 1) n q-br q-gz (if (fx< qv 0) 0 qv)))
+              ((fx< qv 0) (scan-accept-enc s (fx+ end 1) n q-br q-gz q-star))
+              ((equal coding "br") (scan-accept-enc s (fx+ end 1) n qv q-gz q-star))
+              ((equal coding "gzip") (scan-accept-enc s (fx+ end 1) n q-br qv q-star))
+              ((equal coding "*") (scan-accept-enc s (fx+ end 1) n q-br q-gz qv))
               (t (scan-accept-enc s (fx+ end 1) n q-br q-gz q-star))))))))
 
   ;; Negotiate best available pre-compressed encoding ("br", "gzip", or nil) per RFC 9110 qvalues (preferring br on ties).

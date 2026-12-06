@@ -593,7 +593,6 @@ xa_air_rt_bclo_table() ->
             ["bytes_f32_at", 2],
             ["bytes_f64be_at", 2],
             ["f64_vec_make", 2],
-            ["vec_make", 2],
             ["bytes_ascii_upcase", 1],
             ["bytes_ascii_downcase", 1],
             ["bytes_xxh32", 4],

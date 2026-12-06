@@ -1292,8 +1292,8 @@ function xalBuiltinArityProblem(hd, args) {
 
 /**
  * Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
- * bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
- * boxed vec-make fill have no AVal definition yet).
+ * bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
+ * AVal definition yet).
  */
 // local
 /** @param {string} op @returns {boolean} */
@@ -1328,7 +1328,6 @@ function xalUnmodeledBytesP(op) {
                   case sym("bytes-xxh64-low"):
                   case sym("strbuf-push-f64!"):
                   case sym("strbuf-push-f32!"):
-                  case sym("vec-make"):
                   {
                     return true;
                   }

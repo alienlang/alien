@@ -242,8 +242,8 @@
     "(def (bad-imp9 !e) ((f (fn (i64) i64 (!io !e))) (x i64)) -> i64 !e x)"
     "(def bad-imp10 ((f (fn (i64) i64 !io)) (x i64)) -> i64 x)"
     "(struct BadImpS (f (fn (i64) i64 !io)))"
-    ;; Fail-closed contracted _typed extraction for unmodeled (? (tuple ...)) / (tuple ...)
-    "(def bad-c1 ((x (? (tuple i64 str)))) -> i64 (ensures (>= result 0)) 0)"
+    ;; Fail-closed contracted _typed extraction for unmodeled (? T) / (tuple ...)
+    "(def bad-c1 ((x (? i64))) -> i64 (ensures (>= result 0)) 0)"
     "(def bad-c2 ((p (tuple i64 str))) -> i64 (ensures (>= result 0)) 0)"
     ;; H4: explicit nil/t/_ type annotations in let/bind/lambda rejected
     "(def bad-h4-1 () (bind ((a nil)) (values 1) a))"

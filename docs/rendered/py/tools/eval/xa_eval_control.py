@@ -225,9 +225,8 @@ def xae_eval_let_bnds_d(bnds, lenv, genv, d: int, body_env: XaeLenv, seen, who):
             else:
                 v, ng0 = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
                 rest = tail(bnds)
-                ng1 = xae_genv_mark_hot_if(vsym, ng0)
+                ng = xae_genv_mark_hot_if(vsym, ng0)
                 next_env = cons(cons(vsym, v), body_env)
-                _ok, ng = xae_t12_check_typed_binder(head(b), cons(cons(vsym, v), lenv), ng1, who)
                 if (rest is None):
                     return (next_env, ng)
                 else:
@@ -249,10 +248,7 @@ def xae_eval_letstar_bnds_d(bnds, lenv, genv, d: int):
             vsym = (lhs if symbolp(lhs) else xae_extract_bind_lhs(lhs))
             if (not (vsym is None)):
                 v, ng0 = xae_eval_nt_d(head(tail(b)), lenv, genv, d)
-                nlenv = cons(cons(vsym, v), lenv)
-                ng1 = xae_genv_mark_hot_if(vsym, ng0)
-                _ok, ng2 = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*")
-                return xae_eval_letstar_bnds_d(tail(bnds), nlenv, ng2, d)
+                return xae_eval_letstar_bnds_d(tail(bnds), cons(cons(vsym, v), lenv), xae_genv_mark_hot_if(vsym, ng0), d)
             else:
                 return xae_raise(("Invalid let* binding: " + xae_format_sexp(b)))
         else:
@@ -715,7 +711,8 @@ def xae_apply_desc_d(desc, arg_vals, genv, d: int):
     if al_truthy(has_rt)
     else xae_eval_seq_d(body, call_lenv, ng2, d)
 )
-                    ens_lenv = xae_t12_bind_ens_results(res, call_lenv)
+                    sres = xae_single(res)
+                    ens_lenv = cons(cons(sym("result"), sres), call_lenv)
                     _en, ng4 = xae_check_contract_list(ens, ens_lenv, ng3, "ensures", cname)
                     return (res, (xae_unsync_depth(use_genv, g_sync, ng4) if al_truthy(same_env) else genv))
     elif al_eq(kind, sym("xae-builtin")):

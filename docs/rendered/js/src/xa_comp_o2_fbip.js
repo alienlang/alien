@@ -737,7 +737,7 @@ function xaO2LinFinalize(names, funs, rawtbl, out) {
 }
 
 /**
- * Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+ * Verifies an external argument expression allocates a fresh, unaliased vector (`vec`,
  * `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
  */
 function xaO2FreshVecP(expr, shad, mod) {
@@ -760,15 +760,6 @@ function xaO2FreshVecP(expr, shad, mod) {
       const argc = xaListLen(tail(uexpr));
       if (al_equal(hn, "vec")) {
         return true;
-      } else if ((al_equal(hn, "apply") && (argc >= 2n) && symbolp(nth(1n, uexpr)))) {
-        const fnm = al_str(nth(1n, uexpr));
-        return (
-          al_equal(fnm, "__xa_b_vec") ||
-          (
-            al_equal(fnm, "vec") &&
-            (al_bool((xaSbHasP(fnm, shad) === null)) && al_bool((xaSbGet(fnm, funs) === null)))
-          )
-        );
       } else if (al_equal(argc, 1n)) {
         return xaStrIn(
           hn,
@@ -781,7 +772,6 @@ function xaO2FreshVecP(expr, shad, mod) {
       } else if (al_equal(argc, 2n)) {
         return xaStrIn(
           hn,
-          "vec-make",
           "i64-vec-make",
           "f64-vec-make",
           "f64-vec-add",

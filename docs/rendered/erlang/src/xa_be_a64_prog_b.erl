@@ -2823,7 +2823,7 @@ xa_be_a64_leaf_check_args(Ps, I, Slow, Acc) ->
         true -> Acc;
         false ->
             Fty = xa_be_x64_param_fty(al_car(Ps)),
-            A = case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+            A = case (Fty =:= "i64") of
                 true -> [[bcond, "ne", Slow] | [['cmp-r', I, 9] | al_cons([sbfm, 9, I, 0, 60], Acc)]];
                 false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
                     true -> [[cbnz, 9, Slow] | al_cons([ubfm, 9, I, 60, 63], Acc)];
@@ -3430,31 +3430,29 @@ xa_be_a64_emit_linux_c_main(EntryFnLbl, NurseryBytes) ->
         _Th3 = xa_be_a64_tramp_save_regs(x, SavedRegs, _Th2),
         _Th4 = al_cons(['mov-rr', 19, 0], _Th3),
         _Th5 = al_cons(['mov-rr', 20, 1], _Th4),
-        _Th6 = al_cons(['mov-rr', 0, 2], _Th5),
-        _Th7 = al_cons([bl, "a64_detect_cpu_features"], _Th6),
-        _Th8 = xa_be_a64_emit_imm64_onto(0, 131072, _Th7),
-        _Th9 = al_cons([bl, "rt_pal_mmap_anon_raw"], _Th8),
-        _Th10 = al_cons(['cmp-i', 0, 0], _Th9),
-        _Th11 = al_cons([bcond, "le", FailLbl], _Th10),
-        _Th12 = al_cons(['mov-rr', 28, 0], _Th11),
-        _Th13 = al_cons(['str-x', 28, 28, 0], _Th12),
-        _Th14 = al_cons([bl, "rt_pal_stack_limit_raw"], _Th13),
-        _Th15 = xa_be_a64_emit_store_off_onto(x, 0, 28, 504, 17, _Th14),
-        _Th16 = al_cons(['mov-rr', 0, 19], _Th15),
-        _Th17 = al_cons(['mov-rr', 1, 20], _Th16),
-        _Th18 = xa_be_a64_emit_imm64_onto(2, NurseryBytes, _Th17),
-        _Th19 = al_cons([bl, "rt_init_main_tc"], _Th18),
-        _Th20 = xa_be_a64_emit_load_off_onto(x, 27, 28, 70016, 17, _Th19),
-        _Th21 = xa_be_a64_emit_load_off_onto(x, 26, 28, 70024, 17, _Th20),
-        _Th22 = al_cons([movz, 19, 7, 0], _Th21),
-        _Th23 = al_cons([movz, 20, 7, 0], _Th22),
-        _Th24 = al_cons([movz, 21, 7, 0], _Th23),
-        _Th25 = al_cons([movz, 22, 7, 0], _Th24),
-        _Th26 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th25),
-        _Th27 = al_cons(['str-x', 31, 29, 0], _Th26),
-        _Th28 = al_cons(['stur-x', 31, 29, -8], _Th27),
-        _Th29 = al_cons([bl, "xa_init_program"], _Th28),
-        al_cons([bl, "rt_freeze_const_globals"], _Th29)
+        _Th6 = xa_be_a64_emit_imm64_onto(0, 131072, _Th5),
+        _Th7 = al_cons([bl, "rt_pal_mmap_anon_raw"], _Th6),
+        _Th8 = al_cons(['cmp-i', 0, 0], _Th7),
+        _Th9 = al_cons([bcond, "le", FailLbl], _Th8),
+        _Th10 = al_cons(['mov-rr', 28, 0], _Th9),
+        _Th11 = al_cons(['str-x', 28, 28, 0], _Th10),
+        _Th12 = al_cons([bl, "rt_pal_stack_limit_raw"], _Th11),
+        _Th13 = xa_be_a64_emit_store_off_onto(x, 0, 28, 504, 17, _Th12),
+        _Th14 = al_cons(['mov-rr', 0, 19], _Th13),
+        _Th15 = al_cons(['mov-rr', 1, 20], _Th14),
+        _Th16 = xa_be_a64_emit_imm64_onto(2, NurseryBytes, _Th15),
+        _Th17 = al_cons([bl, "rt_init_main_tc"], _Th16),
+        _Th18 = xa_be_a64_emit_load_off_onto(x, 27, 28, 70016, 17, _Th17),
+        _Th19 = xa_be_a64_emit_load_off_onto(x, 26, 28, 70024, 17, _Th18),
+        _Th20 = al_cons([movz, 19, 7, 0], _Th19),
+        _Th21 = al_cons([movz, 20, 7, 0], _Th20),
+        _Th22 = al_cons([movz, 21, 7, 0], _Th21),
+        _Th23 = al_cons([movz, 22, 7, 0], _Th22),
+        _Th24 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, _Th23),
+        _Th25 = al_cons(['str-x', 31, 29, 0], _Th24),
+        _Th26 = al_cons(['stur-x', 31, 29, -8], _Th25),
+        _Th27 = al_cons([bl, "xa_init_program"], _Th26),
+        al_cons([bl, "rt_freeze_const_globals"], _Th27)
     end,
     A2 = case (is_list(EntryFnLbl) andalso (al_len(EntryFnLbl) > 0)) of
         true -> al_cons([bl, EntryFnLbl], A1);
