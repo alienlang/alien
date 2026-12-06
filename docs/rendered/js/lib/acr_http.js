@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 114 fns, 7 structs | 83 effectful]
+// [Alien pure view (js) | 116 fns, 7 structs | 83 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1140,7 +1140,36 @@ function acr_http__normalizeHandlerMap(res) {
   }
 }
 
-/** Wrap an untyped legacy route handler in a typed closure whose return value is normalized to HttpHandlerOut. */
+/**
+ * True when a legacy handler's map already is a normalized buffered response: exactly the three fields
+ * :status (a fixnum), :headers (a map) and :body (a string), which normalize-handler-map would copy unchanged.
+ */
+// local
+/** @template V @param {ReadonlyMap<string, V>} res @returns {boolean} */
+function acr_http__normalizedRespP(res) {
+  return (
+    (al_len(res) === 3n)
+      ? (
+        al_truthy(fixnump((res.get(sym(":status")) ?? null)))
+          ? (mapp((res.get(sym(":headers")) ?? null)) && stringp((res.get(sym(":body")) ?? null)))
+          : null
+      )
+      : null
+  );
+}
+
+/** Views a response map that normalized-resp-p accepted as an HttpResp; the parameter check proves the record. */
+// local
+/** @param {AcrHttp__HttpResp} r @returns {AcrHttp__HttpResp} */
+function acr_http__asHttpResp(r) {
+  return r;
+}
+
+/**
+ * Wrap an untyped legacy route handler in a closure whose return value is normalized to HttpHandlerOut. The
+ * adapter checks the handler's result itself, so its own parameter and result carry no second record check; an
+ * already normalized response is returned as is instead of being rebuilt on every request.
+ */
 // local
 /** @template H @param {H} handler @caps !dyn @returns {((a0: AcrHttp__HttpReq) => AcrHttp__HttpHandlerOut)} */
 function acr_http__wrapLegacyHandler(handler) {
@@ -1149,6 +1178,8 @@ function acr_http__wrapLegacyHandler(handler) {
     const res = fn0(req);
     if ((!mapp(res))) {
       return acr_http__acrHttpText(500n, "Invalid Handler Response");
+    } else if (al_truthy(acr_http__normalizedRespP(res))) {
+      return acr_http__asHttpResp(res);
     } else {
       return acr_http__normalizeHandlerMap(res);
     }
@@ -1218,9 +1249,13 @@ function acr_http__acrHttpRouter(routes) {
   return acr_http__acrHttpRouterTyped(acr_http__legacyRoutes(routes, null));
 }
 
-/** Invokes the handler on every request, including cache hits, and reports whether to read again. */
+/**
+ * Invokes the handler on every request, including cache hits, and reports whether to read again. The request
+ * type q is the handler's own parameter type, so a request the parser just built reaches the handler without a
+ * second record check here; the handler checks it as its own declaration demands.
+ */
 // local
-/** @template V @param {bigint} fd @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {AcrHttp__HttpReq} req @param {boolean} ka @param {boolean} headP @param {bigint} wrTmo @caps (!io !actors !e) @returns {boolean} */
+/** @template V, Q @param {bigint} fd @param {((a0: Q) => ReadonlyMap<string, V>)} handler @param {Q} req @param {boolean} ka @param {boolean} headP @param {bigint} wrTmo @caps (!io !actors !e) @returns {boolean} */
 function acr_http__serveTcpRequest(fd, handler, req, ka, headP, wrTmo) {
   return acr_http__serveResponse(fd, handler(req), ka, headP, wrTmo);
 }
@@ -1313,24 +1348,24 @@ function acr_http__repeatContentType(headers0, cache) {
 
 /**
  * Always run the handler. Only reuse response framing when status, body and content-type objects
- * match and both requests agree on HEAD. Returns the next cache, or nil to stop.
+ * match and both requests agree on HEAD. Returns the next cache, or nil to stop. Generic in the request
+ * type q for the reason given at serve-tcp-request; a missing field reads as nil, so each is looked up once.
  */
 // local
-/** @template V @param {bigint} fd @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {AcrHttp__HttpReq} req @param {boolean} headP @param {bigint} wrTmo @param {AcrHttp__WireCache} cache @caps (!io !actors !e) @returns {(AcrHttp__WireCache | null)} */
+/** @template V, Q @param {bigint} fd @param {((a0: Q) => ReadonlyMap<string, V>)} handler @param {Q} req @param {boolean} headP @param {bigint} wrTmo @param {AcrHttp__WireCache} cache @caps (!io !actors !e) @returns {(AcrHttp__WireCache | null)} */
 function acr_http__serveKeepAlive(fd, handler, req, headP, wrTmo, cache) {
   const resp = handler(req);
-  if (((!mapp(resp)) ||
-    (resp.has(sym(":streamed")) && (!((resp.get(sym(":streamed")) ?? null) === null))))) {
+  if (((!mapp(resp)) || (!((resp.get(sym(":streamed")) ?? null) === null)))) {
     if (al_truthy(acr_http__serveResponse(fd, resp, true, headP, wrTmo))) {
       return cache;
     } else {
       return null;
     }
   } else {
-    const s0 = (resp.has(sym(":status")) ? (resp.get(sym(":status")) ?? null) : 200n);
-    const status = ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n);
-    const hdrs0 = (resp.has(sym(":headers")) ? (resp.get(sym(":headers")) ?? null) : null);
-    const b0 = (resp.has(sym(":body")) ? (resp.get(sym(":body")) ?? null) : "");
+    const s0 = (resp.get(sym(":status")) ?? null);
+    const status = (al_truthy(fixnump(s0)) ? s0 : ((numberp(s0) && (!f64p(s0))) ? al_int(s0) : 200n));
+    const hdrs0 = (resp.get(sym(":headers")) ?? null);
+    const b0 = (resp.get(sym(":body")) ?? null);
     const body0 = (stringp(b0) ? b0 : "");
     const ct = acr_http__repeatContentType(hdrs0, cache);
     if (((!(ct === null)) &&
@@ -1370,37 +1405,52 @@ function acr_http__serveKeepAlive(fd, handler, req, headP, wrTmo, cache) {
 }
 
 /**
- * Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
- * the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
+ * Only byte-identical, standalone GET/HEAD heads reuse a parse: rr is that parse's result, whose request the
+ * parser built and which rides in the result tuple, so repeating it checks no record again. A miss passes the
+ * complete read to the strict parser, including partial heads and pipeline suffixes. The response cache is
+ * independent.
  */
 // local
-/** @template V @param {bigint} fd @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {Httpcfg} cfg @param {bigint} remReqs @param {string} wire @param {AcrHttp__HttpReq} req @param {boolean} headP @param {bigint} want @param {bigint} rdTmo @param {bigint} wrTmo @param {AcrHttp__WireCache} cache @caps (!io !actors !e) @returns {string} */
-function acr_http__connServeRepeated(fd, handler, cfg, remReqs, wire, req, headP, want, rdTmo, wrTmo, cache) {
+/** @template V @param {bigint} fd @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {Httpcfg} cfg @param {bigint} remReqs @param {string} wire @param {Tcpreq} rr @param {boolean} headP @param {bigint} want @param {bigint} rdTmo @param {bigint} wrTmo @param {AcrHttp__WireCache} cache @caps (!io !actors !e) @returns {string} */
+function acr_http__connServeRepeated(fd, handler, cfg, remReqs, wire, rr, headP, want, rdTmo, wrTmo, cache) {
   const chunk = net.acrTcpReadOpt(fd, want, rdTmo);
+  const req = al_at(rr, 2n);
   if ((chunk === null)) {
     return sym("timeout");
   } else if ((al_len(chunk) === 0n)) {
     return sym("eof");
-  } else if (((remReqs > 1n) && al_equal(chunk, wire))) {
+  } else if (((remReqs > 1n) && (!(req === null)) && al_equal(chunk, wire))) {
     const next = acr_http__serveKeepAlive(fd, handler, req, headP, wrTmo, cache);
     if ((next === null)) {
       return sym("done");
     } else {
-      return acr_http__connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), wire, req, headP, want, rdTmo, wrTmo, next);
+      return acr_http__connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), wire, rr, headP, want, rdTmo, wrTmo, next);
     }
   } else {
-    return acr_http__connServeLoop(fd, chunk, 0n, handler, cfg, remReqs, cache);
+    return acr_http__connServeLoop(fd, chunk, 0n, handler, cfg, remReqs, cache, rr);
   }
 }
 
-/** Serves sequential requests, retaining an unread pipeline suffix via its cursor. */
+/**
+ * Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
+ * on the connection, the template of the next request record (no-prev-req before the first).
+ */
 // local
-/** @template V @param {bigint} fd @param {string} buf @param {bigint} start @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {Httpcfg} cfg @param {bigint} remReqs @param {AcrHttp__WireCache} cache @caps (!io !actors !e) @returns {string} */
-function acr_http__connServeLoop(fd, buf, start, handler, cfg, remReqs, cache) {
+/** @template V @param {bigint} fd @param {string} buf @param {bigint} start @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {Httpcfg} cfg @param {bigint} remReqs @param {AcrHttp__WireCache} cache @param {Tcpreq} prev @caps (!io !actors !e) @returns {string} */
+function acr_http__connServeLoop(fd, buf, start, handler, cfg, remReqs, cache, prev) {
   if ((remReqs <= 0n)) {
     return sym("max-requests");
   } else {
-    const rr = readHttpRequest(fd, buf, start, cfg);
+    const rr = readHttpRequestFrom(
+      fd,
+      buf,
+      start,
+      (cfg.get(sym(":read-timeout-ms")) ?? null),
+      (cfg.get(sym(":max-header-bytes")) ?? null),
+      (cfg.get(sym(":max-body-bytes")) ?? null),
+      (cfg.get(sym(":write-timeout-ms")) ?? null),
+      prev
+    );
     const req0 = al_at(rr, 2n);
     if (((!(al_eq(al_at(rr, 0n), sym("ok")))) || (req0 === null))) {
       const tag = al_at(rr, 0n);
@@ -1432,9 +1482,9 @@ function acr_http__connServeLoop(fd, buf, start, handler, cfg, remReqs, cache) {
           return sym("done");
         } else if (al_truthy(al_at(rr, 5n))) {
           const lim = al_wrap(((cfg.get(sym(":max-header-bytes")) ?? null) + 4n));
-          return acr_http__connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), nextBuf, req, headP, ((lim < 4096n) ? lim : 4096n), (cfg.get(sym(":read-timeout-ms")) ?? null), wrTmo, next);
+          return acr_http__connServeRepeated(fd, handler, cfg, al_wrap((remReqs - 1n)), nextBuf, rr, headP, ((lim < 4096n) ? lim : 4096n), (cfg.get(sym(":read-timeout-ms")) ?? null), wrTmo, next);
         } else {
-          return acr_http__connServeLoop(fd, nextBuf, nextStart, handler, cfg, al_wrap((remReqs - 1n)), next);
+          return acr_http__connServeLoop(fd, nextBuf, nextStart, handler, cfg, al_wrap((remReqs - 1n)), next, rr);
         }
       }
     }
@@ -1483,7 +1533,7 @@ function acr_http__lingerDrainLoop(fd, deadlineNs) {
 /** @template V @param {bigint} fd @param {((a0: AcrHttp__HttpReq) => ReadonlyMap<string, V>)} handler @param {Httpcfg} cfg @param {Pid<AcrHttp__HttpReaperMsg>} reaper @caps (!io !actors !e) @returns {string} */
 function acr_http__connActor(fd, handler, cfg, reaper) {
   {
-    const tag = acr_http__connServeLoop(fd, "", 0n, handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null), acr_http__emptyWireCache());
+    const tag = acr_http__connServeLoop(fd, "", 0n, handler, cfg, (cfg.get(sym(":max-keep-alive-requests")) ?? null), acr_http__emptyWireCache(), noPrevReq());
     if ((al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial")))) {
       null;
     } else {

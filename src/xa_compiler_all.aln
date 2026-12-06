@@ -295999,15 +295999,21 @@ oF U2 ^ !oF0 xA8w
   '(
     ;; Route and lock fd's shard for a wait (homing an unrouted fd first) and return it with its lock held.
     ;; An owned-handle wait (persist != 0) re-homes fd onto the caller's worker shard first when possible.
+    ;; A green actor's first wait on an unrouted fd claims a worker shard round-robin, as rt_acr_reactor_rehome
+    ;; homes one, not the caller's: the connections one acceptor spawns all start on its worker, and homing each
+    ;; there would leave every other worker's poller idle (keep-alive HTTP lost about a fifth of its throughput).
     (routine "rt_acr_reactor_lock_route" ((fd i64) (persist i64)) -> (i64)
       (attrs noguard)
       (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
             (cw i64 (if (!= persist 0) (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 0))
             (moves i64 0))
         (if (and (!= cw 0) (!= hp 0) (== (load-acq i64 (i64->ptr hp) 0) 0))
-          (let* ((want i64 (+ (load i64 (i64->ptr cw) 72) 1))
+          (let* ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
+                 (want i64 (if (> nws 1)
+                             (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1)
+                             (+ (load i64 (i64->ptr cw) 72) 1)))
                  (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
-            (if (and (!= shs 0) (<= want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+            (if (and (!= shs 0) (<= want nws))
               (let ((sp i64 (+ shs (shl (- want 1) 7))))
                 (call-void "rt_spin_lock" sp)
                 (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 want)

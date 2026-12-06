@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 92 fns, 2 structs | 21 effectful]
+// [Alien pure view (ts) | 99 fns, 2 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
@@ -71,7 +71,7 @@ import * as tls from "./acr_tls";
 import * as acr_http_tls_buf from "./acr_http_tls_buf";
 
 export namespace acr_http_parse {
-  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
+  // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked
 
   /** Parsed HTTP/1.1 header map: lowercase field names mapped to a string or (for repeated Set-Cookie) a list. */
   export type HttpHeaders = ReadonlyMap<string, string | readonly string[]>;
@@ -545,69 +545,83 @@ export namespace acr_http_parse {
     );
   }
 
-  /** Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. */
+  /**
+   * Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
+   * length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
+   * folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+   */
+  // local
+  function ciNameEqLoop(raw: string, lo: bigint, target: string, i: bigint, n: bigint): boolean {
+    if ((al_wrap((i + 4n)) <= n)) {
+      return (
+        ((bytesU32At(raw, al_wrap((lo + i))) | 538976288n) === bytesU32At(target, i))
+          ? ciNameEqLoop(raw, lo, target, al_wrap((i + 4n)), n)
+          : null
+      );
+    } else if ((i < n)) {
+      return (
+        ((al_at(raw, al_wrap((lo + i))) | 32n) === al_at(target, i))
+          ? ciNameEqLoop(raw, lo, target, al_wrap((i + 1n)), n)
+          : null
+      );
+    } else {
+      return true;
+    }
+  }
+
+  /** Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop). */
+  // local
+  function ciNameMatch(raw: string, lo: bigint, target: string): string | null {
+    if (al_truthy(ciNameEqLoop(raw, lo, target, 0n, al_len(target)))) {
+      return target;
+    } else {
+      return null;
+    }
+  }
+
+  /**
+   * Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
+   * name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
+   */
   // local
   function commonHeaderName(raw: string, lo: bigint, hi: bigint): string | null {
     switch (al_wrap((hi - lo))) {
       case 4n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "host"))) {
-          return "host";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "host");
       }
       case 6n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "accept"))) {
-          return "accept";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "accept");
       }
       case 10n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "user-agent"))) {
-          return "user-agent";
-        } else if (al_truthy(eqCiSliceP(raw, lo, hi, "connection"))) {
-          return "connection";
-        } else if (al_truthy(eqCiSliceP(raw, lo, hi, "set-cookie"))) {
-          return "set-cookie";
+        const b = (al_at(raw, lo) | 32n);
+        if ((b === 99n)) {
+          return ciNameMatch(raw, lo, "connection");
+        } else if ((b === 117n)) {
+          return ciNameMatch(raw, lo, "user-agent");
+        } else if ((b === 115n)) {
+          return ciNameMatch(raw, lo, "set-cookie");
         } else {
           return null;
         }
       }
       case 12n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "content-type"))) {
-          return "content-type";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "content-type");
       }
       case 14n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "content-length"))) {
-          return "content-length";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "content-length");
       }
       case 15n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "accept-encoding"))) {
-          return "accept-encoding";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "accept-encoding");
       }
       case 17n:
       {
-        if (al_truthy(eqCiSliceP(raw, lo, hi, "transfer-encoding"))) {
-          return "transfer-encoding";
-        } else {
-          return null;
-        }
+        return ciNameMatch(raw, lo, "transfer-encoding");
       }
       default:
       {
@@ -616,66 +630,63 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent). */
+  /**
+   * Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
+   * !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
+   */
   // local
   function tcharP(b: bigint): boolean {
-    return (
-      (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
-      (
-        (al_bool((b >= 65n)) && al_bool((b <= 90n))) ||
+    if ((b >= 97n)) {
+      return (al_bool((b <= 122n)) || (al_bool((b === 124n)) || al_bool((b === 126n))));
+    } else if ((b >= 65n)) {
+      return (
+        al_bool((b <= 90n)) ||
+        (al_bool((b === 94n)) || (al_bool((b === 95n)) || al_bool((b === 96n))))
+      );
+    } else if ((b >= 48n)) {
+      return al_bool((b <= 57n));
+    } else {
+      return (
+        al_bool((b === 45n)) ||
         (
-          (al_bool((b >= 48n)) && al_bool((b <= 57n))) ||
+          al_bool((b === 46n)) ||
           (
-            al_bool((b === 45n)) ||
+            al_bool((b === 33n)) ||
             (
-              al_bool((b === 95n)) ||
+              al_bool((b === 35n)) ||
               (
-                al_bool((b === 46n)) ||
+                al_bool((b === 36n)) ||
                 (
-                  al_bool((b === 33n)) ||
+                  al_bool((b === 37n)) ||
                   (
-                    al_bool((b === 35n)) ||
-                    (
-                      al_bool((b === 36n)) ||
-                      (
-                        al_bool((b === 37n)) ||
-                        (
-                          al_bool((b === 38n)) ||
-                          (
-                            al_bool((b === 39n)) ||
-                            (
-                              al_bool((b === 42n)) ||
-                              (
-                                al_bool((b === 43n)) ||
-                                (
-                                  al_bool((b === 94n)) ||
-                                  (al_bool((b === 96n)) || (al_bool((b === 124n)) || al_bool((b === 126n))))
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
+                    al_bool((b === 38n)) ||
+                    (al_bool((b === 39n)) || (al_bool((b === 42n)) || al_bool((b === 43n))))
                   )
                 )
               )
             )
           )
         )
-      )
-    );
+      );
+    }
   }
 
-  /** Returns t if every byte of s[i..n) is a tchar. */
+  /**
+   * Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
+   * nearly every field-name byte, are tested inline before the full tchar-p class test.
+   */
   // local
   function tokenLoop(s: string, i: bigint, n: bigint): boolean {
     if ((i >= n)) {
       return true;
-    } else if (al_truthy(tcharP(al_at(s, i)))) {
-      return tokenLoop(s, al_wrap((i + 1n)), n);
     } else {
-      return null;
+      const b = al_at(s, i);
+      const f = (b | 32n);
+      return (
+        al_truthy((((f >= 97n) && (f <= 122n)) ? true : ((b === 45n) ? true : tcharP(b))))
+          ? tokenLoop(s, al_wrap((i + 1n)), n)
+          : null
+      );
     }
   }
 
@@ -903,11 +914,25 @@ export namespace acr_http_parse {
   }
 
   /**
-   * The fixed-width HTTP version places the second space without scanning the target twice.
-   * GET/HEAD prove their method token by matching the literal; other methods still need validation.
+   * Returns old when raw[lo..hi) repeats its bytes, else a fresh copy of that range, so a request target that
+   * repeats the previous one on the connection shares its string and needs no record update.
    */
   // local
-  function parseRequestLineRange(raw: string, start: bigint, n: bigint): ReqLine {
+  function reuseRange(raw: string, lo: bigint, hi: bigint, old: string): string {
+    if (((al_len(old) === al_wrap((hi - lo))) && al_truthy(stringEqAt(raw, lo, old)))) {
+      return old;
+    } else {
+      return al_sub(raw, lo, hi);
+    }
+  }
+
+  /**
+   * The fixed-width HTTP version places the second space without scanning the target twice.
+   * GET/HEAD prove their method token by matching the literal; other methods still need validation.
+   * old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
+   */
+  // local
+  function parseRequestLineRange(raw: string, start: bigint, n: bigint, oldPath: string, oldQuery: string): ReqLine {
     const known = (al_truthy(stringEqAt(raw, start, "GET ")) ? "GET" : (al_truthy(stringEqAt(raw, start, "HEAD ")) ? "HEAD" : null));
     const sp1 = ((known === null) ? bytesFindByte(raw, start, 32n) : al_wrap((start + al_len(known))));
     const tlo = al_wrap((sp1 + 1n));
@@ -926,8 +951,8 @@ export namespace acr_http_parse {
         return [
           sym("ok"),
           ((known === null) ? internMethod(raw, start, sp1) : known),
-          al_sub(raw, tlo, qidx),
-          ((qidx === sp2) ? "" : al_sub(raw, al_wrap((qidx + 1n)), sp2)),
+          reuseRange(raw, tlo, qidx, oldPath),
+          ((qidx === sp2) ? "" : reuseRange(raw, al_wrap((qidx + 1n)), sp2, oldQuery)),
           internVersion(raw, al_wrap((sp2 + 1n)), n)
         ];
       }
@@ -1025,55 +1050,27 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately. */
+  /**
+   * Accepts URI unreserved and sub-delimiter bytes (ALPHA, DIGIT, -._~ and !$&'()*+,;=), tested by byte range;
+   * duplicate Host lines are rejected separately.
+   */
   // local
   function hostNameByteP(b: bigint): boolean {
-    return (
-      (al_bool((b >= 65n)) && al_bool((b <= 90n))) ||
-      (
-        (al_bool((b >= 97n)) && al_bool((b <= 122n))) ||
+    if ((b >= 97n)) {
+      return (al_bool((b <= 122n)) || al_bool((b === 126n)));
+    } else if ((b >= 65n)) {
+      return (al_bool((b <= 90n)) || al_bool((b === 95n)));
+    } else if ((b >= 48n)) {
+      return (al_bool((b <= 57n)) || (al_bool((b === 59n)) || al_bool((b === 61n))));
+    } else {
+      return (
+        al_bool((b === 45n)) ||
         (
-          (al_bool((b >= 48n)) && al_bool((b <= 57n))) ||
-          (
-            al_bool((b === 45n)) ||
-            (
-              al_bool((b === 46n)) ||
-              (
-                al_bool((b === 95n)) ||
-                (
-                  al_bool((b === 126n)) ||
-                  (
-                    al_bool((b === 33n)) ||
-                    (
-                      al_bool((b === 36n)) ||
-                      (
-                        al_bool((b === 38n)) ||
-                        (
-                          al_bool((b === 39n)) ||
-                          (
-                            al_bool((b === 40n)) ||
-                            (
-                              al_bool((b === 41n)) ||
-                              (
-                                al_bool((b === 42n)) ||
-                                (
-                                  al_bool((b === 43n)) ||
-                                  (al_bool((b === 44n)) || (al_bool((b === 59n)) || al_bool((b === 61n))))
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
+          al_bool((b === 46n)) ||
+          (al_bool((b === 33n)) || (al_bool((b === 36n)) || (al_bool((b >= 38n)) && al_bool((b <= 44n)))))
         )
-      )
-    );
+      );
+    }
   }
 
   /** Validates a URI registered name in place, including well-formed percent escapes. */
@@ -1198,6 +1195,22 @@ export namespace acr_http_parse {
             : null
         )
     );
+  }
+
+  /**
+   * t when this request's Host value is nonempty and equals the one of pr, the previous request accepted on the
+   * connection: request-host-ok-p already validated those bytes, and a nonempty value's validity depends on
+   * them alone, so a client repeating its Host is not validated again on every request.
+   */
+  // local
+  function hostRepeatsP(pr: HttpParseReq | null, headers: HttpHeaders): boolean {
+    if ((pr === null)) {
+      return null;
+    } else {
+      const h = (headers.get("host") ?? null);
+      const ph = ((pr.get(sym(":headers")) ?? null).get("host") ?? null);
+      return (stringp(h) && (stringp(ph) && (al_bool((al_len(h) > 0n)) && al_equal(h, ph))));
+    }
   }
 
   /**
@@ -1940,12 +1953,53 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Validates a delimited head and copies the unread suffix only for a framed body. */
+  /**
+   * The request record of one parse. prev is the previous result on the same connection: when its request holds
+   * exactly the nine plain fields it is the template, and only the fields whose values differ are put, which is
+   * much cheaper than building a fresh nine-field record; otherwise a fresh record is built.
+   */
+  // local
+  function buildTcpReq(prev: TcpReq, method: string, path: string, query: string, version: string, headers: HttpHeaders, body: string, fd: bigint, ka: boolean, wrTmo: bigint): HttpParseReq {
+    const pr = al_at(prev, 2n);
+    if (((pr === null) || (!(al_len(pr) === 9n)))) {
+      return new Map<any, any>([
+        [sym(":method"), method],
+        [sym(":path"), path],
+        [sym(":query"), query],
+        [sym(":version"), version],
+        [sym(":headers"), headers],
+        [sym(":body"), body],
+        [sym(":fd"), fd],
+        [sym(":keep-alive"), ka],
+        [sym(":write-timeout-ms"), wrTmo]
+      ]);
+    } else {
+      const r0 = (al_eq((pr.get(sym(":method")) ?? null), method) ? pr : mapPut(pr, sym(":method"), method));
+      const r1 = (al_eq((r0.get(sym(":path")) ?? null), path) ? r0 : mapPut(r0, sym(":path"), path));
+      const r2 = (al_eq((r1.get(sym(":query")) ?? null), query) ? r1 : mapPut(r1, sym(":query"), query));
+      const r3 = (al_eq((r2.get(sym(":version")) ?? null), version) ? r2 : mapPut(r2, sym(":version"), version));
+      const r4 = (al_eq((r3.get(sym(":headers")) ?? null), headers) ? r3 : mapPut(r3, sym(":headers"), headers));
+      const r5 = (al_eq((r4.get(sym(":body")) ?? null), body) ? r4 : mapPut(r4, sym(":body"), body));
+      const r6 = (((r5.get(sym(":fd")) ?? null) === fd) ? r5 : mapPut(r5, sym(":fd"), fd));
+      const r7 = (al_eq((r6.get(sym(":keep-alive")) ?? null), ka) ? r6 : mapPut(r6, sym(":keep-alive"), ka));
+      if (((r7.get(sym(":write-timeout-ms")) ?? null) === wrTmo)) {
+        return r7;
+      } else {
+        return mapPut(r7, sym(":write-timeout-ms"), wrTmo);
+      }
+    }
+  }
+
+  /**
+   * Validates a delimited head and copies the unread suffix only for a framed body. prev is the previous result on
+   * the connection (see build-tcp-req), whose target strings are reused when the new request repeats them.
+   */
   // local
   /** @caps !io */
-  function parseTcpRequest(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, cfg: HttpCfg): TcpReq {
+  function parseTcpRequest(fd: bigint, raw: string, base: bigint, end: bigint, rdTmo: bigint, maxBody: bigint, wrTmo: bigint, prev: TcpReq): TcpReq {
+    const pr = al_at(prev, 2n);
     const rlineEnd = stringFind(raw, "\r\n", base);
-    const rl = parseRequestLineRange(raw, base, rlineEnd);
+    const rl = parseRequestLineRange(raw, base, rlineEnd, ((pr === null) ? "" : (pr.get(sym(":path")) ?? null)), ((pr === null) ? "" : (pr.get(sym(":query")) ?? null)));
     const headers = (
       al_eq(al_at(rl, 0n), sym("ok"))
         ? parseHeadersLoop(raw, al_wrap((rlineEnd + 2n)), end, new Map(), null, true)
@@ -1955,7 +2009,8 @@ export namespace acr_http_parse {
       return tcpReqError(sym("bad-request"), al_at(rl, 1n));
     } else if ((headers === null)) {
       return tcpReqError(sym("bad-request"), "invalid header field");
-    } else if ((!(al_truthy(requestHostOkP(al_at(rl, 4n), al_at(rl, 1n), al_at(rl, 2n), headers))))) {
+    } else if ((!(al_truthy(hostRepeatsP(pr, headers)) ||
+      al_truthy(requestHostOkP(al_at(rl, 4n), al_at(rl, 1n), al_at(rl, 2n), headers))))) {
       return tcpReqError(sym("bad-request"), "missing or invalid Host");
     } else {
       const method = al_at(rl, 1n);
@@ -1974,7 +2029,7 @@ export namespace acr_http_parse {
       const next = al_wrap((end + 4n));
       const br = (
         al_truthy(framed)
-          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, alRecec62ae6dGetMaxBodyBytes(cfg), rdTmo)
+          ? readTcpRequestBody(fd, afterHeader(raw, end), te, cl, maxBody, rdTmo)
           : null
       );
       if (((!(br === null)) && (!(al_eq(al_at(br, 0n), sym("ok")))))) {
@@ -1983,17 +2038,7 @@ export namespace acr_http_parse {
         return [
           sym("ok"),
           "",
-          new Map<any, any>([
-            [sym(":method"), method],
-            [sym(":path"), al_at(rl, 2n)],
-            [sym(":query"), al_at(rl, 3n)],
-            [sym(":version"), version],
-            [sym(":headers"), headers],
-            [sym(":body"), ((br === null) ? "" : al_at(br, 1n))],
-            [sym(":fd"), fd],
-            [sym(":keep-alive"), ka],
-            [sym(":write-timeout-ms"), alRec425a5874GetWriteTimeoutMs(cfg)]
-          ]),
+          buildTcpReq(prev, method, al_at(rl, 2n), al_at(rl, 3n), version, headers, ((br === null) ? "" : al_at(br, 1n)), fd, ka, wrTmo),
           ((br === null) ? raw : al_at(br, 2n)),
           ((br === null) ? next : 0n),
           (
@@ -2019,16 +2064,30 @@ export namespace acr_http_parse {
     }
   }
 
-  /** Delimits the current request and dispatches it to the strict parser without copying the head. */
+  /** A placeholder previous result for a connection's first request: no template request. */
+  export function noPrevReq(): TcpReq {
+    return [sym("none"), "", null, "", 0n, null];
+  }
+
+  /**
+   * read-http-request with the connection limits passed directly (no record to check per request) and prev, the
+   * previous result this function returned on the same connection (no-prev-req for the first): the new record
+   * is built from its request (see build-tcp-req), and a repeated Host value is not validated again.
+   */
   /** @caps !io */
-  export function readHttpRequest(fd: bigint, buf: string, start: bigint, cfg: HttpCfg): TcpReq {
-    const rdTmo = alRec74b8636dGetReadTimeoutMs(cfg);
-    const hr = readHeaderRange(fd, buf, start, alRecd206b326GetMaxHeaderBytes(cfg), rdTmo, start);
+  export function readHttpRequestFrom(fd: bigint, buf: string, start: bigint, rdTmo: bigint, maxHdr: bigint, maxBody: bigint, wrTmo: bigint, prev: TcpReq): TcpReq {
+    const hr = readHeaderRange(fd, buf, start, maxHdr, rdTmo, start);
     if (al_eq(al_at(hr, 0n), sym("ok"))) {
-      return parseTcpRequest(fd, al_at(hr, 1n), al_at(hr, 3n), al_at(hr, 2n), rdTmo, cfg);
+      return parseTcpRequest(fd, al_at(hr, 1n), al_at(hr, 3n), al_at(hr, 2n), rdTmo, maxBody, wrTmo, prev);
     } else {
       return tcpReqError(al_at(hr, 0n), al_at(hr, 1n));
     }
+  }
+
+  /** Delimits the current request and dispatches it to the strict parser without copying the head. */
+  /** @caps !io */
+  export function readHttpRequest(fd: bigint, buf: string, start: bigint, cfg: HttpCfg): TcpReq {
+    return readHttpRequestFrom(fd, buf, start, alRec74b8636dGetReadTimeoutMs(cfg), alRecd206b326GetMaxHeaderBytes(cfg), alRecec62ae6dGetMaxBodyBytes(cfg), alRec425a5874GetWriteTimeoutMs(cfg), noPrevReq());
   }
 
   /**
@@ -2058,7 +2117,7 @@ export namespace acr_http_parse {
       const hdrStart = ((firstCrlf >= 0n) ? al_wrap((firstCrlf + 2n)) : hblen);
       const rl = (
         al_truthy(headFramingOkP(hdrBlock))
-          ? parseRequestLineRange(hdrBlock, 0n, rlineEnd)
+          ? parseRequestLineRange(hdrBlock, 0n, rlineEnd, "", "")
           : [sym("err"), "invalid header framing", "", "", ""]
       );
       const headers = (
@@ -2199,19 +2258,19 @@ export namespace acr_http_parse {
 
 }
 
-function alRecec62ae6dGetMaxBodyBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
-  return r.get(sym(":max-body-bytes")) as bigint;
-}
-
-function alRec425a5874GetWriteTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
-  return r.get(sym(":write-timeout-ms")) as bigint;
-}
-
 function alRec74b8636dGetReadTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
   return r.get(sym(":read-timeout-ms")) as bigint;
 }
 
 function alRecd206b326GetMaxHeaderBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
   return r.get(sym(":max-header-bytes")) as bigint;
+}
+
+function alRecec62ae6dGetMaxBodyBytes(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":max-body-bytes")) as bigint;
+}
+
+function alRec425a5874GetWriteTimeoutMs(r: AlRecord<{ ":max-body-bytes": bigint; ":max-header-bytes": bigint; ":max-keep-alive-requests": bigint; ":read-timeout-ms": bigint; ":write-timeout-ms": bigint }>): bigint {
+  return r.get(sym(":write-timeout-ms")) as bigint;
 }
 
