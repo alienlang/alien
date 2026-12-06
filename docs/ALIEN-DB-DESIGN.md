@@ -1,20 +1,20 @@
 # AlienDB: Native Embedded & Distributed Database for Alien (`exp.db`)
 
 - **Status**: Draft v2.3 (Unanimously Approved across Opus, Codex/Sol, and Neon)
-- **Scope**: Opt-in Experimental Extension (`lib/exp/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
+- **Scope**: Opt-in Extension (`lib/exp/db/`, `tests/db/`, `bench/db/`, `bench/verify/db/`, `docs/ALIEN-DB-DESIGN.md`)
 - **Core Alien Impact**: **Zero stock cost** (same principle as ACR: zero bytes added to default Alien compiler, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by build artifact byte-parity check)
 
 ---
 
 ## 1. Motivation, Goals & Non-Goals
 
-Mainstream databases pay a steep impedance tax at every boundary: schemas live in SQL DDL while application logic lives in a host language, queries cross string parsing and dynamic tuple boxing on every request, stored procedures lack static determinism or formal guarantees, and embedded mobile databases (SQLite, Realm, CoreData) share almost nothing with distributed backend databases (FoundationDB, CockroachDB, Spanner, or distributed graph/cache tiers).
+Mainstream databases pay a steep impedance tax at every boundary: schemas live in SQL DDL while application logic lives in a host language, queries cross string parsing and dynamic tuple boxing on every request, stored procedures lack static determinism or formal guarantees, and embedded local/mobile databases (SQLite, LMDB, Realm) share almost nothing with distributed OLTP backends (PostgreSQL, FoundationDB, CockroachDB, Spanner).
 
 **AlienDB** applies the exact same architectural principle as **ACR** to data storage: one zero-dependency, pure-by-default Alien core that compiles natively across **embedded targets** (Linux x86-64/AArch64 static binaries, Apple iOS/macOS Mach-O `--lib`, Android NDK ELF `--lib`, Win64, Wasm32) and scales horizontally into a **distributed backend** over ACR green actors (`acr_supervisor`, `acr_raft`, `acr_crdt`, `acr_cluster`, `acr_qos`, `acr_tls`, `acr_quic`).
 
 ### Primary Goals
 1. **Beat existing engines for Alien-native clients**: Eliminate SQL lexing/parsing/planning, dynamic row boxing, ORM marshaling, and client-server serialization on the Alien-native path. Macro-compiled typed queries, affine `!T` in-place batch updates, and snapshot-aligned SIMD columnar scans target beating C `-O3` SQLite3 (and competing directly with LMDB/DuckDB/Redis) on matched durability and caching tiers.
-2. **Embedded + Distributed + AlienGraph from one pure core (eliminating disjoint stacks)**: Unify what traditionally requires 5+ separate systems (mobile SQLite/Realm, sharded OLTP, Memcache, entity-link graph cache, and CDC) into one pure engine serving single-device embedded apps (with offline CRDT sync), sharded OLTP backends (ACR + Raft), AND high-throughput AlienGraph workloads (typed Objects & Edges, inverse edges, O(1) counts, time-ordered range slices, and built-in 2-tier ACR leader/follower read caching).
+2. **Start small embedded, scale out on one pure core (eliminating disjoint stacks)**: Unify local embedded storage (SQLite/LMDB-style OLTP, secondary indexes, SIMD columnar analytics, crash-safe WAL, offline CRDT sync) and horizontally sharded distributed backends (ACR shards, Raft consensus, CDC, PostgreSQL v3 wire compatibility, and optional AlienGraph entity-link/cache workloads) in one pure engine so applications never rewrite their data layer as they grow.
 3. **Full vertical integration across the Alien stack**:
    - **Type System**: Schemas are native Alien types; refinement predicates are statically verified row/scalar constraints; pure `--caps none` transactions returning `Result` guarantee deterministic state-machine execution without ambient I/O.
    - **Compiler & Optimizer**: Hygienic macros compile schemas and queries directly into monomorphic AIR loops and SIMD columnar kernels; relational rewrite laws integrate with Alien's proof-carrying e-graph optimizer (`alien-opt`, Phase 2).
