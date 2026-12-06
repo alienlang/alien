@@ -263,17 +263,24 @@
   ;; evaluates exactly this set, so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the
   ;; reverse. A backslash is refused because PostgreSQL with standard_conforming_strings off reads \' inside '...' as
   ;; an escaped quote, so no single rendering of such a string is unambiguous in both dialects.
-  (def check-literal ((e any)) -> (res/Result dbt/DbVal str)
+  ;; A rigid type parameter is never narrowed by a predicate, so each branch re-reads e through the identity
+  ;; conversion its predicate guarantees (int on a fixnum, f64 on an f64, str on a string).
+  (def (check-literal a) ((e a)) -> (res/Result dbt/DbVal str)
     (cond
       ((null e) (res/Ok (dbt/DbBool nil)))
       ((eq e t) (res/Ok (dbt/DbBool t)))
-      ((fixnump e) (res/Ok (dbt/DbInt e)))
+      ((fixnump e)
+       (let ((n (int e)))
+         (if (fixnump n) (res/Ok (dbt/DbInt n)) (res/Err "CHECK literal outside 61 bits"))))
       ((numberp e) (res/Err "CHECK literal outside 61 bits"))
-      ((f64p e) (if (dbt/db-f64-finite-p e) (res/Ok (dbt/DbReal e)) (res/Err "CHECK literal is not a finite number")))
+      ((f64p e)
+       (let ((x (f64 e)))
+         (if (dbt/db-f64-finite-p x) (res/Ok (dbt/DbReal x)) (res/Err "CHECK literal is not a finite number"))))
       ((stringp e)
-       (if (and (dbt/utf8-valid-p e) (not (dbt/has-nul-byte-p e)) (fx< (bytes-find-byte e 0 92) 0))
-         (res/Ok (dbt/DbText e))
-         (res/Err "CHECK string literal holds a NUL byte, a backslash or invalid UTF-8")))
+       (let ((s (str e)))
+         (if (and (dbt/utf8-valid-p s) (not (dbt/has-nul-byte-p s)) (fx< (bytes-find-byte s 0 92) 0))
+           (res/Ok (dbt/DbText s))
+           (res/Err "CHECK string literal holds a NUL byte, a backslash or invalid UTF-8"))))
       (t (res/Err "unsupported CHECK literal"))))
 
   ;; SQL text of a CHECK literal value: TRUE or FALSE, a number, or a single-quoted string with each ' doubled.
@@ -286,45 +293,50 @@
       (_ "NULL")))
 
   ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops and literals.
-  (def- render-check-sexp ((expr any)) -> (res/Result str dbt/DbErr)
-    (cond
-      ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
-      ((not (pairp expr))
-       (match (check-literal expr)
-         ((res/Err m) (res/Err (dbt/DbErrSql m)))
-         ((res/Ok v) (res/Ok (render-literal v)))))
-      ((and (pairp expr) (symbolp (car expr)))
-       (let ((op (car expr))
-             (args (cdr expr)))
-         (cond
-           ((and (or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
-                     (eq op '+) (eq op '-))
-                 (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-            (match (render-check-sexp (car args))
-              ((res/Err e) (res/Err e))
-              ((res/Ok ls)
-               (match (render-check-sexp (cadr args))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
-           ((and (or (eq op 'and) (eq op 'or))
-                 (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-            (let ((kw (if (eq op 'and) " AND " " OR ")))
-              (match (render-check-sexp (car args))
-                ((res/Err e) (res/Err e))
-                ((res/Ok ls)
-                 (match (render-check-sexp (cadr args))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
-           ((and (eq op 'not) (pairp args) (null (cdr args)))
-            (match (render-check-sexp (car args))
-              ((res/Err e) (res/Err e))
-              ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
-           (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
-      (t (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))))
+  ;; The node arrives in a 1-slot vector box bx: vecp narrows the rigid parameter to a vector whose slot stays a
+  ;; dynamically typed parsed S-exp under --strict-types (the reader output has no static shape).
+  (def- (render-check-sexp a) ((bx a)) -> (res/Result str dbt/DbErr)
+    (if (not (and (vecp bx) (fx= (vec-len bx) 1)))
+      (res/Err (dbt/DbErrSql "malformed CHECK expression AST"))
+      (let ((expr (vec-ref bx 0)))
+        (cond
+          ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
+          ((not (pairp expr))
+           (match (check-literal expr)
+             ((res/Err m) (res/Err (dbt/DbErrSql m)))
+             ((res/Ok v) (res/Ok (render-literal v)))))
+          ((and (pairp expr) (symbolp (car expr)))
+           (let ((op (car expr))
+                 (args (cdr expr)))
+             (cond
+               ((and (or (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
+                         (eq op '+) (eq op '-))
+                     (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+                (match (render-check-sexp (vec (car args)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ls)
+                   (match (render-check-sexp (vec (cadr args)))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok rs) (res/Ok (cat "(" ls " " (str op) " " rs ")")))))))
+               ((and (or (eq op 'and) (eq op 'or))
+                     (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
+                (let ((kw (if (eq op 'and) " AND " " OR ")))
+                  (match (render-check-sexp (vec (car args)))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ls)
+                     (match (render-check-sexp (vec (cadr args)))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rs) (res/Ok (cat "(" ls kw rs ")"))))))))
+               ((and (eq op 'not) (pairp args) (null (cdr args)))
+                (match (render-check-sexp (vec (car args)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok inner) (res/Ok (cat "(NOT " inner ")")))))
+               (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
+          (t (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))))))
 
   ;; Body of a CHECK clause for rendered expression cs of form expr: a compound form already renders parenthesized,
   ;; while a bare column reference or literal is wrapped (CHECK (active), CHECK (TRUE)), since SQL requires CHECK (e).
-  (def- check-clause ((expr any) (cs str)) -> str
+  (def- (check-clause a) ((expr a) (cs str)) -> str
     (if (pairp expr) cs (cat "(" cs ")")))
 
   ;; Render one column DDL line including PRIMARY KEY, NOT NULL, and optional CHECK (...).
@@ -345,7 +357,7 @@
                 (if (and (vecp parsed) (fx= (vec-len parsed) 2) (eq (vec-ref parsed 0) 'ok))
                   (let ((forms (vec-ref parsed 1)))
                     (if (and (pairp forms) (null (cdr forms)))
-                      (match (render-check-sexp (car forms))
+                      (match (render-check-sexp (vec (car forms)))
                         ((res/Err e) (res/Err e))
                         ((res/Ok cs)
                          (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " (check-clause (car forms) cs)))))
