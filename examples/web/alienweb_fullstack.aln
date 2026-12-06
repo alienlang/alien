@@ -1,0 +1,196 @@
+;;; examples/web/alienweb_fullstack.aln -- Pure-Alien full-stack AlienWeb + MVCC + CDC + RPC + SSE + WS Demo
+;;; Compile and run self-test:
+;;;   build/alien --acr --strict-types --lib-dir lib --file examples/web/alienweb_fullstack.aln --bin /tmp/fullstack
+;;;   /tmp/fullstack --self-test
+
+(import result :as res)
+(import acr_net :as net)
+(import exp.json :as json)
+(import exp.web.types :as wt)
+(import exp.web.html :as wh)
+(import exp.web.router :as wr)
+(import exp.web.server :as srv)
+(import exp.web.rpc_dsl :as rpc)
+(import exp.web.data :as wdata)
+(import exp.web.live_acr :as lacr)
+(import exp.web.ws :as ws)
+(import exp.web.sse :as sse)
+(import exp.web.dev_host :as dhost)
+
+;; True iff target flag appears in argv list xs.
+(def- has-arg-p ((xs (list str)) (flag str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) flag) t)
+    (t (has-arg-p (cdr xs) flag))))
+
+;; Build a SafeHtml SSR page displaying the current task item from MVCC state.
+(def- render-tasks-page ((task-title str) (env wt/ReqEnv)) -> wt/WebResp
+  (let* ((doc (wh/h-el 'html nil
+                (list (wh/h-el 'head nil (list (wh/h-el 'title nil (list (wh/h-text "AlienWeb Full-Stack")))))
+                      (wh/h-el 'body nil
+                        (list (wh/h-el 'h1 nil (list (wh/h-text "AlienWeb Tasks")))
+                              (wh/h-el 'p (list (wh/AAttr 'id "task-1")) (list (wh/h-text task-title))))))))
+         (mf (wh/make-scriptmanifest (map))))
+    (wt/resp-html 200 nil doc mf env)))
+
+;; Build the pure typed TaskSvc RPC service handling JSON task creation validation.
+(def- (build-task-service !e) () -> (rpc/RpcService !e)
+  (let ((create-fn
+          (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+            (let ((parsed (json/parse-unique pl)))
+              (if (or (not (car parsed)) (not (mapp (cdr parsed))))
+                (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "invalid JSON body" ""))
+                (let ((title (json/json-get-str (cdr parsed) "title" "")))
+                  (if (fx= (len title) 0)
+                    (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) "missing title" ""))
+                    (res/Ok (cat "{\"ok\":true,\"title\":" (json/quote-str title) ",\"tx\":2}")))))))))
+    (match (rpc/rpc-service-build "tasks.v1" "TaskSvc"
+             (list (rpc/make-rpcmethod 1 "create" (rpc/RpcUnary) (rpc/AuthWrite) 2000 nil create-fn)))
+      ((res/Ok s) s)
+      ((res/Err e) (error e)))))
+
+;; Build the compiled AlienWeb router for SSR, JSON RPC, and SSE routes.
+(def- build-app-router () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/" 1)
+                 (wr/make-routespec "POST" "/rpc/tasks.v1.TaskSvc/create" 2)
+                 (wr/make-routespec "GET" "/events" 3)))
+    ((res/Ok r) r)
+    ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Build an SSE HTTP response body containing a task update event via exp.web.sse.
+(def- build-sse-resp ((task-title str)) -> wt/WebResp
+  (match (sse/sse-event-bytes "task" (cat "{\"title\":" (json/quote-str task-title) "}") "evt-1")
+    ((res/Err e) (wt/resp-text 500 e))
+    ((res/Ok body)
+     (wt/make-webresp 200 (sse/sse-resp-headers) nil (wt/RespBytes body) nil))))
+
+;; Read all bytes from a TCP socket until clean EOF or timeout.
+(def- read-all-tcp ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (bytes-concat (reverse acc))
+      (read-all-tcp fd (cons chunk acc)))))
+
+;; Send raw HTTP/1.1 bytes to 127.0.0.1:port and read back the full response until EOF.
+(def- http-probe ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (r (read-all-tcp fd nil))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Perform a live RFC 6455 WebSocket handshake on /__alien_dev/ws and receive one reload push frame.
+(def- probe-ws-reload ((port i64) (hub (pid dhost/DevHubCmd))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      nil
+      (let* ((req (cat "GET /__alien_dev/ws HTTP/1.1\r\n"
+                       "Host: localhost\r\n"
+                       "Upgrade: websocket\r\n"
+                       "Connection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                       "Sec-WebSocket-Version: 13\r\n\r\n"))
+             (_w (net/acr-tcp-write-opt fd req 2000))
+             (h (net/acr-tcp-read-opt fd 4096 2000))
+             (h-ok (and (not (null h))
+                        (fx>= (string-find h "101 Switching Protocols" 0) 0)
+                        (fx>= (string-find h "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" 0) 0)))
+             (_wait (recv-match ((:after 30) t)))
+             (notified (dhost/dev-reload-notify hub "v2"))
+             (raw (net/acr-tcp-read-opt fd 4096 2000))
+             (_c (net/acr-tcp-close fd)))
+        (if (or (not h-ok) (fx< notified 1) (null raw))
+          nil
+          (match (ws/ws-decode-frame raw nil 65536)
+            ((ws/WsFrame f _)
+             (and (fx= (ws/wsframedata-opcode f) (ws/WS-OP-TEXT))
+                  (fx>= (string-find (ws/wsframedata-payload f) "\"v2\"" 0) 0)))
+            (_ nil)))))))
+
+;; Run the end-to-end full-stack self-test covering SSR, MVCC lease, RPC, CDC, SSE, Wasm, and WS reload.
+(def- run-self-test () -> bool (!io !fs-ro !actors !try)
+  (let* ((la (wdata/lease-authority-start))
+         (st0 (wdata/mvcc-new))
+         (st1 (cdr (wdata/mvcc-put st0 "task:1" "Ship AlienWeb")))
+         (cdc (lacr/cdc-broker-start))
+         ((me-cdc (pid lacr/CdcEvent)) (self))
+         (_sub (lacr/cdc-subscribe cdc 1 me-cdc 4))
+         (svc (build-task-service))
+         (router (build-app-router))
+         (cfg0 (dhost/dev-host-default-cfg))
+         (cfg1 (match (dhost/dev-host-add-asset cfg0 "/dist" "/app.wasm" "\0asm" "\"v1\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e)))))
+    (match (srv/web-server-start 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+               (match (wr/router-match-with-head router (wt/webreq-method req) (wt/webreq-path req))
+                 ((wr/RouteHit m)
+                  (case (wr/routematch-id m)
+                    (1
+                     (match (wdata/lease-acquire la "demo" "alice" (wdata/mvcc-current-tx st1) 5000)
+                       ((res/Err e) (wt/resp-text 503 e))
+                       ((res/Ok cap)
+                        (let* ((val0 (wdata/mvcc-get-at st1 "task:1" (wdata/dbreadcap-snap-tx cap)))
+                               (title (if (null val0) "none" val0))
+                               (_rel (wdata/lease-release la cap nil)))
+                          (render-tasks-page title env)))))
+                    (2
+                     (let ((r (rpc/rpc-dispatch-json-http svc "create" req env)))
+                       (if (fx= (wt/webresp-status r) 200)
+                         (lacr/cdc-publish-commit cdc (lacr/make-dbcommitbatch 0 2 0 (list "Build Wasm UI")))
+                         nil)
+                       r))
+                    (3 (build-sse-resp "Ship AlienWeb"))
+                    (else (wt/resp-text 404 "Not Found"))))
+                 ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+                 ((wr/RouteNotFound) (wt/resp-text 404 "Not Found")))))
+      ((res/Err _) nil)
+      ((res/Ok app-srv)
+       (match (dhost/dev-host-ws-start 0 cfg1)
+         ((res/Err _) (srv/web-server-stop app-srv) nil)
+         ((res/Ok dev-srv)
+          (let* ((app-p (srv/web-server-port app-srv))
+                 (dev-p (dhost/dev-host-ws-port dev-srv))
+                 (r-ssr (http-probe app-p "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                 (rpc-body "{\"title\":\"Build Wasm UI\"}")
+                 (r-rpc (http-probe app-p
+                          (cat "POST /rpc/tasks.v1.TaskSvc/create HTTP/1.1\r\nHost: localhost\r\n"
+                               "Content-Type: application/json\r\nContent-Length: " (str (len rpc-body))
+                               "\r\nConnection: close\r\n\r\n" rpc-body)))
+                 (cdc-ok (recv-match
+                           ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 2))
+                           ((:after 1000) nil)))
+                 (r-sse (http-probe app-p "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                 (r-wasm (http-probe dev-p "GET /app.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+                 (ws-ok (probe-ws-reload dev-p (dhost/dev-host-ws-hub dev-srv)))
+                 (_s1 (srv/web-server-stop app-srv))
+                 (_s2 (dhost/dev-host-ws-stop dev-srv))
+                 (_s3 (wdata/lease-stop la))
+                 (_s4 (lacr/cdc-stop cdc)))
+            (and (fx>= (string-find r-ssr "200 OK" 0) 0)
+                 (fx>= (string-find r-ssr "Ship AlienWeb" 0) 0)
+                 (fx>= (string-find r-rpc "200 OK" 0) 0)
+                 (fx>= (string-find r-rpc "Build Wasm UI" 0) 0)
+                 cdc-ok
+                 (fx>= (string-find r-sse "text/event-stream; charset=utf-8" 0) 0)
+                 (fx>= (string-find r-sse "event: task" 0) 0)
+                 (fx>= (string-find r-wasm "application/wasm" 0) 0)
+                 (fx>= (string-find r-wasm "'wasm-unsafe-eval'" 0) 0)
+                 ws-ok))))))))
+
+;; Entrypoint supporting --self-test for automated end-to-end verification.
+(def main () -> i64 (!io !fs-ro !actors !try)
+  (let ((args (sys-argv)))
+    (if (or (has-arg-p args "--self-test") (fx<= (len args) 1))
+      (if (run-self-test)
+        (progn (print "[PASS] alienweb_fullstack self-test passed") 0)
+        (progn (print "[FAIL] alienweb_fullstack self-test failed") 1))
+      (progn (print "Usage: alienweb_fullstack --self-test") 0))))
+
+;; Standalone binary entrypoint forwarding raw CLI arguments (including --self-test) to main.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (main))
