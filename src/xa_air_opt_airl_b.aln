@@ -324,6 +324,70 @@
     acc
     (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
+;; True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+;; `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+;; classified by their underlying expression key so complementary branch facts stay consistent.
+(def xa-air-opt-gvn-key-mem-p ((key str))
+  (if (not (stringp key))
+    nil
+    (let* ((n (len key))
+           (off (if (and (fx> n 0) (fx= (char-code-at key 0) 63)) 1 0)))
+      (and (fx>= n (fx+ off 7))
+           (fx= (char-code-at key off) 108)
+           (fx= (char-code-at key (fx+ off 1)) 46)
+           (or (and (fx= (char-code-at key (fx+ off 2)) 108)
+                    (fx= (char-code-at key (fx+ off 3)) 111)
+                    (fx= (char-code-at key (fx+ off 4)) 97)
+                    (fx= (char-code-at key (fx+ off 5)) 100)
+                    (let ((c6 (char-code-at key (fx+ off 6))))
+                      (or (fx= c6 58)
+                          (and (fx= c6 120)
+                               (fx>= n (fx+ off 8))
+                               (fx= (char-code-at key (fx+ off 7)) 58)))))
+               (and (fx>= n (fx+ off 10))
+                    (fx= (char-code-at key (fx+ off 2)) 116)
+                    (fx= (char-code-at key (fx+ off 3)) 99)
+                    (fx= (char-code-at key (fx+ off 4)) 46)
+                    (fx= (char-code-at key (fx+ off 5)) 108)
+                    (fx= (char-code-at key (fx+ off 6)) 111)
+                    (fx= (char-code-at key (fx+ off 7)) 97)
+                    (fx= (char-code-at key (fx+ off 8)) 100)
+                    (fx= (char-code-at key (fx+ off 9)) 58)))))))
+
+;; True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+;; AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+;; are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+;; dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+(def xa-air-opt-gvn-entry-safe-across-call-p (ent)
+  (and (pairp ent) (pairp (cdr ent))
+       (let ((ty (nth 1 ent)))
+         (or (equal ty "val") (equal ty "b1")))))
+
+;; Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+;; whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+;; are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+(def xa-air-opt-gvn-filter-keys (keys src acc)
+  (if (null keys)
+    acc
+    (let* ((k (car keys))
+           (h (xa-sb-get k src))
+           (ent (if (null h) nil (cdr h)))
+           (keep (and (not (null ent))
+                      (not (xa-air-opt-gvn-key-mem-p k))
+                      (xa-air-opt-gvn-entry-safe-across-call-p ent))))
+      (xa-air-opt-gvn-filter-keys (cdr keys) src
+        (if keep (xa-air-opt-pmap-put acc k ent) acc)))))
+
+;; Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+;; (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+(def xa-air-opt-gvn-filter-pure (pm)
+  (let ((m (vec-ref pm 0)))
+    (if (fx= (map-len m) 0)
+      pm
+      (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty)))))
+
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
 (def xa-air-opt-gvn-sandbox-key (args attrs)
@@ -373,8 +437,8 @@
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
         (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
-                       (xa-air-opt-pmap-empty)
-                       av))
+                      (xa-air-opt-gvn-filter-pure av)
+                      av))
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))
