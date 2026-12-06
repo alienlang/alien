@@ -223,7 +223,7 @@ def xa_gtyp_erase_uvset_eval(t0, uvset, kstk):
         return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([6], kstk))
     elif al_truthy(xa_gtyp_or_p(t0)):
         ms = nth(1, t0)
-        return xa_gtyp_erase_uvset_eval(head(ms), uvset, cons([9, None, tail(ms)], kstk))
+        return xa_gtyp_erase_uvset_eval(head(ms), uvset, cons([9, None, tail(ms), xa_nth_safe(2, t0)], kstk))
     elif al_equal(head(t0), "u"):
         return xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons([3, nth(2, t0)], kstk))
     elif al_equal(head(t0), "vn"):
@@ -270,10 +270,11 @@ def xa_gtyp_erase_uvset_cont(val, uvset, kstk):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             rest = nth(2, fr)
+            inf = nth(3, fr)
             if (rest is None):
-                return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or(reverse(ndone)), uvset, rem)
+                return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), uvset, rem)
             else:
-                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([9, ndone, tail(rest)], rem))
+                return xa_gtyp_erase_uvset_eval(head(rest), uvset, cons([9, ndone, tail(rest), inf], rem))
         elif al_equal(kind, 10):
             return xa_gtyp_erase_uvset_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), uvset, rem)
         else:

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -157,8 +157,8 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
             args = tail(test)
             if ((al_truthy(truth) and al_equal(hn, "and")) or ((truth is None) and al_equal(hn, "or"))):
                 return xa_typ_f64_test_vars(xa_typ_f64_push_tests(args, truth, rem), env, funs, mset, acc)
-            elif (al_truthy(truth) and (not (xa_sym_mono_eq_fact(hn, args, env, funs, mset) is None))):
-                return xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset), acc))
+            elif (not (xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth) is None)):
+                return xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth), acc))
             elif (pairp(args) and (tail(args) is None)):
                 name = xa_bi_name(hn)
                 isnot = al_equal(name, "not")
@@ -188,11 +188,8 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
 # A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 # narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 def xa_typ_pred_refine_one(tp, tgt):
-    if al_truthy(xa_sym_lit_p(tgt)):
-        if ((tp is None) or al_equal(tp, 0) or al_equal(tp, "sym") or al_equal(tp, "__err__")):
-            return tgt
-        else:
-            return tp
+    if (al_truthy(xa_sym_lit_p(tgt)) or (pairp(tgt) and al_eq(head(tgt), sym("sym-not")))):
+        return xa_sym_mono_refine(tp, tgt)
     elif al_equal(tgt, "f64"):
         if (al_equal(tp, 1) or
             (stringp(tp) and
@@ -2155,8 +2152,9 @@ def xa_gtyp_or_add_list(ms, acc):
     else:
         return xa_gtyp_or_add_list(tail(ms), xa_gtyp_or_add(head(ms), acc))
 
-# Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-def xa_gtyp_mk_or_fin(rs, optp):
+# Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
+# or their nullable `("?" ...)` wrapper.
+def xa_gtyp_mk_or_fin_k(rs, optp, inf):
     if (rs is None):
         if al_truthy(optp):
             return "nil"
@@ -2168,20 +2166,24 @@ def xa_gtyp_mk_or_fin(rs, optp):
         else:
             return head(rs)
     else:
-        u = ["or", rs]
+        u = (["or", rs, sym("inf")] if al_truthy(inf) else ["or", rs])
         if al_truthy(optp):
             return xa_gtyp_mk_opt(u)
         else:
             return u
+
+# Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+def xa_gtyp_mk_or_fin(rs, optp):
+    return xa_gtyp_mk_or_fin_k(rs, optp, None)
 
 # Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 # runs for union subtyping.
 def xa_gtyp_or_lim():
     return 32
 
-# Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-# `"nil"` members hoisted into a surrounding `("?" ...)`.
-def xa_gtyp_mk_or(ms):
+# Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
+# `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
+def xa_gtyp_mk_or_k(ms, inf):
     acc = xa_gtyp_or_add_list(ms, cons(None, None))
     if al_eq(acc, sym("any")):
         return None
@@ -2190,7 +2192,12 @@ def xa_gtyp_mk_or(ms):
         if (xa_list_len(rs) > xa_gtyp_or_lim()):
             raise RuntimeError("Type error: closed union exceeds the member type budget")
         else:
-            return xa_gtyp_mk_or_fin(rs, tail(acc))
+            return xa_gtyp_mk_or_fin_k(rs, tail(acc), inf)
+
+# Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+# `"nil"` members hoisted into a surrounding `("?" ...)`.
+def xa_gtyp_mk_or(ms):
+    return xa_gtyp_mk_or_k(ms, None)
 
 # Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 # shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -2836,7 +2843,7 @@ def xa_gtyp_resolve_ev(tp, subst, kstk, n):
         return xa_gtyp_resolve_ev(head(ts), subst, cons([5, None, tail(ts), expl], kstk), (n + 1))
     elif al_truthy(xa_gtyp_or_p(d)):
         ms = nth(1, d)
-        return xa_gtyp_resolve_ev(head(ms), subst, cons([9, None, tail(ms)], kstk), (n + 1))
+        return xa_gtyp_resolve_ev(head(ms), subst, cons([9, None, tail(ms), xa_nth_safe(2, d)], kstk), (n + 1))
     elif (pairp(d) and al_equal(head(d), "?")):
         return xa_gtyp_resolve_ev(nth(1, d), subst, cons([6, xa_nth_safe(2, d)], kstk), (n + 1))
     elif (pairp(d) and al_equal(head(d), "fn")):
@@ -2909,10 +2916,11 @@ def xa_gtyp_resolve_cont(val, subst, kstk, n):
         elif al_equal(kind, 9):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
+            inf = nth(3, fr)
             if (todo is None):
-                return xa_gtyp_resolve_cont(xa_gtyp_mk_or(reverse(ndone)), subst, rem, n)
+                return xa_gtyp_resolve_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), subst, rem, n)
             else:
-                return xa_gtyp_resolve_ev(head(todo), subst, cons([9, ndone, tail(todo)], rem), n)
+                return xa_gtyp_resolve_ev(head(todo), subst, cons([9, ndone, tail(todo), inf], rem), n)
         elif al_equal(kind, 10):
             return xa_gtyp_resolve_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), subst, rem, n)
         else:

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -539,9 +539,31 @@ pub fn xa_ref_alias_pred(nm: Val, to: Val, rtab: Val) -> Val {
     }
 }
 
-/// Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
-/// refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
-pub fn xa_ref_type_pred(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
+/// Peels outer nullable `(? ...)` wrappers off `rawt`, returning `(inner . depth)` tail-recursively.
+pub fn xa_ref_unwrap_opt(rawt: Val, depth: Val) -> Val {
+    if (pairp(rawt) &&
+        al_truthy(&(xa_proper_list_p(rawt))) &&
+        (xa_list_len(rawt) == 2) &&
+        symbolp(head(rawt)) &&
+        (xa_ref_low(head(rawt)) == "?")) {
+        xa_ref_unwrap_opt(nth(1, rawt), (depth + 1))
+    } else {
+        cons(rawt, depth)
+    }
+}
+
+/// Re-applies `depth` nullable `(? ...)` type wrappers around `base` tail-recursively.
+pub fn xa_ref_rewrap_opt(base: Val, depth: Val) -> Val {
+    if (depth <= 0) {
+        base
+    } else {
+        xa_ref_rewrap_opt(vec![sym("?"), base], (depth - 1))
+    }
+}
+
+/// Splits a non-nullable type annotation into `(base-type . predicate-for-target)`, handling a refined alias
+/// name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
+pub fn xa_ref_type_pred_base(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
     if (symbolp(rawt) && (!rawt.is_none())) {
         let p = xa_ref_alias_pred(xa_ref_low(rawt), to, rtab);
         if p.is_none() {
@@ -560,6 +582,20 @@ pub fn xa_ref_type_pred(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, 
             let outer = (if symbolp(base) { xa_ref_alias_pred(xa_ref_low(base), to, rtab) } else { None });
             cons(base, xa_ref_conj(outer, inner))
         }
+    }
+}
+
+/// Splits a type annotation into `(base-type . predicate-for-target)`, including nullable `(? T)` wrappers
+/// whose predicate is guarded by `(if (null to) t <pred>)`; nil when unrefined.
+pub fn xa_ref_type_pred(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
+    let uw = xa_ref_unwrap_opt(rawt, 0);
+    let r = xa_ref_type_pred_base(head(uw), to, rtab, tnames, tpset, ctx);
+    if r.is_none() {
+        None
+    } else if (tail(uw) > 0) {
+        cons(xa_ref_rewrap_opt(head(r), tail(uw)), vec![sym("if"), vec![sym("null"), to], true, tail(r)])
+    } else {
+        r
     }
 }
 
@@ -595,8 +631,8 @@ pub fn xa_ref_rw_binders(ps: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, 
     }
 }
 
-/// Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
-/// lowering already turns into an `ensures` over `result`.
+/// Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
+/// `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`.
 pub fn xa_ref_rw_ret(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
     if (symbolp(rawret) && (!rawret.is_none())) {
         let p = xa_ref_alias_pred(xa_ref_low(rawret), sym("result"), rtab);
@@ -605,15 +641,12 @@ pub fn xa_ref_rw_ret(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) 
         } else {
             vec![rawret, p]
         }
-    } else if (pairp(rawret) &&
-        al_truthy(&(xa_proper_list_p(rawret))) &&
-        (xa_list_len(rawret) == 2) &&
-        symbolp(head(rawret))) {
-        let p = xa_ref_alias_pred(xa_ref_low(head(rawret)), sym("result"), rtab);
-        if p.is_none() {
+    } else if (pairp(rawret) && al_truthy(&(xa_proper_list_p(rawret))) && (xa_list_len(rawret) == 2)) {
+        let r = xa_ref_type_pred(head(rawret), sym("result"), rtab, tnames, tpset, ctx);
+        if r.is_none() {
             xa_ref_rw_ret_spec(rawret, rtab, tnames, tpset, ctx)
         } else {
-            vec![head(rawret), xa_ref_conj(p, nth(1, rawret))]
+            vec![head(r), xa_ref_conj(tail(r), nth(1, rawret))]
         }
     } else {
         xa_ref_rw_ret_spec(rawret, rtab, tnames, tpset, ctx)
@@ -630,8 +663,40 @@ pub fn xa_ref_rw_ret_spec(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: 
     }
 }
 
-/// Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
-/// the capability annotation and body left exactly as written.
+/// Rewrites each slot of a `-> (values T0 T1 ...)` return type into `(base-values . ensures-forms)`, binding
+/// slot `idx` to `result` / `__xa_cr<idx>` to match `xa-contract-result-names`.
+pub fn xa_ref_rw_values_slots(slots: Val, idx: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val, bacc: Val, eacc: Val) -> Val {
+    if pairp(slots).is_none() {
+        cons(cons(sym("values"), reverse(bacc)), reverse(eacc))
+    } else {
+        let rsym = (if (idx == 0) { sym("result") } else { string_to_symbol(concat("__xa_cr", idx.to_string())) });
+        let r = xa_ref_type_pred(head(slots), rsym, rtab, tnames, tpset, ctx);
+        if r.is_none() {
+            xa_ref_rw_values_slots(tail(slots), (idx + 1), rtab, tnames, tpset, ctx, cons(head(slots), bacc), eacc)
+        } else {
+            xa_ref_rw_values_slots(tail(slots), (idx + 1), rtab, tnames, tpset, ctx, cons(head(r), bacc), cons(vec![sym("ensures"), tail(r)], eacc))
+        }
+    }
+}
+
+/// True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+pub fn xa_ref_values_ret_p(rawret: Val) -> Val {
+    if pairp(rawret) {
+        if al_truthy(&(xa_proper_list_p(rawret))) {
+            (
+                (xa_list_len(rawret) >= 2) &&
+                (symbolp(head(rawret)) && (xa_ref_low(head(rawret)) == "values"))
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement
+/// (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities and body intact.
 pub fn xa_ref_rw_def(f: Val, rtab: Val, tnames: Val) -> Val {
     let hdr = nth(1, f);
     let tps = (if pairp(hdr) { nth(2, xa_parse_fn_hdr(hdr, "Function error")) } else { None });
@@ -640,8 +705,20 @@ pub fn xa_ref_rw_def(f: Val, rtab: Val, tnames: Val) -> Val {
     let nps = xa_ref_rw_binders(nth(2, f), rtab, tnames, tpset, ctx, None);
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
     let hasret = nth(0, sig);
-    let nret = (if al_truthy(&(hasret)) { xa_ref_rw_ret(nth(1, sig), rtab, tnames, tpset, ctx) } else { None });
-    let withcap = (if al_truthy(&(nth(2, sig))) { cons(nth(3, sig), nth(4, sig)) } else { nth(4, sig) });
+    let rawret = (if al_truthy(&(hasret)) { nth(1, sig) } else { None });
+    let isvals = (if al_truthy(&(hasret)) { xa_ref_values_ret_p(rawret) } else { None });
+    let vr = if al_truthy(&(isvals)) {
+        xa_ref_rw_values_slots(tail(rawret), 0, rtab, tnames, tpset, ctx, None, None)
+    } else {
+        None
+    };
+    let nret = (if al_truthy(&(isvals)) { head(vr) } else { (if al_truthy(&(hasret)) { xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx) } else { None }) });
+    let body = if (al_truthy(&(isvals)) && (!tail(vr).is_none())) {
+        xa_append_fast(tail(vr), nth(4, sig))
+    } else {
+        nth(4, sig)
+    };
+    let withcap = (if al_truthy(&(nth(2, sig))) { cons(nth(3, sig), body) } else { body });
     let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
     cons(head(f), cons(hdr, cons(nps, nrest)))
 }
@@ -842,21 +919,168 @@ pub fn xa_ref_rw_lam(x: Val, rtab: Val, tnames: Val) -> Val {
     }
 }
 
-/// Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
-/// this pass synthesizes is never walked again.
+/// Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
+/// check under `--check-contracts` and erased to `nil` otherwise.
+pub fn xa_ref_mk_assert(pred: Val, who: Val, nm: Val) -> Val {
+    vec![
+        sym("__xa_contract_assert"),
+        pred,
+        concat("Contract violation: ", concat(who, concat(" binder ", concat(nm.to_string(), " failed refinement check"))))
+    ]
+}
+
+/// Rewrites one parallel `let`/`par-let` binding list, checking each refined binding inside its own initializer
+/// expression `(let (((nm Base) init)) (__xa_contract_assert ...) nm)` so parallel sibling bindings cannot
+/// capture top-level function calls in the refinement predicate. Returns `(rewritten-bnds . changed-p)`.
+pub fn xa_ref_rw_let_bnds(bnds: Val, who: Val, rtab: Val, tnames: Val, bacc: Val, chg: Val) -> Val {
+    if pairp(bnds).is_none() {
+        cons(reverse(bacc), chg)
+    } else {
+        let b = head(bnds);
+        if (pairp(b) &&
+            al_truthy(&(xa_proper_list_p(b))) &&
+            (xa_list_len(b) == 2) &&
+            pairp(head(b)) &&
+            al_truthy(&(xa_proper_list_p(head(b)))) &&
+            (xa_list_len(head(b)) == 2) &&
+            symbolp(head(head(b))) &&
+            (!head(head(b)).is_none())) {
+            let nm = head(head(b));
+            let r = xa_ref_type_pred(nth(1, head(b)), nm, rtab, tnames, None, who);
+            if r.is_none() {
+                xa_ref_rw_let_bnds(tail(bnds), who, rtab, tnames, cons(b, bacc), chg)
+            } else {
+                let wrapped = vec![sym("let"), vec![vec![vec![nm, head(r)], nth(1, b)]], xa_ref_mk_assert(tail(r), who, nm), nm];
+                xa_ref_rw_let_bnds(tail(bnds), who, rtab, tnames, cons(vec![vec![nm, head(r)], wrapped], bacc), true)
+            }
+        } else {
+            xa_ref_rw_let_bnds(tail(bnds), who, rtab, tnames, cons(b, bacc), chg)
+        }
+    }
+}
+
+/// Wraps sequential `let*` bindings from right to left so each refined binder's assertion runs immediately after
+/// its own binding, before any subsequent initializer can read it.
+pub fn xa_ref_fold_letstar(rbnds: Val, body: Val, rtab: Val, tnames: Val) -> Val {
+    if rbnds.is_none() {
+        body
+    } else {
+        let b = head(rbnds);
+        let g = if (pairp(b) &&
+                al_truthy(&(xa_proper_list_p(b))) &&
+                (xa_list_len(b) == 2) &&
+                pairp(head(b)) &&
+                al_truthy(&(xa_proper_list_p(head(b)))) &&
+                (xa_list_len(head(b)) == 2) &&
+                symbolp(head(head(b))) &&
+                (!head(head(b)).is_none())) {
+            {
+                let nm = head(head(b));
+                let r = xa_ref_type_pred(nth(1, head(b)), nm, rtab, tnames, None, "let*");
+                if r.is_none() {
+                    None
+                } else {
+                    cons(vec![vec![nm, head(r)], nth(1, b)], xa_ref_mk_assert(tail(r), "let*", nm))
+                }
+            }
+        } else {
+            None
+        };
+        let nb = (if g.is_none() { b } else { head(g) });
+        let nbody = if g.is_none() {
+            vec![cons(sym("let"), cons(vec![nb], body))]
+        } else {
+            vec![cons(sym("let"), cons(vec![nb], cons(tail(g), body)))]
+        };
+        xa_ref_fold_letstar(tail(rbnds), nbody, rtab, tnames)
+    }
+}
+
+/// Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+pub fn xa_ref_rw_let_form(node: Val, hn: Val, rtab: Val, tnames: Val) -> Val {
+    if (xa_proper_list_p(node).is_none() ||
+        (xa_list_len(node) < 3) ||
+        (pairp(nth(1, node))).is_none() ||
+        (xa_proper_list_p(nth(1, node))).is_none()) {
+        node
+    } else {
+        let r = xa_ref_rw_let_bnds(nth(1, node), hn, rtab, tnames, None, None);
+        if tail(r).is_none() {
+            node
+        } else if (hn == "let*") {
+            head(xa_ref_fold_letstar(reverse(nth(1, node)), tail(tail(node)), rtab, tnames))
+        } else {
+            cons(head(node), cons(head(r), tail(tail(node))))
+        }
+    }
+}
+
+/// Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+pub fn xa_ref_rw_bind_vars(vars: Val, who: Val, rtab: Val, tnames: Val, vacc: Val, gacc: Val) -> Val {
+    if pairp(vars).is_none() {
+        cons(reverse(vacc), reverse(gacc))
+    } else {
+        let v = head(vars);
+        if (pairp(v) &&
+            al_truthy(&(xa_proper_list_p(v))) &&
+            (xa_list_len(v) == 2) &&
+            symbolp(head(v)) &&
+            (!head(v).is_none())) {
+            let nm = head(v);
+            let r = xa_ref_type_pred(nth(1, v), nm, rtab, tnames, None, who);
+            if r.is_none() {
+                xa_ref_rw_bind_vars(tail(vars), who, rtab, tnames, cons(v, vacc), gacc)
+            } else {
+                xa_ref_rw_bind_vars(tail(vars), who, rtab, tnames, cons(vec![nm, head(r)], vacc), cons(xa_ref_mk_assert(tail(r), who, nm), gacc))
+            }
+        } else {
+            xa_ref_rw_bind_vars(tail(vars), who, rtab, tnames, cons(v, vacc), gacc)
+        }
+    }
+}
+
+/// Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+pub fn xa_ref_rw_bind_form(node: Val, hn: Val, rtab: Val, tnames: Val) -> Val {
+    if (xa_proper_list_p(node).is_none() ||
+        (xa_list_len(node) < 4) ||
+        (pairp(nth(1, node))).is_none() ||
+        (xa_proper_list_p(nth(1, node))).is_none()) {
+        node
+    } else {
+        let r = xa_ref_rw_bind_vars(nth(1, node), hn, rtab, tnames, None, None);
+        if tail(r).is_none() {
+            node
+        } else {
+            cons(head(node), cons(head(r), cons(nth(2, node), xa_append_fast(tail(r), tail(tail(tail(node)))))))
+        }
+    }
+}
+
+/// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
+/// own children are done, so guards this pass synthesizes are never walked again.
 pub fn xa_ref_lam_fix(node: Val, rtab: Val, tnames: Val) -> Val {
     if al_truthy(&(xa_ref_lam_form_p(node))) {
         xa_ref_rw_lam(node, rtab, tnames)
+    } else if (pairp(node) && symbolp(head(node))) {
+        let hn = xa_ref_low(head(node));
+        if al_truthy(&(xa_str_in(hn, "let", "let*", "par-let"))) {
+            xa_ref_rw_let_form(node, hn, rtab, tnames)
+        } else if al_truthy(&(xa_str_in(hn, "bind", "mv-let"))) {
+            xa_ref_rw_bind_form(node, hn, rtab, tnames)
+        } else {
+            node
+        }
     } else {
         node
     }
 }
 
-/// Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
+/// Explicit-stack post-order walk rewriting every `lambda` and refined `let`/`bind` reachable in an expression
+/// tree, skipping quoted and quasiquoted data/templates.
 pub fn xa_ref_lam_eval(x: Val, rtab: Val, tnames: Val, kstk: Val) -> Val {
     if pairp(x).is_none() {
         xa_ref_lam_cont(x, rtab, tnames, kstk)
-    } else if (symbolp(head(x)) && (xa_ref_low(head(x)) == "quote")) {
+    } else if (symbolp(head(x)) && al_truthy(&(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote")))) {
         xa_ref_lam_cont(x, rtab, tnames, kstk)
     } else {
         xa_ref_lam_eval(head(x), rtab, tnames, cons(vec![0, tail(x)], kstk))
@@ -985,7 +1209,7 @@ pub fn xa_ref_lam_refined_p(stk: Val) -> Val {
         let x = head(stk);
         let rem = tail(stk);
         let hs = xa_ref_low2(head(x));
-        if (hs == "quote") {
+        if al_truthy(&(xa_str_in(hs, "quote", "quasiquote"))) {
             xa_ref_lam_refined_p(rem)
         } else if ((hs == "lambda") &&
             pairp(tail(x)) &&
@@ -1104,12 +1328,27 @@ pub fn xa_ref_rw_member_def(f: Val, rtab: Val, tnames: Val) -> Val {
     let ctx = concat(xa_ref_low(head(f)), concat(" ", xa_def_hdr_name(hdr).to_string()));
     let nps = xa_ref_rw_binders(nth(2, f), rtab, tnames, tpset, ctx, None);
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
-    let rawret = (if al_truthy(&(nth(0, sig))) { nth(1, sig) } else { None });
-    let nr = (if al_truthy(&(nth(0, sig))) { xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx) } else { None });
-    let refined = if al_truthy(&(nth(0, sig))) {
-        if (nr == rawret).is_none() {
-            if pairp(nr) {
-                (if al_truthy(&(xa_proper_list_p(nr))) { (xa_list_len(nr) == 2) } else { None })
+    let hasret = nth(0, sig);
+    let rawret = (if al_truthy(&(hasret)) { nth(1, sig) } else { None });
+    let isvals = (if al_truthy(&(hasret)) { xa_ref_values_ret_p(rawret) } else { None });
+    let vr = if al_truthy(&(isvals)) {
+        xa_ref_rw_values_slots(tail(rawret), 0, rtab, tnames, tpset, ctx, None, None)
+    } else {
+        None
+    };
+    let nr = if (al_truthy(&(hasret)) && isvals.is_none()) {
+        xa_ref_rw_ret(rawret, rtab, tnames, tpset, ctx)
+    } else {
+        None
+    };
+    let refined = if al_truthy(&(hasret)) {
+        if isvals.is_none() {
+            if (nr == rawret).is_none() {
+                if pairp(nr) {
+                    (if al_truthy(&(xa_proper_list_p(nr))) { (xa_list_len(nr) == 2) } else { None })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1119,17 +1358,10 @@ pub fn xa_ref_rw_member_def(f: Val, rtab: Val, tnames: Val) -> Val {
     } else {
         None
     };
-    let body = if al_truthy(&(refined)) {
-        cons(vec![sym("ensures"), nth(1, nr)], nth(4, sig))
-    } else {
-        nth(4, sig)
-    };
+    let body = (if (al_truthy(&(isvals)) && (!tail(vr).is_none())) { xa_append_fast(tail(vr), nth(4, sig)) } else { (if al_truthy(&(refined)) { cons(vec![sym("ensures"), nth(1, nr)], nth(4, sig)) } else { nth(4, sig) }) });
     let withcap = (if al_truthy(&(nth(2, sig))) { cons(nth(3, sig), body) } else { body });
-    let nrest = if al_truthy(&(nth(0, sig))) {
-        cons(sym("->"), cons((if al_truthy(&(refined)) { head(nr) } else { rawret }), withcap))
-    } else {
-        withcap
-    };
+    let nret = (if al_truthy(&(isvals)) { head(vr) } else { (if al_truthy(&(refined)) { head(nr) } else { rawret }) });
+    let nrest = (if al_truthy(&(hasret)) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
     cons(head(f), cons(hdr, cons(nps, nrest)))
 }
 
@@ -1373,6 +1605,74 @@ pub fn xa_ta_sub_eff(eff: Val, submap: Val) -> Val {
         } else {
             panic!("{}", "Type error: a type alias effect parameter needs an effect argument");
         }
+    }
+}
+
+/// Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` marker.
+pub fn xa_ref_has_assert_p(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if pairp(head(stk)).is_none() {
+        xa_ref_has_assert_p(tail(stk))
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (symbolp(head(x)) && al_truthy(&(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote")))) {
+            xa_ref_has_assert_p(rem)
+        } else if (symbolp(head(x)) && (head(x).to_string() == "__xa_contract_assert")) {
+            true
+        } else {
+            xa_ref_has_assert_p(cons(head(x), cons(tail(x), rem)))
+        }
+    }
+}
+
+/// Explicit-stack post-order walk lowering every `(__xa_contract_assert pred msg)` marker to an active
+/// `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise.
+pub fn xa_ref_lower_assert_ev(x: Val, check_p: Val, kstk: Val) -> Val {
+    if pairp(x).is_none() {
+        xa_ref_lower_assert_cont(x, check_p, kstk)
+    } else if (symbolp(head(x)) && al_truthy(&(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote")))) {
+        xa_ref_lower_assert_cont(x, check_p, kstk)
+    } else {
+        xa_ref_lower_assert_ev(head(x), check_p, cons(vec![0, tail(x)], kstk))
+    }
+}
+
+/// Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` nodes.
+pub fn xa_ref_lower_assert_cont(val: Val, check_p: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        if (head(fr) == 0) {
+            xa_ref_lower_assert_ev(nth(1, fr), check_p, cons(vec![1, val], rem))
+        } else {
+            let node = cons(nth(1, fr), val);
+            let out = if (symbolp(head(node)) &&
+                    (head(node).to_string() == "__xa_contract_assert") &&
+                    pairp(tail(node)) &&
+                    pairp(tail(tail(node)))) {
+                if al_truthy(&(check_p)) {
+                    vec![sym("if"), nth(1, node), None, vec![sym("__xa_contract_fail"), nth(2, node)]]
+                } else {
+                    None
+                }
+            } else {
+                node
+            };
+            xa_ref_lower_assert_cont(out, check_p, rem)
+        }
+    }
+}
+
+/// Entry point lowering `__xa_contract_assert` markers inside `x` only when the fast pre-scan finds one.
+pub fn xa_ref_lower_asserts(x: Val, check_p: Val) -> Val {
+    if al_truthy(&(xa_ref_has_assert_p(vec![x]))) {
+        xa_ref_lower_assert_ev(x, check_p, None)
+    } else {
+        x
     }
 }
 
