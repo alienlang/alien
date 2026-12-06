@@ -1,4 +1,4 @@
-// Phase 1 shadow validation, Phase 3 DOM publish, LazyList scroll, animations, sheets, modal history.
+// Phase 1/3 reconciler, LazyList, animations, sheets, modal history.
 import { AM, AmInvalid, isKindId, utf8Len, cssTransform } from "./am_web_codec.mjs";
 import { EMPTY_LEDGER, ledgerRetain } from "./am_web_gestures.mjs";
 import { fontCss, renderPlan } from "./am_web_measure.mjs";
@@ -194,7 +194,8 @@ export class Reconciler {
     this.els.set(n.id, r);
   }
   apply(n, prev, fresh) {
-    const r = this.els.get(n.id), el = r.el, p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p);
+    const r = this.els.get(n.id), p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p);
+    const el = this.mount.amHook?.(n, r) || r.el;
     Object.assign(el.style, n.f ? { left: n.f[0] / 16 + "px", top: n.f[1] / 16 + "px", width: n.f[2] / 16 + "px", height: n.f[3] / 16 + "px" } : {}, {
       backgroundColor: v.backgroundColor, opacity: v.opacity, color: color(p[2] ?? 255), font: fontCss(p[3] ?? 224, p[4] ?? 400),
       borderRadius: (p[5] | 0) / 16 + "px", border: p[6] ? `${p[6] / 16}px solid ${color(p[7] | 0)}` : "", zIndex: String(p[9] | 0),
@@ -203,10 +204,8 @@ export class Reconciler {
     if (k !== SCROLL && k !== LAZY && k !== TEXT) el.style.overflow = p[12] ? "hidden" : "visible";
     if (TAGS[k]) el.disabled = p[11] === 0;
     if (k === 10) el.checked = p[10] === 1;
-    for (const [a, i] of [["aria-label", 103], ["role", 104], ["data-testid", 105]]) {
-      if (k === LAZY && i === 104) continue;
-      if (str[i] === undefined) el.removeAttribute(a); else el.setAttribute(a, str[i]);
-    }
+    for (const [a, i] of [["aria-label", 103], ["role", 104], ["data-testid", 105]])
+      if (k !== LAZY || i !== 104) str[i] === undefined ? el.removeAttribute(a) : el.setAttribute(a, str[i]);
     if (k === TEXT && n.f) renderPlan(el, this.measurer.planFor(n.id, text, p[3] ?? 224, p[4] ?? 400, p[14] | 0, n.f[2]));
     if (k === 5) el.textContent = text;
     if (k === FIELD) {

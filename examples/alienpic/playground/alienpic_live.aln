@@ -203,9 +203,15 @@
 ;; Render a rounded tappable button bound to handler ID hid.
 (def btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 192) (make-prop 4 700)
-                (make-prop 5 160) (make-prop 100 lbl))
+                (make-prop 5 240) (make-prop 100 lbl))
     (vec (make-bind 2 hid)) nil
     (make-style -1 448 0 536870911 0 536870911 48 128 48 128 0 0 1 -1 1 1 255) nil))
+
+;; Render one native bottom bar icon tab with platform chrome indicator.
+(def pg-tab ((k i64) (nm str) (act bool) (fg i64) (hid i64))
+  (v-node 7 k (vec (make-prop 2 fg) (make-prop 102 nm)
+                (make-prop 104 (if act "chrome:tab_active" "")))
+    (vec (make-bind 2 hid)) nil (rs 448 80) nil))
 
 ;; Render an image view with pinch/pan transform and spring snap-back animation.
 (def pimg ((k i64) (photo str) (x (vec i64)) (act bool) (h i64))
@@ -279,23 +285,28 @@
          (sync-cfg (str-cat "{\"tx\":\"" (str-cat (int->str (vec-get m 8))
                      (str-cat "\",\"posts\":\"" (str-cat (int->str n) "\"}")))))
          (root
-           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1)) nil
+           (v-node 1 1 (vec (make-prop 1 (vec-get pl 0)) (make-prop 12 1) (make-prop 104 "chrome:root")) nil
              (vec
-               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1))) nil
-                 (vec (tx 1 -1 288 "AlienPic Live")
+               (v-node 2 2 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:nav")) nil
+                 (vec (tx 1 (vec-get pl 3) 288 "AlienPic Live")
                    (btn 2 (vec-get pl 7) -1 "+ Upload" 10)
                    (btn 3 (vec-get pl 6) -1 (if (= (vec-get m 2) 1) "..." "Sync") 2)
-                   (btn 4 505294079 -1 (if (= dk 1) "Light" "Dark") 1))
+                   (btn 4 (vec-get pl 5) (vec-get pl 3) (if (= dk 1) "Light" "Dark") 1))
                  (rs 800 112) nil)
                (v-node 12 5 (vec (make-prop 108 "alienpic.sync_bridge") (make-prop 109 sync-cfg))
                  (vec (make-bind 18 99)) nil (vs 432 0 0) nil)
-               (v-node 2 3 (vec (make-prop 1 (vec-get pl 2))) nil
+               (v-node 2 3 (vec (make-prop 1 (vec-get pl 0))) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                    (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (rs 592 80) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
-                 nil (vs -1 0 1) (vec 42 n 5520 1 4 0 (vec-get m 3))))
+                 nil (vs -1 0 1) (vec 42 n 5600 1 4 0 (vec-get m 3)))
+               (v-node 2 6 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:tabbar")) nil
+                 (vec (pg-tab 1 "icon:feed" (< fw 0) (vec-get pl 3) 3)
+                   (pg-tab 2 "icon:worlds" (>= fw 0) (vec-get pl 4) 5)
+                   (pg-tab 3 "icon:studio" nil (vec-get pl 4) 1))
+                 (make-style -1 752 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255) nil))
              (vs -1 0 0) nil)))
     (cond
       ((and (= smode 1) (>= aidx 0) (< aidx n))
@@ -323,16 +334,13 @@
          (hb (> ha 0)))
     (v-node 1
       pid
-      (vec (make-prop 1 (vec-get pl 2)) (make-prop 12 1))
+      (vec (make-prop 1 (vec-get pl 2)) (make-prop 5 288) (make-prop 12 1) (make-prop 104 "chrome:card"))
       nil
       (vec
-        (v-node 2 1 nil nil
-          (vec (tx 1 (vec-get pl 3) 208 (str-cat author (str-cat " · " (w-name w))))
-            (tx 2 (vec-get pl 4) 176 (str-cat (if (= saved 1) "★ #" "#") (int->str pid))))
-          (rs 544 96) nil)
+        ;; Photo-first rounded gallery frame (editorial layout, non-Instagram)
         (v-node 3
           2
-          (vec (make-prop 1 253176575) (make-prop 12 1))
+          (vec (make-prop 1 253176575) (make-prop 5 256) (make-prop 12 1))
           (vec (make-bind 15 (+ 300000 idx)) (make-bind 17 (+ 200000 idx)))
           (vec (pimg 1 photo p act 3360)
             (v-node 1
@@ -346,20 +354,27 @@
                     (t 0)))
                 (make-prop 23 (if hb 320 256))
                 (make-prop 27 320)
-                (make-prop 28 3))
+                (make-prop 28 3)
+                (make-prop 104 "chrome:glass_pill"))
               nil
               (vec (tx 1 -1 240 (if hb "LIKED!" (str-cat "PINCH " (fmt-sc sc)))))
               (rs 512 80)
               nil))
           (rs 3360 0)
           nil)
+        ;; Editorial caption & quiet explorer byline below the photo
         (v-node 2 4 nil nil
-          (vec (tx 1 (vec-get pl 3) 184 cap))
-          (rs 448 80) nil)
+          (vec (tx 1 (vec-get pl 3) 192 cap))
+          (rs 448 64) nil)
+        (v-node 2 1 nil nil
+          (vec (tx 1 (vec-get pl 4) 176 (str-cat author (str-cat " · " (w-name w))))
+            (tx 2 (vec-get pl 4) 176 (str-cat (if (= saved 1) "★ #" "#") (int->str pid))))
+          (rs 432 64) nil)
+        ;; Tactile action pills
         (v-node 2 3 nil nil
           (vec (btn 1 (vec-get pl 7) -1 (str-cat "Like " (int->str likes)) (+ 100000 idx))
-            (tx 2 (vec-get pl 4) 176 (str-cat (int->str cmts) " comments"))
+            (tx 2 (vec-get pl 4) 176 (str-cat (int->str cmts) " notes"))
             (btn 3 (vec-get pl 6) -1 "Inspect" (+ 400000 idx)))
-          (rs 688 96) nil))
-      (vs 5360 0 0)
+          (rs 640 64) nil))
+      (vs 5440 160 0)
       nil)))

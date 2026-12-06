@@ -400,6 +400,44 @@ export function createLiveAlienPicHost({
 
   const pendingTimers = new Set();
   const clearT = timers?.clearTimeout || clearTimeout;
+  if (mount) {
+    const ns = "http://www.w3.org/2000/svg";
+    const icons = {
+      feed: "M4 5h16v14H4zM4 15l4-4 3 3 4-4 5 5",
+      worlds: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20",
+      studio: "M4 6h16M4 12h16M4 18h16",
+    };
+    mount.amHook = (n, r) => {
+      if (n.s[104] === "chrome:root" && n.p[1]) mount.dataset.amSurface = (n.p[1] >>> 24) < 80 ? "dark" : "light";
+      if (n.kind !== 7 || !n.s[102]?.startsWith("icon:")) return r.el;
+      const nm = n.s[102].slice(5);
+      let el = r.el;
+      if (el.tagName === "IMG") {
+        const sp = mkEl(doc, "span", "");
+        Object.assign(sp.style, { position: "absolute", display: "flex" });
+        sp.dataset.amId = n.id;
+        el.parentNode?.insertBefore ? el.parentNode.insertBefore(sp, el) : el.parentNode?.appendChild(sp);
+        el.remove?.();
+        el = r.el = r.box = sp;
+      }
+      if (el.dataset.amIcon !== nm) {
+        el.dataset.amIcon = nm;
+        const d = icons[nm];
+        if (d && doc?.createElementNS) {
+          const sv = doc.createElementNS(ns, "svg");
+          const pt = doc.createElementNS(ns, "path");
+          sv.setAttribute("viewBox", "0 0 24 24");
+          pt.setAttribute("d", d);
+          pt.setAttribute("fill", "none");
+          pt.setAttribute("stroke", "currentColor");
+          pt.setAttribute("stroke-width", "2");
+          sv.appendChild(pt);
+          el.replaceChildren(sv);
+        }
+      }
+      return el;
+    };
+  }
   const host = new AlienWebHost({
     wasm: vmInstance,
     mount,
@@ -752,6 +790,22 @@ export async function bootPlayground() {
     await refreshSsr(24);
     setStatus("ok", "AlienDB reset to clean seed snapshot (IndexedDB cleared)");
   });
+  function setPlatform(os) {
+    const mode = os === "android" ? "android" : "ios";
+    const shell = doc.getElementById("pg-phone-shell");
+    const appEl = doc.getElementById("app");
+    if (shell) shell.dataset.amPlatform = mode;
+    if (appEl) appEl.dataset.amPlatform = mode;
+    for (const b of doc.querySelectorAll(".pg-os-btn")) {
+      const on = b.dataset.os === mode;
+      b.classList.toggle("pg-os-active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    host?.viewport();
+  }
+  for (const b of doc.querySelectorAll(".pg-os-btn")) {
+    b.addEventListener("click", () => setPlatform(b.dataset.os));
+  }
   doc.getElementById("pg-viewport-btn").addEventListener("click", (ev) => {
     const shell = doc.getElementById("pg-phone-shell");
     const full = shell.classList.toggle("pg-shell-full");
@@ -790,7 +844,7 @@ export async function bootPlayground() {
     }
   });
 
-  win.__alienPicPlayground = { engine, getHost: () => host, applyActiveTab, switchTab };
+  win.__alienPicPlayground = { engine, getHost: () => host, applyActiveTab, switchTab, setPlatform };
 }
 
 if (typeof document !== "undefined" && meta("ap-vm-wasm")) {
