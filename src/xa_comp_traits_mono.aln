@@ -1512,19 +1512,12 @@
 ;; Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 ;; abstract check copy per template, and every reachable monomorphized instance, appended in order.
 (def xa-tr-pass-b (forms ctx0)
-  (xa-tr-pass-b-x forms nil ctx0))
-
-;; Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
-;; table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
-;; defining unit checked them), and only the instances reached from this unit's code are emitted.
-(def xa-tr-pass-b-x (forms extra ctx0)
-  (let* ((ctx (xa-tr-collect-sigs (if (null extra) forms (xa-append-fast forms extra)) (xa-tr-collect-dmetas forms ctx0)))
+  (let* ((ctx (xa-tr-collect-sigs forms (xa-tr-collect-dmetas forms ctx0)))
          (_col (xa-tr-chk-collisions (xa-avl-keys-stk (list ctx) nil) ctx))
          (r (xa-tr-rw-top forms ctx (list nil nil 0) nil))
          (d (xa-tr-drain (nth 1 r) ctx nil))
-         (seen (nth 0 (cdr d)))
-         (out (xa-append-fast (nth 0 r) (car d))))
-    (xa-tr-auth-mod (if (null extra) out (xa-append-fast out (xa-tgx-chk-stubs out extra ctx))) ctx
+         (seen (nth 0 (cdr d))))
+    (xa-tr-auth-mod (xa-append-fast (nth 0 r) (car d)) ctx
       (xa-tr-spec-owner-ks (xa-avl-keys-stk (list seen) nil) seen nil))))
 
 ;;; ---------------------------------------------------------------------------
@@ -1645,37 +1638,22 @@
 ;; Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 ;; incremental `.xao` builds.
 (def xa-expand-macros-seeded (forms0 ifm)
-  (car (xa-expand-macros-seeded-x forms0 ifm nil nil nil)))
-
-;; Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
-;; (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-;; the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-(def xa-expand-macros-seeded-x (forms0 ifm tgen privmap plan-p)
   (cond
-    ((and (null ifm) (null tgen)) (xa-tgx-expand-plain forms0 privmap plan-p))
+    ((null ifm) (xa-expand-macros forms0))
     ((and (null (xa-mac-top-needs-p forms0)) (null (xa-ta-has-alias-p forms0 ifm))
-       (null (xa-tr-needs-p forms0)) (null (xa-tr-ifm-needs-p ifm)) (null tgen))
-     (cons forms0 nil))
+       (null (xa-tr-needs-p forms0)) (null (xa-tr-ifm-needs-p ifm)))
+     forms0)
     (t
-     (let* ((pre (xa-expand-seeded-pre-b forms0 ifm (not (null tgen))))
-            (res0 (car pre))
-            (pa (cdr pre))
-            (lk (if (and plan-p pa) (cdr (xa-tgx-plan res0 privmap)) nil))
-            (imp (if (null pa) nil (xa-tgx-inject res0 ifm tgen))))
-       (cons (xa-mod-enforce-privs-opts (if (null pa) res0 (xa-tr-pass-b-x res0 imp (cdr pa))) nil) lk)))))
-
-;; Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
-;; `force` runs the trait passes even for a unit whose own forms and interface metas need none.
-(def xa-expand-seeded-pre-b (forms0 ifm force)
-  (let* ((_pre (xa-mod-chk-privs-pre forms0))
-         (need (or force (xa-tr-needs-p forms0) (xa-tr-ifm-needs-p ifm)))
-         (pa (if need (xa-tr-pass-a forms0 (xa-tr-seed-ctx ifm nil)) nil))
-         (forms (xa-expand-type-aliases-if (if need (car pa) forms0) ifm))
-         (seed (xa-mac-seed-metas ifm nil nil))
-         (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
-         (st1 (xa-mac-collect-hdrs forms seed alltp))
-         (stbl (xa-mac-collect-bodies forms st1)))
-    (cons (xa-mac-expand-top-loop forms stbl (cons 1 (xa-mac-used-names forms nil)) nil) pa)))
+     (let* ((_pre (xa-mod-chk-privs-pre forms0))
+            (need (or (xa-tr-needs-p forms0) (xa-tr-ifm-needs-p ifm)))
+            (pa (if need (xa-tr-pass-a forms0 (xa-tr-seed-ctx ifm nil)) nil))
+            (forms (xa-expand-type-aliases-if (if need (car pa) forms0) ifm))
+            (seed (xa-mac-seed-metas ifm nil nil))
+            (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
+            (st1 (xa-mac-collect-hdrs forms seed alltp))
+            (stbl (xa-mac-collect-bodies forms st1))
+            (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (xa-mac-used-names forms nil)) nil)))
+       (xa-mod-enforce-privs-opts (if need (xa-tr-pass-b res0 (cdr pa)) res0) nil)))))
 
 ;; Reserved stdlib names: a program may define xa-std-* only when it carries the
 ;; complete genuine stdlib itself (the compiler compiling its own sources).

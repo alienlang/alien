@@ -1384,21 +1384,13 @@ pub fn xa_filter_export_names(names: Val, eset: Val, acc: Val) -> Val {
     }
 }
 
-/// Determine the list of externally visible exported function names (explicit exports, or all non-private functions),
-/// leaving out the Wave-T14 linked private functions (`xa-tgx-marked`): they are linkable symbols for a sibling's
-/// template instances, never names a host or sandbox may resolve.
+/// Determine the list of externally visible exported function names (explicit exports, or all non-private functions).
 pub fn xa_export_names_for(mod_: Val) -> Val {
     let exps = xa_cmod_xcmexports(mod_);
-    let names = if exps.is_none().is_none() {
+    if exps.is_none().is_none() {
         xa_filter_export_names(xa_cmod_xcmfunord(mod_), xa_build_name_set(exps, None), None)
     } else {
         xa_shake_collect_pub(xa_cmod_xcmfunord(mod_), xa_cmod_xcmlocals(mod_), None)
-    };
-    let tgx = xa_tgx_marked(mod_);
-    if tgx.is_none() {
-        names
-    } else {
-        xa_tgx_drop_names(names, xa_tgx_union(tgx, None), None)
     }
 }
 

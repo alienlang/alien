@@ -129,7 +129,8 @@
         (let ((ed (scan-word-end s st n)))
           (split-words-loop s ed n (cons (sub s st ed) acc))))))
 
-  ;; Sort and deduplicate a list of strings in ascending ASCII byte order through the monomorphic sort-strings.
+  ;; Sort and deduplicate a list of strings in ascending ASCII byte order. Uses the monomorphic sort-strings:
+  ;; the trait-generic sort-ord leaves no linkable symbol in a separately compiled exp.str unit.
   (def- sort-uniq-strs ((xs StrList)) -> StrList
     (s/uniq-sorted (s/sort-strings xs)))
 

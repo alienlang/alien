@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2203,20 +2203,12 @@ pub fn xa_tr_own_ks(ks: Val, ctx: Val, acc: Val) -> Val {
 /// Pass B entry point: rejects trait methods that would capture an existing name, then direct dispatch, one
 /// abstract check copy per template, and every reachable monomorphized instance, appended in order.
 pub fn xa_tr_pass_b(forms: Val, ctx0: Val) -> Val {
-    xa_tr_pass_b_x(forms, None, ctx0)
-}
-
-/// Pass B over `forms` with Wave-T14 templates imported from sibling units (`extra`): their signatures join the
-/// table, so calls in `forms` instantiate them, but they are neither rewritten nor given a check copy here (the
-/// defining unit checked them), and only the instances reached from this unit's code are emitted.
-pub fn xa_tr_pass_b_x(forms: Val, extra: Val, ctx0: Val) -> Val {
-    let ctx = xa_tr_collect_sigs((if extra.is_none() { forms } else { xa_append_fast(forms, extra) }), xa_tr_collect_dmetas(forms, ctx0));
+    let ctx = xa_tr_collect_sigs(forms, xa_tr_collect_dmetas(forms, ctx0));
     let _col = xa_tr_chk_collisions(xa_avl_keys_stk(vec![ctx], None), ctx);
     let r = xa_tr_rw_top(forms, ctx, vec![None, None, 0], None);
     let d = xa_tr_drain(nth(1, r), ctx, None);
     let seen = nth(0, tail(d));
-    let out = xa_append_fast(nth(0, r), head(d));
-    xa_tr_auth_mod((if extra.is_none() { out } else { xa_append_fast(out, xa_tgx_chk_stubs(out, extra, ctx)) }), ctx, xa_tr_spec_owner_ks(xa_avl_keys_stk(vec![seen], None), seen, None))
+    xa_tr_auth_mod(xa_append_fast(nth(0, r), head(d)), ctx, xa_tr_spec_owner_ks(xa_avl_keys_stk(vec![seen], None), seen, None))
 }
 
 /// Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
@@ -2381,64 +2373,35 @@ pub fn xa_mac_seed_metas(ms: Val, stbl: Val, alltp: Val) -> Val {
 /// Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 /// incremental `.xao` builds.
 pub fn xa_expand_macros_seeded(forms0: Val, ifm: Val) -> Val {
-    head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None))
-}
-
-/// Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
-/// (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-/// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val, plan_p: Val) -> Val {
-    if (ifm.is_none() && tgen.is_none()) {
-        xa_tgx_expand_plain(forms0, privmap, plan_p)
+    if ifm.is_none() {
+        xa_expand_macros(forms0)
     } else if (xa_mac_top_needs_p(forms0).is_none() &&
         (xa_ta_has_alias_p(forms0, ifm)).is_none() &&
         xa_tr_needs_p(forms0).is_none() &&
-        xa_tr_ifm_needs_p(ifm).is_none() &&
-        tgen.is_none()) {
-        cons(forms0, None)
+        xa_tr_ifm_needs_p(ifm).is_none()) {
+        forms0
     } else {
-        let pre = xa_expand_seeded_pre_b(forms0, ifm, (!tgen.is_none()));
-        let res0 = head(pre);
-        let pa = tail(pre);
-        let lk = if (al_truthy(&(plan_p)) && al_truthy(&(pa))) {
-            tail(xa_tgx_plan(res0, privmap))
-        } else {
-            None
-        };
-        let imp = (if pa.is_none() { None } else { xa_tgx_inject(res0, ifm, tgen) });
-        cons(
-            xa_mod_enforce_privs_opts(
-                (if pa.is_none() { res0 } else { xa_tr_pass_b_x(res0, imp, tail(pa)) }),
+        let _pre = xa_mod_chk_privs_pre(forms0);
+        let need = al_or(xa_tr_needs_p(forms0), || xa_tr_ifm_needs_p(ifm));
+        let pa = (if al_truthy(&(need)) { xa_tr_pass_a(forms0, xa_tr_seed_ctx(ifm, None)) } else { None });
+        let forms = xa_expand_type_aliases_if((if al_truthy(&(need)) { head(pa) } else { forms0 }), ifm);
+        let seed = xa_mac_seed_metas(ifm, None, None);
+        let alltp = {
+            let h = xa_avl_get("__all_tparams", seed);
+            if h.is_none() {
                 None
-            ),
-            lk
+            } else {
+                tail(h)
+            }
+        };
+        let st1 = xa_mac_collect_hdrs(forms, seed, alltp);
+        let stbl = xa_mac_collect_bodies(forms, st1);
+        let res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None);
+        xa_mod_enforce_privs_opts(
+            (if al_truthy(&(need)) { xa_tr_pass_b(res0, tail(pa)) } else { res0 }),
+            None
         )
     }
-}
-
-/// Seeded expansion up to (not including) trait Pass B: `(res0 . pa)`, with `pa` the Pass A result or nil;
-/// `force` runs the trait passes even for a unit whose own forms and interface metas need none.
-pub fn xa_expand_seeded_pre_b(forms0: Val, ifm: Val, force_2: Val) -> Val {
-    let _pre = xa_mod_chk_privs_pre(forms0);
-    let need = if al_truthy(&(force_2)) {
-        force_2
-    } else {
-        al_or(xa_tr_needs_p(forms0), || xa_tr_ifm_needs_p(ifm))
-    };
-    let pa = (if al_truthy(&(need)) { xa_tr_pass_a(forms0, xa_tr_seed_ctx(ifm, None)) } else { None });
-    let forms = xa_expand_type_aliases_if((if al_truthy(&(need)) { head(pa) } else { forms0 }), ifm);
-    let seed = xa_mac_seed_metas(ifm, None, None);
-    let alltp = {
-        let h = xa_avl_get("__all_tparams", seed);
-        if h.is_none() {
-            None
-        } else {
-            tail(h)
-        }
-    };
-    let st1 = xa_mac_collect_hdrs(forms, seed, alltp);
-    let stbl = xa_mac_collect_bodies(forms, st1);
-    cons(xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None), pa)
 }
 
 /// Reserved stdlib names: a program may define xa-std-* only when it carries the
