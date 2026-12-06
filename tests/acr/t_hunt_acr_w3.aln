@@ -508,9 +508,9 @@
   (check "fixnum-limit count rejected" (equal (sf-case p5 "" 1 1152921504606846975) (cons "" -1)))
   (check "negative offset rejected" (fx= (need "neg" (cdr (sf-case p5 "" -1 1))) -1))
   (let* ((router (http/acr-http-router
-                   (list (list "*" "/z" (lambda ((req (map sym str))) -> (map sym str) (http/acr-http-send-file req 200 nil p0)))
-                         (list "*" "/204" (lambda ((req (map sym str))) -> (map sym str) (http/acr-http-send-file req 204 nil p5)))
-                         (list "*" "/304" (lambda ((req (map sym str))) -> (map sym str) (http/acr-http-send-file req 304 nil p5))))))
+                   (list (list "*" "/z" (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (http/acr-http-send-file req 200 nil p0)))
+                         (list "*" "/204" (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (http/acr-http-send-file req 204 nil p5)))
+                         (list "*" "/304" (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (http/acr-http-send-file req 304 nil p5))))))
          (srv (http/acr-http-start 0 router (map)))
          (port (http/acr-http-port srv))
          (z (raw-http port "GET /z HTTP/1.1\r\nHost: w3\r\nConnection: close\r\n\r\n"))

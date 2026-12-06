@@ -5749,6 +5749,7 @@ xa_air_rt_w1d_f32_dots_pub() ->
                     [p, i64, [call, "rt_alloc", totb]]
                 ],
                 [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', out], 5]], totb],
+                [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
                 [
                     'call-void',
                     "rt_w1d_f32_dots",
@@ -5815,6 +5816,7 @@ xa_air_rt_w1d_f32_dots_pub() ->
                     [p, i64, [call, "rt_alloc", totb]]
                 ],
                 [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', out], 5]], totb],
+                [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
                 [
                     'call-void',
                     "rt_w1d_f32_dots",

@@ -9,7 +9,7 @@
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-parse-extra-tokens
-          sdh-ci-contains sdh-has-local-home-leak-p)
+          sdh-ci-contains sdh-has-local-home-leak-p sdh-has-local-users-leak-p)
   (import exp.str :as s)
   (import exp.sh :as sh)
   (import exp.fs_safe :as fs)
@@ -335,6 +335,46 @@
   (def sdh-has-local-home-leak-p ((hay str)) -> bool
     (sdh-has-local-home-leak-loop hay 0 (len hay)))
 
+  ;; Checks whether byte before a case-sensitive /Users/ root starts a standalone path token (or file:// URI).
+  (def- sdh-users-boundary-p ((hay str) (hit i64)) -> bool
+    (if (fx= hit 0)
+      t
+      (let ((prev (byte hay (fx- hit 1))))
+        (or (sdh-home-delim-byte-p prev)
+            (fx= prev 61)
+            (fx= prev 58)
+            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))))))
+
+  ;; Inspects every case-sensitive /Users/ occurrence in hay[pos..n) for macOS developer home-path leaks (allowing /Users/Shared/ and generic placeholders).
+  (def- sdh-has-local-users-leak-loop ((hay str) (pos i64) (n i64)) -> bool
+    (let ((hit (string-find hay "/Users/" pos)))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 7)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (if (fx= (byte hay s0) 60)
+                         (sdh-home-angle-end hay (fx+ s0 1) n)
+                         (sdh-home-seg-end hay s0 n)))
+                   (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
+              (cond
+                ((fx<= s1 s0) (sdh-has-local-users-leak-loop hay s0 n))
+                ((or (not (sdh-users-boundary-p hay hit))
+                     (sdh-preceded-by-http-url-p hay hit))
+                 (sdh-has-local-users-leak-loop hay s0 n))
+                ((and (fx< s1 n)
+                      (fx= (byte hay s1) 47)
+                      (fx< (fx+ s1 1) n)
+                      (not (sdh-home-delim-byte-p (byte hay (fx+ s1 1))))
+                      (not (sdh-home-placeholder-p lseg))
+                      (not (equal lseg "shared")))
+                 t)
+                (t (sdh-has-local-users-leak-loop hay s0 n)))))))))
+
+  ;; Returns t when hay contains a leaked macOS /Users/<user>/<subpath> path outside HTTP URLs and generic placeholders.
+  (def sdh-has-local-users-leak-p ((hay str)) -> bool
+    (sdh-has-local-users-leak-loop hay 0 (len hay)))
+
   ;; Generic internal-domain tokens disallowed across public Markdown docs and benchmark JSON files.
   (def- sdh-md-ip-tokens () -> (list str)
     (list ".internal." ".corp." "corp.local" "intranet."))
@@ -362,13 +402,16 @@
                    errs-rev)))
         (sdh-check-ip-tokens-loop rel ln line (cdr toks) e2))))
 
-  ;; Runs both blunt OSS IP token checks and structured /home/ leak detection on one line.
+  ;; Runs blunt OSS IP token checks and structured /home/ and /Users/ leak detection on one line.
   (def- sdh-check-ip-line ((rel str) (ln i64) (line str) (toks (list str))
                            (errs-rev (list str))) -> (list str)
-    (let ((e1 (sdh-check-ip-tokens-loop rel ln line toks errs-rev)))
-      (if (sdh-has-local-home-leak-p line)
-        (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/home/'") e1)
-        e1)))
+    (let* ((e1 (sdh-check-ip-tokens-loop rel ln line toks errs-rev))
+           (e2 (if (sdh-has-local-home-leak-p line)
+                 (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/home/'") e1)
+                 e1)))
+      (if (sdh-has-local-users-leak-p line)
+        (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2)
+        e2)))
 
   ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md (allowing padded cells).
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1703,6 +1703,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
+        "src/xa_comp_aead_a64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
         "src/xa_dwarf_obj.aln",
@@ -2617,17 +2618,10 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
     }
 }
 
-/// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-// !caps: !fs-ro
-pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
-    let src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln");
-    let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
-    let tool_shard_fs = xrt_tool_shard_files(repo_root);
-    let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
-    let exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None);
-    let ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None);
-    let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
-    let bench_fs = vec![
+/// Static benchmark source paths checked by alien-fmt --check.
+// local
+fn xrt_fmt_check_bench_files() -> Val {
+    vec![
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
@@ -2675,6 +2669,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/scicomp/bench_scicomp.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
+        "bench/cfd/run.aln",
+        "bench/cfd/alien.aln",
         "bench/raytrace/run.aln",
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
@@ -2692,10 +2688,34 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/spice/alien_arm.aln",
         "bench/spice/run.aln",
         "bench/quant/alien_arm.aln",
-        "bench/quant/run.aln"
-    ];
-    let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
-    let test_fs = vec![
+        "bench/quant/run.aln",
+        "bench/html5/alien_arm.aln",
+        "bench/html5/run.aln",
+        "bench/jsonschema/run.aln",
+        "bench/jsonschema/alien_arm.aln",
+        "bench/jsonschema/fixtures.aln",
+        "bench/datalog/fixtures.aln",
+        "bench/datalog/datalog_alien.aln",
+        "bench/datalog/run.aln",
+        "bench/geom3d/alien_arm.aln",
+        "bench/geom3d/run.aln",
+        "bench/cheb/alien_arm.aln",
+        "bench/cheb/run.aln",
+        "bench/ann/alien_arm.aln",
+        "bench/ann/run.aln",
+        "bench/ddg/alien_arm.aln",
+        "bench/ddg/run.aln",
+        "bench/slam/alien_arm.aln",
+        "bench/slam/run.aln",
+        "bench/ann/alien_arm.aln",
+        "bench/ann/run.aln"
+    ]
+}
+
+/// Static test source paths checked by alien-fmt --check.
+// local
+fn xrt_fmt_check_test_files() -> Val {
+    vec![
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2724,6 +2744,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_bio_edge_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
+        "tests/exp_cfd_test.aln",
+        "tests/exp_cfd_edge_test.aln",
+        "tests/exp_cfd_ns_regress_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2831,6 +2854,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_stats_test.aln",
         "tests/exp_stats_numeric_review_test.aln",
         "tests/exp_trees_test.aln",
+        "tests/exp_cheb_test.aln",
+        "tests/exp_cheb_edge_test.aln",
+        "tests/exp_cheb_review_test.aln",
         "tests/exp_combopt_test.aln",
         "tests/exp_combopt_edge_test.aln",
         "tests/exp_combopt_milp_review_test.aln",
@@ -2850,6 +2876,20 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_autodiff_test.aln",
         "tests/exp_autodiff_edge_test.aln",
         "tests/exp_autodiff_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
+        "tests/exp_ddg_test.aln",
+        "tests/exp_ddg_edge_test.aln",
+        "tests/exp_ddg_review_test.aln",
+        "tests/exp_slam_test.aln",
+        "tests/exp_slam_edge_test.aln",
+        "tests/exp_slam_review_test.aln",
+        "tests/exp_geom3d_test.aln",
+        "tests/exp_geom3d_edge_test.aln",
+        "tests/exp_geom3d_review_test.aln",
+        "tests/exp_ann_test.aln",
+        "tests/exp_ann_edge_test.aln",
         "tests/exp_binfmt_test.aln",
         "tests/exp_binfmt_hostile_test.aln",
         "tests/exp_binfmt_oracle_test.aln",
@@ -2924,8 +2964,31 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_spice_review_test.aln",
         "tests/exp_quant_test.aln",
         "tests/exp_quant_hostile_test.aln",
-        "tests/exp_quant_regress_test.aln"
-    ];
+        "tests/exp_quant_regress_test.aln",
+        "tests/exp_html5_test.aln",
+        "tests/exp_html5_hostile_test.aln",
+        "tests/exp_html5_regress_test.aln",
+        "tests/exp_jsonschema_test.aln",
+        "tests/exp_jsonschema_hostile_test.aln",
+        "tests/exp_jsonschema_regress_test.aln",
+        "tests/exp_datalog_test.aln",
+        "tests/exp_datalog_hostile_test.aln"
+    ]
+}
+
+/// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+// !caps: !fs-ro
+pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
+    let src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln");
+    let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
+    let tool_shard_fs = xrt_tool_shard_files(repo_root);
+    let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
+    let exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None);
+    let ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None);
+    let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
+    let bench_fs = xrt_fmt_check_bench_files();
+    let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
+    let test_fs = xrt_fmt_check_test_files();
     append(
         src_fs,
         append(
@@ -3066,13 +3129,18 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-sqlite-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sqlite"]), env_s, wd, None),
         xrt_cmd_job("exp-git-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["git"]), env_s, wd, None),
         xrt_cmd_job("exp-flatbuffers-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["flatbuffers"]), env_s, wd, None),
+        xrt_cmd_job("exp-cheb-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cheb"]), env_s, wd, None),
         xrt_cmd_job("exp-stats-trees-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["stats", "trees"]), env_s, wd, None),
+        xrt_cmd_job("exp-cfd-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cfd"]), env_s, wd, None),
         xrt_cmd_job("exp-combopt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["combopt"]), env_s, wd, None),
         xrt_cmd_job("exp-arrow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["arrow"]), env_s, wd, None),
         xrt_cmd_job("exp-pdf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pdf"]), env_s, wd, None),
         xrt_cmd_job("exp-fft-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["fft"]), env_s, wd, None),
         xrt_cmd_job("exp-linalg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["linalg"]), env_s, wd, None),
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["autodiff"]), env_s, wd, None),
+        xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geom3d"]), env_s, wd, None),
+        xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ann"]), env_s, wd, None),
+        xrt_cmd_job("exp-ddg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ddg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["binfmt"]), env_s, wd, None),
         xrt_cmd_job("exp-bpe-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bpe"]), env_s, wd, None),
         xrt_cmd_job("exp-audio-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["audio"]), env_s, wd, None),
@@ -3104,8 +3172,13 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-dsp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["dsp"]), env_s, wd, None),
         xrt_cmd_job("exp-spice-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["spice"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
+        xrt_cmd_job("exp-html5-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["html5"]), env_s, wd, None),
         xrt_cmd_job("exp-prob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prob"]), env_s, wd, None),
-        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None)
+        xrt_cmd_job("exp-quant-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["quant"]), env_s, wd, None),
+        xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonschema"]), env_s, wd, None),
+        xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["datalog"]), env_s, wd, None),
+        xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["slam"]), env_s, wd, None)
     ]
 }
 

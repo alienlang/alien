@@ -1728,9 +1728,9 @@ fn xal_st_t9c_kernel_negs() -> Val {
 // local
 // !caps: !fs
 fn xal_st_prep_t9c_traits(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
-    let negs = xal_st_t9c_extract_negs();
+    let negs = xal_append_fast(xal_st_t9c_extract_negs(), xal_st_t9c_r55_negs());
     let all_rej = xal_st_all_rejected_p(negs);
-    let all_ext = xal_st_all_extracted_p(xal_st_t9c_extract_poss());
+    let all_ext = xal_st_all_extracted_p(xal_append_fast(xal_st_t9c_extract_poss(), xal_st_t9c_r55_poss()));
     let rej_cnt = xal_proper_list_len(negs);
     let pres = xal_parse_lisp(xal_st_t9c_pos_src());
     if all_rej.is_none() {

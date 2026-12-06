@@ -33,7 +33,7 @@
 
 ;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 (def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
-  (if (xa-word-rt-nogc-p rt-name) t (case (len rt-name)
+  (if (or (xa-word-rt-nogc-p rt-name) (xa-air-ffi-nogc-p rt-name)) t (case (len rt-name)
     (6 (equal rt-name "rt_cmp"))
     (7 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_lt") (equal rt-name "rt_b_gt")
            (equal rt-name "rt_b_le") (equal rt-name "rt_b_ge")))

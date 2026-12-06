@@ -3319,40 +3319,63 @@ function xaAcrRtCoreSparseSnapshot() {
           sym("while"),
           [sym("<"), sym("i"), sym("n")],
           [
-            sym("let"),
-            [[sym("bit"), sym("i64"), [sym("+"), sym("bit0"), sym("i")]]],
+            sym("let*"),
             [
-              sym("if"),
+              [sym("bit"), sym("i64"), [sym("+"), sym("bit0"), sym("i")]],
+              [sym("sh"), sym("i64"), [sym("and"), sym("bit"), 63n]],
+              [sym("room"), sym("i64"), [sym("-"), 64n, sym("sh")]],
               [
-                sym("!="),
+                sym("take"),
+                sym("i64"),
                 [
-                  sym("and"),
+                  sym("if"),
+                  [sym("<"), [sym("-"), sym("n"), sym("i")], sym("room")],
+                  [sym("-"), sym("n"), sym("i")],
+                  sym("room")
+                ]
+              ],
+              [
+                sym("wv0"),
+                sym("i64"),
+                [
+                  sym("shr"),
                   [
                     sym("load"),
                     sym("i64"),
                     [sym("i64->ptr"), [sym("+"), sym("bm"), [sym("shl"), [sym("shr"), sym("bit"), 6n], 3n]]],
                     0n
                   ],
-                  [sym("shl"), 1n, [sym("and"), sym("bit"), 63n]]
-                ],
-                0n
+                  sym("sh")
+                ]
               ],
               [
-                sym("progn"),
+                sym("wv"),
+                sym("i64"),
                 [
-                  sym("storex"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("p")],
-                  sym("i"),
-                  8n,
-                  0n,
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("q")], 0n]
-                ],
-                [sym("set!"), sym("q"), [sym("+"), sym("q"), 8n]]
+                  sym("if"),
+                  [sym("<"), sym("take"), 64n],
+                  [sym("and"), sym("wv0"), [sym("-"), [sym("shl"), 1n, sym("take")], 1n]],
+                  sym("wv0")
+                ]
               ]
-            ]
-          ],
-          [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+            ],
+            [
+              sym("while"),
+              [sym("!="), sym("wv"), 0n],
+              [
+                sym("storex"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("p")],
+                [sym("+"), sym("i"), [sym("ctz"), sym("wv")]],
+                8n,
+                0n,
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("q")], 0n]
+              ],
+              [sym("set!"), sym("q"), [sym("+"), sym("q"), 8n]],
+              [sym("set!"), sym("wv"), [sym("and"), sym("wv"), [sym("-"), sym("wv"), 1n]]]
+            ],
+            [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("take")]]
+          ]
         ],
         [sym("ret"), sym("q")]
       ]
@@ -3762,12 +3785,34 @@ function xaAcrRtCoreStackImage() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
+        sym("let*"),
         [
           [sym("blk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 248n]],
+          [
+            sym("bend"),
+            sym("i64"),
+            [
+              sym("+"),
+              sym("blk"),
+              [sym("shl"), [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("blk")], 0n], 1n], 6n]
+            ]
+          ],
+          [sym("tp"), sym("i64"), [sym("+"), sym("blk"), 64n]],
+          [sym("tch"), sym("i64"), 0n],
           [sym("ntc"), sym("i64"), 0n],
           [sym("nfresh"), sym("i64"), 0n]
         ],
+        [
+          sym("while"),
+          [sym("u<"), sym("tp"), sym("bend")],
+          [
+            sym("set!"),
+            sym("tch"),
+            [sym("xor"), sym("tch"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0n]]
+          ],
+          [sym("set!"), sym("tp"), [sym("+"), sym("tp"), 64n]]
+        ],
+        [sym("if"), [sym("=="), sym("tch"), 1n], [sym("spin-hint")]],
         [
           sym("if"),
           [
@@ -3916,20 +3961,48 @@ function xaAcrRtCoreStackImage() {
               ]
             ],
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0n], 24n, 80n]]],
-              0n,
-              sym("ns")
+              sym("let"),
+              [
+                [
+                  sym("hd"),
+                  sym("i64"),
+                  [sym("call"), "rt_acr_park_heap_direct", sym("ntc"), sym("blk"), sym("srsp"), sym("ns")]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0n], 24n, 80n]]],
+                0n,
+                [
+                  sym("+"),
+                  sym("ns"),
+                  [
+                    sym("if"),
+                    [sym("!="), sym("hd"), 0n],
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16n],
+                    0n
+                  ]
+                ]
+              ],
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0n], 16n, 72n]]],
+                0n,
+                [sym("+"), sym("ns"), sym("nsz")]
+              ],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 24n, 0n],
+              [
+                sym("if"),
+                [sym("!="), sym("hd"), 0n],
+                [
+                  sym("progn"),
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 248n, 0n],
+                  [sym("call-void"), "rt_acr_cblk_free", sym("blk")]
+                ]
+              ]
             ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("srsp"), [sym("if"), [sym("!="), sym("x64"), 0n], 16n, 72n]]],
-              0n,
-              [sym("+"), sym("ns"), sym("nsz")]
-            ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 24n, 0n],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24n, sym("srsp")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 40n, sym("stk")],
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 32n, sym("ntc")],
@@ -4754,6 +4827,11 @@ function xaAcrRtCoreActorTable() {
                 [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n], sym("lid")],
                 [
                   sym("progn"),
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 88n], 2n],
+                    [sym("spin-hint")]
+                  ],
                   [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("cur")], 208n, 1n],
                   [sym("call-void"), "rt_spin_unlock", sym("lk")],
                   [sym("ret"), sym("cur")]
@@ -7700,6 +7778,50 @@ function xaAcrRtCoreOldPool() {
     ],
     [
       sym("routine"),
+      "rt_acr_old_pool_cap",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("cp"), sym("i64"), [sym("sym-addr"), "acr_old_pool_cap"]],
+          [sym("raw"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("cp")], 0n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("raw"), 0n],
+          [
+            sym("let"),
+            [
+              [
+                sym("ocap"),
+                sym("i64"),
+                [
+                  sym("call"),
+                  "rt_acr_parse_env_u64",
+                  [sym("val->i64"), [sym("data"), "acr_d_env_old_pool_cap"]],
+                  23n,
+                  67108864n,
+                  0n,
+                  1073741824n
+                ]
+              ]
+            ],
+            [
+              sym("let-mv"),
+              [[sym("old"), sym("i64")], [sym("ok"), sym("b1")]],
+              [sym("cas"), sym("i64"), [sym("i64->ptr"), sym("cp")], 0n, 0n, [sym("+"), sym("ocap"), 1n]],
+              [sym("set!"), sym("raw"), [sym("if"), sym("ok"), [sym("+"), sym("ocap"), 1n], sym("old")]]
+            ]
+          ]
+        ],
+        [sym("ret"), [sym("if"), [sym(">"), sym("raw"), 0n], [sym("-"), sym("raw"), 1n], 0n]]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_old_alloc",
       [[sym("sz"), sym("i64")]],
       sym("->"),
@@ -7710,19 +7832,9 @@ function xaAcrRtCoreOldPool() {
         [
           [sym("b"), sym("i64"), [sym("call"), "rt_acr_old_bucket", sym("sz")]],
           [
-            sym("raw_cap"),
-            sym("i64"),
-            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_cap"]], 0n]
-          ],
-          [
             sym("cap"),
             sym("i64"),
-            [
-              sym("if"),
-              [sym(">"), sym("raw_cap"), 0n],
-              [sym("-"), sym("raw_cap"), 1n],
-              [sym("if"), [sym("<"), sym("raw_cap"), 0n], 0n, 67108864n]
-            ]
+            [sym("if"), [sym(">="), sym("b"), 0n], [sym("call"), "rt_acr_old_pool_cap"], 0n]
           ]
         ],
         [
@@ -7868,19 +7980,9 @@ function xaAcrRtCoreOldPool() {
         [
           [sym("b"), sym("i64"), [sym("call"), "rt_acr_old_bucket", sym("sz")]],
           [
-            sym("raw_cap"),
-            sym("i64"),
-            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_cap"]], 0n]
-          ],
-          [
             sym("cap"),
             sym("i64"),
-            [
-              sym("if"),
-              [sym(">"), sym("raw_cap"), 0n],
-              [sym("-"), sym("raw_cap"), 1n],
-              [sym("if"), [sym("<"), sym("raw_cap"), 0n], 0n, 67108864n]
-            ]
+            [sym("if"), [sym(">="), sym("b"), 0n], [sym("call"), "rt_acr_old_pool_cap"], 0n]
           ]
         ],
         [
@@ -8020,21 +8122,7 @@ function xaAcrRtCoreOldPoolMaint() {
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_pool_cap"]], 0n]
           ],
-          [
-            sym("raw_cap"),
-            sym("i64"),
-            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_cap"]], 0n]
-          ],
-          [
-            sym("cap"),
-            sym("i64"),
-            [
-              sym("if"),
-              [sym(">"), sym("raw_cap"), 0n],
-              [sym("-"), sym("raw_cap"), 1n],
-              [sym("if"), [sym("<"), sym("raw_cap"), 0n], 0n, 67108864n]
-            ]
-          ],
+          [sym("cap"), sym("i64"), [sym("call"), "rt_acr_old_pool_cap"]],
           [
             sym("keep_b"),
             sym("i64"),

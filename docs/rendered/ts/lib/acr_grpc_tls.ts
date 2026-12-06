@@ -53,6 +53,8 @@ import * as h2 from "./acr_h2";
 
 import * as tls from "./acr_tls";
 
+import * as tpq from "./acr_tls_pqc";
+
 import * as gc from "./acr_grpc_codec";
 
 import * as sup from "./acr_supervisor";
@@ -132,16 +134,13 @@ export namespace acr_grpc_tls {
     }
   }
 
-  /** KeyUpdate installs the next traffic secret and restarts this direction at sequence zero. */
+  /**
+   * KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
+   * direction at sequence zero.
+   */
   export function tlsDirRotate(d: GrpcTlsDir): GrpcTlsDir {
-    const sec = tls.hkdfExpandLabel(grpctlsdirSecret(d), "traffic upd", "", 32n);
-    return makeGrpctlsdir(
-      sec,
-      tls.hkdfExpandLabel(sec, "key", "", al_len(grpctlsdirKey(d))),
-      tls.hkdfExpandLabel(sec, "iv", "", 12n),
-      0n,
-      0n
-    );
+    const nx = tpq.tlsNextTraffic(grpctlsdirSecret(d), grpctlsdirKey(d));
+    return makeGrpctlsdir(al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), 0n, 0n);
   }
 
   /** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
@@ -171,11 +170,7 @@ export namespace acr_grpc_tls {
       const nonce = tlsDirNonce(d);
       const header = (bytesByte(23n) + gc.u16Be(771n) + gc.u16Be(al_wrap((al_len(body) + 17n))));
       const inner = (body + bytesByte(typ));
-      const wire = (header + (
-        (al_len(key) === 16n)
-          ? tls.aes128GcmEncrypt(key, nonce, header, inner)
-          : tls.aeadEncrypt(key, nonce, header, inner)
-      ));
+      const wire = (header + tpq.tlsRecordSeal(key, nonce, header, inner));
       const left = tlsLeft(until);
       return (al_bool((!(left === 0n))) && al_equal(net.acrTcpWriteOpt(fd, wire, left), al_len(wire)));
     }
@@ -275,11 +270,7 @@ export namespace acr_grpc_tls {
         const wire = al_sub(all, 5n, al_wrap((5n + n)));
         const key = grpctlsdirKey(d);
         const nonce = tlsDirNonce(d);
-        const inner = (
-          (al_len(key) === 16n)
-            ? tls.aes128GcmDecrypt(key, nonce, header, wire)
-            : tls.aeadDecrypt(key, nonce, header, wire)
-        );
+        const inner = tpq.tlsRecordOpen(key, nonce, header, wire);
         const rec = ((inner === null) ? null : tlsInner(inner, al_wrap((al_len(inner) - 1n))));
         if ((rec === null)) {
           return null;

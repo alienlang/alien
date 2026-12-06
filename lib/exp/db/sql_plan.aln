@@ -13,10 +13,14 @@
     tablestats-hash-idxs
     ColdZoneInfo make-coldzoneinfo coldzoneinfo-p coldzoneinfo-table-name coldzoneinfo-col-name
     coldzoneinfo-min-i64 coldzoneinfo-max-i64 coldzoneinfo-nrows coldzoneinfo-seg-path
-    PlanNode PlanPkLookup PlanBtreeRangeScan PlanColdZoneScan PlanSeqScan
-    PlanHashJoin PlanSort PlanWindow
+    CompositeIdxDef make-compositeidxdef compositeidxdef-name compositeidxdef-table
+    compositeidxdef-cols compositeidxdef-unique
+    PlanNode PlanPkLookup PlanBtreeRangeScan PlanCompositeIdxScan PlanColdZoneScan PlanSeqScan
+    PlanNestedLoopJoin PlanHashJoin PlanSortMergeJoin PlanSort PlanWindow
     plan-est-rows plan-est-cost
     collect-table-stats collect-all-stats
+    encode-table-stats decode-table-stats load-cached-stats load-composite-indexes
+    choose-join-node
     plan-sql-query format-explain explain-sql explain-analyze-sql)
 
   (import result :as res)
@@ -57,16 +61,29 @@
     (nrows i64)
     (seg-path str))
 
+  ;; Pure metadata descriptor for a multi-column composite B+Tree index.
+  (struct CompositeIdxDef
+    (name str)
+    (table str)
+    (cols (list str))
+    (unique bool))
+
   ;; Physical query plan tree produced by the cost-based optimizer.
   (data PlanNode
     (PlanPkLookup (table str) (pk i64) (est-rows i64) (est-cost f64))
     (PlanBtreeRangeScan (table str) (idx-name str) (col str) (cond-desc str)
                         (est-rows i64) (est-cost f64))
+    (PlanCompositeIdxScan (table str) (idx-name str) (cols (list str)) (cond-desc str)
+                          (is-range bool) (est-rows i64) (est-cost f64))
     (PlanColdZoneScan (table str) (col str) (seg-path str) (pruned bool)
                       (est-rows i64) (est-cost f64))
     (PlanSeqScan (table str) (filter str) (est-rows i64) (est-cost f64))
+    (PlanNestedLoopJoin (outer PlanNode) (inner PlanNode) (join-cond str)
+                        (est-rows i64) (est-cost f64))
     (PlanHashJoin (build PlanNode) (probe PlanNode) (join-cond str)
                   (est-rows i64) (est-cost f64))
+    (PlanSortMergeJoin (left PlanNode) (right PlanNode) (join-cond str)
+                       (est-rows i64) (est-cost f64))
     (PlanSort (child PlanNode) (order-by str) (est-rows i64) (est-cost f64))
     (PlanWindow (child PlanNode) (win-desc str) (est-rows i64) (est-cost f64)))
 
@@ -75,9 +92,12 @@
     (match p
       ((PlanPkLookup _ _ r _) r)
       ((PlanBtreeRangeScan _ _ _ _ r _) r)
+      ((PlanCompositeIdxScan _ _ _ _ _ r _) r)
       ((PlanColdZoneScan _ _ _ _ r _) r)
       ((PlanSeqScan _ _ r _) r)
+      ((PlanNestedLoopJoin _ _ _ r _) r)
       ((PlanHashJoin _ _ _ r _) r)
+      ((PlanSortMergeJoin _ _ _ r _) r)
       ((PlanSort _ _ r _) r)
       ((PlanWindow _ _ r _) r)))
 
@@ -86,9 +106,12 @@
     (match p
       ((PlanPkLookup _ _ _ c) c)
       ((PlanBtreeRangeScan _ _ _ _ _ c) c)
+      ((PlanCompositeIdxScan _ _ _ _ _ _ c) c)
       ((PlanColdZoneScan _ _ _ _ _ c) c)
       ((PlanSeqScan _ _ _ c) c)
+      ((PlanNestedLoopJoin _ _ _ _ c) c)
       ((PlanHashJoin _ _ _ _ c) c)
+      ((PlanSortMergeJoin _ _ _ _ c) c)
       ((PlanSort _ _ _ c) c)
       ((PlanWindow _ _ _ c) c)))
 
@@ -444,13 +467,184 @@
              (best2 (if (f64< (plan-est-cost cand) (plan-est-cost best)) cand best)))
         (pick-best-scan-loop (cdr preds) ts zones best2))))
 
-  ;; Build optimal single-table scan PlanNode for table tname.
+  ;; Split string s by single-byte delimiter sep into a list of substrings.
+  (def- split-byte ((s str) (sep i64) (pos i64) (acc (list str))) -> (list str)
+    (let ((k (bytes-find-byte s pos sep)))
+      (if (fx< k 0) (reverse (cons (sub s pos (len s)) acc))
+        (split-byte s sep (fx+ k 1) (cons (sub s pos k) acc)))))
+
+  ;; Encode one DbVal compactly for ANALYZE stats persistence (int or empty).
+  (def- enc-stat-val ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbInt n) (cat "I" (str n)))
+      ((dbt/DbText s) (cat "T" s))
+      (_ "N")))
+
+  ;; Decode one compact ANALYZE stat DbVal.
+  (def- dec-stat-val ((s str)) -> dbt/DbVal
+    (cond
+      ((and (fx> (len s) 1) (fx= (byte s 0) 73) (int-lit-p (sub s 1 (len s))))
+       (dbt/DbInt (int (sub s 1 (len s)))))
+      ((and (fx> (len s) 1) (fx= (byte s 0) 84))
+       (dbt/DbText (sub s 1 (len s))))
+      (t (dbt/DbNull))))
+
+  ;; Encode column stats entries into a tab-separated string for catalog persistence.
+  (def- enc-cols-loop ((keys (list str)) (cs (map str ColStats)) (acc (list str))) -> str
+    (if (null keys) (string-join (reverse acc) "\t")
+      (let* ((k (car keys)) (c (get cs k))
+             (item (cat k "|" (str (colstats-ndv c)) "|" (str (colstats-null-count c)) "|"
+                        (if (colstats-has-minmax c) "1" "0") "|"
+                        (enc-stat-val (colstats-min-val c)) "|" (enc-stat-val (colstats-max-val c)))))
+        (enc-cols-loop (cdr keys) cs (cons item acc)))))
+
+  ;; Serialize TableStats row count and per-column NDV/min/max into a catalog spec string.
+  (def encode-table-stats ((ts TableStats)) -> str
+    (cat (str (tablestats-row-count ts)) "\n" (enc-cols-loop (map-keys (tablestats-col-stats ts)) (tablestats-col-stats ts) nil)))
+
+  ;; Decode tab-separated column stat items into a ColStats map.
+  (def- dec-cols-loop ((items (list str)) (acc (map str ColStats))) -> (map str ColStats)
+    (if (null items) acc
+      (let ((ps (split-byte (car items) 124 0 nil)))
+        (if (fx< (len ps) 6)
+          (dec-cols-loop (cdr items) acc)
+          (let* ((cn (nth 0 ps)) (ndv-s (nth 1 ps)) (nul-s (nth 2 ps))
+                 (hmm (equal (nth 3 ps) "1")) (mn (dec-stat-val (nth 4 ps))) (mx (dec-stat-val (nth 5 ps)))
+                 (ndv (if (int-lit-p ndv-s) (int ndv-s) 0))
+                 (nul (if (int-lit-p nul-s) (int nul-s) 0)))
+            (dec-cols-loop (cdr items) (put acc cn (make-colstats cn ndv nul mn mx hmm))))))))
+
+  ;; Decode a catalog ANALYZE stats spec back into (row-count . col-stats-map), or nil on malformed input.
+  (def decode-table-stats ((spec str)) -> (? (pair i64 (map str ColStats)))
+    (let ((nl (bytes-find-byte spec 0 10)))
+      (if (fx< nl 0) nil
+        (let ((rcs (sub spec 0 nl)) (rest (sub spec (fx+ nl 1) (len spec))))
+          (if (not (int-lit-p rcs)) nil
+            (cons (int rcs) (if (fx= (len rest) 0) (map) (dec-cols-loop (split-byte rest 9 0 nil) (map)))))))))
+
+  ;; Load cached ANALYZE stats from __aliendb_w7_catalog keyed by lowercased table name.
+  (def load-cached-stats ((snap st/DbSnap)) -> (map str (pair i64 (map str ColStats)))
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) (map) (load-cached-stats-loop (st/db-snap-all-rows snap cid) (map)))))
+
+  ;; Fold "stats" catalog rows into lowercased-table -> (row-count . col-stats-map).
+  (def- load-cached-stats-loop ((rows (list dbt/DbRow)) (acc (map str (pair i64 (map str ColStats)))))
+      -> (map str (pair i64 (map str ColStats)))
+    (if (null rows) acc
+      (load-cached-stats-loop (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
+           (if (equal k "stats")
+             (let ((dec (decode-table-stats spc)))
+               (if (null dec) acc (put acc (string-downcase n) dec)))
+             acc))
+          (_ acc)))))
+
+  ;; Load composite B+Tree index definitions ("cidx") from __aliendb_w7_catalog.
+  (def load-composite-indexes ((snap st/DbSnap)) -> (list CompositeIdxDef)
+    (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
+      (if (null cid) nil (load-cidx-loop (st/db-snap-all-rows snap cid) nil))))
+
+  ;; Fold "cidx" catalog rows into CompositeIdxDef list (spec format: "U:a,b" or "N:a,b,c").
+  (def- load-cidx-loop ((rows (list dbt/DbRow)) (acc (list CompositeIdxDef))) -> (list CompositeIdxDef)
+    (if (null rows) (reverse acc)
+      (load-cidx-loop (cdr rows)
+        (match (dbt/dbrow-vals (car rows))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+           (if (and (equal k "cidx") (fx> (len spc) 2))
+             (let* ((uniq (fx= (byte spc 0) 85))
+                    (cols (split-byte (sub spc 2 (len spc)) 44 0 nil)))
+               (cons (make-compositeidxdef (string-downcase n) (string-downcase tbl) cols uniq) acc))
+             acc))
+          (_ acc)))))
+
+  ;; Apply cached ANALYZE stats onto collected TableStats when available.
+  (def- apply-cached-stats ((all-stats (map str TableStats))
+                            (cached (map str (pair i64 (map str ColStats))))
+                            (names (list str))) -> (map str TableStats)
+    (if (null names) all-stats
+      (let* ((tn (car names)) (ts (get all-stats tn)) (hit (get cached (string-downcase tn))))
+        (if (or (null ts) (null hit))
+          (apply-cached-stats all-stats cached (cdr names))
+          (let ((ts2 (make-tablestats (tablestats-table-id ts) (tablestats-table-name ts) (car hit)
+                                      (tablestats-pk-col ts) (cdr hit)
+                                      (tablestats-ord-idxs ts) (tablestats-hash-idxs ts))))
+            (apply-cached-stats (put all-stats tn ts2) cached (cdr names)))))))
+
+  ;; Find an equality predicate on column col in preds, or nil.
+  (def- find-eq-pred ((preds (list SimplePred)) (col str)) -> (? SimplePred)
+    (cond
+      ((null preds) nil)
+      ((and (equal (string-downcase (simplepred-col (car preds))) col) (equal (simplepred-op (car preds)) "="))
+       (car preds))
+      (t (find-eq-pred (cdr preds) col))))
+
+  ;; Find all range predicates (<, <=, >, >=) on column col in preds.
+  (def- find-range-preds ((preds (list SimplePred)) (col str) (acc (list SimplePred))) -> (list SimplePred)
+    (if (null preds) (reverse acc)
+      (let* ((pr (car preds)) (op (simplepred-op pr)))
+        (find-range-preds (cdr preds) col
+          (if (and (equal (string-downcase (simplepred-col pr)) col)
+                   (or (equal op ">=") (equal op "<=") (equal op ">") (equal op "<")))
+            (cons pr acc) acc)))))
+
+  ;; Match leftmost prefix of composite index columns against predicates: (matched-cols, cond-parts, is-range, sel).
+  (def- match-cidx-prefix ((cols (list str)) (preds (list SimplePred)) (ts TableStats)
+                           (mcols (list str)) (descs (list str)) (sel f64))
+      -> (tuple (list str) (list str) bool f64)
+    (if (null cols)
+      (vec (reverse mcols) (reverse descs) nil sel)
+      (let* ((c (car cols)) (eqp (find-eq-pred preds c)))
+        (if (not (null eqp))
+          (match-cidx-prefix (cdr cols) preds ts (cons c mcols)
+                             (cons (cat c " = " (simplepred-rhs eqp)) descs)
+                             (f64* sel (pred-selectivity eqp ts)))
+          (let ((rps (find-range-preds preds c nil)))
+            (if (null rps)
+              (vec (reverse mcols) (reverse descs) nil sel)
+              (let* ((rdesc (format-range-descs rps nil))
+                     (rsel (range-preds-sel rps ts sel)))
+                (vec (reverse (cons c mcols)) (reverse (cons rdesc descs)) t rsel))))))))
+
+  ;; Format a list of range predicates joined with AND.
+  (def- format-range-descs ((rps (list SimplePred)) (acc (list str))) -> str
+    (if (null rps) (string-join (reverse acc) " AND ")
+      (let ((p (car rps)))
+        (format-range-descs (cdr rps) (cons (cat (simplepred-col p) " " (simplepred-op p) " " (simplepred-rhs p)) acc)))))
+
+  ;; Multiply selectivities of range predicates into sel.
+  (def- range-preds-sel ((rps (list SimplePred)) (ts TableStats) (sel f64)) -> f64
+    (if (null rps) sel
+      (range-preds-sel (cdr rps) ts (f64* sel (pred-selectivity (car rps) ts)))))
+
+  ;; Evaluate all composite indexes on table tname and return the cheapest PlanNode compared to best.
+  (def- pick-best-cidx-loop ((cidxs (list CompositeIdxDef)) (preds (list SimplePred))
+                             (ts TableStats) (best PlanNode)) -> PlanNode
+    (if (null cidxs) best
+      (let* ((cx (car cidxs)) (tlow (string-downcase (tablestats-table-name ts))))
+        (if (not (equal (compositeidxdef-table cx) tlow))
+          (pick-best-cidx-loop (cdr cidxs) preds ts best)
+          (let* ((m (match-cidx-prefix (compositeidxdef-cols cx) preds ts nil nil 1.0))
+                 (mcols (at m 0)) (descs (at m 1)) (is-rng (at m 2)) (sel (at m 3)))
+            (if (null mcols)
+              (pick-best-cidx-loop (cdr cidxs) preds ts best)
+              (let* ((nrows (tablestats-row-count ts))
+                     (er (clamp-est-rows sel nrows))
+                     (cost (f64+ (approx-log2 nrows 0) (f64* (f64 er) 0.35)))
+                     (cand (PlanCompositeIdxScan (tablestats-table-name ts) (compositeidxdef-name cx)
+                                                 mcols (string-join descs " AND ") is-rng er cost))
+                     (best2 (if (f64< cost (plan-est-cost best)) cand best)))
+                (pick-best-cidx-loop (cdr cidxs) preds ts best2))))))))
+
+  ;; Build optimal single-table scan PlanNode for table tname using single-column, cold-zone, and composite indexes.
   (def- plan-single-table ((ts TableStats) (preds (list SimplePred))
-                           (where-str str) (zones (list ColdZoneInfo))) -> PlanNode
+                           (where-str str) (zones (list ColdZoneInfo))
+                           (cidxs (list CompositeIdxDef))) -> PlanNode
     (let* ((nrows (tablestats-row-count ts))
            (base-cost (f64+ 1.0 (f64 nrows)))
-           (seq (PlanSeqScan (tablestats-table-name ts) where-str nrows base-cost)))
-      (pick-best-scan-loop preds ts zones seq)))
+           (seq (PlanSeqScan (tablestats-table-name ts) where-str nrows base-cost))
+           (b1 (pick-best-scan-loop preds ts zones seq)))
+      (pick-best-cidx-loop cidxs preds ts b1)))
 
   ;; Insert PlanNode p into a list sorted ascending by plan-est-rows (smallest build side first).
   (def- insert-by-rows ((p PlanNode) (xs (list PlanNode))) -> (list PlanNode)
@@ -469,10 +663,11 @@
              (keep (or (fx= (len q) 0) (equal q alias) (equal q tname))))
         (filter-preds-for-table (cdr preds) tname alias (if keep (cons pr acc) acc)))))
 
-  ;; Plan each table in tables and sort ascending by estimated cardinality for hash join reordering.
+  ;; Plan each table in tables and sort ascending by estimated cardinality for join ordering.
   (def- plan-tables-sorted ((tables (list (pair str str))) (all-stats (map str TableStats))
                             (preds (list SimplePred)) (where-str str)
-                            (zones (list ColdZoneInfo)) (acc (list PlanNode)))
+                            (zones (list ColdZoneInfo)) (cidxs (list CompositeIdxDef))
+                            (acc (list PlanNode)))
       -> (res/Result (list PlanNode) dbt/DbErr)
     (if (null tables)
       (res/Ok acc)
@@ -482,28 +677,86 @@
         (if (null ts)
           (res/Err (dbt/DbErrNotFound (cat "planner: unknown table " tname)))
           (let* ((tpreds (filter-preds-for-table preds tname alias nil))
-                 (p (plan-single-table ts tpreds where-str zones)))
-            (plan-tables-sorted (cdr tables) all-stats preds where-str zones
+                 (p (plan-single-table ts tpreds where-str zones cidxs)))
+            (plan-tables-sorted (cdr tables) all-stats preds where-str zones cidxs
                                 (insert-by-rows p acc)))))))
 
-  ;; Fold sorted table plans left-deep into HashJoin nodes with the smaller relation on the build side.
-  (def- build-hash-joins ((cur PlanNode) (rest (list PlanNode))) -> PlanNode
+  ;; True when PlanNode p produces rows ordered by an index or primary key.
+  (def- plan-ordered-p ((p PlanNode)) -> bool
+    (match p
+      ((PlanPkLookup _ _ _ _) t)
+      ((PlanBtreeRangeScan _ _ _ _ _ _) t)
+      ((PlanCompositeIdxScan _ _ _ _ _ _ _) t)
+      (_ nil)))
+
+  ;; Cost-based selection between NestedLoopJoin, HashJoin, and SortMergeJoin for two inputs.
+  (def choose-join-node ((left PlanNode) (right PlanNode) (jcond str)
+                         (is-equi bool) (prefer-sorted bool)) -> PlanNode
+    (let* ((build (if (fx<= (plan-est-rows left) (plan-est-rows right)) left right))
+           (probe (if (fx<= (plan-est-rows left) (plan-est-rows right)) right left))
+           (br (plan-est-rows build))
+           (pr (plan-est-rows probe))
+           (base-c (f64+ (plan-est-cost build) (plan-est-cost probe)))
+           (er (let ((x (if (fx> pr br) pr br))) (if (fx< x 1) 1 x)))
+           (nlj-cost (f64+ base-c (f64* (f64 (fx* br pr)) 0.25)))
+           (hj-cost (f64+ base-c (f64+ (f64* 1.5 (f64 br)) (f64* 0.5 (f64 pr)))))
+           (both-ord (and (plan-ordered-p left) (plan-ordered-p right)))
+           (smj-cost (if both-ord
+                       (f64+ base-c (f64* 0.6 (f64 (fx+ br pr))))
+                       (f64+ base-c (f64+ (f64* (f64 br) (approx-log2 (if (fx< br 2) 2 br) 0))
+                                          (f64* (f64 pr) (approx-log2 (if (fx< pr 2) 2 pr) 0)))))))
+      (cond
+        ((not is-equi)
+         (PlanNestedLoopJoin build probe (if (fx= (len jcond) 0) "nested-loop" jcond) er nlj-cost))
+        ((or (fx= br 0) (fx= pr 0))
+         (PlanNestedLoopJoin build probe jcond 0 nlj-cost))
+        ((or both-ord (and prefer-sorted (fx>= (fx+ br pr) 64) (not (f64> smj-cost (f64* hj-cost 1.25)))))
+         (PlanSortMergeJoin left right jcond er smj-cost))
+        (t (PlanHashJoin build probe jcond er hj-cost)))))
+
+  ;; Fold sorted table plans left-deep using cost-based join selection (NestedLoop / Hash / SortMerge).
+  (def- build-joins ((cur PlanNode) (rest (list PlanNode)) (jcond str)
+                     (is-equi bool) (prefer-sorted bool)) -> PlanNode
     (if (null rest)
       cur
-      (let* ((nxt (car rest))
-             (build (if (fx<= (plan-est-rows cur) (plan-est-rows nxt)) cur nxt))
-             (probe (if (fx<= (plan-est-rows cur) (plan-est-rows nxt)) nxt cur))
-             (br (plan-est-rows build))
-             (pr (plan-est-rows probe))
-             (er (let ((x (if (fx> pr br) pr br))) (if (fx< x 1) 1 x)))
-             (cost (f64+ (f64+ (plan-est-cost build) (plan-est-cost probe))
-                         (f64+ (f64* 1.5 (f64 br)) (f64* 0.5 (f64 pr)))))
-             (hj (PlanHashJoin build probe "hash-equijoin" er cost)))
-        (build-hash-joins hj (cdr rest)))))
+      (let ((jn (choose-join-node cur (car rest) jcond is-equi prefer-sorted)))
+        (build-joins jn (cdr rest) jcond is-equi prefer-sorted))))
+
+  ;; Skip past a single-quoted SQL string literal starting at index i (pointing at opening quote).
+  (def- skip-sq-lit ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 39)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
+         (skip-sq-lit s (fx+ i 2) n)
+         (fx+ i 1)))
+      (t (skip-sq-lit s (fx+ i 1) n))))
+
+  ;; True when s contains a bare '=' operator (not '<=', '>=', '!=', '==', and not inside single quotes).
+  (def- has-bare-eq-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 39) (has-bare-eq-p s (skip-sq-lit s (fx+ i 1) n) n))
+          ((fx= c 61)
+           (let ((prev (if (fx> i 0) (byte s (fx- i 1)) 0))
+                 (nxt (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+             (if (and (not (fx= prev 60)) (not (fx= prev 62)) (not (fx= prev 33))
+                      (not (fx= prev 61)) (not (fx= nxt 61)))
+               t
+               (has-bare-eq-p s (fx+ i 1) n))))
+          (t (has-bare-eq-p s (fx+ i 1) n))))))
+
+  ;; Extract the first ON join condition text from FROM..from-end, or "" if none.
+  (def- extract-join-cond ((sql str) (frm i64) (from-end i64)) -> str
+    (let ((onp (find-kw sql "ON" frm from-end 0)))
+      (if (fx< onp 0) ""
+        (let* ((nxt-j (find-kw sql "JOIN" (fx+ onp 2) from-end 0))
+               (end (if (fx>= nxt-j 0) nxt-j from-end)))
+          (trim (sub sql (fx+ onp 2) end))))))
 
   ;; Produce a cost-based physical PlanNode for sql over snap with optional cold zone-map descriptors.
-  (def plan-sql-query ((snap st/DbSnap) (sql str) (cold-zones (list ColdZoneInfo)))
-      -> (res/Result PlanNode dbt/DbErr)
+  (def plan-sql-query ((snap st/DbSnap) (sql str) (cold-zones (list ColdZoneInfo))) -> (res/Result PlanNode dbt/DbErr)
     (let* ((n (len sql))
            (frm (find-kw sql "FROM" 0 n 0)))
       (if (fx< frm 0)
@@ -520,14 +773,25 @@
                (order-str (if (fx< ord 0) "" (trim (sub sql (fx+ ord 5) ord-end))))
                (tables (extract-tables-loop sql (fx+ frm 4) from-end nil))
                (preds (if (fx= (len where-str) 0) nil (split-and-preds where-str 0 (len where-str) nil)))
-               (stats (collect-all-stats snap))
+               (stats0 (collect-all-stats snap))
+               (cached (load-cached-stats snap))
+               (stats (if (fx= (len cached) 0) stats0 (apply-cached-stats stats0 cached (map-keys stats0))))
+               (cidxs (load-composite-indexes snap))
+               (jcond0 (extract-join-cond sql frm from-end))
+               (is-cross (fx>= (find-kw sql "CROSS" frm from-end 0) 0))
+               (is-equi (and (not is-cross) (or (fx= (len jcond0) 0) (has-bare-eq-p jcond0 0 (len jcond0)))))
+               (jcond
+                 (cond
+                   ((fx> (len jcond0) 0) jcond0)
+                   (is-cross "cross-join")
+                   (t "hash-equijoin")))
                (has-over (fx>= (find-kw sql "OVER" 0 frm 0) 0)))
           (if (null tables)
             (res/Err (dbt/DbErrSql "planner found no tables in FROM clause"))
-            (match (plan-tables-sorted tables stats preds where-str cold-zones nil)
+            (match (plan-tables-sorted tables stats preds where-str cold-zones cidxs nil)
               ((res/Err e) (res/Err e))
               ((res/Ok plans)
-               (let* ((p0 (build-hash-joins (car plans) (cdr plans)))
+               (let* ((p0 (build-joins (car plans) (cdr plans) jcond is-equi (fx> (len order-str) 0)))
                       (p1 (if has-over
                             (PlanWindow p0 "OVER (...)" (plan-est-rows p0)
                                         (f64+ (plan-est-cost p0) (f64* 2.0 (f64 (plan-est-rows p0)))))
@@ -572,6 +836,10 @@
         ((PlanBtreeRangeScan tbl idx col cdesc er cost)
          (cat ind "B+Tree Index Scan using " idx " on " tbl "  (cost=0.00.." (fmt-cost cost)
               " rows=" (str er) ")\n" (indent-str (fx+ depth 1) nil) "Index Cond: (" cdesc ")"))
+        ((PlanCompositeIdxScan tbl idx cols cdesc is-rng er cost)
+         (cat ind (if is-rng "CompositeIdxRange" "CompositeIdxSeek") " using " idx " on " tbl
+              " (" (string-join cols ", ") ")  (cost=0.00.." (fmt-cost cost) " rows=" (str er)
+              ")\n" (indent-str (fx+ depth 1) nil) "Index Cond: (" cdesc ")"))
         ((PlanColdZoneScan tbl col spath pruned er cost)
          (cat ind "Tier2.5 Cold Zone-Map Scan on " tbl " [" spath "]  (cost=0.00.."
               (fmt-cost cost) " rows=" (str er) ")\n" (indent-str (fx+ depth 1) nil)
@@ -579,11 +847,21 @@
         ((PlanSeqScan tbl flt er cost)
          (cat ind "Seq Scan on " tbl "  (cost=0.00.." (fmt-cost cost) " rows=" (str er) ")"
               (if (fx> (len flt) 0) (cat "\n" (indent-str (fx+ depth 1) nil) "Filter: (" flt ")") "")))
+        ((PlanNestedLoopJoin outr innr jcond er cost)
+         (cat ind "Nested Loop Join  (cost=0.00.." (fmt-cost cost) " rows=" (str er) ")\n"
+              (indent-str (fx+ depth 1) nil) "Join Filter: (" jcond ")\n"
+              (fmt-plan-node outr (fx+ depth 1) "-> Outer: ") "\n"
+              (fmt-plan-node innr (fx+ depth 1) "-> Inner: ")))
         ((PlanHashJoin bld prb jcond er cost)
          (cat ind "Hash Join  (cost=0.00.." (fmt-cost cost) " rows=" (str er) ")\n"
               (indent-str (fx+ depth 1) nil) "Hash Cond: (" jcond ")\n"
               (fmt-plan-node prb (fx+ depth 1) "-> Probe: ") "\n"
               (fmt-plan-node bld (fx+ depth 1) "-> Build (smaller): ")))
+        ((PlanSortMergeJoin lft rgt jcond er cost)
+         (cat ind "Sort-Merge Join  (cost=0.00.." (fmt-cost cost) " rows=" (str er) ")\n"
+              (indent-str (fx+ depth 1) nil) "Merge Cond: (" jcond ")\n"
+              (fmt-plan-node lft (fx+ depth 1) "-> Left: ") "\n"
+              (fmt-plan-node rgt (fx+ depth 1) "-> Right: ")))
         ((PlanSort ch oby er cost)
          (cat ind "Sort  (cost=0.00.." (fmt-cost cost) " rows=" (str er) ")\n"
               (indent-str (fx+ depth 1) nil) "Sort Key: " oby "\n"

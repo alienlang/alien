@@ -376,7 +376,7 @@
                 "# Tools Sub\n\nRun `./scripts/helper.sh` and `./bootstrap/prep.sh`.\n"))
          (_wd (write-file (cat repo "/docs/indexed.md")
                 (cat "# Intro\n\n"
-                     "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, https://example.com/home/docs, `/home/user/repo`.\n"
+                     "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, `/api/users/42/posts`, `/Users/Shared/cache`, `/Users/user/repo`, https://example.com/home/docs, `/home/user/repo`.\n"
                      "Inline code em dash: `" em "`, `&mdash;`, `&#8212;`.\n"
                      "a | b | " em "\n"
                      "- List item with indented fence:\n"
@@ -387,17 +387,23 @@
          (_1 (r13-assert (fx= (nth 0 r-pass) 0)
                "sync-doc-hygiene-edges valid H1/H2/M5 patterns pass"
                (cat (nth 1 r-pass) (nth 2 r-pass))))
-         ;; H1 FAIL: non-placeholder local /home/<user>/<subpath> leaks.
+         ;; H1 FAIL: non-placeholder local /home/<user>/<subpath> and /Users/<user>/<subpath> leaks.
          (_wh1 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
                       "A: /home/jdoe/work/alien\n"
-                      "B: /home/alice_real/secret/x\n")))
+                      "B: /home/alice_real/secret/x\n"
+                      "C: /Users/jdoe/work/alien\n"
+                      "D: file:///Users/jdoe/work/alien\n"
+                      "E: PATH=/Users/jdoe/bin\n")))
          (r-h1 (r13-exec (list runner script "--root" repo "--check")))
          (h1-err (nth 2 r-h1))
          (_2 (r13-assert (and (fx= (nth 0 r-h1) 1)
                               (r13-contains h1-err "docs/indexed.md:3: forbidden internal token '/home/'")
-                              (r13-contains h1-err "docs/indexed.md:4: forbidden internal token '/home/'"))
-               "sync-doc-hygiene H1 flags leaked local /home/<user>/<subpath> forms"
+                              (r13-contains h1-err "docs/indexed.md:4: forbidden internal token '/home/'")
+                              (r13-contains h1-err "docs/indexed.md:5: forbidden internal token '/Users/'")
+                              (r13-contains h1-err "docs/indexed.md:6: forbidden internal token '/Users/'")
+                              (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'"))
+               "sync-doc-hygiene H1 flags leaked local /home/ and /Users/ paths"
                (cat (nth 1 r-h1) h1-err)))
          ;; M3 (HTML entity em dashes) + M5 (prose with single pipe | em) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")

@@ -4011,6 +4011,7 @@ xa_air_rt_w1d_rng() ->
                     [c, i64, ['or', p, 5]]
                 ],
                 [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', g], 5]], totb],
+                [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
                 [
                     'if',
                     [

@@ -1247,9 +1247,9 @@ function acr_quic__applyPeerTp(c, m) {
 /** @param {AcrQuic__QConn} c @returns {AcrQuic__QConn} */
 function acr_quic__clientStart(c) {
   const hs = acr_quic__qconnHs(c);
-  const ch = qc.tlsBuildCh(
+  const ch = qc.quicBuildCh(
     qhsRandom(hs),
-    qhsPub(hs),
+    qhsPriv(hs),
     acr_quic__quicconfigAlpn(acr_quic__qconnCfg(c)),
     acr_quic__encodeTp(c),
     qhsCipherPref(hs)
@@ -1257,7 +1257,7 @@ function acr_quic__clientStart(c) {
   return acr_quic__queueCrypto(acr_quic__qconnWithHs(c, qhsWithTranscript(hs, ch)), 0n, ch);
 }
 
-/** Client: ServerHello -> cipher suite, X25519 secret, handshake keys. */
+/** Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys. */
 // local
 /** @param {AcrQuic__QConn} c @param {string} body @param {string} raw @returns {AcrQuic__QConn} */
 function acr_quic__cliOnSh(c, body, raw) {
@@ -1267,9 +1267,9 @@ function acr_quic__cliOnSh(c, body, raw) {
     return acr_quic__fail(c, 306n, "bad ServerHello");
   } else {
     const cipher = head(sh);
-    const shared = tls.x25519Scalarmult(qhsPriv(hs), tail(sh));
-    if (al_equal(shared, zeros(32n))) {
-      return acr_quic__fail(c, 303n, "degenerate X25519 share");
+    const shared = qc.quicCliKex(qhsPriv(hs), tail(sh));
+    if ((al_len(shared) === 0n)) {
+      return acr_quic__fail(c, 303n, "degenerate key share");
     } else {
       const tr = (qhsTranscript(hs) + raw);
       const sec = hsSecrets(shared, sha256(tr));
@@ -1379,13 +1379,13 @@ function acr_quic__srvOnCh(c, body, raw) {
     return acr_quic__fail(c, qc.tlschparsedErr(ch), "bad ClientHello");
   } else {
     const tpm = decodeTp(qc.tlschparsedTp(ch), 0n, new Map());
-    const shared = tls.x25519Scalarmult(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
+    const kx = qc.quicSrvKex(qhsPriv(hs), qc.tlschparsedPeerPub(ch));
     if ((tpm === null)) {
       return acr_quic__fail(c, 8n, "malformed transport parameters");
-    } else if (al_equal(shared, zeros(32n))) {
-      return acr_quic__fail(c, 303n, "degenerate X25519 share");
+    } else if ((al_len(tail(kx)) === 0n)) {
+      return acr_quic__fail(c, 303n, "degenerate key share");
     } else {
-      return acr_quic__srvFlight(acr_quic__applyPeerTp(c, tpm), hs, shared, ch, raw);
+      return acr_quic__srvFlight(acr_quic__applyPeerTp(c, tpm), hs, kx, ch, raw);
     }
   }
 }
@@ -1395,16 +1395,16 @@ function acr_quic__srvOnCh(c, body, raw) {
  * CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
  */
 // local
-/** @param {AcrQuic__QConn} c0 @param {Qhs} hs @param {string} shared @param {qc.Tlschparsed} ch @param {string} raw @returns {AcrQuic__QConn} */
-function acr_quic__srvFlight(c0, hs, shared, ch, raw) {
+/** @param {AcrQuic__QConn} c0 @param {Qhs} hs @param {[string, string]} kx @param {qc.Tlschparsed} ch @param {string} raw @returns {AcrQuic__QConn} */
+function acr_quic__srvFlight(c0, hs, kx, ch, raw) {
   if (al_truthy(acr_quic__connDone(c0))) {
     return c0;
   } else {
     const cfg = acr_quic__qconnCfg(c0);
     const cipher = qc.tlschparsedCipher(ch);
-    const sh = qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, qhsPub(hs));
+    const sh = qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, kx[0]);
     const tr1 = (raw + sh);
-    const sec = hsSecrets(shared, sha256(tr1));
+    const sec = hsSecrets(kx[1], sha256(tr1));
     const ee = qc.tlsBuildEe(qc.tlschparsedAlpn(ch), acr_quic__encodeTp(c0));
     const cert = qc.tlsBuildCert(qc.quicEd25519Cert(acr_quic__quicconfigSeed(cfg), acr_quic__quicconfigPub(cfg)));
     const tr2 = (tr1 + ee + cert);
@@ -4123,7 +4123,7 @@ function acr_quic__listenOpts(host, port, cfg, cipherPref, noMig) {
   }
 }
 
-/** Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference. */
+/** Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits. */
 /** @param {string} host @param {bigint} port @param {AcrQuic__QuicConfig} cfg @param {bigint} cipherPref @caps (!io !actors !fs-ro) @returns {(AcrQuic__QuicListener | null)} */
 function acr_quic__quicListenCipher(host, port, cfg, cipherPref) {
   return acr_quic__listenOpts(host, port, cfg, cipherPref, null);
@@ -4189,7 +4189,7 @@ function acr_quic__quicListenerClose(l) {
   return acr_quic__quicAwait(tag, 60000n, AcrQuic__QRBool(tg, ok), ok, null);
 }
 
-/** Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20). */
+/** Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits. */
 /** @param {string} host @param {bigint} port @param {AcrQuic__QuicConfig} cfg @param {bigint} tmo @param {bigint} cipherPref @caps (!io !actors !fs-ro) @returns {(AcrQuic__QuicConn | null)} */
 function acr_quic__quicConnectCipher(host, port, cfg, tmo, cipherPref) {
   const ip = (al_equal(host, "localhost") ? "127.0.0.1" : host);

@@ -3,44 +3,47 @@
   "note": "All numbers measured live on Apple Silicon M1 iOS Simulator (iPhone 17 Pro, iOS 26.2), Android 15 Emulator (SDK 35, Material 3), Wasm32 freestanding, and Linux x86-64 engine harness.",
   "live_device_ios_26": {
     "device": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
-    "alien_scroll_p50_us": 290.8,
+    "alien_scroll_p50_us": 286.3,
     "alien_scroll_max_us": 4331.6,
-    "alien_touch_p50_us": 117.6,
+    "alien_touch_p50_us": 175.2,
     "alien_touch_max_us": 1310.9,
-    "alien_hot_reload_ms": 17.55,
+    "alien_hot_reload_ms": 17.37,
     "alien_ambc_bytes": 10672,
     "alien_state_preserved": true,
     "swiftui_warm_rebuild_ms": 1487.6,
     "swiftui_install_ms": 339.4,
     "swiftui_cold_launch_ms": 961.9,
-    "swiftui_total_ms": 2981.6,
+    "swiftui_total_ms": 2653.0,
     "swiftui_state_preserved": false,
-    "reload_speedup_vs_swiftui": 169.9,
+    "reload_speedup_vs_swiftui": 152.7,
     "iphoneos_arm64_release_text_bytes": {
       "core_aot_only": 77240,
       "core_with_vm": 104444,
       "ios_reconciler_and_uikit_host": 103062,
       "total_release_runtime_and_host": 207506
     },
-    "alien_warm_compile_ms": 1.38
+    "alien_warm_compile_ms": 1.38,
+    "alien_diff_reload_patch_bytes": 728,
+    "alien_diff_reload_patch_ops": 61
   },
   "live_device_android_15": {
     "device": "Android 15 Emulator (SDK 35, 720x1600 @ 320dpi, Material 3)",
-    "alien_scroll_p50_us": 689.0,
+    "alien_scroll_p50_us": 548.0,
     "alien_scroll_max_us": 12684.0,
-    "alien_touch_p50_us": 407.0,
+    "alien_touch_p50_us": 223.0,
     "alien_touch_max_us": 1557.0,
-    "alien_hot_reload_ms": 15.9,
-    "alien_adb_total_ms": 24.1,
+    "alien_hot_reload_ms": 2.19,
+    "alien_adb_total_ms": 10.4,
     "alien_ambc_bytes": 10672,
     "alien_state_preserved": true,
     "native_android_build_ms": 5526.5,
     "native_android_install_ms": 236.4,
     "native_android_launch_ms": 214.1,
-    "native_android_total_ms": 10439.8,
+    "native_android_total_ms": 10469.2,
     "native_android_state_preserved": false,
-    "reload_speedup_vs_native_android": 656.6,
-    "alien_warm_compile_ms": 1.38
+    "reload_speedup_vs_native_android": 4780.5,
+    "alien_warm_compile_ms": 1.38,
+    "alien_device_apply_ms": 0.81
   },
   "wasm32_web_pwa": {
     "vm_wasm_gzip_bytes": 38917,
@@ -75,6 +78,43 @@
       "live_apple_silicon_m1_alienpic_first_frame_us": 145.0,
       "live_apple_silicon_m1_vm_alienpic_first_frame_us": 173.0,
       "ndk_r27b_aarch64_elf64_link_warnings": 0
+    },
+    "milestone_3_optimizing": {
+      "alienpic_3screen_ios_obj_bytes": 84148,
+      "alienpic_3screen_android_obj_bytes": 106560,
+      "apple_silicon_m1_live_parity_6_of_6": true,
+      "apple_silicon_m1_us": {
+        "counter": {
+          "vm": 0.98,
+          "c11_o2": 0.83,
+          "arm64_m3": 0.82
+        },
+        "w1_flex500": {
+          "vm": 157.5,
+          "c11_o2": 93.57,
+          "arm64_m3": 98.41
+        },
+        "w2_diff1k": {
+          "vm": 160.97,
+          "c11_o2": 100.78,
+          "arm64_m3": 106.0
+        },
+        "w4_bump10k": {
+          "vm": 8.42,
+          "c11_o2": 7.14,
+          "arm64_m3": 7.08
+        },
+        "w5_chat60": {
+          "vm": 22.36,
+          "c11_o2": 15.72,
+          "arm64_m3": 15.86
+        },
+        "alienpic_3screen": {
+          "vm": 25.33,
+          "c11_o2": 16.86,
+          "arm64_m3": 17.03
+        }
+      }
     }
   },
   "memory_slab_tiers_release_bytes": {

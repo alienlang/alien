@@ -327,6 +327,11 @@ int    am_app_hot_reload(AmApp *app,
                          const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                          AmPatchEnvelope *out_patch,
                          AmMeasureEnvelope *out_measure);
+int    am_app_hot_reload_diff(AmApp *app,
+                              const uint8_t *ambc, size_t len,
+                              const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                              AmPatchEnvelope *out_patch,
+                              AmMeasureEnvelope *out_measure);
 #endif
 
 int    am_app_step(AmApp *app,

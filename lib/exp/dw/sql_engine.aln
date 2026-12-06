@@ -35,6 +35,9 @@
   ;; Maximum number of CTEs in a single WITH clause.
   (def- SQL-ENG-MAX-CTES () -> i64 16)
 
+  ;; Maximum operands of one flat set-operation chain (the operands are siblings one nesting level below the chain).
+  (def- SQL-ENG-MAX-SETOP-OPERANDS () -> i64 256)
+
   ;; Maximum rows permitted inside an IN (SELECT ...) subquery list.
   (def- SQL-ENG-MAX-IN-ROWS () -> i64 4096)
 
@@ -51,20 +54,24 @@
       ((fx>= total-rows 65536) "CPU-Parallel-pmap")
       (t "CPU-Vectorized")))
 
-  ;; Materialize a DwSqlResult into an immutable DwTable (used for CTEs and views).
+  ;; Materialize a DwSqlResult into an immutable DwTable (used for CTEs and views). Each column keeps its declared
+  ;; type when that stores every value, else takes the SQL numeric promotion of its values; a column that neither can
+  ;; hold is a type error rather than values silently stored as zeros.
   (def dw-sql-materialize-table ((name str) (qr DwSqlResult)) -> (res/Result c/DwTable s/DwErr)
     (let* ((nms (dwsqlresult-col-names qr))
-           (tys (dwsqlresult-col-types qr))
-           (ncols (pvec-len nms)))
-      (if (fx= ncols 0)
-        (res/Err (s/DwErrSchemaMismatch "cannot materialize zero-column query result"))
-        (let ((cdefs (su/build-cte-coldefs nms tys 0 ncols (pvec-empty))))
-          (match (s/dw-make-schema name cdefs (pvec-empty))
-            ((res/Err e) (res/Err e))
-            ((res/Ok sc)
-             (let ((sbbf (s/dw-sbbf-make-table))
-                   (rpv (su/rows-list->pvec (dwsqlresult-rows qr) (pvec-empty))))
-               (res/Ok (c/dw-build-table-from-rows sbbf sc rpv 0)))))))))
+           (ncols (pvec-len nms))
+           (tys (su/materialize-col-types (dwsqlresult-rows qr) (dwsqlresult-col-types qr) 0 ncols (pvec-empty))))
+      (cond
+        ((fx= ncols 0) (res/Err (s/DwErrSchemaMismatch "cannot materialize zero-column query result")))
+        ((null tys) (res/Err (s/DwErrTypeError (cat "cannot materialize " name ": a column mixes incompatible value types"))))
+        (t
+         (let ((cdefs (su/build-cte-coldefs nms tys 0 ncols (pvec-empty))))
+           (match (s/dw-make-schema name cdefs (pvec-empty))
+             ((res/Err e) (res/Err e))
+             ((res/Ok sc)
+              (let ((sbbf (s/dw-sbbf-make-table))
+                    (rpv (su/rows-list->pvec (dwsqlresult-rows qr) (pvec-empty))))
+                (res/Ok (c/dw-build-table-from-rows sbbf sc rpv 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Constant SELECT (No FROM) & 3VL HAVING Expression Evaluator
@@ -169,6 +176,15 @@
            (res/Ok p)
            (res/Err (s/DwErrOverflow "integer multiplication overflow")))))))
 
+  ;; Integer division with the core engine's semantics (exp.dw.exec_scan BinDivSafe: floored fx/, b = -1 as checked
+  ;; negation), so a HAVING or FROM-less expression divides exactly like the same expression in the SELECT list.
+  (def- int-div ((a i64) (b i64)) -> (res/Result s/DwVal s/DwErr)
+    (if (fx= b -1)
+      (match (checked-i61-sub 0 a)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (res/Ok (s/DwValI64 v))))
+      (res/Ok (s/DwValI64 (fx/ a b)))))
+
   ;; Evaluate binary arithmetic expression over DwVals with NULL propagation and checked overflow/div0.
   (def- eval-sql-bin ((op str) (l sp/SqlExpr) (r sp/SqlExpr) (row (? (pvec s/DwVal))) (cmap (map str i64)))
                      -> (res/Result s/DwVal s/DwErr)
@@ -208,9 +224,10 @@
                            ((res/Ok v) (res/Ok (s/DwValI64 v))))
                          (res/Ok (s/DwValF64 (f64* lf rf)))))
                       ((equal op "/")
-                       (if (f64= rf 0.0)
-                         (res/Err (s/DwErrInvalidArg "division by zero"))
-                         (res/Ok (s/DwValF64 (f64/ lf rf)))))
+                       (cond
+                         ((f64= rf 0.0) (res/Err (s/DwErrInvalidArg "division by zero")))
+                         (both-i (int-div (su/val-to-i64-key lv) (su/val-to-i64-key rv)))
+                         (t (res/Ok (s/DwValF64 (f64/ lf rf))))))
                       (t (res/Err (s/DwErrUnsupportedSql (cat "unsupported binary operator: " op))))))))))))))))
 
   ;; Evaluate SQL 3VL predicate (returns 1=true, 0=false, -1=unknown/NULL).
@@ -354,6 +371,13 @@
   ;; 5. Subquery IN / NOT IN (SELECT ...) Rewriting
   ;; ---------------------------------------------------------------------------
 
+  ;; Float literal token for IN-list substitution (infinities render as 1e999, see su/tok-to-sql); NaN has no SQL
+  ;; literal, so it fails closed instead of re-lexing as a column named nan.
+  (def- flt-sql-tok ((f f64)) -> (res/Result (list sp/SqlTok) s/DwErr)
+    (if (f64= f f)
+      (res/Ok (list (sp/TokFlt f)))
+      (res/Err (s/DwErrUnsupportedSql "NaN value in IN (SELECT ...) subquery has no SQL literal"))))
+
   ;; Convert a DwVal into its SQL literal token for IN-list substitution.
   (def- val-to-sql-tok ((v s/DwVal)) -> (res/Result (list sp/SqlTok) s/DwErr)
     (match v
@@ -368,8 +392,8 @@
          ((fx= x (s/DW-I61-MIN)) (res/Ok (list (sp/TokSym "-") (sp/TokNum x))))
          ((fx< x 0) (res/Ok (list (sp/TokSym "-") (sp/TokNum (fx- 0 x)))))
          (t (res/Ok (list (sp/TokNum x))))))
-      ((s/DwValF64 f) (res/Ok (list (sp/TokFlt f))))
-      ((s/DwValF32 f) (res/Ok (list (sp/TokFlt f))))
+      ((s/DwValF64 f) (flt-sql-tok f))
+      ((s/DwValF32 f) (flt-sql-tok f))
       ((s/DwValStr st) (res/Ok (list (sp/TokStr st))))
       (_ (res/Err (s/DwErrUnsupportedSql "unsupported value type in IN (SELECT ...) subquery")))))
 
@@ -433,7 +457,8 @@
   ;; 6. Window Functions OVER (...) Execution via exp.dw.exec_window
   ;; ---------------------------------------------------------------------------
 
-  ;; Parsed specification for one window SELECT item.
+  ;; Parsed specification for one window SELECT item (lag-null: a LAG/LEAD call without a default, whose rows outside
+  ;; the partition are SQL NULL).
   (struct WinItemSpec
     (is-win bool)
     (col-name str)
@@ -445,6 +470,7 @@
     (frame-k i64)
     (lag-off i64)
     (lag-def f64)
+    (lag-null bool)
     (alias str))
 
   ;; Parse OVER ([PARTITION BY p] [ORDER BY o [ASC|DESC]] [ROWS BETWEEN k PRECEDING AND CURRENT ROW]).
@@ -488,14 +514,14 @@
                 (t
                  (res/Err (s/DwErrUnsupportedSql "unsupported window frame specification"))))))))))
 
-  ;; Parse strictly validated LAG/LEAD argument list inside toks[arg-lo..arp).
-  (def- parse-lag-args ((toks (pvec sp/SqlTok)) (arg-lo i64) (arp i64)) -> (res/Result (tuple str i64 f64) s/DwErr)
+  ;; Parse strictly validated LAG/LEAD argument list inside toks[arg-lo..arp) into (col, offset, default, no-default).
+  (def- parse-lag-args ((toks (pvec sp/SqlTok)) (arg-lo i64) (arp i64)) -> (res/Result (tuple str i64 f64 bool) s/DwErr)
     (match (su/tok-ref toks arg-lo arp)
       ((sp/TokIdent a0)
        (let ((ac (string-downcase a0))
              (p1 (fx+ arg-lo 1)))
          (cond
-           ((fx= p1 arp) (res/Ok (vec ac 1 0.0)))
+           ((fx= p1 arp) (res/Ok (vec ac 1 0.0 t)))
            ((not (su/sym-p (su/tok-ref toks p1 arp) ","))
             (res/Err (s/DwErrUnsupportedSql "LAG/LEAD expects (col [, offset [, default]])")))
            (t
@@ -504,7 +530,7 @@
                (let ((p2 (fx+ p1 2)))
                  (cond
                    ((fx< off 0) (res/Err (s/DwErrInvalidArg "LAG/LEAD offset must be >= 0")))
-                   ((fx= p2 arp) (res/Ok (vec ac off 0.0)))
+                   ((fx= p2 arp) (res/Ok (vec ac off 0.0 t)))
                    ((not (su/sym-p (su/tok-ref toks p2 arp) ","))
                     (res/Err (s/DwErrUnsupportedSql "LAG/LEAD expects comma before default")))
                    (t
@@ -512,13 +538,16 @@
                       (cond
                         ((and (su/sym-p dtk "-") (fx= (fx+ p2 3) arp))
                          (match (su/tok-ref toks (fx+ p2 2) arp)
-                           ((sp/TokFlt f) (res/Ok (vec ac off (f64- 0.0 f))))
-                           ((sp/TokNum k) (res/Ok (vec ac off (f64- 0.0 (f64 k)))))
+                           ((sp/TokFlt f) (res/Ok (vec ac off (f64- 0.0 f) nil)))
+                           ((sp/TokNum k) (res/Ok (vec ac off (f64- 0.0 (if (fx= k (s/DW-I61-MIN)) 1152921504606846976.0 (f64 k))) nil)))
                            (_ (res/Err (s/DwErrUnsupportedSql "LAG/LEAD default must be numeric literal")))))
                         ((fx= (fx+ p2 2) arp)
                          (match dtk
-                           ((sp/TokFlt f) (res/Ok (vec ac off f)))
-                           ((sp/TokNum k) (res/Ok (vec ac off (f64 k))))
+                           ((sp/TokFlt f) (res/Ok (vec ac off f nil)))
+                           ((sp/TokNum k)
+                            (if (fx< k 0)
+                              (res/Err (s/DwErrOverflow "integer literal 2^60 is only valid after a unary minus"))
+                              (res/Ok (vec ac off (f64 k) nil))))
                            (_ (res/Err (s/DwErrUnsupportedSql "LAG/LEAD default must be numeric literal")))))
                         (t (res/Err (s/DwErrUnsupportedSql "extra tokens in LAG/LEAD arguments")))))))))
               (_ (res/Err (s/DwErrInvalidArg "LAG/LEAD offset must be non-negative integer literal"))))))))
@@ -543,7 +572,7 @@
            (let ((cn (string-downcase nm)))
              (match (parse-strict-alias toks (fx+ lo 1) end cn)
                ((res/Err e) (res/Err e))
-               ((res/Ok al) (res/Ok (make-winitemspec nil cn "" "" "" "" nil -1 0 0.0 al))))))
+               ((res/Ok al) (res/Ok (make-winitemspec nil cn "" "" "" "" nil -1 0 0.0 nil al))))))
           (_ (res/Err (s/DwErrUnsupportedSql "window SELECT supports column refs and OVER() functions"))))
         (match (su/tok-ref toks lo end)
           ((sp/TokIdent fn-raw)
@@ -568,7 +597,7 @@
                                   (res/Err (s/DwErrUnsupportedSql (cat fn " takes zero arguments")))
                                   (res/Ok (make-winitemspec t "" fn ""
                                                             (vec-ref ov4 0) (vec-ref ov4 1)
-                                                            (vec-ref ov4 2) (vec-ref ov4 3) 0 0.0 al))))
+                                                            (vec-ref ov4 2) (vec-ref ov4 3) 0 0.0 nil al))))
                                ((or (equal fn "sum") (equal fn "avg"))
                                 (if (not (fx= (fx+ lo 3) arp))
                                   (res/Err (s/DwErrUnsupportedSql (cat fn " OVER() requires a single column identifier")))
@@ -576,7 +605,7 @@
                                     ((sp/TokIdent a0)
                                      (res/Ok (make-winitemspec t "" fn (string-downcase a0)
                                                                (vec-ref ov4 0) (vec-ref ov4 1)
-                                                               (vec-ref ov4 2) (vec-ref ov4 3) 0 0.0 al)))
+                                                               (vec-ref ov4 2) (vec-ref ov4 3) 0 0.0 nil al)))
                                     (_ (res/Err (s/DwErrUnsupportedSql (cat fn " OVER() requires column identifier")))))))
                                ((or (equal fn "lag") (equal fn "lead"))
                                 (match (parse-lag-args toks (fx+ lo 2) arp)
@@ -585,7 +614,7 @@
                                    (res/Ok (make-winitemspec t "" fn (vec-ref lg3 0)
                                                              (vec-ref ov4 0) (vec-ref ov4 1)
                                                              (vec-ref ov4 2) (vec-ref ov4 3)
-                                                             (vec-ref lg3 1) (vec-ref lg3 2) al)))))
+                                                             (vec-ref lg3 1) (vec-ref lg3 2) (vec-ref lg3 3) al)))))
                                (t (res/Err (s/DwErrUnsupportedSql (cat "unsupported window function: " fn))))))))))))))))
           (_ (res/Err (s/DwErrUnsupportedSql "expected window function identifier")))))))
 
@@ -724,20 +753,25 @@
                                   ((equal fn "sum")
                                    (match (ew/dw-win-running-sum-f64 lay vals)
                                      ((res/Err e) (res/Err e))
-                                     ((res/Ok sv) (res/Ok (cons (f64v->val-pvec sv 0 n (pvec-empty)) (s/DwF64))))))
+                                     ((res/Ok sv) (res/Ok (cons (peer-f64v->val-pvec sv (peer-last lay oks 0 (i64-vec-make n 0)) 0 n (pvec-empty))
+                                                                (s/DwF64))))))
                                   ((equal fn "avg")
                                    (let ((kp (if (fx>= fk 0) fk n)))
                                      (match (ew/dw-win-moving-avg-f64 lay vals kp)
                                        ((res/Err e) (res/Err e))
-                                       ((res/Ok av) (res/Ok (cons (f64v->val-pvec av 0 n (pvec-empty)) (s/DwF64)))))))
+                                       ((res/Ok av)
+                                        (res/Ok (cons (if (fx>= fk 0)
+                                                        (f64v->val-pvec av 0 n (pvec-empty))
+                                                        (peer-f64v->val-pvec av (peer-last lay oks 0 (i64-vec-make n 0)) 0 n (pvec-empty)))
+                                                      (s/DwF64)))))))
                                   ((equal fn "lag")
                                    (match (ew/dw-win-lag-f64 lay vals (winitemspec-lag-off spec) (winitemspec-lag-def spec))
                                      ((res/Err e) (res/Err e))
-                                     ((res/Ok lv) (res/Ok (cons (f64v->val-pvec lv 0 n (pvec-empty)) (s/DwF64))))))
+                                     ((res/Ok lv) (res/Ok (cons (shift-vals->pvec spec lay lv t n) (s/DwF64))))))
                                   ((equal fn "lead")
                                    (match (ew/dw-win-lead-f64 lay vals (winitemspec-lag-off spec) (winitemspec-lag-def spec))
                                      ((res/Err e) (res/Err e))
-                                     ((res/Ok lv) (res/Ok (cons (f64v->val-pvec lv 0 n (pvec-empty)) (s/DwF64))))))
+                                     ((res/Ok lv) (res/Ok (cons (shift-vals->pvec spec lay lv nil n) (s/DwF64))))))
                                   (t (res/Err (s/DwErrUnsupportedSql (cat "unsupported window function: " fn)))))))))))))))))))))))
 
   ;; Extract one column from row pvec into a DwVal pvec.
@@ -751,6 +785,62 @@
   ;; Convert f64-vec to pvec of DwValF64.
   (def- f64v->val-pvec ((v f64-vec) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
     (if (fx>= i n) acc (f64v->val-pvec v (fx+ i 1) n (pvec-push acc (s/DwValF64 (f64-vec-ref v i))))))
+
+  ;; Walks perm[lo..i] downward recording for each row the original index of the last row of its peer group (equal
+  ;; ORDER BY key); cur is that index for the group being walked (-1 before the partition's last row).
+  (def- peer-last-slice ((perm i64-vec) (oks i64-vec) (dst !i64-vec) (lo i64) (i i64) (cur i64)) -> !i64-vec
+    (if (fx< i lo)
+      dst
+      (let* ((r (i64-vec-ref perm i))
+             (g (if (and (fx>= cur 0) (fx= (i64-vec-ref oks r) (i64-vec-ref oks cur))) cur r)))
+        (peer-last-slice perm oks (i64-vec-set dst r g) lo (fx- i 1) g))))
+
+  ;; Peer representative of every row for SQL's default frame (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW):
+  ;; the last row of its peer group in partitions p.., so a running SUM or AVG gives all peers the same value.
+  (def- peer-last ((lay ew/DwWinLayout) (oks i64-vec) (p i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= p (ew/dwwinlayout-n-parts lay))
+      dst
+      (let ((starts (ew/dwwinlayout-starts lay)))
+        (peer-last lay oks (fx+ p 1)
+                   (peer-last-slice (ew/dwwinlayout-perm lay) oks dst (i64-vec-ref starts p)
+                                    (fx- (i64-vec-ref starts (fx+ p 1)) 1) -1)))))
+
+  ;; DwValF64 pvec of v read through the peer representatives rep.
+  (def- peer-f64v->val-pvec ((v f64-vec) (rep i64-vec) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n)
+      acc
+      (peer-f64v->val-pvec v rep (fx+ i 1) n (pvec-push acc (s/DwValF64 (f64-vec-ref v (i64-vec-ref rep i)))))))
+
+  ;; Marks (dst[row] = 1) the rows at sorted positions i..hi of partition slice [lo, hi) whose LAG (back-p) or LEAD
+  ;; offset off leaves the partition, mirroring exp.dw.exec_window's shift bounds.
+  (def- shift-oob-slice ((perm i64-vec) (dst !i64-vec) (lo i64) (i i64) (hi i64) (off i64) (back-p bool)) -> !i64-vec
+    (if (fx>= i hi)
+      dst
+      (let ((oob (if back-p (fx< (fx- i lo) off) (fx<= (fx- hi i) off))))
+        (shift-oob-slice perm (if oob (i64-vec-set dst (i64-vec-ref perm i) 1) dst) lo (fx+ i 1) hi off back-p))))
+
+  ;; Out-of-partition marks of LAG/LEAD offset off for every row of partitions p...
+  (def- shift-oob ((lay ew/DwWinLayout) (off i64) (back-p bool) (p i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= p (ew/dwwinlayout-n-parts lay))
+      dst
+      (let* ((starts (ew/dwwinlayout-starts lay))
+             (lo (i64-vec-ref starts p)))
+        (shift-oob lay off back-p (fx+ p 1)
+                   (shift-oob-slice (ew/dwwinlayout-perm lay) dst lo lo (i64-vec-ref starts (fx+ p 1)) off back-p)))))
+
+  ;; DwVal pvec of v with SQL NULL wherever oob marks the row.
+  (def- oob-f64v->val-pvec ((v f64-vec) (oob i64-vec) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n)
+      acc
+      (oob-f64v->val-pvec v oob (fx+ i 1) n
+                          (pvec-push acc (if (fx= (i64-vec-ref oob i) 1) (s/DwValNull) (s/DwValF64 (f64-vec-ref v i)))))))
+
+  ;; LAG (back-p) or LEAD values as DwVals: a row whose offset leaves its partition gets the call's literal default,
+  ;; or SQL NULL when the call gave none (the SQL default).
+  (def- shift-vals->pvec ((spec WinItemSpec) (lay ew/DwWinLayout) (v f64-vec) (back-p bool) (n i64)) -> (pvec s/DwVal)
+    (if (winitemspec-lag-null spec)
+      (oob-f64v->val-pvec v (shift-oob lay (winitemspec-lag-off spec) back-p 0 (i64-vec-make n 0)) 0 n (pvec-empty))
+      (f64v->val-pvec v 0 n (pvec-empty))))
 
   ;; Evaluate all window SELECT items and transpose columns into row list.
   (def- eval-all-win-cols ((specs (pvec WinItemSpec)) (rows (pvec (pvec s/DwVal))) (cmap (map str i64))
@@ -1649,7 +1739,19 @@
        nil)
       (t (setop-types-compat-p lr rr lt rt (fx+ i 1) n))))
 
-  ;; Evaluate left-associative precedence-respecting set-operation tree in toks[lo..hi) (no outer tail).
+  ;; Rows of set operation op (union, intersect or except; all-p keeps duplicates) over operands already converted to
+  ;; their unified column types, so equal converted values compare equal.
+  (def- setop-combine ((op str) (all-p bool) (lr (list (pvec s/DwVal))) (rr (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((equal op "union") (let ((cat-r (append lr rr))) (if all-p cat-r (su/dedup-rows-lp cat-r (make-map) nil))))
+      ((equal op "intersect") (su/intersect-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
+      ((equal op "except") (su/except-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
+      (t nil)))
+
+  ;; Evaluate left-associative precedence-respecting set-operation tree in toks[lo..hi) (no outer tail). Operands of one
+  ;; flat chain are siblings, so each is evaluated one nesting level below the chain however long the chain is (the
+  ;; chain itself is bounded by the token cap). Both operands are converted to their unified column types before
+  ;; their rows are compared.
   (def- eval-setop-core ((cfg s/DwExecConfig) (tables (map str c/DwTable))
                          (toks (pvec sp/SqlTok)) (lo i64) (hi i64) (depth i64)) -> (res/Result DwSqlResult s/DwErr)
     (let ((sop-pos (find-split-setop-lp toks lo hi 0 -1 -1)))
@@ -1658,10 +1760,10 @@
         (let* ((op (match (pvec-ref toks sop-pos) ((sp/TokIdent s0) (string-downcase s0)) (_ "")))
                (all-p (su/kw-p (su/tok-ref toks (fx+ sop-pos 1) hi) "all"))
                (r-lo (if all-p (fx+ sop-pos 2) (fx+ sop-pos 1))))
-          (match (eval-setop-core cfg tables toks lo sop-pos (fx+ depth 1))
+          (match (eval-setop-core cfg tables toks lo sop-pos depth)
             ((res/Err e) (res/Err e))
             ((res/Ok lqr)
-             (match (eval-setop-core cfg tables toks r-lo hi (fx+ depth 1))
+             (match (eval-setop-core cfg tables toks r-lo hi depth)
                ((res/Err e) (res/Err e))
                ((res/Ok rqr)
                 (let* ((ln (pvec-len (dwsqlresult-col-names lqr)))
@@ -1674,31 +1776,38 @@
                     ((not (setop-types-compat-p lr rr (dwsqlresult-col-types lqr) (dwsqlresult-col-types rqr) 0 ln))
                      (res/Err (s/DwErrTypeError "set operation operands have incompatible column types")))
                     (t
-                     (let* ((combined
-                              (cond
-                                ((equal op "union")
-                                 (let ((cat-r (append lr rr))) (if all-p cat-r (su/dedup-rows-lp cat-r (make-map) nil))))
-                                ((equal op "intersect")
-                                 (su/intersect-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
-                                ((equal op "except")
-                                 (su/except-rows-lp lr (su/count-row-mult rr (make-map)) all-p (make-map) nil))
-                                (t nil)))
-                            (comb-tys (su/infer-all-types combined 0 ln (pvec-empty))))
-                       (res/Ok (make-dwsqlresult (dwsqlresult-col-names lqr) comb-tys combined))))))))))))))
+                     (match (su/unify-setop-rows lr rr ln)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok u) (res/Ok (make-dwsqlresult (dwsqlresult-col-names lqr) (car u)
+                                                             (setop-combine op all-p (car (cdr u)) (cdr (cdr u))))))))))))))))))
 
-  ;; Execute top-level set operation peeling any single outer ORDER BY / LIMIT / OFFSET once.
+  ;; Number of top-level (paren depth 0) UNION / INTERSECT / EXCEPT keywords in toks[i..hi).
+  (def- count-setops-d0 ((toks (pvec sp/SqlTok)) (i i64) (hi i64) (d i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i hi) acc)
+      ((su/sym-p (pvec-ref toks i) "(") (count-setops-d0 toks (fx+ i 1) hi (fx+ d 1) acc))
+      ((su/sym-p (pvec-ref toks i) ")") (count-setops-d0 toks (fx+ i 1) hi (if (fx> d 0) (fx- d 1) 0) acc))
+      ((and (fx= d 0)
+            (or (su/kw-p (pvec-ref toks i) "union") (su/kw-p (pvec-ref toks i) "intersect") (su/kw-p (pvec-ref toks i) "except")))
+       (count-setops-d0 toks (fx+ i 1) hi d (fx+ acc 1)))
+      (t (count-setops-d0 toks (fx+ i 1) hi d acc))))
+
+  ;; Execute top-level set operation peeling any single outer ORDER BY / LIMIT / OFFSET once; a flat chain is capped
+  ;; at SQL-ENG-MAX-SETOP-OPERANDS operands (each level of the chain rescans it).
   (def- eval-setop ((cfg s/DwExecConfig) (tables (map str c/DwTable))
                     (toks (pvec sp/SqlTok)) (lo i64) (hi i64) (_sop-pos i64) (depth i64))
                    -> (res/Result DwSqlResult s/DwErr)
     (let* ((last-sop (find-last-any-setop toks lo hi 0 -1))
            (r-start (if (su/kw-p (su/tok-ref toks (fx+ last-sop 1) hi) "all") (fx+ last-sop 2) (fx+ last-sop 1)))
            (tail-p (find-tail-clause-d0 toks r-start hi)))
-      (match (eval-setop-core cfg tables toks lo tail-p depth)
-        ((res/Err e) (res/Err e))
-        ((res/Ok res-qr)
-         (if (fx< tail-p hi)
-           (parse-apply-tail toks tail-p hi nil res-qr)
-           (res/Ok res-qr))))))
+      (if (fx>= (count-setops-d0 toks lo tail-p 0 0) (SQL-ENG-MAX-SETOP-OPERANDS))
+        (res/Err (s/DwErrUnsupportedSql "set operation chain exceeds 256 operands"))
+        (match (eval-setop-core cfg tables toks lo tail-p depth)
+          ((res/Err e) (res/Err e))
+          ((res/Ok res-qr)
+           (if (fx< tail-p hi)
+             (parse-apply-tail toks tail-p hi nil res-qr)
+             (res/Ok res-qr)))))))
 
   ;; True iff tokens[lo..hi) contain APPROX_COUNT_DISTINCT or APPROX_QUANTILE before FROM.
   (def- has-sketch-fn-p ((toks (pvec sp/SqlTok)) (i i64) (hi i64)) -> bool

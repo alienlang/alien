@@ -1366,6 +1366,19 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
         al_num_eq(xa_list_len(vnames), 1)):
         r = xa_air_l_emit_sacc_inline(fname, xa_air_l_nth_or_nil(data, 8), head(vnames), st0)
         return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+    elif (al_num_eq(retcnt, 1) and
+        (rcc is None) and
+        al_num_eq(xa_list_len(vnames), 3) and
+        al_truthy(xa_air_l_std_getor_call_p(fname, xa_air_l_st_fnsigs(st0)))):
+        r = xa_air_l_emit1_attrs(
+            "r",
+            "val",
+            "call",
+            cons([sym("imm-sym"), fname], vargs),
+            [["std-getor", True]],
+            st0
+        )
+        return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     elif (al_truthy(eff_tail) and
         (not al_truthy(has_rg)) and
         al_truthy(rty_ok) and

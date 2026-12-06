@@ -173,7 +173,7 @@
                 (xav-a64-fx-p (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 63)
                 (xav-a64-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 63))
          "" (cat fn-name "@" (str idx) ": invalid tst-bm operand")))
-      ((csel csinc csinv csneg)
+      ((csel csinc csinv csneg fcsel-d)
        (if (and (fx= n 5) (xav-a64-reg31-p (nth 1 ins)) (xav-a64-reg31-p (nth 2 ins))
                 (xav-a64-reg31-p (nth 3 ins)) (xav-a64-cc-p (nth 4 ins)))
          "" (cat fn-name "@" (str idx) ": invalid csel operand")))
@@ -406,7 +406,7 @@
             str-rx str-rw str-rh str-rb str-rd str-rs str-rq
             stp-off stp-d-off stp-q-off stlr-x stlr-w stlr-h stlr-b
             ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-dx scvtf-dx
+            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv
@@ -451,7 +451,7 @@
             ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
             ldp-post ldp-off ldp-d-off ldp-q-off ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
             ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
-            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fmov-dd fmov-xd fcvtzs-xd
+            fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-xd fcvtzs-xd
             fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-xs fcvt-ds fcvt-sd
             cnt-8b addv-8b v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt
             v-orr v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv

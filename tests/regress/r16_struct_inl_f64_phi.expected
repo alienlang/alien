@@ -1,0 +1,1 @@
+((41 42 fast -3 9 2.5 "t" 7 -7.5) (1000000000000000000000000 1000000000000000000000001 slow -3 9 -0.0 nil -1 0.0) (err "Runtime type error\n") (err "Runtime type error\n") (err "Runtime type error\n") (1.0 nan -zero inf nan zero t t) (11.0 81.75 126.0 1.0 nan 1.0) (667.1521733160723 7553493 4000))

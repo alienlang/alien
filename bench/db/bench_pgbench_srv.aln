@@ -38,9 +38,14 @@
            (if stopped 0 1)
            (progn (print (at result 1)) 1)))))))
 
-;; Use the synchronous WAL path, without automatic checkpointing during the timed workload.
-(def- start ((dir str) (max-rows i64)) -> i64 (!actors !io !fs !fs-ro !try)
-  (match (sh/db-shard-start 0 (cat dir "/db") "0123456789abcdef" (stor/DurableTier2Sync) max-rows 0)
+;; Durability tier named on the command line: "buffered" is DurableWalBuffered (every commit's WAL record reaches
+;; the OS before the reply, no fdatasync), anything else DurableTier2Sync (fdatasync before the reply).
+(def- tier-of ((name str)) -> stor/DurabilityMode
+  (if (equal name "buffered") (stor/DurableWalBuffered) (stor/DurableTier2Sync)))
+
+;; Use the requested WAL durability tier, without automatic checkpointing during the timed workload.
+(def- start ((dir str) (max-rows i64) (tier str)) -> i64 (!actors !io !fs !fs-ro !try)
+  (match (sh/db-shard-start 0 (cat dir "/db") "0123456789abcdef" (tier-of tier) max-rows 0)
     ((res/Err e) (progn (print (cat "[FAIL] shard: " (dbt/db-err-msg e))) 1))
     ((res/Ok shard)
      (let* ((actor (sh/dbshard-pid shard))
@@ -52,9 +57,10 @@
          (if stopped (at result 1) 1)
          (progn (print (at result 1)) 1))))))
 
-;; Accept only the work directory and the configured maximum row count per table.
+;; Accept the work directory, the configured maximum row count per table and an optional tier (sync, buffered).
 (def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !try)
   (let ((args (sys-argv)))
-    (if (fx= (len args) 3)
-      (start (nth 1 args) (int (nth 2 args)))
-      (progn (print "usage: bench_pgbench_srv WORK_DIR MAX_ROWS") 2))))
+    (cond
+      ((fx= (len args) 3) (start (nth 1 args) (int (nth 2 args)) "sync"))
+      ((fx= (len args) 4) (start (nth 1 args) (int (nth 2 args)) (nth 3 args)))
+      (t (progn (print "usage: bench_pgbench_srv WORK_DIR MAX_ROWS [sync|buffered]") 2)))))

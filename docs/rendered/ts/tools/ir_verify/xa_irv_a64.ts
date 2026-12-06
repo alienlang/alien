@@ -707,6 +707,7 @@ function xavA64ChkInstG1(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("csinc"):
     case sym("csinv"):
     case sym("csneg"):
+    case sym("fcsel-d"):
     {
       if (((n === 5n) &&
         al_truthy(xavA64Reg31P(nth(1n, ins))) &&
@@ -1415,6 +1416,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
     case sym("scvtf-dx"):
@@ -1643,6 +1645,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("fmadd-d"):
     case sym("fmsub-d"):
     case sym("fcmp-d"):
+    case sym("fcsel-d"):
     case sym("fmov-dd"):
     case sym("fmov-xd"):
     case sym("fcvtzs-xd"):

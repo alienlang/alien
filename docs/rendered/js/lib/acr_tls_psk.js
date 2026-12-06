@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 26 fns, 3 structs | 0 effectful]
+// [Alien pure view (js) | 28 fns, 3 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -47,7 +47,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_psk
 
-// export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
+// export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-len, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
 
 // import acr_tls_crypto
 
@@ -123,54 +123,75 @@ function acr_tls_psk__tlsPskTicketKey32(raw) {
   }
 }
 
+/** Resumption PSK length (the suite's Hash.length): 48 for TLS_AES_256_GCM_SHA384, else 32. */
+/** @param {bigint} cipher @returns {bigint} */
+function acr_tls_psk__tlsPskLen(cipher) {
+  return tlsCipherHashLen(cipher);
+}
+
+/** Hash length of a secret: 48 for a SHA-384 secret, 32 for any other. */
+// local
+/** @param {string} secret @returns {bigint} */
+function acr_tls_psk__secretHl(secret) {
+  if ((al_len(secret) === 48n)) {
+    return 48n;
+  } else {
+    return 32n;
+  }
+}
+
 /**
- * Derive TLS 1.3 handshake secrets from an explicit 32-byte PSK (or zero-key for full handshake)
- * and X25519 shared secret (psk_dhe_ke forward secrecy).
+ * Derive cipher's TLS 1.3 handshake secrets and record keys from a Hash.length PSK ("" for a full handshake,
+ * which uses the all-zero PSK) and the (EC)DHE shared secret (psk_dhe_ke forward secrecy).
  */
-/** @param {string} psk @param {string} shared @param {string} chShHash @param {bigint} keyLen @returns {ReadonlyMap<string, string>} */
-function acr_tls_psk__tlsPskDeriveHsSecrets(psk, shared, chShHash, keyLen) {
-  const early = hkdfExtractImpl(zeroKey(), psk);
-  const derived = deriveSecretImpl(early, "derived", "");
-  const hs = hkdfExtractImpl(derived, shared);
-  const cHs = hkdfExpandLabelImpl(hs, "c hs traffic", chShHash, 32n);
-  const sHs = hkdfExpandLabelImpl(hs, "s hs traffic", chShHash, 32n);
+/** @param {string} psk @param {string} shared @param {string} chShHash @param {bigint} cipher @returns {ReadonlyMap<string, string>} */
+function acr_tls_psk__tlsPskDeriveHsSecrets(psk, shared, chShHash, cipher) {
+  const hl = tlsCipherHashLen(cipher);
+  const early = hkdfExtractH(hl, zeroBytes(hl), (al_equal(psk, "") ? zeroBytes(hl) : psk));
+  const derived = deriveSecretH(hl, early, "derived", "");
+  const hs = hkdfExtractH(hl, derived, shared);
+  const cHs = hkdfExpandLabelH(hl, hs, "c hs traffic", chShHash, hl);
+  const sHs = hkdfExpandLabelH(hl, hs, "s hs traffic", chShHash, hl);
   return new Map([
     [sym("hs-secret"), hs],
     [sym("c-hs"), cHs],
     [sym("s-hs"), sHs],
-    [sym("c-key"), hkdfExpandLabelImpl(cHs, "key", "", keyLen)],
-    [sym("c-iv"), hkdfExpandLabelImpl(cHs, "iv", "", 12n)],
-    [sym("s-key"), hkdfExpandLabelImpl(sHs, "key", "", keyLen)],
-    [sym("s-iv"), hkdfExpandLabelImpl(sHs, "iv", "", 12n)]
+    [sym("c-key"), tlsTrafficKey(cipher, cHs)],
+    [sym("c-iv"), tlsTrafficIv(cipher, cHs)],
+    [sym("s-key"), tlsTrafficKey(cipher, sHs)],
+    [sym("s-iv"), tlsTrafficIv(cipher, sHs)]
   ]);
 }
 
 /** Derive resumption_master_secret from handshake_secret and transcript hash through client Finished. */
 /** @param {string} hsSecret @param {string} fullTh @returns {string} */
 function acr_tls_psk__tlsPskResumptionMaster(hsSecret, fullTh) {
-  const derived = deriveSecretImpl(hsSecret, "derived", "");
-  const master = hkdfExtractImpl(derived, zeroKey());
-  return hkdfExpandLabelImpl(master, "res master", fullTh, 32n);
+  const hl = acr_tls_psk__secretHl(hsSecret);
+  const derived = deriveSecretH(hl, hsSecret, "derived", "");
+  const master = hkdfExtractH(hl, derived, zeroBytes(hl));
+  return hkdfExpandLabelH(hl, master, "res master", fullTh, hl);
 }
 
-/** Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, 32). */
+/** Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, Hash.length). */
 /** @param {string} resMaster @param {string} nonce @returns {string} */
 function acr_tls_psk__tlsPskFromNonce(resMaster, nonce) {
-  return hkdfExpandLabelImpl(resMaster, "resumption", nonce, 32n);
+  const hl = acr_tls_psk__secretHl(resMaster);
+  return hkdfExpandLabelH(hl, resMaster, "resumption", nonce, hl);
 }
 
-/** Derive the resumption PSK binder finished_key from a 32-byte PSK (RFC 8446 §4.2.11.2). */
+/** Derive the resumption PSK binder finished_key from a 32- or 48-byte PSK (RFC 8446 §4.2.11.2). */
 /** @param {string} psk @returns {string} */
 function acr_tls_psk__tlsPskBinderKey(psk) {
-  const early = hkdfExtractImpl(zeroKey(), psk);
-  const bkey = deriveSecretImpl(early, "res binder", "");
-  return hkdfExpandLabelImpl(bkey, "finished", "", 32n);
+  const hl = acr_tls_psk__secretHl(psk);
+  const early = hkdfExtractH(hl, zeroBytes(hl), psk);
+  const bkey = deriveSecretH(hl, early, "res binder", "");
+  return hkdfExpandLabelH(hl, bkey, "finished", "", hl);
 }
 
-/** Compute the 32-byte PSK binder HMAC over the truncated ClientHello transcript hash. */
+/** Compute the Hash.length PSK binder HMAC over the truncated ClientHello transcript hash. */
 /** @param {string} psk @param {string} truncTh @returns {string} */
 function acr_tls_psk__tlsPskComputeBinder(psk, truncTh) {
-  return hmacSha256(acr_tls_psk__tlsPskBinderKey(psk), truncTh);
+  return tlsHmac(acr_tls_psk__secretHl(psk), acr_tls_psk__tlsPskBinderKey(psk), truncTh);
 }
 
 /** Seal a server ticket blob with ChaCha20-Poly1305 under ticket-key and a 12-byte random nonce. */
@@ -191,16 +212,19 @@ function acr_tls_psk__tlsPskOpenServerTicket(ticketKey, blob, nowSec) {
     const nonce = al_sub(blob, 0n, 12n);
     const ct = al_sub(blob, 12n, al_len(blob));
     const pt = bytesChacha20Poly1305Open(ticketKey, nonce, "alien-tls13-ticket-v1", ct);
-    if (((pt === null) || (al_len(pt) < 60n) || (!(al_equal(al_sub(pt, 0n, 4n), "ATK1"))))) {
+    const pl = (((pt === null) || (al_len(pt) < 6n)) ? 32n : acr_tls_psk__tlsPskLen(u16BeAt(pt, 4n)));
+    if (((pt === null) ||
+      (al_len(pt) < al_wrap((28n + pl))) ||
+      (!(al_equal(al_sub(pt, 0n, 4n), "ATK1"))))) {
       return null;
     } else {
       const cipher = u16BeAt(pt, 4n);
       const issued = acr_tls_psk__u64BeAt(pt, 6n);
       const life = bytesU32beAt(pt, 14n);
       const ageAdd = bytesU32beAt(pt, 18n);
-      const psk = al_sub(pt, 22n, 54n);
-      const alen = u16BeAt(pt, 54n);
-      const pOff = al_wrap((56n + alen));
+      const psk = al_sub(pt, 22n, al_wrap((22n + pl)));
+      const alen = u16BeAt(pt, al_wrap((22n + pl)));
+      const pOff = al_wrap((al_wrap((24n + pl)) + alen));
       if (((life > acr_tls_psk__tlsPskMaxLifetime()) ||
         (life <= 0n) ||
         (issued < 0n) ||
@@ -209,7 +233,7 @@ function acr_tls_psk__tlsPskOpenServerTicket(ticketKey, blob, nowSec) {
         (al_wrap((pOff + 4n)) > al_len(pt)))) {
         return null;
       } else {
-        const alpn = al_sub(pt, 56n, pOff);
+        const alpn = al_sub(pt, al_wrap((24n + pl)), pOff);
         const plen = bytesU32beAt(pt, pOff);
         const pEnd = al_wrap((al_wrap((pOff + 4n)) + plen));
         if ((!(pEnd === al_len(pt)))) {
@@ -245,7 +269,9 @@ function acr_tls_psk__tlsPskBuildNst(lifetime, ageAdd, nonce, ticket) {
 /** @param {string} msg @param {string} resMaster @param {bigint} cipher @param {string} alpn @param {string} peerCert @param {bigint} nowSec @returns {(AcrTlsPsk__TLSClientTicket | null)} */
 function acr_tls_psk__tlsPskParseNst(msg, resMaster, cipher, alpn, peerCert, nowSec) {
   const n = al_len(msg);
-  if (((n < 17n) || (!(al_at(msg, 0n) === 4n)) || (!(al_len(resMaster) === 32n)))) {
+  if (((n < 17n) ||
+    (!(al_at(msg, 0n) === 4n)) ||
+    (!(al_len(resMaster) === acr_tls_psk__tlsPskLen(cipher))))) {
     return null;
   } else {
     const life = bytesU32beAt(msg, 4n);
@@ -294,16 +320,19 @@ function acr_tls_psk__tlsPskClientFreshP(tkt, nowSec) {
 /** Deserialize a TLSClientTicket from a binary string; returns nil if malformed or expired. */
 /** @param {string} s @param {bigint} nowSec @returns {(AcrTlsPsk__TLSClientTicket | null)} */
 function acr_tls_psk__tlsPskDecodeClientTicket(s, nowSec) {
-  if (((al_len(s) < 62n) || (!(al_equal(al_sub(s, 0n, 4n), "ACT1"))))) {
+  if (((al_len(s) < 62n) ||
+    (!(al_equal(al_sub(s, 0n, 4n), "ACT1"))) ||
+    (al_len(s) < al_wrap((30n + acr_tls_psk__tlsPskLen(u16BeAt(s, 4n))))))) {
     return null;
   } else {
     const cipher = u16BeAt(s, 4n);
+    const pl = acr_tls_psk__tlsPskLen(cipher);
     const recvAt = acr_tls_psk__u64BeAt(s, 6n);
     const life = bytesU32beAt(s, 14n);
     const ageAdd = bytesU32beAt(s, 18n);
-    const psk = al_sub(s, 22n, 54n);
-    const alen = u16BeAt(s, 54n);
-    const bOff = al_wrap((56n + alen));
+    const psk = al_sub(s, 22n, al_wrap((22n + pl)));
+    const alen = u16BeAt(s, al_wrap((22n + pl)));
+    const bOff = al_wrap((al_wrap((24n + pl)) + alen));
     if (((life <= 0n) ||
       (life > acr_tls_psk__tlsPskMaxLifetime()) ||
       (recvAt < 0n) ||
@@ -312,7 +341,7 @@ function acr_tls_psk__tlsPskDecodeClientTicket(s, nowSec) {
       (al_wrap((bOff + 2n)) > al_len(s)))) {
       return null;
     } else {
-      const alpn = al_sub(s, 56n, bOff);
+      const alpn = al_sub(s, al_wrap((24n + pl)), bOff);
       const blen = u16BeAt(s, bOff);
       const pOff = al_wrap((al_wrap((bOff + 2n)) + blen));
       if (((blen === 0n) || (al_wrap((pOff + 4n)) > al_len(s)))) {
@@ -348,18 +377,20 @@ function acr_tls_psk__tlsPskKexModesExt() {
 
 /**
  * Append psk_key_exchange_modes (45) + pre_shared_key (41, LAST extension!) to an existing ClientHello
- * message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello).
+ * message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello),
+ * hashed with the ticket suite's hash (binder length bl = Hash.length).
  */
 /** @param {string} chBase @param {AcrTlsPsk__TLSClientTicket} tkt @param {bigint} nowSec @param {string} transcriptPfx @returns {string} */
 function acr_tls_psk__tlsPskAppendChExt(chBase, tkt, nowSec, transcriptPfx) {
+  const bl = acr_tls_psk__tlsPskLen(acr_tls_psk__tlsclientticketCipher(tkt));
   const ageS = al_wrap((nowSec - acr_tls_psk__tlsclientticketReceivedAt(tkt)));
   const ageMs = ((ageS < 0n) ? 0n : al_wrap((ageS * 1000n)));
   const obfAge = (al_wrap((ageMs + acr_tls_psk__tlsclientticketAgeAdd(tkt))) & 4294967295n);
   const ident = acr_tls_psk__tlsclientticketTicket(tkt);
   const idEntry = (bytesU16Be(al_len(ident)) + ident + bytesU32Be(obfAge));
-  const pskExtLen = al_wrap((al_wrap((2n + al_len(idEntry))) + 35n));
+  const pskExtLen = al_wrap((al_wrap((2n + al_len(idEntry))) + al_wrap((3n + bl))));
   const pskPrefix = (acr_tls_psk__tlsPskKexModesExt() + bytesU16Be(41n) + bytesU16Be(pskExtLen) + bytesU16Be(al_len(idEntry)) + idEntry);
-  const addTotal = al_wrap((al_len(pskPrefix) + 35n));
+  const addTotal = al_wrap((al_len(pskPrefix) + al_wrap((3n + bl))));
   const sidLen = al_at(chBase, 38n);
   const csOff = al_wrap((39n + sidLen));
   const csLen = u16BeAt(chBase, csOff);
@@ -374,8 +405,8 @@ function acr_tls_psk__tlsPskAppendChExt(chBase, tkt, nowSec, transcriptPfx) {
     return chBase;
   } else {
     const truncCh = (bytesByte(1n) + bytesU24Be(newBodyLen) + al_sub(chBase, 4n, extLenOff) + bytesU16Be(newExtLen) + al_sub(chBase, al_wrap((extLenOff + 2n)), al_len(chBase)) + pskPrefix);
-    const binder = acr_tls_psk__tlsPskComputeBinder(acr_tls_psk__tlsclientticketPsk(tkt), sha256((transcriptPfx + truncCh)));
-    return (truncCh + bytesU16Be(33n) + bytesByte(32n) + binder);
+    const binder = acr_tls_psk__tlsPskComputeBinder(acr_tls_psk__tlsclientticketPsk(tkt), tlsHash(bl, (transcriptPfx + truncCh)));
+    return (truncCh + bytesU16Be(al_wrap((1n + bl))) + bytesByte(bl) + binder);
   }
 }
 
@@ -550,7 +581,7 @@ function acr_tls_psk__tlsPskSelectLoop(ids, binders, idx, ticketKey, truncTh, ci
  */
 /** @param {AcrTlsPsk__TLSChPsk} chPsk @param {string} ch @param {string} transcriptPfx @param {string} ticketKey @param {bigint} cipher @param {string} alpn @param {boolean} requireClient @param {bigint} nowSec @returns {([bigint, AcrTlsPsk__TLSServerTicket] | null)} */
 function acr_tls_psk__tlsPskSelectIdentity(chPsk, ch, transcriptPfx, ticketKey, cipher, alpn, requireClient, nowSec) {
-  const truncTh = sha256((transcriptPfx + al_sub(ch, 0n, acr_tls_psk__tlschpskTruncLen(chPsk))));
+  const truncTh = tlsTh(cipher, (transcriptPfx + al_sub(ch, 0n, acr_tls_psk__tlschpskTruncLen(chPsk))));
   return acr_tls_psk__tlsPskSelectLoop(acr_tls_psk__tlschpskIdentities(chPsk), acr_tls_psk__tlschpskBinders(chPsk), 0n, ticketKey, truncTh, cipher, alpn, requireClient, nowSec);
 }
 

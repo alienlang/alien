@@ -68,10 +68,10 @@
   (exchange port pin (lambda ((c tls/TLSConnection)) -> (? tls/TLSConnection) (write-pieces c wire 0 step))))
 
 ;; Handler: answers the path, the X-Pad length and the body so the client can check the parsed request exactly.
-(def- (echo-handler v w) ((req0 (map sym v))) -> (map sym w) !io
-  (let* ((req (if (fx= 0 1) 'req req0))
-         (hdrs (get req ':headers))
-         (pad (get-or hdrs "x-pad" "")))
+(def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut !io
+  (let* ((hdrs (get req ':headers))
+         (pad0 (get-or hdrs "x-pad" ""))
+         (pad (if (stringp pad0) pad0 "")))
     (http/acr-http-text 200 (cat "path=" (get req ':path) " pad=" (str (len pad)) " body=" (get req ':body)))))
 
 ;; A request with an n-byte X-Pad header, the given Connection header and a Content-Length body.
@@ -241,12 +241,9 @@
   (let* ((opts (map ':accept-poll-ms 50 ':read-timeout-ms 30000 ':max-header-bytes 262144))
          (small (map ':accept-poll-ms 50 ':read-timeout-ms 30000 ':max-header-bytes 256))
          (huge (map ':accept-poll-ms 50 ':read-timeout-ms 30000 ':max-header-bytes 4194304))
-         (hs (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (echo-handler req))
-               cert seed opts))
-         (ls (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (echo-handler req))
-               cert seed small))
-         (gs (http/acr-https-serve-opts 0 (lambda ((req (map sym str))) -> (map sym str) (echo-handler req))
-               cert seed huge))
+         (hs (http/acr-https-serve-opts 0 echo-handler cert seed opts))
+         (ls (http/acr-https-serve-opts 0 echo-handler cert seed small))
+         (gs (http/acr-https-serve-opts 0 echo-handler cert seed huge))
          (hp (http/acr-http-port hs))
          (lp (http/acr-http-port ls)))
     (test-one-byte-records hp pin)

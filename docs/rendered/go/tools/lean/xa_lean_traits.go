@@ -182,7 +182,7 @@ func alDel(m any, k any) map[any]any {
 func xalT9cCheckPlainArgs(hn string, atys []any, ctx []any) XalRespair {
 	caller := alAt(ctx, 5)
 	if alHas(alAt(ctx, 8), hn) {
-		return xalT9cCheckPsig(hn, alGet(alAt(ctx, 8), hn), atys, caller)
+		return xalT9cCheckPsig(hn, alGet(alAt(ctx, 8), hn), atys, caller, alAt(ctx, 9))
 	} else if alTruthy(xalT9cOperandOpP(hn)) {
 		if alTruthy(xalT9cSomeCallerTvP(atys, caller)) {
 			return alCons(nil, alCat("Trait error: ", hn, " takes a value of a caller type variable inside a constrained generic"))
@@ -221,7 +221,8 @@ func xalT9cOperandOpP(hn string) bool {
 		alEqual(hn, ">=") ||
 		alEqual(hn, "cat") ||
 		alEqual(hn, "string-append") ||
-		alEqual(hn, "string-length"))
+		alEqual(hn, "string-length") ||
+		alTruthy(xat9NumericOpP(hn)))
 }
 
 // True when some type in `tys` mentions a caller type variable.
@@ -252,16 +253,16 @@ func xalT9cTyMentionsCallerTvP(ty any, caller map[string]any) bool {
 // Walks one call's argument types against a plain callee's declared `(type . annotation)` parameters: an argument
 // whose type mentions a caller type variable must match a parameter annotated at anything but `any`.
 // local
-func xalT9cCheckPsig(hn string, ps []any, atys []any, caller map[string]any) XalRespair {
+func xalT9cCheckPsig(hn string, ps []any, atys []any, caller map[string]any, sigs map[AlSym]any) XalRespair {
 	if ((!pairp(ps)) || (!pairp(atys))) {
 		return alCons(true, true)
 	} else if ((!(alTail(alHead(ps)) == nil)) &&
-		(!alTruthy(xalT9cAnyAnnP(alTail(alHead(ps))))) &&
+		(!(alTruthy(xalT9cDynamicAnnP(xat9ExpandAnn(alTail(alHead(ps)), sigs, map[any]any{}))))) &&
 		alTruthy(xalT9cTyMentionsCallerTvP(alHead(atys), caller)) &&
 		(!((!(alHead(alHead(ps)) == nil)) && alTruthy(xalT9cTyCompatP(alHead(alHead(ps)), alHead(atys)))))) {
 		return alCons(nil, alCat("Trait error: an argument to ", hn, " of a caller type variable does not have its declared type", " inside a constrained generic"))
 	} else {
-		return xalT9cCheckPsig(hn, alTail(ps), alTail(atys), caller)
+		return xalT9cCheckPsig(hn, alTail(ps), alTail(atys), caller, sigs)
 	}
 }
 
@@ -303,7 +304,8 @@ func xalT9cBindTy(nm any, ann any, dty any, ity any, ctx []any) XalRespair {
 		return alCons(true, dty)
 	} else if ((!(dty == nil)) && (!(ity == nil)) && alTruthy(xalT9cTyCompatP(dty, ity))) {
 		return alCons(true, dty)
-	} else if (alTruthy(xalT9cTyMentionsCallerTvP(ity, alAt(ctx, 5))) && (!alTruthy(xalT9cAnyAnnP(ann)))) {
+	} else if (alTruthy(xalT9cTyMentionsCallerTvP(ity, alAt(ctx, 5))) &&
+		(!(alTruthy(xalT9cDynamicAnnP(xat9ExpandAnn(ann, alAt(ctx, 9), xat9Vars(mapKeys(alAt(ctx, 5)), map[any]any{}))))))) {
 		return alCons(nil, alCat("Trait error: typed binding ", stringDowncase(alStr(nm)), " declares another type than its value", " of a caller type variable inside a constrained generic"))
 	} else {
 		return alCons(true, nil)
@@ -313,18 +315,18 @@ func xalT9cBindTy(nm any, ann any, dty any, ity any, ctx []any) XalRespair {
 // Rewrites one binding list, rejecting binders that shadow trait methods or generics and extending the environment;
 // `let*` sees earlier binders while `let` and `par-let` evaluate initializers in the outer scope.
 // local
-func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ctx []any, acc []any) XalRespair {
+func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ictx []any, cctx []any, acc []any) XalRespair {
 	if (!pairp(bs)) {
-		return alCons(true, []any{reverse(acc), cur})
+		return alCons(true, []any{reverse(acc), cur, cctx})
 	} else if (!(pairp(alHead(bs)) &&
 		alTruthy(xalProperListP(alHead(bs))) &&
 		(xalProperListLen(alHead(bs)) == 2))) {
-		return xalT9cRwBinds(alTail(bs), ienv, cur, seq, ctx, alCons(alHead(bs), acc))
+		return xalT9cRwBinds(alTail(bs), ienv, cur, seq, ictx, cctx, alCons(alHead(bs), acc))
 	} else {
 		b := alHead(bs)
 		bv := alHead(b)
 		return xalLetOk(
-			(ir(xalT9cRw(nth(1, b), ienv, ctx)))(),
+			(ir(xalT9cRw(nth(1, b), ienv, ictx)))(),
 			func() any {
 				typed := alAnd(
 					pairp(bv),
@@ -347,16 +349,16 @@ func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ct
 					}
 				}()
 				return xalLetOk(
-					(_sh(func() any { if (nm == nil) { return alCons(true, true) }; return xalT9cCheckShadow([]any{nm}, ctx) }()))(
+					(_sh(func() any { if (nm == nil) { return alCons(true, true) }; return xalT9cCheckShadow([]any{nm}, ictx) }()))(
 						ty(
 							func() any {
 								if alTruthy(typed) {
 									return xalT9cBindTy(
 										nm,
 										nth(1, bv),
-										xalT9cTyOf(nth(1, bv), alAt(ctx, 5), alAt(ctx, 7)),
+										xalT9cTyOf(nth(1, bv), alAt(ictx, 5), alAt(ictx, 7)),
 										alAt(ir, 1),
-										ctx,
+										ictx,
 									)
 								} else {
 									return alCons(true, alAt(ir, 1))
@@ -366,12 +368,14 @@ func xalT9cRwBinds(bs any, ienv map[string]any, cur map[string]any, seq bool, ct
 					),
 					func() any {
 						ncur := func() any { if (nm == nil) { return cur }; return alPut(cur, stringDowncase(alStr(nm)), ty) }()
+						ncctx := func() any { if (nm == nil) { return cctx }; return xalT9cDropGuarded([]any{nm}, cctx) }()
 						return xalT9cRwBinds(
 							alTail(bs),
 							func() any { if alTruthy(seq) { return ncur }; return ienv }(),
 							ncur,
 							seq,
-							ctx,
+							func() any { if alTruthy(seq) { return ncctx }; return ictx }(),
+							ncctx,
 							alCons([]any{bv, alAt(ir, 0)}, acc),
 						)
 					}(),
@@ -405,9 +409,9 @@ func xalT9cRwLet(e any, env map[string]any, ctx []any, seq bool) XalRespair {
 		return xalT9cRwPlain(e, xalT9cHead(e), env, ctx)
 	} else {
 		return xalLetOk(
-			(br(xalT9cRwBinds(alHead(alTail(e)), env, env, seq, ctx, nil)))(),
+			(br(xalT9cRwBinds(alHead(alTail(e)), env, env, seq, ctx, ctx, nil)))(),
 			xalLetOk(
-				(body(xalT9cRwBody(alTail(alTail(e)), alAt(br, 1), ctx, nil, nil)))(),
+				(body(xalT9cRwBody(alTail(alTail(e)), alAt(br, 1), alAt(br, 2), nil, nil)))(),
 				alCons(true, []any{alCons(alHead(e), alCons(alAt(br, 0), alAt(body, 0))), alAt(body, 1)}),
 			),
 		)
@@ -421,7 +425,9 @@ func xalT9cRwLambda(e any, env map[string]any, ctx []any) XalRespair {
 		return alCons(true, []any{e, nil})
 	} else {
 		ps := alHead(alTail(e))
+		bnames := xalT9cBinderNames(ps, nil)
 		nenv := xalT9cClearPat([]any{ps}, env)
+		lctx := xalT9cDropGuarded(bnames, ctx)
 		rest := alTail(alTail(e))
 		sp := xalT9cSplitAt(
 			rest,
@@ -429,7 +435,7 @@ func xalT9cRwLambda(e any, env map[string]any, ctx []any) XalRespair {
 			nil,
 		)
 		return xalLetOk(
-			(_sh(xalT9cCheckShadow(xalT9cBinderNames(ps, nil), ctx)))(body(xalT9cRwList(alTail(sp), nenv, ctx, nil))),
+			(_sh(xalT9cCheckShadow(bnames, ctx)))(body(xalT9cRwList(alTail(sp), nenv, lctx, nil))),
 			alCons(true, []any{alCons(alHead(e), alCons(ps, xalAppendFast(alHead(sp), body))), nil}),
 		)
 	}
@@ -441,11 +447,13 @@ func xalT9cRwBind(e any, env map[string]any, ctx []any) XalRespair {
 	if (!(pairp(alTail(e)) && pairp(alTail(alTail(e))))) {
 		return xalT9cRwPlain(e, xalT9cHead(e), env, ctx)
 	} else {
+		bnames := xalT9cBinderNames(alHead(alTail(e)), nil)
 		nenv := xalT9cClearPat([]any{alHead(alTail(e))}, env)
+		bctx := xalT9cDropGuarded(bnames, ctx)
 		return xalLetOk(
-			(_sh(xalT9cCheckShadow(xalT9cBinderNames(alHead(alTail(e)), nil), ctx)))(
+			(_sh(xalT9cCheckShadow(bnames, ctx)))(
 				pr(xalT9cRw(nth(2, e), env, ctx)),
-				body(xalT9cRwList(alTail(alTail(alTail(e))), nenv, ctx, nil)),
+				body(xalT9cRwList(alTail(alTail(alTail(e))), nenv, bctx, nil)),
 			),
 			alCons(true, []any{alCons(alHead(e), alCons(alHead(alTail(e)), alCons(alAt(pr, 0), body))), nil}),
 		)
@@ -464,11 +472,13 @@ func xalT9cRwClauses(cls any, env map[string]any, ctx []any, acc []any) XalRespa
 		if (alAt(sp, 0) == nil) {
 			return xalT9cRwClauses(alTail(cls), env, ctx, alCons(alHead(cls), acc))
 		} else {
+			pnames := xalT9cPatNames([]any{alAt(sp, 1)}, nil)
 			nenv := xalT9cClearPat([]any{alAt(sp, 1)}, env)
+			cctx := xalT9cDropGuarded(pnames, ctx)
 			return xalLetOk(
-				(_sh(xalT9cCheckShadow(xalT9cPatNames([]any{alAt(sp, 1)}, nil), ctx)))(
-					gr(func() any { if alTruthy(alAt(sp, 2)) { return xalT9cRw(alAt(sp, 3), nenv, ctx) }; return alCons(true, []any{nil, nil}) }()),
-					br(xalT9cRwList(alAt(sp, 4), nenv, ctx, nil)),
+				(_sh(xalT9cCheckShadow(pnames, ctx)))(
+					gr(func() any { if alTruthy(alAt(sp, 2)) { return xalT9cRw(alAt(sp, 3), nenv, cctx) }; return alCons(true, []any{nil, nil}) }()),
+					br(xalT9cRwList(alAt(sp, 4), nenv, cctx, nil)),
 				),
 				xalT9cRwClauses(
 					alTail(cls),
@@ -551,9 +561,10 @@ func xalT9cRwCond(e any, env map[string]any, ctx []any) XalRespair {
 }
 
 // Infers a trait call's receiver type across every parameter whose trait type is `tvlow`, failing closed if
-// any such argument has an unknown type or disagrees with another receiver position.
+// any such argument has an unknown type or disagrees with another receiver position. Accepts a bare `nil`
+// literal as the false value once a preceding receiver established `bool`, matching the compiler.
 // local
-func xalT9cFindReceiverTy(tps any, atys []any, tvlow string, cur any, hn string) XalRespair {
+func xalT9cFindReceiverTy(tps any, args any, atys []any, tvlow string, cur any, hn string) XalRespair {
 	if ((!pairp(tps)) || (atys == nil)) {
 		if (cur == nil) {
 			return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn, ": the receiver type cannot be inferred"))
@@ -563,15 +574,31 @@ func xalT9cFindReceiverTy(tps any, atys []any, tvlow string, cur any, hn string)
 	} else {
 		pty := nth(1, alHead(tps))
 		if (!(symbolp(pty) && (!(pty == nil)) && alEqual(stringDowncase(alStr(pty)), tvlow))) {
-			return xalT9cFindReceiverTy(alTail(tps), alTail(atys), tvlow, cur, hn)
+			return xalT9cFindReceiverTy(
+				alTail(tps),
+				func() any { if pairp(args) { return alTail(args) }; return nil }(),
+				alTail(atys),
+				tvlow,
+				cur,
+				hn,
+			)
 		} else {
 			aty := alHead(atys)
-			if ((aty == nil) || ((!stringp(aty)) && (!pairp(aty)))) {
+			if (alEqual(cur, "bool") && pairp(args) && (alHead(args) == nil)) {
+				return xalT9cFindReceiverTy(alTail(tps), alTail(args), alTail(atys), tvlow, cur, hn)
+			} else if ((aty == nil) || ((!stringp(aty)) && (!pairp(aty)))) {
 				return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn, ": the receiver type cannot be inferred"))
 			} else if ((!(cur == nil)) && (!(alEqual(xalT9cTyKey(cur), xalT9cTyKey(aty))))) {
 				return alCons(nil, alCat("Trait error: inconsistent receiver types in trait method call ", hn))
 			} else {
-				return xalT9cFindReceiverTy(alTail(tps), alTail(atys), tvlow, aty, hn)
+				return xalT9cFindReceiverTy(
+					alTail(tps),
+					func() any { if pairp(args) { return alTail(args) }; return nil }(),
+					alTail(atys),
+					tvlow,
+					aty,
+					hn,
+				)
 			}
 		}
 	}
@@ -592,25 +619,42 @@ func xalT9cRwTraitCall(e any, hn string, env map[string]any, ctx []any) XalRespa
 		return alCons(nil, alCat("Trait error: trait method ", hn, " has no receiver argument"))
 	} else {
 		return xalLetOk(
-			(ar(xalT9cRwArgs(alTail(e), env, ctx, nil, nil)))(rty(xalT9cFindReceiverTy(alAt(tm, 1), alAt(ar, 1), stringDowncase(alStr(alAt(trec, 1))), nil, hn))),
+			(ar(xalT9cRwArgs(alTail(e), env, ctx, nil, nil)))(
+				rty(
+					xalT9cFindReceiverTy(
+						alAt(tm, 1),
+						alTail(e),
+						alAt(ar, 1),
+						stringDowncase(alStr(alAt(trec, 1))),
+						nil,
+						hn,
+					),
+				),
+			),
 			func() any {
+				tvlow := stringDowncase(alStr(alAt(trec, 1)))
 				rkey := xalT9cTyKey(rty)
-				rsub := alPut(map[any]any{}, stringDowncase(alStr(alAt(trec, 1))), xalT9cTyExpr(rty))
+				rsub := alPut(map[any]any{}, tvlow, xalT9cTyExpr(rty))
 				rt := xalT9cTyOf(xalT9cSubst(alAt(tm, 2), rsub), alAt(ctx, 5), alAt(ctx, 7))
-				if (stringp(rty) && alHas(alAt(ctx, 5), rty)) {
-					if (!(alTruthy(xalT9cStrMemP(tlow, alGet(alAt(ctx, 5), rty))))) {
-						return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn, ": type variable ", rty, " is not constrained by trait ", tlow))
-					} else {
-						return alCons(true, []any{alCons(alHead(e), alAt(ar, 0)), rt})
-					}
-				} else if (!(alTruthy(xalT9cConcreteTyP(rty, alAt(ctx, 7))) ||
-					alTruthy(xalT9cContainerTyP(rty, alAt(ctx, 7))))) {
-					return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn))
-				} else if (!(alHas(alAt(ctx, 2), alCat(tlow, "/", rkey)))) {
-					return alCons(nil, alCat("Trait error: missing impl of trait ", tlow, " for ", rkey))
-				} else {
-					return alCons(true, []any{alCons(xalT9cImplName(tlow, rkey, hn), alAt(ar, 0)), rt})
-				}
+				return xalLetOk(
+					(_nr(func() any { if alEq(alAt(ctx, 6), alSym("check")) { return xalT9cCheckTraitNonrecv(alAt(tm, 1), alAt(ar, 1), tvlow, rsub, ctx, hn) }; return alCons(true, true) }()))(),
+					func() any {
+						if (stringp(rty) && alHas(alAt(ctx, 5), rty)) {
+							if (!(alTruthy(xalT9cStrMemP(tlow, alGet(alAt(ctx, 5), rty))))) {
+								return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn, ": type variable ", rty, " is not constrained by trait ", tlow))
+							} else {
+								return alCons(true, []any{alCons(alHead(e), alAt(ar, 0)), rt})
+							}
+						} else if (!(alTruthy(xalT9cConcreteTyP(rty, alAt(ctx, 7))) ||
+							alTruthy(xalT9cContainerTyP(rty, alAt(ctx, 7))))) {
+							return alCons(nil, alCat("Trait error: unconstrained trait method call ", hn))
+						} else if (!(alHas(alAt(ctx, 2), alCat(tlow, "/", rkey)))) {
+							return alCons(nil, alCat("Trait error: missing impl of trait ", tlow, " for ", rkey))
+						} else {
+							return alCons(true, []any{alCons(xalT9cImplName(tlow, rkey, hn), alAt(ar, 0)), rt})
+						}
+					}(),
+				)
 			}(),
 		)
 	}
@@ -1537,7 +1581,10 @@ func xalT9cCheckGenCall(e any, hn string, env map[string]any, ctx []any) XalResp
 			func() any {
 				tvset := xalT9cTvset(alAt(g, 2), map[any]any{})
 				return xalLetOk(
-					(sol(xalT9cSolve(alAt(g, 4), alAt(ar, 1), tvset, alAt(ctx, 5), alAt(ctx, 7), map[any]any{})))(_ck(xalT9cCheckSol(alAt(g, 2), sol, alAt(ctx, 5), alAt(ctx, 2), hn))),
+					(sol(xalT9cSolve(alAt(g, 4), alAt(ar, 1), tvset, alAt(ctx, 5), alAt(ctx, 7), map[any]any{})))(
+						_ck(xalT9cCheckSol(alAt(g, 2), sol, alAt(ctx, 5), alAt(ctx, 2), hn)),
+						_nv(xalT9cCheckGenNonvar(alAt(g, 4), alAt(ar, 1), tvset, ctx, hn)),
+					),
 					func() any {
 						sig := alAt(g, 5)
 						rawRt := func() any { if (pairp(sig) && alEq(alHead(sig), alSym("->")) && pairp(alTail(sig))) { return alHead(alTail(sig)) }; return nil }()
@@ -1739,9 +1786,11 @@ func xalT9cRwDefBody(xs any, env map[string]any, ctx []any, retTy any, acc []any
 		return alCons(true, xalRevAppend(acc, xs))
 	} else {
 		e := alHead(xs)
-		eenv := func() any { if ((!(retTy == nil)) && alEqual(xalT9cHead(e), "ensures")) { return alPut(env, "result", retTy) }; return env }()
+		isEns := alEqual(xalT9cHead(e), "ensures")
+		eenv := func() any { if ((!(retTy == nil)) && alTruthy(isEns)) { return alPut(env, "result", retTy) }; return env }()
+		ectx := func() any { if alTruthy(isEns) { return xalT9cDropGuarded([]any{alSym("result")}, ctx) }; return ctx }()
 		return xalLetOk(
-			(r(xalT9cRw(e, eenv, ctx)))(),
+			(r(xalT9cRw(e, eenv, ectx)))(),
 			xalT9cRwDefBody(alTail(xs), env, ctx, retTy, alCons(alAt(r, 0), acc)),
 		)
 	}
@@ -1796,6 +1845,9 @@ func xalT9cMaskCtx(ctx []any, hdr any) []any {
 			alAt(ctx, 6),
 			xalT9cMaskMts(alTail(hdr), alAt(ctx, 7)),
 			alAt(ctx, 8),
+			alAt(ctx, 9),
+			alAt(ctx, 10),
+			alAt(ctx, 11),
 		}
 	}
 }
@@ -1837,6 +1889,8 @@ func xalT9cResolveDef(f any, ctx []any) XalRespair {
 			},
 		)
 		env := xalT9cParamEnv(nth(2, f), alAt(dctx, 5), alAt(dctx, 7), map[any]any{})
+		gp := func() any { if (alTruthy(alAt(dctx, 11)) && symbolp(alHead(alTail(f)))) { return xalT9cGuardedParams(nth(2, f), alAt(dctx, 5), alAt(dctx, 7), map[any]any{}) }; return map[any]any{} }()
+		bctx := func() any { if (alLen(gp) == 0) { return dctx }; return xalT9cWithGuarded(dctx, gp) }()
 		return xalLetOk(
 			(_sh(xalT9cCheckShadow(xalT9cBinderNames(nth(2, f), nil), dctx)))(
 				ps2(xalT9cRwParams(nth(2, f), env, dctx, nil)),
@@ -1844,7 +1898,13 @@ func xalT9cResolveDef(f any, ctx []any) XalRespair {
 					func() any {
 						if alTruthy(isRef) {
 							return xalLetOk(
-								(pr(xalT9cRw(alHead(alTail(rawRt)), alPut(env, "result", retTy), dctx)))(),
+								(pr(
+									xalT9cRw(
+										alHead(alTail(rawRt)),
+										alPut(env, "result", retTy),
+										xalT9cDropGuarded([]any{alSym("result")}, bctx),
+									),
+								))(),
 								alCons(true, []any{alSym("->"), []any{alHead(rawRt), alAt(pr, 0)}}),
 							)
 						} else {
@@ -1852,7 +1912,7 @@ func xalT9cResolveDef(f any, ctx []any) XalRespair {
 						}
 					}(),
 				),
-				body(xalT9cRwDefBody(alTail(sp2), env, dctx, retTy, nil)),
+				body(xalT9cRwDefBody(alTail(sp2), env, bctx, retTy, nil)),
 			),
 			alCons(true, alCons(alHead(f), alCons(alHead(alTail(f)), alCons(ps2, xalAppendFast(sp1b, xalAppendFast(alHead(sp2), body)))))),
 		)
@@ -1919,6 +1979,9 @@ func xalT9cCheckGeneric(g []any, ctx []any) XalRespair {
 		alSym("check"),
 		alAt(ctx, 7),
 		alAt(ctx, 8),
+		alAt(ctx, 9),
+		map[any]any{},
+		nil,
 	}
 	env := xalT9cParamEnv(alAt(g, 4), tvmap, alAt(ctx, 7), map[any]any{})
 	sig := alAt(g, 5)
@@ -1926,6 +1989,7 @@ func xalT9cCheckGeneric(g []any, ctx []any) XalRespair {
 	return xalLetOk(
 		(_sh(xalT9cCheckShadow(xalT9cBinderNames(alAt(g, 4), nil), cctx)))(
 			_rp(xalT9cRwParams(alAt(g, 4), env, cctx, nil)),
+			_rw(xalT9cCheckGenericRaw(g, tvmap, cctx)),
 			_r(xalT9cRwDefBody(alAt(g, 6), env, cctx, retTy, nil)),
 		),
 		alCons(true, true),
@@ -2098,19 +2162,35 @@ func xalT9cRun(forms0 any) XalRespair {
 														xalLetOk(
 															(ginst(xalT9cExpandAll(alAt(cr, 3), alAt(cr, 0), cands, 64, nil)))(),
 															func() any {
-																out := xalT9cRebuild(forms, alAt(cr, 1), ginst, nil)
-																ctx := []any{
-																	owners,
-																	traits,
-																	alAt(cr, 0),
-																	alAt(cr, 2),
-																	xalT9cDefretSops(mapKeys(sops), sops, xalT9cDefret(out, mts, map[any]any{})),
-																	map[any]any{},
-																	alSym("rw"),
-																	mts,
-																	xalT9cPsigs(forms, mts, map[any]any{}),
+																tsigs := xat9Signatures(forms, map[any]any{})
+																aerr := xat9AliasError(tsigs)
+																if alTruthy(aerr) {
+																	return alCons(nil, aerr)
+																} else {
+																	out := xalT9cRebuild(forms, alAt(cr, 1), ginst, nil)
+																	psigs := xalT9cPsigs(forms, mts, map[any]any{})
+																	canFoldFn := (!(alHas(decls, "functionp") ||
+																		alHas(owners, "functionp") ||
+																		alHas(alAt(cr, 2), "functionp") ||
+																		alHas(psigs, "functionp") ||
+																		alHas(tsigs, alSym("functionp")) ||
+																		alTruthy(xalT9cMacroOrPrognDefinesP(forms, "functionp"))))
+																	ctx := []any{
+																		owners,
+																		traits,
+																		alAt(cr, 0),
+																		alAt(cr, 2),
+																		xalT9cDefretSops(mapKeys(sops), sops, xalT9cDefret(out, mts, map[any]any{})),
+																		map[any]any{},
+																		alSym("rw"),
+																		mts,
+																		psigs,
+																		tsigs,
+																		map[any]any{},
+																		canFoldFn,
+																	}
+																	return xalLetOk((_c(xalT9cCheckGenerics(alAt(cr, 3), ctx)))(), xalT9cResolveForms(out, ctx, nil))
 																}
-																return xalLetOk((_c(xalT9cCheckGenerics(alAt(cr, 3), ctx)))(), xalT9cResolveForms(out, ctx, nil))
 															}(),
 														),
 													)

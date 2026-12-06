@@ -3080,7 +3080,13 @@ pub fn xa_air_opt_l_sbpos_safe_op_p(op: Val) -> Val {
                                             (op == "l.fle") ||
                                             (
                                                 (op == "l.fgt") ||
-                                                ((op == "l.fge") || ((op == "l.fne") || ((op == "l.f64.to.i64") || (op == "l.f64.bits"))))
+                                                (
+                                                    (op == "l.fge") ||
+                                                    (
+                                                        (op == "l.fne") ||
+                                                        ((op == "l.f64.to.i64") || ((op == "l.f64.bits") || ((op == "l.fmin") || (op == "l.fmax"))))
+                                                    )
+                                                )
                                             )
                                         )
                                     )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -181,10 +181,11 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_14 = xa_sb_put("rt_aead_hw_probe", ["rt_aead_hw_probe", None, 1], __th_13)
     __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", None, 1], __th_14)
     __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", None, 1], __th_15)
-    __th_17 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_16)
-    __th_18 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_17)
-    __th_19 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_18)
-    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_19)
+    __th_17 = xa_sb_put("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", None, 1], __th_16)
+    __th_18 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_17)
+    __th_19 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_18)
+    __th_20 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_19)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_20)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -196,6 +197,18 @@ def xa_air_rt_target_x64_sysv_p(target):
         )
         if stringp(target)
         else None
+    )
+
+# True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
+# AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
+def xa_air_rt_target_a64_hw_aead_p(target):
+    ch = xa_air_rt_target_chain(target)
+    return (
+        al_bool((not (xa_air_rt_in_list_p("aarch64", ch) is None))) and
+        (
+            al_bool((xa_air_rt_in_list_p("windows", ch) is None)) and
+            al_bool((not al_truthy(xa_air_rt_target_apple_p(target))))
+        )
     )
 
 # True when `target` (string or target descriptor) uses x86-64 SysV ABI for BMI2 LEB128 HW leaves.
@@ -240,11 +253,7 @@ def xa_air_rt_full_merged_forms_for(target):
         return xa_append_fast(dlist, routines)
     else:
         f0 = xa_air_rt_full_merged_forms()
-        f1 = (
-            f0
-            if al_truthy(xa_air_rt_target_x64_sysv_p(target))
-            else xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())
-        )
+        f1 = (f0 if al_truthy(xa_air_rt_target_x64_sysv_p(target)) else (xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()) if al_truthy(xa_air_rt_target_a64_hw_aead_p(target)) else xa_append_fast(f0, xa_air_rt_w1d_aead_nonx64_stubs())))
         if al_truthy(xa_air_rt_target_x64_sysv_bmi2_p(target)):
             return f1
         else:
@@ -690,6 +699,8 @@ def xa_air_rt_bclo_table():
         ["bytes_aes128_ecb_block", 2],
         ["bytes_aes128_gcm_seal", 4],
         ["bytes_aes128_gcm_open", 4],
+        ["bytes_aes256_gcm_seal", 4],
+        ["bytes_aes256_gcm_open", 4],
         ["bytes_chacha20_poly1305_seal", 4],
         ["bytes_chacha20_poly1305_open", 4],
         ["strbuf_push_f64", 2],
@@ -1891,6 +1902,7 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_aead_hw_probe",
         "rt_aead_aes128_ecb_hw",
         "rt_aead_aes128_gcm_hw",
+        "rt_aead_aes256_gcm_hw",
         "rt_aead_chacha20_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
@@ -2209,6 +2221,7 @@ def xa_air_rt_m4b_selftest():
             al_equal(tail(xa_sb_get("rt_aead_hw_probe", lmap)), ["rt_aead_hw_probe", None, 1]) and
             al_equal(tail(xa_sb_get("rt_aead_aes128_ecb_hw", lmap)), ["rt_aead_aes128_ecb_hw", None, 1]) and
             al_equal(tail(xa_sb_get("rt_aead_aes128_gcm_hw", lmap)), ["rt_aead_aes128_gcm_hw", None, 1]) and
+            al_equal(tail(xa_sb_get("rt_aead_aes256_gcm_hw", lmap)), ["rt_aead_aes256_gcm_hw", None, 1]) and
             al_equal(tail(xa_sb_get("rt_aead_chacha20_avx2", lmap)), ["rt_aead_chacha20_avx2", None, 1]))
         else cons("full fn-lbl-map check failed", e1)
     )

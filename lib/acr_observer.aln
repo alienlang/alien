@@ -116,16 +116,13 @@
     (sup-dead-queue-len i64)
     (monitored-count i64))
 
-  ;; Opaque HTTP server handle map returned by lib/acr_http.aln.
-  (type HttpSrvHandle (map sym (or i64 ObsTargetPid)))
-
   ;; Running observer instance handle returned by observer-start / observer-start-opts. router is the
   ;; stable, crash-free forwarder that owns the engine supervisor and always targets the live engine.
   (struct Observer
     (router (pid ObsCmd))
     (http-port i64)
     (ws-port i64)
-    (http-srv HttpSrvHandle)
+    (http-srv http/HttpServerHandle)
     (ws-srv (? ws/WsServer))
     (opts ObsOpts)
     (kill-token str))
@@ -1521,56 +1518,42 @@
   ;; HTTP Route Handler & WebSocket Live Stream Handler
   ;; ---------------------------------------------------------------------------
 
-  ;; Build an HTTP response map with standard security headers and JSON content-type.
-  (def- (http-json-resp w) ((status i64) (body str)) -> (map sym w)
+  ;; Build an HTTP response record with standard security headers and JSON content-type.
+  (def- http-json-resp ((status i64) (body str)) -> http/HttpResp
     (http/acr-http-response status
       (map "content-type" "application/json; charset=utf-8"
            "cache-control" "no-store")
       body))
 
-  ;; Build an HTML HTTP response map with XSS-safe headers.
-  (def- (http-html-resp w) ((status i64) (body str)) -> (map sym w)
+  ;; Build an HTML HTTP response record with XSS-safe headers.
+  (def- http-html-resp ((status i64) (body str)) -> http/HttpResp
     (http/acr-http-response status
       (map "content-type" "text/html; charset=utf-8"
            "cache-control" "no-store")
       body))
 
-  ;; Extract string field k from an HTTP request map with "" fallback.
-  (def- (req-str v) ((req0 (map sym v)) (k sym)) -> str
-    (let ((req (if (fx= 0 1) 'req req0)))
-      (if (has req k)
-        (let ((val (get req k)))
+  ;; Extract lowercase HTTP header hname from request record req, returning "" if absent.
+  (def- req-header ((req http/HttpReq) (hname str)) -> str
+    (let ((hdrs (get req ':headers)))
+      (if (has hdrs hname)
+        (let ((val (get hdrs hname)))
           (if (stringp val) val ""))
         "")))
 
-  ;; Extract lowercase HTTP header hname from request map req0, returning "" if absent.
-  (def- (req-header v) ((req0 (map sym v)) (hname str)) -> str
-    (let ((req (if (fx= 0 1) 'req req0)))
-      (if (has req ':headers)
-        (let ((hdrs (get req ':headers)))
-          (if (and (mapp hdrs) (has hdrs hname))
-            (let ((val (get hdrs hname)))
-              (if (stringp val) val ""))
-            ""))
-        "")))
-
-  ;; Report whether request map req0 carries header hname at all, so an empty value is told apart from absence.
-  (def- (req-has-header v) ((req0 (map sym v)) (hname str)) -> bool
-    (let ((req (if (fx= 0 1) 'req req0)))
-      (and (has req ':headers)
-           (let ((hdrs (get req ':headers)))
-             (and (mapp hdrs) (has hdrs hname))))))
+  ;; Report whether request record req carries header hname at all, so an empty value is told apart from absence.
+  (def- req-has-header ((req http/HttpReq) (hname str)) -> bool
+    (has (get req ':headers) hname))
 
   ;; Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
-  (def- (http-json-rpc-resp w) ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd)) -> (map sym w) (!actors !try)
+  (def- http-json-rpc-resp ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd)) -> http/HttpResp (!actors !try)
     (let ((body (rpc-json-opt engine ref cmd 1500)))
       (if (null body)
         (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")
         (http-json-resp 200 body))))
 
   ;; Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
-  (def- (handle-http-kill w) ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str)
-                              (query str) (origin str) (req-tok str)) -> (map sym w) (!io !actors !try)
+  (def- handle-http-kill ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str)
+                          (query str) (origin str) (req-tok str)) -> http/HttpResp (!io !actors !try)
     (cond
       ((not (obsopts-allow-kill opts))
        (http-json-resp 403 "{\"ok\":false,\"error\":\"kill_disabled\"}"))
@@ -1600,11 +1583,11 @@
 
   ;; Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
   ;; A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
-  (def- (obs-http-dispatch v w) ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str) (html-body str)
-                                 (req (map sym v))) -> (map sym w) (!io !actors !try)
-    (let ((method (req-str req ':method))
-          (path (req-str req ':path))
-          (query (req-str req ':query)))
+  (def- obs-http-dispatch ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str) (html-body str)
+                           (req http/HttpReq)) -> http/HttpResp (!io !actors !try)
+    (let ((method (get req ':method))
+          (path (get req ':path))
+          (query (get req ':query)))
       (cond
         ((not (host-header-ok-p (req-has-header req "host") (req-header req "host")))
          (http-json-resp 403 "{\"ok\":false,\"error\":\"forbidden_host\"}"))
@@ -1799,9 +1782,11 @@
                   (wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
                   (html-body (render-dashboard-html opts wport active-token))
                   (http-srv (http/acr-http-start port
-                              (lambda (req)
+                              (lambda ((req http/HttpReq)) -> http/HttpResp
                                 (obs-http-dispatch router opts active-token html-body req))
-                              (map ':read-timeout-ms (obsopts-read-timeout-ms opts)))))
+                              (let (((hopts http/HttpStartOpts)
+                                     (map ':read-timeout-ms (obsopts-read-timeout-ms opts))))
+                                hopts))))
              (if (null http-srv)
                (let ((sref (next-rpc-ref)))
                  (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
@@ -1831,9 +1816,8 @@
     (let ((me (self))
           (ws-srv (observer-ws-srv o))
           (router (observer-router o))
-          (hs (if (fx= 0 1) 'hs (observer-http-srv o)))
           (sref (next-rpc-ref)))
-      (http/acr-http-stop hs)
+      (http/acr-http-stop (observer-http-srv o))
       (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
       (try-send-engine router (ObsShutdown me sref))
       (await-obs-reply-opt sref 1500)

@@ -1,0 +1,282 @@
+;;; Indexed cube cases. Face contours use a shared asymptotic decider on checkerboards.
+(module exp.geom3d_cube
+  (import result :as r)
+  (import exp.geom3d_core :as g)
+  (import exp.mesh_core :as mc)
+  (export extract grid-request? unit-case)
+  (type P g/Point3)
+
+  ;; Dimensions count sample points; flatten x fastest.
+  (struct Grid (nx i64) (ny i64) (nz i64) (plane i64) (n i64) (o P) (d P))
+  ;; An unwelded crossing carries its canonical key and local face incidence.
+  (struct Crossing (key i64) (lo i64) (hi i64) (zero i64) (faces i64))
+  ;; Each welded intersection carries its deterministic compact ID.
+  (struct Cut (id i64) (p P) (faces i64))
+  ;; New vertices and triangles are accumulated only after passing their respective caps.
+  (struct Tri (a i64) (b i64) (c i64))
+  (struct Build (edges (map i64 Cut)) (ps (list P)) (ts (list Tri)) (nv i64) (nt i64) (vc i64) (tc i64))
+
+  ;; Construct a grid only after division-first product checks and representable spacing checks.
+  (def- make-grid-checked ((lo P) (hi P) (x i64) (y i64) (z i64) (cap i64) (cost i64) (work i64)) -> (? Grid)
+    (let ((a (fx- x 1)) (b (fx- y 1)) (c (fx- z 1)))
+      (if (or (fx> a (fx/ cap b)) (fx> (fx* a b) (fx/ cap c)) (fx> x (fx/ 33554432 y))
+              (fx> (fx* x y) (fx/ 33554432 z))) nil
+        (let* ((n (fx* (fx* x y) z)) (cells (fx* (fx* a b) c)) (s (g/point- hi lo))
+               (d (g/make-point3 (f64/ (g/point3-x s) (f64 a)) (f64/ (g/point3-y s) (f64 b)) (f64/ (g/point3-z s) (f64 c)))))
+          (if (and (fx<= (fx* n cost) (fx- work cells))
+                   (spacing? (g/point3-x lo) (g/point3-x hi) (g/point3-x d) a)
+                   (spacing? (g/point3-y lo) (g/point3-y hi) (g/point3-y d) b)
+                   (spacing? (g/point3-z lo) (g/point3-z hi) (g/point3-z d) c))
+            (make-grid x y z (fx* x y) n lo d) nil)))))
+  ;; A valid step separates even the pair of samples nearest the larger endpoint magnitude.
+  (def- spacing? ((a f64) (b f64) (d f64) (n i64)) -> bool
+    (and (f64> d 0.0) (f64> (f64+ a d) a) (f64> (f64+ a (f64* d (f64 n))) (f64+ a (f64* d (f64 (fx- n 1)))))
+         (g/fge d (f64* 2.23e-16 (g/maxf (g/absf a) (g/absf b))))))
+  ;; Flat sample index to world location. All interpolation reuses this exact rounding order.
+  (def- grid-point ((g0 Grid) (i i64)) -> P
+    (let* ((nx (grid-nx g0)) (ny (grid-ny g0)) (i2 (fx/ i nx))
+           (o (grid-o g0)) (d (grid-d g0)))
+      (g/make-point3 (f64+ (g/point3-x o) (f64* (g/point3-x d) (f64 (fxmod i nx))))
+                   (f64+ (g/point3-y o) (f64* (g/point3-y d) (f64 (fxmod i2 ny))))
+                   (f64+ (g/point3-z o) (f64* (g/point3-z d) (f64 (fx/ i2 ny)))))))
+  ;; Negative boundary samples imply an output contour cut open by the requested domain.
+  (def- boundary? ((g0 Grid) (i i64)) -> bool
+    (let* ((x (grid-nx g0)) (y (grid-ny g0)) (p (grid-plane g0)) (ix (fxmod i x)) (iy (fxmod (fx/ i x) y)))
+      (or (fx< i p) (fx>= i (fx- (grid-n g0) p)) (fx= ix 0) (fx= ix (fx- x 1)) (fx= iy 0) (fx= iy (fx- y 1)))))
+  ;; Sample each node once, rejecting non-finite samples and open boundaries before emitting triangles.
+  (def- sample ((field (fn (P) f64)) (g0 Grid) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (grid-n g0)) (r/Ok out)
+      (let ((v (funcall field (grid-point g0 i))))
+        (cond ((not (g/finite? v)) (r/Err "geom3d: non-finite SDF sample"))
+              ((and (f64< v 0.0) (boundary? g0 i)) (r/Err "geom3d: SDF crosses the grid boundary"))
+              (t (sample field g0 (fx+ i 1) (f64-vec-set out i v)))))))
+
+  ;; Classic corner numbering, counterclockwise on each z slice.
+  (def- offset ((n i64) (x i64) (xy i64)) -> i64
+    (let* ((b (fxand n 3)) (xx (if (or (fx= b 1) (fx= b 2)) 1 0)))
+      (fx+ (fx+ xx (if (fx>= b 2) x 0)) (if (fx>= n 4) xy 0))))
+  ;; Sample address of a numbered corner of a cube at origin index i.
+  (def- node-id ((g0 Grid) (i i64) (c i64)) -> i64
+    (fx+ i (offset c (grid-nx g0) (grid-plane g0))))
+  ;; Byte tables store small indices as ASCII characters starting at '0'.
+  (def- digit ((s str) (i i64)) -> i64 (fx- (byte s i) 48))
+  ;; Endpoints of each of the twelve classic cube edges.
+  (def- endpoint-a ((e i64)) -> i64 (digit "012345670123" e))
+  ;; The second endpoint uses the matching orientation of the edge table.
+  (def- endpoint-b ((e i64)) -> i64 (digit "123056744567" e))
+  ;; The two containing cube faces as a bitset, used to avoid shared-face fan diagonals.
+  (def- boundary-mask ((e i64)) -> i64 (digit "5Q9A6R:BDTXH" e))
+  ;; An exact-zero corner belongs to three cube faces, not just to the two of its crossed edge.
+  (def- corner-mask ((c i64)) -> i64 (digit "EUYIFVZJ" c))
+  ;; Faces in outward CCW order, each starting at its globally lowest grid node.
+  (def- face-corner ((i i64)) -> i64 (digit "032145670154376204731265" i))
+  ;; Each face edge joins the matching face corner to its successor.
+  (def- face-edge ((i i64)) -> i64 (digit "321045670948;6:287;31:59" i))
+  ;; A negative sample contributes exactly the bit of its fixed cube corner.
+  (defmacro negative-bit (s i bit)
+    `(if (f64< (f64-vec-ref ,s ,i) 0.0) ,bit 0))
+  ;; Classify the eight fixed corners without a per-corner dispatch or allocation.
+  (def- mask-at ((s f64-vec) (g0 Grid) (j i64)) -> i64
+    (let* ((x (fx+ j 1)) (y (fx+ j (grid-nx g0))) (z (fx+ j (grid-plane g0)))
+           (zy (fx+ y (grid-plane g0))))
+      (fxor (fxor (negative-bit s j 1) (negative-bit s x 2))
+        (fxor (fxor (negative-bit s (fx+ y 1) 4) (negative-bit s y 8))
+          (fxor (fxor (negative-bit s z 16) (negative-bit s (fx+ z 1) 32))
+                (fxor (negative-bit s (fx+ zy 1) 64) (negative-bit s zy 128)))))))
+  ;; Is this corner on the negative side of the field?
+  (def- inside? ((bits i64) (c i64)) -> bool (not (fx= (fxand bits (fxshl 1 c)) 0)))
+  ;; Identify the two crossings of an ordinary face and direct the contour inward-to-outward on the face.
+  (def- face-normal-case ((bits i64) (off i64) (i i64) (enter i64) (exit i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i 4) (if (fx>= enter 0) (i32-vec-set out enter exit) out)
+      (let* ((a (inside? bits (face-corner (fx+ off i))))
+             (b (inside? bits (face-corner (fx+ off (fxand (fx+ i 1) 3))))) (e (face-edge (fx+ off i))))
+        (face-normal-case bits off (fx+ i 1) (if (and (not a) b) e enter) (if (and a (not b)) e exit) out))))
+  ;; A shared bilinear face has diagonal 0-2 dominant iff |f0 f2| >= |f1 f3|.
+  ;; Normalization prevents overflow; ties choose the same global diagonal in both adjacent cells.
+  (def- diagonal? ((s f64-vec) (g0 Grid) (i i64) (off i64)) -> bool
+    (let* ((a (g/absf (f64-vec-ref s (node-id g0 i (face-corner off)))))
+           (b (g/absf (f64-vec-ref s (node-id g0 i (face-corner (fx+ off 1))))))
+           (c (g/absf (f64-vec-ref s (node-id g0 i (face-corner (fx+ off 2))))))
+           (d (g/absf (f64-vec-ref s (node-id g0 i (face-corner (fx+ off 3))))))
+           (scale (g/maxf (g/maxf a c) (g/maxf b d))))
+      (g/fge (f64* (f64/ a scale) (f64/ c scale)) (f64* (f64/ b scale) (f64/ d scale)))))
+  ;; Connect one pair of crossed face edges in the orientation induced by the inside samples.
+  (def- arc ((out !i32-vec) (a i64) (b i64) (enter-first bool)) -> !i32-vec
+    (if enter-first (i32-vec-set out a b) (i32-vec-set out b a)))
+  ;; Derive all 256 cases from six oriented face contours, with a common choice on ambiguous faces.
+  (def- connect ((s f64-vec) (g0 Grid) (j i64) (bits i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= k 24) out
+      (let* ((a (inside? bits (face-corner k))) (b (inside? bits (face-corner (fx+ k 1))))
+             (c (inside? bits (face-corner (fx+ k 2)))) (d (inside? bits (face-corner (fx+ k 3)))))
+        (if (and (eq a c) (eq b d) (not (eq a b)))
+          (let ((e0 (face-edge k)) (e1 (face-edge (fx+ k 1))) (e2 (face-edge (fx+ k 2))) (e3 (face-edge (fx+ k 3))))
+            (connect s g0 j bits (fx+ k 4)
+              (if (diagonal? s g0 j k) (arc (arc out e0 e1 (not a)) e2 e3 (not c))
+                (arc (arc out e3 e0 (not d)) e1 e2 (not b)))))
+          (connect s g0 j bits (fx+ k 4) (face-normal-case bits k 0 -1 -1 out))))))
+
+  ;; Allocate a compact vertex only when the requested output cap permits it.
+  (def- new-point ((b Build) (key i64) (p P) (faces i64)) -> (values (? Cut) Build)
+    (if (fx>= (build-nv b) (build-vc b)) (values nil b)
+      (let* ((id (build-nv b)) (cut (make-cut id p faces))
+             (idx (if (fx< key 0) (build-edges b) (put (build-edges b) key cut))))
+        (values cut (make-build idx (cons p (build-ps b)) (build-ts b) (fx+ id 1) (build-nt b) (build-vc b) (build-tc b))))))
+  ;; Name a crossing without allocating a vertex or spending the output budget.
+  (def- edge-crossing ((s f64-vec) (g0 Grid) (i i64) (e i64)) -> Crossing
+    (let* ((ca (endpoint-a e)) (cb (endpoint-b e)) (a (node-id g0 i ca)) (b (node-id g0 i cb))
+           (lo (if (fx< a b) a b)) (hi (if (fx< a b) b a)) (delta (fx- hi lo)))
+      (cond
+        ((f64= (f64-vec-ref s a) 0.0) (make-crossing (fx+ (fx* 3 (grid-n g0)) a) lo hi a (corner-mask ca)))
+        ((f64= (f64-vec-ref s b) 0.0) (make-crossing (fx+ (fx* 3 (grid-n g0)) b) lo hi b (corner-mask cb)))
+        (t (let ((axis (cond ((fx= delta 1) 0) ((fx= delta (grid-nx g0)) 1) (t 2))))
+             (make-crossing (fx+ (fx* 3 lo) axis) lo hi -1 (boundary-mask e)))))))
+  ;; Canonically interpolate a regular edge once; zero crossings use the exact grid node.
+  (def- crossing-point ((s f64-vec) (g0 Grid) (x Crossing)) -> P
+    (let ((z (crossing-zero x)))
+      (if (fx>= z 0) (grid-point g0 z)
+        (let* ((lo (crossing-lo x)) (hi (crossing-hi x)) (u (g/absf (f64-vec-ref s lo))) (v (g/absf (f64-vec-ref s hi)))
+               (max-v (g/maxf u v)) (a (f64/ u max-v)) (f (f64/ a (f64+ a (f64/ v max-v))))
+               (p (grid-point g0 lo)) (q (grid-point g0 hi)))
+          (g/point+ p (g/point* (g/point- q p) f))))))
+  ;; Weld only accepted cycles, preserving this cell's local face bits even for a shared vertex.
+  (def- weld ((s f64-vec) (g0 Grid) (x Crossing) (b Build)) -> (values (? Cut) Build)
+    (let* ((key (crossing-key x)) (old (map-get-or (build-edges b) key nil)) (faces (crossing-faces x)))
+      (if (null old) (new-point b key (crossing-point s g0 x) faces)
+        (values (make-cut (cut-id old) (cut-p old) faces) b))))
+  ;; The contour permutation has at most twelve arcs; trace keys before emitting geometry.
+  (def- trace ((s f64-vec) (g0 Grid) (i i64) (nx i32-vec) (e i64) (seen i64) (acc (list Crossing))
+               (has-zero bool)) -> (values (list Crossing) i64 bool)
+    (let ((bit (fxshl 1 e)) (j (i32-vec-ref nx e)))
+      (cond ((not (fx= (fxand seen bit) 0)) (values (reverse acc) seen has-zero))
+            ((fx< j 0) (values nil seen has-zero))
+            (t (let ((x (edge-crossing s g0 i e)))
+                 (trace s g0 i nx j (fxor seen bit) (cons x acc) (or has-zero (fx>= (crossing-zero x) 0))))))))
+  ;; A repeated key has the union of the incidence bits from both visits.
+  (def- merge-crossings ((a Crossing) (b Crossing)) -> Crossing
+    (make-crossing (crossing-key a) (crossing-lo a) (crossing-hi a) (crossing-zero a)
+      (fxor (crossing-faces a) (crossing-faces b))))
+  ;; Fan diagonals shared by two cube faces would create non-manifold doubled edges.
+  (def- fan-safe? ((root Cut) (xs (list Cut))) -> bool
+    (or (null (cdr xs)) (and (fx= 0 (fxand (cut-faces root) (cut-faces (car xs)))) (fan-safe? root (cdr xs)))))
+  ;; Find a root whose internal fan chords stay off all six cube faces.
+  (def- fan-root ((xs (list Cut)) (tries i64)) -> (list Cut)
+    (cond
+      ((fx= tries 0) nil)
+      ((fan-safe? (car xs) (cdr (cdr xs))) xs)
+      (t (fan-root (append (cdr xs) (list (car xs))) (fx- tries 1)))))
+  ;; Average boundary crossings to get a private vertex when no boundary-root fan is safe.
+  (def- center ((xs (list Cut)) (acc P) (n i64)) -> P
+    (if (null xs) (g/point* acc (f64/ 1.0 (f64 n))) (center (cdr xs) (g/point+ acc (cut-p (car xs))) (fx+ n 1))))
+  ;; Reserve one output face, avoiding index-degenerate triangles at exact-zero corners.
+  (def- triangle ((b Build) (a i64) (c i64) (d i64)) -> (? Build)
+    (cond ((or (fx= a c) (fx= c d) (fx= a d)) b)
+          ((fx>= (build-nt b) (build-tc b)) nil)
+          (t (make-build (build-edges b) (build-ps b) (cons (make-tri a c d) (build-ts b)) (build-nv b)
+                         (fx+ (build-nt b) 1) (build-vc b) (build-tc b)))))
+  ;; Triangulate a directed fan. A center-root fan includes the closing contour edge.
+  (def- fan ((xs (list Cut)) (root i64) (prev i64) (b Build)) -> (? Build)
+    (if (null xs) b
+      (let* ((j (cut-id (car xs))) (out (triangle b root prev j)))
+        (if (null out) nil (fan (cdr xs) root j out)))))
+  ;; Ordinary cases triangulate boundary cycles using only edge crossings; ambiguous chords can require a center.
+  (def- polygon ((xs (list Cut)) (b Build)) -> (? Build)
+    (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs)))) b
+      (let ((rot (fan-root xs (len xs))))
+        (if (null rot)
+          (bind (q out) (new-point b -1 (center xs (g/make-point3 0.0 0.0 0.0) 0) 0)
+            (if (null q) nil (fan (append (cdr xs) (list (car xs))) (cut-id q) (cut-id (car xs)) out)))
+          (fan (cdr (cdr rot)) (cut-id (car rot)) (cut-id (car (cdr rot))) b)))))
+  ;; Materialize a noncollapsed cycle in forward traversal order, then triangulate it.
+  (def- weld-cycle ((s f64-vec) (g0 Grid) (xs (list Crossing)) (cuts (list Cut)) (b Build)) -> (? Build)
+    (if (null xs) (polygon (reverse cuts) b)
+      (bind (cut out) (weld s g0 (car xs) b)
+        (if (null cut) nil (weld-cycle s g0 (cdr xs) (cons cut cuts) out)))))
+  ;; Zero- and one-dimensional loops have no sampled surface and spend no vertex slots.
+  (def- emit-cycle ((s f64-vec) (g0 Grid) (xs (list Crossing)) (b Build)) -> (? Build)
+    (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs)))) b (weld-cycle s g0 xs nil b)))
+  ;; Split the reversed path at a repeated key. Return its detached arc in forward order.
+  (def- split-key ((key i64) (path (list Crossing)) (arc (list Crossing))) -> (values (list Crossing) (list Crossing))
+    (cond ((null path) (values nil nil))
+          ((fx= key (crossing-key (car path))) (values arc path))
+          (t (split-key key (cdr path) (cons (car path) arc)))))
+  ;; Resolve equal keys before welding. Split nonconsecutive repeats rather than joining unrelated arcs.
+  (def- resolve-cycle ((s f64-vec) (g0 Grid) (xs (list Crossing)) (path (list Crossing)) (b Build)) -> (? Build)
+    (if (null xs) (emit-cycle s g0 (reverse path) b)
+      (let ((x (car xs)))
+        (bind (arc tail) (split-key (crossing-key x) path nil)
+          (if (null tail) (resolve-cycle s g0 (cdr xs) (cons x path) b)
+            (let* ((shared (merge-crossings x (car tail))) (out (emit-cycle s g0 (cons shared arc) b)))
+              (if (null out) nil (resolve-cycle s g0 (cdr xs) (cons shared (cdr tail)) out))))))))
+  ;; Traverse each nonempty cycle of the cube contour permutation exactly once.
+  (def- contours ((s f64-vec) (g0 Grid) (i i64) (next i32-vec) (e i64) (seen i64) (b Build)) -> (? Build)
+    (cond
+      ((fx= e 12) b)
+      ((or (fx< (i32-vec-ref next e) 0) (not (fx= 0 (fxand seen (fxshl 1 e))))) (contours s g0 i next (fx+ e 1) seen b))
+      (t (bind (xs bits has-zero) (trace s g0 i next e seen nil nil)
+           (if (null xs) nil
+             (let ((out (if has-zero (resolve-cycle s g0 xs nil b) (emit-cycle s g0 xs b))))
+               (if (null out) nil (contours s g0 i next (fx+ e 1) bits out))))))))
+  ;; Allocate contour scratch only for mixed-sign cubes.
+  (def- cell ((s f64-vec) (g0 Grid) (i i64) (bits i64) (b Build)) -> (? Build)
+    (if (or (fx= bits 0) (fx= bits 255)) b
+      (contours s g0 i (connect s g0 i bits 0 (i32-vec-make 12 -1)) 0 0 b)))
+  ;; Step over the grid's cells in a deterministic x-major traversal.
+  (def- walk ((s f64-vec) (g0 Grid) (i i64) (x i64) (y i64) (z i64) (b Build)) -> (r/Result Build str)
+    (cond
+      ((fx= z (fx- (grid-nz g0) 1)) (r/Ok b))
+      ((fx= y (fx- (grid-ny g0) 1)) (walk s g0 (fx+ i (grid-nx g0)) 0 0 (fx+ z 1) b))
+      ((fx= x (fx- (grid-nx g0) 1)) (walk s g0 (fx+ i 1) 0 (fx+ y 1) z b))
+      (t (let ((out (cell s g0 i (mask-at s g0 i) b)))
+           (if (null out) (r/Err "geom3d: Marching Cubes output budget or ambiguous cell")
+             (walk s g0 (fx+ i 1) (fx+ x 1) y z out))))))
+  ;; Pack compact XYZ coordinates in their assigned index order.
+  (def- pack-p ((xs (list P)) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (null xs) out (pack-p (cdr xs) (fx- i 1) (g/put-point out i (car xs)))))
+  ;; Pack triangles in cell and contour traversal order.
+  (def- pack-f ((xs (list Tri)) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (null xs) out
+      (let ((x (car xs)))
+        (pack-f (cdr xs) (fx- i 3) (g/put-tri out i (tri-a x) (tri-b x) (tri-c x))))))
+  ;; Final buffers are sized from observed counts rather than from upper limits.
+  (def- pack ((b Build)) -> mc/Mesh
+    (let* ((n (build-nv b)) (f (fx* 3 (build-nt b))))
+      (g/xyz-mesh (pack-p (build-ps b) (fx- n 1) (f64-vec-make (fx* n 3) 0.0))
+                  (pack-f (build-ts b) (fx- f 3) (i32-vec-make f 0)))))
+  ;; Verify a closed surface even at exact-zero samples and reject non-manifold pinches.
+  (def- finish ((b Build) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (if (fx= (build-nt b) 0) (r/Ok (mc/mesh-empty))
+      (let ((out (pack b)))
+        (match (g/topology out lim) ((r/Ok _) (r/Ok out)) ((r/Err e) (r/Err e))))))
+  ;; Sample, traverse and certify after all grid allocation sizes are checked.
+  (def- run-grid ((field (fn (P) f64)) (g0 Grid) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (match (sample field g0 0 (f64-vec-make (grid-n g0) 0.0))
+      ((r/Err e) (r/Err e))
+      ((r/Ok s)
+       (match (walk s g0 0 0 0 0 (make-build (map) nil nil 0 0 (g/vcap lim) (g/tcap lim)))
+         ((r/Err e) (r/Err e)) ((r/Ok b) (finish b lim))))))
+  ;; Check a grid dimension before arithmetic involving untrusted integers.
+  (def- dimension? ((x int)) -> bool (and (fixnump x) (fx>= x 2) (fx<= x 33554432)))
+  ;; Check the grid and bounds before even preparing an SDF program.
+  (def grid-request? ((lo P) (hi P) (nx int) (ny int) (nz int) (lim g/Geom3dLimits)) -> bool
+    (not (null (checked-grid lo hi nx ny nz 1 lim))))
+  ;; Conversion to packed dimension types happens only after the boxed integer checks.
+  (def- checked-grid ((lo P) (hi P) (nx int) (ny int) (nz int) (cost i64) (lim g/Geom3dLimits)) -> (? Grid)
+    (if (and (fixnump nx) (fixnump ny) (fixnump nz) (g/limits? lim) (g/coord? lo) (g/coord? hi)
+             (dimension? nx) (dimension? ny) (dimension? nz) (fx> cost 0) (fx<= cost 4096))
+      (make-grid-checked lo hi (fx+ nx 0) (fx+ ny 0) (fx+ nz 0) (g/gcap lim) cost (g/workcap lim)) nil))
+  ;; Indexed grid extraction with explicit bounds and worst-case charged samples.
+  (def extract ((field (fn (P) f64)) (cost i64) (lo P) (hi P) (nx int) (ny int) (nz int) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (let ((grid (checked-grid lo hi nx ny nz cost lim)))
+      (if (null grid) (r/Err "geom3d: grid not representable or exceeds voxel/work budget") (run-grid field grid lim))))
+
+  ;; Generate synthetic unit-cell samples in grid order from a classic corner mask.
+  (def- case-samples ((mask i64) (i i64) (s !f64-vec)) -> !f64-vec
+    (if (fx= i 8) s
+      (case-samples mask (fx+ i 1) (f64-vec-set s i (if (inside? mask (if (fx= 0 (fxand i 2)) i (fxxor i 1))) -1.0 1.0)))))
+  ;; Exercise every cube case without closing its boundary against neighboring cells.
+  (def unit-case ((mask int)) -> (r/Result mc/Mesh str)
+    (if (not (and (fixnump mask) (fx>= mask 0) (fx<= mask 255))) (r/Err "geom3d: cube case outside [0,255]")
+      (let* ((grid (make-grid 2 2 2 4 8 (g/make-point3 0.0 0.0 0.0) (g/make-point3 1.0 1.0 1.0)))
+             (s (case-samples (fx+ mask 0) 0 (f64-vec-make 8 0.0)))
+             (b (cell s grid 0 (fx+ mask 0) (make-build (map) nil nil 0 0 16 16))))
+        (if (null b) (r/Err "geom3d: invalid cube contour") (r/Ok (pack b)))))))

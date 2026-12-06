@@ -29,10 +29,10 @@ In `src/xa_air.aln`, define named capability mask helpers derived directly from 
 |---|---|---|---|---|---|---|---|---|
 | `x86-64-linux` | `x86_64-linux`, `x86-64` | `"x86-64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable")` |
 | `aarch64-linux` | `arm64-linux`, `aarch64` | `"aarch64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")` |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` | `0` | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
+| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` | `0` | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios` | `arm64-ios` | `"aarch64"` | `"ios"` | `"macho64"` | `"_"` | `2` | `80` | `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios-sim` | `arm64-ios-sim` | `"aarch64"` | `"ios-sim"` | `"macho64"` | `"_"` | `7` | `80` | `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")` |
-| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `"aarch64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")` |
+| `aarch64-linux-android` | `aarch64-android`, `arm64-android`, `android-arm64` | `"aarch64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")` |
 | `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `"x86-64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")` |
 | `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `"x86-64"` | `"windows"` | `"coff64"` | `""` | `0` | `64` | `("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")` |
 | `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `"wasm32"` | `"wasm"` | `"wasm32"` | `""` | `0` | `126` | `("wasm32-unknown-unknown" "wasm32" "portable")` |
