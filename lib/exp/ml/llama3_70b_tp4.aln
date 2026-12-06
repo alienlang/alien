@@ -1,0 +1,122 @@
+;;; Client for one rank of the Alien-ML Llama-3 W4A16 TP=4 decode engine.
+;;; Each rank needs its own CUDA session and membership in the same real NCCL group.
+;;; Call open, reset, run, and close on every rank. Attach the POSIX SHM ring with
+;;; rt-enable-fast-ipc! after starting the session to put decode commands on the shared ring.
+;;; Whole-step distributed graph capture is unavailable on this runtime; mode 1 falls back
+;;; to per-layer CUDA compute graphs with checked eager NCCL (mode_reason=distributed_graph_unavailable).
+
+(module exp.ml.llama3_70b_tp4
+  (import exp.str :as s)
+  (import exp.ml.runtime :as rt)
+  (export l3-open! l3-open-mode! l3-reset! l3-input! l3-run! l3-prefill-tokens! l3-logits! l3-info! l3-profile! l3-close!)
+
+  ;; Checks the V1 acknowledgement and preserves daemon or transport errors.
+  (def- l3-request! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (ack (cat "OK " id))
+           (reply (rt/rt-fast-raw-rpc! sess (cat "V1 " id " " (string-join parts " ")))))
+      (if (eq (car reply) 'err)
+        reply
+        (let ((line (s/rstrip-nl (cdr reply))))
+          (cond
+            ((equal line ack) (cons 'ok ""))
+            ((s/starts-with line (cat ack " ")) (cons 'ok (sub line (fx+ (len ack) 1) (len line))))
+            (t (cons 'err line)))))))
+
+  ;; Formats token IDs without changing their batch order.
+  (def- l3-fields ((ids (list i64))) -> (list str)
+    (if (null ids) nil (cons (str (car ids)) (l3-fields (cdr ids)))))
+
+  ;; Parses a complete nonnegative result so a truncated record cannot masquerade as a metric.
+  (def- l3-parse ((fields (list str)) (acc (list i64))) -> (pair sym any)
+    (if (null fields)
+      (cons 'ok (reverse acc))
+      (let ((n (s/parse-int-strict (car fields))))
+        (if (or (null n) (fx< n 0))
+          (cons 'err (cat "Llama-3 returned an invalid integer: " (car fields)))
+          (l3-parse (cdr fields) (cons n acc))))))
+
+  ;; Enforces fixed record lengths and checks for a run header plus 1 to 16 tokens.
+  (def- l3-result ((reply (pair sym any)) (fields i64)) -> (pair sym any)
+    (if (eq (car reply) 'err)
+      reply
+      (let* ((parts (s/split-ws (cdr reply)))
+             (n (length parts)))
+        (if (if (fx= fields 0) (and (fx>= n 5) (fx<= n 20)) (fx= n fields))
+          (l3-parse parts nil)
+          (cons 'err "Llama-3 returned an unexpected result length")))))
+
+  ;; Materializes one rank's weights, paged KV, and CUDA compute graphs for graph mode `mode`:
+  ;; 0 eager, 1 automatic graph mode (falls back to per-layer compute graphs with checked eager NCCL
+  ;; because distributed whole-step graph replay is unavailable, surfaced via INFO llama3_mode_reason),
+  ;; 2 explicit per-layer compute graphs with checked eager NCCL. Collective: call on every rank.
+  ;; Use "fixture", an absolute HuggingFace checkpoint directory (config.json + model.safetensors[.index.json]),
+  ;; or the absolute shared prefix of packed shards.
+  (def l3-open-mode! ((sess rt/RtSession) (pg i64) (shape str) (batch i64) (capacity i64)
+                      (mode i64) (weights str)) -> (pair sym any) (!io !net !try)
+    (cond
+      ((not (equal (s/split-ws weights) (list weights)))
+       (cons 'err "Llama-3 checkpoint prefix must be one nonempty field"))
+      ((or (fx< mode 0) (fx> mode 2)) (cons 'err "Llama-3 graph mode must be 0, 1 or 2"))
+      (t (l3-request! sess (list "LLAMA3_INIT" shape (str pg) (str batch) (str capacity) (str mode) weights)))))
+
+  ;; Opens with graphs (mode 1: falls back to per-layer compute graphs with checked NCCL) or eagerly (mode 0).
+  (def l3-open! ((sess rt/RtSession) (pg i64) (shape str) (batch i64) (capacity i64)
+                 (graphs bool) (weights str)) -> (pair sym any) (!io !net !try)
+    (l3-open-mode! sess pg shape batch capacity (if graphs 1 0) weights))
+
+  ;; Resets KV history and sets the next input IDs. Only fixture mode accepts a nonzero context.
+  (def l3-reset! ((sess rt/RtSession) (context i64) (tokens (list i64))) -> (pair sym any) (!io !net !try)
+    (l3-request! sess (cons "LLAMA3_RESET" (cons (str context) (l3-fields tokens)))))
+
+  ;; Replaces the pending input IDs without resetting the cache, for sequential prompt prefill.
+  (def l3-input! ((sess rt/RtSession) (tokens (list i64))) -> (pair sym any) (!io !net !try)
+    (l3-request! sess (cons "LLAMA3_INPUT" (l3-fields tokens))))
+
+  ;; Decodes on GPU and returns total wall us, layer-reduction us, peak device bytes, graph count
+  ;; (2 x layers per-layer compute graphs in modes 1/2, 0 eager), and the final sampled IDs. Each sampled
+  ;; ID feeds the next autoregressive iteration.
+  (def l3-run! ((sess rt/RtSession) (steps i64)) -> (pair sym any) (!io !net !try)
+    (l3-result (l3-request! sess (list "LLAMA3_RUN" (str steps))) 0))
+
+  ;; Feeds a single-sequence prompt sequentially from step 0 and returns (ok . first-generated-token).
+  (def- l3-prefill-rest! ((sess rt/RtSession) (rest (list i64)) (last-tok i64)) -> (pair sym any) (!io !net !try)
+    (if (null rest)
+      (cons 'ok last-tok)
+      (let ((ir (l3-input! sess (list (car rest)))))
+        (if (eq (car ir) 'err)
+          ir
+          (let ((rr (l3-run! sess 1)))
+            (if (eq (car rr) 'err)
+              rr
+              (l3-prefill-rest! sess (cdr rest) (nth 4 (cdr rr)))))))))
+
+  ;; Resets KV history and prefills a B=1 prompt token list, returning (ok . first-generated-token).
+  (def l3-prefill-tokens! ((sess rt/RtSession) (tokens (list i64))) -> (pair sym any) (!io !net !try)
+    (if (null tokens)
+      (cons 'err "Llama-3 prefill requires at least one token")
+      (let ((rs (l3-reset! sess 0 (list (car tokens)))))
+        (if (eq (car rs) 'err)
+          rs
+          (let ((rr (l3-run! sess 1)))
+            (if (eq (car rr) 'err)
+              rr
+              (l3-prefill-rest! sess (cdr tokens) (nth 4 (cdr rr)))))))))
+
+  ;; Returns the borrowed BF16 logits handle [batch, vocab] from the most recent successful run.
+  ;; Read the handle before the next run or close and retain ownership with the engine.
+  (def l3-logits! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((reply (l3-result (l3-request! sess (list "LLAMA3_LOGITS")) 1)))
+      (if (eq (car reply) 'err) reply (cons 'ok (car (cdr reply))))))
+
+  ;; Returns the rank's weight bytes, KV bytes, and live compute graph count.
+  (def l3-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3-result (l3-request! sess (list "LLAMA3_INFO")) 3))
+
+  ;; Returns GPU-span, layer-reduction, other NCCL, and noncollective us for the last run.
+  (def l3-profile! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3-result (l3-request! sess (list "LLAMA3_PROFILE")) 4))
+
+  ;; Releases model-owned weights, cache, logits and graph resources, retaining the NCCL group.
+  (def l3-close! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (l3-request! sess (list "LLAMA3_CLOSE"))))
