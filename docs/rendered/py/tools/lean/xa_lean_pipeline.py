@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -850,6 +850,59 @@ def xal_check_law_req_calls(laws: list[Any], reqs: dict[str, bool]) -> tuple[boo
                 ("Lean verify error: law '" + str(nth(1, law)) + "' calls or references '" + str(hit) + "' which has requires; use a typed ensures instead")
             )
 
+# Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil.
+# local
+def xal_line_theorem_name(s: str, i: int, eol: int) -> Any:
+    at_p = string_eq_at(s, i, "@[")
+    k = (al_wrap((i + 8)) if al_truthy(string_eq_at(s, i, "theorem ")) else ((
+        lambda j:
+            (al_wrap((j + 10)) if ((j >= 0) and (j < eol)) else -1)
+    )(string_find(s, "] theorem ", i)) if al_truthy(at_p) else -1))
+    if (k < 0):
+        return None
+    else:
+        e = string_find(s, " ", k)
+        if ((e < 0) or (e > eol) or al_num_eq(e, k)):
+            return None
+        else:
+            return al_sub(s, k, e)
+
+# Renders one `#print axioms` line per name, in reverse list order onto acc.
+# local
+def xal_axiom_audit_lines(names: list[str], acc: list[str]) -> list[str]:
+    if (names is None):
+        return acc
+    else:
+        return xal_axiom_audit_lines(tail(names), cons(("#print axioms " + head(names) + "\n"), acc))
+
+# Collects, in reverse order, the public theorem names declared at line starts of s from byte i on.
+# local
+def xal_collect_theorem_names(s: str, i: int, acc: list[str]) -> list[str]:
+    if (i >= al_len(s)):
+        return acc
+    else:
+        nl = bytes_find_byte(s, i, 10)
+        eol = (al_len(s) if (nl < 0) else nl)
+        nm = xal_line_theorem_name(s, i, eol)
+        acc2 = (acc if (nm is None) else cons(nm, acc))
+        if (nl < 0):
+            return acc2
+        else:
+            return xal_collect_theorem_names(s, al_wrap((nl + 1)), acc2)
+
+# Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+# so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+# local
+def xal_prelude_axiom_audits(s_pre: str, body: str, use_pre) -> str:
+    if (al_truthy(use_pre) or (not al_truthy(xal_str_contains_p(body, "\n#print axioms ")))):
+        return ""
+    else:
+        rnames = xal_collect_theorem_names(s_pre, 0, None)
+        if (rnames is None):
+            return ""
+        else:
+            return ("-- Axiom audits of the inlined prelude theorems\n" + string_join(xal_axiom_audit_lines(rnames, None), "") + "\n")
+
 # Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, use_pre):
     cg = xal_build_callgraph_loop(defuns, def_map, {})
@@ -892,7 +945,8 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
                 else:
                     s_rec_t = (al_at(mut_t_res, 1) + al_at(wrap_t_res, 1))
                     s_laws = xal_emit_laws_loop(laws, nf, def_map, cg, tenv, None)
-                    out = bytes_concat([s_pre, s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws, "end ", mod_name, "\n"])
+                    body = bytes_concat([s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws])
+                    out = bytes_concat([s_pre, body, xal_prelude_axiom_audits(s_pre, body, use_pre), "end ", mod_name, "\n"])
                     dcnt = xal_proper_list_len(defuns)
                     lcnt = xal_count_lines(out)
                     return [True, out, dcnt, lcnt]

@@ -1613,4 +1613,19 @@ theorem countdown_spec (__xal_var_n : Int) (_h_req0 : __xal_var_n ≥ 0) :
     all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)
 #print axioms countdown_spec
 
+-- Axiom audits of the inlined prelude theorems
+#print axioms aTruth_aBool
+#print axioms aMapAnyDataTagCmp_sym
+#print axioms aMapAnyDataTagCmp_str
+#print axioms aMapAnyDataTagCmp_nil
+#print axioms aMapGetList_remove_ne
+#print axioms aMapGetOrList_remove_ne
+#print axioms aMapHasList_remove_ne
+#print axioms aTruth_if_true_nil
+#print axioms aI64VecLenTyped_set
+#print axioms aI32VecLenTyped_set
+#print axioms aU8VecLenTyped_set
+#print axioms aF32VecLenTyped_set
+#print axioms aF32VecLenTyped_scale
+
 end ContractsDemo
