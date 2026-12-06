@@ -10379,7 +10379,7 @@ xat_private_group_p(Linker, Td) ->
                 [
                     "set -eu; export PATH=/usr/bin:/bin",
                     "lkb=$1; d=$(mktemp -d -- \"$2/o.XXXXXX\") || { echo unknown; exit 0; }",
-                    "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln",
+                    "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln",
                     "[ -f \"$lk\" ] || { echo unknown; exit 0; }",
                     "ext() { sed -n \"s/^ *\\\"\\($2() .*\\)\\\"\\$/\\1/p\" \"$1\" | sed 's/\\\\\\([\"\\\\]\\)/\\1/g'; }",
                     "ext \"$lk\" pgdecide > \"$d/odec\"; ext \"$lk\" pgsafe > \"$d/osafe\"",
@@ -10433,7 +10433,7 @@ xat_check_xao_ancestors_shared(Linker, Comp, Td, Key, Manifest, Cache, Root, Pri
         true -> "XAO test could not create shared primary-group directory";
         false -> case (Private =:= "unknown") of
             true -> xat_skip(
-                "tools/xa_xao_linker.aln source",
+                "tools/xao_linker/xa_xao_objects.aln source",
                 "XAO group-writable ancestor accept/reject expectation",
                 Td
             ),
@@ -14242,7 +14242,7 @@ xat_pg_fixtures_script() ->
     string_join(
         [
             "lkb=$1; clb=$2; d=$3",
-            "lk=$(dirname -- \"$lkb\")/../tools/xa_xao_linker.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
+            "lk=$(dirname -- \"$lkb\")/../tools/xao_linker/xa_xao_objects.aln; cl=$(dirname -- \"$clb\")/../tools/alien_cli/xa_cli_compile.aln",
             "[ -f \"$lk\" ] && [ -f \"$cl\" ] || exit 77",
             "set -eu",
             "export PATH=/usr/bin:/bin",
@@ -14306,7 +14306,7 @@ xat_sec_pg_fixtures(Linker, Cli, Td) ->
         true -> "pgsafe fixtures: cannot create temp dir";
         false -> case (al_car(Res) =:= 77) of
             true -> xat_skip(
-                "tools/xa_xao_linker.aln and tools/alien_cli/xa_cli_compile.aln sources",
+                "tools/xao_linker/xa_xao_objects.aln and tools/alien_cli/xa_cli_compile.aln sources",
                 "XAO private-group pgsafe fixture tests",
                 Td
             ),
@@ -14350,7 +14350,7 @@ xat_sec_toolchain_a15(Cli, Comp, Td, Linker) ->
     case (Priv =:= "unknown") of
         true ->
             xat_skip(
-                "tools/xa_xao_linker.aln source (private-group oracle returned unknown)",
+                "tools/xao_linker/xa_xao_objects.aln source (private-group oracle returned unknown)",
                 "XAO group-writable ancestor 0775 accept/reject expectation (both outcomes tolerated)",
                 Td
             );
