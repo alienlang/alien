@@ -83,7 +83,7 @@ export function createAlienPicHost({ wasm, mount, win = window, doc = document, 
   const host = new AlienWebHost({
     wasm, mount, win, doc, navigator: nav, history, measurer, raf, timers, now,
     profile: 2, policy: ALIENPIC_POLICY_MASK, tier: 2, registry: reg,
-    assetUrl: (id) => (SAFE_ASSET_RE.test(id) ? assetBase + id + ".png" : ""),
+    assetUrl: (id) => (SAFE_ASSET_RE.test(id) ? assetBase + id + ".jpg" : ""),
     effects: {
       1(payload, ctx) {
         const ms = Math.max(0, Math.min(60000, parseInt(payload, 10) || 0));

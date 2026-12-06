@@ -150,6 +150,9 @@ async function main() {
     const gotSha = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
     assert.equal(gotSha, expectSha, "SHA-256 matches for " + rel);
   }
+  for (let i = 0; i < 12; i++) {
+    assert.ok(manifest.files[`./v/${gen}/assets/photo_${i}.jpg`], `sw manifest includes photo_${i}.jpg`);
+  }
   console.log(`[PASS] Manifest integrity: gen=${gen}, ${Object.keys(manifest.files).length} files SHA-256 verified`);
 
   // 2. Boot real built Wasm + AMBC + AlienPicHost!
@@ -195,7 +198,7 @@ async function main() {
   assert.ok(findBtn(env.mount, "Inspect"), "Inspect button rendered on visible row");
   const imgs = walkEls(env.mount).filter((e) => e.tagName === "IMG");
   assert.ok(imgs.length >= 1, "at least one photo image mounted");
-  assert.match(imgs[0].attrs.get("src") || imgs[0].src || "", /photo_0\.png$/, "asset URL includes .png");
+  assert.match(imgs[0].attrs.get("src") || imgs[0].src || "", /photo_0\.jpg$/, "asset URL includes .jpg");
   for (const imgEl of imgs) {
     const wPx = parseFloat(imgEl.style.width || "0"), hPx = parseFloat(imgEl.style.height || "0");
     assert.ok(wPx >= 300 && hPx >= 200, `feed image must stretch to card frame, got ${wPx}x${hPx}`);
@@ -218,7 +221,10 @@ async function main() {
   host.enqueue({ kind: 2, target: marsId, handler: 5, arg3: host.epoch() });
   await flushAll();
   assert.ok(allTexts().some((t) => t.includes("Mars Explorer")), "Mars filter renders Mars Explorer row");
-  console.log("[PASS] World filter chip -> Mars (1,666 rows)");
+  const marsImgs = walkEls(env.mount).filter((e) => e.tagName === "IMG").map((e) => e.attrs.get("src") || e.src || "");
+  assert.ok(marsImgs.some((u) => /photo_1\.jpg$/.test(u)) && marsImgs.some((u) => /photo_7\.jpg$/.test(u)),
+    `Mars filter alternates photo_1.jpg and photo_7.jpg (pid % 12), got ${JSON.stringify(marsImgs)}`);
+  console.log("[PASS] World filter chip -> Mars (1,667 rows, photo_1 + photo_7 verified)");
 
   // Flow 4: Refresh button + timer completion
   const refBtn = findBtn(env.mount, "Refresh");
