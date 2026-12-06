@@ -2461,7 +2461,7 @@ func xalUnpackSymsV256(bin string) XalStrV256 {
 	return xalUnpackSymsV256Loop(bin, 0, alLen(bin), nil)
 }
 
-// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
+// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod_xao.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
 // Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
 func xalEscRep(c int64) any {
 	if (c == 92) {

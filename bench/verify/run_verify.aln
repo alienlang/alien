@@ -3167,16 +3167,31 @@
     ((not (s/contains code (car reqs))) (car reqs))
     (t (rv-first-missing-substr code (cdr reqs)))))
 
+;; Ordered shards of the compiler module driver (src/xa_comp_mod.aln split in Wave R4a) read as one source text.
+(def rv-comp-mod-shards ()
+  (list "src/xa_comp_mod.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln"
+        "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln"
+        "src/xa_comp_mod_obj.aln"))
+
+;; Read and join the files rels under root, returning (t . text) or (nil . err) naming the first unreadable file.
+(def rv-try-read-files (root rels acc) (!fs-ro !try)
+  (if (null rels)
+    (cons t (bytes-concat (reverse acc)))
+    (let ((rd (rv-try-read-file (sh/path-join root (car rels)))))
+      (if (car rd)
+        (rv-try-read-files root (cdr rels) (cons "\n" (cons (cdr rd) acc)))
+        (cons nil (cat (car rels) ": " (cdr rd)))))))
+
 ;; Verify the static macro and XAO cache parity invariants in the compiler, linker shards and Lean model.
 (def rv-check-macro-static-parity (root macro-proofs-stripped) (!fs-ro !try)
-  (let* ((cm-rd (rv-try-read-file (sh/path-join root "src/xa_comp_mod.aln")))
+  (let* ((cm-rd (rv-try-read-files root (rv-comp-mod-shards) nil))
          (obj-path "tools/xao_linker/xa_xao_objects.aln")
          (build-path "tools/xao_linker/xa_xao_build.aln")
          (obj-rd (rv-try-read-file (sh/path-join root obj-path)))
          (build-rd (rv-try-read-file (sh/path-join root build-path))))
     (cond
       ((not (car cm-rd))
-       (cons 'err (cat "Live macro parity gate: cannot read src/xa_comp_mod.aln: " (cdr cm-rd))))
+       (cons 'err (cat "Live macro parity gate: cannot read " (cdr cm-rd))))
       ((not (car obj-rd))
        (cons 'err (cat "Live macro parity gate: cannot read " obj-path ": " (cdr obj-rd))))
       ((not (car build-rd))
@@ -3207,10 +3222,10 @@
            ((not (and (has cmap "MAX_MACRO_EXPANSIONS") (= (get cmap "MAX_MACRO_EXPANSIONS") 200000)))
             (cons 'err "Live macro parity gate: MAX_MACRO_EXPANSIONS != 200000 in alien_macro_proofs.lean!"))
            ((not (s/contains comp-mod-code "(>= pass-num 16)"))
-            (cons 'err "Live macro parity gate: missing (>= pass-num 16) wave cap in src/xa_comp_mod.aln!"))
+            (cons 'err "Live macro parity gate: missing (>= pass-num 16) wave cap in src/xa_comp_mod*.aln!"))
            ((not (or (s/contains comp-mod-code "(fx>= tot 200000)")
                      (s/contains comp-mod-code "(fx>= (car tot) 200000)")))
-            (cons 'err "Live macro parity gate: missing (fx>= (car tot) 200000) expansion cap in src/xa_comp_mod.aln!"))
+            (cons 'err "Live macro parity gate: missing (fx>= (car tot) 200000) expansion cap in src/xa_comp_mod*.aln!"))
            ((or (null parse-mg) (s/contains parse-mg "100000000000000"))
             (cons 'err "Live macro parity gate: xa-umac-parse-mg-id-loop still has 10^14 cutoff (diverges from Lean unbounded Nat)!"))
            ((or (null max-mg) (not (s/contains max-mg "(vecp x)")))
@@ -3218,11 +3233,11 @@
            ((or (null chk-out) (not (s/contains chk-out "(vecp x)")) (not (s/contains chk-out "__xam_push_vec")))
             (cons 'err "Live macro parity gate: __xam_chk_out_l missing (vecp x) / __xam_push_vec scanning!"))
            ((not (null miss-cm))
-            (cons 'err (cat "Live macro parity gate (Part 5): missing " (s/trim miss-cm) " in src/xa_comp_mod.aln!")))
+            (cons 'err (cat "Live macro parity gate (Part 5): missing " (s/trim miss-cm) " in src/xa_comp_mod*.aln!")))
            ((s/contains comp-mod-code "\"$t:\"")
-            (cons 'err "Live macro parity gate (Part 5): forbidden \"$t:\" namespace prefix hack found in src/xa_comp_mod.aln!"))
+            (cons 'err "Live macro parity gate (Part 5): forbidden \"$t:\" namespace prefix hack found in src/xa_comp_mod*.aln!"))
            ((s/contains comp-mod-code "raw-hmap")
-            (cons 'err "Live macro parity gate (Part 5): forbidden unified raw-hmap found in src/xa_comp_mod.aln!"))
+            (cons 'err "Live macro parity gate (Part 5): forbidden unified raw-hmap found in src/xa_comp_mod*.aln!"))
            ((not (null miss-lk))
             (cons 'err (cat "Live macro parity gate (Part 5): missing " miss-lk " in the XAO linker shards!")))
            (t (cons 'ok t))))))))
@@ -5306,7 +5321,7 @@
                  (cons 'err (cat (sh/basename ir-path) " has " (str (length inv))
                                  " fail-closed .invalidOp record(s) for unmodeled IR opcode(s) ["
                                  (string-join (s/uniq-sorted (s/sort-strings inv)) ", ")
-                                 "]: model them in xa-lean-inst-checks (src/xa_comp_mod.aln) and RawEncCheck"
+                                 "]: model them in xa-lean-inst-checks (src/xa_comp_mod_iface.aln) and RawEncCheck"
                                  " (bench/verify/alien_compiler_proofs.lean)"))
                  (let ((cnt (rv-count-raw-enc-checks stripped)))
                    (if (fx<= cnt 0)
@@ -5963,7 +5978,7 @@
                             (print (cat "  [OK] Live CFG/GC-Root IR Verifier & 0..176 (174-Opcode) Encoder Gate"
                                         (if reused-ir " (reused verified log)" "") ": "
                                         (str live-ir-cfg-ms) " ms | " cfg-summary))))
-                       (_ (print (cat "  [OK] Live Pure-defmacro & XAO Parity Gate (src/xa_comp_mod.aln + tools/xao_linker/ <-> Lean 4): "
+                       (_ (print (cat "  [OK] Live Pure-defmacro & XAO Parity Gate (src/xa_comp_mod*.aln + tools/xao_linker/ <-> Lean 4): "
                                       (f64->str live-macro-ms) " ms | max_waves=16 max_exps=200000 | big_id=10^15+gt64bit vec_forgeries_rejected=2/2 "
                                       "dag_and_cycle=PASS xao_part5_probes=5/5")))
                        (_ (if (sh/exists-p extracted-olean) (sys-unlink extracted-olean) nil))

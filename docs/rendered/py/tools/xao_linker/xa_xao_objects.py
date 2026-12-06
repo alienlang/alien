@@ -1825,7 +1825,7 @@ def xal_unpack_syms_v256_loop(bin: str, pos: int, n: int, acc: XalStrList) -> Xa
 def xal_unpack_syms_v256(bin: str) -> XalStrV256:
     return xal_unpack_syms_v256_loop(bin, 0, al_len(bin), None)
 
-# XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
+# XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod_xao.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
 # Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
 def xal_esc_rep(c: int):
     if al_num_eq(c, 92):
