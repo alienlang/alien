@@ -3825,18 +3825,20 @@ xa_air_opt_l_sc_strip_term(Term, DropM) ->
             end
     end.
 
-%% Applies eliminated block params, stripped edge args, and transitive substitutions across reachable blocks.
+%% Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
+%% across reachable blocks.
 xa_air_opt_l_sc_apply_rpo(Rpo, Blocks, DropM, NewBpM, Subst, BlksM) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> BlksM;
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
-            HasNbp = maps:is_key(B, NewBpM),
-            Bp1 = case al_truthy(HasNbp) of
+            Bp0 = case maps:is_key(B, NewBpM) of
                 true -> maps:get(B, NewBpM, nil);
                 false -> xa_air_blk_params(Blk)
             end,
+            Bp1 = xa_air_opt_subst_params(Bp0, Subst),
+            HasNbp = (maps:is_key(B, NewBpM) orelse (not (Bp1 =:= Bp0))),
             Insts0 = xa_air_blk_insts(Blk),
             Insts1 = xa_air_opt_subst_insts_if_changed(Insts0, 0, al_len(Insts0), Subst),
             Term0 = xa_air_blk_term(Blk),

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1928,7 +1928,7 @@ export function xaAirOptSelftest(): unknown {
     )
   );
   const fails = append(
-    xaAirOptStCollectFails(checks, null),
+    xaAirOptStCollectFails(append(checks, xaAirOptStLoopRp8c3Checks()), null),
     append(xaAirOptLicmSelftest(), append(xaAirOptKbSelftest(), xaAirOptLoopSelftest()))
   );
   if ((fails === null)) {
@@ -2064,5 +2064,121 @@ export function xaAirOptStCollectFails(xs: unknown, acc: unknown): unknown {
   } else {
     return xaAirOptStCollectFails(tail(xs), ((head(xs) === null) ? acc : cons(head(xs), acc)));
   }
+}
+
+/**
+ * rp8c3 loop-pass fixture: a tagged-IV vector loop with a safepoint (`rt_b_cons`) whose limit `n` is `(fix)` when
+ * `nfix` holds and an unproven `val` (possibly a heap pointer) otherwise.
+ */
+export function xaAirOptStLpGcbSrc(fname: unknown, nfix: unknown): unknown {
+  return ("  (func " + fname + " ((v val ((kind i64-vec))) (i val (fix)) (n val" + (al_truthy(nfix) ? " (fix)" : "") + ") (acc val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" + (al_truthy(nfix) ? " (fix)" : "") + ") (acc val (fix)))\n" + "      (jump (hdr i acc)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n" + "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n");
+}
+
+/**
+ * rp8c3 loop-pass fixture: the header carries the vector `hv` and its length `hl` with a `(len-of hv)` fact, both
+ * loop invariant, so the versioning dispatch block copies a `len-of` parameter fact.
+ */
+export function xaAirOptStLpLenofSrc(): unknown {
+  return ("  (func lp_lenof ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix))) -> (val)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val (fix)) (acc val (fix)))\n" + "      (= (l0 i64) (l.load (type i64) v (i 3)) (facts (len-of v)))\n" + "      (jump (hdr i acc v l0)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix)) (hv val ((kind i64-vec))) (hl i64 ((len-of hv))))\n" + "      (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) hv (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) hv ix (i 8) (i 11)))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na hv hl)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n");
+}
+
+/** First block of `fn` whose name contains `part`, or nil. */
+export function xaAirOptStBlkNamedLike(fn: unknown, part: unknown): unknown {
+  return xaAirOptStBlkLikeLoop(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), part);
+}
+
+/** Tail-recursive block loop backing xa-air-opt-st-blk-named-like. */
+export function xaAirOptStBlkLikeLoop(blocks: unknown, i: unknown, n: unknown, part: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if ((stringFind(al_str(xaAirBlkName(al_vec_ref(blocks, i))), part, 0n) >= 0n)) {
+    return al_vec_ref(blocks, i);
+  } else {
+    return xaAirOptStBlkLikeLoop(blocks, al_wrap((i + 1n)), n, part);
+  }
+}
+
+/**
+ * True when the BCE phase versions `lp_lenof` (before any cleanup) with a dispatch block whose length parameter's
+ * `len-of` fact names the dispatch block's own vector parameter, not the header's `hv`.
+ */
+export function xaAirOptStLpLenofDispP(fn0: unknown): unknown {
+  const f1 = ((fn0 === null) ? null : nth(0n, xaAirOptLoopPhase(sym("bce"), fn0, new Map(), 0n, 6n)));
+  const d = ((f1 === null) ? null : xaAirOptStBlkNamedLike(f1, "_lvd"));
+  const ps = ((d === null) ? null : xaAirBlkParams(d));
+  return (
+    al_bool((xaListLen(ps) === 4n)) &&
+    (
+      al_bool((!(al_equal(nth(0n, nth(2n, ps)), "hv")))) &&
+      al_equal(nth(2n, nth(3n, ps)), [["len-of", nth(0n, nth(2n, ps))]])
+    )
+  );
+}
+
+/** True when every block-parameter `len-of` fact of `fn` names a value of its value table (no dangling referent). */
+export function xaAirOptStParamLenofOkP(fn: unknown): unknown {
+  return xaAirOptStParamLenofBlks(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), xaAirFnValtbl(fn));
+}
+
+/** Tail-recursive block loop backing xa-air-opt-st-param-lenof-ok-p. */
+export function xaAirOptStParamLenofBlks(blocks: unknown, i: unknown, n: unknown, vt: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if ((!(al_truthy(xaAirOptStParamLenofPs(xaAirBlkParams(al_vec_ref(blocks, i)), vt))))) {
+    return null;
+  } else {
+    return xaAirOptStParamLenofBlks(blocks, al_wrap((i + 1n)), n, vt);
+  }
+}
+
+/** True when no parameter of the list has a `len-of` fact naming a value missing from `vt`. */
+export function xaAirOptStParamLenofPs(ps: unknown, vt: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (al_truthy(xaAirOptStDanglingLenofP(nth(2n, head(ps)), vt))) {
+    return null;
+  } else {
+    return xaAirOptStParamLenofPs(tail(ps), vt);
+  }
+}
+
+/** True when a fact list holds a `len-of` fact naming a value missing from `vt`. */
+export function xaAirOptStDanglingLenofP(facts: unknown, vt: unknown): unknown {
+  if ((!pairp(facts))) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    al_equal(head(head(facts)), "len-of") &&
+    (!(pairp(vt.get(nth(1n, head(facts)))))))) {
+    return true;
+  } else {
+    return xaAirOptStDanglingLenofP(tail(facts), vt);
+  }
+}
+
+/**
+ * rp8c3 regressions for the loop pass: no stale pre-GC pointer bits materialized at the loop entry across a loop
+ * safepoint (with a `(fix)` positive control), and dispatch parameter `len-of` facts renamed to dispatch names and
+ * never left dangling after the cleanup, with the transformed module verifier clean.
+ */
+export function xaAirOptStLoopRp8c3Checks(): unknown {
+  const src = ("(air-module loop_rp8c3 (attrs privileged)\n" + xaAirOptStLpGcbSrc("lp_gcb_ptr", null) + xaAirOptStLpGcbSrc("lp_gcb_fix", true) + xaAirOptStLpLenofSrc() + ")\n");
+  const pr = xaAirParseStr(src);
+  const m0 = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
+  const m = ((m0 === null) ? null : xaAirOptLoopMod(m0));
+  const fp = ((m === null) ? null : xaAirOptStFindFn(m, "lp_gcb_ptr"));
+  const ff = ((m === null) ? null : xaAirOptStFindFn(m, "lp_gcb_fix"));
+  const fl = ((m === null) ? null : xaAirOptStFindFn(m, "lp_lenof"));
+  return [
+    xaAirOptStCheck((al_truthy(m0) ? head(xaAirVerifyModOpts(m0, true)) : null), "loop-rp8c3-fixture-verify"),
+    xaAirOptStCheck((al_truthy(m) ? head(xaAirVerifyModOpts(m, true)) : null), "loop-rp8c3-out-verify"),
+    xaAirOptStCheck((al_truthy(fp) ? al_eq(fp, xaAirOptStFindFn(m0, "lp_gcb_ptr")) : null), "loop-valbits-ptr-not-materialized"),
+    xaAirOptStCheck((al_truthy(ff) ? al_bool((!(xaAirOptStBlkNamedLike(ff, "_lf") === null))) : null), "loop-valbits-fix-versioned"),
+    xaAirOptStCheck((al_truthy(m0) ? xaAirOptStLpLenofDispP(xaAirOptStFindFn(m0, "lp_lenof")) : null), "loop-disp-lenof-renamed"),
+    xaAirOptStCheck((
+      al_truthy(fl)
+        ? ((!(xaAirOptStBlkNamedLike(fl, "_lf") === null)) ? xaAirOptStParamLenofOkP(fl) : null)
+        : null
+    ), "loop-lenof-versioned-no-dangling")
+  ];
 }
 

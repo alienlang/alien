@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -473,7 +473,43 @@ function xaAirOptLoopMatVar(vn, lp, fx, am, ms, d) {
   }
 }
 
-/** Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word). */
+/**
+ * True unless `(l.val.bits A)` reads a `val` not proven a non-pointer in a loop with a safepoint (or an unknown or
+ * region op): the raw bits of a heap pointer taken at the loop entry go stale once the loop moves the object, the
+ * same rule as LICM (xa-air-opt-licm-stable-p hoists raw `val` bits out of safepoint loops only for non-pointers).
+ */
+function xaAirOptLoopBitsOkP(op, args, lp, fx) {
+  return (
+    (!(al_equal(op, "l.val.bits")))
+      ? true
+      : al_or(
+        (
+          pairp(args)
+            ? (
+              al_truthy(xaAirOptLicmVarP(head(args)))
+                ? xaAirOptLicmNonptrFactsP(xaAirOptLicmFactsOf(nth(1n, head(args)), al_vec_ref(fx, 2n)))
+                : null
+            )
+            : null
+        ),
+        () => (() => {
+          const blocks = al_vec_ref(fx, 0n);
+          const sum_2 = xaAirOptLicmSummary(
+            al_vec_ref(lp, 2n),
+            xaAirOptLicmBmInit(blocks, 0n, al_len(blocks), new Map()),
+            blocks,
+            [null, null, null]
+          );
+          return al_bool((!(al_truthy(nth(0n, sum_2)) || al_truthy(nth(2n, sum_2)))));
+        })()
+      )
+  );
+}
+
+/**
+ * Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
+ * bits only of a proven non-pointer).
+ */
 function xaAirOptLoopMatIns(ins, lp, fx, am, ms, d) {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
   const dsts = xaAirInstDsts(ins);
@@ -482,6 +518,7 @@ function xaAirOptLoopMatIns(ins, lp, fx, am, ms, d) {
   if ((!(stringp(dty) &&
     (!(al_equal(dty, "b1"))) &&
     (!(al_equal(dty, "ptr"))) &&
+    al_truthy(xaAirOptLoopBitsOkP(op, args, lp, fx)) &&
     (al_eq(xaAirOptLicmOpClass(op), sym("pure")) || al_truthy(xaAirOptLoopLenLoadP(op, args, fx)))))) {
     return null;
   } else {
@@ -930,7 +967,7 @@ function xaAirOptLoopDisp(lp, fx, taken) {
   const hps = xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n)));
   const dn = xaAirOptLoopFreshBlk(al_vec_ref(lp, 5n), "_lvd", 0n, al_vec_ref(fx, 1n), taken);
   const r = xaAirOptLoopNameVals(hps, fx, new Map(), mapPut(taken, dn, true));
-  const dps = xaAirOptLoopRenDs(hps, head(r), null);
+  const dps = xaAirOptLoopRenParams(hps, head(r), null);
   return [dn, dps, xaAirOptLoopAmFrom(hps, xaAirOptLoopParamVars(dps, null), new Map()), tail(r)];
 }
 
@@ -1193,9 +1230,18 @@ function xaAirOptLoopOutUses(blocks, b, nb, body, defs, acc) {
     const acc1 = (
       body.has(b)
         ? acc
-        : xaAirOptLoopUsesOps(((term === null) ? null : xaAirTermArgs(term)), defs, xaAirOptLoopUsesInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), defs, acc))
+        : xaAirOptLoopUsesOps(((term === null) ? null : xaAirTermArgs(term)), defs, xaAirOptLoopUsesInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), defs, xaAirOptLoopUsesParams(xaAirBlkParams(blk), defs, acc)))
     );
     return xaAirOptLoopOutUses(blocks, al_wrap((b + 1n)), nb, body, defs, acc1);
+  }
+}
+
+/** Adds the uses of `defs` by the `len-of` facts of block parameters to a set. */
+function xaAirOptLoopUsesParams(ps, defs, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaAirOptLoopUsesParams(tail(ps), defs, (pairp(tail(tail(head(ps)))) ? xaAirOptLoopUsesOps(nth(2n, head(ps)), defs, acc) : acc));
   }
 }
 
@@ -1754,28 +1800,33 @@ function xaAirOptLoopNoLh(attrs, acc) {
 
 /**
  * Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
- * once per iteration, and a failing guard reaches the original header (which ticks) without a second tick.
+ * once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
+ * without the mark leaves `blks` unchanged.
  */
 function xaAirOptLoopMoveTick(blks, hn, tn) {
   const hb = xaAirOptLoopFindNamed(blks, hn);
   const tb = xaAirOptLoopFindNamed(blks, tn);
-  const h2 = xaAirMkBlk(
-    -1n,
-    xaAirBlkName(hb),
-    xaAirBlkParams(hb),
-    xaAirBlkInsts(hb),
-    xaAirBlkTerm(hb),
-    xaAirOptLoopNoLh(xaAirBlkAttrs(hb), null)
-  );
-  const t2 = xaAirMkBlk(
-    -1n,
-    tn,
-    xaAirBlkParams(tb),
-    xaAirBlkInsts(tb),
-    xaAirBlkTerm(tb),
-    cons("loop-header", xaAirOptLoopNoLh(xaAirBlkAttrs(tb), null))
-  );
-  return xaAirOptLoopReplaceNamed(xaAirOptLoopReplaceNamed(blks, hn, h2, null), tn, t2, null);
+  if ((!(al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header"))))) {
+    return blks;
+  } else {
+    const h2 = xaAirMkBlk(
+      -1n,
+      xaAirBlkName(hb),
+      xaAirBlkParams(hb),
+      xaAirBlkInsts(hb),
+      xaAirBlkTerm(hb),
+      xaAirOptLoopNoLh(xaAirBlkAttrs(hb), null)
+    );
+    const t2 = xaAirMkBlk(
+      -1n,
+      tn,
+      xaAirBlkParams(tb),
+      xaAirBlkInsts(tb),
+      xaAirBlkTerm(tb),
+      cons("loop-header", xaAirOptLoopNoLh(xaAirBlkAttrs(tb), null))
+    );
+    return xaAirOptLoopReplaceNamed(xaAirOptLoopReplaceNamed(blks, hn, h2, null), tn, t2, null);
+  }
 }
 
 /** Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header. */

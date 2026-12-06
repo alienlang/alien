@@ -446,7 +446,35 @@
         (xa-air-opt-subst-insts-loop insts (fx+ i 1) n subst
           (cons next (xa-air-opt-gvn-prefix insts 0 i nil)))))))
 
-;; Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector.
+;; True when some block parameter carries a `len-of` fact naming a substituted value.
+(def xa-air-opt-subst-params-need-p (ps subst)
+  (cond
+    ((null ps) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (cdr (cdr (car ps))))
+          (xa-air-opt-subst-facts-need-p (nth 2 (car ps)) subst))
+     t)
+    (t (xa-air-opt-subst-params-need-p (cdr ps) subst))))
+
+;; Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+;; eliminated or renamed referent never leaves a dangling parameter fact.
+(def xa-air-opt-subst-params (ps subst)
+  (if (not (xa-air-opt-subst-params-need-p ps subst))
+    ps
+    (xa-air-opt-subst-params-loop ps subst nil)))
+
+;; Tail-recursive list loop backing xa-air-opt-subst-params.
+(def xa-air-opt-subst-params-loop (ps subst acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xa-air-opt-subst-params-loop (cdr ps) subst
+        (cons (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p))))
+                (list (nth 0 p) (nth 1 p) (xa-air-opt-subst-facts (nth 2 p) subst nil))
+                p)
+          acc)))))
+
+;; Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+;; fact in a block vector.
 (def xa-air-opt-apply-subst-blks (blocks b nb subst acc)
   (if (fx>= b nb)
     (xa-air-list-to-vec (reverse acc))
@@ -461,10 +489,12 @@
            (bf (if (pairp be) (cdr be) nil))
            (ninsts (xa-air-opt-subst-insts-if-changed insts 0 (vec-len insts) subst))
            (nterm (xa-air-opt-subst-term term subst))
-           (nblk (if (and (eq ninsts insts) (eq nterm term))
+           (params (if (pairp bc) (car bc) nil))
+           (nparams (xa-air-opt-subst-params params subst))
+           (nblk (if (and (eq ninsts insts) (eq nterm term) (eq nparams params))
                    blk
                    (xa-air-mk-blk (if (pairp ba) (car ba) nil) (if (pairp bb) (car bb) nil)
-                     (if (pairp bc) (car bc) nil) ninsts nterm (if (pairp bf) (car bf) nil)))))
+                     nparams ninsts nterm (if (pairp bf) (car bf) nil)))))
       (xa-air-opt-apply-subst-blks blocks (fx+ b 1) nb subst (cons nblk acc)))))
 
 ;; Rebuild valtbl, valord, blkidx cleanly from blocks vector
