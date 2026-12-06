@@ -1,0 +1,1290 @@
+;;; lib/exp/x509_crypto.aln -- Pure zero-dependency PKI cryptography (SHA-384, RSA, P-256/P-384/P-521, Ed25519)
+;;;
+;;; Compiles with `--caps none --strict-types` and zero external dependencies.
+;;; Implements FIPS 180-4 SHA-384, Bleichenbacher-safe RSA PKCS#1 v1.5 and RSA-PSS
+;;; verification, 5-limb radix-2^52 Montgomery ECDSA P-256 (RFC 6979 signing and
+;;; Shamir 2-bit verification), BigInt ECDSA P-384/P-521 verification, and Ed25519.
+
+(module exp.x509_crypto
+  (import result :as r)
+  (import exp.crypto :as crypto)
+  (import exp.crypto_hash :as chash)
+  (export sha384 sha384-hex hash-digest hash-len
+          bytes->uint uint->bytes-be int-bit-len mod-pow mod-inv
+          rsa-verify-pkcs1v15 rsa-verify-pss rsa-verify-pss-min
+          p256-public-key p256-sign-digest p256-sign p256-verify-digest p256-verify
+          ecdsa-verify-curve ecdsa-verify-digest
+          ecdsa-sig-encode-der ecdsa-sig-decode-der
+          ed25519-verify-msg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. FIPS 180-4 SHA-384 (split 32+32-bit unsigned 64-bit arithmetic)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mask an integer to its low 32 unsigned bits.
+  (def- u32 ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Encode an unsigned 32-bit integer as a 4-byte big-endian string.
+  (def- u32-be ((v i64)) -> str
+    (bytes-u32 (fxor (fxand (fxshr v 24) 255)
+                 (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+                   (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+                         (fxshl (fxand v 255) 24))))))
+
+  ;; High 32-bit halves of the 80 FIPS 180-4 SHA-384/SHA-512 round constants.
+  (def- sha384-k-hi () -> i64-vec
+    (i64-vec-from-list
+      (list 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
+            3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
+            3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
+            2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
+            666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
+            2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+            430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
+            1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298
+            3391569614 3515267271 3940187606 4118630271 116418474 174292421 289380356 460393269
+            685471733 852142971 1017036298 1126000580 1288033470 1501505948 1607167915 1816402316)))
+
+  ;; Low 32-bit halves of the 80 FIPS 180-4 SHA-384/SHA-512 round constants.
+  (def- sha384-k-lo () -> i64-vec
+    (i64-vec-from-list
+      (list 3609767458 602891725 3964484399 2173295548 4081628472 3053834265 2937671579 3664609560
+            2734883394 1164996542 1323610764 3590304994 4068182383 991336113 633803317 3479774868
+            2666613458 944711139 2341262773 2007800933 1495990901 1856431235 3175218132 2198950837
+            3999719339 766784016 2566594879 3203337956 1034457026 2466948901 3758326383 168717936
+            1188179964 1546045734 1522805485 2643833823 2343527390 1014477480 1206759142 344077627
+            1290863460 3158454273 3505952657 106217008 3606008344 1432725776 1467031594 851169720
+            3100823752 1363258195 3750685593 3785050280 3318307427 3812723403 2003034995 3602036899
+            1575990012 1125592928 2716904306 442776044 593698344 3733110249 2999351573 3815920427
+            3928383900 566280711 3454069534 4000239992 1914138554 2731055270 3203993006 320620315
+            587496836 1086792851 365543100 2618297676 3409855158 4234509866 987167468 1246189591)))
+
+  ;; Emit sequential in-place !i64-vec writes starting at slot start.
+  (defmacro vec-put-seq (v start &rest vals)
+    (let ((go (lambda (self i xs acc)
+                (if (null (cdr xs))
+                  (let ((last (list 'put v i (car xs))))
+                    (if (null acc) last (list 'let* (reverse acc) last)))
+                  (self self (+ i 1) (cdr xs)
+                        (cons (list (list v '!i64-vec) (list 'put v i (car xs))) acc))))))
+      (go go start vals nil)))
+
+  ;; Emit split 32+32-bit fold-in of 8 SHA-384 working pairs into ctx[0..15].
+  (defmacro sha384-fold (ctx &rest pairs)
+    (let* ((lsym (lambda (pfx i) (sym (cat pfx (str i)))))
+           (sums (lambda (self i ps acc)
+                   (if (null ps) (reverse acc)
+                     (let* ((hi (car ps)) (lo (car (cdr ps)))
+                            (sl (lsym "s" i)) (sh (lsym "sh" i))
+                            (b1 (list sl (list 'fx+ (list 'at ctx (+ i 8)) lo)))
+                            (b2 (list sh (list 'u32 (list 'fx+ (list 'fx+ (list 'at ctx i) hi) (list 'fxshr sl 32))))))
+                       (self self (+ i 1) (cdr (cdr ps)) (cons b2 (cons b1 acc)))))))
+           (puts (lambda (self i acc)
+                   (if (= i 7)
+                     (reverse (cons (list (list ctx '!i64-vec) (list 'put ctx 7 (lsym "sh" 7))) acc))
+                     (let ((p1 (list (list ctx '!i64-vec) (list 'put ctx i (lsym "sh" i))))
+                           (p2 (list (list ctx '!i64-vec) (list 'put ctx (+ i 8) (list 'u32 (lsym "s" i))))))
+                       (self self (+ i 1) (cons p2 (cons p1 acc))))))))
+      (list 'let* (append (sums sums 0 pairs nil) (puts puts 0 nil))
+            (list 'put ctx 15 (list 'u32 (lsym "s" 7))))))
+
+  ;; Initialize the 176-word SHA-384 context with FIPS 180-4 SHA-384 initial hash values.
+  (def- sha384-ctx-init ((ctx !i64-vec)) -> !i64-vec
+    (vec-put-seq ctx 0
+      3418070365 1654270250 2438529370 355462360 1731405415 2394180231 3675008525 1203062813
+      3238371032 914150663 812702999 4144912697 4290775857 1750603025 1694076839 3204075428))
+
+  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the high 32-bit half.
+  (def- r64-hi ((hi i64) (lo i64) (n i64)) -> i64
+    (u32 (fxor (fxshr hi n) (fxshl lo (fx- 32 n)))))
+
+  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the low 32-bit half.
+  (def- r64-lo ((hi i64) (lo i64) (n i64)) -> i64
+    (u32 (fxor (fxshr lo n) (fxshl hi (fx- 32 n)))))
+
+  ;; Expand SHA-384 message schedule words 16..79 in place inside ctx.
+  (def- sha384-expand-w ((ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 80)
+      ctx
+      (let* ((a-h (at ctx (fx+ i 1))) (a-l (at ctx (fx+ i 81)))
+             (b-h (at ctx (fx+ i 14))) (b-l (at ctx (fx+ i 94)))
+             (s0-h (fxxor (fxxor (r64-hi a-h a-l 1) (r64-hi a-h a-l 8)) (fxshr a-h 7)))
+             (s0-l (fxxor (fxxor (r64-lo a-h a-l 1) (r64-lo a-h a-l 8)) (r64-lo a-h a-l 7)))
+             (s1-h (fxxor (fxxor (r64-hi b-h b-l 19) (r64-lo b-h b-l 29)) (fxshr b-h 6)))
+             (s1-l (fxxor (fxxor (r64-lo b-h b-l 19) (r64-hi b-h b-l 29)) (r64-lo b-h b-l 6)))
+             (lo-sum (fx+ (fx+ (at ctx (fx+ i 80)) s0-l) (fx+ (at ctx (fx+ i 89)) s1-l)))
+             (hi-sum (fx+ (fx+ (fx+ (at ctx i) s0-h) (fx+ (at ctx (fx+ i 9)) s1-h)) (fxshr lo-sum 32)))
+             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32 hi-sum)))
+             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32 lo-sum))))
+        (sha384-expand-w ctx (fx+ i 1)))))
+
+  ;; Load 16 big-endian 64-bit words from msg[off..off+128) into ctx and expand schedule.
+  (def- sha384-load-w ((msg str) (off i64) (ctx !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 16)
+      (sha384-expand-w ctx 16)
+      (let* ((p (fx+ off (fxshl i 3)))
+             ((ctx !i64-vec) (put ctx (fx+ i 16) (bytes-u32be-at msg p)))
+             ((ctx !i64-vec) (put ctx (fx+ i 96) (bytes-u32be-at msg (fx+ p 4)))))
+        (sha384-load-w msg off ctx (fx+ i 1)))))
+
+  ;; Execute 80 SHA-384 compression rounds and fold working state into ctx[0..15].
+  (def- sha384-rounds ((kh i64-vec) (kl i64-vec) (ctx !i64-vec) (i i64)
+                       (ah i64) (al i64) (bh i64) (bl i64) (ch i64) (cl i64) (dh i64) (dl i64)
+                       (eh i64) (el i64) (fh i64) (fl i64) (gh i64) (gl i64) (hh i64) (hl i64)) -> !i64-vec
+    (if (fx= i 80)
+      (sha384-fold ctx ah al bh bl ch cl dh dl eh el fh fl gh gl hh hl)
+      (let* ((s1h (fxxor (fxxor (r64-hi eh el 14) (r64-hi eh el 18)) (r64-lo eh el 9)))
+             (s1l (fxxor (fxxor (r64-lo eh el 14) (r64-lo eh el 18)) (r64-hi eh el 9)))
+             (chh (fxxor gh (fxand eh (fxxor fh gh))))
+             (chl (fxxor gl (fxand el (fxxor fl gl))))
+             (t1l-raw (fx+ (fx+ (fx+ hl s1l) chl) (fx+ (at kl i) (at ctx (fx+ i 96)))))
+             (t1h (u32 (fx+ (fx+ (fx+ (fx+ hh s1h) chh) (fx+ (at kh i) (at ctx (fx+ i 16)))) (fxshr t1l-raw 32))))
+             (t1l (u32 t1l-raw))
+             (s0h (fxxor (fxxor (r64-hi ah al 28) (r64-lo ah al 2)) (r64-lo ah al 7)))
+             (s0l (fxxor (fxxor (r64-lo ah al 28) (r64-hi ah al 2)) (r64-hi ah al 7)))
+             (majh (fxor (fxand ah bh) (fxand (fxor ah bh) ch)))
+             (majl (fxor (fxand al bl) (fxand (fxor al bl) cl)))
+             (t2l-raw (fx+ s0l majl))
+             (t2h (u32 (fx+ (fx+ s0h majh) (fxshr t2l-raw 32))))
+             (t2l (u32 t2l-raw))
+             (nal-raw (fx+ t1l t2l))
+             (nah (u32 (fx+ (fx+ t1h t2h) (fxshr nal-raw 32))))
+             (nal (u32 nal-raw))
+             (nel-raw (fx+ dl t1l))
+             (neh (u32 (fx+ (fx+ dh t1h) (fxshr nel-raw 32))))
+             (nel (u32 nel-raw)))
+        (sha384-rounds kh kl ctx (fx+ i 1)
+          nah nal ah al bh bl ch cl neh nel eh el fh fl gh gl))))
+
+  ;; Compress all 128-byte blocks in msg[off..limit) into SHA-384 context ctx.
+  (def- sha384-blocks ((msg str) (off i64) (limit i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
+    (if (fx>= off limit)
+      ctx
+      (let* (((ctx !i64-vec) (sha384-load-w msg off ctx 0))
+             (h0h (at ctx 0)) (h0l (at ctx 8)) (h1h (at ctx 1)) (h1l (at ctx 9))
+             (h2h (at ctx 2)) (h2l (at ctx 10)) (h3h (at ctx 3)) (h3l (at ctx 11))
+             (h4h (at ctx 4)) (h4l (at ctx 12)) (h5h (at ctx 5)) (h5l (at ctx 13))
+             (h6h (at ctx 6)) (h6l (at ctx 14)) (h7h (at ctx 7)) (h7l (at ctx 15))
+             ((ctx !i64-vec)
+              (sha384-rounds kh kl ctx 0
+                h0h h0l h1h h1l h2h h2l h3h h3l h4h h4l h5h h5l h6h h6l h7h h7l)))
+        (sha384-blocks msg (fx+ off 128) limit kh kl ctx))))
+
+  ;; Append n repeated byte values to sb.
+  (def- push-repeat ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-repeat (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Build the final 128- or 256-byte padded FIPS 180-4 SHA-384 block(s).
+  (def- sha384-pad ((msg str) (full-end i64) (ml i64)) -> str
+    (let* ((rem (fx- ml full-end))
+           (zeros (if (fx< rem 112) (fx- 111 rem) (fx- 239 rem)))
+           (bits-hi (fxand (fxshr ml 29) 4294967295))
+           (bits-lo (fxand (fxshl (fxand ml 536870911) 3) 4294967295))
+           ((sb !strbuf) (strbuf-new (if (fx< rem 112) 128 256)))
+           ((sb !strbuf) (strbuf-push-slice! sb msg full-end ml))
+           ((sb !strbuf) (strbuf-push-byte! sb 128))
+           ((sb !strbuf) (push-repeat sb 0 zeros))
+           ((sb !strbuf) (strbuf-push-str! sb (bytes-u64 0)))
+           ((sb !strbuf) (strbuf-push-str! sb (u32-be bits-hi)))
+           ((sb !strbuf) (strbuf-push-str! sb (u32-be bits-lo))))
+      (strbuf-to-str sb)))
+
+  ;; Compute the raw 48-byte FIPS 180-4 SHA-384 digest of msg.
+  (def sha384 ((msg str)) -> str
+    (let* ((kh (sha384-k-hi)) (kl (sha384-k-lo))
+           (ml (len msg)) (full-end (fx- ml (fxand ml 127)))
+           (tail (sha384-pad msg full-end ml))
+           ((ctx !i64-vec) (sha384-ctx-init (i64-vec-make 176 0)))
+           ((ctx !i64-vec) (sha384-blocks msg 0 full-end kh kl ctx))
+           ((ctx !i64-vec) (sha384-blocks tail 0 (len tail) kh kl ctx)))
+      (cat (u32-be (at ctx 0)) (u32-be (at ctx 8))
+           (u32-be (at ctx 1)) (u32-be (at ctx 9))
+           (u32-be (at ctx 2)) (u32-be (at ctx 10))
+           (u32-be (at ctx 3)) (u32-be (at ctx 11))
+           (u32-be (at ctx 4)) (u32-be (at ctx 12))
+           (u32-be (at ctx 5)) (u32-be (at ctx 13)))))
+
+  ;; Compute the lowercase 96-character hexadecimal SHA-384 digest of msg.
+  (def sha384-hex ((msg str)) -> str
+    (crypto/hex-encode (sha384 msg)))
+
+  ;; Return the raw byte length of a supported hash algorithm symbol, or -1 if unknown.
+  (def hash-len ((alg sym)) -> i64
+    (cond
+      ((eq alg 'sha1) 20)
+      ((eq alg 'sha256) 32)
+      ((eq alg 'sha384) 48)
+      ((eq alg 'sha512) 64)
+      (t -1)))
+
+  ;; Hash msg with a supported hash algorithm symbol ('sha1, 'sha256, 'sha384, or 'sha512).
+  (def hash-digest ((alg sym) (msg str)) -> (r/Result str str)
+    (cond
+      ((eq alg 'sha1) (r/Ok (chash/sha1 msg)))
+      ((eq alg 'sha256) (r/Ok (crypto/sha256 msg)))
+      ((eq alg 'sha384) (r/Ok (sha384 msg)))
+      ((eq alg 'sha512) (r/Ok (crypto/sha512 msg)))
+      (t (r/Err (cat "x509_crypto: unsupported hash algorithm: " (str alg))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Unsigned BigInt Codecs and Modular Arithmetic
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert big-endian unsigned bytes s[i..n) into an exact non-negative integer using 56-bit chunks.
+  (def- bytes->uint-loop ((s str) (i i64) (n i64) (acc int)) -> int
+    (cond
+      ((fx>= i n) acc)
+      ((fx<= (fx+ i 7) n)
+       (let* ((w0 (bytes-u32be-at s i))
+              (w1 (fxor (fxshl (bytes-u16be-at s (fx+ i 4)) 8) (byte s (fx+ i 6))))
+              (chunk (fxor (fxshl w0 24) w1)))
+         (bytes->uint-loop s (fx+ i 7) n (+ (* acc 72057594037927936) chunk))))
+      ((fx<= (fx+ i 4) n)
+       (bytes->uint-loop s (fx+ i 4) n (+ (* acc 4294967296) (bytes-u32be-at s i))))
+      (t (bytes->uint-loop s (fx+ i 1) n (+ (* acc 256) (byte s i))))))
+
+  ;; Decode an unsigned big-endian byte string to an exact non-negative integer.
+  (def bytes->uint ((s str)) -> int
+    (bytes->uint-loop s 0 (len s) 0))
+
+  ;; Narrow an exact integer already proven in [0, 2^53) to an i64 fixnum.
+  (def- narrow-i64 ((x int)) -> i64
+    (f64->int (f64 x)))
+
+  ;; Collect big-endian 32-bit chunks and remaining bytes of x into acc for exact width bytes.
+  (def- uint->bytes-loop ((x int) (rem i64) (acc (list str))) -> (r/Result str str)
+    (cond
+      ((fx= rem 0)
+       (if (= x 0) (r/Ok (bytes-concat acc)) (r/Err "x509_crypto: integer exceeds fixed byte width")))
+      ((fx>= rem 4)
+       (uint->bytes-loop (/ x 4294967296) (fx- rem 4) (cons (u32-be (narrow-i64 (mod x 4294967296))) acc)))
+      (t (uint->bytes-loop (/ x 256) (fx- rem 1) (cons (bytes-byte (narrow-i64 (mod x 256))) acc)))))
+
+  ;; Encode a non-negative integer into exactly width big-endian bytes, failing if it overflows width.
+  (def uint->bytes-be ((x int) (width i64)) -> (r/Result str str)
+    (cond
+      ((< x 0) (r/Err "x509_crypto: negative integer in unsigned encoding"))
+      ((or (fx< width 0) (fx> width 4096)) (r/Err "x509_crypto: invalid integer byte width"))
+      (t (uint->bytes-loop x width nil))))
+
+  ;; Count significant bits of a positive 32-bit fixnum.
+  (def- fx-bit-len ((v i64) (acc i64)) -> i64
+    (if (fx<= v 0) acc (fx-bit-len (fxshr v 1) (fx+ acc 1))))
+
+  ;; Compute the exact bit length of a non-negative integer (0 for x <= 0).
+  (def- int-bit-len-loop ((x int) (bits i64)) -> i64
+    (if (< x 4294967296)
+      (fx+ bits (fx-bit-len (narrow-i64 x) 0))
+      (int-bit-len-loop (/ x 4294967296) (fx+ bits 32))))
+
+  ;; Return the exact bit length of non-negative exact integer x.
+  (def int-bit-len ((x int)) -> i64
+    (if (<= x 0) 0 (int-bit-len-loop x 0)))
+
+  ;; Repeat modular squaring count times without division or parity checks.
+  (def- mod-sqrs ((x int) (count i64) (m int)) -> int
+    (if (fx<= count 0) x (mod-sqrs (mod (* x x) m) (fx- count 1) m)))
+
+  ;; Square-and-multiply modular exponentiation loop skipping the wasted final squaring when exp == 1.
+  (def- mod-pow-loop ((base int) (exp int) (modulus int) (acc int)) -> int
+    (cond
+      ((= exp 0) acc)
+      ((= exp 1) (mod (* acc base) modulus))
+      (t
+       (let ((nacc (if (= (mod exp 2) 1) (mod (* acc base) modulus) acc))
+             (nbase (mod (* base base) modulus)))
+         (mod-pow-loop nbase (/ exp 2) modulus nacc)))))
+
+  ;; Compute (base^exp) mod modulus for exp >= 0 and modulus > 0, with fast path for RSA e = 65537.
+  (def mod-pow ((base int) (exp int) (modulus int)) -> int
+    (cond
+      ((<= modulus 1) 0)
+      ((<= exp 0) 1)
+      ((= exp 65537)
+       (let ((b (mod base modulus)))
+         (mod (* (mod-sqrs b 16 modulus) b) modulus)))
+      (t (mod-pow-loop (mod base modulus) exp modulus 1))))
+
+  ;; Extended Euclidean loop returning a^-1 mod m when gcd(a, m) = 1, or 0 otherwise.
+  (def- mod-inv-loop ((old-r int) (r int) (old-s int) (s int) (m int)) -> int
+    (if (= r 0)
+      (if (= old-r 1) (mod (+ (mod old-s m) m) m) 0)
+      (let ((q (/ old-r r)))
+        (mod-inv-loop r (- old-r (* q r)) s (- old-s (* q s)) m))))
+
+  ;; Compute the modular multiplicative inverse of a modulo m, or 0 if not invertible.
+  (def mod-inv ((a int) (m int)) -> int
+    (if (<= m 1) 0 (mod-inv-loop (mod (+ (mod a m) m) m) m 1 0 m)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RSA PKCS#1 v1.5 (Bleichenbacher-Safe) & RSA-PSS Verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the exact RFC 8017 Section 9.2 DER DigestInfo prefix (with explicit NULL) for alg.
+  (def- pkcs1-digest-prefix ((alg sym)) -> (? str)
+    (cond
+      ((eq alg 'sha1)
+       (match (crypto/hex-decode "3021300906052b0e03021a05000414") ((r/Ok s) s) ((r/Err _) nil)))
+      ((eq alg 'sha256)
+       (match (crypto/hex-decode "3031300d060960864801650304020105000420") ((r/Ok s) s) ((r/Err _) nil)))
+      ((eq alg 'sha384)
+       (match (crypto/hex-decode "3041300d060960864801650304020205000430") ((r/Ok s) s) ((r/Err _) nil)))
+      ((eq alg 'sha512)
+       (match (crypto/hex-decode "3051300d060960864801650304020305000440") ((r/Ok s) s) ((r/Err _) nil)))
+      (t nil)))
+
+  ;; Validate RSA public key bounds and signature size; returns modulus byte length k on success.
+  (def- rsa-check-key ((n int) (e int) (sig str) (min-bits i64)) -> (r/Result i64 str)
+    (let* ((floor-bits (if (fx< min-bits 1024) 1024 min-bits))
+           (bits (int-bit-len n))
+           (k (fx/ (fx+ bits 7) 8)))
+      (cond
+        ((fx< bits floor-bits) (r/Err "x509_crypto: RSA modulus below minimum bit size"))
+        ((fx> bits 16384) (r/Err "x509_crypto: RSA modulus exceeds 16384-bit limit"))
+        ((or (< e 3) (= (mod e 2) 0) (>= e n)) (r/Err "x509_crypto: invalid RSA public exponent"))
+        ((not (fx= (len sig) k)) (r/Err "x509_crypto: RSA signature length mismatch"))
+        (t (r/Ok k)))))
+
+  ;; Verify an RSA PKCS#1 v1.5 signature by constructing the exact expected EM and comparing via ct-eq.
+  (def rsa-verify-pkcs1v15 ((n int) (e int) (hash-alg sym) (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
+    (match (rsa-check-key n e sig min-bits)
+      ((r/Err err) (r/Err err))
+      ((r/Ok k)
+       (let ((pfx (pkcs1-digest-prefix hash-alg)))
+         (if (null pfx)
+           (r/Err "x509_crypto: unsupported RSA PKCS#1 v1.5 hash algorithm")
+           (match (hash-digest hash-alg msg)
+             ((r/Err err) (r/Err err))
+             ((r/Ok digest)
+              (let ((s (bytes->uint sig))
+                    (ps-len (fx- (fx- (fx- k 3) (len pfx)) (len digest))))
+                (cond
+                  ((>= s n) (r/Ok nil))
+                  ((fx< ps-len 8) (r/Err "x509_crypto: RSA modulus too short for DigestInfo"))
+                  (t
+                   (let* ((m (mod-pow s e n)))
+                     (match (uint->bytes-be m k)
+                       ((r/Err err) (r/Err err))
+                       ((r/Ok em)
+                        (let* (((sb !strbuf) (strbuf-new k))
+                               ((sb !strbuf) (strbuf-push-byte! sb 0))
+                               ((sb !strbuf) (strbuf-push-byte! sb 1))
+                               ((sb !strbuf) (push-repeat sb 255 ps-len))
+                               ((sb !strbuf) (strbuf-push-byte! sb 0))
+                               ((sb !strbuf) (strbuf-push-str! sb pfx))
+                               ((sb !strbuf) (strbuf-push-str! sb digest)))
+                          (r/Ok (crypto/ct-eq em (strbuf-to-str sb)))))))))))))))))
+
+  ;; Generate a mask of mask-len bytes via RFC 8017 MGF1 with mgf-hash.
+  (def- mgf1-loop ((alg sym) (seed str) (ctr i64) (need i64) (sb !strbuf)) -> (r/Result str str)
+    (if (fx<= need 0)
+      (r/Ok (strbuf-to-str sb))
+      (match (hash-digest alg (cat seed (u32-be ctr)))
+        ((r/Err err) (r/Err err))
+        ((r/Ok blk)
+         (let ((take (if (fx< need (len blk)) need (len blk))))
+           (mgf1-loop alg seed (fx+ ctr 1) (fx- need take) (strbuf-push-slice! sb blk 0 take)))))))
+
+  ;; XOR equal-length byte strings a and b into a fresh string.
+  (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (xor-bytes-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+  ;; Scan leading 0x00 bytes in db[i..n) and return the index of the first nonzero byte (or n).
+  (def- pss-find-one ((db str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte db i) 0) (pss-find-one db (fx+ i 1) n))
+      (t i)))
+
+  ;; Core RFC 8017 EMSA-PSS verification: exact? requires salt length == salt-len, else >= salt-len.
+  (def- rsa-verify-pss-core ((n int) (e int) (hash-alg sym) (mgf-hash sym) (salt-len i64)
+                             (exact? bool) (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
+    (match (rsa-check-key n e sig min-bits)
+      ((r/Err err) (r/Err err))
+      ((r/Ok k)
+       (let* ((hlen (hash-len hash-alg))
+              (mlen (hash-len mgf-hash))
+              (em-bits (fx- (int-bit-len n) 1))
+              (em-len (fx/ (fx+ em-bits 7) 8))
+              (s (bytes->uint sig)))
+         (cond
+           ((or (fx< hlen 0) (fx< mlen 0)) (r/Err "x509_crypto: unsupported RSA-PSS hash algorithm"))
+           ((and exact? (fx< salt-len 0)) (r/Err "x509_crypto: negative RSA-PSS salt length"))
+           ((>= s n) (r/Ok nil))
+           ((fx< em-len (fx+ hlen (fx+ (if (fx> salt-len 0) salt-len 0) 2))) (r/Ok nil))
+           (t
+            (match (hash-digest hash-alg msg)
+              ((r/Err err) (r/Err err))
+              ((r/Ok mhash)
+               (match (uint->bytes-be (mod-pow s e n) k)
+                 ((r/Err err) (r/Err err))
+                 ((r/Ok raw-em)
+                  (let* ((drop-lead (fx- k em-len))
+                         (lead-ok (or (fx= drop-lead 0) (fx= (byte raw-em 0) 0)))
+                         (em (if (fx= drop-lead 0) raw-em (sub raw-em drop-lead k)))
+                         (top-bits (fx- (fx* 8 em-len) em-bits))
+                         (top-mask (fxand (fxshl 255 (fx- 8 top-bits)) 255))
+                         (db-len (fx- (fx- em-len hlen) 1)))
+                    (if (or (not lead-ok)
+                            (not (fx= (byte em (fx- em-len 1)) 188))
+                            (not (fx= (fxand (byte em 0) top-mask) 0)))
+                      (r/Ok nil)
+                      (let ((masked-db (sub em 0 db-len))
+                            (h (sub em db-len (fx- em-len 1))))
+                        (match (mgf1-loop mgf-hash h 0 db-len (strbuf-new db-len))
+                          ((r/Err err) (r/Err err))
+                          ((r/Ok db-mask)
+                           (let* ((db0 (xor-bytes-loop masked-db db-mask 0 db-len (strbuf-new db-len)))
+                                  (clear-mask (fxshr 255 top-bits))
+                                  (db (cat (bytes-byte (fxand (byte db0 0) clear-mask)) (sub db0 1 db-len)))
+                                  (one-idx (pss-find-one db 0 db-len))
+                                  (actual-salt (fx- (fx- db-len one-idx) 1)))
+                             (if (or (fx>= one-idx db-len)
+                                     (not (fx= (byte db one-idx) 1))
+                                     (if exact? (not (fx= actual-salt salt-len)) (fx< actual-salt salt-len)))
+                               (r/Ok nil)
+                               (let ((m-prime (cat (bytes-u64 0) mhash (sub db (fx+ one-idx 1) db-len))))
+                                 (match (hash-digest hash-alg m-prime)
+                                   ((r/Err err) (r/Err err))
+                                   ((r/Ok h-prime) (r/Ok (crypto/ct-eq h h-prime))))))))))))))))))))))
+
+  ;; Verify an RSA-PSS signature requiring exact salt length (RFC 8017 Section 8.1.2).
+  (def rsa-verify-pss ((n int) (e int) (hash-alg sym) (mgf-hash sym) (salt-len i64)
+                       (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
+    (rsa-verify-pss-core n e hash-alg mgf-hash salt-len t msg sig min-bits))
+
+  ;; Verify an RSA-PSS signature requiring salt length >= min-salt-len (RFC 4055 X.509 semantics).
+  (def rsa-verify-pss-min ((n int) (e int) (hash-alg sym) (mgf-hash sym) (min-salt-len i64)
+                           (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
+    (rsa-verify-pss-core n e hash-alg mgf-hash (if (fx< min-salt-len 0) 0 min-salt-len) nil msg sig min-bits))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Fast 5-Limb Radix-2^52 Montgomery ECDSA P-256 (secp256r1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Five radix-2^52 canonical limbs in [0, P_256), stored in Montgomery form (a * 2^260 mod P_256).
+  (struct Fe256 (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
+
+  ;; Jacobian projective point on secp256r1 with explicit point-at-infinity flag.
+  (struct Jac256 (x Fe256) (y Fe256) (z Fe256) (inf bool))
+
+  ;; Bitmask for one 52-bit limb (2^52 - 1).
+  (def- mask52 () -> i64 4503599627370495)
+
+  ;; Zero element of GF(P_256).
+  (def- fe256-zero () -> Fe256 (make-fe256 0 0 0 0 0))
+
+  ;; Montgomery representation of 1 (2^260 mod P_256).
+  (def- fe256-one () -> Fe256
+    (make-fe256 16 4222124650659840 4503599627370495 4502500115742719 1048575))
+
+  ;; Montgomery conversion constant R^2 mod P_256 (2^520 mod P_256).
+  (def- fe256-r2 () -> Fe256
+    (make-fe256 768 4503599626321920 4503595332403195 4468415255281663 83886079))
+
+  ;; P-256 curve constant b in Montgomery form.
+  (def- p256-b-mont () -> Fe256
+    (make-fe256 3929803208777213 3562985424476316 583760861921372 2309067332692983 214406409308276))
+
+  ;; P-256 generator Gx in Montgomery form.
+  (def- p256-gx-mont () -> Fe256
+    (make-fe256 859000078943169 3465582099921383 1726581271406943 1625533376047991 150658718847861))
+
+  ;; P-256 generator Gy in Montgomery form.
+  (def- p256-gy-mont () -> Fe256
+    (make-fe256 1466185490456744 1189782786727410 597251050482574 3805765832181981 95794707978373))
+
+  ;; P-256 prime field modulus P as an exact integer.
+  (def- p256-p-int () -> int
+    115792089210356248762697446949407573530086143415290314195533631308867097853951)
+
+  ;; P-256 group order N as an exact integer.
+  (def- p256-n-int () -> int
+    115792089210356248762697446949407573529996955224135760342422259061068512044369)
+
+  ;; Check whether a canonical Fe256 element is identically zero.
+  (def- fe256-zero? ((a Fe256)) -> bool
+    (fx= (fxor (fe256-v0 a) (fxor (fe256-v1 a) (fxor (fe256-v2 a) (fxor (fe256-v3 a) (fe256-v4 a))))) 0))
+
+  ;; Compare two canonical Fe256 elements for exact equality.
+  (def- fe256-eq? ((a Fe256) (b Fe256)) -> bool
+    (and (fx= (fe256-v0 a) (fe256-v0 b)) (fx= (fe256-v1 a) (fe256-v1 b))
+         (fx= (fe256-v2 a) (fe256-v2 b)) (fx= (fe256-v3 a) (fe256-v3 b))
+         (fx= (fe256-v4 a) (fe256-v4 b))))
+
+  ;; Subtract P_256 from 6-limb value (t0..t5) < 2*P_256 when >= P_256, keeping limbs in [0, 2^52).
+  (def- fe256-sub-p-if-ge ((t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64) (t5 i64)) -> Fe256
+    (let* ((r52 4503599627370496)
+           (r0 (fx- t0 4503599627370495))
+           (b0 (if (fx< r0 0) 1 0)) (d0 (if (fx< r0 0) (fx+ r0 r52) r0))
+           (r1 (fx- (fx- t1 17592186044415) b0))
+           (b1 (if (fx< r1 0) 1 0)) (d1 (if (fx< r1 0) (fx+ r1 r52) r1))
+           (r2 (fx- t2 b1))
+           (b2 (if (fx< r2 0) 1 0)) (d2 (if (fx< r2 0) (fx+ r2 r52) r2))
+           (r3 (fx- (fx- t3 68719476736) b2))
+           (b3 (if (fx< r3 0) 1 0)) (d3 (if (fx< r3 0) (fx+ r3 r52) r3))
+           (r4 (fx- (fx- t4 281474976645120) b3))
+           (b4 (if (fx< r4 0) 1 0)) (d4 (if (fx< r4 0) (fx+ r4 r52) r4)))
+      (if (fx>= t5 b4) (make-fe256 d0 d1 d2 d3 d4) (make-fe256 t0 t1 t2 t3 t4))))
+
+  ;; Add two canonical Fe256 elements modulo P_256.
+  (def- fe256-add ((a Fe256) (b Fe256)) -> Fe256
+    (let* ((m (mask52))
+           (s0 (fx+ (fe256-v0 a) (fe256-v0 b)))
+           (s1 (fx+ (fx+ (fe256-v1 a) (fe256-v1 b)) (fxshr s0 52)))
+           (s2 (fx+ (fx+ (fe256-v2 a) (fe256-v2 b)) (fxshr s1 52)))
+           (s3 (fx+ (fx+ (fe256-v3 a) (fe256-v3 b)) (fxshr s2 52)))
+           (s4 (fx+ (fx+ (fe256-v4 a) (fe256-v4 b)) (fxshr s3 52))))
+      (fe256-sub-p-if-ge (fxand s0 m) (fxand s1 m) (fxand s2 m) (fxand s3 m) (fxand s4 m) (fxshr s4 52))))
+
+  ;; Subtract canonical Fe256 element b from a modulo P_256.
+  (def- fe256-sub ((a Fe256) (b Fe256)) -> Fe256
+    (let* ((r52 4503599627370496) (m (mask52))
+           (r0 (fx- (fe256-v0 a) (fe256-v0 b)))
+           (b0 (if (fx< r0 0) 1 0)) (d0 (if (fx< r0 0) (fx+ r0 r52) r0))
+           (r1 (fx- (fx- (fe256-v1 a) (fe256-v1 b)) b0))
+           (b1 (if (fx< r1 0) 1 0)) (d1 (if (fx< r1 0) (fx+ r1 r52) r1))
+           (r2 (fx- (fx- (fe256-v2 a) (fe256-v2 b)) b1))
+           (b2 (if (fx< r2 0) 1 0)) (d2 (if (fx< r2 0) (fx+ r2 r52) r2))
+           (r3 (fx- (fx- (fe256-v3 a) (fe256-v3 b)) b2))
+           (b3 (if (fx< r3 0) 1 0)) (d3 (if (fx< r3 0) (fx+ r3 r52) r3))
+           (r4 (fx- (fx- (fe256-v4 a) (fe256-v4 b)) b3))
+           (b4 (if (fx< r4 0) 1 0)) (d4 (if (fx< r4 0) (fx+ r4 r52) r4)))
+      (if (fx= b4 0)
+        (make-fe256 d0 d1 d2 d3 d4)
+        (let* ((s0 (fx+ d0 4503599627370495))
+               (s1 (fx+ (fx+ d1 17592186044415) (fxshr s0 52)))
+               (s2 (fx+ d2 (fxshr s1 52)))
+               (s3 (fx+ (fx+ d3 68719476736) (fxshr s2 52)))
+               (s4 (fx+ (fx+ d4 281474976645120) (fxshr s3 52))))
+          (make-fe256 (fxand s0 m) (fxand s1 m) (fxand s2 m) (fxand s3 m) (fxand s4 m))))))
+
+  ;; Double a field element modulo P_256.
+  (def- fe256-dbl ((a Fe256)) -> Fe256
+    (fe256-add a a))
+
+  ;; Expand flat 5x5 schoolbook multiplication (25 products) or symmetric squaring (15 products)
+  ;; followed by 5 inline multiplication-free P-256 Montgomery reduction steps with zero tuple returns.
+  (defmacro fe256-wide-mont (a b sq? sub-fn &rest readers)
+    (let* ((mk (lambda (p i) (sym (cat p (str i)))))
+           (add-all (lambda (self x xs) (if (null xs) x (self self (list 'fx+ x (car xs)) (cdr xs)))))
+           (loads (lambda (self i acc)
+                    (if (< i 0) acc
+                      (let* ((rd (nth i readers))
+                             (av (mk "a" i))
+                             (more (if sq?
+                                     (list (list av (list rd a)) (list (mk "d" i) (list 'fxshl av 1)))
+                                     (list (list av (list rd a)) (list (mk "b" i) (list rd b))))))
+                        (self self (- i 1) (append more acc))))))
+           (prod-binds (lambda (self i j acc)
+                         (cond
+                           ((= i 5) (reverse acc))
+                           ((= j 5) (self self (+ i 1) 0 acc))
+                           ((and sq? (> i j)) (self self i (+ j 1) acc))
+                           (t
+                            (let* ((x (if (and sq? (< i j)) (mk "d" i) (mk "a" i)))
+                                   (y (if sq? (mk "a" j) (mk "b" j)))
+                                   (id (+ (* i 5) j))
+                                   (pl (mk "pl" id)) (ph (mk "ph" id))
+                                   (b1 (list pl (list 'fx* x y)))
+                                   (b2 (list ph (list 'fx+ (list 'fxand (list 'fxshr pl 52) 255)
+                                                      (list 'fxshl (list 'fxmulhi x y) 8)))))
+                              (self self i (+ j 1) (cons b2 (cons b1 acc))))))))
+           (col-terms (lambda (self k i j acc)
+                        (cond
+                          ((= i 5) acc)
+                          ((= j 5) (self self k (+ i 1) 0 acc))
+                          ((and sq? (> i j)) (self self k i (+ j 1) acc))
+                          (t
+                           (let* ((id (+ (* i 5) j))
+                                  (a1 (if (= (+ i j) k) (cons (list 'fxand (mk "pl" id) 4503599627370495) acc) acc))
+                                  (a2 (if (= (+ i j 1) k) (cons (mk "ph" id) a1) a1)))
+                             (self self k i (+ j 1) a2))))))
+           (carry-binds (lambda (self k acc)
+                          (if (= k 10) (reverse acc)
+                            (let* ((terms (col-terms col-terms k 0 0 nil))
+                                   (with-c (if (= k 0) terms (cons (list 'fxshr (mk "w" (- k 1)) 52) terms)))
+                                   (wk (mk "w" k)) (ck (mk "c" k))
+                                   (b1 (list wk (add-all add-all (car with-c) (cdr with-c))))
+                                   (b2 (list ck (list 'fxand wk 4503599627370495))))
+                              (self self (+ k 1) (cons b2 (cons b1 acc)))))))
+           (red-step (lambda (step t0 t1 t2 t3 t4 t5)
+                       (let* ((q (mk "q" step))
+                              (s0 (mk "rs0_" step)) (s1 (mk "rs1_" step)) (s2 (mk "rs2_" step))
+                              (s3 (mk "rs3_" step)) (s4 (mk "rs4_" step))
+                              (n0 (mk "rt0_" step)) (n1 (mk "rt1_" step)) (n2 (mk "rt2_" step))
+                              (n3 (mk "rt3_" step)) (n4 (mk "rt4_" step)) (n5 (mk "rt5_" step)))
+                         (list
+                           (list q t0)
+                           (list s0 (list 'fx+ t1 (list 'fxshl (list 'fxand q 255) 44)))
+                           (list n0 (list 'fxand s0 4503599627370495))
+                           (list s1 (list 'fx+ (list 'fx+ t2 (list 'fxshr q 8)) (list 'fxshr s0 52)))
+                           (list n1 (list 'fxand s1 4503599627370495))
+                           (list s2 (list 'fx+ (list 'fx+ t3 (list 'fxshl (list 'fxand q 65535) 36)) (list 'fxshr s1 52)))
+                           (list n2 (list 'fxand s2 4503599627370495))
+                           (list s3 (list 'fx+ (list 'fx- (list 'fx+ (list 'fx+ t4 4503599627370496) (list 'fxshr q 16))
+                                                     (list 'fxshl (list 'fxand q 68719476735) 16))
+                                          (list 'fx+ (list 'fxshl (list 'fxand q 15) 48) (list 'fxshr s2 52))))
+                           (list n3 (list 'fxand s3 4503599627370495))
+                           (list s4 (list 'fx+ (list 'fx- (list 'fx+ t5 (list 'fxshr q 4)) (list 'fx+ (list 'fxshr q 36) 1))
+                                          (list 'fxshr s3 52)))
+                           (list n4 (list 'fxand s4 4503599627370495))
+                           (list n5 (list 'fxshr s4 52))))))
+           (reds (append
+                   (red-step 0 'c0 'c1 'c2 'c3 'c4 'c5)
+                   (red-step 1 'rt0_0 'rt1_0 'rt2_0 'rt3_0 'rt4_0 '(fx+ c6 rt5_0))
+                   (red-step 2 'rt0_1 'rt1_1 'rt2_1 'rt3_1 'rt4_1 '(fx+ c7 rt5_1))
+                   (red-step 3 'rt0_2 'rt1_2 'rt2_2 'rt3_2 'rt4_2 '(fx+ c8 rt5_2))
+                   (red-step 4 'rt0_3 'rt1_3 'rt2_3 'rt3_3 'rt4_3 '(fx+ c9 rt5_3)))))
+      (list 'let* (append (loads loads 4 nil) (append (prod-binds prod-binds 0 0 nil) (append (carry-binds carry-binds 0 nil) reds)))
+            (list sub-fn 'rt0_4 'rt1_4 'rt2_4 'rt3_4 'rt4_4 'rt5_4))))
+
+  ;; Multiply two Montgomery-form Fe256 elements (a * b * 2^-260 mod P_256) via flat 5x5 Montgomery product.
+  (def- fe256-mul ((a Fe256) (b Fe256)) -> Fe256
+    (fe256-wide-mont a b nil fe256-sub-p-if-ge fe256-v0 fe256-v1 fe256-v2 fe256-v3 fe256-v4))
+
+  ;; Square a Montgomery-form Fe256 element using 15 symmetric products instead of 25.
+  (def- fe256-sqr ((a Fe256)) -> Fe256
+    (fe256-wide-mont a a t fe256-sub-p-if-ge fe256-v0 fe256-v1 fe256-v2 fe256-v3 fe256-v4))
+
+  ;; Repeatedly square a Montgomery-form Fe256 element count times.
+  (def- fe256-sqrs ((a Fe256) (count i64)) -> Fe256
+    (if (fx<= count 0) a (fe256-sqrs (fe256-sqr a) (fx- count 1))))
+
+  ;; Convert a canonical Fe256 value into Montgomery domain (a * R mod P_256).
+  (def- fe256-to-mont ((a Fe256)) -> Fe256
+    (fe256-mul a (fe256-r2)))
+
+  ;; Convert a Montgomery-form Fe256 value back to standard domain (a * R^-1 mod P_256).
+  (def- fe256-from-mont ((a Fe256)) -> Fe256
+    (fe256-mul a (make-fe256 1 0 0 0 0)))
+
+  ;; Compute modular multiplicative inverse a^(P_256 - 2) in Montgomery domain via fixed addition chain.
+  (def- fe256-inv ((a Fe256)) -> Fe256
+    (let* ((x2 (fe256-mul (fe256-sqr a) a))
+           (x3 (fe256-mul (fe256-sqr x2) a))
+           (x6 (fe256-mul (fe256-sqrs x3 3) x3))
+           (x12 (fe256-mul (fe256-sqrs x6 6) x6))
+           (x15 (fe256-mul (fe256-sqrs x12 3) x3))
+           (x30 (fe256-mul (fe256-sqrs x15 15) x15))
+           (x32 (fe256-mul (fe256-sqrs x30 2) x2))
+           (t1 (fe256-mul (fe256-sqrs x32 32) a))
+           (t2 (fe256-mul (fe256-sqrs t1 128) x32))
+           (t3 (fe256-mul (fe256-sqrs t2 32) x32))
+           (t4 (fe256-mul (fe256-sqrs t3 30) x30)))
+      (fe256-mul (fe256-sqrs t4 2) a)))
+
+  ;; Compute candidate square root a^((P_256 + 1)/4) in Montgomery domain (valid when a is a quadratic residue).
+  (def- fe256-sqrt ((a Fe256)) -> Fe256
+    (let* ((x2 (fe256-mul (fe256-sqr a) a))
+           (x3 (fe256-mul (fe256-sqr x2) a))
+           (x6 (fe256-mul (fe256-sqrs x3 3) x3))
+           (x12 (fe256-mul (fe256-sqrs x6 6) x6))
+           (x15 (fe256-mul (fe256-sqrs x12 3) x3))
+           (x30 (fe256-mul (fe256-sqrs x15 15) x15))
+           (x32 (fe256-mul (fe256-sqrs x30 2) x2))
+           (t1 (fe256-mul (fe256-sqrs x32 32) a))
+           (t2 (fe256-mul (fe256-sqrs t1 96) a)))
+      (fe256-sqrs t2 94)))
+
+  ;; Load a 32-byte big-endian unsigned field element strictly < P_256 into Montgomery domain, or nil.
+  (def- fe256-from-bytes ((s str) (off i64)) -> (? Fe256)
+    (let* ((w0 (bytes-u32be-at s off)) (w1 (bytes-u32be-at s (fx+ off 4)))
+           (w2 (bytes-u32be-at s (fx+ off 8))) (w3 (bytes-u32be-at s (fx+ off 12)))
+           (w4 (bytes-u32be-at s (fx+ off 16))) (w5 (bytes-u32be-at s (fx+ off 20)))
+           (w6 (bytes-u32be-at s (fx+ off 24))) (w7 (bytes-u32be-at s (fx+ off 28)))
+           (m (mask52))
+           (v0 (fxor w7 (fxshl (fxand w6 1048575) 32)))
+           (v1 (fxor (fxshr w6 20) (fxor (fxshl w5 12) (fxshl (fxand w4 255) 44))))
+           (v2 (fxor (fxshr w4 8) (fxshl (fxand w3 268435455) 24)))
+           (v3 (fxor (fxshr w3 28) (fxor (fxshl w2 4) (fxshl (fxand w1 65535) 36))))
+           (v4 (fxor (fxshr w1 16) (fxshl w0 16)))
+           (r0 (fx- v0 4503599627370495)) (b0 (if (fx< r0 0) 1 0))
+           (r1 (fx- (fx- v1 17592186044415) b0)) (b1 (if (fx< r1 0) 1 0))
+           (r2 (fx- v2 b1)) (b2 (if (fx< r2 0) 1 0))
+           (r3 (fx- (fx- v3 68719476736) b2)) (b3 (if (fx< r3 0) 1 0))
+           (r4 (fx- (fx- v4 281474976645120) b3)))
+      (if (fx< r4 0) (fe256-to-mont (make-fe256 (fxand v0 m) (fxand v1 m) (fxand v2 m) (fxand v3 m) (fxand v4 m))) nil)))
+
+  ;; Store a Montgomery-form Fe256 element to 32 big-endian bytes.
+  (def- fe256-to-bytes ((a Fe256)) -> str
+    (let* ((c (fe256-from-mont a))
+           (v0 (fe256-v0 c)) (v1 (fe256-v1 c)) (v2 (fe256-v2 c)) (v3 (fe256-v3 c)) (v4 (fe256-v4 c))
+           (w7 (u32 v0))
+           (w6 (u32 (fxor (fxshr v0 32) (fxshl (fxand v1 4095) 20))))
+           (w5 (u32 (fxshr v1 12)))
+           (w4 (u32 (fxor (fxshr v1 44) (fxshl (fxand v2 16777215) 8))))
+           (w3 (u32 (fxor (fxshr v2 24) (fxshl (fxand v3 15) 28))))
+           (w2 (u32 (fxshr v3 4)))
+           (w1 (u32 (fxor (fxshr v3 36) (fxshl (fxand v4 65535) 16))))
+           (w0 (u32 (fxshr v4 16))))
+      (cat (u32-be w0) (u32-be w1) (u32-be w2) (u32-be w3)
+           (u32-be w4) (u32-be w5) (u32-be w6) (u32-be w7))))
+
+  ;; Point at infinity in Jacobian coordinates.
+  (def- jac256-zero () -> Jac256
+    (make-jac256 (fe256-zero) (fe256-one) (fe256-zero) t))
+
+  ;; Construct a Jacobian point from affine Montgomery coordinates.
+  (def- jac256-affine ((x Fe256) (y Fe256)) -> Jac256
+    (make-jac256 x y (fe256-one) nil))
+
+  ;; P-256 base point G in Jacobian Montgomery coordinates.
+  (def- p256-gen () -> Jac256
+    (jac256-affine (p256-gx-mont) (p256-gy-mont)))
+
+  ;; Double a P-256 Jacobian point using the a = -3 fast formula (4M + 4S).
+  (def- p256-double ((p Jac256)) -> Jac256
+    (if (or (jac256-inf p) (fe256-zero? (jac256-y p)))
+      (jac256-zero)
+      (let* ((x1 (jac256-x p)) (y1 (jac256-y p)) (z1 (jac256-z p))
+             (delta (fe256-sqr z1))
+             (gamma (fe256-sqr y1))
+             (beta (fe256-mul x1 gamma))
+             (t1 (fe256-mul (fe256-sub x1 delta) (fe256-add x1 delta)))
+             (alpha (fe256-add t1 (fe256-dbl t1)))
+             (beta4 (fe256-dbl (fe256-dbl beta)))
+             (x3 (fe256-sub (fe256-sqr alpha) (fe256-dbl beta4)))
+             (z3 (fe256-sub (fe256-sub (fe256-sqr (fe256-add y1 z1)) gamma) delta))
+             (g2 (fe256-sqr gamma))
+             (g8 (fe256-dbl (fe256-dbl (fe256-dbl g2))))
+             (y3 (fe256-sub (fe256-mul alpha (fe256-sub beta4 x3)) g8)))
+        (make-jac256 x3 y3 z3 nil))))
+
+  ;; Add two P-256 Jacobian points, handling infinity, doubling, and inverse points cleanly.
+  (def- p256-add ((p Jac256) (q Jac256)) -> Jac256
+    (cond
+      ((jac256-inf p) q)
+      ((jac256-inf q) p)
+      (t
+       (let* ((x1 (jac256-x p)) (y1 (jac256-y p)) (z1 (jac256-z p))
+              (x2 (jac256-x q)) (y2 (jac256-y q)) (z2 (jac256-z q))
+              (z1z1 (fe256-sqr z1)) (z2z2 (fe256-sqr z2))
+              (u1 (fe256-mul x1 z2z2)) (u2 (fe256-mul x2 z1z1))
+              (s1 (fe256-mul y1 (fe256-mul z2 z2z2)))
+              (s2 (fe256-mul y2 (fe256-mul z1 z1z1)))
+              (h (fe256-sub u2 u1)) (rr (fe256-sub s2 s1)))
+         (if (fe256-zero? h)
+           (if (fe256-zero? rr) (p256-double p) (jac256-zero))
+           (let* ((hh (fe256-sqr h)) (hhh (fe256-mul h hh)) (v (fe256-mul u1 hh))
+                  (x3 (fe256-sub (fe256-sub (fe256-sqr rr) hhh) (fe256-dbl v)))
+                  (y3 (fe256-sub (fe256-mul rr (fe256-sub v x3)) (fe256-mul s1 hhh)))
+                  (z3 (fe256-mul (fe256-mul z1 z2) h)))
+             (make-jac256 x3 y3 z3 nil)))))))
+
+  ;; Decode an uncompressed (65 B) or compressed (33 B) SEC1 P-256 point and verify the curve equation.
+  (def- p256-decode-point ((pt str)) -> (r/Result Jac256 str)
+    (let ((n (len pt)))
+      (cond
+        ((and (fx= n 65) (fx= (byte pt 0) 4))
+         (let ((x (fe256-from-bytes pt 1)) (y (fe256-from-bytes pt 33)))
+           (if (or (null x) (null y))
+             (r/Err "x509_crypto: P-256 coordinate out of field range")
+             (let* ((x3 (fe256-mul (fe256-sqr x) x))
+                    (ax (fe256-add x (fe256-dbl x)))
+                    (rhs (fe256-add (fe256-sub x3 ax) (p256-b-mont))))
+               (if (fe256-eq? (fe256-sqr y) rhs)
+                 (r/Ok (jac256-affine x y))
+                 (r/Err "x509_crypto: P-256 point not on curve"))))))
+        ((and (fx= n 33) (or (fx= (byte pt 0) 2) (fx= (byte pt 0) 3)))
+         (let ((x (fe256-from-bytes pt 1)))
+           (if (null x)
+             (r/Err "x509_crypto: P-256 x coordinate out of field range")
+             (let* ((x3 (fe256-mul (fe256-sqr x) x))
+                    (ax (fe256-add x (fe256-dbl x)))
+                    (rhs (fe256-add (fe256-sub x3 ax) (p256-b-mont)))
+                    (y0 (fe256-sqrt rhs)))
+               (if (not (fe256-eq? (fe256-sqr y0) rhs))
+                 (r/Err "x509_crypto: compressed P-256 point not on curve")
+                 (let* ((y-std (fe256-from-mont y0))
+                        (want-odd (fx= (byte pt 0) 3))
+                        (is-odd (fx= (fxand (fe256-v0 y-std) 1) 1))
+                        (y (if (eq want-odd is-odd) y0 (fe256-sub (fe256-zero) y0))))
+                   (r/Ok (jac256-affine x y))))))))
+        (t (r/Err "x509_crypto: invalid SEC1 P-256 public key encoding")))))
+
+  ;; Build a 16-entry multiple table [0*P .. 15*P] for 4-bit windowed P-256 scalar multiplication.
+  (def- p256-build-win4 ((p Jac256)) -> (vec Jac256)
+    (let* ((p2 (p256-double p)) (p3 (p256-add p2 p)) (p4 (p256-double p2))
+           (p5 (p256-add p4 p)) (p6 (p256-double p3)) (p7 (p256-add p6 p))
+           (p8 (p256-double p4)) (p9 (p256-add p8 p)) (p10 (p256-double p5))
+           (p11 (p256-add p10 p)) (p12 (p256-double p6)) (p13 (p256-add p12 p))
+           (p14 (p256-double p7)) (p15 (p256-add p14 p)))
+      (vec (jac256-zero) p p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15)))
+
+  ;; Execute 4-bit windowed scalar multiplication over a 32-byte big-endian scalar.
+  (def- p256-mul4-loop ((tbl (vec Jac256)) (k32 str) (nib i64) (acc Jac256)) -> Jac256
+    (if (fx>= nib 64)
+      acc
+      (let* ((b (byte k32 (fxshr nib 1)))
+             (d (if (fx= (fxand nib 1) 0) (fxshr b 4) (fxand b 15)))
+             (d4 (p256-double (p256-double (p256-double (p256-double acc)))))
+             (next (if (fx= d 0) d4 (p256-add d4 (at tbl d)))))
+        (p256-mul4-loop tbl k32 (fx+ nib 1) next))))
+
+  ;; Multiply a P-256 point by a 32-byte big-endian scalar using a 4-bit window.
+  (def- p256-scalar-mul ((p Jac256) (k32 str)) -> Jac256
+    (p256-mul4-loop (p256-build-win4 p) k32 0 (jac256-zero)))
+
+  ;; Mixed Jacobian + Affine (Z2 = 1) point addition on P-256 (8M + 3S).
+  (def- p256-add-mixed ((p Jac256) (q Jac256)) -> Jac256
+    (cond
+      ((jac256-inf p) q)
+      ((jac256-inf q) p)
+      (t
+       (let* ((x1 (jac256-x p)) (y1 (jac256-y p)) (z1 (jac256-z p))
+              (x2 (jac256-x q)) (y2 (jac256-y q))
+              (z1z1 (fe256-sqr z1))
+              (u2 (fe256-mul x2 z1z1))
+              (s2 (fe256-mul y2 (fe256-mul z1 z1z1)))
+              (h (fe256-sub u2 x1)) (rr (fe256-sub s2 y1)))
+         (if (fe256-zero? h)
+           (if (fe256-zero? rr) (p256-double p) (jac256-zero))
+           (let* ((hh (fe256-sqr h)) (hhh (fe256-mul h hh)) (v (fe256-mul x1 hh))
+                  (x3 (fe256-sub (fe256-sub (fe256-sqr rr) hhh) (fe256-dbl v)))
+                  (y3 (fe256-sub (fe256-mul rr (fe256-sub v x3)) (fe256-mul y1 hhh)))
+                  (z3 (fe256-mul z1 h)))
+             (make-jac256 x3 y3 z3 nil)))))))
+
+  ;; Convert a single Jacobian point to affine (Z = 1) using a precomputed z-inverse.
+  (def- jac256-apply-zinv ((p Jac256) (zinv Fe256)) -> Jac256
+    (if (jac256-inf p)
+      p
+      (let* ((z2 (fe256-sqr zinv)) (z3 (fe256-mul z2 zinv)))
+        (jac256-affine (fe256-mul (jac256-x p) z2) (fe256-mul (jac256-y p) z3)))))
+
+  ;; Compute forward prefix products of Z coordinates of pts[i..n) for Montgomery batch inversion.
+  (def- batch-prefix ((pts (vec Jac256)) (i i64) (n i64) (acc Fe256) (out (list Fe256))) -> (pair Fe256 (list Fe256))
+    (if (fx>= i n)
+      (cons acc out)
+      (let* ((p (at pts i))
+             (z (if (jac256-inf p) (fe256-one) (jac256-z p)))
+             (next (fe256-mul acc z)))
+        (batch-prefix pts (fx+ i 1) n next (cons acc out)))))
+
+  ;; Sweep backward with running inverse to convert every entry of pts into affine coordinates (1 inversion total).
+  (def- batch-sweep ((pts (vec Jac256)) (prefs (list Fe256)) (i i64) (inv-all Fe256)
+                     (out (list Jac256))) -> (list Jac256)
+    (if (fx< i 0)
+      out
+      (let* ((p (at pts i))
+             (pref (car prefs))
+             (z (if (jac256-inf p) (fe256-one) (jac256-z p)))
+             (zi (fe256-mul inv-all pref))
+             (next-inv (fe256-mul inv-all z)))
+        (batch-sweep pts (cdr prefs) (fx- i 1) next-inv (cons (jac256-apply-zinv p zi) out)))))
+
+  ;; Normalize a 16-entry Jacobian table to affine (Z = 1) with one shared field inversion.
+  (def- p256-normalize-tbl16 ((pts (vec Jac256))) -> (vec Jac256)
+    (let* ((pf (batch-prefix pts 0 16 (fe256-one) nil))
+           (inv-all (fe256-inv (car pf)))
+           (xs (batch-sweep pts (cdr pf) 15 inv-all nil)))
+      (vec (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs)
+           (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 7 xs)
+           (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+           (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs))))
+
+  ;; Build the 16-entry affine Shamir 2-bit table [d1*G + d2*Q] for d1, d2 in 0..3.
+  (def- p256-shamir-table ((g Jac256) (q Jac256)) -> (vec Jac256)
+    (let* ((g2 (p256-double g)) (g3 (p256-add-mixed g2 g))
+           (q2 (p256-double q)) (q3 (p256-add-mixed q2 q)))
+      (p256-normalize-tbl16
+        (vec (jac256-zero) q q2 q3
+             g (p256-add-mixed g q) (p256-add-mixed q2 g) (p256-add-mixed q3 g)
+             g2 (p256-add-mixed g2 q) (p256-add g2 q2) (p256-add g2 q3)
+             g3 (p256-add-mixed g3 q) (p256-add g3 q2) (p256-add g3 q3)))))
+
+  ;; Extract the 2-bit pair index at 2-bit step step (0..127, MSB first) from 32-byte scalars u1 and u2.
+  (def- shamir-idx ((u1 str) (u2 str) (step i64)) -> i64
+    (let* ((bi (fxshr step 2))
+           (sh (fx* (fx- 3 (fxand step 3)) 2))
+           (d1 (fxand (fxshr (byte u1 bi) sh) 3))
+           (d2 (fxand (fxshr (byte u2 bi) sh) 3)))
+      (fxor (fxshl d1 2) d2)))
+
+  ;; Simultaneous 2-bit Shamir loop computing u1*G + u2*Q in 128 iterations using mixed Jacobian+Affine addition.
+  (def- p256-shamir-loop ((tbl (vec Jac256)) (u1 str) (u2 str) (step i64) (acc Jac256)) -> Jac256
+    (if (fx>= step 128)
+      acc
+      (let* ((d2 (p256-double (p256-double acc)))
+             (idx (shamir-idx u1 u2 step))
+             (next (if (fx= idx 0) d2 (p256-add-mixed d2 (at tbl idx)))))
+        (p256-shamir-loop tbl u1 u2 (fx+ step 1) next))))
+
+  ;; Convert a non-infinity P-256 Jacobian point to uncompressed 65-byte SEC1 form (0x04 || X || Y).
+  (def- jac256->sec1 ((p Jac256)) -> (r/Result str str)
+    (if (jac256-inf p)
+      (r/Err "x509_crypto: P-256 point at infinity")
+      (let* ((zinv (fe256-inv (jac256-z p)))
+             (zinv2 (fe256-sqr zinv))
+             (zinv3 (fe256-mul zinv2 zinv))
+             (ax (fe256-mul (jac256-x p) zinv2))
+             (ay (fe256-mul (jac256-y p) zinv3)))
+        (r/Ok (cat (bytes-byte 4) (fe256-to-bytes ax) (fe256-to-bytes ay))))))
+
+  ;; Derive the 65-byte uncompressed SEC1 P-256 public key from a 32-byte private scalar.
+  (def p256-public-key ((priv32 str)) -> (r/Result str str)
+    (if (not (fx= (len priv32) 32))
+      (r/Err "x509_crypto: P-256 private key must be 32 bytes")
+      (let ((d (bytes->uint priv32)))
+        (if (or (<= d 0) (>= d (p256-n-int)))
+          (r/Err "x509_crypto: P-256 private scalar out of range")
+          (jac256->sec1 (p256-scalar-mul (p256-gen) priv32))))))
+
+  ;; Truncate an arbitrary hash digest to leftmost 256 bits per FIPS 186-4 Section 4.1.4.
+  (def- p256-digest->int ((digest str)) -> int
+    (let ((dl (len digest)))
+      (if (fx> dl 32) (bytes->uint (sub digest 0 32)) (bytes->uint digest))))
+
+  ;; Check Jacobian point pt = (X, Y, Z) satisfies (X / Z^2) mod N == r without a final field inversion.
+  (def- p256-jac-x-eq-r? ((pt Jac256) (r-val int)) -> bool
+    (if (jac256-inf pt)
+      nil
+      (let* ((z2 (fe256-sqr (jac256-z pt)))
+             (x (jac256-x pt))
+             (r-ok (match (uint->bytes-be r-val 32)
+                     ((r/Err _) nil)
+                     ((r/Ok rb)
+                      (let ((rm (fe256-from-bytes rb 0)))
+                        (and (not (null rm)) (fe256-eq? x (fe256-mul rm z2))))))))
+        (if r-ok
+          t
+          (let ((rn (+ r-val (p256-n-int))))
+            (if (>= rn (p256-p-int))
+              nil
+              (match (uint->bytes-be rn 32)
+                ((r/Err _) nil)
+                ((r/Ok rnb)
+                 (let ((rnm (fe256-from-bytes rnb 0)))
+                   (and (not (null rnm)) (fe256-eq? x (fe256-mul rnm z2))))))))))))
+
+  ;; Verify an ECDSA P-256 signature (r, s) over an already-computed hash digest (zero final inversion).
+  (def p256-verify-digest ((pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (let ((n (p256-n-int)))
+      (if (or (<= r-val 0) (>= r-val n) (<= s-val 0) (>= s-val n))
+        (r/Ok nil)
+        (match (p256-decode-point pub-sec1)
+          ((r/Err err) (r/Err err))
+          ((r/Ok q)
+           (let* ((z (p256-digest->int digest))
+                  (w (mod-inv s-val n))
+                  (u1-int (mod (* z w) n))
+                  (u2-int (mod (* r-val w) n)))
+             (match (uint->bytes-be u1-int 32)
+               ((r/Err err) (r/Err err))
+               ((r/Ok u1-b)
+                (match (uint->bytes-be u2-int 32)
+                  ((r/Err err) (r/Err err))
+                  ((r/Ok u2-b)
+                   (let* ((tbl (p256-shamir-table (p256-gen) q))
+                          (pt (p256-shamir-loop tbl u1-b u2-b 0 (jac256-zero))))
+                     (r/Ok (p256-jac-x-eq-r? pt r-val)))))))))))))
+
+  ;; Hash msg with hash-alg and verify an ECDSA P-256 signature (r, s).
+  (def p256-verify ((pub-sec1 str) (hash-alg sym) (msg str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (match (hash-digest hash-alg msg)
+      ((r/Err err) (r/Err err))
+      ((r/Ok d) (p256-verify-digest pub-sec1 d r-val s-val))))
+
+  ;; RFC 6979 HMAC-SHA256 deterministic nonce candidate search for P-256 signing.
+  (def- rfc6979-try ((k str) (v str) (d int) (h1 int) (tries i64)) -> (r/Result (pair str str) str)
+    (if (fx<= tries 0)
+      (r/Err "x509_crypto: RFC 6979 nonce generation exhausted")
+      (let* ((v1 (crypto/hmac-sha256 k v))
+             (cand (bytes->uint v1))
+             (n (p256-n-int)))
+        (if (and (> cand 0) (< cand n))
+          (let* ((pt (p256-scalar-mul (p256-gen) v1)))
+            (if (not (jac256-inf pt))
+              (let* ((zinv (fe256-inv (jac256-z pt)))
+                     (ax (fe256-mul (jac256-x pt) (fe256-sqr zinv)))
+                     (r-int (mod (bytes->uint (fe256-to-bytes ax)) n))
+                     (kinv (mod-inv cand n))
+                     (s-int (mod (* kinv (+ h1 (* r-int d))) n)))
+                (if (and (> r-int 0) (> s-int 0))
+                  (match (uint->bytes-be r-int 32)
+                    ((r/Err err) (r/Err err))
+                    ((r/Ok rb)
+                     (match (uint->bytes-be s-int 32)
+                       ((r/Err err) (r/Err err))
+                       ((r/Ok sb) (r/Ok (cons rb sb))))))
+                  (let* ((k2 (crypto/hmac-sha256 k (cat v1 (bytes-byte 0))))
+                         (v2 (crypto/hmac-sha256 k2 v1)))
+                    (rfc6979-try k2 v2 d h1 (fx- tries 1)))))
+              (let* ((k2 (crypto/hmac-sha256 k (cat v1 (bytes-byte 0))))
+                     (v2 (crypto/hmac-sha256 k2 v1)))
+                (rfc6979-try k2 v2 d h1 (fx- tries 1)))))
+          (let* ((k2 (crypto/hmac-sha256 k (cat v1 (bytes-byte 0))))
+                 (v2 (crypto/hmac-sha256 k2 v1)))
+            (rfc6979-try k2 v2 d h1 (fx- tries 1)))))))
+
+  ;; Deterministically sign a 32-byte digest with a 32-byte P-256 private scalar per RFC 6979, returning (r32 . s32).
+  (def p256-sign-digest ((priv32 str) (digest32 str)) -> (r/Result (pair str str) str)
+    (cond
+      ((not (fx= (len priv32) 32)) (r/Err "x509_crypto: P-256 private key must be 32 bytes"))
+      ((not (fx= (len digest32) 32)) (r/Err "x509_crypto: P-256 digest must be 32 bytes"))
+      (t
+       (let* ((n (p256-n-int))
+              (d (bytes->uint priv32))
+              (h1 (mod (bytes->uint digest32) n)))
+         (if (or (<= d 0) (>= d n))
+           (r/Err "x509_crypto: P-256 private scalar out of range")
+           (match (uint->bytes-be h1 32)
+             ((r/Err err) (r/Err err))
+             ((r/Ok h1-b)
+              (let* ((v0 (strbuf-to-str (push-repeat (strbuf-new 32) 1 32)))
+                     (k0 (strbuf-to-str (push-repeat (strbuf-new 32) 0 32)))
+                     (k1 (crypto/hmac-sha256 k0 (cat v0 (bytes-byte 0) priv32 h1-b)))
+                     (v1 (crypto/hmac-sha256 k1 v0))
+                     (k2 (crypto/hmac-sha256 k1 (cat v1 (bytes-byte 1) priv32 h1-b)))
+                     (v2 (crypto/hmac-sha256 k2 v1)))
+                (rfc6979-try k2 v2 d h1 64)))))))))
+
+  ;; Hash msg with SHA-256 and deterministically sign with a 32-byte P-256 private scalar.
+  (def p256-sign ((priv32 str) (msg str)) -> (r/Result (pair str str) str)
+    (p256-sign-digest priv32 (crypto/sha256 msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. BigInt Jacobian ECDSA P-384 & P-521 Verification + DER Signature Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Short-Weierstrass curve parameters (a = -3 mod p) for P-384 and P-521 verification.
+  (struct BigCurve (p int) (b int) (n int) (gx int) (gy int) (coord-bytes i64) (bit-size i64))
+
+  ;; BigInt Jacobian projective point.
+  (struct BigJac (x int) (y int) (z int) (inf bool))
+
+  ;; NIST P-384 (secp384r1) curve parameters.
+  (def- curve-p384 () -> BigCurve
+    (make-bigcurve
+      39402006196394479212279040100143613805079739270465446667948293404245721771496870329047266088258938001861606973112319
+      27580193559959705877849011840389048093056905856361568521428707301988689241309860865136260764883745107765439761230575
+      39402006196394479212279040100143613805079739270465446667946905279627659399113263569398956308152294913554433653942643
+      26247035095799689268623156744566981891852923491109213387815615900925518854738050089022388053975719786650872476732087
+      8325710961489029985546751289520108179287853048861315594709205902480503199884419224438643760392947333078086511627871
+      48 384))
+
+  ;; NIST P-521 (secp521r1) curve parameters.
+  (def- curve-p521 () -> BigCurve
+    (make-bigcurve
+      6864797660130609714981900799081393217269435300143305409394463459185543183397656052122559640661454554977296311391480858037121987999716643812574028291115057151
+      1093849038073734274511112390766805569936207598951683748994586394495953116150735016013708737573759623248592132296706313309438452531591012912142327488478985984
+      6864797660130609714981900799081393217269435300143305409394463459185543183397655394245057746333217197532963996371363321113864768612440380340372808892707005449
+      2661740802050217063228768716723360960729859168756973147706671368418802944996427808491545080627771902352094241225065558662157113545570916814161637315895999846
+      3757180025770020463545507224491183603594455134769762486694567779615544477440556316691234405012945539562144444537289428522585666729196580810124344277578376784
+      66 521))
+
+  ;; Double a BigInt Jacobian point on an a = -3 curve modulo p.
+  (def- big-double ((c BigCurve) (pt BigJac)) -> BigJac
+    (if (or (bigjac-inf pt) (= (bigjac-y pt) 0))
+      (make-bigjac 0 1 0 t)
+      (let* ((p (bigcurve-p c))
+             (x1 (bigjac-x pt)) (y1 (bigjac-y pt)) (z1 (bigjac-z pt))
+             (delta (mod (* z1 z1) p))
+             (gamma (mod (* y1 y1) p))
+             (beta (mod (* x1 gamma) p))
+             (alpha (mod (* 3 (* (- x1 delta) (+ x1 delta))) p))
+             (x3 (mod (- (* alpha alpha) (* 8 beta)) p))
+             (z3 (mod (- (- (* (+ y1 z1) (+ y1 z1)) gamma) delta) p))
+             (y3 (mod (- (* alpha (- (* 4 beta) x3)) (* 8 (* gamma gamma))) p)))
+        (make-bigjac (mod (+ x3 p) p) (mod (+ y3 p) p) (mod (+ z3 p) p) nil))))
+
+  ;; Add two BigInt Jacobian points modulo p.
+  (def- big-add ((c BigCurve) (p1 BigJac) (p2 BigJac)) -> BigJac
+    (cond
+      ((bigjac-inf p1) p2)
+      ((bigjac-inf p2) p1)
+      (t
+       (let* ((p (bigcurve-p c))
+              (x1 (bigjac-x p1)) (y1 (bigjac-y p1)) (z1 (bigjac-z p1))
+              (x2 (bigjac-x p2)) (y2 (bigjac-y p2)) (z2 (bigjac-z p2))
+              (z1z1 (mod (* z1 z1) p)) (z2z2 (mod (* z2 z2) p))
+              (u1 (mod (* x1 z2z2) p)) (u2 (mod (* x2 z1z1) p))
+              (s1 (mod (* y1 (* z2 z2z2)) p)) (s2 (mod (* y2 (* z1 z1z1)) p))
+              (h (mod (+ (- u2 u1) p) p))
+              (rr (mod (+ (- s2 s1) p) p)))
+         (if (= h 0)
+           (if (= rr 0) (big-double c p1) (make-bigjac 0 1 0 t))
+           (let* ((hh (mod (* h h) p)) (hhh (mod (* h hh) p)) (v (mod (* u1 hh) p))
+                  (x3 (mod (- (- (* rr rr) hhh) (* 2 v)) p))
+                  (y3 (mod (- (* rr (- v x3)) (* s1 hhh)) p))
+                  (z3 (mod (* (* z1 z2) h) p)))
+             (make-bigjac (mod (+ x3 p) p) (mod (+ y3 p) p) (mod (+ z3 p) p) nil)))))))
+
+  ;; Decode an uncompressed or compressed SEC1 point on P-384 or P-521 and verify curve membership.
+  (def- big-decode-point ((c BigCurve) (pt str)) -> (r/Result BigJac str)
+    (let ((cb (bigcurve-coord-bytes c)) (p (bigcurve-p c)) (n (len pt)))
+      (cond
+        ((and (fx= n (fx+ 1 (fx* 2 cb))) (fx= (byte pt 0) 4))
+         (let ((x (bytes->uint (sub pt 1 (fx+ 1 cb))))
+               (y (bytes->uint (sub pt (fx+ 1 cb) n))))
+           (if (or (>= x p) (>= y p))
+             (r/Err "x509_crypto: EC point coordinate out of field range")
+             (let ((lhs (mod (* y y) p))
+                   (rhs (mod (+ (- (* x (* x x)) (* 3 x)) (bigcurve-b c)) p)))
+               (if (= lhs (mod (+ rhs p) p))
+                 (r/Ok (make-bigjac x y 1 nil))
+                 (r/Err "x509_crypto: EC point not on curve"))))))
+        ((and (fx= n (fx+ 1 cb)) (or (fx= (byte pt 0) 2) (fx= (byte pt 0) 3)))
+         (let ((x (bytes->uint (sub pt 1 n))))
+           (if (>= x p)
+             (r/Err "x509_crypto: compressed EC x coordinate out of range")
+             (let* ((rhs (mod (+ (mod (+ (- (* x (* x x)) (* 3 x)) (bigcurve-b c)) p) p) p))
+                    (y0 (mod-pow rhs (/ (+ p 1) 4) p))
+                    (want-odd (fx= (byte pt 0) 3)))
+               (if (not (= (mod (* y0 y0) p) rhs))
+                 (r/Err "x509_crypto: compressed EC point not on curve")
+                 (let ((y (if (eq (= (mod y0 2) 1) want-odd) y0 (mod (- p y0) p))))
+                   (r/Ok (make-bigjac x y 1 nil))))))))
+        (t (r/Err "x509_crypto: invalid SEC1 EC public key encoding")))))
+
+  ;; Return bit index i (0 = LSB) of non-negative exact integer x.
+  (def- big-bit ((x int) (bytes str) (total-bytes i64) (bit-idx i64)) -> i64
+    (let* ((bi (fx- (fx- total-bytes 1) (fxshr bit-idx 3)))
+           (sh (fxand bit-idx 7)))
+      (if (fx< bi 0) 0 (fxand (fxshr (byte bytes bi) sh) 1))))
+
+  ;; Shamir 1-bit simultaneous multiplication loop computing u1*G + u2*Q on BigCurve.
+  (def- big-shamir-loop ((c BigCurve) (g BigJac) (q BigJac) (gq BigJac)
+                         (u1b str) (u2b str) (cb i64) (bit i64) (acc BigJac)) -> BigJac
+    (if (fx< bit 0)
+      acc
+      (let* ((d (big-double c acc))
+             (b1 (big-bit 0 u1b cb bit))
+             (b2 (big-bit 0 u2b cb bit))
+             (next (cond
+                     ((and (fx= b1 1) (fx= b2 1)) (big-add c d gq))
+                     ((fx= b1 1) (big-add c d g))
+                     ((fx= b2 1) (big-add c d q))
+                     (t d))))
+        (big-shamir-loop c g q gq u1b u2b cb (fx- bit 1) next))))
+
+  ;; Truncate a digest byte string to the leftmost bit-size bits per FIPS 186-4.
+  (def- big-digest->int ((digest str) (bit-size i64)) -> int
+    (let* ((dl (len digest))
+           (dbits (fx* dl 8))
+           (v (bytes->uint digest)))
+      (if (fx<= dbits bit-size)
+        v
+        (let ((excess (fx- dbits bit-size)))
+          (/ v (mod-pow 2 excess (+ v 2)))))))
+
+  ;; Verify an ECDSA signature on a BigCurve (P-384 or P-521) over an already-computed digest.
+  (def- big-ecdsa-verify-digest ((c BigCurve) (pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (let ((n (bigcurve-n c)) (p (bigcurve-p c)) (cb (bigcurve-coord-bytes c)))
+      (if (or (<= r-val 0) (>= r-val n) (<= s-val 0) (>= s-val n))
+        (r/Ok nil)
+        (match (big-decode-point c pub-sec1)
+          ((r/Err err) (r/Err err))
+          ((r/Ok q)
+           (let* ((z (big-digest->int digest (bigcurve-bit-size c)))
+                  (w (mod-inv s-val n))
+                  (u1 (mod (* z w) n))
+                  (u2 (mod (* r-val w) n))
+                  (g (make-bigjac (bigcurve-gx c) (bigcurve-gy c) 1 nil))
+                  (gq (big-add c g q)))
+             (match (uint->bytes-be u1 cb)
+               ((r/Err err) (r/Err err))
+               ((r/Ok u1b)
+                (match (uint->bytes-be u2 cb)
+                  ((r/Err err) (r/Err err))
+                  ((r/Ok u2b)
+                   (let ((pt (big-shamir-loop c g q gq u1b u2b cb (fx- (bigcurve-bit-size c) 1) (make-bigjac 0 1 0 t))))
+                     (if (bigjac-inf pt)
+                       (r/Ok nil)
+                       (let* ((zinv (mod-inv (bigjac-z pt) p))
+                              (ax (mod (* (bigjac-x pt) (mod (* zinv zinv) p)) p)))
+                         (r/Ok (= (mod ax n) r-val)))))))))))))))
+
+  ;; Verify an ECDSA signature over an already-computed digest for curve 'p256, 'p384, or 'p521.
+  (def ecdsa-verify-digest ((curve sym) (pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (cond
+      ((eq curve 'p256) (p256-verify-digest pub-sec1 digest r-val s-val))
+      ((eq curve 'p384) (big-ecdsa-verify-digest (curve-p384) pub-sec1 digest r-val s-val))
+      ((eq curve 'p521) (big-ecdsa-verify-digest (curve-p521) pub-sec1 digest r-val s-val))
+      (t (r/Err (cat "x509_crypto: unsupported ECDSA curve: " (str curve))))))
+
+  ;; Hash msg with hash-alg and verify an ECDSA signature for curve 'p256, 'p384, or 'p521.
+  (def ecdsa-verify-curve ((curve sym) (pub-sec1 str) (hash-alg sym) (msg str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (match (hash-digest hash-alg msg)
+      ((r/Err err) (r/Err err))
+      ((r/Ok d) (ecdsa-verify-digest curve pub-sec1 d r-val s-val))))
+
+  ;; Skip redundant leading 0x00 bytes while preserving at least one byte.
+  (def- skip-leading-zeros ((raw str) (i i64) (n i64)) -> i64
+    (if (and (fx< i (fx- n 1)) (fx= (byte raw i) 0))
+      (skip-leading-zeros raw (fx+ i 1) n)
+      i))
+
+  ;; Encode a positive unsigned big-endian byte string as a canonical DER INTEGER TLV.
+  (def- der-uint-tlv ((raw str)) -> str
+    (let* ((n (len raw))
+           (start (skip-leading-zeros raw 0 n))
+           (trimmed (sub raw start n))
+           (need-zero (fx>= (byte trimmed 0) 128))
+           (body (if need-zero (cat (bytes-byte 0) trimmed) trimmed)))
+      (cat (bytes-byte 2) (bytes-byte (len body)) body)))
+
+  ;; Encode ECDSA (r-bytes, s-bytes) as canonical DER SEQUENCE { INTEGER r, INTEGER s }.
+  (def ecdsa-sig-encode-der ((r-bytes str) (s-bytes str)) -> (r/Result str str)
+    (if (or (fx= (len r-bytes) 0) (fx= (len s-bytes) 0) (fx> (len r-bytes) 120) (fx> (len s-bytes) 120))
+      (r/Err "x509_crypto: invalid ECDSA signature component length")
+      (let* ((rt (der-uint-tlv r-bytes))
+             (st (der-uint-tlv s-bytes))
+             (body (cat rt st))
+             (bl (len body)))
+        (if (fx< bl 128)
+          (r/Ok (cat (bytes-byte 48) (bytes-byte bl) body))
+          (r/Ok (cat (bytes-byte 48) (bytes-byte 129) (bytes-byte bl) body))))))
+
+  ;; Parse one canonical DER positive INTEGER inside sig[pos..end), returning (val . next-pos).
+  (def- parse-der-pos-int ((sig str) (pos i64) (end i64)) -> (r/Result (pair int i64) str)
+    (if (or (fx> (fx+ pos 2) end) (not (fx= (byte sig pos) 2)))
+      (r/Err "x509_crypto: expected DER INTEGER in ECDSA signature")
+      (let* ((lb (byte sig (fx+ pos 1)))
+             (start (if (fx< lb 128) (fx+ pos 2) (fx+ pos 3)))
+             (ilen (cond
+                     ((fx< lb 128) lb)
+                     ((and (fx= lb 129) (fx< (fx+ pos 2) end)) (byte sig (fx+ pos 2)))
+                     (t -1)))
+             (q (fx+ start ilen)))
+        (cond
+          ((or (fx<= ilen 0) (fx> ilen 128) (fx> q end)) (r/Err "x509_crypto: invalid DER INTEGER length in ECDSA signature"))
+          ((and (fx>= lb 128) (fx< ilen 128)) (r/Err "x509_crypto: non-minimal DER INTEGER length"))
+          ((fx>= (byte sig start) 128) (r/Err "x509_crypto: negative DER INTEGER in ECDSA signature"))
+          ((and (fx> ilen 1) (fx= (byte sig start) 0) (fx< (byte sig (fx+ start 1)) 128))
+           (r/Err "x509_crypto: non-canonical leading zero in ECDSA INTEGER"))
+          (t (r/Ok (cons (bytes->uint (sub sig start q)) q)))))))
+
+  ;; Strictly decode a DER-encoded ECDSA signature SEQUENCE { INTEGER r, INTEGER s }.
+  (def ecdsa-sig-decode-der ((sig str)) -> (r/Result (pair int int) str)
+    (let ((n (len sig)))
+      (if (or (fx< n 8) (fx> n 256) (not (fx= (byte sig 0) 48)))
+        (r/Err "x509_crypto: invalid DER ECDSA signature header")
+        (let* ((lb (byte sig 1))
+               (body-start (if (fx< lb 128) 2 3))
+               (body-len (cond
+                           ((fx< lb 128) lb)
+                           ((and (fx= lb 129) (fx>= n 3)) (byte sig 2))
+                           (t -1))))
+          (if (or (fx< body-len 6) (and (fx>= lb 128) (fx< body-len 128)) (not (fx= (fx+ body-start body-len) n)))
+            (r/Err "x509_crypto: malformed DER ECDSA SEQUENCE length")
+            (match (parse-der-pos-int sig body-start n)
+              ((r/Err err) (r/Err err))
+              ((r/Ok rp)
+               (match (parse-der-pos-int sig (cdr rp) n)
+                 ((r/Err err) (r/Err err))
+                 ((r/Ok sp)
+                  (if (fx= (cdr sp) n)
+                    (r/Ok (cons (car rp) (car sp)))
+                    (r/Err "x509_crypto: trailing bytes in DER ECDSA signature")))))))))))
+
+  ;; Verify an Ed25519 signature via exp.crypto's 5-limb field25519 backend.
+  (def ed25519-verify-msg ((pub32 str) (msg str) (sig64 str)) -> (r/Result bool str)
+    (cond
+      ((not (fx= (len pub32) 32)) (r/Err "x509_crypto: Ed25519 public key must be 32 bytes"))
+      ((not (fx= (len sig64) 64)) (r/Err "x509_crypto: Ed25519 signature must be 64 bytes"))
+      (t (r/Ok (crypto/ed25519-verify pub32 msg sig64))))))
