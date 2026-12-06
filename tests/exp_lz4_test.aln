@@ -117,12 +117,41 @@
          (fx= (l/xxh32 (sub s 0 17)) 3015209953) (fx= (l/xxh32 (sub s 0 31)) 2314078525)
          (fx= (l/xxh32 (sub s 0 32)) 892421539) (fx= (l/xxh32 (sub s 0 33)) 1634579322))))
 
+;; Builds repeated fixture bytes independently of the decoder.
+(def- repeat-bytes ((s str) (n i64)) -> str
+  (if (fx= n 0) ""
+    (let ((half (repeat-bytes s (fxshr n 1))))
+      (cat half half (if (fx= (fxand n 1) 0) "" s)))))
+
+;; Checks the one-byte match extension and the exact transition to the longer parser.
+(def- match-extension-margins () -> bool
+  (let* ((head (hex "1f610100")) (tail (hex "506263646566"))
+         (short (cat head (bytes-byte 0) tail))
+         (edge (cat head (bytes-byte 254) tail))
+         (long (cat head (hex "ff00") tail))
+         (start "aaaaaaaaaaaaaaaaaaaa")
+         (end "bcdef"))
+    (and (expect "zero extension at exact cap" (l/block-decompress-limit short 25) (cat start end))
+         (expect "last one-byte extension" (l/block-decompress-limit edge 279) (cat start (repeat-bytes "a" 254) end))
+         (expect "first two-byte extension" (l/block-decompress-limit long 280) (cat start (repeat-bytes "a" 255) end))
+         (reject "one-byte extension over cap" (l/block-decompress-limit edge 278) "compression: output exceeds limit")
+         (reject "extension without final token" (l/block-decompress (cat head (bytes-byte 0))) "lz4: missing final literal sequence")
+         (reject "unterminated match extension" (l/block-decompress (cat head (bytes-byte 255))) "lz4: truncated match length"))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
+
+;; Empty compressed blocks consume input but must not reserve the frame's declared output.
+;; The runner checks cumulative allocation separately from the expected size error.
+(def empty-block-allocation () -> str
+  (let* ((one (cat (bytes-u32 1) (bytes-byte 0)))
+         (wire (cat (header 104 (bytes-u64 16777216)) (repeat-bytes one 128) (bytes-u32 0))))
+    (if (reject "empty blocks do not satisfy a nonzero declared size" (l/frame-decompress wire) "lz4: content size mismatch")
+      "LZ4_EMPTY_BLOCKS_OK" "FAIL lz4 empty blocks")))
 
 ;; Verifies CLI-generated frame bytes and both integrity layers against a known exact output.
 (def fixture ((encoded str) (expected str)) -> str
