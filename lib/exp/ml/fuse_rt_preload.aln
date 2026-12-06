@@ -8,8 +8,9 @@
   (import exp.ml.fuse :as fu)
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
+  (import exp.ml.cuda_fuse_recsys :as cr)
   (import exp.ml.fuse_rt_util)
-  (export build-cuda-op-kernel preload-output-copies-cuda! preload-kernels-loop!)
+  (export build-cuda-op-kernel preload-output-copies-cuda! preload-kernels-loop! cuda-wide-sum-p)
 
   ;; ---------------------------------------------------------------------------
   ;; CUDA primitive kernel synthesis
@@ -46,6 +47,8 @@
       ((eq family 'reduce-axis)
        (if (cops/cuda-op-reduce-axis-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-reduce-axis-kernel arg1 arg2))
          (cuda-family-unsupported family "op/dtype" "/" arg1 arg2)))
+      ((eq family 'reduce-wide-sum) (cons 'ok (cops/cuda-op-reduce-wide-sum-kernel)))
+      ((eq family 'layernorm-bwd) (cr/layernorm-bwd-kernel arg1 arg2))
       ((eq family 'gather)
        (if (cops/cuda-op-gather-supported-p arg1 arg2) (cons 'ok (cops/cuda-op-gather-kernel arg1 arg2))
          (cuda-family-unsupported family "dt/idx-dt" "/" arg1 arg2)))
@@ -99,6 +102,10 @@
         (if (eq (car r) 'err)
           r
           (preload-cuda-key-list! sess (cdr specs) cuda-arch (car (cdr r)) (cdr (cdr r)))))))
+
+  ;; A full f32 reduction would run on one thread; switch to a fixed f64 block tree for large inputs.
+  (def cuda-wide-sum-p ((op sym) (dt sym) (axis any) (src gr/MlNode)) -> bool
+    (and (eq op 'sum) (eq dt 'f32) (null axis) (fx>= (sh/shape-numel (gr/mlnode-shape src)) 1024)))
 
   ;; Preloads all cuda_ops PTX kernels required by an unfused 'rt-op node on CUDA.
   (def- preload-rt-op-cuda! ((sess rt/RtSession)
@@ -160,8 +167,10 @@
                      (t
                       (preload-cuda-key! sess (cat "bmm:" dt-s ":nn") 'bmm dt nil cuda-arch sk1 ka1)))))))))
         ((or (eq op 'sum) (eq op 'reduce-max))
-         (let ((rop-sym (if (eq op 'sum) 'sum 'max)))
-           (preload-cuda-key! sess (cat "reduce:" (str rop-sym) ":" dt-s) 'reduce-axis rop-sym dt cuda-arch step-kids kids-acc)))
+         (if (cuda-wide-sum-p op dt (car (gr/mlnode-attrs nd)) (get node-map (car in-idxs)))
+           (preload-cuda-key! sess "reduce:wide-sum:f32" 'reduce-wide-sum nil nil cuda-arch step-kids kids-acc)
+           (let ((rop-sym (if (eq op 'sum) 'sum 'max)))
+             (preload-cuda-key! sess (cat "reduce:" (str rop-sym) ":" dt-s) 'reduce-axis rop-sym dt cuda-arch step-kids kids-acc))))
         ((eq op 'gather)
          (let* ((idx-dt (gr/mlnode-dtype (get node-map (car (cdr in-idxs)))))
                 (key (cat "gather:" dt-s ":" (str idx-dt))))
@@ -178,20 +187,21 @@
                                        (list (cat "where:" dt-s) 'where dt nil))
                                  cuda-arch step-kids kids-acc))
         ;; CR1-W3 begin
-        ((or (eq op 'layer-norm) (eq op 'layer-norm-bwd))
+        ((eq op 'layer-norm-bwd)
+         (preload-cuda-key-list! sess (cr/layernorm-bwd-kernels (fx> (cadr (gr/mlnode-attrs nd)) 0))
+                                cuda-arch step-kids kids-acc))
+        ((eq op 'layer-norm)
          (if (not (eq dt 'f32))
            (cons 'err (cat "ml-compile-plan: CUDA " (str op) " requires f32, got: " dt-s))
-           (let* ((base-specs (list (list "reduce:sum:f32" 'reduce-axis 'sum 'f32)
-                                    (list "binary:add:f32" 'binary 'add 'f32)
-                                    (list "binary:sub:f32" 'binary 'sub 'f32)
-                                    (list "binary:mul:f32" 'binary 'mul 'f32)
-                                    (list "binary:div:f32" 'binary 'div 'f32)
-                                    (list "unary:rsqrt:f32" 'unary 'rsqrt 'f32)
-                                    (list "copy-strided:f32:2" 'copy-strided 'f32 2)))
-                  (specs (if (eq op 'layer-norm-bwd)
-                           (cons (list "copy-strided:f32:1" 'copy-strided 'f32 1) base-specs)
-                           base-specs)))
-             (preload-cuda-key-list! sess specs cuda-arch step-kids kids-acc))))
+           (preload-cuda-key-list! sess
+                                   '(("reduce:sum:f32" reduce-axis sum f32)
+                                     ("binary:add:f32" binary add f32)
+                                     ("binary:sub:f32" binary sub f32)
+                                     ("binary:mul:f32" binary mul f32)
+                                     ("binary:div:f32" binary div f32)
+                                     ("unary:rsqrt:f32" unary rsqrt f32)
+                                     ("copy-strided:f32:2" copy-strided f32 2))
+                                   cuda-arch step-kids kids-acc)))
         ;; CR1-W3 end
         (t (cons 'err (cat "ml-compile-plan: unsupported CUDA rt-op: " (str op)))))))
 
