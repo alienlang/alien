@@ -2667,7 +2667,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/linalg_fft/alien_arm.aln",
     "bench/linalg_fft/run_bench.aln",
     "bench/audio/run.aln",
-    "bench/audio/bench_audio.aln"
+    "bench/audio/bench_audio.aln",
+    "bench/tsdb/run.aln",
+    "bench/tsdb/driver.aln",
+    "bench/tsdb/fixtures.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2815,7 +2818,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_audio_hostile_test.aln",
     "tests/exp_audio_oracle_test.aln",
     "tests/exp_audio_regress_test.aln",
-    "tests/exp_audio_mem_test.aln"
+    "tests/exp_audio_mem_test.aln",
+    "tests/exp_tsdb_test.aln",
+    "tests/exp_tsdb_hostile_test.aln",
+    "tests/exp_tsdb_regress_test.aln"
   ];
   return append(
     srcFs,
@@ -2941,7 +2947,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null),
     xrtCmdJob("exp-binfmt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), envS, wd, null),
     xrtCmdJob("exp-bpe-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bpe"]), envS, wd, null),
-    xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null)
+    xrtCmdJob("exp-audio-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["audio"]), envS, wd, null),
+    xrtCmdJob("exp-tsdb-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["tsdb"]), envS, wd, null)
   ];
 }
 

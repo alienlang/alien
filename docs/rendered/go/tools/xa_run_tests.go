@@ -2817,6 +2817,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/linalg_fft/run_bench.aln",
 		"bench/audio/run.aln",
 		"bench/audio/bench_audio.aln",
+		"bench/tsdb/run.aln",
+		"bench/tsdb/driver.aln",
+		"bench/tsdb/fixtures.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -2965,6 +2968,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_audio_oracle_test.aln",
 		"tests/exp_audio_regress_test.aln",
 		"tests/exp_audio_mem_test.aln",
+		"tests/exp_tsdb_test.aln",
+		"tests/exp_tsdb_hostile_test.aln",
+		"tests/exp_tsdb_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3626,6 +3632,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-audio-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"audio"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-tsdb-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"tsdb"}),
 			envS,
 			wd,
 			nil,
