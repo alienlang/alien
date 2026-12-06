@@ -228,12 +228,27 @@ pub fn xa_cli_strict_types_p() -> Val {
     }
 }
 
-/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
     let pend = xa_nth_safe(7, cflags);
     let mt = xa_nth_safe(9, cflags);
+    let acr = xa_nth_safe(10, cflags);
     if (no_tc.is_none() && strict_tc.is_none()) {
         cflags
+    } else if (!acr.is_none()) {
+        vec![
+            xa_nth_safe(0, cflags),
+            xa_nth_safe(1, cflags),
+            xa_nth_safe(2, cflags),
+            xa_nth_safe(3, cflags),
+            xa_nth_safe(4, cflags),
+            xa_nth_safe(5, cflags),
+            (!no_tc.is_none()),
+            pend,
+            (!strict_tc.is_none()),
+            mt,
+            acr
+        ]
     } else if (!mt.is_none()) {
         vec![
             xa_nth_safe(0, cflags),
@@ -358,23 +373,40 @@ pub fn xa_cmod_sdk_ver(mod_: Val) -> Val {
     }
 }
 
-/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
     if mt_opts.is_none() {
         cflags
     } else {
-        vec![
-            xa_nth_safe(0, cflags),
-            xa_nth_safe(1, cflags),
-            xa_nth_safe(2, cflags),
-            xa_nth_safe(3, cflags),
-            xa_nth_safe(4, cflags),
-            xa_nth_safe(5, cflags),
-            xa_nth_safe(6, cflags),
-            xa_nth_safe(7, cflags),
-            xa_nth_safe(8, cflags),
-            mt_opts
-        ]
+        let acr = xa_nth_safe(10, cflags);
+        if (!acr.is_none()) {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts,
+                acr
+            ]
+        } else {
+            vec![
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts
+            ]
+        }
     }
 }
 

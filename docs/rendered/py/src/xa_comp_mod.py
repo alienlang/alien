@@ -214,12 +214,27 @@ def xa_cli_strict_types_p():
     else:
         return None
 
-# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 def xa_cflags_with_tc(cflags, no_tc, strict_tc):
     pend = xa_nth_safe(7, cflags)
     mt = xa_nth_safe(9, cflags)
+    acr = xa_nth_safe(10, cflags)
     if ((no_tc is None) and (strict_tc is None)):
         return cflags
+    elif (not (acr is None)):
+        return [
+            xa_nth_safe(0, cflags),
+            xa_nth_safe(1, cflags),
+            xa_nth_safe(2, cflags),
+            xa_nth_safe(3, cflags),
+            xa_nth_safe(4, cflags),
+            xa_nth_safe(5, cflags),
+            al_bool((not (no_tc is None))),
+            pend,
+            al_bool((not (strict_tc is None))),
+            mt,
+            acr
+        ]
     elif (not (mt is None)):
         return [
             xa_nth_safe(0, cflags),
@@ -327,23 +342,39 @@ def xa_cmod_sdk_ver(mod):
     else:
         return 0
 
-# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 def xa_cflags_with_mt(cflags, mt_opts):
     if (mt_opts is None):
         return cflags
     else:
-        return [
-            xa_nth_safe(0, cflags),
-            xa_nth_safe(1, cflags),
-            xa_nth_safe(2, cflags),
-            xa_nth_safe(3, cflags),
-            xa_nth_safe(4, cflags),
-            xa_nth_safe(5, cflags),
-            xa_nth_safe(6, cflags),
-            xa_nth_safe(7, cflags),
-            xa_nth_safe(8, cflags),
-            mt_opts
-        ]
+        acr = xa_nth_safe(10, cflags)
+        if (not (acr is None)):
+            return [
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts,
+                acr
+            ]
+        else:
+            return [
+                xa_nth_safe(0, cflags),
+                xa_nth_safe(1, cflags),
+                xa_nth_safe(2, cflags),
+                xa_nth_safe(3, cflags),
+                xa_nth_safe(4, cflags),
+                xa_nth_safe(5, cflags),
+                xa_nth_safe(6, cflags),
+                xa_nth_safe(7, cflags),
+                xa_nth_safe(8, cflags),
+                mt_opts
+            ]
 
 # Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 def xa_cmod_acr_preempt_p(mod):
