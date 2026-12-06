@@ -7,9 +7,10 @@
 ;;;   get    1,000,000 random point lookups
 ;;;   scan   10,000 range scans of 100 consecutive keys
 ;;;   update 200,000 random value updates, a WAL commit every 1,000
-;;; Each scattered run is measured twice on fresh databases: one pager-put per row, then pager-put-batch handed each
-;;; commit's rows (10,000 for load, 1,000 for update), the same per-commit batching as the RocksDB baseline's
-;;; WriteBatch; every row is WAL-logged either way and each commit is one OS write.
+;;; Each scattered run is measured twice on fresh databases: one pager-put per row, then batches handed each commit's
+;;; rows (pager-put-batch for the 10,000-row loads, the key-sorted pager-update-batch for the 1,000-row updates), the
+;;; same per-commit batching as the RocksDB baseline's WriteBatch; every row is WAL-logged either way and each commit
+;;; is one OS write.
 ;;; Reported separately on a second fresh database (never substituted for the scattered load above): bulk, the same
 ;;; 1,000,000 rows handed already sorted to pager-bulk-load (bottom-up, 95%-full leaves, every page WAL-logged as a
 ;;; compact image, one commit), a checkpoint writing every page to pager.db (timed on its own), then the same
@@ -78,14 +79,14 @@
 (def- fill-upd ((ks !i64-vec) (b i64) (j i64) (m i64) (n i64)) -> !i64-vec
   (if (fx>= j m) ks (fill-upd (i64-vec-set ks j (probe-key (fx+ (fx+ b j) 5000000) n)) b (fx+ j 1) m n)))
 
-;; Update phase through pager-put-batch: batches of 1,000 updates, one commit each.
+;; Update phase through pager-update-batch: batches of 1,000 updates, one commit each.
 (def- update-batch-loop ((st !i64-vec) (b i64) (cnt i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
   (if (fx>= b cnt)
     st
     (let* ((m (if (fx< (fx- cnt b) 1000) (fx- cnt b) 1000))
            (ks (fill-upd (i64-vec-make m 0) b 0 m n))
            (vs (fill-vals (i64-vec-make m 0) ks 0 m 1))
-           ((s1 !i64-vec) (pg/pager-commit (pg/pager-put-batch st ks vs))))
+           ((s1 !i64-vec) (pg/pager-commit (pg/pager-update-batch st ks vs))))
       (update-batch-loop s1 (fx+ b 1000) cnt n))))
 
 ;; Get phase: cnt random point lookups over 0..n-1 summing found values into the scan-n register.
@@ -139,7 +140,8 @@
 (struct Phases (load i64) (get i64) (scan i64) (update i64) (pages i64) (height i64) (err i64) (rc i64) (getchk i64))
 
 ;; Run load (n rows), gets (gets lookups), 10,000 scans and 200,000 updates on a fresh pager in dir, printing a line
-;; per phase, then close it. With batch the load and update go through pager-put-batch, one batch per commit.
+;; per phase, then close it. With batch the load goes through pager-put-batch and the update through
+;; pager-update-batch, one batch per commit.
 (def- run-phases ((dir str) (n i64) (gets i64) (batch bool)) -> Phases (!io !fs !fs-ro !try)
   (let* (((s0 !i64-vec) (pg/pager-open dir (pool-frames) 0))
          (t0 (sys-time-ns))
@@ -219,7 +221,7 @@
                   (fmt-ms (phases-update p)) " ms | pages=" (str (phases-pages p)) " ("
                   (str (fx/ (fx* (phases-pages p) 4) 1024)) " MiB) height=" (str (phases-height p)) " err="
                   (str (phases-err p))))
-      (print (cat "AlienDB Pager batch (-O2, 16 MiB pool, pager-put-batch per commit) | load1M=" (fmt-ms (phases-load pb))
+      (print (cat "AlienDB Pager batch (-O2, 16 MiB pool, put-batch / update-batch per commit) | load1M=" (fmt-ms (phases-load pb))
                   " ms | get1M=" (fmt-ms (phases-get pb)) " ms | scan10kx100=" (fmt-ms (phases-scan pb)) " ms | update200k="
                   (fmt-ms (phases-update pb)) " ms | pages=" (str (phases-pages pb)) " ("
                   (str (fx/ (fx* (phases-pages pb) 4) 1024)) " MiB) height=" (str (phases-height pb)) " err="
