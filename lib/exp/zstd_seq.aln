@@ -1,6 +1,6 @@
 ;;; RFC 8878 sequence modes, repeat offsets, and sequence execution commands.
 (module exp.zstd_seq
-  (export Entropy make-entropy entropy-huff empty-entropy Cursor AtBlock AtSequence Finish start-sequences expand)
+  (export Entropy make-entropy entropy-huff empty-entropy Cursor AtBlock AtSequence Finish start-sequences expand prepare-table)
   (import exp.compress_bytes :as b)
   (import exp.compress_output :as out)
   (import exp.zstd_fse :as f)
@@ -31,11 +31,13 @@
   ;; Selects a predefined, constant, compressed, or previous table for one symbol alphabet.
   (def- read-table ((s str) (p i64) (end i64) (mode i64) (kind i64) (prev f/Fse)) -> (values f/Fse i64)
     (let ((symbols (cond ((fx= kind 0) 36) ((fx= kind 1) 32) (t 53))))
-      (cond ((fx= mode 0) (values (f/default-fse kind) p))
+      (cond ((fx= mode 0) (values (prepare-table (f/default-fse kind) kind) p))
             ((fx= mode 1)
-             (if (and (fx< p end) (fx< (byte s p) symbols)) (values (f/rle-fse (byte s p)) (fx+ p 1))
+             (if (and (fx< p end) (fx< (byte s p) symbols)) (values (prepare-table (f/rle-fse (byte s p)) kind) (fx+ p 1))
                (values prev -1)))
-            ((fx= mode 2) (f/read-fse s p end symbols (if (fx= kind 1) 8 9)))
+            ((fx= mode 2)
+             (bind ((table f/Fse) (next i64)) (f/read-fse s p end symbols (if (fx= kind 1) 8 9))
+               (values (prepare-table table kind) next)))
             (t (values prev (if (fx>= (f/fse-log prev) 0) p -1))))))
 
   ;; Parses the variable-length sequence count, with -1 for missing bytes.
@@ -92,60 +94,74 @@
       (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
             524398 1048687 2097264) (fx- x 32))))
 
+  ;; Sequence tables store a length code's decoded baseline/width above its packed transition.
+  (def- decorate ((raw i64-vec) (i i64) (match-len bool) (out !i64-vec)) -> i64-vec
+    (if (fx= i (i64-vec-len raw)) out
+      (let* ((e (i64-vec-ref raw i)) (sym (fxand e 255))
+             (code (if match-len (match-code sym) (literal-code sym))))
+        (decorate raw (fx+ i 1) match-len (i64-vec-set out i (fxor e (fxshl code 21)))))))
+
+  ;; Offsets encode their own width. Literal and match lengths only pay for translation when the table changes.
+  (def prepare-table ((table f/Fse) (kind i64)) -> f/Fse
+    (if (or (fx= kind 1) (fx< (f/fse-log table) 0)) table
+      (let ((raw (f/fse-tab table)))
+        (f/make-fse (f/fse-log table) (decorate raw 0 (fx= kind 2) (i64-vec-make (i64-vec-len raw) 0))))))
+
   ;; Converts an offset value (and literal-zero adjustment) into the actual backward distance.
   (def- offset-of ((v i64) (l i64) (a i64) (c i64) (d i64)) -> i64
     (if (fx> v 3) (fx- v 3)
       (case (fx+ v (if (fx= l 0) 1 0)) (1 a) (2 c) (3 d) (else (fx- a 1)))))
 
-  ;; Splits the three extra-bit fields from one bounded load in the common case.
-  (def- extra-values ((s str) (end i64) (bit i64) (p i64) (lc i64) (mc i64) (ow i64)) -> (values i64 i64 i64)
-    (let* ((lw (fxand lc 31)) (mw (fxand mc 31)) (off (fxshl 1 ow)))
-      (if (fx<= (fx- bit p) 32)
-        (let ((word (f/bits-at s end p (fx- bit p))))
-          (values (fx+ (fxshr lc 5) (fxand word (fx- (fxshl 1 lw) 1)))
-                  (fx+ (fxshr mc 5) (fxand (fxshr word lw) (fx- (fxshl 1 mw) 1)))
-                  (fx+ off (fxshr word (fx+ lw mw)))))
-        (values (fx+ (fxshr lc 5) (f/bits-at s end p lw))
-                (fx+ (fxshr mc 5) (f/bits-at s end (fx+ p lw) mw))
-                (fx+ off (f/bits-at s end (fx- bit ow) ow))))))
+  ;; A single 32-bit load covers ordinary sequences. The wider bounded fallback avoids boxing a u64.
+  (def- reservoir ((s str) (end i64) (bit i64) (n i64)) -> i64
+    (let* ((p (fxshr bit 3)) (shift (fxand bit 7)) (width (fx+ n shift)))
+      (cond ((and (fx<= width 32) (fx<= (fx+ p 4) end)) (fxshr (bytes-u32-at s p) shift))
+            ((and (fx<= width 56) (fx<= (fx+ p 7) end))
+             (fxshr (bytes-u56-at s p) shift))
+            (t -1))))
 
   ;; Frame invariants shared by raw commands and the specialized sequence loop.
   (struct Frame (src str) (dict str) (window i64) (open (fn (i64 Entropy i64 i64) (out/Step Cursor))))
 
   ;; Executes scalar sequence states directly in the frame builder, without allocating command records.
   (def- sequence-loop ((fr Frame) (sb SeqBlock) (s str) (lit str) (lend i64) (end i64) (floor i64) (cap i64)
-                       (win i64) (dn i64) (lt i64-vec) (ot i64-vec) (mt i64-vec)
+                       (win i64) (dict str) (dn i64) (lt i64-vec) (ot i64-vec) (mt i64-vec)
                        (bit i64) (count i64) (lp i64) (ls i64) (os i64) (ms i64)
                        (a i64) (c i64) (d i64) (o i64) (buf !strbuf)) -> out/Emit
     (if (fx= count 0)
       (let* (((next !strbuf) (if (fx= lp lend) buf (strbuf-push-slice! buf lit lp lend)))
              (entropy (make-entropy (seqblock-tree sb) (seqblock-ll sb) (seqblock-of sb) (seqblock-ml sb) a c d)))
         (emit-block fr (after-block end (seqblock-stop sb) entropy (seqblock-budget sb)) (fx+ o (fx- lend lp)) next))
-      (let* ((ll (i64-vec-ref lt ls)) (lc (literal-code (fxand ll 255)))
+      (let* ((ll (i64-vec-ref lt ls)) (lc (fxshr ll 21))
              (of (i64-vec-ref ot os)) (ow (fxand of 255))
-             (ml (i64-vec-ref mt ms)) (mc (match-code (fxand ml 255)))
-             (p (fx- bit (fx+ ow (fx+ (fxand lc 31) (fxand mc 31))))))
+             (ml (i64-vec-ref mt ms)) (mc (fxshr ml 21))
+             (lw (fxand lc 31)) (mw (fxand mc 31)) (lm (fx+ lw mw)) (extra (fx+ lm ow))
+             (last (fx= count 1))
+             (nw-of (if last 0 (fxand (fxshr of 8) 15))) (nw-ml (if last 0 (fxand (fxshr ml 8) 15)))
+             (nw-ll (if last 0 (fxand (fxshr ll 8) 15))) (wom (fx+ nw-of nw-ml))
+             (width (fx+ wom nw-ll)) (p (fx- bit extra)) (q (fx- p width)))
         (if (fx< p floor) (out/Invalid "zstd: truncated sequence bits")
-          (bind ((l i64) (m i64) (v i64)) (extra-values s end bit p lc mc ow)
-            (let* ((dist (offset-of v l a c d)) (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp))
-                   (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0)))))
+          (let* ((word (if (fx>= q floor) (reservoir s end q (fx+ extra width)) -1))
+                 (wide (fx>= word 0)) (ew (fxshr word width))
+                 (l (fx+ (fxshr lc 5) (if wide (fxand ew (fx- (fxshl 1 lw) 1)) (f/bits-at s end p lw))))
+                 (m (fx+ (fxshr mc 5) (if wide (fxand (fxshr ew lw) (fx- (fxshl 1 mw) 1)) (f/bits-at s end (fx+ p lw) mw))))
+                 (v (fx+ (fxshl 1 ow) (if wide (fxand (fxshr ew lm) (fx- (fxshl 1 ow) 1)) (f/bits-at s end (fx- bit ow) ow))))
+                 (dist (offset-of v l a c d)) (dst (fx+ o l)) (total (fx+ dst m)) (remain (fx- lend lp))
+                 (rep (if (fx> v 3) 4 (fx+ v (if (fx= l 0) 1 0)))))
               (cond ((fx> l remain) (out/Invalid "zstd: sequence overruns literals"))
                     ((fx> (fx+ total (fx- remain l)) cap) (out/Invalid (seqblock-message sb)))
                     ((or (fx<= dist 0) (if (fx> dist dst) (or (fx> dst win) (fx> (fx- dist dst) dn)) (fx> dist win)))
                      (out/Invalid "zstd: offset exceeds window or available history"))
-                    (t (let* ((nw-of (if (fx= count 1) 0 (fxand (fxshr of 8) 15)))
-                              (nw-ml (if (fx= count 1) 0 (fxand (fxshr ml 8) 15)))
-                              (nw-ll (if (fx= count 1) 0 (fxand (fxshr ll 8) 15)))
-                              (width (fx+ nw-ll (fx+ nw-of nw-ml))) (q (fx- p width)))
-                         (if (or (fx< q floor) (and (fx= count 1) (not (fx= q floor))))
-                           (out/Invalid "zstd: invalid end of sequence bitstream")
-                           (let* ((w (f/bits-at s end q width))
-                                  (os1 (fx+ (fxshr of 12) (fxand w (fx- (fxshl 1 nw-of) 1))))
-                                  (ms1 (fx+ (fxshr ml 12) (fxand (fxshr w nw-of) (fx- (fxshl 1 nw-ml) 1))))
-                                  (ls1 (fx+ (fxshr ll 12) (fxshr w (fx+ nw-of nw-ml))))
-                                  ((with-bytes !strbuf) (out/write-sequence buf (frame-dict fr) lit lp l dist m o)))
-                             (sequence-loop fr sb s lit lend end floor cap win dn lt ot mt q (fx- count 1) (fx+ lp l) ls1 os1 ms1
-                                            dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c) total with-bytes))))))))))))
+                    ((or (fx< q floor) (and last (not (fx= q floor)))) (out/Invalid "zstd: invalid end of sequence bitstream"))
+                    (t (let* ((w (if wide (fxand word (fx- (fxshl 1 width) 1)) (f/bits-at s end q width)))
+                              (os1 (fx+ (fxshr of 12) (fxand w (fx- (fxshl 1 nw-of) 1))))
+                              (ms1 (fx+ (fxand (fxshr ml 12) 511) (fxand (fxshr w nw-of) (fx- (fxshl 1 nw-ml) 1))))
+                              (ls1 (fx+ (fxand (fxshr ll 12) 511) (fxshr w wom)))
+                              ((with-literals !strbuf) (if (fx= l 0) buf (strbuf-push-slice! buf lit lp (fx+ lp l))))
+                              ((with-bytes !strbuf) (if (fx<= dist dst) (strbuf-push-backref! with-literals dist m)
+                                                       (out/write-sequence with-literals dict "" 0 0 dist m dst))))
+                         (sequence-loop fr sb s lit lend end floor cap win dict dn lt ot mt q (fx- count 1) (fx+ lp l) ls1 os1 ms1
+                                        dist (if (fx= rep 1) c a) (if (fx<= rep 2) d c) total with-bytes)))))))))
 
   ;; Dispatches protocol changes once per block and opens the specialized loop with its fixed metadata cached.
   (def- emit-block ((fr Frame) (cursor Cursor) (o i64) (buf !strbuf)) -> out/Emit
@@ -154,7 +170,7 @@
       ((AtBlock p entropy budget) (emit-command fr (funcall (frame-open fr) p entropy o budget) o buf))
       ((AtSequence sb bit count lp ls os ms a c d)
        (sequence-loop fr sb (frame-src fr) (seqblock-lit sb) (seqblock-lit-end sb) (seqblock-end sb)
-                      (seqblock-floor sb) (seqblock-cap sb) (frame-window fr) (len (frame-dict fr))
+                      (seqblock-floor sb) (seqblock-cap sb) (frame-window fr) (frame-dict fr) (len (frame-dict fr))
                       (f/fse-tab (seqblock-ll sb)) (f/fse-tab (seqblock-of sb)) (f/fse-tab (seqblock-ml sb))
                       bit count lp ls os ms a c d o buf))))
 

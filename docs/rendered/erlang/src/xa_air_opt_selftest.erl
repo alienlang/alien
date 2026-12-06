@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 89 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
 
@@ -1855,6 +1855,113 @@ xa_air_opt_st_w8a_sbpos_param_fold_p() ->
         false -> nil
     end.
 
+%% W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards.
+% local
+xa_air_opt_st_w9a_store_preserves_sb_p() ->
+    xa_air_opt_st_ffi_sandbox_p(
+        "l.gt",
+        "(l.store (type i64) ptr0 (i 0) x) (= (q val) (call.rt (sym rt_ffi_write_i64) x x x))",
+        1
+    ).
+
+%% W9A negative: `l.tc.store` STILL kills `sb-not2` (delegates to existing ffi-guard-tc-store-diamond).
+% local
+xa_air_opt_st_w9a_tc_store_kills_sb_p() ->
+    xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2).
+
+%% W9A: `rt_ffi_write_i64` with non-zero offset unconditionally marks `p1` as `nz`.
+% local
+xa_air_opt_st_w9a_nz_unconditional_p() ->
+    Args = [['imm-sym', "rt_ffi_write_i64"], [var, "p"], [var, "off"], [var, "v"]],
+    M = xa_air_opt_l_sbpos_rt_nz_args("rt_ffi_write_i64", Args, #{}, #{}),
+    Args2 = [['imm-sym', "rt_ffi_ptr_add"], [var, "q"], [var, "d"]],
+    M2 = xa_air_opt_l_sbpos_rt_nz_args("rt_ffi_ptr_add", Args2, #{}, #{}),
+    (maps:is_key("p", M) andalso
+        (al_len(M) =:= 1) andalso
+        maps:is_key("q", M2) andalso
+        (al_len(M2) =:= 1)).
+
+%% W9A positive: `(facts fix)` param and `rt_ffi_scan_copy_json_str` return fold `(l.eq (l.and (l.val.bits v) 7) 0)` to true.
+% local
+xa_air_opt_st_w9a_fix_tag_fold_p() ->
+    Src = "(air-module w9a_fixtag (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (vb i64) (l.val.bits p)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))) (func g ((a val) (b val) (c val) (d val) (e val) (h val)) -> (i64) (attrs (effects read write trap)) (block entry ((a val) (b val) (c val) (d val) (e val) (h val)) (= (rv val) (call.rt (sym rt_ffi_scan_copy_json_str) a b c d e h)) (jump (join rv))) (block join ((jv val fix)) (= (rb i64) (l.val.bits jv)) (= (a7 i64) (l.and rb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg ok cold)) (block ok () (ret (i 1))) (block cold () (ret (i 0)))))",
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    Gn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "g")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case al_truthy(Gn) of
+                true ->
+                    case (xa_air_opt_st_count_op(Fn, "l.and") =:= 0) of
+                        true ->
+                            case (xa_air_opt_st_count_op(Gn, "l.and") =:= 0) of
+                                true ->
+                                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix.
+% local
+xa_air_opt_st_w9a_nfix_tag_fold_p() ->
+    Src = "(air-module w9a_nfix (func f ((p i64 fix)) -> (i64) (attrs (effects read trap)) (block entry ((p i64 fix)) (= (pb i64) (l.val.bits p)) (= (a7 i64) (l.and pb (i 7))) (= (tg b1) (l.ne a7 (i 0))) (br tg cold done)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))",
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.ne") =:= 0) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% W9A negative: an unknown `val` param does NOT fold fixnum tag checks.
+% local
+xa_air_opt_st_w9a_unknown_no_fold_p() ->
+    Src = "(air-module w9a_unk (func f ((v val)) -> (i64) (attrs (effects read trap)) (block entry ((v val)) (= (vb i64) (l.val.bits v)) (= (a7 i64) (l.and vb (i 7))) (= (tg b1) (l.eq a7 (i 0))) (br tg done cold)) (block done () (ret (i 1))) (block cold () (ret (i 0)))))",
+    P = xa_air_parse_str(Src),
+    R = case al_truthy(xa_air_err_p(P)) of
+        true -> P;
+        false -> xa_air_opt_l_mod(al_cdr(P))
+    end,
+    Fn = case al_truthy(xa_air_err_p(R)) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(al_cdr(R), "f")
+    end,
+    case al_truthy(Fn) of
+        true ->
+            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 1) of
+                true ->
+                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 % local
 xa_air_opt_st_ffi_mv_checks() ->
@@ -1894,7 +2001,7 @@ xa_air_opt_st_ffi_mv_checks() ->
             "h-inline-leaf-rt-not-non-ffi"
         ),
         xa_air_opt_st_check(
-            xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),
+            xa_air_opt_st_ffi_sandbox_p("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 1),
             "ffi-guard-store-diamond"
         ),
         xa_air_opt_st_check(
@@ -1922,7 +2029,13 @@ xa_air_opt_st_ffi_mv_checks() ->
         xa_air_opt_st_check(xa_air_opt_st_w8a_fn_fix_map_p(), "w8a-fn-slot-fix-map"),
         xa_air_opt_st_check(xa_air_opt_st_w8a_init_fix_v_p(), "w8a-init-fix-v-params"),
         xa_air_opt_st_check(xa_air_opt_st_w8a_rt_nz_args_p(), "w8a-rt-nz-args-new-ffi"),
-        xa_air_opt_st_check(xa_air_opt_st_w8a_sbpos_param_fold_p(), "w8a-sbpos-param-fix-fold")
+        xa_air_opt_st_check(xa_air_opt_st_w8a_sbpos_param_fold_p(), "w8a-sbpos-param-fix-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_store_preserves_sb_p(), "w9a-store-preserves-sb"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_tc_store_kills_sb_p(), "w9a-tc-store-kills-sb"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_nz_unconditional_p(), "w9a-nz-unconditional"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_fix_tag_fold_p(), "w9a-fix-tag-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_nfix_tag_fold_p(), "w9a-nfix-tag-fold"),
+        xa_air_opt_st_check(xa_air_opt_st_w9a_unknown_no_fold_p(), "w9a-unknown-no-fold")
     ].
 
 %% Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.

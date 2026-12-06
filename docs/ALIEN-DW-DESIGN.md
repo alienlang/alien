@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-warehouse-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-warehouse-icon.svg">
+    <img src="assets/alien-warehouse-icon.svg" alt="AlienDW warehouse icon" width="44">
+  </picture>
+</p>
+
 # AlienDW: Native Verified Columnar Data Warehouse & Lakehouse for Alien (`exp.dw`)
 
 - **Status**: Approved v2.24 (Unanimous 3/3 APPROVE across Opus, Codex/Sol, and Neon: 0 CRITICAL / 0 HIGH / 0 MEDIUM)

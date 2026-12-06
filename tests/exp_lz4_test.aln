@@ -69,9 +69,57 @@
     ((res/Err msg) (error msg))
     ((res/Ok wire) (expect "block encoder" (l/block-decompress wire) s))))
 
+;; Tests the short-token path on both sides of the input and output margins.
+(def- short-token-bounds () -> bool
+  (let* ((wire (hex "8531323334353637380800506162636465"))
+         (want "12345678123456781abcde"))
+    (and (expect "short token at exact output cap" (l/block-decompress-limit wire (len want)) want)
+         (reject "short token with no following token" (l/block-decompress (sub wire 0 11)) "lz4: missing final literal sequence")
+         (reject "short token with one offset byte" (l/block-decompress (sub wire 0 10)) "lz4: truncated match offset")
+         (reject "short token with output one short" (l/block-decompress-limit wire (fx- (len want) 1)) "compression: output exceeds limit")
+         (reject "short token with zero offset" (l/block-decompress (cat (sub wire 0 9) (hex "0000") (sub wire 11 (len wire))))
+                 "lz4: invalid match offset"))))
+
+;; Distinguishes a one-block stored frame from the streaming fallback at the next marker.
+(def- stored-margins () -> bool
+  (let* ((data "abc") (hash (bytes-u32 (l/xxh32 data)))
+         (prefix (cat (header 116 "") (bytes-u32 2147483651) data))
+         (tail (cat (bytes-u32 0) hash))
+         (only (cat prefix hash tail))
+         (two (cat (header 96 "") (bytes-u32 2147483651) data (bytes-u32 2147483651) "xyz" (bytes-u32 0))))
+    (and (expect "single stored block at cap" (l/frame-decompress-limit only 3) data)
+         (reject "single stored block beyond cap" (l/frame-decompress-limit only 2) "compression: output exceeds limit")
+         (reject "single stored block checksum" (l/frame-decompress (cat prefix (bytes-u32 0) tail)) "lz4: block checksum mismatch")
+         (reject "single stored end mark truncated" (l/frame-decompress (cat prefix hash (hex "000000"))) "lz4: truncated block header")
+         (reject "single stored content checksum truncated" (l/frame-decompress (cat prefix hash (bytes-u32 0))) "lz4: truncated content checksum")
+         (expect "two stored blocks" (l/frame-decompress two) "abcxyz"))))
+
+;; Verify exact literal writes at short word widths and the fast loop's input and output margins.
+(def- literal-word-margins () -> bool
+  (let* ((short (hex "7061626364656667"))
+         (prefix (hex "75616263646566670700"))
+         (wire (cat prefix (hex "507576777879")))
+         (want "abcdefgabcdefgabuvwxy"))
+    (and (expect "one-byte final literal" (l/block-decompress-limit (hex "1061") 1) "a")
+         (expect "two-byte final literal" (l/block-decompress-limit (hex "206162") 2) "ab")
+         (expect "four-byte final literal" (l/block-decompress-limit (hex "4061626364") 4) "abcd")
+         (expect "seven-byte final literal" (l/block-decompress-limit short 7) "abcdefg")
+         (expect "seven-byte literal before overlapping match" (l/block-decompress-limit wire (len want)) want)
+         (reject "seven-byte literal span one short" (l/block-decompress (sub short 0 7)) "lz4: truncated literals")
+         (reject "seven-byte literal and match without a final token" (l/block-decompress prefix) "lz4: missing final literal sequence")
+         (reject "seven-byte literal output one short" (l/block-decompress-limit short 6) "compression: output exceeds limit")
+         (reject "short token fast copy outside output budget" (l/block-decompress-limit wire 15) "compression: output exceeds limit"))))
+
+;; Exact checksum boundaries are pinned against the standalone xxHash reference.
+(def- xxh32-margins () -> bool
+  (let ((s "abcdefghijklmnopqrstuvwxyz0123456789"))
+    (and (fx= (l/xxh32 (sub s 0 15)) 3105399669) (fx= (l/xxh32 (sub s 0 16)) 2637007714)
+         (fx= (l/xxh32 (sub s 0 17)) 3015209953) (fx= (l/xxh32 (sub s 0 31)) 2314078525)
+         (fx= (l/xxh32 (sub s 0 32)) 892421539) (fx= (l/xxh32 (sub s 0 33)) 1634579322))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))

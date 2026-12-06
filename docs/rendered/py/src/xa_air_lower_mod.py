@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -631,6 +631,8 @@ def xa_air_l_cmod_caps_mask(dcaps, mask):
 def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
     if (not stringp(pt)):
         return None
+    elif al_truthy(xa_sym_lit_p(pt)):
+        return [sym("symlit"), xa_sym_lit_name(pt)]
     elif al_equal(pt, "pvec"):
         return [sym("pvec")]
     elif al_equal(pt, "future"):
@@ -726,6 +728,28 @@ def xa_air_l_cmod_struct_ret_guard(pt, cmod):
     else:
         return xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod)
 
+# Return type a definition's runtime return guard checks. An unannotated definition's type is only inferred, and
+# the checker infers a singleton symbol type (or a closed union of them) for a body returning symbol literals; its
+# guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
+# to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
+def xa_air_l_cmod_guard_ret_type(fname, rtype, cmod):
+    if (not (xa_cmod_declared_retcnt(fname, cmod) is None)):
+        return rtype
+    elif al_truthy(xa_sym_lit_p(rtype)):
+        return "sym"
+    elif (al_truthy(xa_air_l_ty_or_p(rtype)) or
+        al_truthy(xa_air_l_ty_opt_p(rtype)) or
+        (stringp(rtype) and (al_len(rtype) >= 5) and al_equal(al_sub(rtype, 0, 4), "opt:"))):
+        fl = xa_air_l_ty_flatten(rtype)
+        if (not al_truthy(xa_sym_all_lit_p(tail(fl)))):
+            return rtype
+        elif al_truthy(head(fl)):
+            return "opt:sym"
+        else:
+            return "sym"
+    else:
+        return rtype
+
 # Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 # guards, tracing, and caps.
 def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
@@ -739,7 +763,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         obody1 = ([None] if (body0 is None) else body0)
         fthit = (None if (ftypes is None) else xa_sb_get(fname, ftypes))
         ptypes = (None if (fthit is None) else head(tail(fthit)))
-        rtype = (0 if (fthit is None) else tail(tail(fthit)))
+        rtype = (0 if (fthit is None) else xa_air_l_cmod_guard_ret_type(fname, tail(tail(fthit)), cmod))
         sguard = xa_air_l_cmod_struct_ret_guard(rtype, cmod)
         symret = (xa_air_l_cmod_struct_guard_expr(sym("__air_ret"), rtype, cmod) if (sguard is None) else None)
         guard_p = (True if (not (symret is None)) else xa_air_l_cmod_has_struct_param_p(ptypes, cmod))
@@ -1377,6 +1401,28 @@ def xa_air_l_cw_vec_lit_kind(args, argc):
 def xa_air_l_cw_ret_kind(nm, ctx):
     return xa_air_l_cw_ret_kind_rk(xa_sb_get_val(nm, ctx[1]), xa_sb_get_val(nm, ctx[4]))
 
+# Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
+# of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
+# from a plain `symbol` body kind.
+def xa_air_l_cw_ret_desc_kind(d):
+    if al_truthy(xa_air_l_gk_symlit_p(d)):
+        return "symbol"
+    elif (al_truthy(xa_air_l_gk_or_p(d)) and al_truthy(xa_air_l_cw_all_symlit_p(tail(d)))):
+        return "symbol"
+    else:
+        return xa_air_l_cw_desc_kind(d)
+
+# True when every member of a non-empty union guard member list is a singleton symbol descriptor.
+def xa_air_l_cw_all_symlit_p(ms):
+    if (not pairp(ms)):
+        return None
+    elif (not al_truthy(xa_air_l_gk_symlit_p(head(ms)))):
+        return None
+    elif (tail(ms) is None):
+        return True
+    else:
+        return xa_air_l_cw_all_symlit_p(tail(ms))
+
 # xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 # already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
 def xa_air_l_cw_ret_kind_rk(sig, rk):
@@ -1391,7 +1437,7 @@ def xa_air_l_cw_ret_kind_rk(sig, rk):
         elif stringp(head(rg)):
             return head(rg)
         else:
-            return xa_air_l_cw_desc_kind(head(rg))
+            return xa_air_l_cw_ret_desc_kind(head(rg))
     elif (rk is None):
         return sym("none")
     else:
