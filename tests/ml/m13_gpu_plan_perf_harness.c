@@ -59,7 +59,7 @@ static int64_t dup_plan(RtFfiState *s, const char *body) {
         return -1;
     }
     int64_t id = strtoll(out + 5, NULL, 10);
-    RtCompiledPlan *pl = rt_plan_lookup((RtState *)s, (int)id);
+    RtCompiledPlan *pl = rt_plan_lookup(g_ffi_live, (int)id);
     int *o = pl && pl->n_outputs == 1 ? (int *)realloc(pl->out_regs, 2 * sizeof(int)) : NULL;
     if (!o) {
         check(false, "rewrite the compiled plan to a duplicate output", body);
@@ -82,7 +82,7 @@ static void dup_run(RtFfiState *s, const char *tag, int64_t id, const uint64_t *
     snprintf(what, sizeof(what), "%s: PLAN_RUN returns two distinct handles", tag);
     check(rc == RT_FFI_OK && no == 2 && o[0] != o[1], what, rc == RT_FFI_OK ? "" : alien_ml_ffi_last_error());
     snprintf(what, sizeof(what), "%s: session healthy after the run (PING, not poisoned)", tag);
-    check(rpc(s, "V1 8 PING", out, sizeof(out)) && !((RtState *)s)->poisoned, what, out);
+    check(rpc(s, "V1 8 PING", out, sizeof(out)) && !(g_ffi_live)->poisoned, what, out);
     for (int k = 0; k < 2 && rc == RT_FFI_OK && got; ++k) {
         int64_t gn = -1;
         bool ok = alien_ml_ffi_download_f32(s, o[k], got, n, &gn) == RT_FFI_OK && gn == n &&
@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     RtFfiState *s = alien_ml_ffi_create("cuda", 0);
-    if (!s || !((RtState *)s)->is_cuda) {
+    if (!s || !g_ffi_live || !g_ffi_live->is_cuda) {
         printf("[FAIL] create a CUDA runtime: %s\n", s ? "backend is not CUDA" : alien_ml_ffi_last_error());
         return 1;
     }
