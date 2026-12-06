@@ -1734,28 +1734,35 @@
              (dst (get fn-offs (fncallfixup-fn-idx fc))))
         (build-fcall-map (cdr fcs) fn-offs (put acc wi (enc/ins-bl (- dst wi)))))))
 
-  (def- emit-word-list ((ws (list i64)) (wi i64) (fcm (map i64 i64)) (acc (list str))) -> (list str)
+  ;; Push one 32-bit little-endian ARM64 word straight into !strbuf (zero temp strings).
+  (def- sb-push-u32! ((sb !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand w 255))
+          (fxand (fxshr w 8) 255))
+        (fxand (fxshr w 16) 255))
+      (fxand (fxshr w 24) 255)))
+
+  (def- emit-word-list-sb ((ws (list i64)) (wi i64) (fcm (map i64 i64)) (sb !strbuf)) -> !strbuf
     (if (null ws)
-      acc
+      sb
       (let* ((hit (get fcm wi))
              (w (if (null hit) (car ws) hit)))
-        (emit-word-list (cdr ws) (+ wi 1) fcm (cons (bytes-u32 w) acc)))))
+        (emit-word-list-sb (cdr ws) (+ wi 1) fcm (sb-push-u32! sb w)))))
 
-  (def- emit-chunks ((cs (list (list i64))) (wi i64) (fcm (map i64 i64)) (acc (list str))) -> (list str)
-    (if (null cs)
-      (reverse acc)
-      (let* ((chunk (car cs))
-             (acc1 (emit-word-list chunk wi fcm acc)))
-        (emit-chunks (cdr cs) (+ wi (len chunk)) fcm acc1))))
-
-  (def- pad-zeros ((n i64) (acc (list str))) -> str
+  (def- pad-zeros-sb ((n i64) (sb !strbuf)) -> str
     (if (<= n 0)
-      (bytes-concat acc)
-      (pad-zeros (- n 1) (cons (bytes-byte 0) acc))))
+      (strbuf-to-str sb)
+      (pad-zeros-sb (- n 1) (strbuf-push-byte! sb 0))))
 
-  (def- text-pad-16 ((nbytes i64)) -> str
-    (let ((rem (fxand nbytes 15)))
-      (if (= rem 0) "" (pad-zeros (- 16 rem) nil))))
+  (def- emit-chunks-sb ((cs (list (list i64))) (wi i64) (fcm (map i64 i64))
+                        (pad-n i64) (sb !strbuf)) -> str
+    (if (null cs)
+      (pad-zeros-sb pad-n sb)
+      (let ((chunk (car cs)))
+        (emit-chunks-sb (cdr cs) (+ wi (len chunk)) fcm pad-n
+                        (emit-word-list-sb chunk wi fcm sb)))))
 
   (def compile-mir-to-arm64 ((m fe/MirMod)) -> (res/Result CompiledModule (pair i64 str))
     (let ((mp0 (make-modpool (map) nil 0 (map) nil 0)))
@@ -1812,8 +1819,9 @@
                                           (chunkout-words ch-rrow)
                                           (chunkout-words ch-mig)
                                           getter-ws)))
-                (parts (emit-chunks all-chunks 0 fcm nil))
-                (text-bytes (cat (bytes-concat parts) (text-pad-16 (* w-end 4)))))
+                (rem16 (fxand (* w-end 4) 15))
+                (pad-n (if (= rem16 0) 0 (- 16 rem16)))
+                (text-bytes (emit-chunks-sb all-chunks 0 fcm pad-n (strbuf-new (+ (* w-end 4) pad-n)))))
            (res/Ok (make-compiledmodule text-bytes
                                         off-init off-upd off-view off-rrow off-mig off-getter
                                         has-rrow has-mig
