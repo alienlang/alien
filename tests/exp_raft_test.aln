@@ -257,13 +257,14 @@
          (lg-f (append-n (rl/raft-log-append-one (rl/raft-log-empty peers) e1) 2 2 40))
          (lg-l (append-n (rl/raft-log-append-one (rl/raft-log-empty peers) e1) 5 2 4))
          (f0 (match (rf/raft-restart (rl/make-persistentstate 2 2 0 lg-f) cfg 2) ((r/Ok x) x) (_ (error "f0"))))
-         (l0 (match (rf/raft-restart (rl/make-persistentstate 1 4 1 lg-l) cfg 1) ((r/Ok x) x) (_ (error "l0")))))
-    ;; Make l0 leader in term 5 (gets votes from 1, 3 -> log has [1:T1, 2..5:T5, 6:T5-noop]).
+         ;; Durable current-term 5 >= its last log term (raft-restart refuses a log ahead of current-term).
+         (l0 (match (rf/raft-restart (rl/make-persistentstate 1 5 1 lg-l) cfg 1) ((r/Ok x) x) (_ (error "l0")))))
+    ;; Make l0 leader in term 6 (gets votes from 1, 3 -> log has [1:T1, 2..5:T5, 6:T6-noop]).
     (bind ((l1 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
-      (rf/raft-step l0 (rf/InRpc (rl/make-raftrpc 3 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 4 3)))))
+      (rf/raft-step l0 (rf/InRpc (rl/make-raftrpc 3 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 5 3)))))
       (bind ((l2 rf/RaftNode) (lrpcs (list rl/RaftRpc)) (_r2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
-        (rf/raft-step l1 (rf/InRpc (rl/make-raftrpc 3 1 (rl/BodyVoteResp (rl/make-voteresp 5 t)))))
-        ;; RTT 1: leader sends AppendEntries(prev=5, term=5) -> follower has (5, T2) -> conflictTerm=2, conflictIndex=2!
+        (rf/raft-step l1 (rf/InRpc (rl/make-raftrpc 3 1 (rl/BodyVoteResp (rl/make-voteresp 6 t)))))
+        ;; RTT 1: leader sends AppendEntries(prev=5, prev-term=5) -> follower has (5, T2) -> conflictTerm=2, conflictIndex=2!
         (let ((ae1 (car lrpcs)))
           (bind ((f1 rf/RaftNode) (r1 (list rl/RaftRpc)) (_x1 (list rf/ReadyItem)) (_y1 (list rf/PersistAction)))
             (rf/raft-step f0 (rf/InRpc ae1))
@@ -276,7 +277,7 @@
                   (rf/raft-step l3 (rf/InRpc (car r2)))
                   (and (fx= (get-or (rf/raftnode-next-index l3) 2 0) 2)
                        (fx= (rf/raft-last-index f2) 6)
-                       (fx= (rl/raft-log-term (rf/raftnode-log f2) 6) 5)
+                       (fx= (rl/raft-log-term (rf/raftnode-log f2) 6) 6)
                        (fx= (get-or (rf/raftnode-match-index l4) 2 0) 6)))))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -845,8 +846,9 @@
                       (fx+ confs (sim/chaosresult-conf-changes res))
                       (fx+ xfers (sim/chaosresult-transfers res))))))))
 
-;; Golden digest pinning the deterministic 2,048-run chaos campaign across -O1, -O2, GC64K, and AArch64.
-(def- golden-chaos () -> i64 3607248881)
+;; Golden digest pinning the deterministic 2,048-run chaos campaign across -O1, -O2, GC64K, and AArch64
+;; (re-pinned in R64: non-members now age their election clock, so some Pre-Vote outcomes changed).
+(def- golden-chaos () -> i64 499390014)
 
 ;; Entry point: returns "ALL_TESTS_PASSED ..." or the first failure reason.
 (def main () -> str

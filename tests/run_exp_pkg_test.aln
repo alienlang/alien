@@ -211,6 +211,10 @@
 ;;;         simulator: zero-caps strict compile checks of every lib/exp/raft*.aln module, the Figure-8, Pre-Vote,
 ;;;         InstallSnapshot, ReadIndex, membership-change, TimeoutNow and 2,048-run Jepsen chaos campaign suite
 ;;;         (--strict-types --caps none, golden digest pinning every mode and AArch64 -O2 under qemu-aarch64), the
+;;;         R64 regressions (tests/exp_raft_r64_regress_test.aln: a lagging non-member's frozen election clock must
+;;;         not deadlock Pre-Vote, raft-restart validates persisted logs without raising or capping them at
+;;;         max-entries, plus a 1,212-run chaos oracle whose disks are rebuilt only from PersistActions, every mode
+;;;         and AArch64 -O2 under qemu-aarch64), the
 ;;;         hostile wire/state fuzz suite (--caps io,fs-ro,try: crafted frames plus 80,000 mutants across all modes
 ;;;         and 20,000 mutants on AArch64 -O2 under qemu-aarch64, 0 raises, < 50 ms each, bounded RSS), and the
 ;;;         bench/raft C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
@@ -3400,14 +3404,18 @@
           t1)))))
 
 ;; Section raft: zero-caps strict compile checks of all three raft modules, the pure unit/Figure-8/2,048-run Jepsen
-;; chaos suite across all modes and AArch64, the 80,000-mutant hostile wire/state suite across all modes plus 20,000
-;; mutants on AArch64, and the bench/raft C baseline under ASan/LSan/UBSan.
+;; chaos suite and the R64 non-member-clock + PersistAction-replay chaos regressions across all modes and AArch64,
+;; the 80,000-mutant hostile wire/state suite across all modes plus 20,000 mutants on AArch64, and the bench/raft C
+;; baseline under ASan/LSan/UBSan.
 (def run-raft ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "raft_log" "raft" "raft_sim"))
     (run-modes repo-dir alien "exp_raft Figure-8 + 2,048 Jepsen chaos runs --strict-types --caps none" "tests/exp_raft_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_raft" "tests/exp_raft_test.aln")
+    (run-modes repo-dir alien "exp_raft_r64 non-member clock + 1,212-run PersistAction-replay chaos oracle --strict-types --caps none"
+      "tests/exp_raft_r64_regress_test.aln" (list "--strict-types" "--caps" "none") "RAFT_R64_OK ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_raft_r64" "tests/exp_raft_r64_regress_test.aln")
     (run-modes repo-dir alien "exp_raft_hostile crafted + 80,000 wire/state mutants (no raise, < 50 ms)" "tests/exp_raft_hostile_test.aln"
       (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
     (run-raft-hostile-a64 repo-dir alien tmp-dir)
