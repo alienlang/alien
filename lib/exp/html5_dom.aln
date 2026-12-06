@@ -11,7 +11,7 @@
     in-scope node-in-scope heading-in-scope last-tag-index boundary? special-tag? gen-implied gen-implied-thorough pop-until-tag pop-until-node
     pop-until-heading close-p insert-loc append-child insert-before detach-node insert-chars insert-comment
     create-element clone-element insert-element insert-node-at reset-mode reconstruct-afe html-elem? is-tag?
-    special? set-reg reg ws-only? first-non-ws text-append-piece node-magic set-redo redo-at set-use)
+    special? set-reg reg ws-only? first-non-ws text-append-piece node-magic set-redo redo-at set-use insert-ws-runs)
   (import exp.html5_tags :as tg)
   (import exp.html5_tok :as tok)
 
@@ -415,29 +415,157 @@
           (list 'refs-equal? s strs (list 'i64-vec-ref m (list 'fx+ r 3)) (list 'i64-vec-ref m (list 'fx+ r 4)) (list 'i64-vec-ref m (list 'fx+ r 5))
                 (list 'i64-vec-ref m (list 'fx+ b 3)) (list 'i64-vec-ref m (list 'fx+ b 4)) (list 'i64-vec-ref m (list 'fx+ b 5)))))
 
-  ;; Stores 1 in res when attribute record r equals one of the c records at b, else 0.
-  (def- attr-match ((m !i64-vec) (s str) (strs (pvec str)) (r i64) (b i64) (c i64)) -> !i64-vec
-    (cond ((fx<= c 0) (set-reg m res 0))
-          ((attr-rec-eq? m s strs r b) (set-reg m res 1))
-          (t (attr-match m s strs r (fx+ b 6) (fx- c 1)))))
-
-  ;; Stores 1 in res when each of the k records at b1 occurs among the c2 records at b2, else 0.
-  (def- attrs-subset ((m !i64-vec) (s str) (strs (pvec str)) (b1 i64) (k i64) (b2 i64) (c2 i64)) -> !i64-vec
-    (if (fx<= k 0) (set-reg m res 1)
-      (let* (((m1 !i64-vec) (attr-match m s strs b1 b2 c2)))
-        (if (fx= (reg m1 res) 0) m1 (attrs-subset m1 s strs (fx+ b1 6) (fx- k 1) b2 c2)))))
-
-  ;; Stores 1 in res when elements e1 and e2 have equal tag, namespace and attribute sets (order-independent).
+  ;; Stores 1 in res when elements e1 and e2 have equal tag, namespace and attribute sets (order-independent) (13.2.4.3
+  ;; Noah's Ark clause). Elements with attributes compare canonical views: the two 60-bit digest words first, so unequal
+  ;; elements are rejected in O(1) however long their shared attributes are, then the name-ordered records pairwise only
+  ;; on a digest match, which keeps the answer exact. A view that could not be allocated (error 3 is then set and the
+  ;; parse fails) answers 0 rather than falling back to a quadratic scan.
   (def- same-element ((m !i64-vec) (s str) (strs (pvec str)) (e1 i64) (e2 i64)) -> !i64-vec
-    (let ((c1 (nd-get m e1 x)) (c2 (nd-get m e2 x)) (b1 (nd-get m e1 y)) (b2 (nd-get m e2 y)))
-      (if (and (fx= (nd-tag m e1) (nd-tag m e2)) (fx= (nd-ns m e1) (nd-ns m e2)) (fx= c1 c2))
-        (attrs-subset m s strs b1 c1 b2 c2)
-        (set-reg m res 0))))
+    (let ((c1 (nd-get m e1 x)) (c2 (nd-get m e2 x)))
+      (cond
+        ((not (and (fx= (nd-tag m e1) (nd-tag m e2)) (fx= (nd-ns m e1) (nd-ns m e2)) (fx= c1 c2))) (set-reg m res 0))
+        ((fx< c1 1) (set-reg m res 1))
+        (t (let* (((m1 !i64-vec) (canon-view (canon-view m s strs e1) s strs e2))
+                  (k1 (nd-get m1 e1 idx)) (k2 (nd-get m1 e2 idx)))
+             (cond ((or (fx<= k1 0) (fx<= k2 0)) (set-reg m1 res 0))
+                   ((fx= k1 k2) (set-reg m1 res 1))
+                   ((and (fx= (i64-vec-ref m1 k1) (i64-vec-ref m1 k2)) (fx= (i64-vec-ref m1 (fx+ k1 1)) (i64-vec-ref m1 (fx+ k2 1))))
+                    (canon-eq m1 s strs (fx+ k1 2) (fx+ k2 2) c1))
+                   (t (set-reg m1 res 0))))))))
+
+  ;; Stores 1 in res when the c record offsets at p1 and p2 (two canonical views) name pairwise equal records, else 0.
+  (def- canon-eq ((m !i64-vec) (s str) (strs (pvec str)) (p1 i64) (p2 i64) (c i64)) -> !i64-vec
+    (cond ((fx<= c 0) (set-reg m res 1))
+          ((let ((r (i64-vec-ref m p1)) (q (i64-vec-ref m p2))) (attr-rec-eq? m s strs r q))
+           (canon-eq m s strs (fx+ p1 1) (fx+ p2 1) (fx- c 1)))
+          (t (set-reg m res 0))))
+
+  ;; True when x[i..bi) sorts bytewise before y[j..bj) (a proper prefix first).
+  (def- bytes-less? ((x str) (i i64) (bi i64) (y str) (j i64) (bj i64)) -> bool
+    (cond ((fx>= j bj) nil) ((fx>= i bi) t) ((fx< (byte x i) (byte y j)) t) ((fx> (byte x i) (byte y j)) nil)
+          (t (bytes-less? x (fx+ i 1) bi y (fx+ j 1) bj))))
+
+  ;; True when string reference (s1 a1 b1) sorts bytewise before (s2 a2 b2).
+  (def- ref-less? ((s str) (strs (pvec str)) (s1 i64) (a1 i64) (b1 i64) (s2 i64) (a2 i64) (b2 i64)) -> bool
+    (bytes-less? (if (fx< s1 0) s (pvec-ref strs s1)) a1 b1 (if (fx< s2 0) s (pvec-ref strs s2)) a2 b2))
+
+  ;; Merges the name-sorted runs src[i..mid) and src[mid..hi) of record offsets into dst from k (stable: ties keep the
+  ;; left run first, although names are unique within an element).
+  (def- merge-run ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (dst i64) (i i64) (mid i64) (j i64) (hi i64) (k i64))
+    -> !i64-vec
+    (cond
+      ((and (fx>= i mid) (fx>= j hi)) m)
+      ((fx>= i mid) (merge-run (i64-vec-set m (fx+ dst k) (i64-vec-ref m (fx+ src j))) s strs src dst i mid (fx+ j 1) hi (fx+ k 1)))
+      ((fx>= j hi) (merge-run (i64-vec-set m (fx+ dst k) (i64-vec-ref m (fx+ src i))) s strs src dst (fx+ i 1) mid j hi (fx+ k 1)))
+      (t (let ((a (i64-vec-ref m (fx+ src i))) (b (i64-vec-ref m (fx+ src j))))
+           (if (ref-less? s strs (i64-vec-ref m b) (i64-vec-ref m (fx+ b 1)) (i64-vec-ref m (fx+ b 2))
+                          (i64-vec-ref m a) (i64-vec-ref m (fx+ a 1)) (i64-vec-ref m (fx+ a 2)))
+             (merge-run (i64-vec-set m (fx+ dst k) b) s strs src dst i mid (fx+ j 1) hi (fx+ k 1))
+             (merge-run (i64-vec-set m (fx+ dst k) a) s strs src dst (fx+ i 1) mid j hi (fx+ k 1)))))))
+
+  ;; One bottom-up merge pass of run width w over the c offsets at src into dst, from lo on.
+  (def- merge-pass ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (dst i64) (lo i64) (w i64) (c i64)) -> !i64-vec
+    (if (fx>= lo c) m
+      (let ((mid (if (fx< (fx+ lo w) c) (fx+ lo w) c)) (hi (if (fx< (fx+ lo (fx* 2 w)) c) (fx+ lo (fx* 2 w)) c)))
+        (merge-pass (merge-run m s strs src dst lo mid mid hi lo) s strs src dst hi w c))))
+
+  ;; Merge-sorts the c offsets at src by attribute name in O(c log c), alternating with the scratch region dst; leaves
+  ;; the base of the region holding the sorted offsets in tmp1.
+  (def- merge-sort ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (dst i64) (w i64) (c i64)) -> !i64-vec
+    (if (fx>= w c) (set-reg m tmp1 src) (merge-sort (merge-pass m s strs src dst 0 w c) s strs dst src (fx* w 2) c)))
+
+  ;; Expands to body with the 64-bit word (h l), held as two 32-bit halves, replaced by (h l) + (h2 l2) mod 2^64.
+  (defmacro add64 (h l h2 l2 body)
+    `(let* ((,l (fx+ ,l ,l2)) (,h (fxand (fx+ (fx+ ,h ,h2) (fxshr ,l 32)) 4294967295)) (,l (fxand ,l 4294967295))) ,body))
+
+  ;; Expands to body with the 64-bit word (h l) rotated left by the literal r (1..31, or 32 for a half swap).
+  (defmacro rotl64 (h l r body)
+    (if (= r 32) `(let* ((t# ,h) (,h ,l) (,l t#)) ,body)
+      `(let* ((t# ,h) (,h (fxand (fxor (fxshl ,h ,r) (fxshr ,l ,(- 32 r))) 4294967295))
+              (,l (fxand (fxor (fxshl ,l ,r) (fxshr t# ,(- 32 r))) 4294967295)))
+         ,body)))
+
+  ;; Expands to body with the 64-bit word (h l) xored with (h2 l2).
+  (defmacro xor64 (h l h2 l2 body)
+    `(let* ((,h (fxxor ,h ,h2)) (,l (fxxor ,l ,l2))) ,body))
+
+  ;; Expands to body after one SipRound (ARX) over the SipHash state v0..v3, each word held as halves vNh vNl.
+  (defmacro sip-round (body)
+    `(add64 v0h v0l v1h v1l (rotl64 v1h v1l 13 (xor64 v1h v1l v0h v0l (rotl64 v0h v0l 32
+       (add64 v2h v2l v3h v3l (rotl64 v3h v3l 16 (xor64 v3h v3l v2h v2l
+         (add64 v0h v0l v3h v3l (rotl64 v3h v3l 21 (xor64 v3h v3l v0h v0l
+           (add64 v2h v2l v1h v1l (rotl64 v1h v1l 17 (xor64 v1h v1l v2h v2l (rotl64 v2h v2l 32 ,body)))))))))))))))
+
+  ;; Little-endian value of the bytes x[i..e) (at most 4), shifted in from bit sh.
+  (def- le-bytes ((x str) (i i64) (e i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (le-bytes x (fx+ i 1) e (fx+ sh 8) (fxor acc (fxshl (byte x i) sh)))))
+
+  ;; SipHash-2-4 with 128-bit output (public key 00..0f) over the canonical encoding of the attribute records whose
+  ;; offsets run from p: 8-byte blocks of the record count, then per record the name length, name, value length and
+  ;; value, each field zero-padded to whole blocks (an injective encoding of the name-ordered list). x[i..e) is the rest
+  ;; of field fld (0 name, 1 value) of record p, c counts records left, nb blocks absorbed and k rounds pending; ph is
+  ;; 0 while absorbing, 1 after the final block and 2, 3 while squeezing. Leaves the outputs, cut to 60 bits, in tmp1
+  ;; and tmp2 (never node-magic: both are non-negative).
+  (def- sip-run ((m !i64-vec) (s str) (strs (pvec str)) (p i64) (c i64) (fld i64) (x str) (i i64) (e i64) (nb i64)
+                 (k i64) (ph i64) (mh i64) (ml i64) (v0h i64) (v0l i64) (v1h i64) (v1l i64) (v2h i64) (v2l i64)
+                 (v3h i64) (v3l i64)) -> !i64-vec
+    (cond
+      ((fx> k 0) (sip-round (sip-round (sip-run m s strs p c fld x i e nb (fx- k 2) ph mh ml v0h v0l v1h v1l v2h v2l v3h v3l))))
+      ((fx= ph 0) (sip-next m s strs p c fld x i e nb (fxxor v0h mh) (fxxor v0l ml) v1h v1l v2h v2l v3h v3l))
+      ((fx= ph 1) (sip-run m s strs p c fld x i e nb 4 2 0 0 (fxxor v0h mh) (fxxor v0l ml) v1h v1l v2h (fxxor v2l 238) v3h v3l))
+      (t (let ((w (fxor (fxshl (fxand (fxxor (fxxor v0h v1h) (fxxor v2h v3h)) 268435455) 32) (fxxor (fxxor v0l v1l) (fxxor v2l v3l)))))
+           (if (fx= ph 2) (sip-run (set-reg m tmp1 w) s strs p c fld x i e nb 4 3 0 0 v0h v0l v1h (fxxor v1l 221) v2h v2l v3h v3l)
+             (set-reg m tmp2 w))))))
+
+  ;; Picks the next SipHash block after a compression: the next 8 bytes of the current field, else the length of the
+  ;; next field, else the final length block; absorbs it into v3 and schedules two rounds.
+  (def- sip-next ((m !i64-vec) (s str) (strs (pvec str)) (p i64) (c i64) (fld i64) (x str) (i i64) (e i64) (nb i64)
+                  (v0h i64) (v0l i64) (v1h i64) (v1l i64) (v2h i64) (v2l i64) (v3h i64) (v3l i64)) -> !i64-vec
+    (cond
+      ((fx< i e)
+       (let* ((full (fx<= (fx+ i 8) e))
+              (lo (if full (bytes-u32-at x i) (le-bytes x i (if (fx< (fx+ i 4) e) (fx+ i 4) e) 0 0)))
+              (hi (cond (full (bytes-u32-at x (fx+ i 4))) ((fx< (fx+ i 4) e) (le-bytes x (fx+ i 4) e 0 0)) (t 0))))
+         (sip-run m s strs p c fld x (fx+ i 8) e (fx+ nb 1) 2 0 hi lo v0h v0l v1h v1l v2h v2l (fxxor v3h hi) (fxxor v3l lo))))
+      ((fx= fld 0)
+       (let* ((r (i64-vec-ref m p)) (vs (i64-vec-ref m (fx+ r 3))) (va (i64-vec-ref m (fx+ r 4))) (vb (i64-vec-ref m (fx+ r 5))))
+         (sip-run m s strs p c 1 (if (fx< vs 0) s (pvec-ref strs vs)) va vb (fx+ nb 1) 2 0 0 (fx- vb va)
+                  v0h v0l v1h v1l v2h v2l v3h (fxxor v3l (fx- vb va)))))
+      ((fx> c 1)
+       (let* ((r (i64-vec-ref m (fx+ p 1))) (ns (i64-vec-ref m r)) (na (i64-vec-ref m (fx+ r 1))) (nz (i64-vec-ref m (fx+ r 2))))
+         (sip-run m s strs (fx+ p 1) (fx- c 1) 0 (if (fx< ns 0) s (pvec-ref strs ns)) na nz (fx+ nb 1) 2 0 0 (fx- nz na)
+                  v0h v0l v1h v1l v2h v2l v3h (fxxor v3l (fx- nz na)))))
+      (t (let ((hi (fxshl (fxand (fx* 8 nb) 255) 24)))
+           (sip-run m s strs p 0 fld x i e nb 2 1 hi 0 v0h v0l v1h v1l v2h v2l (fxxor v3h hi) v3l)))))
+
+  ;; Leaves in tmp1 and tmp2 the two 60-bit digest words of the c name-ordered records whose offsets are at p (the
+  ;; first block, the record count, is absorbed here; p - 1 stands for the record before the first one).
+  (def- canon-digest ((m !i64-vec) (s str) (strs (pvec str)) (p i64) (c i64)) -> !i64-vec
+    (sip-run m s strs (fx- p 1) (fx+ c 1) 1 s 0 0 1 2 0 0 c 1953065057 1936811125 1801551725 1701734027 1803510369
+             1835496289 2070636910 (fxxor 1920887931 c)))
+
+  ;; Writes the record offsets blk, blk+6, ... of c records to p.
+  (def- fill-offsets ((m !i64-vec) (p i64) (blk i64) (i i64) (c i64)) -> !i64-vec
+    (if (fx>= i c) m (fill-offsets (i64-vec-set m (fx+ p i) (fx+ blk (fx* 6 i))) p blk (fx+ i 1) c)))
+
+  ;; Builds element e's canonical attribute view on first use: two header words holding the 120-bit digest, then its
+  ;; record offsets in name order, recorded in the idx word (scratch until the final numbering pass; clones copy it).
+  ;; Two regions of c+2 words let the merge sort alternate; an allocation failure leaves idx 0 (the parse then fails).
+  (def- canon-view ((m !i64-vec) (s str) (strs (pvec str)) (e i64)) -> !i64-vec
+    (let ((c (nd-get m e x)) (blk (nd-get m e y)))
+      (if (or (fx> (nd-get m e idx) 0) (fx< c 1)) m
+        (let* (((m1 !i64-vec) (alloc m (fx* 2 (fx+ c 2)))) (cb (reg m1 tmp0)))
+          (if (fx= cb (trash)) m1
+            (let* (((m2 !i64-vec) (merge-sort (fill-offsets m1 (fx+ cb 2) blk 0 c) s strs (fx+ cb 2) (fx+ cb (fx+ c 4)) 1 c))
+                   (hdr (fx- (reg m2 tmp1) 2))
+                   ((m3 !i64-vec) (canon-digest m2 s strs (fx+ hdr 2) c))
+                   (d0 (reg m3 tmp1)) (d1 (reg m3 tmp2)))
+              (nd-set (i64-vec-set (i64-vec-set m3 hdr d0) (fx+ hdr 1) d1) e idx hdr)))))))
 
   ;; Counts the entries after the last marker equal to node (Noah's Ark), leaving the count in tmp1 and the earliest
-  ;; such index in tmp2.
+  ;; such index in tmp2; stops as soon as an error is recorded (the parse is failing).
   (def- noah-scan ((m !i64-vec) (s str) (strs (pvec str)) (node i64) (i i64) (cnt i64) (first i64)) -> !i64-vec
-    (if (fx< i 0) (set-reg (set-reg m tmp1 cnt) tmp2 first)
+    (if (or (fx< i 0) (not (fx= (reg m err) 0))) (set-reg (set-reg m tmp1 cnt) tmp2 first)
       (let ((e (afl-at m i)))
         (if (fx< e 0) (set-reg (set-reg m tmp1 cnt) tmp2 first)
           (let* (((m1 !i64-vec) (same-element m s strs e node)))
@@ -635,6 +763,19 @@
   (def- non-ws-loop ((x str) (i i64) (b i64)) -> i64
     (if (or (fx>= i b) (not (tok/tok-ws? (byte x i)))) i (non-ws-loop x (fx+ i 1) b)))
 
+  ;; Inserts only the whitespace runs of a character token, for modes that insert whitespace characters and ignore
+  ;; every other character one by one (frameset modes, and column groups outside a colgroup element); stops as soon as
+  ;; an error is recorded (the parse is failing).
+  (def insert-ws-runs ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> !i64-vec
+    (if (or (fx>= a b) (not (fx= (reg m err) 0))) m
+      (let* ((j (first-non-ws s strs src a b))
+             ((m1 !i64-vec) (if (fx> j a) (insert-chars m src a j) m)))
+        (if (fx>= j b) m1 (insert-ws-runs m1 s strs src (skip-non-ws s strs src j b) b)))))
+
+  ;; Skips non-whitespace bytes of a reference from i.
+  (def- skip-non-ws ((s str) (strs (pvec str)) (src i64) (i i64) (b i64)) -> i64
+    (if (or (fx>= i b) (ws-only? s strs src i (fx+ i 1))) i (skip-non-ws s strs src (fx+ i 1) b)))
+
   ;; Inserts character data (13.2.6.1 "insert a character"), merging into an adjacent preceding text node and dropping
   ;; text whose location is the Document.
   (def insert-chars ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
@@ -684,13 +825,14 @@
                 (let ((k (i64-vec-ref m5 e))) (i64-vec-set m5 e (fxor k 256)))
                 m5)))))))
 
-  ;; Copies an element (tag, namespace, flags and attributes) as a new unattached element left in tmp0.
+  ;; Copies an element (tag, namespace, flags, attributes and canonical attribute view) as a new unattached element
+  ;; left in tmp0.
   (def clone-element ((m !i64-vec) (src0 i64)) -> !i64-vec
     (let* ((t0 (nd-tag m src0)) (ns (nd-ns m src0)) (flags (fxand (i64-vec-ref m src0) 256))
-           (cnt (nd-get m src0 x)) (blk0 (nd-get m src0 y))
+           (cnt (nd-get m src0 x)) (blk0 (nd-get m src0 y)) (cv (nd-get m src0 idx))
            ((m1 !i64-vec) (node-new m 1 ns t0)) (e (reg m1 tmp0)))
       (if (fx= e (trash)) m1
-        (let (((m2 !i64-vec) (let ((k (i64-vec-ref m1 e))) (i64-vec-set m1 e (fxor k flags)))))
+        (let (((m2 !i64-vec) (let ((k (i64-vec-ref m1 e))) (nd-set (i64-vec-set m1 e (fxor k flags)) e idx cv))))
           (if (fx<= cnt 0) (set-reg m2 tmp0 e)
             (let* (((m3 !i64-vec) (alloc m2 (fx* cnt 6))) (blk (reg m3 tmp0)))
               (if (fx= blk (trash)) (set-reg m3 tmp0 e)
