@@ -15,9 +15,13 @@
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_ILLEGAL_STATE 401
 #define CUDA_ERROR_NOT_FOUND 500
+#define CUDA_ERROR_NOT_SUPPORTED 801
 #define CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED 900
 #define CUDA_ERROR_STREAM_CAPTURE_INVALIDATED 901
 #define CUDA_ERROR_STREAM_CAPTURE_IMPLICIT 906
+#define MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM 8
+#define MOCK_DEFAULT_MAX_DYNAMIC_SMEM 49152
+#define MOCK_SM80_MAX_DYNAMIC_SMEM 166912
 #define MOCK_STREAM_NON_BLOCKING 1u
 #define MOCK_CAPTURE_MAX_PARAMS 32
 
@@ -28,6 +32,7 @@ struct CUctx_st {
 
 struct CUfunc_st {
     char name[128];
+    int max_dynamic_smem;
     struct CUfunc_st *next;
 };
 
@@ -1521,10 +1526,26 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     }
     memcpy(f->name, name, nlen);
     f->name[nlen] = '\0';
+    f->max_dynamic_smem = MOCK_DEFAULT_MAX_DYNAMIC_SMEM;
     f->next = hmod->funcs;
     hmod->funcs = f;
     *hfunc = f;
     return CUDA_SUCCESS;
+}
+
+CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
+    mock_log_call("cuFuncSetAttribute");
+    if (!hfunc) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (attrib == MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM) {
+        if (value < 0 || value > MOCK_SM80_MAX_DYNAMIC_SMEM) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        hfunc->max_dynamic_smem = value;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 
 CUresult cuModuleUnload(CUmodule hmod) {
@@ -1581,10 +1602,12 @@ CUresult cuLaunchKernel(CUfunction f,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
                         unsigned int sharedMemBytes, CUstream hStream,
                         void **kernelParams, void **extra) {
-    (void)sharedMemBytes;
     (void)extra;
     mock_log_call("cuLaunchKernel");
     if (!f || !hStream || hStream != g_stream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (sharedMemBytes > (unsigned int)f->max_dynamic_smem) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (strcmp(f->name, "alien_plan_batch_copy") == 0 && mock_bcopy_launch(hStream, kernelParams)) {
