@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Soundness: a contravariant/invariant user generic over `(or 'ok 'err)` must NEVER widen to `sym`.
+(struct (SymSink a) (f (fn (a) i64)))
+(def bad-sink ((s (SymSink (or 'ok 'err)))) -> (SymSink sym) s)
+(def main () -> i64 0)
