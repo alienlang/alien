@@ -233,10 +233,12 @@
   ;; 3. Request / response mapping
   ;; ---------------------------------------------------------------------------
 
-  ;; Convert an acr_h3 request into a WebReq (ProtoH3, path split at '?', :authority falling back to host).
+  ;; Convert an acr_h3 request into a WebReq (ProtoH3, :authority falling back to host). Only an origin-form :path
+  ;; (starting with '/') is split into path and query at '?'; any other :path stays whole in path, so admission
+  ;; judges "*?x=1" or "?x=1" as sent rather than as "*" or "".
   (def h3-to-webreq ((r h3/H3Request)) -> wt/WebReq
     (let* ((raw (h3/h3request-path r))
-           (qp (bytes-find-byte raw 0 63))
+           (qp (if (and (fx> (len raw) 0) (fx= (byte raw 0) 47)) (bytes-find-byte raw 0 63) -1))
            (body (h3/h3request-body r))
            (hs (h3/h3request-headers r))
            (au (h3/h3request-authority r)))
@@ -252,8 +254,9 @@
   (def- hex-digit-p ((b i64)) -> bool
     (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
 
-  ;; True when s[i..] holds only visible ASCII with every '%' followed by two hex digits: the request-target rule the
-  ;; HTTP/1.1 server enforces (RFC 3986 Section 2.1), so a target it answers with 400 is not served over HTTP/3 either.
+  ;; True when s[i..] holds only visible ASCII with every '%' followed by two hex digits: the byte rule the HTTP/1.1
+  ;; server applies to request targets (RFC 3986 Section 2.1), so a target it refuses for its bytes is not served over
+  ;; HTTP/3 either.
   (def- target-ok ((s str) (i i64)) -> bool
     (cond
       ((fx>= i (len s)) t)
@@ -263,16 +266,25 @@
       ((and (fx>= (byte s i) 33) (fx<= (byte s i) 126)) (target-ok s (fx+ i 1)))
       (t nil)))
 
-  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a malformed request target
-  ;; (path or query) or malformed fields, 425 unsafe early data, 421 host outside the allowlist, 413 body above
-  ;; max-body-bytes.
+  ;; True for the request-target forms served (RFC 9114 Section 4.3.1): origin-form, a path starting with '/', or
+  ;; the asterisk-form "*" of an OPTIONS request with no query. acr_h3 checks this only for the http and https
+  ;; schemes, so an empty, relative, absolute- or authority-form :path under another :scheme is refused here.
+  (def- path-form-ok ((m str) (p str) (q str)) -> bool
+    (or (and (fx> (len p) 0) (fx= (byte p 0) 47))
+        (and (equal m "OPTIONS") (equal p "*") (fx= (len q) 0))))
+
+  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a request target that is
+  ;; neither origin-form nor OPTIONS "*" or is malformed (path or query), or malformed fields, 425 unsafe early
+  ;; data, 421 host outside the allowlist, 413 body above max-body-bytes.
   (def h3-admit-request ((c H3ServerCfg) (req wt/WebReq) (early bool)) -> i64
     (let ((m (wt/webreq-method req))
+          (p (wt/webreq-path req))
+          (q (wt/webreq-raw-query req))
           (hs (wt/webreq-headers req)))
       (cond
         ((equal m "TRACE") 405)
         ((equal m "CONNECT") 501)
-        ((not (and (target-ok (wt/webreq-path req) 0) (target-ok (wt/webreq-raw-query req) 0))) 400)
+        ((not (and (path-form-ok m p q) (target-ok p 0) (target-ok q 0))) 400)
         ((res/err-p (h3-validate-fields hs t)) 400)
         ((fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0) 425)
         ((not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req))) 421)
