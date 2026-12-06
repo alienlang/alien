@@ -3,15 +3,24 @@
 (module exp.webauth
   (import result :as res)
   (import exp.crypto :as crypto)
+  (import exp.x509_crypto :as xc)
+  (import exp.webauth_jwks :as jwks)
   (import exp.json :as json)
   (import exp.json_scan :as scan)
   (export JwtVerifyOpts make-jwtverifyopts jwt-default-opts
-          jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519
+          Jwk Jwks jwks-parse jwks-keys jwks-key-count jwks-verify-sig jwks-verifier
+          jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519 jwt-sign-es256
           jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519 jwt-verify-opts
+          jwt-verify-rs256 jwt-verify-ps256 jwt-verify-es256
+          jwt-verify-jwks jwt-verify-jwks-json
           base32-encode base32-decode
           hotp-sha256 hotp-sha512 totp-sha256 totp-sha512 totp-verify-sha256
           Url make-url url-scheme url-userinfo url-host url-port url-path url-query url-fragment
           url-parse url-format url-resolve pct-encode pct-decode query-parse query-format)
+
+  ;; Re-export parsed public JWK and JWKS types for callers importing only exp.webauth.
+  (type Jwk jwks/Jwk)
+  (type Jwks jwks/Jwks)
 
   ;; Typed policy fields are range-checked before any token processing.
   (struct JwtVerifyOpts (now-unix i64) (leeway-secs i64) (iss (? str)) (sub (? str))
@@ -257,6 +266,163 @@
     (if (int-in-p now-unix -9007199254740991 9007199254740991)
       (jwt-verify-opts "EdDSA" key token (jwt-default-opts (int now-unix)))
       (bad "invalid JWT clock")))
+
+  ;; Parse a public RFC 7517 JWKS JSON document into a validated asymmetric key set.
+  (def jwks-parse ((json-str str)) -> (res/Result Jwks str) (jwks/jwks-parse json-str))
+
+  ;; Return the validated signing keys from a parsed JWKS.
+  (def jwks-keys ((ks Jwks)) -> (list Jwk) (jwks/jwks-keys ks))
+
+  ;; Return the count of usable asymmetric signing keys in a parsed JWKS.
+  (def jwks-key-count ((ks Jwks)) -> i64 (jwks/jwks-key-count ks))
+
+  ;; Verify a detached JWS signature against a parsed JWKS and pinned asymmetric algorithm allow-list.
+  (def jwks-verify-sig ((ks Jwks) (allowed-algs (list str)) (alg str) (kid (? str))
+                        (signing-input str) (sig-bytes str)) -> (res/Result bool str)
+    (jwks/jwks-verify-sig ks allowed-algs alg kid signing-input sig-bytes))
+
+  ;; Return a detached-signature verifier closure bound to a parsed JWKS and asymmetric allow-list for direct
+  ;; `funcall`. For `!pure`-typed hook parameters like `exp.web.oidc/oidc-verify-id-token-with-hook`, wrap
+  ;; `jwks-verify-sig` in an inline lambda at the call site.
+  (def jwks-verifier ((ks Jwks) (allowed-algs (list str)))
+    -> (fn (str (? str) str str) (res/Result bool str) !pure)
+    (jwks/jwks-verifier ks allowed-algs))
+
+  ;; True iff xs contains exact string x.
+  (def- alg-in-list-p ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (alg-in-list-p (cdr xs) x))))
+
+  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ,
+  ;; and forbids crit, b64, jku, jwk, x5u, x5c. Returns (alg . kid).
+  (def- jwt-asym-header ((encoded str) (allowed-algs (list str))) -> (res/Result (pair str (? str)) str)
+    (match (crypto/base64url-nopad-decode encoded)
+      ((res/Err _) (bad "invalid JOSE header encoding"))
+      ((res/Ok text)
+       (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
+         (if (not (and (car parsed) (mapp hdr)))
+           (bad "invalid JOSE header JSON")
+           (let ((raw-alg (get hdr "alg"))
+                 (has-kid (has hdr "kid"))
+                 (raw-kid (get hdr "kid"))
+                 (has-typ (has hdr "typ"))
+                 (raw-typ (get hdr "typ")))
+             (cond
+               ((or (not (has hdr "alg")) (not (stringp raw-alg))) (bad "missing or invalid JOSE alg"))
+               ((or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c"))
+                (bad "unsupported or untrusted JOSE header parameter"))
+               ((and has-kid (not (stringp raw-kid))) (bad "invalid JOSE kid"))
+               ((and has-typ (not (stringp raw-typ))) (bad "invalid JOSE typ"))
+               (t
+                (let ((alg (let ((k 1)) (vec-ref (vec 0 raw-alg) k)))
+                      (kid (if has-kid (let ((k 1)) (vec-ref (vec 0 raw-kid) k)) nil)))
+                  (cond
+                    ((not (alg-in-list-p allowed-algs alg)) (bad "JOSE algorithm not allowed"))
+                    ((and (not (null kid)) (not (jwks/jwks-kid-valid-p kid))) (bad "malformed JOSE kid"))
+                    (t (res/Ok (cons alg kid)))))))))))))
+
+  ;; Verify a compact JWT against a parsed JWKS and caller-pinned asymmetric algorithm allow-list.
+  ;; Enforces strict JOSE header checks, authenticates signature before reading claims, and checks opts.
+  (def jwt-verify-jwks ((ks Jwks) (allowed-algs (list str)) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (let ((ae (jwks/jwks-algs-error allowed-algs))
+          (raw-opts (let ((k 1)) (vec-ref (vec 0 opts) k))))
+      (cond
+        ((not (null ae)) (res/Err ae))
+        ((not (and (vecp raw-opts) (fx= (len raw-opts) 8) (valid-opts-fields-p raw-opts) (jwtverifyopts-p raw-opts)))
+         (bad "invalid JWT verification options"))
+        ((> (len token) (jwtverifyopts-max-token-bytes opts)) (bad "JWT exceeds byte limit"))
+        (t
+         (let* ((end (len token))
+                (d1 (string-find token "." 0))
+                (d2 (if (fx> d1 0) (string-find token "." (fx+ d1 1)) -1)))
+           (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
+                   (fx>= (string-find token "." (fx+ d2 1)) 0))
+             (bad "expected three nonempty JWT segments")
+             (match (jwt-asym-header (sub token 0 d1) allowed-algs)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ak)
+                (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
+                  ((res/Err _) (bad "invalid JWT signature encoding"))
+                  ((res/Ok sig)
+                   (match (jwks/jwks-verify-sig ks allowed-algs (car ak) (cdr ak) (sub token 0 d2) sig)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ok)
+                      (if ok
+                        (jwt-claims (sub token (fx+ d1 1) d2) opts)
+                        (bad "JWT signature mismatch"))))))))))))))
+
+  ;; Parse a JWKS JSON string and verify a compact JWT under allowed-algs and opts.
+  (def jwt-verify-jwks-json ((jwks-json str) (allowed-algs (list str)) (token str) (opts JwtVerifyOpts))
+    -> (res/Result str str)
+    (match (jwks/jwks-parse jwks-json)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ks) (jwt-verify-jwks ks allowed-algs token opts))))
+
+  ;; Sign a compact ES256 JWT deterministically (RFC 6979) with a 32-byte P-256 private scalar.
+  (def jwt-sign-es256 ((priv32 str) (payload str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len priv32) 32)) (bad "invalid ES256 private key"))
+      ((fx> (len payload) (byte-limit)) (bad "JWT exceeds byte limit"))
+      ((not (jwt-object-p payload)) (bad "invalid JWT claims object"))
+      (t
+       (let* ((hdr-b64 (crypto/base64url-nopad-encode "{\"alg\":\"ES256\",\"typ\":\"JWT\"}"))
+              (input (cat hdr-b64 "." (crypto/base64url-nopad-encode payload))))
+         (if (fx> (fx+ (len input) 87) (byte-limit))
+           (bad "JWT exceeds byte limit")
+           (match (xc/p256-sign priv32 input)
+             ((res/Err _) (bad "JWT ES256 signing failed"))
+             ((res/Ok rs)
+              (res/Ok (cat input "." (crypto/base64url-nopad-encode (cat (car rs) (cdr rs))))))))))))
+
+  ;; Shared compact verification path for direct pinned asymmetric keys (RS256, PS256, ES256).
+  (def- jwt-verify-raw-asym ((alg str) (token str) (opts JwtVerifyOpts)
+                             (verify-fn (fn (str str) (res/Result bool str) !pure))) -> (res/Result str str)
+    (if (> (len token) (jwtverifyopts-max-token-bytes opts))
+      (bad "JWT exceeds byte limit")
+      (let* ((end (len token))
+             (d1 (string-find token "." 0))
+             (d2 (if (fx> d1 0) (string-find token "." (fx+ d1 1)) -1)))
+        (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
+                (fx>= (string-find token "." (fx+ d2 1)) 0))
+          (bad "expected three nonempty JWT segments")
+          (match (jwt-asym-header (sub token 0 d1) (list alg))
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
+               ((res/Err _) (bad "invalid JWT signature encoding"))
+               ((res/Ok sig)
+                (match (funcall verify-fn (sub token 0 d2) sig)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ok)
+                   (if ok
+                     (jwt-claims (sub token (fx+ d1 1) d2) opts)
+                     (bad "JWT signature mismatch"))))))))))))
+
+  ;; Verify an RS256 compact JWT with a raw RSA public key (n >= 2048 bits, odd 3 <= e < 2^32).
+  (def jwt-verify-rs256 ((n int) (e int) (token str) (now-unix i64)) -> (res/Result str str)
+    (cond
+      ((not (jwks/jwks-rsa-key-valid-p n e)) (bad "invalid RSA public key"))
+      ((not (int-in-p now-unix -9007199254740991 9007199254740991)) (bad "invalid JWT clock"))
+      (t (jwt-verify-raw-asym "RS256" token (jwt-default-opts now-unix)
+           (lambda ((input str) (sig str)) -> (res/Result bool str)
+             (jwks/jws-verify-rsa-key "RS256" n e input sig))))))
+
+  ;; Verify a PS256 compact JWT with a raw RSA public key (n >= 2048 bits, odd 3 <= e < 2^32, exact salt 32).
+  (def jwt-verify-ps256 ((n int) (e int) (token str) (now-unix i64)) -> (res/Result str str)
+    (cond
+      ((not (jwks/jwks-rsa-key-valid-p n e)) (bad "invalid RSA public key"))
+      ((not (int-in-p now-unix -9007199254740991 9007199254740991)) (bad "invalid JWT clock"))
+      (t (jwt-verify-raw-asym "PS256" token (jwt-default-opts now-unix)
+           (lambda ((input str) (sig str)) -> (res/Result bool str)
+             (jwks/jws-verify-rsa-key "PS256" n e input sig))))))
+
+  ;; Verify an ES256 compact JWT with a 65-byte uncompressed SEC1 P-256 public key.
+  (def jwt-verify-es256 ((pub-sec1 str) (token str) (now-unix i64)) -> (res/Result str str)
+    (cond
+      ((not (jwks/jwks-ec-p256-pub-valid-p pub-sec1)) (bad "invalid ES256 public key"))
+      ((not (int-in-p now-unix -9007199254740991 9007199254740991)) (bad "invalid JWT clock"))
+      (t (jwt-verify-raw-asym "ES256" token (jwt-default-opts now-unix)
+           (lambda ((input str) (sig str)) -> (res/Result bool str)
+             (jwks/jws-verify-ec-key "ES256" pub-sec1 input sig))))))
 
   ;; Map the next five-bit group into the RFC 4648 uppercase alphabet.
   (def- base32-char ((b i64)) -> str (bytes-byte (if (fx< b 26) (fx+ b 65) (fx+ b 24))))
