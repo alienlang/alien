@@ -319,10 +319,10 @@
 
 ;; Print the CLI usage line and return exit code 2.
 (def- usage () -> i64 !io
-  (progn (print "usage: ./bench/crypto/run.aln <existing-scratch-dir> <cpu-pin> [rounds]") 2))
+  (progn (print "usage: ./bench/crypto/run.aln <scratch-dir> <cpu-pin> [rounds]") 2))
 
-;; Entry point validating CLI arguments and host tools before executing the pinned benchmark.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+;; Entry point validating CLI arguments and host tools (creating the scratch dir if missing) before the pinned benchmark.
+(def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
          (nargs (len args)))
     (if (or (fx< nargs 2) (fx> nargs 3))
@@ -334,7 +334,9 @@
              (taskset (sh/which "taskset"))
              (uptime (sh/which "uptime")))
         (cond
-          ((or (not (sh/dir-p dir)) (fx= (len cpu) 0)) (usage))
+          ((fx= (len cpu) 0) (usage))
+          ((not (or (sh/dir-p dir) (sh/mkdir-p dir)))
+           (progn (print (cat "error: cannot create scratch dir " dir)) 2))
           ((or (null taskset) (null uptime))
            (progn (print "[SKIP] crypto benchmark needs taskset and uptime") 0))
           (t (run-bench (sh/abs-path dir) cpu n-rounds (lookup "CC" "gcc") (lookup "ALIEN_GO_BIN" "go")
