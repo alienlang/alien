@@ -291,6 +291,21 @@
       (and (>= k 0) (<= k maxcap)
            (xal-vec-elems-safe-p kind elems vt (xaln-tag-p lexpr 'quote))))))
 
+;; Is `isym < len(w)` known for some vector `w` proven to have the same length as `vexpr`?  This is
+;; what discharges a symbolic length index: the entry precondition `(= (len b) (len a))` puts `a`
+;; and `b` in the equal-length graph, so a bound proved against `a` also bounds `b`.
+(def- xal-vt-lt-vlen-via-eq-p (vt isym vexpr)
+  (xal-t12-lt-vlen-peer-p (xal-vt-get-list-k vt 5) vt isym vexpr))
+
+;; Scans the recorded `< length` facts for one whose vector shares a proven length with `vexpr`.
+(def xal-t12-lt-vlen-peer-p (pairs vt isym vexpr)
+  (cond
+    ((null pairs) nil)
+    ((and (eq (car (car pairs)) isym)
+          (xal-vec-same-len-p (cdr (car pairs)) vexpr vt))
+     t)
+    (t (xal-t12-lt-vlen-peer-p (cdr pairs) vt isym vexpr))))
+
 ;; Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
 (def xal-vec-idx-safe-p (vexpr iexpr vt)
   (let* ((ib (xal-expr-ibound iexpr vt))
@@ -305,7 +320,8 @@
               (lsym (xal-vec-expr-len-sym vexpr vt)))
          (and (not (null (car ib))) (>= (car ib) 0)
               (or (and (not (null vsym)) (xal-vt-is-lt-vlen-p vt iexpr vsym))
-                  (and (not (null lsym)) (xal-vt-is-lt-vlen-p vt iexpr lsym))))))
+                  (and (not (null lsym)) (xal-vt-is-lt-vlen-p vt iexpr lsym))
+                  (and (not (null vsym)) (xal-vt-lt-vlen-via-eq-p vt iexpr vsym))))))
       (t nil))))
 
 ;; Alias delegating typed vector index bounds checking to `xal-vec-idx-safe-p`.
@@ -551,18 +567,22 @@
   (and (xal-utd-p k) (eq (cdr k) 'int)))
 
 ;; May a value of kind `actual` flow where `expected` is required at a re-validating boundary? Exact kinds, an
-;; unvalidated value of the expected (non-bool) kind, or a truthiness-only bool where the receiver re-taints it.
+;; unvalidated value of the expected (non-bool) kind, a truthiness-only bool where the receiver re-taints it, or a
+;; closed symbol union into a closed symbol union, whose membership the receiver proves (xal-t12-symset-flow-ok-p).
 (def xal-kind-boundary-ok-p (actual expected allow-tbool)
   (or (equal actual expected)
       (and (xal-utd-p actual) (equal (cdr actual) expected) (not (eq expected 'bool)))
-      (and allow-tbool (eq actual 'tbool) (eq expected 'bool))))
+      (and allow-tbool (eq actual 'tbool) (eq expected 'bool))
+      (xal-t12-symset-flow-ok-p (xal-strip-utd actual) expected)))
 
-;; Join of two branch kinds at a control-flow merge: equal kinds, or K with (utd . K) -> (utd . K); nil otherwise.
+;; Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
+;; closed symbol unions; nil otherwise.
 (def xal-kind-join (a b)
   (cond
     ((equal a b) a)
     ((and (xal-utd-p a) (equal (cdr a) b)) a)
     ((and (xal-utd-p b) (equal (cdr b) a)) b)
+    ((and (xal-t12-symset-kind-p a) (xal-t12-symset-kind-p b)) (xal-t12-symset-join a b))
     (t nil)))
 
 ;; Are two operand kinds admissible for an int arithmetic op or comparison? Both validated ints, or exactly one
@@ -990,6 +1010,10 @@
 ;; Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
 (def xal-typed-case-one-key (k svar sk)
   (cond
+    ;; Wave-T12 #4: a case key is an UNEVALUATED datum, so only a BARE symbol key can ever match a
+    ;; symbol scrutinee; a quoted key falls through here and the case fails closed.
+    ((and (xal-t12-symish-p sk) (xal-t12-sym-ok-p k))
+     (cat "(" svar " = (AVal.sym " (xal-lean-str (str k)) "))"))
     ((and (eq sk 'int) (numberp k) (xal-safe-const-for-cmp k nil))
      (cat "(" svar " = " (if (< k 0) (cat "(" (str k) " : Int)") (cat "(" (str k) " : Int)")) ")"))
     ((and (eq sk 'str) (stringp k))
@@ -1051,12 +1075,15 @@
       (if (null rs)
         nil
         (let ((sk (car rs)))
-          (if (not (or (eq sk 'int) (eq sk 'str) (eq sk 'bool)))
+          (if (not (or (eq sk 'int) (eq sk 'str) (eq sk 'bool) (xal-t12-symish-p sk)))
             nil
             (let* ((use-let (not (and (symbolp scrut) (has vt scrut))))
                    (svar (if use-let "__xal_tc" (cdr rs)))
                    (sref (if use-let nil scrut))
-                   (res (xal-typed-case-clauses clauses svar sref sk vt tsigs tenv expected-k)))
+                   ;; Only a BOUND scrutinee may take the exhaustive-union else rewrite: its model
+                   ;; value is then either its own binding or constrained by an entry hypothesis.
+                   (cls2 (if (symbolp scrut) (xal-t12-case-exhaustive-else clauses sk) clauses))
+                   (res (xal-typed-case-clauses cls2 svar sref sk vt tsigs tenv expected-k)))
               (cond
                 ((null res) nil)
                 (use-let (cons (car res) (cat "(let __xal_tc := " (cdr rs) "; " (cdr res) ")")))
@@ -2497,6 +2524,10 @@
     ((eq expr t) (cons 'bool "true"))
     ((null expr) (cons 'bool "false"))
     ((stringp expr) (cons 'str (xal-lean-str expr)))
+    ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
+    ((not (null (xal-t12-symlit-name expr)))
+     (cons (xal-t12-symset-kind expr)
+           (cat "(AVal.sym " (xal-lean-str (xal-t12-symlit-name expr)) ")")))
     ((symbolp expr)
      (let ((k (get vt expr)))
        (if (not (null k))

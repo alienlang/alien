@@ -2032,6 +2032,7 @@
                (progn
                  (print (cat "  [" (if (null bad-ver) "PASS" "FAIL") "] thread-last-verify-reject"))
                  (null bad-ver)))
+             (xao-st-test-t12 laws tmp-dir)
              (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn

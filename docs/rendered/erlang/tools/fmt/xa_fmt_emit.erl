@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xaf_count_lead_spaces/3, xaf_reindent_lines/6, xaf_reindent_span/5, xaf_emit_triv/3, xaf_emit_close/3, xaf_emit_item_body/3, xaf_emit_lines_loop/4, xaf_emit_let_bnds/5, xaf_emit_cond_clause/3, xaf_emit_cond_clauses/4, xaf_find_last_slash/2, xaf_base_sym_name/1, xaf_emit_inline_args/4, xaf_emit_defun_hdr/4, xaf_emit_trait_impl/6, xaf_emit_node/3, xaf_emit_top_loop/3, xaf_emit_checked/4, xaf_ref_parse/1, xaf_bar_escape_atom/4, xaf_guard_lead_shebang/2, xaf_format_checked/2, xaf_checked_out/2, xaf_format_source/2]).
 
@@ -241,13 +241,25 @@ xaf_emit_inline_args(Src, Items, Col, Acc) ->
             end
     end.
 
+%% Compute the ending column of the final line of a rendered string that starts at `start-col`.
+% local
+% -spec xaf_last_line_col(string(), integer()) -> integer().
+xaf_last_line_col(S, StartCol) ->
+    Nl = xaf_find_last_nl(S, al_wrap((al_len(S) - 1))),
+    case (Nl < 0) of
+        true -> al_wrap((StartCol + al_len(S)));
+        false -> al_wrap((al_wrap((al_len(S) - Nl)) - 1))
+    end.
+
 %% Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
 xaf_emit_defun_hdr(Src, Hdr, Col, HdrCol) ->
     case (Hdr =:= nil orelse Hdr =:= []) of
         true -> "";
         false ->
             Hs = xaf_emit_inline_args(Src, Hdr, HdrCol, nil),
-            case (not (Hs =:= nil orelse Hs =:= [])) of
+            case ((not (Hs =:= nil orelse Hs =:= [])) andalso
+                ((al_wrap((HdrCol + al_len(Hs))) =< 88) orelse
+                    (not (al_vec_get_or(xaf_item_node(al_car(Hdr)), 7, nil) =:= 't12-ret')))) of
                 true -> Hs;
                 false ->
                     Hcol = al_wrap((Col + 2)),
@@ -421,10 +433,7 @@ xaf_emit_list_defun(Src, HdS, Hn, Args, Trail, Col) ->
         false -> " "
     end,
     PsS = xaf_emit_item_body(Src, al_car(al_cdr(Args)), PsCol),
-    HdrCol = case al_truthy(xaf_has_nl(PsS)) of
-        true -> al_wrap((Col + 2));
-        false -> al_wrap((al_wrap((PsCol + al_len(PsS))) + 1))
-    end,
+    HdrCol = al_wrap((xaf_last_line_col(PsS, PsCol) + 1)),
     HdrS = xaf_emit_defun_hdr(Src, Hdr, Col, HdrCol),
     BS = xaf_emit_lines_loop(Src, Body, al_wrap((Col + 2)), nil),
     xaf_emit_close(
@@ -448,15 +457,19 @@ xaf_emit_list_mvlet(Src, HdS, Hn, Args, Trail, Col) ->
     end,
     xaf_emit_close((Hdr ++ BS), Trail, al_wrap((Col + 2))).
 
-%% Pretty-print a general call list inline when <= 80 cols, else with one arg per line.
+%% Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line.
 % local
-xaf_emit_list_default(Src, HdS, Args, Trail, Col) ->
+xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col) ->
+    Budget = case (al_vec_get_or(Nd, 6, nil) =:= 'type-or') of
+        true -> 88;
+        false -> 80
+    end,
     Inl = case ((Trail =:= nil orelse Trail =:= []) andalso (not al_truthy(xaf_has_nl(HdS)))) of
         true -> xaf_emit_inline_args(Src, Args, ((Col + 1) + al_len(HdS)), nil);
         false -> nil
     end,
     case ((not (Inl =:= nil orelse Inl =:= [])) andalso
-        ((((Col + 2) + al_len(HdS)) + al_len(Inl)) =< 80)) of
+        ((((Col + 2) + al_len(HdS)) + al_len(Inl)) =< Budget)) of
         true -> ("(" ++ HdS ++ Inl ++ ")");
         false -> case (Args =:= nil orelse Args =:= []) of
             true -> xaf_emit_close(("(" ++ HdS), Trail, al_wrap((Col + 2)));
@@ -552,10 +565,7 @@ xaf_emit_list_node(Src, Nd, Col) ->
                                             true -> {values, Lhdr, Lbody} = xaf_skip_lambda_header(al_cdr(Args)),
                                             PsCol = ((Col + al_len(Hn)) + 2),
                                             PsS = xaf_emit_item_body(Src, al_car(Args), PsCol),
-                                            HdrCol = case al_truthy(xaf_has_nl(PsS)) of
-                                                true -> al_wrap((Col + 2));
-                                                false -> al_wrap((al_wrap((PsCol + al_len(PsS))) + 1))
-                                            end,
+                                            HdrCol = al_wrap((xaf_last_line_col(PsS, PsCol) + 1)),
                                             HdrS = xaf_emit_defun_hdr(Src, Lhdr, Col, HdrCol),
                                             RestS_1 = case (Lbody =:= nil orelse Lbody =:= []) of
                                                 true -> "";
@@ -605,7 +615,7 @@ xaf_emit_list_node(Src, Nd, Col) ->
                                                                         al_wrap((Col + 2))
                                                                     )
                                                             end;
-                                                            false -> xaf_emit_list_default(Src, HdS, Args, Trail, Col)
+                                                            false -> xaf_emit_list_default(Src, Nd, HdS, Args, Trail, Col)
                                                         end
                                                     end
                                                 end
@@ -1160,11 +1170,20 @@ xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags) ->
                 true -> al_vec([err, 0, 0]);
                 false -> Nd = xaf_item_node(It),
                 case (xaf_list_head_low(Nd) =:= "type") of
-                    true -> al_vec([ok, NextPos, NextLs]);
-                    false ->
-                        {values, Chg, _Nd2} = xaf_xform_node(Nd, B0, Flags),
+                    true ->
+                        {values, Chg, _Nd2} = xaf_xform_type_decl_node(Nd, B0, Flags),
                         al_vec([
                             case al_truthy(Chg) of
+                                true -> changed;
+                                false -> ok
+                            end,
+                            NextPos,
+                            NextLs
+                        ]);
+                    false ->
+                        {values, Chg_1, _Nd2_1} = xaf_xform_node(Nd, B0, Flags),
+                        al_vec([
+                            case al_truthy(Chg_1) of
                                 true -> changed;
                                 false -> ok
                             end,
@@ -1193,9 +1212,10 @@ xaf_stream_check_loop(Src, Pos, N, Ls, B0, Flags) ->
 xaf_format_parsed(Src, Flags, Items, Trail) ->
     SbPfx = al_sub(Src, 0, xaf_shebang_end(Src)),
     HasUq = xaf_items_have_uq_or_imp_loop(Items, nil),
+    InitB0 = al_put(#{}, "__xaf_src__", Src),
     InitB = case al_truthy(HasUq) of
-        true -> al_put(#{}, "__xaf_uq_file__", true);
-        false -> #{}
+        true -> al_put(InitB0, "__xaf_uq_file__", true);
+        false -> InitB0
     end,
     {values, B0, Mmods, Mexports} = xaf_collect_macros_with_mods(Items, InitB),
     case al_truthy(al_vec_get_or(Flags, 4, nil)) of
@@ -1230,6 +1250,33 @@ xaf_format_checked(Src, Flags) ->
         false -> xaf_format_parsed(Src, Flags, Items, Trail)
     end.
 
+%% Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+%% by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+% local
+% -spec xaf_stabilize_out(string(), string(), list(), integer()) -> any().
+xaf_stabilize_out(Orig, Cur, Flags, Rem) ->
+    case ((Rem =< 0) orelse al_truthy(al_vec_get_or(Flags, 5, nil))) of
+        true -> {values, true, (not (Orig =:= Cur)), Cur};
+        false ->
+            Res = begin
+                % with-arena
+                {values, Ok, Items, Trail} = xaf_parse_cst(Cur),
+                case (Ok =:= nil orelse Ok =:= []) of
+                    true -> al_vec([err, Items, nil]);
+                    false ->
+                        {values, Fok, Chg, Out} = xaf_format_parsed(Cur, Flags, Items, Trail),
+                        al_vec([Fok, Chg, Out])
+                end
+            end,
+            case ((al_at(Res, 0) =:= err) orelse al_null(al_at(Res, 0))) of
+                true -> {values, nil, al_at(Res, 1), nil};
+                false -> case al_null(al_at(Res, 1)) of
+                    true -> {values, true, (not (Orig =:= Cur)), Cur};
+                    false -> xaf_stabilize_out(Orig, al_at(Res, 2), Flags, al_wrap((Rem - 1)))
+                end
+            end
+    end.
+
 %% Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
 % local
 % -spec xaf_format_full(string(), list()) -> any().
@@ -1245,13 +1292,15 @@ xaf_format_full(Src, Flags) ->
         end
     end,
     case (al_at(Res, 0) =:= 'parse-err') of
-        true ->
-            Ref = xaf_ref_parse(Src),
-            case al_truthy(al_car(Ref)) of
-                true -> {values, nil, ("internal reader disagreement (parse-lisp accepts this source): " ++ al_at(Res, 1)), nil};
-                false -> {values, nil, al_cdr(Ref), nil}
-            end;
-        false -> {values, al_at(Res, 0), al_at(Res, 1), al_at(Res, 2)}
+        true -> Ref = xaf_ref_parse(Src),
+        case al_truthy(al_car(Ref)) of
+            true -> {values, nil, ("internal reader disagreement (parse-lisp accepts this source): " ++ al_at(Res, 1)), nil};
+            false -> {values, nil, al_cdr(Ref), nil}
+        end;
+        false -> case (al_truthy(al_at(Res, 0)) andalso al_truthy(al_at(Res, 1))) of
+            true -> xaf_stabilize_out(Src, al_at(Res, 2), Flags, 3);
+            false -> {values, al_at(Res, 0), al_at(Res, 1), al_at(Res, 2)}
+        end
     end.
 
 %% Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
@@ -1289,9 +1338,10 @@ xaf_format_source(Src, Flags) ->
                         _ ->
                             xaf_items_have_uq_or_imp_loop(Decls, nil)
                     end,
+                    InitB00 = al_put(#{}, "__xaf_src__", Src),
                     InitB0 = case al_truthy(HasUq) of
-                        true -> al_put(#{}, "__xaf_uq_file__", true);
-                        false -> #{}
+                        true -> al_put(InitB00, "__xaf_uq_file__", true);
+                        false -> InitB00
                     end,
                     InitB = case (al_len(Ldefs) > 0) of
                         true -> al_put(InitB0, "__xaf_ldef_set__", Ldefs);

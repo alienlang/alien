@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k
-;; N-16: vec-set on a monomorphic ADT widens to vec (Wave-1 and Wave-2) instead of keeping Tok.
+;; N-16 / Wave-T12: vec-set into a monomorphic ADT value is sealed statically (it used to widen to vec).
 (data Tok (Num (n i64)) (Empty))
 (def poison ((o Tok)) -> Tok (vec-set o 1 "NOT-AN-INT"))
 (def main () -> i64 (match (poison (Num 42)) ((Num n) (+ n 1)) (Empty 0)))

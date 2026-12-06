@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 integration: the three features meet in one generic header. A refined alias (`Idx`) annotates the
+;; index parameter, a closed singleton symbol union (`Op`) selects the lane combination through an exhaustive
+;; `case` with no catch-all, and the length parameter `N` is shared by an `(i64-vec N)` and an `(f64-vec N)`
+;; of two different vector kinds, so both entry guards check the same length.
+(type Idx (i64 i (and (>= i 0) (< i 64))))
+(type Op (or 'add 'mul 'max))
+(def (lane N) ((op Op) (i Idx) (a (i64-vec N)) (b (f64-vec N))) -> i64
+  (let ((x (i64-vec-ref a i))
+        (y (int (f64-vec-ref b i))))
+    (case op
+      ((add) (+ x y))
+      ((mul) (* x y))
+      ((max) (if (> x y) x y)))))
+(def main () -> (list i64)
+  (let ((a (i64-vec-from-list (list 2 3 4)))
+        (b (f64-vec-from-list (list 5.0 6.0 7.0))))
+    (list (lane 'add 0 a b) (lane 'mul 1 a b) (lane 'max 2 a b))))

@@ -64,14 +64,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     print(
         concat("SELF-TEST ", if al_truthy(&(all_ok)) {
             if lean_bin.is_none() {
-                "PASSED WITH 20 SKIPPED CHECKS (lean not found)"
+                "PASSED WITH 21 SKIPPED CHECKS (lean not found)"
             } else {
                 "ALL PASSED"
             }
         } else {
             "FAILED"
         }, " in ", ms, " ms", if lean_bin.is_none() {
-            " (20 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (21 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         } else {
             ""
         })

@@ -1732,7 +1732,7 @@ def xao_bind_mv_values_loop(vars, vals, shadow, eval_iv, target_iv, tctx):
         v = head(vars)
         ps = xao_param_sym(v)
         pt = xao_param_type(v)
-        dk = xao_declared_type_kind(pt)
+        dk = xao_declared_type_kind_al(pt, xao_tctx_aliases(tctx))
         has_val = pairp(vals)
         tk = (xao_expr_taint_kind(head(vals), shadow, eval_iv) if al_truthy(has_val) else None)
         nvals = (tail(vals) if al_truthy(has_val) else None)
@@ -1746,19 +1746,19 @@ def xao_bind_mv_values_loop(vars, vals, shadow, eval_iv, target_iv, tctx):
 
 # Propagate non-int status and the `int`/`num` taint of a single-expression `bind`/`mv-let` RHS into its binders,
 # with declared `int` and `num` binders keeping their own fail-closed kind.
-def xao_bind_mv_single_loop(vars, rhs_ni: bool, rhs_tk, target_iv):
+def xao_bind_mv_single_loop(vars, rhs_ni: bool, rhs_tk, target_iv, aliases):
     if (vars is None):
         return target_iv
     else:
         v = head(vars)
         ps = xao_param_sym(v)
         pt = xao_param_type(v)
-        dk = xao_declared_type_kind(pt)
+        dk = xao_declared_type_kind_al(pt, aliases)
         if (ps is None):
-            return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv)
+            return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, target_iv, aliases)
         else:
             iv1 = (map_put(target_iv, ps, dk) if (not (dk is None)) else (map_put(target_iv, ps, rhs_tk) if (not (rhs_tk is None)) else (map_put(target_iv, ps, sym("non-int")) if (al_truthy(rhs_ni) or al_truthy(xao_non_int_type_p(pt))) else map_del(target_iv, ps))))
-            return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1)
+            return xao_bind_mv_single_loop(tail(vars), rhs_ni, rhs_tk, iv1, aliases)
 
 # Update `target-iv` for `bind`/`mv-let` binders, propagating union/pid/non-int status precisely from `(values ...)` or single-expr RHS.
 def xao_bind_update_mv_intvars(vars, rhs, shadow, eval_iv, target_iv, tctx):
@@ -1768,7 +1768,7 @@ def xao_bind_update_mv_intvars(vars, rhs, shadow, eval_iv, target_iv, tctx):
         (not (sym("values") in shadow))):
         return xao_bind_mv_values_loop(vars, tail(rhs), shadow, eval_iv, target_iv, tctx)
     else:
-        return xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv)
+        return xao_bind_mv_single_loop(vars, xao_expr_may_be_non_int_ctx_p(rhs, shadow, eval_iv, tctx), xao_expr_taint_kind(rhs, shadow, eval_iv), target_iv, xao_tctx_aliases(tctx))
 
 # Conservative tail-recursive worklist checking whether an expression may evaluate to a non-integer value under type/effect context `tctx`.
 def xao_expr_may_be_non_int_loop_ctx(stk, tctx) -> bool:
@@ -2044,7 +2044,7 @@ def xao_bind_update_intvars_into_ctx(b, shadow, eval_iv, target_iv, tctx):
     else:
         has_rhs = (xao_list_len_eq(b, 2) if pairp(b) else None)
         bt = xao_bind_var_type(b)
-        dk = xao_declared_type_kind(bt)
+        dk = xao_declared_type_kind_al(bt, xao_tctx_aliases(tctx))
         tk = (xao_expr_taint_kind(head(tail(b)), shadow, eval_iv) if al_truthy(has_rhs) else None)
         if (not (dk is None)):
             return map_put(target_iv, vs, dk)
@@ -2320,7 +2320,10 @@ def xao_vstep_lambda(from_, to, rule_name, dir, law_map, impure_fns, shadow, int
         else:
             psh = xao_shadow_add_params(ps1, shadow)
             muts = xao_collect_setq_vars_list(body1, None)
-            piv = xao_intvars_del_mut_syms(muts, xao_intvars_update_binder_params(ps1, int_vars))
+            piv = xao_intvars_del_mut_syms(
+                muts,
+                xao_intvars_update_binder_params_al(ps1, int_vars, xao_tctx_aliases(tctx))
+            )
             d = xao_find_single_diff_prefix(body1, body2, piv, None)
             return (
                 (

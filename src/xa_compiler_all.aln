@@ -22472,15 +22472,16 @@
          (okr (xa-air-l-guard-ok-blk "tgok_" bok0 (cdr bl)))
          (trr (xa-air-l-guard-fail-blk "tgtr_" bfail (cdr okr)))
          (bok (car okr))
-         (btr (car trr))
-         (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
-         (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (vvr (xa-air-l-emit1 "tgv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
-         (lnr (xa-air-l-emit1 "tgln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i 3)) (cdr vvr)))
-         (lck (xa-air-l-emit1 "tglk" "b1" "l.eq" (list (list 'var (car lnr)) (list 'imm-i n)) (cdr lnr))))
-    (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
-      (xa-air-l-finish-guard-blks bok btr bfail)
-      (cons (car vvr)))))
+         (btr (car trr)))
+    (if (null n)
+      (->> (xa-air-l-emit-plain-vec-guard-br v bok btr (cdr trr)) (xa-air-l-finish-guard-blks bok btr bfail) (cons v))
+      (let* ((st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
+             (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+             (vvr (xa-air-l-emit1 "tgv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
+             (lnr (xa-air-l-emit1 "tgln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i 3)) (cdr vvr)))
+             (lck (xa-air-l-emit1 "tglk" "b1" "l.eq" (list (list 'var (car lnr)) (list 'imm-i n)) (cdr lnr))))
+        (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
+          (xa-air-l-finish-guard-blks bok btr bfail) (cons (car vvr)))))))
 
 ;; Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
 ;; exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
@@ -28084,8 +28085,9 @@
 ;; Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 ;; when the suffix is not a decimal count.
 (def xa-air-l-vn-mk (kind ns)
-  (let ((n (xa-air-l-parse-uint ns)))
-    (if (null n) nil (cons kind n))))
+  (if (xa-vecn-sym-suffix-p ns)
+    (cons kind nil)
+    (let ((n (xa-air-l-parse-uint ns))) (if (null n) nil (cons kind n)))))
 
 ;; Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
 ;; `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
@@ -28120,6 +28122,7 @@
     ((equal pt "f64") (list '__xa_b_f64p var-sym))
     ((equal pt "str") (list '__xa_b_stringp var-sym))
     ((equal pt "sym") (list '__xa_b_symbolp var-sym))
+    ((xa-sym-lit-p pt) (xa-sym-guard-ast var-sym (xa-sym-lit-name pt)))
     ((equal pt "pair") (list '__xa_b_pairp var-sym))
     ((equal pt "list") (list 'or (list '__xa_b_null var-sym) (list '__xa_b_pairp var-sym)))
     ((equal pt "fn") (list '__xa_b_functionp var-sym))
@@ -28142,15 +28145,14 @@
 (def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((xa-sym-lit-p pt) (xa-sym-guard-ast var-sym (xa-sym-lit-name pt)))
     ((not (null (xa-air-l-vn-spec pt)))
      ;; `"vecn:<N>"` reuses the plain-vec + exact-length pair of `"tup:<N>"`; a typed vector checks its own
      ;; element-kind predicate and then the element count `len` reads from the header.
      (let ((sp (xa-air-l-vn-spec pt)))
        (if (equal (car sp) "vec")
-         (list 'and (list '__xa_plain_vec_p var-sym)
-               (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (cdr sp)))
-         (list 'and (xa-air-l-cmod-prim-guard-expr var-sym (car sp))
-               (list '__xa_b_fx= (list '__xa_b_len var-sym) (cdr sp))))))
+         (xa-vecn-guard-and-len (list '__xa_plain_vec_p var-sym) (list '__xa_b_vec-len var-sym) (cdr sp))
+         (xa-vecn-guard-and-len (xa-air-l-cmod-prim-guard-expr var-sym (car sp)) (list '__xa_b_len var-sym) (cdr sp)))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n)
@@ -28338,7 +28340,8 @@
     body
     (let* ((p (car rparams))
            (pt (car rptypes))
-           (g (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g0 (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g (xa-vecn-join-guard g0 (xa-vecn-param-len-guard p pt (cdr rparams) (cdr rptypes))))
            (nbody (if (null g)
                     body
                     (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
@@ -28400,6 +28403,7 @@
     ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
     ((equal tc 1) "i64")
     ((not (null (xa-air-l-vn-spec tc))) nil)
+    ((xa-sym-lit-p tc) nil)
     ((stringp tc)
      (if (or (and (fx>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
              (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
@@ -28458,7 +28462,10 @@
     ((not (null (xa-air-l-vn-spec pt)))
      ;; A plain `"vecn:<N>"` is exactly a `tup` check; a typed one keeps its element kind in the descriptor.
      (let ((sp (xa-air-l-vn-spec pt)))
-       (if (equal (car sp) "vec") (list 'tup (cdr sp)) (list 'tvec (car sp) (cdr sp)))))
+       (cond
+         ((equal (car sp) "vec") (list 'tup (cdr sp)))
+         ((null (cdr sp)) (xa-air-l-cmod-guard-kind-str (car sp)))
+         (t (list 'tvec (car sp) (cdr sp))))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n) nil (list 'tup n))))
@@ -28538,7 +28545,8 @@
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
             (sguard (xa-air-l-cmod-struct-ret-guard rtype cmod))
-            (guard-p (xa-air-l-cmod-has-struct-param-p ptypes cmod))
+            (symret (if (null sguard) (xa-air-l-cmod-struct-guard-expr '__air_ret rtype cmod) nil))
+            (guard-p (or (not (null symret)) (xa-air-l-cmod-has-struct-param-p ptypes cmod)))
             (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
             (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
             (body1 (if rename-p
@@ -28548,10 +28556,11 @@
             (tr (if traced-p (xa-maybe-trace-fn fname params0 body1 cmod) (cons params0 body1)))
             (use-params (car tr))
             (body3 (cdr tr))
+            (body3r (xa-vecn-wrap-ret-guards body3 rtype symret use-params ptypes cmod))
             (body4 (if (not guard-p)
-                     body3
+                     body3r
                      (let ((rp (xa-air-l-cmod-rev-param-types use-params ptypes nil nil)))
-                       (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))))
+                       (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3r cmod))))
             (body (xa-air-l-strip-contracts body4))
             (allowbig (xa-air-l-cmod-raw-i64-ctor-p fname rtype obody1 cmod))
             (pr (xa-air-l-cmod-collect-params use-params ptypes allowbig (map) nil)))
@@ -28595,7 +28604,7 @@
                      (kst (xa-append-fast (if guard-p (xa-air-l-cmod-raw-struct-params use-params ptypes cmod nil) nil)
                             (xa-air-l-cmod-uniq-params fname use-params cmod)))
                      (sgi (if (and guard-p (not traced-p))
-                            (list body3 use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
+                            (list body3r use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
                             nil)))
                 (xa-air-ok
                   (list fname (nth 0 pinfo) 1 (cdr cr) body nil
@@ -29910,7 +29919,7 @@
       (equal nm "xa-cli-main")))
 
 ;; A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
-;; wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+;; wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
 (def xa-air-l-cw-guards (d)
   (let ((sg (if (fx> (xa-list-len d) 12) (nth 12 d) nil)))
     (if (null sg)
@@ -30026,17 +30035,10 @@
                    (t acc))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
 
-;; Parameter types with each dropped struct parameter's type replaced by untyped `0`.
-(def xa-air-l-cw-drop-types (pts drops acc)
-  (if (null pts)
-    (reverse acc)
-    (xa-air-l-cw-drop-types (cdr pts) (if (pairp drops) (cdr drops) nil)
-      (cons (if (and (pairp drops) (car drops)) 0 (car pts)) acc))))
-
-;; Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+;; Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
 ;; leaving out the struct guards of the dropped parameters.
 (def xa-air-l-cw-rewrap-body (sgi drops cmod)
-  (let ((rp (xa-air-l-cmod-rev-param-types (nth 1 sgi) (xa-air-l-cw-drop-types (nth 2 sgi) drops nil) nil nil)))
+  (let ((rp (xa-air-l-cmod-rev-param-types (nth 1 sgi) (xa-vecn-cw-drop-types (nth 2 sgi) drops nil) nil nil)))
     (xa-air-l-strip-contracts (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) (nth 0 sgi) cmod))))
 
 ;; True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
@@ -171346,80 +171348,6 @@ uE U2 ^ !uE0 xA8w
     (equal s "i32-vec")
     (equal s "u8-vec")))
 
-;; Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
-;; itself so `(f64-vec N)` takes only the compile-time length.
-(def xa-vecn-packed-kind-p (s)
-  (or (equal s "f64-vec")
-    (equal s "i64-vec")
-    (equal s "f32-vec")
-    (equal s "i32-vec")
-    (equal s "u8-vec")))
-
-;; Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
-;; every static length computation (index bounds, descriptor strings) assumes.
-(def xa-vecn-max-len () 1048576)
-
-;; Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
-(def xa-vecn-len-ok-p (n)
-  (and (numberp n) (null (f64p n)) (>= n 0) (<= n (xa-vecn-max-len))))
-
-;; Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes).
-(def xa-vecn-packed-elem (kind)
-  (if (or (equal kind "f64-vec") (equal kind "f32-vec")) "f64" "i64"))
-
-;; Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
-;; the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
-(def xa-vecn-desc-pfx (kind)
-  (cond
-    ((equal kind "vec") "vecn:")
-    ((equal kind "f64-vec") "f64vn:")
-    ((equal kind "i64-vec") "i64vn:")
-    ((equal kind "f32-vec") "f32vn:")
-    ((equal kind "i32-vec") "i32vn:")
-    (t "u8vn:")))
-
-;; Builds the runtime descriptor string of a length-indexed vector type.
-(def xa-vecn-desc (kind n)
-  (cat (xa-vecn-desc-pfx kind) (str n)))
-
-;; Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code.
-(def xa-typ-vecn-kind (tp)
-  (cond
-    ((or (null (stringp tp)) (< (len tp) 6)) nil)
-    ((equal (sub tp 0 5) "vecn:") "vec")
-    ((equal (sub tp 0 6) "f64vn:") "f64-vec")
-    ((equal (sub tp 0 6) "i64vn:") "i64-vec")
-    ((equal (sub tp 0 6) "f32vn:") "f32-vec")
-    ((equal (sub tp 0 6) "i32vn:") "i32-vec")
-    ((equal (sub tp 0 5) "u8vn:") "u8-vec")
-    (t nil)))
-
-;; Tests whether a runtime descriptor string is length-indexed.
-(def xa-typ-is-vecn-p (tp)
-  (not (null (xa-typ-vecn-kind tp))))
-
-;; Parses the declared length out of a length-indexed runtime descriptor string.
-(def xa-typ-vecn-len (tp)
-  (let ((k (xa-typ-vecn-kind tp)))
-    (if (null k) nil (xa-parse-uint-str (sub tp (len (xa-vecn-desc-pfx k)) (len tp)) 0 0))))
-
-;; Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`.
-(def xa-gtyp-vn-p (tp)
-  (and (pairp tp) (equal (car tp) "vn")))
-
-;; Constructs the generic-unifier term of a length-indexed vector type.
-(def xa-gtyp-mk-vn (kind elem n)
-  (list "vn" kind elem n))
-
-;; Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
-;; call), which constant-index bounds rejection must not treat as a programmer-declared length.
-(def xa-gtyp-mk-vn-k (kind elem n inf)
-  (if (null inf) (list "vn" kind elem n) (list "vn" kind elem n inf)))
-
-;; Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
-(def xa-gtyp-vn-inferred-p (tp)
-  (not (null (xa-nth-safe 4 tp))))
-
 ;; Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 (def xa-type-is-unique-p (typ)
   (cond
@@ -171430,36 +171358,6 @@ uE U2 ^ !uE0 xA8w
      (let ((s (str (car typ))))
        (and (> (len s) 0) (equal (at s 0) 33))))
     (t nil)))
-
-;; Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
-;; returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`.
-(def xa-vecn-parse (typ)
-  (if (or (null (pairp typ)) (null (symbolp (car typ))) (null (xa-proper-list-p typ)))
-    nil
-    (let* ((raw (string-downcase (str (car typ))))
-           (kind (if (and (> (len raw) 1) (equal (at raw 0) 33)) (sub raw 1 (len raw)) raw))
-           (args (cdr typ))
-           (argc (xa-list-len args)))
-      (cond
-        ((and (equal kind "vec") (equal argc 2) (xa-vecn-int-lit-p (nth 1 args)))
-         (list kind (nth 0 args) (nth 1 args)))
-        ((and (xa-vecn-packed-kind-p kind) (equal argc 1) (xa-vecn-int-lit-p (nth 0 args)))
-         (list kind nil (nth 0 args)))
-        (t nil)))))
-
-;; Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
-;; length-indexed vector instead of the historical wrong-arity diagnostic.
-(def xa-vecn-int-lit-p (n)
-  (and (numberp n) (null (f64p n))))
-
-;; Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
-;; negative or over-budget `N`.
-(def xa-vecn-check-len (pr typ)
-  (let ((n (nth 2 pr)))
-    (if (xa-vecn-len-ok-p n)
-      n
-      (error (cat "Type error: " (cat (nth 0 pr)
-                   (cat " length must be a non-negative integer literal <= 1048576, got " (str (nth 2 pr)))))))))
 
 ;; Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 (def xa-type-unique-base (typ)
@@ -171950,6 +171848,10 @@ uE U2 ^ !uE0 xA8w
                 (argc (xa-list-len args))
                 (td (xa-lookup-tdecl-info s stbl isstypes)))
            (cond
+             ((xa-sym-type-quote-p expr)
+              (if (null (xa-sym-quote-expr-name expr))
+                nil
+                (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict)))
              ((and (not (null intarg)) (xa-eff-list-targ-p expr))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              ((and (not (null td)) (> (nth 1 td) 0))
@@ -171959,7 +171861,7 @@ uE U2 ^ !uE0 xA8w
              ((not (null (xa-vecn-parse expr)))
               (let ((pr (xa-vecn-parse expr)))
                 (cond
-                  ((null (xa-vecn-len-ok-p (nth 2 pr))) nil)
+                  ((null (xa-vecn-len-arg-ok-p (nth 2 pr) stbl isstypes tpset allow_alltp)) nil)
                   ((and (equal (at s 0) 33) (not (null intarg))) nil)
                   ((equal (nth 0 pr) "vec")
                    (xa-is-type-expr-loop (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp strict))
@@ -172078,9 +171980,12 @@ uE U2 ^ !uE0 xA8w
                 (td (xa-lookup-tdecl-info hs stbl isstypes))
                 (got (xa-list-len args)))
            (cond
+             ((xa-sym-type-quote-p expr)
+              (let ((_qn (xa-sym-type-quote-name expr)))
+                (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
              ((not (null (xa-vecn-parse expr)))
               (let* ((pr (xa-vecn-parse expr))
-                     (_n (xa-vecn-check-len pr expr)))
+                     (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
                 (cond
                   ((and (equal (at hs 0) 33) (not (null intarg)))
                    (error "Type error: uniqueness annotation ! is only allowed at top level"))
@@ -172232,9 +172137,11 @@ uE U2 ^ !uE0 xA8w
          0
          (xa-norm-or-members (cdr ms) stbl isstypes tpset allow_alltp (xa-norm-or-add c acc)))))))
 
-;; Normalizes a closed union type expression's member list to one runtime descriptor.
+;; Normalizes a closed union type expression's member list to one runtime descriptor, rejecting a repeated
+;; singleton symbol member first so an unreachable arm never reaches `case` exhaustiveness.
 (def xa-norm-or-type-in (ms stbl isstypes tpset allow_alltp)
-  (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil)))
+  (let ((_d (xa-sym-chk-union-dups ms)))
+    (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil))))
 
 ;; Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 (def xa-norm-type-in (typ stbl isstypes tpset allow_alltp)
@@ -172244,7 +172151,7 @@ uE U2 ^ !uE0 xA8w
       ((or (equal typ 0) (equal typ 1)) typ)
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
-         (xa-vecn-desc (nth 0 pr) (xa-vecn-check-len pr typ))))
+         (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))
       ((xa-type-is-unique-p typ) (xa-type-unique-base typ))
       ((stringp typ)
        (cond
@@ -172269,6 +172176,7 @@ uE U2 ^ !uE0 xA8w
        (let* ((hs (string-downcase (str (car typ))))
               (td (xa-lookup-tdecl-info hs stbl isstypes)))
          (cond
+           ((xa-sym-type-quote-p typ) (xa-sym-type-quote-norm typ))
            ((and (not (null td)) (> (nth 1 td) 0)) (cat "struct:" hs))
            ((equal hs "vec") "vec")
            ((equal hs "list") "list")
@@ -172321,7 +172229,7 @@ uE U2 ^ !uE0 xA8w
   (cond
     ((equal typ 0) "any")
     ((equal typ 1) "i64")
-    ((stringp typ) typ)
+    ((stringp typ) (if (xa-sym-lit-p typ) (xa-sym-disp typ) typ))
     ((pairp typ) (xa-typ-desc-name typ))
     (t "any")))
 
@@ -172355,21 +172263,6 @@ uE U2 ^ !uE0 xA8w
 (def xa-typ-is-tup-p (tp)
   (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "tup:")))
 
-;; Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
-;; length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
-;; precise length agreement is enforced by the generic checker.
-(def xa-typ-vecn-compat-p (t1 t2)
-  (let ((k1 (xa-typ-vecn-kind t1))
-        (k2 (xa-typ-vecn-kind t2)))
-    (cond
-      ((and (not (null k1)) (not (null k2))) (equal k1 k2))
-      ((not (null k1))
-       (or (equal t2 k1)
-         (and (equal k1 "vec") (or (xa-typ-is-tup-p t2) (xa-typ-is-struct-p t2)))))
-      (t
-       (or (equal t1 k2)
-         (and (equal k2 "vec") (or (xa-typ-is-tup-p t1) (xa-typ-is-struct-p t1))))))))
-
 ;; Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 ;; hold one way only, so a `num` or `int` actual never satisfies a narrower `i64`/`f64` slot and only a
 ;; predicate refinement (`fixnump`, `integerp`, `f64p`) can recover the narrower type.
@@ -172385,23 +172278,13 @@ uE U2 ^ !uE0 xA8w
     ((or (equal t1 0) (equal t2 0)) t)
     ((equal t1 t2) t)
     ((xa-typ-num-widen-ok-p t1 t2) t)
+    ((xa-sym-widen-ok-p t1 t2) t)
     ((or (xa-typ-is-vecn-p t1) (xa-typ-is-vecn-p t2)) (xa-typ-vecn-compat-p t1 t2))
     ((and (xa-typ-is-struct-p t1) (equal t2 "vec")) t)
     ((and (xa-typ-is-tup-p t1) (equal t2 "vec")) t)
     ((and (equal t1 "vec") (xa-typ-is-tup-p t2)) t)
     (t
      (or (and (equal t1 "list") (equal t2 "pair")) (and (equal t1 "pair") (equal t2 "list"))))))
-
-;; Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
-;; nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
-(def xa-typ-nil-ok-some-p (ms)
-  (cond
-    ((null ms) nil)
-    ((or (equal (car ms) "nil") (equal (car ms) "bool") (equal (car ms) "list")
-       (xa-typ-is-opt-p (car ms))
-       (and (pairp (car ms)) (eq (car (car ms)) 'opt)))
-     t)
-    (t (xa-typ-nil-ok-some-p (cdr ms)))))
 
 ;; Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
 ;; types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`. Closed-union
@@ -172425,21 +172308,6 @@ uE U2 ^ !uE0 xA8w
        (if (xa-typ-is-opt-p t1) (xa-typ-opt-inner t1) t1)
        (if (xa-typ-is-opt-p t2) (xa-typ-opt-inner t2) t2)))
     (t (xa-typ-compat-core-p t1 t2))))
-
-;; Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
-;; keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
-(def xa-typ-compat-into-some-p (ms ta)
-  (cond
-    ((null ms) nil)
-    ((xa-typ-compat-p ta (car ms)) t)
-    (t (xa-typ-compat-into-some-p (cdr ms) ta))))
-
-;; Tests whether any member of a union descriptor is mono-compatible with `tk`.
-(def xa-typ-compat-some-p (ms tk)
-  (cond
-    ((null ms) nil)
-    ((xa-typ-compat-p (car ms) tk) t)
-    (t (xa-typ-compat-some-p (cdr ms) tk))))
 
 ;; Looks up a struct's `(field-count . field-types)` entry in `stypes`, adding `"struct:"` prefix if bare.
 (def xa-typ-struct-rec (sname mod)
@@ -172950,8 +172818,9 @@ uE U2 ^ !uE0 xA8w
     (>= (xa-list-len (cdr p0)) 2)))
 
 ;; Explicit-stack check that every pending `(or ...)` argument reads as a type rather than as a predicate call: a bare
-;; symbol (`i64`), the nullable `nil` member, a builtin container application, an application of a user type declared
-;; in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own arguments are pushed in turn.
+;; symbol (`i64`), a quoted symbol literal (`'get`), the nullable `nil` member, a builtin container application, an
+;; application of a user type declared in `ctx` (see `xa-ret-user-type-head-p`), or a nested closed union, whose own
+;; arguments are pushed in turn.
 (def xa-ret-or-type-args-loop (stk ctx)
   (if (null stk)
     t
@@ -172962,6 +172831,7 @@ uE U2 ^ !uE0 xA8w
         ((null (pairp a)) nil)
         ((null (symbolp (car a))) nil)
         ((xa-ret-or-union-shape-p a) (xa-ret-or-type-args-loop (xa-rev-prepend-safe (cdr a) rem) ctx))
+        ((xa-sym-type-quote-p a) (xa-ret-or-type-args-loop rem ctx))
         ((xa-ret-pred-head-sym-p (car a)) nil)
         ((or (xa-ret-user-type-head-p (car a) ctx)
              (xa-str-in (string-downcase (str (car a))) "list" "vec" "pvec" "!vec" "map" "!map" "pair" "tuple" "fn"
@@ -173548,6 +173418,7 @@ uE U2 ^ !uE0 xA8w
                   t
                   (xa-mac-top-needs-p (cdr forms)))))
              ((xa-mac-has-match-loop (list f)) t)
+             ((xa-ref-needs-p (list f)) t)
              (t (xa-mac-top-needs-p (cdr forms))))))
         ((xa-mac-has-match-loop (list f)) t)
         (t (xa-mac-top-needs-p (cdr forms)))))))
@@ -173598,7 +173469,7 @@ uE U2 ^ !uE0 xA8w
             ((pairp f0)
              (if (and (symbolp (car f0))
                    (pairp (cdr f0))
-                   (null (cdr (cdr f0)))
+                   (xa-ref-field-tail-ok-p (cdr (cdr f0)))
                    (xa-mac-field-texpr-p-in (nth 1 f0) stbl tpset))
                r2
                f0))
@@ -173660,7 +173531,7 @@ uE U2 ^ !uE0 xA8w
                     (and (pairp sp)
                          (symbolp (car sp))
                          (pairp (cdr sp))
-                         (null (cdr (cdr sp))))))
+                         (xa-ref-field-tail-ok-p (cdr (cdr sp))))))
          (error (cat pfx (cat ": invalid field specification in " ctx)))
          (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
            (if (not (null (xa-sb-has-p fnm seen)))
@@ -173880,15 +173751,16 @@ uE U2 ^ !uE0 xA8w
   (if (null fields)
     (reverse acc)
     (let* ((sp (car fields))
-           (item (if (and (pairp sp) (pairp (cdr sp))) (list (car sp) (nth 1 sp)) (xa-mac-field-name sp))))
+           (item (xa-ref-mk-param sp)))
       (xa-mac-struct-mk-params (cdr fields) (cons item acc)))))
 
-;; Rebuilds a raw-i64 struct around one replacement so updaters use the constructor's signed-range checks.
-(def xa-mac-raw-i64-update-fields (i count updated acc)
+;; Rebuilds a struct around one replacement field so a functional updater never stores into a struct value,
+;; which keeps the Wave-T12 write seal absolute: every `vec-set` / `put` into a declared type is rejected.
+(def xa-mac-struct-update-fields (i count updated refop acc)
   (if (> i count)
     (reverse acc)
-    (xa-mac-raw-i64-update-fields (+ i 1) count updated
-      (cons (if (equal i updated) 'nv (list '__xa_raw_i64_ref 'v i)) acc))))
+    (xa-mac-struct-update-fields (+ i 1) count updated refop
+      (cons (if (equal i updated) '__xa_snv (list refop '__xa_sv i)) acc))))
 
 ;; Wraps a generated struct/ADT function name with generic type parameters when `tpsyms` is non-empty.
 (def xa-mac-gen-hdr (sym0 tpsyms)
@@ -173927,8 +173799,9 @@ uE U2 ^ !uE0 xA8w
 (def xa-mac-gen-defun-pure (sym0 tpsyms params rett body)
   (list 'defun (xa-mac-gen-hdr sym0 tpsyms) params '-> rett body))
 
-;; Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-(def xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop setop tag nf acc)
+;; Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed
+;; ops; the updater rebuilds the value with the type's constructor op rather than storing into it.
+(def xa-mac-struct-field-fns (nstr ptsym tpsyms fields idx accop mkop tag nf acc)
   (if (null fields)
     acc
     (let* ((sp (car fields))
@@ -173937,16 +173810,13 @@ uE U2 ^ !uE0 xA8w
            (updsym (sym (cat nstr (cat "-with-" fstr))))
            (hastyp (and (pairp sp) (pairp (cdr sp))))
            (accfn (if hastyp
-                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'v ptsym)) (nth 1 sp) (list accop 'v idx))
-                    (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list 'v ptsym)) (list accop 'v idx))))
-           (upd-body
-             (if (eq accop '__xa_raw_i64_ref)
-               (cons '__xa_raw_i64_struct (cons (list 'quote tag) (xa-mac-raw-i64-update-fields 1 nf idx nil)))
-               (list setop 'v idx 'nv)))
+                    (xa-mac-gen-defun-pure accsym tpsyms (list (list '__xa_sv ptsym)) (xa-ref-acc-ret sp) (list accop '__xa_sv idx))
+                    (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list '__xa_sv ptsym)) (list accop '__xa_sv idx))))
+           (upd-body (cons mkop (cons (list 'quote tag) (xa-mac-struct-update-fields 1 nf idx accop nil))))
            (updfn (if hastyp
-                    (xa-mac-gen-defun updsym tpsyms (list (list 'v ptsym) (list 'nv (nth 1 sp))) ptsym upd-body)
-                    (list 'defun (xa-mac-gen-hdr updsym tpsyms) (list (list 'v ptsym) 'nv) '-> ptsym upd-body))))
-      (xa-mac-struct-field-fns nstr ptsym tpsyms (cdr fields) (+ idx 1) accop setop tag nf (cons updfn (cons accfn acc))))))
+                    (xa-mac-gen-defun updsym tpsyms (list (list '__xa_sv ptsym) (xa-ref-upd-param sp '__xa_snv)) ptsym upd-body)
+                    (list 'defun (xa-mac-gen-hdr updsym tpsyms) (list (list '__xa_sv ptsym) '__xa_snv) '-> ptsym upd-body))))
+      (xa-mac-struct-field-fns nstr ptsym tpsyms (cdr fields) (+ idx 1) accop mkop tag nf (cons updfn (cons accfn acc))))))
 
 ;; Expands `defstruct`/`struct` into `__xa_struct_meta`, constructor (raw-f64/raw-i64 when eligible),
 ;; predicate, and accessors.
@@ -173968,7 +173838,6 @@ uE U2 ^ !uE0 xA8w
          (isf64raw (and (equal ntparams 0) (xa-typ-all-f64-fields-p ftypes)))
          (isi64raw (if isf64raw nil (and (equal ntparams 0) (xa-typ-all-i64-fields-p ftypes))))
          (vrefop (xa-mac-bi-sym "vec-ref" stbl))
-         (vsetop (xa-mac-bi-sym "vec-set" stbl))
          (accop
            (cond
              (isf64raw '__xa_raw_f64_ref)
@@ -173994,7 +173863,7 @@ uE U2 ^ !uE0 xA8w
                   (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'v) (+ nf 1))
                     (list (xa-mac-bi-sym "eq" stbl) (list vrefop 'v 0) (list 'quote tag)))))))
          (predfn (list 'defun predsym (list 'v) '-> 'bool predbody)))
-    (xa-mac-struct-field-fns nstr ptsym tpsyms fields 1 accop vsetop tag nf (cons predfn (cons mkfn (cons metafn acc))))))
+    (xa-mac-struct-field-fns nstr ptsym tpsyms fields 1 accop mkop tag nf (cons predfn (cons mkfn (cons metafn acc))))))
 
 ;; Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
 (def xa-mac-data-field-fns (vname tsym tpsyms tagk nf fspecs idx tpset stbl acc)
@@ -174015,14 +173884,14 @@ uE U2 ^ !uE0 xA8w
                (or (not (equal ftyp 0)) istv (pairp rawt))))
            (vrefop (xa-mac-bi-sym "vec-ref" stbl))
            (chk (list 'if
-                  (list 'and (list (xa-mac-bi-sym "vecp" stbl) 'x)
-                    (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ nf 1))
-                      (list (xa-mac-bi-sym "eq" stbl) (list vrefop 'x 0) tagk)))
-                  (list vrefop 'x idx)
+                  (list 'and (list (xa-mac-bi-sym "vecp" stbl) '__xa_sx)
+                    (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) '__xa_sx) (+ nf 1))
+                      (list (xa-mac-bi-sym "eq" stbl) (list vrefop '__xa_sx 0) tagk)))
+                  (list vrefop '__xa_sx idx)
                   (list '__xa_b_error (cat "ADT accessor tag mismatch: " (cat vname (cat "-" fstr))))))
            (accfn (if hastyp
-                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'x tsym)) rawt chk)
-                    (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list 'x tsym)) chk))))
+                    (xa-mac-gen-defun-pure accsym tpsyms (list (list '__xa_sx tsym)) (xa-ref-acc-ret sp) chk)
+                    (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list '__xa_sx tsym)) chk))))
       (xa-mac-data-field-fns vname tsym tpsyms tagk nf (cdr fspecs) (+ idx 1) tpset stbl (cons accfn acc)))))
 
 ;; Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
@@ -176854,6 +176723,7 @@ uE U2 ^ !uE0 xA8w
            (if (xa-chk-bad-bind-p dn nil)
              (error (cat "Forbidden internal compiler op in user code: " dn))
              (xa-chk-decl-loop rem))))
+        ((xa-sym-type-quote-p d) (xa-chk-decl-loop rem))
         ((pairp d) (xa-chk-decl-loop (xa-chk-push-list d rem)))
         (t (xa-chk-decl-loop rem))))))
 
@@ -177291,7 +177161,8 @@ uE U2 ^ !uE0 xA8w
        ((and (>= n 3) (symbolp (car args)) (null (null (car args))))
         (xa-chk-shape-params (nth 1 args)))
        ((and (>= n 3) (pairp (car args)) (xa-proper-list-p (car args)) (symbolp (car (car args))) (null (null (car (car args)))))
-        (let ((_hi (xa-parse-fn-hdr (car args) "Function error")))
+        (let* ((hi (xa-parse-fn-hdr (car args) "Function error"))
+               (_rl (xa-vecn-chk-sig-roles hi args)))
           (xa-chk-shape-params (nth 1 args))))
        (t (error "defun requires name, params, and body"))))
     ((equal hn "return-val")
@@ -182048,11 +181919,14 @@ uE U2 ^ !uE0 xA8w
              ((not (null (xa-sb-has-p low seen))) nil)
              (t (xa-ta-valid-tparams-p (cdr tps) (xa-avl-put low t seen))))))))))
 
-;; Validates the shape and invariants of an `(__xa_type_meta name arity tparams target)` XIF record.
+;; Validates the shape and invariants of an `(__xa_type_meta name arity tparams target [refined])` XIF record.
+;; The optional 6th slot is the Wave-T12 refined-alias marker and may only be `t`: XIF1 carries an alias
+;; TARGET but not its refinement predicate, so the marker is what lets an importing unit fail closed.
 (def xa-ta-valid-meta-p (m)
   (and (pairp m)
     (xa-proper-list-p m)
-    (equal (xa-list-len m) 5)
+    (or (equal (xa-list-len m) 5)
+      (and (equal (xa-list-len m) 6) (eq (nth 5 m) t)))
     (symbolp (car m))
     (equal (string-downcase (str (car m))) "__xa_type_meta")
     (let ((nm (nth 1 m))
@@ -182078,7 +181952,9 @@ uE U2 ^ !uE0 xA8w
         (if (null (xa-ta-valid-meta-p m))
           (error "Type error: malformed __xa_type_meta record")
           (let* ((nm (string-downcase (nth 1 m)))
-                 (ent (list (nth 2 m) (nth 3 m) (nth 4 m)))
+                 (ent (if (equal (xa-list-len m) 6)
+                        (list (nth 2 m) (nth 3 m) (nth 4 m) t)
+                        (list (nth 2 m) (nth 3 m) (nth 4 m))))
                  (prev (xa-avl-get nm tamap)))
             (cond
               ((not (null (xa-sb-has-p nm sdmap)))
@@ -182127,45 +182003,6 @@ uE U2 ^ !uE0 xA8w
     acc
     (xa-ta-bind-submap (cdr tps) (cdr vals) (xa-avl-put (car tps) (car vals) acc))))
 
-;; Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
-;; instantiation bound to it, or the token unchanged when the alias does not parameterize it.
-(def xa-ta-sub-eff-tok (x submap)
-  (if (null (symbolp x))
-    x
-    (let ((hit (xa-avl-get (string-downcase (str x)) submap)))
-      (if (null hit) x (cdr hit)))))
-
-;; Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
-;; argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
-(def xa-ta-sub-eff-list (xs submap acc)
-  (if (null (pairp xs))
-    (reverse acc)
-    (let ((v (xa-ta-sub-eff-tok (car xs) submap)))
-      (cond
-        ((null v) (xa-ta-sub-eff-list (cdr xs) submap acc))
-        ((and (symbolp v) (equal (string-downcase (str v)) "!pure"))
-         (xa-ta-sub-eff-list (cdr xs) submap acc))
-        ((and (pairp v) (xa-proper-list-p v))
-         (xa-ta-sub-eff-list (cdr xs) submap (xa-rev-prepend v acc)))
-        (t (xa-ta-sub-eff-list (cdr xs) submap (cons v acc)))))))
-
-;; Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
-;; alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
-;; and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
-;; which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
-(def xa-ta-sub-eff (eff submap)
-  (if (null submap)
-    eff
-    (let ((r (cond
-               ((symbolp eff) (xa-ta-sub-eff-tok eff submap))
-               ((and (pairp eff) (xa-proper-list-p eff))
-                (let ((l (xa-ta-sub-eff-list eff submap nil)))
-                  (if (null l) '!pure l)))
-               (t eff))))
-      (if (xa-fn-eff-syntax-p r)
-        r
-        (error "Type error: a type alias effect parameter needs an effect argument")))))
-
 ;; Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
 ;; struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 ;; minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
@@ -182189,7 +182026,8 @@ uE U2 ^ !uE0 xA8w
                (if (equal arity 0)
                  (xa-ta-exp-cont (list 'struct texpr) sdmap tamap kstk steps)
                  (xa-ta-exp-cont texpr sdmap tamap kstk steps)))
-             (let* ((ar (car ent))
+             (let* ((_fr (xa-ta-chk-foreign-refined low ent))
+                    (ar (car ent))
                     (tgt (nth 2 ent)))
                (cond
                  ((> ar 0)
@@ -182220,7 +182058,8 @@ uE U2 ^ !uE0 xA8w
           (let ((ent (xa-sb-get-val hs tamap)))
             (cond
               (ent
-               (let* ((ar (car ent))
+               (let* ((_fr (xa-ta-chk-foreign-refined hs ent))
+                      (ar (car ent))
                       (tps (nth 1 ent))
                       (tgt (nth 2 ent))
                       (got (xa-list-len args)))
@@ -182656,8 +182495,13 @@ uE U2 ^ !uE0 xA8w
 (def xa-expand-type-aliases-if (forms ifm)
   (xa-expand-type-aliases-lim forms ifm 0))
 
-;; Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds).
+;; Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
+;; after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 (def xa-expand-type-aliases-lim (forms ifm nodelim)
+  (xa-ta-expand-lim-d (xa-ref-desugar forms) ifm nodelim))
+
+;; Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
+(def xa-ta-expand-lim-d (forms ifm nodelim)
   (if (null (xa-ta-has-alias-p forms ifm))
     forms
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
@@ -182671,9 +182515,40 @@ uE U2 ^ !uE0 xA8w
            (tmetas (xa-ta-validate-all order sdmap dst0 tamap t tlim (xa-ta-total-lim nodelim) nil)))
       (xa-append-fast tmetas (xa-ta-rw-top-loop forms sdmap dst1 tamap tlim nil)))))
 
+;; Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
+;; serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
+;; expanding the name here would hand this unit the bare base type and silently drop the contract the
+;; declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
+;; named at the use site instead of compiling into an unchecked value.
+(def xa-ta-chk-foreign-refined (low ent)
+  (if (and (pairp ent) (equal (xa-list-len ent) 4) (not (null (nth 3 ent))))
+    (error
+      (cat "Type error: refined type alias "
+        (cat low " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")))
+    t))
+
+;; Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
+;; sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
+;; bare base type.
+(def xa-ta-mark-refined-metas (metas names acc)
+  (if (null metas)
+    (reverse acc)
+    (let ((m (car metas)))
+      (xa-ta-mark-refined-metas (cdr metas) names
+        (cons (if (and (pairp m) (xa-proper-list-p m) (equal (xa-list-len m) 5) (stringp (nth 1 m))
+                    (not (null (xa-sb-has-p (string-downcase (nth 1 m)) names))))
+                (xa-append-fast m (list t))
+                m)
+          acc)))))
+
 ;; The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 ;; or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
-(def xa-ta-own-metas (forms ifm)
+(def xa-ta-own-metas (forms0 ifm)
+  (xa-ta-mark-refined-metas (xa-ta-own-metas-d (xa-ref-desugar forms0) ifm)
+    (xa-str-list-to-avl (xa-ref-refined-names forms0) nil) nil))
+
+;; Desugared worker of `xa-ta-own-metas`.
+(def xa-ta-own-metas-d (forms ifm)
   (if (null (xa-ta-has-alias-p forms nil))
     nil
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
@@ -182683,8 +182558,16 @@ uE U2 ^ !uE0 xA8w
       (xa-ta-validate-all (cdr col) sdmap dst0 tamap nil (xa-ta-type-lim 0) (xa-ta-total-lim 0) nil))))
 
 ;; `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
-;; take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
-(def xa-ta-xif-expand-if (forms ifm)
+;; take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
+;; each refined one carrying the marker that makes a sibling's use of it fail closed.
+(def xa-ta-xif-expand-if (forms0 ifm)
+  (let ((r (xa-ta-xif-expand-d (xa-ref-desugar forms0) ifm)))
+    (cons (car r)
+      (xa-ta-mark-refined-metas (cdr r)
+        (xa-str-list-to-avl (xa-ref-refined-names forms0) nil) nil))))
+
+;; Desugared worker of `xa-ta-xif-expand-if`.
+(def xa-ta-xif-expand-d (forms ifm)
   (if (null (xa-ta-has-alias-p forms ifm))
     (cons forms nil)
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
@@ -182699,8 +182582,9 @@ uE U2 ^ !uE0 xA8w
 
 ;; Collects structs/ADTs, expands all top-level sugar/match/struct forms under an optional node budget, and
 ;; enforces privacy.
-(def xa-expand-macros-body (forms0 nodelim)
-  (let* ((_pre (xa-mod-chk-privs-pre forms0))
+(def xa-expand-macros-body (forms00 nodelim)
+  (let* ((forms0 (xa-ref-desugar forms00))
+         (_pre (xa-mod-chk-privs-pre forms0))
          (need (xa-tr-needs-p forms0))
          (pa (if need (xa-tr-pass-a forms0 nil) nil))
          (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
@@ -189530,7 +189414,7 @@ uE U2 ^ !uE0 xA8w
     ((f64p qv) "f64")
     ((numberp qv) (xa-typ-int-lit-type qv))
     ((stringp qv) "str")
-    ((symbolp qv) "sym")
+    ((symbolp qv) (xa-sym-mk (str qv)))
     ((pairp qv)
      (if (and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit")) "vec" "pair"))
     ((vecp qv) "vec")
@@ -189564,6 +189448,9 @@ uE U2 ^ !uE0 xA8w
           (cond
             ((or (and truth (equal hn "and")) (and (null truth) (equal hn "or")))
              (xa-typ-f64-test-vars (xa-typ-f64-push-tests args truth rem) env funs mset acc))
+            ((and truth (not (null (xa-sym-mono-eq-fact hn args env funs mset))))
+             (xa-typ-f64-test-vars rem env funs mset
+               (cons (xa-sym-mono-eq-fact hn args env funs mset) acc)))
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
@@ -189590,6 +189477,7 @@ uE U2 ^ !uE0 xA8w
 ;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 (def xa-typ-pred-refine-one (tp tgt)
   (cond
+    ((xa-sym-lit-p tgt) (if (or (null tp) (equal tp 0) (equal tp "sym") (equal tp "__err__")) tgt tp))
     ((equal tgt "f64")
      (if (or (equal tp 1)
            (and (stringp tp) (not (xa-str-in tp "f64" "opt:f64" "float" "any" "__err__" "num" "opt:num"))))
@@ -189796,7 +189684,7 @@ uE U2 ^ !uE0 xA8w
     ((equal tp 1) t)
     ((xa-norm-or-desc-p tp) (xa-typ-never-nil-all-p (cdr tp)))
     ((null (stringp tp)) nil)
-    ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp)) t)
+    ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp) (xa-sym-lit-p tp)) t)
     (t
      (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
        "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))))
@@ -189966,8 +189854,9 @@ uE U2 ^ !uE0 xA8w
 
 ;; Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
 ;; slot's value matches; an ADT target always widens to `"vec"` (its variant, hence field types, is unknown).
-(def xa-typ-vecset-struct (val args env rem state)
-  (let ((rec (xa-typ-stypes-rec val (nth 2 state))))
+(def xa-typ-vecset-struct (hn val args env rem state)
+  (let* ((rec (xa-typ-stypes-rec val (nth 2 state)))
+         (_seal (if (null rec) t (xa-ref-vecset-seal hn (xa-ref-type-nm val)))))
     (cond
       ((null rec) (xa-typ-cont val rem state))
       ((< (car rec) 0) (xa-typ-cont "vec" rem state))
@@ -190333,7 +190222,7 @@ uE U2 ^ !uE0 xA8w
            (xa-typ-cont 0 rem state)))
         ((equal kind 5)
          (if (xa-typ-is-struct-p val)
-           (xa-typ-vecset-struct val (nth 1 fr) (nth 2 fr) rem state)
+           (xa-typ-vecset-struct "vec-set" val (nth 1 fr) (nth 2 fr) rem state)
            (xa-typ-cont "vec" rem state)))
         ((equal kind 6)
          (cond
@@ -190360,7 +190249,7 @@ uE U2 ^ !uE0 xA8w
               (equal val "u8-vec"))
             (xa-typ-cont val rem state))
            ((xa-typ-is-struct-p val)
-            (xa-typ-vecset-struct val (nth 1 fr) (nth 2 fr) rem state))
+            (xa-typ-vecset-struct "put" val (nth 1 fr) (nth 2 fr) rem state))
            (t (xa-typ-cont 0 rem state))))
         ((equal kind 8)
          (xa-typ-cont
@@ -191043,7 +190932,8 @@ uE U2 ^ !uE0 xA8w
                            (s2
                              (cond
                                ((pairp (cdr args))
-                                (xa-typ-chk-case-cls (cdr args) nil env exp s1))
+                                (xa-typ-chk-case-cls (cdr args)
+                                  (xa-sym-case-exh-mono (car args) (cdr args) env state) env exp s1))
                                ((equal exp 0) s1)
                                (t (cons (list nil env exp) s1)))))
                       (xa-typ-chk-loop s2 state)))
@@ -191094,7 +190984,9 @@ uE U2 ^ !uE0 xA8w
        ((equal t0 "function") "fn")
        ((xa-typ-is-vecn-p t0)
         (let ((vk (xa-typ-vecn-kind t0)))
-          (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) (xa-typ-vecn-len t0))))
+          (if (null (xa-vecn-desc-sym-name t0))
+            (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) (xa-typ-vecn-len t0))
+            vk)))
        ((xa-typ-is-tup-p t0) "vec")
        ((xa-typ-is-opt-p t0)
         (let ((in (xa-typ-opt-inner t0)))
@@ -191113,28 +191005,6 @@ uE U2 ^ !uE0 xA8w
     ((xa-fixnum-fits x) "i64")
     ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) nil)
     (t "int")))
-
-;; Exact-integer and numeric widening lattice shared by unification, container element positions and branch
-;; joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
-;; `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
-(def xa-gtyp-num-widen-ok-p (t1 t2)
-  (cond
-    ((equal t2 "num") (xa-str-in t1 "i64" "int" "f64" "num"))
-    ((equal t2 "int") (xa-str-in t1 "i64" "int"))
-    (t nil)))
-
-;; Tests whether a normalized base name is one of the four numeric scalars.
-(def xa-gtyp-num-base-p (s)
-  (xa-str-in s "i64" "int" "f64" "num"))
-
-;; Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
-;; legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
-(def xa-gtyp-num-join-base (s1 s2)
-  (cond
-    ((null (and (xa-gtyp-num-base-p s1) (xa-gtyp-num-base-p s2))) nil)
-    ((and (null (xa-str-in s1 "int" "num")) (null (xa-str-in s2 "int" "num"))) nil)
-    ((and (xa-str-in s1 "i64" "int") (xa-str-in s2 "i64" "int")) "int")
-    (t "num")))
 
 ;; Constructs a normalized nullable generic type `("?" t0)` (or `("?" t0 'inf)` when `inf` is non-nil for
 ;; inferred branch-join nullability), collapsing `any`, `bool`, `list`, `(list T)`, heterogeneous lists, `nil`, and nested `(? ...)`.
@@ -191412,7 +191282,7 @@ uE U2 ^ !uE0 xA8w
      (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk))
     ((not (null (xa-vecn-parse rawt)))
      (let* ((pr (xa-vecn-parse rawt))
-            (vn (xa-vecn-check-len pr rawt))
+            (vn (xa-vecn-raw-len pr rawt tmap st0))
             (vk (nth 0 pr)))
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
@@ -191462,6 +191332,8 @@ uE U2 ^ !uE0 xA8w
               ((null args) (xa-gtyp-raw-cont nil tmap st0 kstk))
               ((null (cdr args)) (xa-gtyp-raw-eval (car args) tmap st0 kstk))
               (t (xa-gtyp-raw-eval (car args) tmap st0 (cons (list 5 nil (cdr args)) kstk))))))
+         ((xa-sym-type-quote-p rawt)
+          (xa-gtyp-raw-cont (xa-sym-type-quote-norm rawt) tmap st0 kstk))
          ((equal hs "?")
           (if (pairp (cdr rawt))
             (xa-gtyp-raw-eval (nth 1 rawt) tmap st0 (cons (list 4) kstk))
@@ -191709,7 +191581,7 @@ uE U2 ^ !uE0 xA8w
       ((and (pairp d) (equal (car d) "u"))
        (xa-gtyp-resolve-ev (nth 1 d) subst (cons (list 3 (nth 2 d)) kstk) (+ n 1)))
       ((xa-gtyp-vn-p d)
-       (xa-gtyp-resolve-ev (nth 2 d) subst (cons (list 10 (nth 1 d) (nth 3 d) (xa-nth-safe 4 d)) kstk) (+ n 1)))
+       (xa-gtyp-resolve-ev (nth 2 d) subst (cons (list 10 (nth 1 d) (xa-vecn-resolve-len (nth 3 d) subst) (xa-nth-safe 4 d)) kstk) (+ n 1)))
       (t (xa-gtyp-resolve-cont d subst kstk (+ n 1))))))
 
 ;; Continuation step of `xa-gtyp-resolve-eval` rebuilding resolved `"g"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
@@ -191795,7 +191667,7 @@ uE U2 ^ !uE0 xA8w
         ((null d) (xa-gtyp-fmt-cont-n "any" subst kstk n1))
         ((equal d "__het__") (xa-gtyp-fmt-cont-n "mixed" subst kstk n1))
         ((equal d "__err__") (xa-gtyp-fmt-cont-n "?" subst kstk n1))
-        ((stringp d) (xa-gtyp-fmt-cont-n d subst kstk n1))
+        ((stringp d) (xa-gtyp-fmt-cont-n (if (xa-sym-lit-p d) (xa-sym-disp d) d) subst kstk n1))
         ((and (pairp d) (equal (car d) "uv")) (xa-gtyp-fmt-cont-n "?" subst kstk n1))
         ((and (pairp d) (equal (car d) "tp"))
          (xa-gtyp-fmt-cont-n (nth 1 d) subst kstk n1))
@@ -191831,8 +191703,8 @@ uE U2 ^ !uE0 xA8w
          (xa-gtyp-fmt-cont-n (xa-gtyp-fmt-eff d) subst kstk n1))
         ((xa-gtyp-vn-p d)
          (if (equal (nth 1 d) "vec")
-           (xa-gtyp-fmt-eval-n (nth 2 d) subst (cons (list 6 "vec" (str (nth 3 d))) kstk) n1)
-           (xa-gtyp-fmt-cont-n (cat "(" (cat (nth 1 d) (cat " " (cat (str (nth 3 d)) ")")))) subst kstk n1)))
+           (xa-gtyp-fmt-eval-n (nth 2 d) subst (cons (list 6 "vec" (xa-vecn-fmt-len (nth 3 d) subst)) kstk) n1)
+           (xa-gtyp-fmt-cont-n (cat "(" (cat (nth 1 d) (cat " " (cat (xa-vecn-fmt-len (nth 3 d) subst) ")")))) subst kstk n1)))
         (t (xa-gtyp-fmt-cont-n "any" subst kstk n1))))))
 
 ;; Continuation step of `xa-gtyp-fmt-eval-n` formatting `(Name Arg1 Arg2)`, `(? T)`, `(fn (A B) R [eff])`, and `(union A B)`.
@@ -191906,7 +191778,7 @@ uE U2 ^ !uE0 xA8w
         ((and (pairp t0) (equal (car t0) "u"))
          (xa-gtyp-occurs-n uid (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst n1))
         ((xa-gtyp-vn-p t0)
-         (xa-gtyp-occurs-n uid (cons (nth 2 t0) rem) subst n1))
+         (xa-gtyp-occurs-n uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst n1))
         (t (xa-gtyp-occurs-n uid rem subst n1))))))
 
 ;; Zips two parallel type-argument lists onto the unification constraint stack.
@@ -192978,54 +192850,6 @@ uE U2 ^ !uE0 xA8w
     ((xa-gtyp-has-vec-tp-p (list tp)) (xa-gtyp-strip-vec-tp-ev tp nil))
     (t tp)))
 
-;; Unifies a length-indexed vector term against its partner, enforcing the one-way widening of the feature:
-;; `(vec T N)` flows into `(vec T)` / `vec` / an N-element tuple (and a packed `(f64-vec N)` into `f64-vec`),
-;; an exactly N-element vector literal flows into `(vec T N)`, and every other pairing (reverse widening or a
-;; mismatched length) is rejected so a length index is never invented or silently dropped.
-(def xa-gtyp-unify-vn (t1 t2 rem subst n)
-  (cond
-    ((and (xa-gtyp-vn-p t1) (xa-gtyp-vn-p t2))
-     (if (and (equal (nth 1 t1) (nth 1 t2)) (equal (nth 3 t1) (nth 3 t2)))
-       (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (nth 2 t2) subst)
-         (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (nth 2 t2)) rem) subst n)
-         (cons nil subst))
-       (cons nil subst)))
-    ((xa-gtyp-vn-p t1)
-     (cond
-       ((equal t2 (nth 1 t1)) (xa-gtyp-unify-loop-n rem subst n))
-       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
-          (equal (nth 1 t2) "vec") (equal (xa-list-len (nth 2 t2)) 1))
-        (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (car (nth 2 t2)) subst)
-          (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (car (nth 2 t2))) rem) subst n)
-          (cons nil subst)))
-       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
-          (equal (nth 1 t2) "tuple") (equal (xa-list-len (nth 2 t2)) (nth 3 t1)))
-        (xa-gtyp-unify-loop-n (xa-gtyp-push-one-to-all (nth 2 t1) (nth 2 t2) rem) subst n))
-       (t (cons nil subst))))
-    ((null (equal (nth 1 t2) "vec")) (cons nil subst))
-    ((and (pairp t1) (equal (car t1) "h") (equal (nth 1 t1) "vec")
-       (equal (xa-list-len (xa-nth-safe 2 t1)) (nth 3 t2)))
-     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (xa-nth-safe 2 t1) (nth 2 t2) rem) subst n))
-    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "tuple")
-       (equal (xa-list-len (nth 2 t1)) (nth 3 t2)))
-     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (nth 2 t2) rem) subst n))
-    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "vec")
-       (equal (xa-list-len (nth 2 t1)) 1)
-       (equal (xa-gtyp-vec-lit-len t1) (nth 3 t2)))
-     (if (xa-gtyp-cov-arg-ok-p (car (nth 2 t1)) (nth 2 t2) subst)
-       (xa-gtyp-unify-loop-n (cons (cons (car (nth 2 t1)) (nth 2 t2)) rem) subst n)
-       (cons nil subst)))
-    (t (cons nil subst))))
-
-;; Statically known element count of an inferred `(vec ...)` literal term (`'empty` marks the zero-element
-;; literal), or `nil` when the term carries no literal element list.
-(def xa-gtyp-vec-lit-len (t0)
-  (let ((lits (xa-nth-safe 3 t0)))
-    (cond
-      ((pairp lits) (xa-list-len lits))
-      ((eq lits 'empty) 0)
-      (t nil))))
-
 ;; Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 ;; nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
 (def xa-gtyp-unify-loop (stk subst)
@@ -193106,7 +192930,7 @@ uE U2 ^ !uE0 xA8w
          (cond
            ((equal t1 "__het__") (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) nil subst) n))
            ((xa-gtyp-occurs-p (nth 1 t2) (list t1) subst) (cons nil subst))
-           (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtyp-strip-vec-tp t1) subst) n))))
+           (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-sym-widen-elem (xa-gtyp-strip-vec-tp t1)) subst) n))))
         ((equal t1 "nil")
          (cond
            ((or (equal t2 "nil") (equal t2 "bool") (equal t2 "list"))
@@ -193159,6 +192983,7 @@ uE U2 ^ !uE0 xA8w
          (cond
            ((equal t1 t2) (xa-gtyp-unify-loop-n rem subst n))
            ((xa-gtyp-num-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
+           ((xa-sym-widen-ok-p t1 t2) (xa-gtyp-unify-loop-n rem subst n))
            ;; A bare vector carries no proof of the claims a struct's declared fields make (`xa-gtyp-nom-claim-p`).
            ((and (equal t1 "vec") (xa-typ-is-struct-p t2) (xa-gtyp-nom-claim-p t2 subst)) (cons nil subst))
            ((or (and (xa-typ-is-struct-p t1) (equal t2 "vec"))
@@ -193445,7 +193270,8 @@ uE U2 ^ !uE0 xA8w
 ;; True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
 ;; function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
 (def xa-gtyp-eff-opaque-atom-ok-p (s)
-  (or (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
+  (or (xa-sym-lit-p s)
+    (xa-str-in s "i64" "f64" "f32" "i32" "u8" "bool" "str" "sym" "nil" "slice" "pid")
     (xa-str-in s "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")
     (xa-str-in s "vec" "list" "pvec" "map" "pair" "tuple" "future" "__err__")))
 
@@ -194450,8 +194276,8 @@ uE U2 ^ !uE0 xA8w
          (error
            (cat "Type error: branches disagree on the invariant effect argument "
              (cat (xa-gtyp-fmt-eff d1) (cat " vs " (xa-gtyp-fmt-eff d2)))))))
-      ((or (xa-gtyp-or-p d1) (xa-gtyp-or-p d2))
-       (xa-gtyp-join-cont (xa-gtyp-mk-or (list d1 d2)) kstk dyn n1 strict-p))
+      ((or (xa-gtyp-or-p d1) (xa-gtyp-or-p d2) (not (null (xa-sym-join-gen d1 d2))))
+       (xa-gtyp-join-cont (xa-sym-join-or d1 d2) kstk dyn n1 strict-p))
       ((or (xa-gtyp-vn-p d1) (xa-gtyp-vn-p d2))
        (xa-gtyp-join-cont (xa-gtyp-join-vn d1 d2 subst) kstk dyn n1 strict-p))
       ((and (stringp d1) (stringp d2))
@@ -194784,7 +194610,7 @@ uE U2 ^ !uE0 xA8w
 ;; when the member's runtime kind is not statically known (rigid type parameters, unification variables).
 (def xa-gtyp-member-kind (m)
   (cond
-    ((stringp m) (if (xa-typ-is-struct-p m) "struct" m))
+    ((stringp m) (cond ((xa-typ-is-struct-p m) "struct") ((xa-sym-lit-p m) "sym") (t m)))
     ((null (pairp m)) nil)
     ((equal (car m) "fn") "fn")
     ((equal (car m) "vn") (nth 1 m))
@@ -195234,6 +195060,10 @@ uE U2 ^ !uE0 xA8w
                                        (xa-gtyp-narrow-env-loop rem (xa-gtyp-env-put vnm (cdr sres) env) state dyn)))
                                    (xa-gtyp-narrow-env-loop rem env state dyn)))
                                (xa-gtyp-narrow-env-loop rem env state dyn))))))))
+                  ((and (xa-str-in bn "eq" "equal") (xa-gtyp-unshadowed-bi-p rhn env state)
+                        (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
+                        (not (null (xa-sym-eq-test-pair args (vec-ref state 4)))))
+                   (xa-gtyp-narrow-env-loop rem (xa-sym-narrow-eq-env args env state dyn truth) state dyn))
                   ((or (equal rhn "__xa_raw_f64_struct_p") (equal rhn "__xa_raw_i64_struct_p"))
                    (let ((spr (xa-struct-match-test-pair c)))
                      (if (or (null spr) (xa-sb-has-p (car spr) mset))
@@ -195375,7 +195205,8 @@ uE U2 ^ !uE0 xA8w
                         (cat hn
                           (cat " expected "
                             (cat (xa-gtyp-fmt-eval tk (car dyn) nil)
-                              (cat ", got " (xa-gtyp-fmt-eval ta (car dyn) nil)))))))))))))))))
+                              (cat ", got " (cat (xa-gtyp-fmt-eval ta (car dyn) nil)
+                                             (xa-vecn-arg-len-note da dk (car dyn)))))))))))))))))))
 
 ;; Recognizes an unshadowed list/vector literal constructor (`(list ...)`, `(vec ...)`, a quoted proper list or
 ;; vector, or a `#(...)` literal). The type the checker infers for such an expression lists exactly the element
@@ -195491,8 +195322,8 @@ uE U2 ^ !uE0 xA8w
   (if (null xs)
     (cons (if hasany nil acc) dyn)
     (let* ((subst (car dyn))
-           (d1 (xa-gtyp-strip-vec-tp (xa-gtyp-deref acc subst)))
-           (d2 (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) subst))))
+           (d1 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref acc subst))))
+           (d2 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) subst)))))
       (cond
         ((equal d2 "__err__")
          (xa-gtyp-join-list-loop (cdr xs) d1 hasany dyn))
@@ -195551,7 +195382,7 @@ uE U2 ^ !uE0 xA8w
 (def xa-gtyp-join-list (xs dyn)
   (if (null xs)
     (cons nil dyn)
-    (let* ((d0 (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) (car dyn))))
+    (let* ((d0 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref (car xs) (car dyn)))))
            (hasany (null d0)))
       (xa-gtyp-join-list-loop (cdr xs) d0 hasany dyn))))
 
@@ -195728,8 +195559,10 @@ uE U2 ^ !uE0 xA8w
 
 ;; Widens an inferred map-literal builder `("m" "map" (K V))` on `put`/`map-put`, promoting `nil` + `T` to `(? T)`
 ;; and marking concrete mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
-(def xa-gtyp-put-inferred-map (margs tk tv dyn)
-  (let* ((mk (nth 0 margs))
+(def xa-gtyp-put-inferred-map (margs tk0 tv0 dyn)
+  (let* ((tk (xa-sym-widen-deep (xa-gtyp-deref tk0 (car dyn))))
+         (tv (xa-sym-widen-deep (xa-gtyp-deref tv0 (car dyn))))
+         (mk (nth 0 margs))
          (mv (nth 1 margs))
          (rk (if (equal mk "__het__")
                (cons "__het__" dyn)
@@ -195764,64 +195597,8 @@ uE U2 ^ !uE0 xA8w
 ;; Tests whether a base type string names a non-container scalar type rejected by `vec-set`/`put`.
 (def xa-gtyp-scalar-str-p (t0)
   (and (stringp t0)
-    (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil")))
-
-;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
-;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
-(def xa-gtyp-vecn-decl-idx (t0 args_orig)
-  (if (xa-gtyp-vn-inferred-p t0) nil (nth 1 args_orig)))
-
-;; Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
-;; negative-from-the-end form `-N .. -1` exactly as the runtime does.
-(def xa-gtyp-chk-vecn-idx (hn idx n state)
-  (if (and (numberp idx) (null (f64p idx)) (or (< idx (- 0 n)) (>= idx n)))
-    (error
-      (cat "Type error in "
-        (cat (vec-ref state 0)
-          (cat ": index "
-            (cat (str idx)
-              (cat " out of bounds for " (cat hn (cat " on a length-" (str n) " vector"))))))))
-    t))
-
-;; Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
-;; `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
-(def xa-gtyp-packed-bi-kind (hn argc)
-  (let ((n (len hn)))
-    (cond
-      ((and (equal argc 2) (> n 4) (equal (sub hn (- n 4) n) "-ref")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
-      ((and (equal argc 3) (> n 4) (equal (sub hn (- n 4) n) "-set")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
-      ((and (equal argc 2) (> n 5) (equal (sub hn (- n 5) n) "-make")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 5))))
-      (t nil))))
-
-;; Returns `k` when it names a packed flat vector kind, else `nil`.
-(def xa-gtyp-packed-kind-or-nil (k)
-  (if (xa-vecn-packed-kind-p k) k nil))
-
-;; Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
-;; `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
-(def xa-gtyp-packed-fromlist-kind (hn argc)
-  (let ((n (len hn)))
-    (if (and (equal argc 1) (> n 10) (equal (sub hn (- n 10) n) "-from-list"))
-      (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 10)))
-      nil)))
-
-;; Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
-;; `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
-;; its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
-(def xa-gtyp-packed-keeplen-kind (hn argc)
-  (cond
-    ((not (equal argc 2)) nil)
-    ((xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale") "f64-vec")
-    ((xa-str-in hn "f32-vec-add" "f32-vec-scale") "f32-vec")
-    ((equal hn "i32-vec-add") "i32-vec")
-    (t nil)))
-
-;; Reports whether `hn` at arity `argc` is a packed vector operation whose length-indexed behavior
-;; `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
-(def xa-gtyp-packed-bi-p (hn argc)
-  (or (not (null (xa-gtyp-packed-bi-kind hn argc)))
-    (not (null (xa-gtyp-packed-fromlist-kind hn argc)))
-    (not (null (xa-gtyp-packed-keeplen-kind hn argc)))))
+    (or (xa-sym-lit-p t0)
+      (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil"))))
 
 ;; Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
 ;; when the argument is anything else or `list` is shadowed by a local or user definition.
@@ -195838,54 +195615,6 @@ uE U2 ^ !uE0 xA8w
        (xa-gtyp-unshadowed-bi-p (str (car x)) env state))
      (xa-list-len (cdr x)))
     (t nil)))
-
-;; Refines a packed vector builtin on a length-indexed receiver: `*-make` and `*-from-list` with a literal
-;; length infer `(f64-vec N)`, an elementwise op keeps its first argument's length, `*-ref` / `*-set` reject
-;; a provably out-of-range constant index, and `*-set` keeps the length in its result. Returns `nil` when no
-;; length index is involved so the generic path applies.
-(def xa-gtyp-eval-packed-vecn (hn argc args_orig arg_vals env state dyn)
-  (let ((vk (xa-gtyp-packed-bi-kind hn argc)))
-    (cond
-      ((null vk) (xa-gtyp-eval-packed-vecn-ext hn argc args_orig arg_vals env state dyn))
-      ((equal argc 2)
-       (if (equal (sub hn (- (len hn) 5) (len hn)) "-make")
-         (let ((nlit (car args_orig))
-               (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-           (if (xa-vecn-len-ok-p nlit)
-             (cons (xa-gtyp-mk-vn-k vk (xa-vecn-packed-elem vk) nlit 'inf) dyn1)
-             (cons vk dyn1)))
-         (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-           (if (null (xa-gtyp-vn-p t0))
-             nil
-             (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
-                    (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
-               (cons (xa-vecn-packed-elem vk) dyn1))))))
-      (t
-       (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-         (if (null (xa-gtyp-vn-p t0))
-           nil
-           (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
-                  (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
-             (cons t0 dyn1))))))))
-
-;; Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
-;; `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
-;; length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
-;; `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
-(def xa-gtyp-eval-packed-vecn-ext (hn argc args_orig arg_vals env state dyn)
-  (let ((fk (xa-gtyp-packed-fromlist-kind hn argc)))
-    (if (not (null fk))
-      (let ((nlit (xa-gtyp-lit-list-len (car args_orig) env state))
-            (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-        (if (and (not (null nlit)) (xa-vecn-len-ok-p nlit))
-          (cons (xa-gtyp-mk-vn-k fk (xa-vecn-packed-elem fk) nlit 'inf) dyn1)
-          (cons fk dyn1)))
-      (let ((kk (xa-gtyp-packed-keeplen-kind hn argc))
-            (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-        (if (or (null kk) (null (xa-gtyp-vn-p t0)) (null (equal (nth 1 t0) kk)))
-          nil
-          (let ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-            (cons (xa-gtyp-mk-vn-k kk (xa-vecn-packed-elem kk) (nth 3 t0) 'inf) dyn1)))))))
 
 ;; Explicit-stack test for effect information anywhere inside an instantiated type term: a function type
 ;; carrying a non-empty effect annotation, or a bare effect argument. Only such a slot needs the precise
@@ -196119,6 +195848,7 @@ uE U2 ^ !uE0 xA8w
 (def xa-gtyp-eval-vecset-struct (hn tp name targs idx tidx tval state dyn)
   (let* ((st0 (vec-ref state 3))
          (tm (xa-sb-get-val (cat " ?typmeta:" name) st0))
+         (_seal (if (null tm) t (xa-ref-vecset-seal hn name)))
          (dyn1 (xa-gtyp-chk-arg-pairs hn (list tidx) (list "i64") state dyn))
          (wide (list "g" "vec" (list nil))))
     (if (and (not (null tm)) (null (nth 3 tm))
@@ -196222,6 +195952,7 @@ uE U2 ^ !uE0 xA8w
 ;; element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 (def xa-gtyp-eval-vecset (hn args_orig arg_vals state dyn)
   (let* ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn)))
+         (_useal (xa-ref-vecset-or-seal hn t0 (vec-ref state 3)))
          (idx (nth 1 args_orig))
          (t1 (nth 1 arg_vals))
          (tval (nth 2 arg_vals)))
@@ -196421,7 +196152,7 @@ uE U2 ^ !uE0 xA8w
 ;; One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
 (def xa-gtyp-quote-join1 (acc hasany val dyn)
   (let* ((subst (car dyn))
-         (d2 (xa-gtyp-strip-vec-tp (xa-gtyp-deref val subst))))
+         (d2 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref val subst)))))
     (cond
       ((eq acc 'init) (list d2 (null d2) dyn))
       ((equal acc "__het__") (list "__het__" hasany dyn))
@@ -196430,7 +196161,7 @@ uE U2 ^ !uE0 xA8w
       ((null d2) (list acc t dyn))
       ((null acc) (list d2 t dyn))
       (t
-       (let ((d1 (xa-gtyp-strip-vec-tp (xa-gtyp-deref acc subst))))
+       (let ((d1 (xa-sym-widen-deep (xa-gtyp-strip-vec-tp (xa-gtyp-deref acc subst)))))
          (cond
            ((and (equal d1 "nil") (equal d2 "nil")) (list "nil" hasany dyn))
            ((equal d1 "nil") (list (xa-gtyp-mk-opt-k d2 t) hasany dyn))
@@ -196468,7 +196199,7 @@ uE U2 ^ !uE0 xA8w
     ((numberp qv)
      (xa-gtyp-quote-cont (xa-gtyp-int-lit-type qv) kstk dyn))
     ((stringp qv) (xa-gtyp-quote-cont "str" kstk dyn))
-    ((symbolp qv) (xa-gtyp-quote-cont "sym" kstk dyn))
+    ((symbolp qv) (xa-gtyp-quote-cont (xa-sym-mk (str qv)) kstk dyn))
     ((pairp qv)
      (cond
        ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit"))
@@ -197492,7 +197223,9 @@ uE U2 ^ !uE0 xA8w
     ((and (pairp tp) (equal (car tp) "u"))
      (xa-gtyp-fresh-uvs-eval (nth 1 tp) tmap uvmap (cons (list 3 (nth 2 tp)) kstk) gid))
     ((xa-gtyp-vn-p tp)
-     (xa-gtyp-fresh-uvs-eval (nth 2 tp) tmap uvmap (cons (list 10 (nth 1 tp) (nth 3 tp) (xa-nth-safe 4 tp)) kstk) gid))
+     (let ((lr (xa-vecn-fresh-len (nth 3 tp) tmap uvmap gid)))
+       (xa-gtyp-fresh-uvs-eval (nth 2 tp) tmap (nth 1 lr)
+         (cons (list 10 (nth 1 tp) (nth 0 lr) (xa-nth-safe 4 tp)) kstk) (nth 2 lr))))
     (t (xa-gtyp-fresh-uvs-cont tp tmap uvmap kstk gid))))
 
 ;; Continuation step of `xa-gtyp-inst-poly-eval` rebuilding instantiated let-polymorphic terms.
@@ -200316,7 +200049,7 @@ uE U2 ^ !uE0 xA8w
 (def xa-gtyp-never-nil-p (tp)
   (cond
     ((stringp tp)
-     (or (xa-typ-is-struct-p tp)
+     (or (xa-typ-is-struct-p tp) (xa-sym-lit-p tp)
        (xa-str-in tp "i64" "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
          "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec")))
     ((null (pairp tp)) nil)
@@ -200877,7 +200610,7 @@ uE U2 ^ !uE0 xA8w
         (8
          (let* ((scrut (vec-ref fr 1))
                 (cls (vec-ref fr 2))
-                (hasdef (vec-ref fr 3))
+                (hasdef (xa-sym-case-chk-eval scrut (xa-gtyp-deref val (car dyn)) cls (vec-ref fr 3) (vec-ref state 6)))
                 (oenv (vec-ref fr 4))
                 (arms (xa-gtyp-push-case-items scrut cls oenv state dyn nil)))
            (if (null arms)
@@ -201237,11 +200970,14 @@ uE U2 ^ !uE0 xA8w
                (let ((cr (xa-gtyp-chk-cond-cls args env exp state dyn rem nil)))
                  (xa-gtyp-chk-loop (cdr cr) state (car cr))))
               (case
-               (let* ((dyn1 (if (pairp args) (cdr (xa-gtyp-eval (car args) env nil state dyn)) dyn))
+               (let* ((sr (if (pairp args) (xa-gtyp-eval (car args) env nil state dyn) (cons nil dyn)))
+                      (dyn1 (cdr sr))
                       (s1
                         (cond
                           ((pairp (cdr args))
-                           (xa-gtyp-chk-case-cls (car args) (cdr args) nil env exp state dyn1 rem))
+                           (xa-gtyp-chk-case-cls (car args) (cdr args)
+                             (xa-sym-case-chk-gen (car args) (xa-gtyp-deref (car sr) (car dyn1)) (cdr args) nil)
+                             env exp state dyn1 rem))
                           ((null exp) rem)
                           (t (cons (list nil env exp) rem)))))
                  (xa-gtyp-chk-loop s1 state dyn1)))
@@ -201835,15 +201571,6 @@ uE U2 ^ !uE0 xA8w
     (and (null (car tt))
       (xa-typ-st-has-only-ho-p (car (cdr tt))))))
 
-;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
-(def xa-parse-uint-str (s idx acc)
-  (if (>= idx (len s))
-    acc
-    (let ((c (- (char-code (sub s idx (+ idx 1))) 48)))
-      (if (and (>= c 0) (<= c 9))
-        (xa-parse-uint-str s (+ idx 1) (+ (* acc 10) c))
-        acc))))
-
 ;; Builds a shadow-proof `__xa_b_*` boolean predicate AST validating non-nullable runtime value `vsym` against `pt`
 ;; (matching `defun` guards on 61-bit fixnum `i64`, `pvec` invariants, plain subtag-104 tuples/boxed structs/ADTs, and raw `f64`/`i64` structs).
 (def xa-inline-type-guard-base (vsym pt st0)
@@ -201867,6 +201594,7 @@ uE U2 ^ !uE0 xA8w
        (list '__xa_b_f64p vsym)))
     ((equal pt "str") (list '__xa_b_stringp vsym))
     ((equal pt "sym") (list '__xa_b_symbolp vsym))
+    ((xa-sym-lit-p pt) (xa-sym-guard-ast vsym (xa-sym-lit-name pt)))
     ((equal pt "pair") (list '__xa_b_pairp vsym))
     ((equal pt "fn") (list '__xa_b_functionp vsym))
     ((equal pt "list") (list 'or (list '__xa_b_null vsym) (list '__xa_b_pairp vsym)))
@@ -201913,17 +201641,17 @@ uE U2 ^ !uE0 xA8w
            (n (xa-typ-vecn-len pt)))
        (cond
          ((equal k "vec")
-          (list 'and (list '__xa_plain_vec_p vsym) (list '__xa_b_fx= (list '__xa_b_vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_plain_vec_p vsym) (list '__xa_b_vec-len vsym) n))
          ((equal k "f64-vec")
-          (list 'and (list '__xa_b_f64-vecp vsym) (list '__xa_b_fx= (list '__xa_b_f64-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_f64-vecp vsym) (list '__xa_b_f64-vec-len vsym) n))
          ((equal k "i64-vec")
-          (list 'and (list '__xa_b_i64-vecp vsym) (list '__xa_b_fx= (list '__xa_b_i64-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_i64-vecp vsym) (list '__xa_b_i64-vec-len vsym) n))
          ((equal k "f32-vec")
-          (list 'and (list '__xa_b_f32-vecp vsym) (list '__xa_b_fx= (list '__xa_b_f32-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_f32-vecp vsym) (list '__xa_b_f32-vec-len vsym) n))
          ((equal k "i32-vec")
-          (list 'and (list '__xa_b_i32-vecp vsym) (list '__xa_b_fx= (list '__xa_b_i32-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_i32-vecp vsym) (list '__xa_b_i32-vec-len vsym) n))
          (t
-          (list 'and (list '__xa_b_u8-vecp vsym) (list '__xa_b_fx= (list '__xa_b_u8-vec-len vsym) n))))))
+          (xa-vecn-guard-and-len (list '__xa_b_u8-vecp vsym) (list '__xa_b_u8-vec-len vsym) n)))))
     ((xa-typ-is-tup-p pt)
      (let ((n (xa-parse-uint-str (sub pt 4 (len pt)) 0 0)))
        (list 'and (list '__xa_plain_vec_p vsym) (list '__xa_b_fx= (list '__xa_b_vec-len vsym) n))))
@@ -216144,6 +215872,2275 @@ uE U2 ^ !uE0 xA8w
     ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst)) d2)
     ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
     (t nil)))
+
+;;; xa_comp_sym.aln -- Wave-T12 literal (singleton) symbol types, closed symbol unions & exhaustive `case`
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; 1. Singleton Symbol Type Descriptors (`"sym:<name>"`)
+;;; ============================================================================
+
+;; Tests whether a normalized type code is the canonical singleton symbol descriptor `"sym:<name>"`, the one
+;; representation both the mono pass and the generic unifier carry for a quoted symbol literal type.
+(def xa-sym-lit-p (tp)
+  (and (stringp tp) (> (len tp) 4) (equal (sub tp 0 4) "sym:")))
+
+;; Exact symbol name a singleton descriptor carries (the `(symbol->string s)` bytes of the literal).
+(def xa-sym-lit-name (tp)
+  (sub tp 4 (len tp)))
+
+;; Builds the canonical singleton descriptor for the symbol named `nm`.
+(def xa-sym-mk (nm)
+  (cat "sym:" nm))
+
+;; Surface spelling of a singleton symbol type for diagnostics (`"sym:get"` reads back as `'get`).
+(def xa-sym-disp (tp)
+  (cat "'" (xa-sym-lit-name tp)))
+
+;; One-way widening of the feature: every singleton symbol type flows into plain `sym` (so no existing `sym`
+;; code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
+(def xa-sym-widen-ok-p (t1 t2)
+  (and (xa-sym-lit-p t1) (equal t2 "sym")))
+
+;; Container element, key and value types, and every type a fresh unification variable absorbs, infer the
+;; widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so
+;; `(list 'a 'b)` stays a `(list sym)` and `(map 'a 1 'b 2)` a `(map sym i64)` exactly as before Wave-T12.
+(def xa-sym-widen-elem (tp)
+  (if (xa-sym-lit-p tp) "sym" tp))
+
+;; Node budget of the deep widening walk, bounding the work one container element type can cost; a term past
+;; the budget is handed back unchanged from that node down, which only ever keeps the shallow widening.
+(def xa-sym-wd-lim () 512)
+
+;; Container constructors whose ARGUMENT positions a literal's inferred element type may widen through: the
+;; builtin covariant product and collection shapes only. `fn`, `pid`, `or`, a rigid `("tp" ...)` parameter, a
+;; `("uv" ...)` variable, a length-indexed `("vn" ...)` term and every user nominal stay opaque, because
+;; widening a contravariant or invariant position would let a value reach a callee that never agreed to take
+;; it (a `(fn ('get) i64)` element of a list must not become a `(fn (sym) i64)`).
+(def xa-sym-wd-ctor-p (c)
+  (xa-str-in c "pair" "tuple" "list" "vec" "pvec" "map" "future"))
+
+;; Tests whether a type term is a parameterized builtin container node (`("g"|"m" ctor (args ...) ...)`) the
+;; widening may descend into. Only the argument list is rewritten; the tag, the constructor name and any
+;; trailing per-slot literal metadata are copied verbatim, so no name slot can be mistaken for a type.
+(def xa-sym-wd-cont-node-p (tp)
+  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 3)
+    (or (equal (car tp) "g") (equal (car tp) "m"))
+    (stringp (nth 1 tp))
+    (xa-sym-wd-ctor-p (nth 1 tp))
+    (pairp (nth 2 tp))))
+
+;; Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
+(def xa-sym-wd-opt-node-p (tp)
+  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "?")))
+
+;; Tests whether a type term is a multi-value `("values" (T ...) ...)` node, whose slots are covariant.
+(def xa-sym-wd-values-node-p (tp)
+  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "values")
+    (pairp (nth 1 tp))))
+
+;; Explicit-stack pre-scan over exactly the nodes the rewriter descends into, so a term that would not change
+;; is returned as is instead of being rebuilt.
+(def xa-sym-wd-has-p (stk n)
+  (cond
+    ((null stk) nil)
+    ((> n (xa-sym-wd-lim)) nil)
+    (t
+     (let ((t0 (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((xa-sym-lit-p t0) t)
+         ((xa-sym-wd-cont-node-p t0) (xa-sym-wd-has-p (xa-rev-prepend (nth 2 t0) rem) (+ n 1)))
+         ((xa-sym-wd-opt-node-p t0) (xa-sym-wd-has-p (cons (nth 1 t0) rem) (+ n 1)))
+         ((xa-sym-wd-values-node-p t0) (xa-sym-wd-has-p (xa-rev-prepend (nth 1 t0) rem) (+ n 1)))
+         (t (xa-sym-wd-has-p rem (+ n 1))))))))
+
+;; Grammar-aware explicit-stack rewriter replacing every singleton symbol descriptor in a covariant container
+;; argument with plain `sym`. Frame kind 0 rebuilds a container's argument list, 1 a `("?" ...)` node and 2 a
+;; `("values" ...)` node; every other term, including a closed symbol union, is handed back untouched.
+(def xa-sym-wd-ev (tp kstk n)
+  (cond
+    ((> n (xa-sym-wd-lim)) (xa-sym-wd-cont tp kstk n))
+    ((xa-sym-lit-p tp) (xa-sym-wd-cont "sym" kstk (+ n 1)))
+    ((xa-sym-wd-cont-node-p tp)
+     (let ((as (nth 2 tp)))
+       (xa-sym-wd-ev (car as)
+         (cons (list 0 (car tp) (nth 1 tp) nil (cdr as) (cdr (cdr (cdr tp)))) kstk) (+ n 1))))
+    ((xa-sym-wd-opt-node-p tp)
+     (xa-sym-wd-ev (nth 1 tp) (cons (list 1 (cdr (cdr tp))) kstk) (+ n 1)))
+    ((xa-sym-wd-values-node-p tp)
+     (let ((ts (nth 1 tp)))
+       (xa-sym-wd-ev (car ts) (cons (list 2 nil (cdr ts) (cdr (cdr tp))) kstk) (+ n 1))))
+    (t (xa-sym-wd-cont tp kstk (+ n 1)))))
+
+;; Continuation step of the deep widening rewriter, filling one slot of the node on top of the frame stack and
+;; rebuilding that node once its last slot is done.
+(def xa-sym-wd-cont (val kstk n)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let ((ndone (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (pairp todo)
+             (xa-sym-wd-ev (car todo) (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr todo) (nth 5 fr)) rem) n)
+             (xa-sym-wd-cont
+               (cons (nth 1 fr) (cons (nth 2 fr) (cons (reverse ndone) (nth 5 fr)))) rem n))))
+        ((equal kind 1)
+         (xa-sym-wd-cont (cons "?" (cons val (nth 1 fr))) rem n))
+        (t
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (pairp todo)
+             (xa-sym-wd-ev (car todo) (cons (list 2 ndone (cdr todo) (nth 3 fr)) rem) n)
+             (xa-sym-wd-cont (cons "values" (cons (reverse ndone) (nth 3 fr))) rem n))))))))
+
+;; Deep form of `xa-sym-widen-elem` for container element, key and value types: a literal pair, tuple or
+;; nested covariant container of quoted symbols infers the same widened `sym` slots it did before Wave-T12, so
+;; `(list (cons 'x 'fix) (cons 'y 'total))` stays one `(list (pair sym sym))` instead of splitting into a
+;; heterogeneous list. A closed symbol union is an annotation's type, never a literal's, so it is left exact,
+;; and so is every contravariant, invariant or opaque position (`xa-sym-wd-ctor-p`).
+(def xa-sym-widen-deep (tp)
+  (cond
+    ((xa-sym-lit-p tp) "sym")
+    ((null (pairp tp)) tp)
+    ((null (xa-sym-wd-has-p (list tp) 0)) tp)
+    (t (xa-sym-wd-ev tp nil 0))))
+
+;; Coarse mono-pass symbol compatibility: plain `sym` and a singleton interoperate in BOTH directions, because
+;; the legacy pass has no flow-sensitive narrowing; `xa-gtyp-check-mod-lim` applies the one-way rule precisely.
+(def xa-sym-mono-compat-p (t1 t2)
+  (or (and (xa-sym-lit-p t1) (equal t2 "sym"))
+    (and (equal t1 "sym") (xa-sym-lit-p t2))))
+
+;; Runtime kind a singleton descriptor behaves as, so predicate narrowing and union partitioning keep
+;; treating `'get` as a `sym` (`nil` for every other type code).
+(def xa-sym-kind (m)
+  (if (xa-sym-lit-p m) "sym" nil))
+
+;; Tests whether a string already occurs in a plain list of strings.
+(def xa-sym-str-member-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xa-sym-str-member-p s (cdr xs)))))
+
+;; Tests whether every member of a union member list is a singleton symbol type, which is what makes the
+;; union closed enough for exhaustive `case` checking.
+(def xa-sym-all-lit-p (ms)
+  (cond
+    ((null ms) nil)
+    ((null (xa-sym-lit-p (car ms))) nil)
+    ((null (cdr ms)) t)
+    (t (xa-sym-all-lit-p (cdr ms)))))
+
+;; Tests whether a union member list holds the singleton named `nm`.
+(def xa-sym-name-member-p (nm ms)
+  (cond
+    ((null ms) nil)
+    ((and (xa-sym-lit-p (car ms)) (equal (xa-sym-lit-name (car ms)) nm)) t)
+    (t (xa-sym-name-member-p nm (cdr ms)))))
+
+;; Member list with the singleton named `nm` removed, used by false-branch `(eq x 'nm)` narrowing.
+(def xa-sym-drop-name (ms nm acc)
+  (cond
+    ((null ms) (reverse acc))
+    ((and (xa-sym-lit-p (car ms)) (equal (xa-sym-lit-name (car ms)) nm))
+     (xa-sym-drop-name (cdr ms) nm acc))
+    (t (xa-sym-drop-name (cdr ms) nm (cons (car ms) acc)))))
+
+;; Closed singleton symbol members of a GENERIC-pass type (`"sym:x"` or `("or" (...))`), else `nil`.
+(def xa-sym-members-gen (tp)
+  (cond
+    ((xa-sym-lit-p tp) (list tp))
+    ((and (pairp tp) (equal (car tp) "or") (xa-sym-all-lit-p (nth 1 tp))) (nth 1 tp))
+    (t nil)))
+
+;; Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
+(def xa-sym-members-mono (tp)
+  (cond
+    ((xa-sym-lit-p tp) (list tp))
+    ((and (pairp tp) (eq (car tp) 'or) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
+    (t nil)))
+
+;; Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
+;; descriptors a long chain of symbol-returning branches can build.
+(def xa-sym-join-lim () 24)
+
+;; Folds one member list into a reversed deduplicated accumulator.
+(def xa-sym-union-add (ms acc)
+  (cond
+    ((null ms) acc)
+    ((xa-sym-str-member-p (car ms) acc) (xa-sym-union-add (cdr ms) acc))
+    (t (xa-sym-union-add (cdr ms) (cons (car ms) acc)))))
+
+;; Deduplicated union of two singleton member lists in first-seen order.
+(def xa-sym-union2 (a b)
+  (reverse (xa-sym-union-add b (xa-sym-union-add a nil))))
+
+;; Tests whether a generic-pass type is plain `sym` or a closed singleton symbol type or union, the family a
+;; symbol branch join stays inside.
+(def xa-sym-symish-p (tp)
+  (or (equal tp "sym") (not (null (xa-sym-members-gen tp)))))
+
+;; Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
+;; to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
+;; `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
+(def xa-sym-join-gen (d1 d2)
+  (cond
+    ((and (equal d1 "sym") (xa-sym-symish-p d2)) "sym")
+    ((and (equal d2 "sym") (xa-sym-symish-p d1)) "sym")
+    (t
+     (let ((a (xa-sym-members-gen d1))
+           (b (xa-sym-members-gen d2)))
+       (if (or (null a) (null b))
+         nil
+         (let ((ms (xa-sym-union2 a b)))
+           (cond
+             ((> (xa-list-len ms) (xa-sym-join-lim)) "sym")
+             ((null (cdr ms)) (car ms))
+             (t (list "or" ms)))))))))
+
+;; Branch-join result for the generic join's union arm: the exact closed symbol union when both sides are
+;; symbol types, else the ordinary `(or d1 d2)` descriptor.
+(def xa-sym-join-or (d1 d2)
+  (let ((sj (xa-sym-join-gen d1 d2)))
+    (if (null sj) (xa-gtyp-mk-or (list d1 d2)) sj)))
+
+;;; ============================================================================
+;;; 2. Quoted Symbol Literals in Type Position
+;;; ============================================================================
+
+;; Recognizes `(quote <x>)` written in a type position; the reader parses `'ok` into exactly this shape.
+(def xa-sym-type-quote-p (typ)
+  (and (pairp typ)
+    (symbolp (car typ))
+    (equal (string-downcase (str (car typ))) "quote")
+    (pairp (cdr typ))
+    (null (cdr (cdr typ)))))
+
+;; Exact symbol name of a quoted type literal, rejecting every non-symbol quote (`'123`, `'"s"`, `'(a b)`,
+;; `'nil`, `'t`) and the EMPTY pipe-quoted symbol `'||` with a `Type error`, because only a non-empty symbol
+;; names a singleton symbol type (`alien-verify` and `alien-lean` reject `'||` the same way).
+(def xa-sym-type-quote-name (typ)
+  (let ((qv (nth 1 typ)))
+    (cond
+      ((null qv) (error "Type error: invalid quoted type 'nil, expected a symbol literal"))
+      ((eq qv t) (error "Type error: invalid quoted type 't, expected a symbol literal"))
+      ((and (symbolp qv) (> (len (str qv)) 0)) (str qv))
+      (t
+       (error
+         (cat "Type error: invalid quoted type '"
+           (cat (format-sexp qv) ", expected a symbol literal")))))))
+
+;; Normalizes a quoted symbol type annotation to its canonical `"sym:<name>"` runtime descriptor.
+(def xa-sym-type-quote-norm (typ)
+  (xa-sym-mk (xa-sym-type-quote-name typ)))
+
+;; Singleton symbol names of a union's member list, in source order; every other member is skipped, so a
+;; repeat is caught whether or not the union is closed, exactly as `alien-lean` catches it.
+(def xa-sym-union-lit-names (ms acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (xa-sym-union-lit-names (cdr ms)
+      (if (xa-sym-type-quote-p (car ms))
+        (cons (xa-sym-type-quote-name (car ms)) acc)
+        acc))))
+
+;; First name of `names` that already appeared, or nil when they are pairwise distinct.
+(def xa-sym-first-dup (names seen)
+  (cond
+    ((null names) nil)
+    ((not (null (xa-sb-has-p (car names) seen))) (car names))
+    (t (xa-sym-first-dup (cdr names) (xa-avl-put (car names) t seen)))))
+
+;; Rejects a union that repeats a singleton symbol member. The reader folds symbol case, so `'ok` and `'OK`
+;; are one and the same member and `(or 'ok 'OK)` is the same mistake as `(or 'ok 'ok)`: the second arm is
+;; unreachable, and `case` exhaustiveness over the union would otherwise count one member twice. The
+;; wording matches `alien-verify` and `alien-lean`, so all three tools reject the same source.
+(def xa-sym-chk-union-dups (ms)
+  (let ((dup (xa-sym-first-dup (xa-sym-union-lit-names ms nil) nil)))
+    (if (null dup)
+      t
+      (error
+        (cat "Type error: duplicate member '"
+          (cat dup (cat " in singleton symbol union " (format-sexp (cons 'or ms)))))))))
+
+;;; ============================================================================
+;;; 3. Runtime Guard Lowering
+;;; ============================================================================
+
+;; Runtime guard predicate of a singleton descriptor: the value must be a symbol AND `eq` to that exact
+;; symbol, so a wrong symbol and every non-symbol both trap with `Runtime type error`.
+(def xa-sym-guard-ast (vsym nm)
+  (list 'and
+    (list '__xa_b_symbolp vsym)
+    (list '__xa_b_eq vsym (list 'quote (string-to-symbol nm)))))
+
+;; Guard predicate for a normalized type code when (and only when) it is a singleton symbol descriptor.
+(def xa-sym-guard-for (vsym pt)
+  (if (xa-sym-lit-p pt) (xa-sym-guard-ast vsym (xa-sym-lit-name pt)) nil))
+
+;;; ============================================================================
+;;; 4. Flow-Sensitive `(eq x 'name)` / `(equal x 'name)` Narrowing
+;;; ============================================================================
+
+;; Symbol name of a `(quote <sym>)` VALUE expression, or `nil` for every other expression, so an equality
+;; test against a quoted symbol literal can narrow the other operand.
+(def xa-sym-quote-expr-name (e)
+  (if (null (xa-sym-type-quote-p e))
+    nil
+    (let ((qv (nth 1 e)))
+      (if (and (symbolp qv) (not (null qv)) (not (eq qv t))) (str qv) nil))))
+
+;; Positive `(eq x 'name)` narrowing of a plain `sym` (or still-unknown) local to the singleton it must hold,
+;; matching the mono pass (`xa-typ-pred-refine-one`), which narrows an `any` local the same way.
+(def xa-sym-narrow-wide (cur nm truth)
+  (if (and truth (or (null cur) (equal cur "sym") (equal cur "__err__")))
+    (cons t (xa-sym-mk nm))
+    nil))
+
+;; Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
+;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
+(def xa-sym-narrow-in (cur nm truth)
+  (let ((ms (xa-sym-members-gen cur)))
+    (cond
+      ((null ms) (xa-sym-narrow-wide cur nm truth))
+      (truth
+       (if (xa-sym-name-member-p nm ms) (cons t (xa-sym-mk nm)) (cons t "__err__")))
+      (t
+       (let ((rest (xa-sym-drop-name ms nm nil)))
+         (cond
+           ((equal (xa-list-len rest) (xa-list-len ms)) nil)
+           ((null rest) (cons t "__err__"))
+           ((null (cdr rest)) (cons t (car rest)))
+           (t (cons t (list "or" rest)))))))))
+
+;; Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
+;; `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
+(def xa-sym-narrow-eq (cur nm truth)
+  (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
+         (inner (if isopt (nth 1 cur) cur))
+         (r (xa-sym-narrow-in inner nm truth)))
+    (cond
+      ((null r) nil)
+      ((and isopt (null truth)) (cons t (xa-gtyp-mk-opt (cdr r))))
+      (t r))))
+
+;; Splits an unshadowed 2-argument `eq`/`equal` test into `(local-name . symbol-name)` when exactly one side
+;; is a quoted symbol literal and the other an unmutated local variable, else `nil`.
+(def xa-sym-eq-test-pair (args mset)
+  (let* ((a (car args))
+         (b (nth 1 args))
+         (an (xa-sym-quote-expr-name a))
+         (bn (xa-sym-quote-expr-name b))
+         (v (cond
+              ((and (null an) (not (null bn))) a)
+              ((and (null bn) (not (null an))) b)
+              (t nil)))
+         (nm (if (null an) bn an)))
+    (if (or (null nm) (null v) (null (symbolp v)) (not (null (xa-sb-has-p (str v) mset))))
+      nil
+      (cons (str v) nm))))
+
+;; Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
+;; unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
+(def xa-sym-mono-eq-fact (hn args env funs mset)
+  (cond
+    ((null (xa-str-in (xa-bi-name hn) "eq" "equal")) nil)
+    ((and (null (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs))) nil)
+    ((null (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))) nil)
+    (t
+     (let ((pr (xa-sym-eq-test-pair args mset)))
+       (if (or (null pr) (null (xa-sb-has-p (car pr) env)))
+         nil
+         (cons (car pr) (xa-sym-mk (cdr pr))))))))
+
+;; Refines the flow environment of one branch of an `(eq x 'name)` / `(equal x 'name)` test, leaving it
+;; untouched when the test names no unmutated local or the local's type learns nothing.
+(def xa-sym-narrow-eq-env (args env state dyn truth)
+  (let ((pr (xa-sym-eq-test-pair args (vec-ref state 4))))
+    (if (null pr)
+      env
+      (let ((hit (xa-avl-get (car pr) (car env))))
+        (if (null hit)
+          env
+          (let ((r (xa-sym-narrow-eq (xa-gtyp-deref (cdr hit) (car dyn)) (cdr pr) truth)))
+            (if (null r) env (xa-gtyp-env-put (car pr) (cdr r) env))))))))
+
+;;; ============================================================================
+;;; 5. Exhaustive `case` Checking
+;;; ============================================================================
+
+;; Surface spelling of a closed singleton symbol scrutinee type for the Wave-T12 `case` diagnostics.
+(def xa-sym-desc-disp (ms)
+  (if (and (pairp ms) (null (cdr ms)))
+    (xa-sym-disp (car ms))
+    (cat "(or" (cat (xa-sym-disp-join ms "") ")"))))
+
+;; Appends space-separated surface spellings of every singleton member onto `acc`.
+(def xa-sym-disp-join (ms acc)
+  (if (null ms)
+    acc
+    (xa-sym-disp-join (cdr ms) (cat acc (cat " " (xa-sym-disp (car ms)))))))
+
+;; Keys a `case` clause head names: a bare atom head is one key, a list head is its key list.
+(def xa-sym-case-keys (hd)
+  (if (pairp hd) hd (list hd)))
+
+;; Displays one `case` key for the unreachable-arm diagnostic (`'geet` for a symbol, the raw datum else).
+(def xa-sym-key-disp (k)
+  (if (symbolp k) (cat "'" (str k)) (format-sexp k)))
+
+;; Tests whether a `case` clause is the `else`/`t` catch-all arm.
+(def xa-sym-case-def-p (cl)
+  (and (pairp cl) (pairp (cdr cl)) (xa-case-is-def-head-p (car cl))))
+
+;; A `case` key is an UNEVALUATED datum, so a quoted symbol key `'get` compares against the two-element list
+;; `(quote get)` and can never match a symbol scrutinee; it is rejected with the spelling the author meant.
+(def xa-sym-quoted-key-err (k)
+  (let ((qn (xa-sym-quote-expr-name k)))
+    (error
+      (cat "Type error: quoted case key '"
+        (cat qn (cat " cannot match symbol scrutinee; write bare key (" (cat qn ")")))))))
+
+;; Validates one clause's keys against the scrutinee's closed members, raising `quoted case key`,
+;; `duplicate case arm` and `unreachable case arm` with the exact Wave-T12 wording, and returns the
+;; extended covered-name list.
+(def xa-sym-case-keys-scan (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (cond
+        ((and (null nm) (not (null (xa-sym-quote-expr-name k)))) (xa-sym-quoted-key-err k))
+        ((or (null nm) (null (xa-sym-name-member-p nm ms)))
+         (error
+           (cat "Type error: unreachable case arm "
+             (cat (xa-sym-key-disp k) (cat " not in " (xa-sym-desc-disp ms))))))
+        ((xa-sym-str-member-p nm covered)
+         (error (cat "Type error: duplicate case arm '" nm)))
+        (t (xa-sym-case-keys-scan (cdr ks) ms (cons nm covered)))))))
+
+;; Collects one clause's keys WITHOUT raising, used by the inference probe that only needs coverage.
+(def xa-sym-case-keys-safe (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (xa-sym-case-keys-safe (cdr ks) ms
+        (if (and (not (null nm)) (xa-sym-name-member-p nm ms)) (cons nm covered) covered)))))
+
+;; Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
+;; `(covered-names . has-catch-all)`; `safe` suppresses the diagnostics for the non-raising probe.
+(def xa-sym-case-scan (cls ms covered hasdef safe)
+  (cond
+    ((null cls) (cons covered hasdef))
+    ((null (pairp (car cls))) (cons covered hasdef))
+    ((xa-sym-case-def-p (car cls)) (xa-sym-case-scan (cdr cls) ms covered t safe))
+    ((null (pairp (cdr (car cls)))) (cons covered hasdef))
+    (t
+     (let ((ks (xa-sym-case-keys (car (car cls)))))
+       (xa-sym-case-scan (cdr cls) ms
+         (if safe
+           (xa-sym-case-keys-safe ks ms covered)
+           (xa-sym-case-keys-scan ks ms covered))
+         hasdef safe)))))
+
+;; First member of the scrutinee's closed union no arm covers, or `nil` when every member is matched.
+(def xa-sym-case-missing (ms covered)
+  (cond
+    ((null ms) nil)
+    ((xa-sym-str-member-p (xa-sym-lit-name (car ms)) covered) (xa-sym-case-missing (cdr ms) covered))
+    (t (car ms))))
+
+;; A literal `(quote ...)` scrutinee keeps the legacy `case` behaviour: its singleton type IS the literal, so
+;; every other arm would read as unreachable, which is noise rather than a bug in the program.
+(def xa-sym-case-scrut-ok-p (scrut)
+  (null (xa-sym-type-quote-p scrut)))
+
+;; Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
+;; and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all).
+(def xa-sym-case-verify (ms cls)
+  (let* ((sc (xa-sym-case-scan cls ms nil nil nil))
+         (miss (xa-sym-case-missing ms (car sc))))
+    (cond
+      ((null miss) t)
+      ((not (null (cdr sc))) t)
+      (t
+       (error
+         (cat "Type error: non-exhaustive case on "
+           (cat (xa-sym-desc-disp ms) (cat ": missing " (xa-sym-disp miss)))))))))
+
+;; Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
+;; (returning `t`) without turning a speculative inference round into a compile error.
+(def xa-sym-case-exh-p (ms cls)
+  (let ((sc (xa-sym-case-scan cls ms nil nil t)))
+    (or (not (null (cdr sc))) (null (xa-sym-case-missing ms (car sc))))))
+
+;; Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
+;; whether the form is total; every other scrutinee keeps the caller's `hasdef`.
+(def xa-sym-case-chk-gen (scrut vt cls hasdef)
+  (if (or (not (null hasdef)) (null (xa-sym-case-scrut-ok-p scrut)))
+    hasdef
+    (let ((ms (xa-sym-members-gen vt)))
+      (if (null ms) hasdef (xa-sym-case-verify ms cls)))))
+
+;; Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
+(def xa-sym-case-exh-gen (scrut vt cls hasdef)
+  (if (or (not (null hasdef)) (null (xa-sym-case-scrut-ok-p scrut)))
+    hasdef
+    (let ((ms (xa-sym-members-gen vt)))
+      (if (null ms) hasdef (xa-sym-case-exh-p ms cls)))))
+
+;; Expression-position entry of the generic pass. A `case` in value position is reached through
+;; `xa-gtyp-eval`, which must raise the same missing / unreachable / quoted-key diagnostics the statement
+;; position raises; only a SPECULATIVE inference round (`isinf`, the return-type fixpoint and the bottom
+;; probe, which re-run a body and throw the result away) keeps the non-raising probe, so a round that is
+;; discarded can never fail a build.
+(def xa-sym-case-chk-eval (scrut vt cls hasdef isinf)
+  (if (null isinf)
+    (xa-sym-case-chk-gen scrut vt cls hasdef)
+    (xa-sym-case-exh-gen scrut vt cls hasdef)))
+
+;; Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
+;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check.
+(def xa-sym-case-exh-mono (scrut cls env state)
+  (if (null (xa-sym-case-scrut-ok-p scrut))
+    nil
+    (let ((ms (xa-sym-members-mono (xa-typ-infer-val scrut env state))))
+      (if (null ms) nil (xa-sym-case-verify ms cls)))))
+
+;;; ============================================================================
+;;; 6. Mono-Pass Compatibility Helpers (relocated from `xa_comp_mac.aln`)
+;;; ============================================================================
+
+;; Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
+;; length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
+;; precise length agreement is enforced by the generic checker.
+(def xa-typ-vecn-compat-p (t1 t2)
+  (let ((k1 (xa-typ-vecn-kind t1))
+        (k2 (xa-typ-vecn-kind t2)))
+    (cond
+      ((and (not (null k1)) (not (null k2))) (equal k1 k2))
+      ((not (null k1))
+       (or (equal t2 k1)
+         (and (equal k1 "vec") (or (xa-typ-is-tup-p t2) (xa-typ-is-struct-p t2)))))
+      (t
+       (or (equal t1 k2)
+         (and (equal k2 "vec") (or (xa-typ-is-tup-p t1) (xa-typ-is-struct-p t1))))))))
+
+;; Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
+;; nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
+(def xa-typ-nil-ok-some-p (ms)
+  (cond
+    ((null ms) nil)
+    ((or (equal (car ms) "nil") (equal (car ms) "bool") (equal (car ms) "list")
+       (xa-typ-is-opt-p (car ms))
+       (and (pairp (car ms)) (eq (car (car ms)) 'opt)))
+     t)
+    (t (xa-typ-nil-ok-some-p (cdr ms)))))
+
+;; Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+;; keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+(def xa-typ-compat-into-some-p (ms ta)
+  (cond
+    ((null ms) nil)
+    ((xa-typ-compat-p ta (car ms)) t)
+    (t (xa-typ-compat-into-some-p (cdr ms) ta))))
+
+;; Tests whether any member of a union descriptor is mono-compatible with `tk`.
+(def xa-typ-compat-some-p (ms tk)
+  (cond
+    ((null ms) nil)
+    ((xa-typ-compat-p (car ms) tk) t)
+    (t (xa-typ-compat-some-p (cdr ms) tk))))
+
+;;; ============================================================================
+;;; 7. Numeric Widening Lattice (relocated from `xa_comp_types.aln`)
+;;; ============================================================================
+
+;; Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+;; joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+;; `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+(def xa-gtyp-num-widen-ok-p (t1 t2)
+  (cond
+    ((equal t2 "num") (xa-str-in t1 "i64" "int" "f64" "num"))
+    ((equal t2 "int") (xa-str-in t1 "i64" "int"))
+    (t nil)))
+
+;; Tests whether a normalized base name is one of the four numeric scalars.
+(def xa-gtyp-num-base-p (s)
+  (xa-str-in s "i64" "int" "f64" "num"))
+
+;; Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+;; legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+(def xa-gtyp-num-join-base (s1 s2)
+  (cond
+    ((null (and (xa-gtyp-num-base-p s1) (xa-gtyp-num-base-p s2))) nil)
+    ((and (null (xa-str-in s1 "int" "num")) (null (xa-str-in s2 "int" "num"))) nil)
+    ((and (xa-str-in s1 "i64" "int") (xa-str-in s2 "i64" "int")) "int")
+    (t "num")))
+
+;;; ============================================================================
+;;; xa_comp_vecn.aln -- Length-indexed vector types (Wave-T9B literals, Wave-T12
+;;; polymorphic lengths).
+;;;
+;;; Section 1: vector kinds, runtime descriptors and literal lengths.
+;;; Section 2: symbolic (generic-parameter) lengths.
+;;; Section 3: surface parsing, validation and signature role checking.
+;;; Section 4: generic-unifier length terms and length unification.
+;;; Section 5: packed builtin length refinement.
+;;; Section 6: runtime entry guards for a shared symbolic length.
+;;; ============================================================================
+
+;;; ----------------------------------------------------------------------------
+;;; Section 1: kinds, descriptors and literal lengths
+;;; ----------------------------------------------------------------------------
+
+;; Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
+;; itself so `(f64-vec N)` takes only the compile-time length.
+(def xa-vecn-packed-kind-p (s)
+  (or (equal s "f64-vec")
+    (equal s "i64-vec")
+    (equal s "f32-vec")
+    (equal s "i32-vec")
+    (equal s "u8-vec")))
+
+;; Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
+;; every static length computation (index bounds, descriptor strings) assumes.
+(def xa-vecn-max-len () 1048576)
+
+;; Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
+(def xa-vecn-len-ok-p (n)
+  (and (numberp n) (null (f64p n)) (>= n 0) (<= n (xa-vecn-max-len))))
+
+;; Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes).
+(def xa-vecn-packed-elem (kind)
+  (if (or (equal kind "f64-vec") (equal kind "f32-vec")) "f64" "i64"))
+
+;; Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
+;; the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
+(def xa-vecn-desc-pfx (kind)
+  (cond
+    ((equal kind "vec") "vecn:")
+    ((equal kind "f64-vec") "f64vn:")
+    ((equal kind "i64-vec") "i64vn:")
+    ((equal kind "f32-vec") "f32vn:")
+    ((equal kind "i32-vec") "i32vn:")
+    (t "u8vn:")))
+
+;; Builds the runtime descriptor string of a length-indexed vector type. A literal length prints as its
+;; decimal count and a Wave-T12 symbolic length as the `"#name"` suffix `xa-vecn-sym-suffix` produced.
+(def xa-vecn-desc (kind n)
+  (cat (xa-vecn-desc-pfx kind) (str n)))
+
+;; Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code.
+(def xa-typ-vecn-kind (tp)
+  (cond
+    ((or (null (stringp tp)) (< (len tp) 6)) nil)
+    ((equal (sub tp 0 5) "vecn:") "vec")
+    ((equal (sub tp 0 6) "f64vn:") "f64-vec")
+    ((equal (sub tp 0 6) "i64vn:") "i64-vec")
+    ((equal (sub tp 0 6) "f32vn:") "f32-vec")
+    ((equal (sub tp 0 6) "i32vn:") "i32-vec")
+    ((equal (sub tp 0 5) "u8vn:") "u8-vec")
+    (t nil)))
+
+;; Tests whether a runtime descriptor string is length-indexed.
+(def xa-typ-is-vecn-p (tp)
+  (not (null (xa-typ-vecn-kind tp))))
+
+;; Length suffix of a length-indexed runtime descriptor string (the text after the kind prefix), or `nil`.
+(def xa-vecn-desc-suffix (tp)
+  (let ((k (xa-typ-vecn-kind tp)))
+    (if (null k) nil (sub tp (len (xa-vecn-desc-pfx k)) (len tp)))))
+
+;; Parses the LITERAL declared length out of a length-indexed runtime descriptor string. A Wave-T12
+;; symbolic length has no statically known count, so it reads as `nil` rather than a bogus zero.
+(def xa-typ-vecn-len (tp)
+  (let ((suf (xa-vecn-desc-suffix tp)))
+    (cond
+      ((null suf) nil)
+      ((xa-vecn-sym-suffix-p suf) nil)
+      (t (xa-parse-uint-str suf 0 0)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 2: symbolic (generic-parameter) lengths
+;;; ----------------------------------------------------------------------------
+
+;; Byte code of the marker that opens a symbolic length suffix, chosen because `#` can never begin the
+;; decimal count a Wave-T9B literal descriptor carries.
+(def xa-vecn-sym-mark () 35)
+
+;; Encodes a declared length parameter name as the descriptor suffix `"#name"`.
+(def xa-vecn-sym-suffix (nm)
+  (cat "#" nm))
+
+;; Tests whether a descriptor length suffix names a generic parameter rather than a literal count.
+(def xa-vecn-sym-suffix-p (suf)
+  (and (stringp suf) (> (len suf) 1) (equal (at suf 0) (xa-vecn-sym-mark))))
+
+;; Name of the symbolic length carried by a runtime descriptor string, or `nil` when its length is literal
+;; or the string is not a length-indexed descriptor at all.
+(def xa-vecn-desc-sym-name (tp)
+  (let ((suf (xa-vecn-desc-suffix tp)))
+    (if (xa-vecn-sym-suffix-p suf) (sub suf 1 (len suf)) nil)))
+
+;; Lowercased name of a symbolic length type argument, or `nil` when the argument cannot name one: an
+;; effect token, a reserved built-in type name and a numeric type name all stay out of the length slot.
+(def xa-vecn-len-sym-name (x)
+  (if (null (symbolp x))
+    nil
+    (let ((s (string-downcase (str x))))
+      (cond
+        ((equal (len s) 0) nil)
+        ((equal (at s 0) 33) nil)
+        ((xa-builtin-type-name-p s) nil)
+        ((xa-numeric-type-name-p s) nil)
+        (t s)))))
+
+;; Tests whether a parsed length argument is a symbolic parameter rather than an integer literal.
+(def xa-vecn-len-sym-p (x)
+  (not (null (xa-vecn-len-sym-name x))))
+
+;; Tests whether a type argument may sit in a vector length slot at all, the shape test `xa-vecn-parse`
+;; applies before any declaration lookup: an integer literal, or a plausible parameter name.
+(def xa-vecn-len-arg-p (x)
+  (or (xa-vecn-int-lit-p x) (xa-vecn-len-sym-p x)))
+
+;; Reports whether a symbolic length name is declared, by the enclosing header's own type parameters or
+;; (where the caller admits them) by any generic declaration in scope.
+(def xa-vecn-len-declared-p (nm stbl isstypes tpset allow_alltp)
+  (or (and (not (null tpset)) (not (null (xa-sb-has-p nm tpset))))
+    (and (not (null allow_alltp)) (not (null (xa-all-tparams-has-p nm stbl isstypes))))))
+
+;; Acceptance test for a length argument in the syntactic type-expression validator: a literal inside the
+;; budget, or a symbolic name the enclosing signature declared.
+(def xa-vecn-len-arg-ok-p (raw stbl isstypes tpset allow_alltp)
+  (let ((nm (xa-vecn-len-sym-name raw)))
+    (if (null nm)
+      (xa-vecn-len-ok-p raw)
+      (xa-vecn-len-declared-p nm stbl isstypes tpset allow_alltp))))
+
+;; Validated length of a parsed length-indexed vector type: a literal stays its own count and a declared
+;; parameter becomes its `"#name"` suffix. An undeclared name is the Wave-T12 compile-time rejection, named
+;; so the fix (adding it to the generic header) is obvious.
+(def xa-vecn-norm-len (pr typ stbl isstypes tpset allow_alltp)
+  (let ((nm (xa-vecn-len-sym-name (nth 2 pr))))
+    (cond
+      ((null nm) (xa-vecn-check-len pr typ))
+      ((xa-vecn-len-declared-p nm stbl isstypes tpset allow_alltp) (xa-vecn-sym-suffix nm))
+      (t
+       (error
+         (cat "Type error: undeclared length parameter "
+           (cat (str (nth 2 pr))
+             (cat " in " (cat (format-sexp typ)
+               "; declare it in the generic header, as (def (f N) ((v (f64-vec N))) ...)")))))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 3: surface parsing, validation and signature role checking
+;;; ----------------------------------------------------------------------------
+
+;; Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
+;; length-indexed vector instead of the historical wrong-arity diagnostic.
+(def xa-vecn-int-lit-p (n)
+  (and (numberp n) (null (f64p n))))
+
+;; Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
+;; returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`. `raw-N` is an
+;; integer literal or, since Wave-T12, a symbolic length parameter name.
+(def xa-vecn-parse (typ)
+  (if (or (null (pairp typ)) (null (symbolp (car typ))) (null (xa-proper-list-p typ)))
+    nil
+    (let* ((raw (string-downcase (str (car typ))))
+           (kind (if (and (> (len raw) 1) (equal (at raw 0) 33)) (sub raw 1 (len raw)) raw))
+           (args (cdr typ))
+           (argc (xa-list-len args)))
+      (cond
+        ((and (equal kind "vec") (equal argc 2) (xa-vecn-len-arg-p (nth 1 args)))
+         (list kind (nth 0 args) (nth 1 args)))
+        ((and (xa-vecn-packed-kind-p kind) (equal argc 1) (xa-vecn-len-arg-p (nth 0 args)))
+         (list kind nil (nth 0 args)))
+        (t nil)))))
+
+;; Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
+;; negative or over-budget `N`.
+(def xa-vecn-check-len (pr typ)
+  (let ((n (nth 2 pr)))
+    (if (xa-vecn-len-ok-p n)
+      n
+      (error (cat "Type error: " (cat (nth 0 pr)
+                   (cat " length must be a non-negative integer literal <= 1048576, got " (str (nth 2 pr)))))))))
+
+;; Pushes the type arguments of one type expression onto the role-scan worklist, tagging the length slot of
+;; a length-indexed vector so one walk separates length names from value-type names. A `(fn ...)` type's
+;; first argument is a LIST OF TYPES rather than a constructor application, so its elements are pushed one
+;; by one; any other headless list is pushed element-wise for the same reason.
+(def xa-vecn-roles-push (typ rem)
+  (let ((pr (xa-vecn-parse typ)))
+    (cond
+      ((not (null pr))
+       (let ((rem1 (cons (cons (nth 2 pr) t) rem)))
+         (if (null (nth 1 pr)) rem1 (cons (cons (nth 1 pr) nil) rem1))))
+      ((null (and (pairp typ) (xa-proper-list-p typ))) rem)
+      ((and (symbolp (car typ)) (equal (string-downcase (str (car typ))) "fn") (pairp (cdr typ)))
+       (xa-vecn-roles-push-args (xa-nth-safe 1 typ) (xa-vecn-roles-push-args (cdr (cdr typ)) rem)))
+      ((symbolp (car typ)) (xa-vecn-roles-push-args (cdr typ) rem))
+      (t (xa-vecn-roles-push-args typ rem)))))
+
+;; Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
+(def xa-vecn-roles-push-args (xs rem)
+  (if (null (pairp xs))
+    rem
+    (xa-vecn-roles-push-args (cdr xs) (cons (cons (car xs) nil) rem))))
+
+;; Explicit-stack walk over a signature's type expressions collecting, into two sets, the declared parameter
+;; names used as vector lengths and those used as ordinary value types. Returns `(lens . vals)`.
+(def xa-vecn-roles-loop (stk tpset lens vals)
+  (if (null stk)
+    (cons lens vals)
+    (let* ((it (car stk))
+           (typ (car it))
+           (islen (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((and islen (symbolp typ))
+         (let ((nm (xa-vecn-len-sym-name typ)))
+           (if (and (not (null nm)) (not (null (xa-sb-has-p nm tpset))))
+             (xa-vecn-roles-loop rem tpset (xa-avl-put nm t lens) vals)
+             (xa-vecn-roles-loop rem tpset lens vals))))
+        ((symbolp typ)
+         (let ((s (string-downcase (str typ))))
+           (if (not (null (xa-sb-has-p s tpset)))
+             (xa-vecn-roles-loop rem tpset lens (xa-avl-put s t vals))
+             (xa-vecn-roles-loop rem tpset lens vals))))
+        ((and (pairp typ) (xa-proper-list-p typ))
+         (xa-vecn-roles-loop (xa-vecn-roles-push typ rem) tpset lens vals))
+        (t (xa-vecn-roles-loop rem tpset lens vals))))))
+
+;; Names the first parameter that plays both roles in one signature, or `nil` when none does.
+(def xa-vecn-roles-clash (names vals)
+  (cond
+    ((null names) nil)
+    ((not (null (xa-sb-has-p (car names) vals))) (car names))
+    (t (xa-vecn-roles-clash (cdr names) vals))))
+
+;; Collects the declared type annotations of a `def` parameter list, skipping untyped parameters.
+(def xa-vecn-sig-param-types (ps acc)
+  (cond
+    ((null ps) acc)
+    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (>= (xa-list-len (car ps)) 2))
+     (xa-vecn-sig-param-types (cdr ps) (cons (cons (nth 1 (car ps)) nil) acc)))
+    (t (xa-vecn-sig-param-types (cdr ps) acc))))
+
+;; Collects the `-> RetType` annotations written in a `def` body so the return type joins the role scan.
+(def xa-vecn-sig-ret-types (xs acc)
+  (cond
+    ((null xs) acc)
+    ((and (symbolp (car xs)) (equal (str (car xs)) "->") (pairp (cdr xs)))
+     (xa-vecn-sig-ret-types (cdr (cdr xs)) (cons (cons (nth 1 xs) nil) acc)))
+    (t (xa-vecn-sig-ret-types (cdr xs) acc))))
+
+;; Rejects a generic signature that uses one declared parameter as BOTH a value type variable and a vector
+;; length variable: no instantiation could satisfy both roles, so the header is a mistake rather than a
+;; polymorphic signature. `hi` is the `xa-parse-fn-hdr` record and `args` the whole `def` tail.
+(def xa-vecn-chk-sig-roles (hi args)
+  (let ((tps (nth 2 hi)))
+    (if (null tps)
+      t
+      (let* ((tpset (xa-str-list-to-avl tps nil))
+             (stk (xa-vecn-sig-ret-types (cdr (cdr args)) (xa-vecn-sig-param-types (nth 1 args) nil)))
+             (rr (xa-vecn-roles-loop stk tpset nil nil))
+             (bad (xa-vecn-roles-clash (xa-avl-keys-stk (list (car rr)) nil) (cdr rr))))
+        (if (null bad)
+          t
+          (error
+            (cat "Type error in " (cat (nth 0 hi)
+              (cat ": parameter " (cat bad
+                " is used both as a vector length and as a value type; use two separate parameters"))))))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 4: generic-unifier length terms and length unification
+;;; ----------------------------------------------------------------------------
+
+;; Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`.
+(def xa-gtyp-vn-p (tp)
+  (and (pairp tp) (equal (car tp) "vn")))
+
+;; Constructs the generic-unifier term of a length-indexed vector type.
+(def xa-gtyp-mk-vn (kind elem n)
+  (list "vn" kind elem n))
+
+;; Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
+;; call), which constant-index bounds rejection must not treat as a programmer-declared length.
+(def xa-gtyp-mk-vn-k (kind elem n inf)
+  (if (null inf) (list "vn" kind elem n) (list "vn" kind elem n inf)))
+
+;; Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
+(def xa-gtyp-vn-inferred-p (tp)
+  (not (null (xa-nth-safe 4 tp))))
+
+;; Recognizes the FLEXIBLE length term a call site instantiates a generic length parameter to; it is an
+;; ordinary unification variable, so one substitution carries both value-type and length bindings.
+(def xa-vecn-len-var-p (l)
+  (and (pairp l) (equal (car l) "uv")))
+
+;; Recognizes the RIGID length term a generic body checks its own length slots against (a skolemized `N`).
+(def xa-vecn-len-rigid-p (l)
+  (and (pairp l) (equal (car l) "tp")))
+
+;; Follows a flexible length variable through the substitution; literals and rigid parameters pass through.
+(def xa-vecn-deref-len (l subst)
+  (if (xa-vecn-len-var-p l) (xa-gtyp-deref l subst) l))
+
+;; Human-readable spelling of a length slot for a diagnostic: a count prints as itself and a parameter by
+;; its declared name, so `N` in an error reads exactly as it was written.
+(def xa-vecn-fmt-len (l subst)
+  (let ((d (xa-vecn-deref-len l subst)))
+    (cond
+      ((null d) "_")
+      ((xa-vecn-len-rigid-p d) (nth 1 d))
+      ((xa-vecn-len-var-p d) "_")
+      (t (str d)))))
+
+;; Resolves a length slot for a reported or stored type: a bound flexible variable collapses to the count
+;; or parameter it stands for, an unbound one stays itself so later unification can still fix it.
+(def xa-vecn-resolve-len (l subst)
+  (let ((d (xa-vecn-deref-len l subst)))
+    (if (null d) l d)))
+
+;; Binds a flexible length variable to `val` in the substitution, the one write length unification makes.
+(def xa-vecn-bind-len (l val subst)
+  (xa-avl-put (xa-gtyp-uv-key (nth 1 l)) val subst))
+
+;; Unifies two length slots, the Wave-T12 core: equal counts and equal rigid parameters pass, a flexible
+;; variable takes on the other side, and every remaining pairing (two different counts, two different rigid
+;; parameters, a rigid parameter against a count) fails so a length is never invented. Returns `(ok . subst)`.
+(def xa-vecn-unify-len (l1 l2 subst)
+  (let ((d1 (xa-vecn-deref-len l1 subst))
+        (d2 (xa-vecn-deref-len l2 subst)))
+    (cond
+      ((equal d1 d2) (cons t subst))
+      ((xa-vecn-len-var-p d1) (cons t (xa-vecn-bind-len d1 d2 subst)))
+      ((xa-vecn-len-var-p d2) (cons t (xa-vecn-bind-len d2 d1 subst)))
+      (t (cons nil subst)))))
+
+;; Diagnostic for a rejected length pairing, naming the parameter whose two sides disagree when one side is
+;; a declared parameter and the two concrete counts otherwise.
+(def xa-vecn-len-mismatch-msg (l1 l2 subst)
+  (let ((d1 (xa-vecn-deref-len l1 subst))
+        (d2 (xa-vecn-deref-len l2 subst)))
+    (if (or (xa-vecn-len-rigid-p d1) (xa-vecn-len-rigid-p d2))
+      (cat "length mismatch: " (cat (xa-vecn-fmt-len d2 subst) (cat " vs " (xa-vecn-fmt-len d1 subst))))
+      (cat "vector length mismatch: expected " (cat (xa-vecn-fmt-len d2 subst)
+        (cat ", got " (xa-vecn-fmt-len d1 subst)))))))
+
+;; Extra clause appended to an argument type error when both sides are the same vector kind and only their
+;; lengths disagree, naming the two lengths (declared parameters by name) so the cause reads as the length
+;; rather than the element type. Empty for every other pairing.
+(def xa-vecn-arg-len-note (da dk subst)
+  (if (and (xa-gtyp-vn-p da) (xa-gtyp-vn-p dk) (equal (nth 1 da) (nth 1 dk))
+        (null (car (xa-vecn-unify-len (nth 3 da) (nth 3 dk) subst))))
+    (cat "; " (xa-vecn-len-mismatch-msg (nth 3 da) (nth 3 dk) subst))
+    ""))
+
+;; Unifies a length-indexed vector term against its partner, enforcing the one-way widening of the feature:
+;; `(vec T N)` flows into `(vec T)` / `vec` / an N-element tuple (and a packed `(f64-vec N)` into `f64-vec`),
+;; an exactly N-element vector literal flows into `(vec T N)`, and every other pairing (reverse widening or a
+;; mismatched length) is rejected so a length index is never invented or silently dropped. Wave-T12 routes
+;; the length slots through `xa-vecn-unify-len`, so a symbolic `N` unifies instead of comparing literally.
+(def xa-gtyp-unify-vn (t1 t2 rem subst n)
+  (cond
+    ((and (xa-gtyp-vn-p t1) (xa-gtyp-vn-p t2))
+     (if (null (equal (nth 1 t1) (nth 1 t2)))
+       (cons nil subst)
+       (let ((lr (xa-vecn-unify-len (nth 3 t1) (nth 3 t2) subst)))
+         (cond
+           ((null (car lr)) (cons nil subst))
+           ((xa-gtyp-cov-arg-ok-p (nth 2 t1) (nth 2 t2) (cdr lr))
+            (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (nth 2 t2)) rem) (cdr lr) n))
+           (t (cons nil (cdr lr)))))))
+    ((xa-gtyp-vn-p t1)
+     (cond
+       ((equal t2 (nth 1 t1)) (xa-gtyp-unify-loop-n rem subst n))
+       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
+          (equal (nth 1 t2) "vec") (equal (xa-list-len (nth 2 t2)) 1))
+        (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (car (nth 2 t2)) subst)
+          (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (car (nth 2 t2))) rem) subst n)
+          (cons nil subst)))
+       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
+          (equal (nth 1 t2) "tuple")
+          (equal (xa-list-len (nth 2 t2)) (xa-vecn-deref-len (nth 3 t1) subst)))
+        (xa-gtyp-unify-loop-n (xa-gtyp-push-one-to-all (nth 2 t1) (nth 2 t2) rem) subst n))
+       (t (cons nil subst))))
+    ((null (equal (nth 1 t2) "vec")) (cons nil subst))
+    ((and (pairp t1) (equal (car t1) "h") (equal (nth 1 t1) "vec")
+       (pairp (xa-nth-safe 2 t1))
+       (equal (xa-list-len (xa-nth-safe 2 t1)) (xa-vecn-deref-len (nth 3 t2) subst)))
+     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (xa-nth-safe 2 t1) (nth 2 t2) rem) subst n))
+    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "tuple")
+       (equal (xa-list-len (nth 2 t1)) (xa-vecn-deref-len (nth 3 t2) subst)))
+     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (nth 2 t2) rem) subst n))
+    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "vec")
+       (equal (xa-list-len (nth 2 t1)) 1)
+       (not (null (xa-gtyp-vec-lit-len t1)))
+       (not (null (car (xa-vecn-unify-len (nth 3 t2) (xa-gtyp-vec-lit-len t1) subst)))))
+     (let ((lr (xa-vecn-unify-len (nth 3 t2) (xa-gtyp-vec-lit-len t1) subst)))
+       (if (xa-gtyp-cov-arg-ok-p (car (nth 2 t1)) (nth 2 t2) (cdr lr))
+         (xa-gtyp-unify-loop-n (cons (cons (car (nth 2 t1)) (nth 2 t2)) rem) (cdr lr) n)
+         (cons nil (cdr lr)))))
+    ((and (pairp t1) (equal (car t1) "h") (equal (nth 1 t1) "vec")
+       (pairp (xa-nth-safe 2 t1))
+       (xa-vecn-len-var-p (xa-vecn-deref-len (nth 3 t2) subst)))
+     (let ((lr (xa-vecn-unify-len (nth 3 t2) (xa-list-len (xa-nth-safe 2 t1)) subst)))
+       (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (xa-nth-safe 2 t1) (nth 2 t2) rem) (cdr lr) n)))
+    (t (cons nil subst))))
+
+;; Statically known element count of an inferred `(vec ...)` literal term (`'empty` marks the zero-element
+;; literal), or `nil` when the term carries no literal element list.
+(def xa-gtyp-vec-lit-len (t0)
+  (let ((lits (xa-nth-safe 3 t0)))
+    (cond
+      ((pairp lits) (xa-list-len lits))
+      ((eq lits 'empty) 0)
+      (t nil))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 5: packed builtin length refinement
+;;; ----------------------------------------------------------------------------
+
+;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
+;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
+(def xa-gtyp-vecn-decl-idx (t0 args_orig)
+  (if (xa-gtyp-vn-inferred-p t0) nil (nth 1 args_orig)))
+
+;; Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
+;; negative-from-the-end form `-N .. -1` exactly as the runtime does. A Wave-T12 symbolic length proves
+;; nothing statically, so an indexing call on one is left to the runtime bounds check.
+(def xa-gtyp-chk-vecn-idx (hn idx n state)
+  (if (and (numberp n) (null (f64p n))
+        (numberp idx) (null (f64p idx)) (or (< idx (- 0 n)) (>= idx n)))
+    (error
+      (cat "Type error in "
+        (cat (vec-ref state 0)
+          (cat ": index "
+            (cat (str idx)
+              (cat " out of bounds for " (cat hn (cat " on a length-" (str n) " vector"))))))))
+    t))
+
+;; Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
+;; `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
+(def xa-gtyp-packed-bi-kind (hn argc)
+  (let ((n (len hn)))
+    (cond
+      ((and (equal argc 2) (> n 4) (equal (sub hn (- n 4) n) "-ref")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
+      ((and (equal argc 3) (> n 4) (equal (sub hn (- n 4) n) "-set")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
+      ((and (equal argc 2) (> n 5) (equal (sub hn (- n 5) n) "-make")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 5))))
+      (t nil))))
+
+;; Returns `k` when it names a packed flat vector kind, else `nil`.
+(def xa-gtyp-packed-kind-or-nil (k)
+  (if (xa-vecn-packed-kind-p k) k nil))
+
+;; Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
+;; `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
+(def xa-gtyp-packed-fromlist-kind (hn argc)
+  (let ((n (len hn)))
+    (if (and (equal argc 1) (> n 10) (equal (sub hn (- n 10) n) "-from-list"))
+      (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 10)))
+      nil)))
+
+;; Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
+;; `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
+;; its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
+(def xa-gtyp-packed-keeplen-kind (hn argc)
+  (cond
+    ((not (equal argc 2)) nil)
+    ((xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale") "f64-vec")
+    ((xa-str-in hn "f32-vec-add" "f32-vec-scale") "f32-vec")
+    ((equal hn "i32-vec-add") "i32-vec")
+    (t nil)))
+
+;; Reports whether `hn` at arity `argc` is a packed vector operation whose length-indexed behavior
+;; `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
+(def xa-gtyp-packed-bi-p (hn argc)
+  (or (not (null (xa-gtyp-packed-bi-kind hn argc)))
+    (not (null (xa-gtyp-packed-fromlist-kind hn argc)))
+    (not (null (xa-gtyp-packed-keeplen-kind hn argc)))))
+
+;; Refines a packed vector builtin on a length-indexed receiver: `*-make` and `*-from-list` with a literal
+;; length infer `(f64-vec N)`, an elementwise op keeps its first argument's length, `*-ref` / `*-set` reject
+;; a provably out-of-range constant index, and `*-set` keeps the length in its result. Returns `nil` when no
+;; length index is involved so the generic path applies.
+(def xa-gtyp-eval-packed-vecn (hn argc args_orig arg_vals env state dyn)
+  (let ((vk (xa-gtyp-packed-bi-kind hn argc)))
+    (cond
+      ((null vk) (xa-gtyp-eval-packed-vecn-ext hn argc args_orig arg_vals env state dyn))
+      ((equal argc 2)
+       (if (equal (sub hn (- (len hn) 5) (len hn)) "-make")
+         (let ((nlit (car args_orig))
+               (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
+           (if (xa-vecn-len-ok-p nlit)
+             (cons (xa-gtyp-mk-vn-k vk (xa-vecn-packed-elem vk) nlit 'inf) dyn1)
+             (cons vk dyn1)))
+         (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+           (if (null (xa-gtyp-vn-p t0))
+             nil
+             (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
+                    (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
+               (cons (xa-vecn-packed-elem vk) dyn1))))))
+      (t
+       (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+         (if (null (xa-gtyp-vn-p t0))
+           nil
+           (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
+                  (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
+             (cons t0 dyn1))))))))
+
+;; Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
+;; `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
+;; length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
+;; `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
+(def xa-gtyp-eval-packed-vecn-ext (hn argc args_orig arg_vals env state dyn)
+  (let ((fk (xa-gtyp-packed-fromlist-kind hn argc)))
+    (if (not (null fk))
+      (let ((nlit (xa-gtyp-lit-list-len (car args_orig) env state))
+            (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
+        (if (and (not (null nlit)) (xa-vecn-len-ok-p nlit))
+          (cons (xa-gtyp-mk-vn-k fk (xa-vecn-packed-elem fk) nlit 'inf) dyn1)
+          (cons fk dyn1)))
+      (let ((kk (xa-gtyp-packed-keeplen-kind hn argc))
+            (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+        (if (or (null kk) (null (xa-gtyp-vn-p t0)) (null (equal (nth 1 t0) kk)))
+          nil
+          (let ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
+            (cons (xa-gtyp-mk-vn-k kk (xa-vecn-packed-elem kk) (nth 3 t0) 'inf) dyn1)))))))
+
+;; Refreshes a length slot at a call site exactly as the element type is refreshed: a rigid parameter maps
+;; through the skolem map and a variable through the call's variable map, allocating a fresh variable when
+;; it is new, so a generic length never stays rigid in a caller. Returns `(len uvmap gid)`.
+(def xa-vecn-fresh-len (l tmap uvmap gid)
+  (cond
+    ((and (xa-vecn-len-rigid-p l) (not (null tmap)))
+     (let ((th (xa-avl-get (nth 1 l) tmap)))
+       (list (if (null th) l (cdr th)) uvmap gid)))
+    ((xa-vecn-len-var-p l)
+     (let* ((uk (str (nth 1 l)))
+            (uh (xa-avl-get uk uvmap)))
+       (if (not (null uh))
+         (list (cdr uh) uvmap gid)
+         (let ((nv (list "uv" gid)))
+           (list nv (xa-avl-put uk nv uvmap) (+ gid 1))))))
+    (t (list l uvmap gid))))
+
+;; Length term of a RAW surface type for the generic checker: a literal stays its count and a declared
+;; parameter becomes the term its enclosing signature bound it to, rigid while checking a generic body and
+;; a fresh variable at each call site, so one substitution carries value-type and length bindings alike.
+(def xa-vecn-raw-len (pr rawt tmap st0)
+  (let ((nm (xa-vecn-len-sym-name (nth 2 pr))))
+    (if (null nm)
+      (xa-vecn-check-len pr rawt)
+      (let ((thit (xa-avl-get nm tmap)))
+        (cond
+          ((not (null thit)) (cdr thit))
+          ((xa-sb-has-p nm (xa-sb-get-val " ?all_tparams" st0)) (list "tp" nm))
+          (t
+           (error
+             (cat "Type error: undeclared length parameter "
+               (cat nm (cat " in " (format-sexp rawt)))))))))))
+
+;; Runtime guard for a length-indexed vector value: its kind predicate, plus an exact-length check only
+;; when the length is a literal count. A symbolic length has no count until the call, so it is covered by
+;; the shared-length entry guard of Section 6 instead.
+(def xa-vecn-guard-and-len (kindg lenexpr n)
+  (if (null n) kindg (list 'and kindg (list '__xa_b_fx= lenexpr n))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 6: runtime entry guards for a shared symbolic length
+;;; ----------------------------------------------------------------------------
+
+;; Symbolic length name of a normalized parameter type, or `nil` when the parameter is not a vector whose
+;; length is a generic parameter. This is the key the shared-length entry guard groups on. A nullable
+;; `(? (f64-vec N))` normalizes to an `"opt:"`-prefixed descriptor and shares the same length, so the
+;; prefix is looked through rather than hiding the parameter from the guard.
+(def xa-vecn-ptype-sym (pt)
+  (cond
+    ((null (stringp pt)) nil)
+    ((and (> (len pt) 4) (equal (sub pt 0 4) "opt:")) (xa-vecn-desc-sym-name (sub pt 4 (len pt))))
+    (t (xa-vecn-desc-sym-name pt))))
+
+;; Source-level entry guard asserting that two values sharing one symbolic length are equally long. It is
+;; emitted with the other parameter guards, so it holds across `-O1`, `-O2`, GC64K, `--no-typecheck` and
+;; every backend.
+(def xa-vecn-len-eq-guard (psym anchor)
+  (list '__xa_b_fx= (list '__xa_b_len psym) (list '__xa_b_len anchor)))
+
+;; True when a normalized parameter or return type is the nullable `(? ...)` form, whose value may be `nil`
+;; at run time and therefore has no length to compare.
+(def xa-vecn-ptype-opt-p (pt)
+  (and (stringp pt) (> (len pt) 4) (equal (sub pt 0 4) "opt:")))
+
+;; Every parameter of the already-walked (reversed) prefix sharing symbolic length `nm`, as
+;; `(symbol . nullable)` cells in source order. With a nullable parameter in the group one comparison
+;; against the leftmost one is not enough, because that one may itself be `nil`.
+(def xa-vecn-len-peers (rparams rptypes nm acc)
+  (cond
+    ((or (null rparams) (null rptypes)) acc)
+    ((equal (xa-vecn-ptype-sym (car rptypes)) nm)
+     (xa-vecn-len-peers (cdr rparams) (cdr rptypes) nm
+       (cons (cons (car rparams) (xa-vecn-ptype-opt-p (car rptypes))) acc)))
+    (t (xa-vecn-len-peers (cdr rparams) (cdr rptypes) nm acc))))
+
+;; True when `popt` or any peer of the group is nullable, the case that needs the pairwise form.
+(def xa-vecn-peers-any-opt-p (popt peers)
+  (cond
+    ((not (null popt)) t)
+    ((null peers) nil)
+    ((not (null (cdr (car peers)))) t)
+    (t (xa-vecn-peers-any-opt-p nil (cdr peers)))))
+
+;; One pairwise length check between two values sharing a symbolic length, skipped at run time for
+;; whichever side is a nullable `(? ...)` holding `nil`, so `(f v nil)` passes while two present vectors of
+;; different lengths still trap.
+(def xa-vecn-len-pair-guard (psym popt qsym qopt)
+  (let ((eqg (xa-vecn-len-eq-guard psym qsym)))
+    (cond
+      ((and (null popt) (null qopt)) eqg)
+      ((null qopt) (list 'or (list '__xa_b_null psym) eqg))
+      ((null popt) (list 'or (list '__xa_b_null qsym) eqg))
+      (t (list 'or (list '__xa_b_null psym) (list '__xa_b_null qsym) eqg)))))
+
+;; Folds a guard list into one expression, keeping a single-element list as the bare guard.
+(def xa-vecn-conj-list (gs)
+  (cond
+    ((null gs) nil)
+    ((null (cdr gs)) (car gs))
+    (t (cons 'and gs))))
+
+;; Conjunction of the pairwise checks of `psym` against every peer, which is exactly "all present values of
+;; the group have the same length" once every parameter of the group carries its own conjunction.
+(def xa-vecn-len-conj (psym popt peers acc)
+  (if (null peers)
+    (xa-vecn-conj-list (reverse acc))
+    (xa-vecn-len-conj psym popt (cdr peers)
+      (cons (xa-vecn-len-pair-guard psym popt (car (car peers)) (cdr (car peers))) acc))))
+
+;; Length guard of one value against the parameters sharing its symbolic length: the plain equality against
+;; the leftmost peer when no nullable parameter takes part (the shape every non-nullable signature already
+;; emitted), and the nil-tolerant pairwise conjunction otherwise.
+(def xa-vecn-len-guard-of (psym pt peers)
+  (let ((popt (xa-vecn-ptype-opt-p pt)))
+    (cond
+      ((null peers) nil)
+      ((xa-vecn-peers-any-opt-p popt peers) (xa-vecn-len-conj psym popt peers nil))
+      (t (xa-vecn-len-eq-guard psym (car (car peers)))))))
+
+;; Entry length-equality guard for one parameter of a `def`, given the reversed prefix of the parameters
+;; walked before it, or `nil` when its length is literal, unshared, or it is the anchor itself.
+(def xa-vecn-param-len-guard (psym pt rparams rptypes)
+  (let ((nm (xa-vecn-ptype-sym pt)))
+    (if (null nm)
+      nil
+      (xa-vecn-len-guard-of psym pt
+        (xa-vecn-drop-self (xa-vecn-len-peers rparams rptypes nm nil) psym nil)))))
+
+;; Removes the parameter itself from its own peer group, so a repeated binder name never compares a value
+;; against itself and the leftmost remaining peer stays the anchor.
+(def xa-vecn-drop-self (peers psym acc)
+  (cond
+    ((null peers) (reverse acc))
+    ((equal (car (car peers)) psym) (xa-vecn-drop-self (cdr peers) psym acc))
+    (t (xa-vecn-drop-self (cdr peers) psym (cons (car peers) acc)))))
+
+;; Conjoins a parameter's own type guard with its shared-length equality guard, keeping a single `and` so
+;; the emitted entry block stays one check chain whichever of the two is present.
+(def xa-vecn-join-guard (g ge)
+  (cond
+    ((null ge) g)
+    ((null g) ge)
+    (t (list 'and g ge))))
+
+;;; ----------------------------------------------------------------------------
+;;; Section 7: runtime return guard for a symbolic length
+;;; ----------------------------------------------------------------------------
+
+;; Parameter types for a closed-world rewrap, with each dropped struct parameter's type replaced by untyped
+;; `0`. A type carrying a shared symbolic length is never zeroed, whatever the closed-world proof says: the
+;; proof covers a value's KIND and never its length (`(S tup nil)` and `(O . "f64-vec")` carry no count at
+;; all), so zeroing it would silently erase that parameter's entry length guard and the anchor every later
+;; parameter of the same length group compares itself against.
+(def xa-vecn-cw-drop-types (pts drops acc)
+  (if (null pts)
+    (reverse acc)
+    (xa-vecn-cw-drop-types (cdr pts) (if (pairp drops) (cdr drops) nil)
+      (cons (if (and (pairp drops) (car drops) (null (xa-vecn-ptype-sym (car pts)))) 0 (car pts)) acc))))
+
+;; Runtime guard asserting that a symbolic-length return is exactly as long as the parameters anchoring the
+;; same length name. The declared length of a return such as `-> (f64-vec n)` is a promise every caller
+;; reads as `n`, and without this check a body may return a vector of any length, which later indexes and
+;; `-O2` bounds-check elimination then trust. Nil for a literal, unshared or unparameterized length.
+(def xa-vecn-ret-len-guard (rsym rtype params ptypes)
+  (let ((nm (xa-vecn-ptype-sym rtype)))
+    (if (null nm)
+      nil
+      (let ((rp (xa-air-l-cmod-rev-param-types params ptypes nil nil)))
+        (xa-vecn-len-guard-of rsym rtype (xa-vecn-len-peers (car rp) (cdr rp) nm nil))))))
+
+;; Wraps a definition body in its symbolic-length return check, binding the result once so the body is
+;; evaluated exactly as before and a failure traps with the same `Runtime type error` every other
+;; synthesized guard raises.
+(def xa-vecn-wrap-ret-len (body rtype params ptypes)
+  (let ((g (xa-vecn-ret-len-guard '__air_ret rtype params ptypes)))
+    (if (null g)
+      body
+      (list
+        (list 'let (list (list '__air_ret (xa-air-l-cmod-body-expr body)))
+          (list 'if g '__air_ret '(__xa_b_error "Runtime type error\n")))))))
+
+;; Both return guards of a compiler-module definition in one call site: the struct/ADT/union kind guard the
+;; AIR lowering synthesizes (`symret`), then the symbolic-length check around it. Keeping them together lets
+;; the lowering store one wrapped body for the closed-world pass to rebuild from, so no guard is lost when
+;; closed-world elision rewraps a definition.
+(def xa-vecn-wrap-ret-guards (body rtype symret params ptypes cmod)
+  (xa-vecn-wrap-ret-len
+    (if (null symret) body (xa-air-l-cmod-wrap-ret-guard body rtype cmod))
+    rtype params ptypes))
+
+;;; xa_comp_refine.aln -- Refinement type aliases, struct/ADT field invariants and static struct encapsulation
+;;;
+;;; Wave-T12 feature 6. A refined type alias `(type Port (i64 p (and (>= p 1) (<= p 65535))))` keeps its base
+;;; type for code generation and carries a predicate that this module lowers to the ordinary inline refinement
+;;; slots the rest of the compiler already understands: `(x T pred)` on a parameter, `(T pred)` on a `->`
+;;; return, and a third element on a `struct`/`data` field spec. The whole desugaring runs before type-alias
+;;; expansion and therefore before contract lowering, so `--check-contracts`, `--verify-native` and `--verify`
+;;; all inherit the synthesized `requires` / `ensures` without a second code path.
+;;;
+;;; The module also seals the `vec-set` struct-forgery hole: a write through `vec-set` / `put` into a value whose
+;;; static type is a declared struct or ADT is rejected, with the generated `<T>-with-<field>` updater as the one
+;;; writer allowed through.
+
+;;; ---------------------------------------------------------------------------
+;;; Shared symbol and tree helpers
+;;; ---------------------------------------------------------------------------
+
+;; Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
+(def xa-ref-low (x)
+  (string-downcase (str x)))
+
+;; `xa-ref-low` for a candidate binder of any shape: a non-symbol can never match a declaration name.
+(def xa-ref-low2 (x)
+  (if (symbolp x) (xa-ref-low x) ""))
+
+;; True when `s` starts with `pfx`, used for the generated `<struct>-with-<field>` updater exemption.
+(def xa-ref-prefix-p (s pfx)
+  (and (>= (len s) (len pfx)) (string-eq-at s 0 pfx)))
+
+;; True when `x` can bind a refinement predicate: a plain non-reserved symbol, never a keyword, number,
+;; effect token, qualified name or list.
+(def xa-ref-binder-sym-p (x)
+  (and (symbolp x)
+    (not (null x))
+    (not (eq x t))
+    (let ((s (xa-ref-low x)))
+      (and (> (len s) 0)
+        (not (equal (at s 0) 33))
+        (not (equal s "_"))
+        (not (equal s "nil"))
+        (< (string-find s "/" 0) 0)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Capture-avoiding binding of a refinement binder
+;;; ---------------------------------------------------------------------------
+
+;; Binds a refinement predicate's binder to the value it constrains with a `let` instead of renaming the binder
+;; inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
+;; shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
+;; always meant, so no rename can turn a predicate into a tautology.
+(def xa-ref-bind-pred (pred bsym to)
+  (if (null pred) nil (list 'let (list (list bsym to)) pred)))
+
+;; Folds a predicate list into one expression: `nil` for none, the predicate itself for one, an `and` chain
+;; otherwise, so a single-predicate alias keeps the exact shape the user wrote.
+(def xa-ref-conj-list (ps)
+  (cond
+    ((null ps) nil)
+    ((null (cdr ps)) (car ps))
+    (t (cons 'and ps))))
+
+;; Conjoins an alias predicate with an inline one, dropping either side when it is absent.
+(def xa-ref-conj (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (list 'and a b))))
+
+;;; ---------------------------------------------------------------------------
+;;; Refinement spec recognition
+;;; ---------------------------------------------------------------------------
+
+;; True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
+;; refinement of `map` and `(> p 0)` always is.
+(def xa-ref-type-head-p (hd tnames)
+  (and (symbolp hd)
+    (let ((s (xa-ref-low hd)))
+      (or (xa-builtin-type-name-p s)
+        (xa-numeric-type-name-p s)
+        (not (null (xa-sb-has-p s tnames)))))))
+
+;; True when every element of `ps` is a call-shaped predicate form, the locked refinement grammar for the
+;; predicates of a refinement spec (several predicates mean their conjunction).
+(def xa-ref-preds-shape-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (symbolp (car (car ps))))
+     (xa-ref-preds-shape-p (cdr ps)))
+    (t nil)))
+
+;; Names a type head that takes type arguments or structure, so it can never be the base of a refinement spec;
+;; `(map k (vec k))` and `(fn (a) bool)` stay type applications.
+(def xa-ref-param-head-p (s)
+  (xa-str-in s
+    "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
+    "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any"))
+
+;; True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
+;; or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+(def xa-ref-base-ok-p (hd tnames)
+  (and (symbolp hd)
+    (not (null hd))
+    (let ((s (xa-ref-low hd)))
+      (and (> (len s) 0)
+        (not (equal (at s 0) 33))
+        (null (xa-ref-param-head-p s))
+        (let ((ar (xa-sb-get-val s tnames)))
+          (or (null ar) (equal ar 0)))))))
+
+;; True when the base of a refinement spec provably takes no type arguments: an atomic builtin or numeric
+;; type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
+;; binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
+;; binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+(def xa-ref-base-atomic-p (hd tnames)
+  (and (symbolp hd)
+    (let ((s (xa-ref-low hd)))
+      (or (xa-builtin-type-name-p s)
+        (xa-numeric-type-name-p s)
+        (equal (xa-sb-get-val s tnames) 0)))))
+
+;; Classifies a type expression: 2 for a well-formed refinement spec `(Base binder pred ...)`, 1 for an attempt
+;; whose binder is unusable (rejected by the caller), 0 for a plain or parameterized type.
+(def xa-ref-spec-kind (texpr tnames tpset)
+  (if (or (null (pairp texpr)) (null (xa-proper-list-p texpr)) (< (xa-list-len texpr) 3))
+    0
+    (let ((b (nth 1 texpr))
+          (ps (cdr (cdr texpr)))
+          (atomic (xa-ref-base-atomic-p (car texpr) tnames)))
+      (cond
+        ((null (xa-ref-base-ok-p (car texpr) tnames)) 0)
+        ((null (xa-ref-preds-shape-p ps)) 0)
+        ((not (null (xa-sb-has-p (xa-ref-low2 b) tpset))) 0)
+        ((and (null atomic) (not (null (xa-sb-has-p (xa-ref-low2 b) tnames)))) 0)
+        ((and (null atomic) (symbolp b) (xa-ref-type-head-p b tnames)) 0)
+        ((null (xa-ref-binder-sym-p b)) 1)
+        (t 2)))))
+
+;; Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
+;; from silently compiling as an unconstrained type.
+(def xa-ref-chk-spec (kind texpr ctx)
+  (if (equal kind 1)
+    (error (cat "Type error: refinement binder must be a variable symbol in " (cat ctx (cat ": " (format-sexp texpr)))))
+    t))
+
+;;; ---------------------------------------------------------------------------
+;;; Refined alias table
+;;; ---------------------------------------------------------------------------
+
+;; Collects every declared struct, ADT and type-alias name of the unit with its arity, the vocabulary that keeps
+;; a refinement spec apart from a parameterized type application.
+(def xa-ref-collect-tnames (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+            (xa-str-in (xa-ref-low (car f)) "type" "struct" "defstruct" "data"))
+        (let ((h (xa-parse-type-hdr (nth 1 f) "Type error")))
+          (xa-ref-collect-tnames (cdr forms) (xa-avl-put (nth 0 h) (nth 1 h) acc)))
+        (xa-ref-collect-tnames (cdr forms) acc)))))
+
+;; Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
+;; parameter as a refinement binder.
+(def xa-ref-hdr-tpset (hdr)
+  (xa-str-list-to-avl (nth 2 (xa-parse-type-hdr hdr "Type error")) nil))
+
+;; Node budget of the free-variable scan of an alias predicate; a predicate past the budget is accepted, so
+;; the check never turns a pathological but legal predicate into a compile error.
+(def xa-ref-fv-lim () 2048)
+
+;; Binding special forms the free-variable scan models exactly.
+(def xa-ref-fv-binder-head-p (s)
+  (xa-str-in s "let" "let*" "lambda"))
+
+;; Heads the free-variable scan does not model: binding forms whose binders it cannot read, and `quote`,
+;; whose datum is not an expression at all. Only that sub-expression is skipped. Every sibling expression
+;; still has to pass, so meeting one of these can no longer wave a free variable through the rest of the
+;; predicate.
+(def xa-ref-fv-opaque-head-p (s)
+  (xa-str-in s "bind" "mv-let" "match" "recv-match" "par-let" "with-arena" "case" "quote" "for"))
+
+;; Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+(def xa-ref-fv-literal-sym-p (x)
+  (or (null x) (eq x t)
+    (let ((s (xa-ref-low x)))
+      (or (equal s "t") (equal s "nil") (equal s "_")
+        (and (> (len s) 0) (or (equal (at s 0) 58) (equal (at s 0) 33)))))))
+
+;; Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+(def xa-ref-fv-bnd-name (b)
+  (cond
+    ((symbolp b) b)
+    ((null (pairp b)) nil)
+    ((symbolp (car b)) (car b))
+    ((and (pairp (car b)) (symbolp (car (car b)))) (car (car b)))
+    (t nil)))
+
+;; Adds every name a binding or parameter list introduces to the scope set.
+(def xa-ref-fv-add-names (bs sc)
+  (if (null (pairp bs))
+    sc
+    (let ((nm (xa-ref-fv-bnd-name (car bs))))
+      (xa-ref-fv-add-names (cdr bs)
+        (if (symbolp nm) (xa-avl-put (xa-ref-low nm) t sc) sc)))))
+
+;; Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+(def xa-ref-fv-push-inits (bs sc stk)
+  (if (null (pairp bs))
+    stk
+    (let ((b (car bs)))
+      (xa-ref-fv-push-inits (cdr bs) sc
+        (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) sc) stk) stk)))))
+
+;; Pushes every initializer of a `let*` binding list under the scope in effect AT that binding: the names
+;; earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
+;; later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
+;; the use site's `y` while the scan called it bound.
+(def xa-ref-fv-push-inits-seq (bs sc stk)
+  (if (null (pairp bs))
+    stk
+    (let* ((b (car bs))
+           (nm (xa-ref-fv-bnd-name b))
+           (nstk (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) sc) stk) stk)))
+      (xa-ref-fv-push-inits-seq (cdr bs)
+        (if (symbolp nm) (xa-avl-put (xa-ref-low nm) t sc) sc)
+        nstk))))
+
+;; Pushes every form of a body list onto the scan worklist under scope `sc`.
+(def xa-ref-fv-push-body (es sc stk)
+  (if (null (pairp es))
+    stk
+    (xa-ref-fv-push-body (cdr es) sc (cons (cons (car es) sc) stk))))
+
+;; Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
+;; tokens are types rather than expressions.
+(def xa-ref-fv-lam-body (e)
+  (let ((rest (cdr (cdr e))))
+    (if (and (pairp rest) (symbolp (car rest)) (equal (xa-ref-low (car rest)) "->"))
+      (cdr (cdr rest))
+      rest)))
+
+;; Worklist scan of an alias predicate rejecting any free value name: only the alias binder, a name bound
+;; inside the predicate and a call head (a function name) may appear. A refined alias is expanded at every
+;; use site, so a free name would silently capture whatever the use site happens to bind under that name
+;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`).
+(def xa-ref-fv-scan (stk bsym ctx n)
+  (cond
+    ((null stk) t)
+    ((> n (xa-ref-fv-lim)) t)
+    (t
+     (let* ((it (car stk))
+            (e (car it))
+            (sc (cdr it))
+            (rem (cdr stk)))
+       (cond
+         ((xa-ref-fv-literal-sym-p e) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((symbolp e)
+          (if (or (equal (xa-ref-low e) (xa-ref-low bsym))
+                (not (null (xa-sb-has-p (xa-ref-low e) sc))))
+            (xa-ref-fv-scan rem bsym ctx (+ n 1))
+            (error
+              (cat "Type error: refinement predicate in "
+                (cat ctx (cat " references free variable " (cat (str e)
+                  (cat "; only the binder " (cat (str bsym) " and function names may appear")))))))))
+         ((null (pairp e)) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((null (xa-proper-list-p e)) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((null (symbolp (car e))) (xa-ref-fv-scan (xa-ref-fv-push-body e sc rem) bsym ctx (+ n 1)))
+         ((xa-ref-fv-opaque-head-p (xa-ref-low (car e))) (xa-ref-fv-scan rem bsym ctx (+ n 1)))
+         ((xa-ref-fv-binder-head-p (xa-ref-low (car e)))
+          (let* ((hs (xa-ref-low (car e)))
+                 (bs (nth 1 e))
+                 (nsc (xa-ref-fv-add-names bs sc)))
+            (cond
+              ((equal hs "lambda")
+               (xa-ref-fv-scan (xa-ref-fv-push-body (xa-ref-fv-lam-body e) nsc rem) bsym ctx (+ n 1)))
+              ((equal hs "let")
+               (xa-ref-fv-scan
+                 (xa-ref-fv-push-inits bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))
+                 bsym ctx (+ n 1)))
+              (t
+               (xa-ref-fv-scan
+                 (xa-ref-fv-push-inits-seq bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))
+                 bsym ctx (+ n 1))))))
+         (t (xa-ref-fv-scan (xa-ref-fv-push-body (cdr e) sc rem) bsym ctx (+ n 1))))))))
+
+;; Runs the free-variable check over every predicate of one refined alias.
+(def xa-ref-fv-chk-preds (ps bsym ctx)
+  (if (null (pairp ps))
+    t
+    (let ((_r (xa-ref-fv-scan (list (cons (car ps) nil)) bsym ctx 0)))
+      (xa-ref-fv-chk-preds (cdr ps) bsym ctx))))
+
+;; Collects the unit's refined `(type Name (Base b pred ...))` aliases into `(table plain-table order)`:
+;; each refined alias records `(binder preds base)` and each plain `(type A B)` records its target, so a plain
+;; alias of a refined one inherits the refinement.
+(def xa-ref-collect-refs (forms tnames tab plains order)
+  (if (null forms)
+    (list tab plains (reverse order))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (xa-ref-low (car f)) "type")
+            (xa-proper-list-p f) (equal (xa-list-len f) 3))
+        (let* ((hdr (nth 1 f))
+               (nm (nth 0 (xa-parse-type-hdr hdr "Type error")))
+               (tgt (nth 2 f))
+               (kind (xa-ref-spec-kind tgt tnames (xa-ref-hdr-tpset hdr)))
+               (_chk (xa-ref-chk-spec kind tgt (cat "type " nm))))
+          (cond
+            ((equal kind 2)
+             (if (not (null (xa-sb-has-p nm tab)))
+               (error (cat "Type error: duplicate type alias " nm))
+               (let ((_fv (xa-ref-fv-chk-preds (cdr (cdr tgt)) (nth 1 tgt) (cat "type " nm))))
+                 (xa-ref-collect-refs (cdr forms) tnames
+                   (xa-avl-put nm (list (nth 1 tgt) (cdr (cdr tgt)) (car tgt)) tab) plains (cons nm order)))))
+            ((and (symbolp tgt) (not (null tgt)))
+             (xa-ref-collect-refs (cdr forms) tnames tab (xa-avl-put nm tgt plains) (cons nm order)))
+            (t (xa-ref-collect-refs (cdr forms) tnames tab plains order))))
+        (xa-ref-collect-refs (cdr forms) tnames tab plains order)))))
+
+;; Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
+;; outward; a plain alias is followed through, and a repeated name is a cycle and fails closed.
+(def xa-ref-chain-loop (nm tab plains seen acc)
+  (cond
+    ((not (null (xa-sb-has-p nm seen))) (error (cat "Type error: cyclic refined type alias " nm)))
+    (t
+     (let ((ent (xa-sb-get-val nm tab))
+           (pl (xa-sb-get-val nm plains)))
+       (cond
+         ((not (null ent))
+          (xa-ref-chain-loop (xa-ref-low (nth 2 ent)) tab plains (xa-avl-put nm t seen)
+            (cons (cons (nth 0 ent) (nth 1 ent)) acc)))
+         ((not (null pl)) (xa-ref-chain-loop (xa-ref-low pl) tab plains (xa-avl-put nm t seen) acc))
+         (t acc))))))
+
+;; Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
+;; `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+(def xa-ref-resolve-one (nm tab plains)
+  (xa-ref-chain-loop nm tab plains nil nil))
+
+;; Builds the resolved refinement table keyed by alias name; a plain alias of a refined one resolves to the
+;; same levels, so `(type MyPort Port)` keeps `Port`'s predicate.
+(def xa-ref-resolve-all (names tab plains acc)
+  (if (null names)
+    acc
+    (xa-ref-resolve-all (cdr names) tab plains
+      (xa-avl-put (car names) (xa-ref-resolve-one (car names) tab plains) acc))))
+
+;; Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+(def xa-ref-level-pred (lv to)
+  (xa-ref-bind-pred (xa-ref-conj-list (cdr lv)) (car lv) to))
+
+;; Folds every chain level of a resolved alias into one predicate over `to`.
+(def xa-ref-levels-pred (lvs to acc)
+  (if (null lvs)
+    acc
+    (xa-ref-levels-pred (cdr lvs) to (xa-ref-conj acc (xa-ref-level-pred (car lvs) to)))))
+
+;; Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+(def xa-ref-alias-pred (nm to rtab)
+  (let ((lvs (xa-sb-get-val nm rtab)))
+    (if (null lvs) nil (xa-ref-levels-pred lvs to nil))))
+
+;;; ---------------------------------------------------------------------------
+;;; Parameter, return, field and alias rewriting
+;;; ---------------------------------------------------------------------------
+
+;; Splits a type annotation into `(base-type . predicate-for-target)`, handling a refined alias name, an inline
+;; refinement spec, and an inline spec stacked on a refined alias; nil when nothing is refined.
+(def xa-ref-type-pred (rawt to rtab tnames tpset ctx)
+  (cond
+    ((and (symbolp rawt) (not (null rawt)))
+     (let ((p (xa-ref-alias-pred (xa-ref-low rawt) to rtab)))
+       (if (null p) nil (cons rawt p))))
+    (t
+     (let* ((kind (xa-ref-spec-kind rawt tnames tpset))
+            (_chk (xa-ref-chk-spec kind rawt ctx)))
+       (if (not (equal kind 2))
+         nil
+         (let* ((base (car rawt))
+                (inner (xa-ref-bind-pred (xa-ref-conj-list (cdr (cdr rawt))) (nth 1 rawt) to))
+                (outer (if (symbolp base) (xa-ref-alias-pred (xa-ref-low base) to rtab) nil)))
+           (cons base (xa-ref-conj outer inner))))))))
+
+;; Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
+;; refinement slot; every other shape is kept verbatim for the existing parameter validation.
+(def xa-ref-rw-binder (p rtab tnames tpset ctx)
+  (if (or (null (pairp p)) (null (xa-proper-list-p p)) (null (symbolp (car p)))
+        (null (pairp (cdr p))) (> (xa-list-len p) 3))
+    p
+    (let* ((nm (car p))
+           (old (if (pairp (cdr (cdr p))) (nth 2 p) nil))
+           (r (xa-ref-type-pred (nth 1 p) nm rtab tnames tpset ctx)))
+      (if (null r)
+        p
+        (list nm (car r) (xa-ref-conj (cdr r) old))))))
+
+;; Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+(def xa-ref-rw-binders (ps rtab tnames tpset ctx acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((null (pairp ps)) (xa-rev-prepend acc ps))
+    (t (xa-ref-rw-binders (cdr ps) rtab tnames tpset ctx
+         (cons (xa-ref-rw-binder (car ps) rtab tnames tpset ctx) acc)))))
+
+;; Rewrites a `->` return annotation so a refined return type becomes the `(T pred)` refinement the contract
+;; lowering already turns into an `ensures` over `result`.
+(def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
+  (cond
+    ((and (symbolp rawret) (not (null rawret)))
+     (let ((p (xa-ref-alias-pred (xa-ref-low rawret) 'result rtab)))
+       (if (null p) rawret (list rawret p))))
+    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2) (symbolp (car rawret)))
+     (let ((p (xa-ref-alias-pred (xa-ref-low (car rawret)) 'result rtab)))
+       (if (null p) (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx) (list (car rawret) (xa-ref-conj p (nth 1 rawret))))))
+    (t (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx))))
+
+;; Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+(def xa-ref-rw-ret-spec (rawret rtab tnames tpset ctx)
+  (let ((r (xa-ref-type-pred rawret 'result rtab tnames tpset ctx)))
+    (if (null r) rawret (list (car r) (cdr r)))))
+
+;; Rewrites one `def` / `def-` / `defun` / `defun-local`: parameter refinements and the return refinement, with
+;; the capability annotation and body left exactly as written.
+(def xa-ref-rw-def (f rtab tnames)
+  (let* ((hdr (nth 1 f))
+         (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
+         (tpset (xa-str-list-to-avl tps nil))
+         (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
+         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
+         (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (hasret (nth 0 sig))
+         (nret (if hasret (xa-ref-rw-ret (nth 1 sig) rtab tnames tpset ctx) nil))
+         (withcap (if (nth 2 sig) (cons (nth 3 sig) (nth 4 sig)) (nth 4 sig)))
+         (nrest (if hasret (cons '-> (cons nret withcap)) withcap)))
+    (cons (car f) (cons hdr (cons nps nrest)))))
+
+;; Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
+;; predicate the generated constructor, updater and accessor read.
+(def xa-ref-rw-struct (f rtab tnames)
+  (let* ((hdr (nth 1 f))
+         (tpset (xa-ref-hdr-tpset hdr))
+         (ctx (cat "struct " (nth 0 (xa-parse-type-hdr hdr "Struct error")))))
+    (cons (car f) (cons hdr (xa-ref-rw-binders (cdr (cdr f)) rtab tnames tpset ctx nil)))))
+
+;; Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+(def xa-ref-rw-variant (v rtab tnames tpset ctx)
+  (if (null (pairp v))
+    v
+    (cons (car v) (xa-ref-rw-binders (cdr v) rtab tnames tpset ctx nil))))
+
+;; Rewrites every variant of a `data` declaration.
+(def xa-ref-rw-vars (vs rtab tnames tpset ctx acc)
+  (cond
+    ((null vs) (reverse acc))
+    ((null (pairp vs)) (xa-rev-prepend acc vs))
+    (t (xa-ref-rw-vars (cdr vs) rtab tnames tpset ctx (cons (xa-ref-rw-variant (car vs) rtab tnames tpset ctx) acc)))))
+
+;; Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+(def xa-ref-rw-data (f rtab tnames)
+  (let* ((hdr (nth 1 f))
+         (tpset (xa-ref-hdr-tpset hdr))
+         (ctx (cat "data " (nth 0 (xa-parse-type-hdr hdr "Data error")))))
+    (cons (car f) (cons hdr (xa-ref-rw-vars (cdr (cdr f)) rtab tnames tpset ctx nil)))))
+
+;; Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
+;; existing expander validates and expands; the predicate lives on in the refinement table.
+(def xa-ref-rw-type-form (f tnames)
+  (if (or (null (xa-proper-list-p f)) (not (equal (xa-list-len f) 3)))
+    f
+    (let* ((hdr (nth 1 f))
+           (tgt (nth 2 f))
+           (kind (xa-ref-spec-kind tgt tnames (xa-ref-hdr-tpset hdr))))
+      (if (equal kind 2) (list (car f) hdr (car tgt)) f))))
+
+;;; ---------------------------------------------------------------------------
+;;; Lambda bodies
+;;; ---------------------------------------------------------------------------
+
+;; Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
+;; declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+(def xa-ref-lam-guard (nm pred)
+  (list 'if pred nil
+    (list '__xa_b_error (cat "Type error: lambda parameter " (cat (str nm) " failed refinement check")))))
+
+;; Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
+;; returning `(params . guards)`.
+(def xa-ref-lam-params (ps rtab tnames pacc gacc)
+  (cond
+    ((null ps) (cons (reverse pacc) (reverse gacc)))
+    ((null (pairp ps)) (cons (xa-rev-prepend pacc ps) (reverse gacc)))
+    (t
+     (let* ((p (car ps))
+            (np (xa-ref-rw-binder p rtab tnames nil "lambda" )))
+       (if (or (null (pairp np)) (null (pairp (cdr np))) (null (pairp (cdr (cdr np)))))
+         (xa-ref-lam-params (cdr ps) rtab tnames (cons p pacc) gacc)
+         (xa-ref-lam-params (cdr ps) rtab tnames (cons (list (car np) (nth 1 np)) pacc)
+           (cons (xa-ref-lam-guard (car np) (nth 2 np)) gacc)))))))
+
+;; True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
+;; keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+(def xa-ref-lam-plist-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) nil)
+    ((and (symbolp (car ps)) (not (null (car ps)))) (xa-ref-lam-plist-p (cdr ps)))
+    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (symbolp (car (car ps))) (not (null (car (car ps))))
+       (pairp (cdr (car ps))) (<= (xa-list-len (car ps)) 3))
+     (xa-ref-lam-plist-p (cdr ps)))
+    (t nil)))
+
+;; True when `x` is a `lambda` form whose parameter list may carry a refined binder. A null parameter list
+;; counts: `(lambda () -> Port 0)` carries no refined binder but still declares a refined RETURN, and
+;; rejecting the form here left that return unenforced.
+(def xa-ref-lam-form-p (x)
+  (and (pairp x) (symbolp (car x)) (equal (xa-ref-low (car x)) "lambda")
+    (pairp (cdr x))
+    (or (null (nth 1 x)) (and (pairp (nth 1 x)) (xa-ref-lam-plist-p (nth 1 x))))))
+
+;; Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
+;; declared return type at run time.
+(def xa-ref-lam-ret-guard (body pred)
+  (list 'let (list (list '__xa_lrr (xa-mac-mk-progn body)))
+    (list 'if pred '__xa_lrr (list '__xa_b_error "Type error: lambda return failed refinement check"))))
+
+;; Base type and predicate of a `lambda` return annotation. Besides the inline spec `xa-ref-type-pred`
+;; reads, it accepts the two-element `(Alias pred)` form a `def` return already accepts, so
+;; `-> (Port (>= result 80))` enforces the alias range and the inline bound together instead of dropping
+;; both. The inline predicate names its value `result`, exactly as on a `def`.
+(def xa-ref-lam-ret-pred (rawret rtab tnames)
+  (let ((r (xa-ref-type-pred rawret '__xa_lrr rtab tnames nil "lambda")))
+    (cond
+      ((not (null r)) r)
+      ((null (and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2)
+               (symbolp (car rawret)) (not (null (car rawret))))) nil)
+      (t
+       (let ((p (xa-ref-alias-pred (xa-ref-low (car rawret)) '__xa_lrr rtab)))
+         (if (null p)
+           nil
+           (cons (car rawret) (xa-ref-conj p (xa-ref-bind-pred (nth 1 rawret) 'result '__xa_lrr)))))))))
+
+;; Rewrites one `lambda`: strips refinements off its parameters and its return type and attaches their run-time
+;; checks, leaving the capability annotation in place.
+(def xa-ref-rw-lam (x rtab tnames)
+  (let* ((r (xa-ref-lam-params (nth 1 x) rtab tnames nil nil))
+         (gs (cdr r))
+         (sig (xa-split-defun-sig (cdr (cdr x))))
+         (rr (if (nth 0 sig) (xa-ref-lam-ret-pred (nth 1 sig) rtab tnames) nil)))
+    (if (and (null gs) (null rr))
+      x
+      (let* ((body0 (if (null rr) (nth 4 sig) (list (xa-ref-lam-ret-guard (nth 4 sig) (cdr rr)))))
+             (body (xa-append-fast gs body0))
+             (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
+             (rett (if (null rr) (nth 1 sig) (car rr)))
+             (tail (if (nth 0 sig) (cons '-> (cons rett withcap)) withcap)))
+        (cons (car x) (cons (car r) tail))))))
+
+;; Rewrites a rebuilt node when it turned out to be a `lambda`, after its own children are done, so a guard
+;; this pass synthesizes is never walked again.
+(def xa-ref-lam-fix (node rtab tnames)
+  (if (xa-ref-lam-form-p node) (xa-ref-rw-lam node rtab tnames) node))
+
+;; Explicit-stack post-order walk rewriting every `lambda` reachable in an expression tree, skipping quoted data.
+(def xa-ref-lam-eval (x rtab tnames kstk)
+  (cond
+    ((null (pairp x)) (xa-ref-lam-cont x rtab tnames kstk))
+    ((and (symbolp (car x)) (equal (xa-ref-low (car x)) "quote")) (xa-ref-lam-cont x rtab tnames kstk))
+    (t (xa-ref-lam-eval (car x) rtab tnames (cons (list 0 (cdr x)) kstk)))))
+
+;; Continuation machine of `xa-ref-lam-eval` rebuilding each visited cons cell and rewriting completed lambdas.
+(def xa-ref-lam-cont (val rtab tnames kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk)))
+      (if (equal (car fr) 0)
+        (xa-ref-lam-eval (nth 1 fr) rtab tnames (cons (list 1 val) rem))
+        (xa-ref-lam-cont (xa-ref-lam-fix (cons (nth 1 fr) val) rtab tnames) rtab tnames rem)))))
+
+;; Rewrites refined `lambda` binders across every top-level form of the unit.
+(def xa-ref-rw-lams (forms rtab tnames acc)
+  (if (null forms)
+    (reverse acc)
+    (xa-ref-rw-lams (cdr forms) rtab tnames (cons (xa-ref-lam-eval (car forms) rtab tnames nil) acc))))
+
+;;; ---------------------------------------------------------------------------
+;;; Pass driver
+;;; ---------------------------------------------------------------------------
+
+;; True for the definition heads whose signature carries refinable parameters and return types.
+(def xa-ref-def-head-p (hn)
+  (xa-str-in hn "def" "def-" "defun" "defun-local"))
+
+;; True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
+;; without refined aliases still need the pass.
+(def xa-ref-binders-refined-p (ps)
+  (cond
+    ((null (pairp ps)) nil)
+    ((and (pairp (car ps)) (pairp (cdr (car ps))) (pairp (nth 1 (car ps)))
+       (xa-proper-list-p (nth 1 (car ps))) (>= (xa-list-len (nth 1 (car ps))) 3))
+     t)
+    (t (xa-ref-binders-refined-p (cdr ps)))))
+
+;; True when any variant of a `data` form nests an inline refined field spec.
+(def xa-ref-vars-refined-p (vs)
+  (cond
+    ((null (pairp vs)) nil)
+    ((and (pairp (car vs)) (xa-ref-binders-refined-p (cdr (car vs)))) t)
+    (t (xa-ref-vars-refined-p (cdr vs)))))
+
+;; True when a definition's `->` return annotation nests an inline refinement spec.
+(def xa-ref-ret-refined-p (rest)
+  (let ((sig (xa-split-defun-sig rest)))
+    (and (nth 0 sig) (pairp (nth 1 sig)) (xa-proper-list-p (nth 1 sig)) (>= (xa-list-len (nth 1 sig)) 3))))
+
+;; Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
+;; a refined parameter or return on a definition.
+(def xa-ref-needs-top-p (forms)
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (if (or (null (pairp f)) (null (symbolp (car f))) (null (pairp (cdr f))))
+        (xa-ref-needs-top-p (cdr forms))
+        (let ((hn (xa-ref-low (car f))))
+          (cond
+            ((and (equal hn "type") (xa-proper-list-p f) (equal (xa-list-len f) 3)
+               (pairp (nth 2 f)) (xa-proper-list-p (nth 2 f)) (>= (xa-list-len (nth 2 f)) 3))
+             t)
+            ((and (xa-str-in hn "struct" "defstruct") (xa-ref-binders-refined-p (cdr (cdr f)))) t)
+            ((and (equal hn "data") (xa-ref-vars-refined-p (cdr (cdr f)))) t)
+            ((and (xa-ref-def-head-p hn) (pairp (cdr (cdr f)))
+               (or (xa-ref-binders-refined-p (nth 2 f)) (xa-ref-ret-refined-p (cdr (cdr (cdr f))))))
+             t)
+            (t (xa-ref-needs-top-p (cdr forms)))))))))
+
+;; True when some `lambda` ANYWHERE in the unit carries an inline refinement, on a parameter or on its `->`
+;; return. A unit whose top level declares no refined alias, struct, ADT or definition can still write one
+;; inside a `lambda`, and only this deeper worklist scan sees it; without it the lambda pass never ran and
+;; the refinement was silently dropped. Quoted data is skipped: it is not code.
+(def xa-ref-lam-refined-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xa-ref-lam-refined-p (cdr stk)))
+    (t
+     (let* ((x (car stk))
+            (rem (cdr stk))
+            (hs (xa-ref-low2 (car x))))
+       (cond
+         ((equal hs "quote") (xa-ref-lam-refined-p rem))
+         ((and (equal hs "lambda") (pairp (cdr x))
+            (or (xa-ref-binders-refined-p (nth 1 x))
+                (and (pairp (cdr (cdr x))) (xa-ref-ret-refined-p (cdr (cdr x))))))
+          t)
+         (t (xa-ref-lam-refined-p (cons (car x) (cons (cdr x) rem)))))))))
+
+;; Decides whether a unit uses any refinement syntax at all, so an ordinary program pays one top-level pass
+;; and, only when that finds nothing, one read-only tree scan for inline `lambda` refinements.
+(def xa-ref-needs-p (forms)
+  (if (null (xa-ref-needs-top-p forms))
+    (xa-ref-lam-refined-p forms)
+    t))
+
+;; Rewrites all top-level declarations of the unit under the resolved refinement table.
+(def xa-ref-rw-top (forms rtab tnames acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (or (null (pairp f)) (null (symbolp (car f))) (null (pairp (cdr f))))
+        (xa-ref-rw-top (cdr forms) rtab tnames (cons f acc))
+        (let ((hn (xa-ref-low (car f))))
+          (cond
+            ((equal hn "type") (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-type-form f tnames) acc)))
+            ((xa-str-in hn "struct" "defstruct")
+             (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-struct f rtab tnames) acc)))
+            ((equal hn "data") (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-data f rtab tnames) acc)))
+            ((and (xa-ref-def-head-p hn) (pairp (cdr (cdr f))))
+             (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-def f rtab tnames) acc)))
+            ((xa-str-in hn "impl" "trait")
+             (xa-ref-rw-top (cdr forms) rtab tnames (cons (xa-ref-rw-members f rtab tnames nil) acc)))
+            (t (xa-ref-rw-top (cdr forms) rtab tnames (cons f acc)))))))))
+
+;; Scans a worklist for a symbol naming a refined alias, skipping quoted data and the level's own binder,
+;; whose name may legitimately coincide with a declared alias (`(type P (i64 p (>= p 1)))` folds both to `p`).
+(def xa-ref-names-alias-loop (stk rtab skip)
+  (cond
+    ((null stk) nil)
+    ((pairp (car stk))
+     (let ((x (car stk)))
+       (if (and (symbolp (car x)) (equal (xa-ref-low (car x)) "quote"))
+         (xa-ref-names-alias-loop (cdr stk) rtab skip)
+         (xa-ref-names-alias-loop (cons (car x) (cons (cdr x) (cdr stk))) rtab skip))))
+    ((and (symbolp (car stk)) (not (null (car stk)))
+       (null (equal (xa-ref-low (car stk)) skip))
+       (not (null (xa-sb-has-p (xa-ref-low (car stk)) rtab))))
+     (xa-ref-low (car stk)))
+    (t (xa-ref-names-alias-loop (cdr stk) rtab skip))))
+
+;; Scans one resolved alias level by level, so each level's predicates are checked with that level's own
+;; binder exempted; returns the offending alias name or nil.
+(def xa-ref-self-hit-lvs (lvs rtab)
+  (if (null lvs)
+    nil
+    (let ((hit (xa-ref-names-alias-loop (cdr (car lvs)) rtab (xa-ref-low (car (car lvs))))))
+      (if (null hit) (xa-ref-self-hit-lvs (cdr lvs) rtab) hit))))
+
+;; Rejects a refinement predicate that names a refined alias. Such a predicate is only meaningful as an
+;; annotation inside the predicate itself (a `lambda` binder, say), and expanding it would re-enter the very
+;; alias being expanded, so it fails closed instead of growing without bound.
+(def xa-ref-chk-no-self (names rtab)
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (lvs (xa-sb-get-val nm rtab))
+           (hit (xa-ref-self-hit-lvs lvs rtab)))
+      (if (null hit)
+        (xa-ref-chk-no-self (cdr names) rtab)
+        (error (cat "Type error: refinement predicate of " (cat nm (cat " may not name the refined type alias " hit))))))))
+
+
+;; Rewrites one `trait` or `impl` member definition. Parameter refinements are desugared exactly as on a
+;; top-level definition. A refined RETURN becomes a leading `ensures` instead of the `(T pred)` return slot:
+;; the slot changes the member's declared return type, which both the trait/impl signature comparison and
+;; the type-alias expander read verbatim (`-> Port` would turn into the type application `(Port pred)`),
+;; while an `ensures` leaves the declared type byte-identical and reaches the same contract lowering. So
+;; `(impl (HasPort Svc) (def get-port ((x Svc)) -> Port ...))` enforces `Port` under `--check-contracts`
+;; exactly as the same definition does at top level.
+(def xa-ref-rw-member-def (f rtab tnames)
+  (let* ((hdr (nth 1 f))
+         (tps (if (pairp hdr) (nth 2 (xa-parse-fn-hdr hdr "Function error")) nil))
+         (tpset (xa-str-list-to-avl tps nil))
+         (ctx (cat (xa-ref-low (car f)) (cat " " (str (xa-def-hdr-name hdr)))))
+         (nps (xa-ref-rw-binders (nth 2 f) rtab tnames tpset ctx nil))
+         (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+         (rawret (if (nth 0 sig) (nth 1 sig) nil))
+         (nr (if (nth 0 sig) (xa-ref-rw-ret rawret rtab tnames tpset ctx) nil))
+         (refined (and (nth 0 sig) (null (equal nr rawret))
+                    (pairp nr) (xa-proper-list-p nr) (equal (xa-list-len nr) 2)))
+         (body (if refined (cons (list 'ensures (nth 1 nr)) (nth 4 sig)) (nth 4 sig)))
+         (withcap (if (nth 2 sig) (cons (nth 3 sig) body) body))
+         (nrest (if (nth 0 sig) (cons '-> (cons (if refined (car nr) rawret) withcap)) withcap)))
+    (cons (car f) (cons hdr (cons nps nrest)))))
+
+;; Rewrites the member definitions of a `trait` or `impl` body, so an `impl` method and a trait default method
+;; carry the same synthesized contracts a top-level definition does, parameters and return alike.
+(def xa-ref-rw-members (f rtab tnames acc)
+  (if (null f)
+    (reverse acc)
+    (let ((m (car f)))
+      (xa-ref-rw-members (cdr f) rtab tnames
+        (cons (if (and (pairp m) (symbolp (car m)) (xa-ref-def-head-p (xa-ref-low (car m)))
+                    (pairp (cdr m)) (pairp (cdr (cdr m))))
+                (xa-ref-rw-member-def m rtab tnames)
+                m)
+          acc)))))
+
+;; Lowercased names of the unit's own REFINED `(type Name (Base b pred ...))` aliases, read from the RAW
+;; forms. The desugaring rewrites each into a plain `(type Name Base)`, so the interface writer has no other
+;; way to tell a published refined alias apart from a plain one.
+(def xa-ref-refined-names (forms)
+  (xa-ref-refined-names-loop forms (xa-ref-collect-tnames forms nil) nil))
+
+;; Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+(def xa-ref-refined-names-loop (forms tnames acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (xa-ref-low (car f)) "type")
+            (xa-proper-list-p f) (equal (xa-list-len f) 3)
+            (equal (xa-ref-spec-kind (nth 2 f) tnames (xa-ref-hdr-tpset (nth 1 f))) 2))
+        (xa-ref-refined-names-loop (cdr forms) tnames
+          (cons (string-downcase (nth 0 (xa-parse-type-hdr (nth 1 f) "Type error"))) acc))
+        (xa-ref-refined-names-loop (cdr forms) tnames acc)))))
+
+;; Desugars every refinement type alias, refined parameter, return and struct/ADT field of a unit into the
+;; inline refinement slots the rest of the pipeline already lowers, before type-alias expansion and therefore
+;; before contract lowering. Idempotent: a desugared unit declares no refined alias and is returned unchanged.
+(def xa-ref-desugar (forms)
+  (if (null (xa-ref-needs-p forms))
+    forms
+    (let* ((tnames (xa-ref-collect-tnames forms nil))
+           (col (xa-ref-collect-refs forms tnames nil nil nil))
+           (rtab (xa-ref-resolve-all (nth 2 col) (nth 0 col) (nth 1 col) nil))
+           (_self (xa-ref-chk-no-self (nth 2 col) rtab))
+           (top (xa-ref-rw-top forms rtab tnames nil)))
+      (xa-ref-rw-lams top rtab tnames nil))))
+
+;;; ---------------------------------------------------------------------------
+;;; Generated struct and ADT helpers
+;;; ---------------------------------------------------------------------------
+
+;; Refinement predicate carried by a field spec `(f T pred)`, or nil for a plain field.
+(def xa-ref-field-pred (sp)
+  (if (and (pairp sp) (pairp (cdr sp)) (pairp (cdr (cdr sp))))
+    (nth 2 sp)
+    nil))
+
+;; True for the field-spec tail shapes `xa-mac-validate-fields` accepts: nothing, or exactly one refinement
+;; predicate.
+(def xa-ref-field-tail-ok-p (tl)
+  (or (null tl) (and (pairp tl) (null (cdr tl)) (pairp (car tl)))))
+
+;; Constructor parameter of one field spec, carrying the field invariant as an inline refinement so the
+;; generated `make-<T>` gets a `requires` for every refined field.
+(def xa-ref-mk-param (sp)
+  (cond
+    ((null (and (pairp sp) (pairp (cdr sp)))) (xa-mac-field-name sp))
+    ((null (xa-ref-field-pred sp)) (list (car sp) (nth 1 sp)))
+    (t (list (car sp) (nth 1 sp) (xa-ref-field-pred sp)))))
+
+;; Accessor return annotation of one field spec: a refined field returns `(T pred)`, which the contract lowering
+;; turns into an `ensures` over `result`.
+(def xa-ref-acc-ret (sp)
+  (let ((p (xa-ref-field-pred sp)))
+    (if (null p) (nth 1 sp) (list (nth 1 sp) (xa-ref-bind-pred p (car sp) 'result)))))
+
+;; Updater value parameter of one field spec: a refined field gives `<T>-with-<field>` a `requires` on the new
+;; value under the updater's own binder name.
+(def xa-ref-upd-param (sp vsym)
+  (let ((p (xa-ref-field-pred sp)))
+    (if (null p)
+      (list vsym (nth 1 sp))
+      (list vsym (nth 1 sp) (xa-ref-bind-pred p (car sp) vsym)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Static struct encapsulation
+;;; ---------------------------------------------------------------------------
+
+;; Declared type name inside a `"struct:<name>"` tag, the spelling the encapsulation diagnostic names.
+(def xa-ref-type-nm (v)
+  (if (and (stringp v) (>= (len v) 7) (string-eq-at v 0 "struct:")) (sub v 7 (len v)) v))
+
+;; Rejects `vec-set` / `put` into a declared struct or ADT value, sealing the forgery hole that let a write
+;; build a value of a declared type that its constructor would never produce. No caller is exempt: the
+;; generated updater rebuilds the value through its constructor op instead of storing into it.
+(def xa-ref-vecset-seal (hn name)
+  (error
+    (cat "Type error: "
+      (cat hn
+        (cat " cannot mutate or forge struct/ADT value of type "
+          (cat name (cat "; use constructor or " (cat name "-with-<field>"))))))))
+
+;; Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+(def xa-ref-union-mem-nm (m st0)
+  (let ((nm (cond
+              ((and (stringp m) (xa-ref-prefix-p m "struct:")) (sub m 7 (len m)))
+              ((and (pairp m) (equal (car m) "g") (stringp (nth 1 m))) (nth 1 m))
+              (t nil))))
+    (if (or (null nm) (null (xa-sb-get-val (cat " ?typmeta:" nm) st0))) nil nm)))
+
+;; Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+(def xa-ref-seal-lim () 4096)
+
+;; Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
+;; sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
+;; nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+(def xa-ref-union-parts (t0)
+  (cond
+    ((null (pairp t0)) nil)
+    ((and (equal (car t0) "or") (pairp (cdr t0)) (pairp (nth 1 t0))) (nth 1 t0))
+    ((and (equal (car t0) "u") (pairp (cdr t0))) (cdr t0))
+    ((and (equal (car t0) "?") (pairp (cdr t0))) (cdr t0))
+    (t nil)))
+
+;; Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
+;; `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
+;; nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+(def xa-ref-vecset-seal-stk (stk hn st0 n)
+  (cond
+    ((null stk) t)
+    ((> n (xa-ref-seal-lim)) t)
+    (t
+     (let* ((m (car stk))
+            (nm (xa-ref-union-mem-nm m st0)))
+       (if (null nm)
+         (xa-ref-vecset-seal-stk (xa-append-fast (xa-ref-union-parts m) (cdr stk)) hn st0 (+ n 1))
+         (xa-ref-vecset-seal hn nm))))))
+
+;; Union entry point of the write seal; a non-union type is left to the struct and ADT paths.
+(def xa-ref-vecset-or-seal (hn t0 st0)
+  (xa-ref-vecset-seal-stk (xa-ref-union-parts t0) hn st0 0))
+
+;;; ---------------------------------------------------------------------------
+;;; Type-alias and scanning helpers relocated here from xa_comp_mac.aln and
+;;; xa_comp_types.aln so those modules stay within their size ratchet ceilings.
+;;; ---------------------------------------------------------------------------
+
+;; Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
+;; instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+(def xa-ta-sub-eff-tok (x submap)
+  (if (null (symbolp x))
+    x
+    (let ((hit (xa-avl-get (string-downcase (str x)) submap)))
+      (if (null hit) x (cdr hit)))))
+
+;; Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
+;; argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+(def xa-ta-sub-eff-list (xs submap acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (let ((v (xa-ta-sub-eff-tok (car xs) submap)))
+      (cond
+        ((null v) (xa-ta-sub-eff-list (cdr xs) submap acc))
+        ((and (symbolp v) (equal (string-downcase (str v)) "!pure"))
+         (xa-ta-sub-eff-list (cdr xs) submap acc))
+        ((and (pairp v) (xa-proper-list-p v))
+         (xa-ta-sub-eff-list (cdr xs) submap (xa-rev-prepend v acc)))
+        (t (xa-ta-sub-eff-list (cdr xs) submap (cons v acc)))))))
+
+;; Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
+;; alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
+;; and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
+;; which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
+(def xa-ta-sub-eff (eff submap)
+  (if (null submap)
+    eff
+    (let ((r (cond
+               ((symbolp eff) (xa-ta-sub-eff-tok eff submap))
+               ((and (pairp eff) (xa-proper-list-p eff))
+                (let ((l (xa-ta-sub-eff-list eff submap nil)))
+                  (if (null l) '!pure l)))
+               (t eff))))
+      (if (xa-fn-eff-syntax-p r)
+        r
+        (error "Type error: a type alias effect parameter needs an effect argument")))))
+
+;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
+(def xa-parse-uint-str (s idx acc)
+  (if (>= idx (len s))
+    acc
+    (let ((c (- (char-code (sub s idx (+ idx 1))) 48)))
+      (if (and (>= c 0) (<= c 9))
+        (xa-parse-uint-str s (+ idx 1) (+ (* acc 10) c))
+        acc))))
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
