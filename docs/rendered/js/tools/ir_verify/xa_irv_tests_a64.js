@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 17 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 30 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -24,6 +24,22 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** @param {string} fname @param {readonly unknown[]} insts @returns {readonly unknown[]} */
 function xavA64Dump(fname, insts) {
   return [sym("xa-air-a64-mir-dump"), "a64-test", null, null, [[fname, 0n, 32n, true, insts]]];
+}
+
+/** Build a two-function AArch64 MIR dump fixture (a verified sibling entry `xfn_w6sib` for tail-guard / closure targets). */
+// local
+/** @param {string} fname @param {readonly unknown[]} insts @returns {readonly unknown[]} */
+function xavA64Dump2(fname, insts) {
+  return [
+    sym("xa-air-a64-mir-dump"),
+    "a64-test",
+    null,
+    null,
+    [
+      [fname, 0n, 32n, true, insts],
+      ["xfn_w6sib", 0n, 32n, true, [[sym("lbl"), "xfn_w6sib"], [sym("ret")]]]
+    ]
+  ];
 }
 
 /** Build a 6-element AArch64 MIR dump fixture with explicit ordered jump-table metadata. */
@@ -1055,7 +1071,7 @@ function xavA64NegB4CasesA() {
         [sym("ldp-post"), 29n, 30n, 31n, 2n],
         [sym("ret")]
       ]),
-      "unverified catch record field store at offset 24"
+      "catch record field store outside the verified catch-enter sequence"
     ],
     [
       "a64-neg-b4-stp-head-wrong-field",
@@ -1249,6 +1265,7 @@ function xavA64NegB4CasesA() {
         [sym("and-bm"), 17n, 0n, 0n, 2n],
         [sym("cmp-i"), 17n, 4n],
         [sym("bcond"), "ne", ".Lx"],
+        [sym("mov-rr"), 9n, 0n],
         [sym("ldur-x"), 16n, 0n, 4n],
         [sym("blr"), 16n],
         [sym("lbl"), ".Lx"],
@@ -1638,6 +1655,1661 @@ function xavA64B4PosCases() {
   ];
 }
 
+/**
+ * Build a framed function that runs `pre`, tag-4 guards x0, copies it into x9 and calls its code word with `blr`
+ * (the W6 closure-provenance fixtures vary only how x0 is produced).
+ */
+// local
+/** @param {string} fname @param {readonly unknown[]} pre @returns {readonly unknown[]} */
+function xavA64W6CloCall(fname, pre) {
+  return xavA64Dump(fname, append(
+    [
+      [sym("lbl"), fname],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 32n]
+    ],
+    append(
+      pre,
+      [
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("mov-rr"), 9n, 0n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("blr"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]
+    )
+  ));
+}
+
+/** Build a frameless function that runs `pre`, then tail-calls rt_tail_guard (guard code 1 in x11). */
+// local
+/** @param {string} fname @param {readonly unknown[]} pre @returns {readonly unknown[]} */
+function xavA64W6TailGuard(fname, pre) {
+  return xavA64Dump2(fname, append(
+    [[sym("lbl"), fname]],
+    append(pre, [[sym("movz"), 11n, 1n, 0n], [sym("b"), "rt_tail_guard"]])
+  ));
+}
+
+/**
+ * Negative W6 fixtures (A7 closure provenance, part 1): forged values reaching the tag-4 guard through constants,
+ * label addresses, ALU results, merges, FP moves, own stack slots, thread-context words and static data loads.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6A7CasesA() {
+  return [
+    [
+      "a64-neg-w6-a7-data-label-blr",
+      true,
+      xavA64Dump("xfn_t", [
+        [sym("lbl"), "xfn_t"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_7", 4n],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("blr"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-movz-movk-blr",
+      true,
+      xavA64W6CloCall("xfn_w6a2", [[sym("movz"), 0n, 4n, 0n], [sym("movk"), 0n, 4096n, 1n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-data-label-br",
+      true,
+      xavA64Dump("xfn_w6a3", [
+        [sym("lbl"), "xfn_w6a3"],
+        [sym("adr-lbl-add"), 0n, "xstr_7", 4n],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("mov-rr"), 9n, 0n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("br"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("ret")]
+      ]),
+      "unvalidated indirect branch br x16"
+    ],
+    [
+      "a64-neg-w6-a7-movz-movk-br",
+      true,
+      xavA64Dump("xfn_w6a4", [
+        [sym("lbl"), "xfn_w6a4"],
+        [sym("movz"), 0n, 4n, 0n],
+        [sym("movk"), 0n, 4096n, 1n],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("mov-rr"), 9n, 0n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("br"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("ret")]
+      ]),
+      "unvalidated indirect branch br x16"
+    ],
+    [
+      "a64-neg-w6-a7-alu-param",
+      true,
+      xavA64W6CloCall("xfn_w6a5", [[sym("add-i"), 0n, 0n, 4n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-local-label",
+      null,
+      xavA64W6CloCall("xfn_w6a6", [[sym("adr-lbl-add"), 0n, ".Lx", 4n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-fn-entry",
+      true,
+      xavA64W6CloCall("xfn_w6a7", [[sym("adr-lbl-add"), 0n, "xfn_w6a7", 4n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-stack-launder",
+      true,
+      xavA64W6CloCall("xfn_w6a8", [
+        [sym("movz"), 0n, 4n, 0n],
+        [sym("movk"), 0n, 4096n, 1n],
+        [sym("stur-x"), 0n, 29n, -16n],
+        [sym("ldur-x"), 0n, 29n, -16n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-stack-uninit",
+      true,
+      xavA64W6CloCall("xfn_w6a9", [[sym("ldur-x"), 0n, 29n, -16n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-stack-partial",
+      true,
+      xavA64W6CloCall("xfn_w6a10", [[sym("stur-x"), 0n, 29n, -16n], [sym("stur-w"), 1n, 29n, -12n], [sym("ldur-x"), 0n, 29n, -16n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-stack-released",
+      true,
+      xavA64W6CloCall("xfn_w6a11", [
+        [sym("stp-pre"), 0n, 1n, 31n, -2n],
+        [sym("ldp-post"), 2n, 3n, 31n, 2n],
+        [sym("ldur-x"), 0n, 31n, -16n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-tc-extra-arg",
+      true,
+      xavA64W6CloCall("xfn_w6a12", [
+        [sym("movz"), 1n, 4n, 0n],
+        [sym("movk"), 1n, 4096n, 1n],
+        [sym("str-x"), 1n, 28n, 512n],
+        [sym("ldr-x"), 0n, 28n, 512n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-tc-mv-root",
+      true,
+      xavA64W6CloCall("xfn_w6a13", [
+        [sym("movz"), 1n, 4n, 0n],
+        [sym("movk"), 1n, 4096n, 1n],
+        [sym("str-x"), 1n, 28n, 240n],
+        [sym("ldr-x"), 0n, 28n, 240n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-tc-partial",
+      true,
+      xavA64W6CloCall("xfn_w6a14", [[sym("str-w"), 1n, 28n, 512n], [sym("ldr-x"), 0n, 28n, 512n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-merge",
+      true,
+      xavA64W6CloCall("xfn_w6a15", [
+        [sym("cbz"), 1n, ".La"],
+        [sym("movz"), 0n, 4n, 0n],
+        [sym("movk"), 0n, 4096n, 1n],
+        [sym("lbl"), ".La"]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-csel",
+      true,
+      xavA64W6CloCall("xfn_w6a16", [[sym("movz"), 2n, 4n, 0n], [sym("movk"), 2n, 4096n, 1n], [sym("csel"), 0n, 0n, 2n, "eq"]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-fmov-launder",
+      true,
+      xavA64W6CloCall("xfn_w6a17", [
+        [sym("movz"), 1n, 4n, 0n],
+        [sym("movk"), 1n, 4096n, 1n],
+        [sym("fmov-dx"), 0n, 1n],
+        [sym("fmov-xd"), 0n, 0n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-static-str-load",
+      true,
+      xavA64W6CloCall("xfn_w6a18", [[sym("adr-lbl-add"), 1n, "xstr_7", 2n], [sym("ldur-x"), 0n, 1n, 6n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-static-pool-load",
+      true,
+      xavA64W6CloCall("xfn_w6a19", [[sym("adr-lbl"), 1n, "xba_dfk_1"], [sym("add-i"), 1n, 1n, 0n], [sym("ldr-x"), 0n, 1n, 0n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-partial-load",
+      true,
+      xavA64W6CloCall("xfn_w6a20", [[sym("ldr-w"), 0n, 1n, 0n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-x27-launder",
+      true,
+      xavA64W6CloCall("xfn_w6a21", [
+        [sym("movz"), 1n, 4n, 0n],
+        [sym("movk"), 1n, 4096n, 1n],
+        [sym("str-x"), 1n, 27n, 0n],
+        [sym("ldr-x"), 0n, 27n, 0n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-unk-ptr-load",
+      true,
+      xavA64W6CloCall("xfn_w6a22", [[sym("orr-r"), 2n, 31n, 28n], [sym("ldr-x"), 0n, 2n, 512n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-a7-movz-tag4",
+      true,
+      xavA64W6CloCall("xfn_w6a23", [[sym("movz"), 0n, 4100n, 0n]]),
+      "unvalidated indirect call blr x16"
+    ]
+  ];
+}
+
+/**
+ * Negative W6 fixtures (A7 closure provenance, part 2): the closure environment x9 and the runtime sinks that call a
+ * register-supplied closure or code address (rt_call_clo*, rt_b_funcall / rt_b_apply argv[0], rt_tail_guard x10,
+ * rt_alloc_clo code pointer).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6A7CasesB() {
+  return [
+    [
+      "a64-neg-w6-a7-x9-env-blr",
+      true,
+      xavA64Dump("xfn_w6b1", [
+        [sym("lbl"), "xfn_w6b1"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("adr-lbl-add"), 9n, "xstr_7", 4n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("blr"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure call blr x16 without a guarded closure environment in x9"
+    ],
+    [
+      "a64-neg-w6-a7-x9-env-br",
+      true,
+      xavA64Dump("xfn_w6b2", [
+        [sym("lbl"), "xfn_w6b2"],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("movz"), 9n, 4n, 0n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("br"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("ret")]
+      ]),
+      "closure tail br x16 without a guarded closure environment in x9"
+    ],
+    [
+      "a64-neg-w6-a7-x9-env-clobbered",
+      true,
+      xavA64Dump("xfn_w6b3", [
+        [sym("lbl"), "xfn_w6b3"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", ".Lx"],
+        [sym("mov-rr"), 9n, 0n],
+        [sym("add-i"), 9n, 9n, 0n],
+        [sym("ldur-x"), 16n, 0n, 4n],
+        [sym("blr"), 16n],
+        [sym("lbl"), ".Lx"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure call blr x16 without a guarded closure environment in x9"
+    ],
+    [
+      "a64-neg-w6-a7-call-clo-forged",
+      true,
+      xavA64Dump("xfn_w6b4", [
+        [sym("lbl"), "xfn_w6b4"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 0n, 4n, 0n],
+        [sym("movk"), 0n, 4096n, 1n],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("bl"), "rt_call_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+    ],
+    [
+      "a64-neg-w6-a7-call-clo-data-label",
+      null,
+      xavA64Dump("xfn_w6b5", [
+        [sym("lbl"), "xfn_w6b5"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_7", 4n],
+        [sym("bl"), "rt_call_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure dispatcher rt_call_clo called with an unverified closure value in x0"
+    ],
+    [
+      "a64-neg-w6-a7-funcall-argv-forged",
+      true,
+      xavA64Dump("xfn_w6b6", [
+        [sym("lbl"), "xfn_w6b6"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("movz"), 2n, 4n, 0n],
+        [sym("movk"), 2n, 4096n, 1n],
+        [sym("stur-x"), 2n, 29n, -16n],
+        [sym("movz"), 0n, 1n, 0n],
+        [sym("sub-i"), 1n, 29n, 16n],
+        [sym("bl"), "rt_b_funcall"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure dispatcher rt_b_funcall called with an unverified closure value in argv[0]"
+    ],
+    [
+      "a64-neg-w6-a7-apply-argv-unknown",
+      true,
+      xavA64Dump("xfn_w6b7", [
+        [sym("lbl"), "xfn_w6b7"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 0n, 2n, 0n],
+        [sym("bl"), "rt_b_apply"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "closure dispatcher rt_b_apply called with an unverified closure value in argv[0]"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-int",
+      true,
+      xavA64W6TailGuard("xfn_w6b8", [[sym("movz"), 10n, 4096n, 0n]]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-cond",
+      true,
+      xavA64Dump("xfn_w6b9", [
+        [sym("lbl"), "xfn_w6b9"],
+        [sym("movz"), 10n, 4096n, 0n],
+        [sym("movz"), 11n, 1n, 0n],
+        [sym("cbz"), 0n, "rt_tail_guard"],
+        [sym("ret")]
+      ]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-disp",
+      true,
+      xavA64W6TailGuard("xfn_w6b10", [[sym("adr-lbl"), 10n, "rt_call_clo"], [sym("movz"), 0n, 4n, 0n], [sym("movk"), 0n, 4096n, 1n]]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-trap",
+      null,
+      xavA64W6TailGuard("xfn_w6b11", [[sym("adr-lbl"), 10n, "rt_unwind_return"]]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-self",
+      null,
+      xavA64W6TailGuard("xfn_w6b12", [[sym("adr-lbl"), 10n, "rt_tail_guard"]]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-tail-guard-no-env",
+      true,
+      xavA64W6TailGuard("xfn_w6b13", [
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", "rt_err_notfn"],
+        [sym("ldur-x"), 10n, 0n, 4n]
+      ]),
+      "rt_tail_guard target x10 is not a verified closure code word or function entry"
+    ],
+    [
+      "a64-neg-w6-a7-alloc-clo-int",
+      true,
+      xavA64Dump("xfn_w6b14", [
+        [sym("lbl"), "xfn_w6b14"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 0n, 4096n, 0n],
+        [sym("movz"), 1n, 1n, 0n],
+        [sym("movz"), 2n, 1n, 0n],
+        [sym("movz"), 3n, 7n, 0n],
+        [sym("bl"), "rt_alloc_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "rt_alloc_clo code pointer x0 is not a verified function entry"
+    ],
+    [
+      "a64-neg-w6-a7-alloc-clo-disp",
+      true,
+      xavA64Dump("xfn_w6b15", [
+        [sym("lbl"), "xfn_w6b15"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl"), 0n, "rt_b_funcall"],
+        [sym("bl"), "rt_alloc_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "rt_alloc_clo code pointer x0 is not a verified function entry"
+    ],
+    [
+      "a64-neg-w6-a7-alloc-clo-data",
+      true,
+      xavA64Dump("xfn_w6b16", [
+        [sym("lbl"), "xfn_w6b16"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl"), 0n, "xstr_7"],
+        [sym("bl"), "rt_alloc_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "rt_alloc_clo code pointer x0 is not a verified function entry"
+    ],
+    [
+      "a64-neg-w6-a7-alloc-clo-entry-plus",
+      true,
+      xavA64Dump2("xfn_w6b17", [
+        [sym("lbl"), "xfn_w6b17"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl"), 0n, "xfn_w6sib"],
+        [sym("add-i"), 0n, 0n, 4n],
+        [sym("bl"), "rt_alloc_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "rt_alloc_clo code pointer x0 is not a verified function entry"
+    ]
+  ];
+}
+
+/**
+ * Negative W6 fixtures (A6): unsaved writes of the callee-saved FP/SIMD registers d8..d15 (scalar, load, NEON lane and
+ * vector destinations), wrong-slot / partial / overwritten restores, and tail exits with a dirty register.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6A6Cases() {
+  return [
+    [
+      "a64-neg-w6-a6-fmov-dx-d8",
+      true,
+      xavA64Dump("xfn_t", [[sym("lbl"), "xfn_t"], [sym("fmov-dx"), 8n, 0n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-fadd-d8",
+      true,
+      xavA64Dump("xfn_t", [[sym("lbl"), "xfn_t"], [sym("fadd-d"), 8n, 0n, 1n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-ldr-q8",
+      true,
+      xavA64Dump("xfn_t", [[sym("lbl"), "xfn_t"], [sym("ldr-q"), 8n, 0n, 0n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-movi0-d8",
+      true,
+      xavA64Dump("xfn_t", [[sym("lbl"), "xfn_t"], [sym("v-movi0"), 8n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-dup-elt-d15",
+      true,
+      xavA64Dump("xfn_w6c5", [[sym("lbl"), "xfn_w6c5"], [sym("v-dup-elt"), sym("s4"), 15n, 0n, 1n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=16384"
+    ],
+    [
+      "a64-neg-w6-a6-v-add-d9",
+      true,
+      xavA64Dump("xfn_w6c6", [[sym("lbl"), "xfn_w6c6"], [sym("v-add"), sym("s4"), 9n, 0n, 1n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=256"
+    ],
+    [
+      "a64-neg-w6-a6-scvtf-d12",
+      true,
+      xavA64Dump("xfn_w6c7", [[sym("lbl"), "xfn_w6c7"], [sym("scvtf-dx"), 12n, 0n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=2048"
+    ],
+    [
+      "a64-neg-w6-a6-fmadd-d13",
+      true,
+      xavA64Dump("xfn_w6c8", [[sym("lbl"), "xfn_w6c8"], [sym("fmadd-d"), 13n, 0n, 1n, 2n], [sym("ret")]]),
+      "unrestored callee-saved register(s) mask=4096"
+    ],
+    [
+      "a64-neg-w6-a6-ldp-d-unsaved",
+      true,
+      xavA64Dump("xfn_w6c9", [
+        [sym("lbl"), "xfn_w6c9"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("ldp-d-off"), 10n, 11n, 29n, -2n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=1536"
+    ],
+    [
+      "a64-neg-w6-a6-wrong-slot",
+      true,
+      xavA64Dump("xfn_w6c10", [
+        [sym("lbl"), "xfn_w6c10"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-d"), 8n, 29n, -16n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("ldur-d"), 8n, 29n, -8n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-partial-restore",
+      true,
+      xavA64Dump("xfn_w6c11", [
+        [sym("lbl"), "xfn_w6c11"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-d"), 8n, 29n, -16n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("ldur-s"), 8n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-save-overwritten",
+      true,
+      xavA64Dump("xfn_w6c12", [
+        [sym("lbl"), "xfn_w6c12"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-d"), 8n, 29n, -16n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("stur-x"), 0n, 29n, -16n],
+        [sym("ldur-d"), 8n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-dirty-save",
+      true,
+      xavA64Dump("xfn_w6c13", [
+        [sym("lbl"), "xfn_w6c13"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("stur-d"), 8n, 29n, -16n],
+        [sym("ldur-d"), 8n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-gpr-restore-keeps-fp",
+      true,
+      xavA64Dump("xfn_w6c14", [
+        [sym("lbl"), "xfn_w6c14"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-x"), 19n, 29n, -16n],
+        [sym("movz"), 19n, 1n, 0n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-q-save-clobbered",
+      true,
+      xavA64Dump("xfn_w6c15", [
+        [sym("lbl"), "xfn_w6c15"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("stur-q"), 8n, 29n, -32n],
+        [sym("v-add"), sym("s4"), 8n, 0n, 1n],
+        [sym("stur-x"), 0n, 29n, -32n],
+        [sym("ldur-q"), 8n, 29n, -32n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-tail-dirty",
+      null,
+      xavA64Dump("xfn_w6c16", [[sym("lbl"), "xfn_w6c16"], [sym("fmov-dd"), 8n, 0n], [sym("b"), "xfn_other"]]),
+      "tail branch to xfn_other with unrestored callee-saved register(s) mask=128"
+    ],
+    [
+      "a64-neg-w6-a6-cond-tail-dirty",
+      null,
+      xavA64Dump("xfn_w6c17", [
+        [sym("lbl"), "xfn_w6c17"],
+        [sym("fsqrt-d"), 14n, 0n],
+        [sym("cbz"), 0n, "xfn_other"],
+        [sym("fmov-dd"), 14n, 0n],
+        [sym("ret")]
+      ]),
+      "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192"
+    ]
+  ];
+}
+
+/**
+ * Negative W6 fixtures (A8 fused unwind tail, bonus red team): the fused `ldp-off 29 16 9 1` tail needs a verified
+ * catch top, runtime cells and code labels are not loadable by `adr-ldr-x`, and nothing may be stored through a static
+ * label address (jump tables, static closures, code and literals live in the writable image).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6BCases() {
+  return [
+    [
+      "a64-neg-w6-a8-fused-tail-unverified",
+      true,
+      xavA64Dump("xfn_w6d1", [
+        [sym("lbl"), "xfn_w6d1"],
+        [sym("ldp-off"), 29n, 16n, 9n, 1n],
+        [sym("mov-rr"), 31n, 16n],
+        [sym("ldr-x"), 16n, 9n, 24n],
+        [sym("br"), 16n]
+      ]),
+      "catch unwind tail without verified non-null catch-top in x9"
+    ],
+    [
+      "a64-neg-w6-a8-fused-not-tail",
+      true,
+      xavA64Dump("xfn_w6d2", [
+        [sym("lbl"), "xfn_w6d2"],
+        [sym("ldr-x"), 9n, 28n, 208n],
+        [sym("cbz"), 9n, "rt_unwind_return"],
+        [sym("ldp-off"), 29n, 16n, 9n, 1n],
+        [sym("mov-rr"), 31n, 16n],
+        [sym("ret")]
+      ]),
+      "corrupted frame pointer x29"
+    ],
+    [
+      "a64-neg-w6-adr-ldr-main-tc",
+      true,
+      xavA64Dump("xfn_w6d3", [
+        [sym("lbl"), "xfn_w6d3"],
+        [sym("adr-ldr-x"), 0n, "rt_sa_main_tc"],
+        [sym("str-x"), 1n, 0n, 504n],
+        [sym("ret")]
+      ]),
+      "forbidden adr-ldr-x of runtime cell: rt_sa_main_tc"
+    ],
+    [
+      "a64-neg-w6-adr-lbl-main-tc",
+      null,
+      xavA64Dump("xfn_w6d4", [
+        [sym("lbl"), "xfn_w6d4"],
+        [sym("adr-lbl"), 0n, "rt_sa_main_tc"],
+        [sym("ldr-x"), 0n, 0n, 0n],
+        [sym("str-x"), 1n, 0n, 504n],
+        [sym("ret")]
+      ]),
+      "forbidden adr-lbl of runtime data or internal label: rt_sa_main_tc"
+    ],
+    [
+      "a64-neg-w6-adr-lbl-rt-internal",
+      null,
+      xavA64Dump("xfn_w6d5", [[sym("lbl"), "xfn_w6d5"], [sym("adr-lbl"), 0n, "rt_gc_run"], [sym("ret")]]),
+      "forbidden adr-lbl of runtime data or internal label: rt_gc_run"
+    ],
+    [
+      "a64-neg-w6-adr-ldr-jtbl",
+      null,
+      xavA64Dump("xfn_w6d6", [[sym("lbl"), "xfn_w6d6"], [sym("adr-ldr-x"), 0n, "xjtbl_w6"], [sym("ret")]]),
+      "forbidden adr-ldr-x of code or jump-table label: xjtbl_w6"
+    ],
+    [
+      "a64-neg-w6-adr-ldr-fn-entry",
+      null,
+      xavA64Dump("xfn_w6d7", [[sym("lbl"), "xfn_w6d7"], [sym("adr-ldr-x"), 0n, "xfn_w6d7"], [sym("ret")]]),
+      "forbidden adr-ldr-x of code or jump-table label: xfn_w6d7"
+    ],
+    [
+      "a64-neg-w6-adr-ldr-local",
+      null,
+      xavA64Dump("xfn_w6d8", [[sym("lbl"), "xfn_w6d8"], [sym("adr-ldr-x"), 0n, ".Lx"], [sym("lbl"), ".Lx"], [sym("ret")]]),
+      "forbidden adr-ldr-x of code or jump-table label: .Lx"
+    ],
+    [
+      "a64-neg-w6-jtbl-overwrite",
+      true,
+      xavA64JtblDump("xfn_w6d9", [
+        [sym("lbl"), "xfn_w6d9"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6d9"],
+        [sym("movz"), 2n, 4096n, 0n],
+        [sym("str-x"), 2n, 1n, 0n],
+        [sym("movz"), 0n, 0n, 0n],
+        [sym("adr-lbl"), 16n, "xjtbl_w6d9"],
+        [sym("ldr-rx"), 16n, 16n, 0n, 1n],
+        [sym("br"), 16n],
+        [sym("lbl"), "xjta_w6d9"],
+        [sym("ret")]
+      ], [["xjtbl_w6d9", "xjta_w6d9"]]),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-w6-static-clo-overwrite",
+      true,
+      xavA64W6CloCall("xfn_w6d10", [
+        [sym("adr-lbl"), 1n, "xclo_w6"],
+        [sym("movz"), 2n, 4096n, 0n],
+        [sym("str-x"), 2n, 1n, 8n],
+        [sym("adr-lbl-add"), 0n, "xclo_w6", 4n]
+      ]),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-w6-code-overwrite",
+      true,
+      xavA64Dump("xfn_w6d11", [
+        [sym("lbl"), "xfn_w6d11"],
+        [sym("adr-lbl"), 0n, "xfn_w6d11"],
+        [sym("str-x"), 1n, 0n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-w6-static-derived-store",
+      true,
+      xavA64Dump("xfn_w6d12", [
+        [sym("lbl"), "xfn_w6d12"],
+        [sym("adr-lbl-add"), 1n, "xclo_w6", 4n],
+        [sym("add-i"), 2n, 1n, 4n],
+        [sym("stp-off"), 3n, 4n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-literal-store",
+      true,
+      xavA64Dump("xfn_w6d13", [
+        [sym("lbl"), "xfn_w6d13"],
+        [sym("adr-lbl-add"), 1n, "xstr_7", 2n],
+        [sym("str-b"), 0n, 1n, 14n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-w6-static-atomic",
+      true,
+      xavA64Dump("xfn_w6d14", [
+        [sym("lbl"), "xfn_w6d14"],
+        [sym("adr-lbl"), 2n, "xjtbl_w6"],
+        [sym("ldaddal-x"), 0n, 1n, 2n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-static-loaded-base",
+      true,
+      xavA64Dump("xfn_w6d15", [
+        [sym("lbl"), "xfn_w6d15"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("ldr-x"), 2n, 1n, 0n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ]
+  ];
+}
+
+/**
+ * Build a real-shaped catch function: a 144-byte frame saving x19..x25 and d8..d15, the compiler catch-enter sequence
+ * installing handler `.Lh`, the protected code `mid`, the record pop, and a handler running `hnd` before restoring every
+ * callee-saved register and joining the epilogue.
+ */
+// local
+/** @param {string} fname @param {readonly unknown[]} mid @param {readonly unknown[]} hnd @returns {readonly unknown[]} */
+function xavA64W6CatchFn(fname, mid, hnd) {
+  return xavA64Dump(fname, append(
+    [[sym("lbl"), fname]],
+    append(
+      [
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 144n],
+        [sym("stp-off"), 20n, 19n, 29n, -3n],
+        [sym("stp-off"), 22n, 21n, 29n, -5n],
+        [sym("stp-off"), 24n, 23n, 29n, -7n],
+        [sym("stur-x"), 25n, 29n, -72n],
+        [sym("stp-d-off"), 9n, 8n, 29n, -11n],
+        [sym("stp-d-off"), 11n, 10n, 29n, -13n],
+        [sym("stp-d-off"), 13n, 12n, 29n, -15n],
+        [sym("stp-d-off"), 15n, 14n, 29n, -17n],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("cbz"), 1n, ".Li"],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", ".Lf"],
+        [sym("b"), ".Lg"],
+        [sym("lbl"), ".Li"],
+        [sym("add-i12"), 2n, 28n, 2n],
+        [sym("add-i"), 2n, 2n, 512n],
+        [sym("lbl"), ".Lg"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n]
+      ],
+      append(
+        mid,
+        append(
+          [
+            [sym("ldr-x"), 16n, 28n, 208n],
+            [sym("ldr-x"), 16n, 16n, 0n],
+            [sym("str-x"), 16n, 28n, 208n],
+            [sym("b"), ".Lj"],
+            [sym("lbl"), ".Lh"]
+          ],
+          append(
+            hnd,
+            [
+              [sym("ldp-off"), 20n, 19n, 29n, -3n],
+              [sym("ldp-off"), 22n, 21n, 29n, -5n],
+              [sym("ldp-off"), 24n, 23n, 29n, -7n],
+              [sym("ldur-x"), 25n, 29n, -72n],
+              [sym("ldp-d-off"), 9n, 8n, 29n, -11n],
+              [sym("ldp-d-off"), 11n, 10n, 29n, -13n],
+              [sym("ldp-d-off"), 13n, 12n, 29n, -15n],
+              [sym("ldp-d-off"), 15n, 14n, 29n, -17n],
+              [sym("lbl"), ".Lj"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")],
+              [sym("lbl"), ".Lf"],
+              [sym("bl"), "rt_err_catch_depth"],
+              [sym("brk"), 0n]
+            ]
+          )
+        )
+      )
+    )
+  ));
+}
+
+/** Build a small framed function that installs a catch record with handler `.Lh` and then runs `tail-insts`. */
+// local
+/** @param {string} fname @param {readonly unknown[]} tailInsts @returns {readonly unknown[]} */
+function xavA64W6InstallThen(fname, tailInsts) {
+  return xavA64Dump(fname, append(
+    [[sym("lbl"), fname]],
+    append(
+      [
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", ".Lh"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n]
+      ],
+      append(
+        tailInsts,
+        [[sym("lbl"), ".Lh"], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]]
+      )
+    )
+  ));
+}
+
+/**
+ * Negative W6 fixtures (catch handlers, bonus red team): a handler block entered only by the unwinder is verified with
+ * the unwind-entry state, record fields change only through the exact catch-enter sequence, an installed record pins
+ * the frame (no ret, tail exit or inline unwind tail), and every potential throw needs a known handler stack.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6CatchCases() {
+  return [
+    [
+      "a64-neg-w6-handler-x18",
+      true,
+      xavA64W6CatchFn("xfn_w6e1", [[sym("bl"), "rt_b_car"]], [[sym("movz"), 18n, 0n, 0n]]),
+      "forbidden write to platform register x18"
+    ],
+    [
+      "a64-neg-w6-handler-private-tc",
+      true,
+      xavA64W6CatchFn("xfn_w6e2", [[sym("bl"), "rt_b_car"]], [[sym("str-x"), 0n, 28n, 504n]]),
+      "forbidden write to private TC slot [x28 + 504]"
+    ],
+    [
+      "a64-neg-w6-handler-below-sp",
+      true,
+      xavA64W6CatchFn("xfn_w6e3", [[sym("bl"), "rt_b_car"]], [[sym("stur-x"), 0n, 31n, -16n]]),
+      "write below stack pointer sp"
+    ],
+    [
+      "a64-neg-w6-handler-save-overwritten",
+      true,
+      xavA64W6CatchFn("xfn_w6e4", [[sym("stur-x"), 0n, 29n, -16n], [sym("bl"), "rt_b_car"]], null),
+      "ret with unrestored callee-saved register(s) mask=1"
+    ],
+    [
+      "a64-neg-w6-handler-rewritten",
+      true,
+      xavA64W6CatchFn("xfn_w6e5", [
+        [sym("add-i12"), 3n, 28n, 2n],
+        [sym("add-i"), 3n, 3n, 512n],
+        [sym("adr-lbl"), 0n, ".Lj"],
+        [sym("str-x"), 0n, 3n, 24n],
+        [sym("bl"), "rt_b_car"]
+      ], null),
+      "catch record field store outside the verified catch-enter sequence"
+    ],
+    [
+      "a64-neg-w6-record-sp-rewritten",
+      true,
+      xavA64W6CatchFn("xfn_w6e6", [[sym("sub-i"), 0n, 31n, 16n], [sym("str-x"), 0n, 2n, 16n], [sym("bl"), "rt_b_car"]], null),
+      "forbidden store escaping TC/frame/stack pointer to memory"
+    ],
+    [
+      "a64-neg-w6-throw-above-record-sp",
+      true,
+      xavA64W6CatchFn("xfn_w6e7", [[sym("add-i"), 31n, 31n, 16n], [sym("bl"), "rt_b_car"], [sym("sub-i"), 31n, 31n, 16n]], null),
+      "potential throw outside the frame of its installed catch record"
+    ],
+    [
+      "a64-neg-w6-handler-stack-unknown",
+      true,
+      xavA64W6CatchFn("xfn_w6e8", [[sym("ldr-x"), 5n, 28n, 208n], [sym("str-x"), 5n, 28n, 208n], [sym("bl"), "rt_b_car"]], null),
+      "potential throw with an unknown catch handler stack"
+    ],
+    [
+      "a64-neg-w6-ret-record-installed",
+      true,
+      xavA64W6InstallThen("xfn_w6e9", [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]]),
+      "ret with own catch record still installed"
+    ],
+    [
+      "a64-neg-w6-tail-record-installed",
+      null,
+      xavA64W6InstallThen("xfn_w6e10", [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("b"), "xfn_other"]]),
+      "tail branch to xfn_other with own catch record still installed"
+    ],
+    [
+      "a64-neg-w6-unwind-tail-record-installed",
+      true,
+      xavA64W6InstallThen("xfn_w6e11", [
+        [sym("ldr-x"), 9n, 28n, 208n],
+        [sym("cbz"), 9n, "rt_unwind_return"],
+        [sym("ldr-x"), 29n, 9n, 8n],
+        [sym("ldr-x"), 16n, 9n, 16n],
+        [sym("mov-rr"), 31n, 16n],
+        [sym("ldr-x"), 16n, 9n, 24n],
+        [sym("br"), 16n]
+      ]),
+      "catch unwind tail with own catch record still installed"
+    ],
+    [
+      "a64-neg-w6-handler-stack-merge",
+      true,
+      xavA64W6InstallThen("xfn_w6e12", [
+        [sym("cbz"), 3n, ".Lm"],
+        [sym("ldr-x"), 16n, 28n, 208n],
+        [sym("ldr-x"), 16n, 16n, 0n],
+        [sym("str-x"), 16n, 28n, 208n],
+        [sym("lbl"), ".Lm"],
+        [sym("nop")]
+      ]),
+      "catch handler stack mismatch at CFG merge"
+    ],
+    [
+      "a64-neg-w6-catch-enter-reordered",
+      true,
+      xavA64Dump("xfn_w6e13", [
+        [sym("lbl"), "xfn_w6e13"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", ".Lh"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("adr-lbl"), 3n, ".Lh"],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("str-x"), 3n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("lbl"), ".Lh"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "catch record field store outside the verified catch-enter sequence"
+    ],
+    [
+      "a64-neg-w6-catch-enter-frameless",
+      true,
+      xavA64Dump("xfn_w6e14", [
+        [sym("lbl"), "xfn_w6e14"],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", ".Lh"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("ldr-x"), 16n, 28n, 208n],
+        [sym("ldr-x"), 16n, 16n, 0n],
+        [sym("str-x"), 16n, 28n, 208n],
+        [sym("lbl"), ".Lh"],
+        [sym("ret")]
+      ]),
+      "catch record installed outside an active x29 frame"
+    ]
+  ];
+}
+
+/** Build a framed function (32-byte locals) running `body`; used by the review fixtures. */
+// local
+/** @param {string} fname @param {readonly unknown[]} body @returns {readonly unknown[]} */
+function xavA64W6Framed(fname, body) {
+  return xavA64Dump(fname, append(
+    [
+      [sym("lbl"), fname],
+      [sym("stp-pre"), 29n, 30n, 31n, -2n],
+      [sym("mov-rr"), 29n, 31n],
+      [sym("sub-i"), 31n, 31n, 32n]
+    ],
+    append(body, [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]])
+  ));
+}
+
+/**
+ * Negative W6 fixtures (independent review of the W6 hardening): register-offset index operands, static-address taint
+ * laundered through stack/TC words or FP registers, and catch records re-installed while live or built from a stale top.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegW6ReviewCases() {
+  return [
+    [
+      "a64-neg-w6-rv-ldr-rx-frame-index",
+      true,
+      xavA64W6CloCall("xfn_w6f1", [
+        [sym("movz"), 2n, 4n, 0n],
+        [sym("movk"), 2n, 4096n, 1n],
+        [sym("stur-x"), 2n, 29n, -16n],
+        [sym("movz"), 1n, 65520n, 0n],
+        [sym("movk"), 1n, 65535n, 1n],
+        [sym("movk"), 1n, 65535n, 2n],
+        [sym("movk"), 1n, 65535n, 3n],
+        [sym("ldr-rx"), 0n, 1n, 29n, 0n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-rv-ldr-rx-tc-index",
+      true,
+      xavA64W6CloCall("xfn_w6f2", [
+        [sym("movz"), 2n, 4n, 0n],
+        [sym("movk"), 2n, 4096n, 1n],
+        [sym("str-x"), 2n, 28n, 512n],
+        [sym("movz"), 1n, 512n, 0n],
+        [sym("ldr-rx"), 0n, 1n, 28n, 0n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-rv-ldr-rx-static-index",
+      true,
+      xavA64W6CloCall("xfn_w6f3", [[sym("adr-lbl-add"), 1n, "xstr_7", 2n], [sym("movz"), 2n, 6n, 0n], [sym("ldr-rx"), 0n, 2n, 1n, 0n]]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-rv-str-rx-frame-index",
+      true,
+      xavA64W6Framed("xfn_w6f4", [[sym("movz"), 1n, 40n, 0n], [sym("str-rx"), 0n, 1n, 29n, 0n]]),
+      "forbidden indexed store with frame/stack/TC index x29"
+    ],
+    [
+      "a64-neg-w6-rv-str-rx-tc-index",
+      true,
+      xavA64Dump("xfn_w6f5", [
+        [sym("lbl"), "xfn_w6f5"],
+        [sym("movz"), 1n, 504n, 0n],
+        [sym("str-rx"), 0n, 1n, 28n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden indexed store with frame/stack/TC index x28"
+    ],
+    [
+      "a64-neg-w6-rv-str-rx-stack-index",
+      true,
+      xavA64W6Framed("xfn_w6f6", [[sym("mov-rr"), 2n, 31n], [sym("movz"), 1n, 48n, 0n], [sym("str-rw"), 0n, 1n, 2n, 0n]]),
+      "forbidden indexed store with frame/stack/TC index x2"
+    ],
+    [
+      "a64-neg-w6-rv-str-rx-static-index",
+      true,
+      xavA64Dump("xfn_w6f7", [
+        [sym("lbl"), "xfn_w6f7"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("movz"), 2n, 0n, 0n],
+        [sym("str-rx"), 0n, 2n, 1n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-w6-rv-sa-stack-spill",
+      true,
+      xavA64W6Framed("xfn_w6f8", [
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("str-x"), 0n, 2n, 0n]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-tc-spill",
+      true,
+      xavA64Dump("xfn_w6f9", [
+        [sym("lbl"), "xfn_w6f9"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("str-x"), 1n, 28n, 512n],
+        [sym("ldr-x"), 2n, 28n, 512n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-partial-spill",
+      true,
+      xavA64W6Framed("xfn_w6f10", [
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("stur-w"), 3n, 29n, -16n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("str-x"), 0n, 2n, 0n]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-below-sp",
+      true,
+      xavA64W6Framed("xfn_w6f11", [
+        [sym("stp-pre"), 3n, 4n, 31n, -2n],
+        [sym("ldp-post"), 3n, 4n, 31n, 2n],
+        [sym("ldur-x"), 2n, 31n, -16n],
+        [sym("str-x"), 0n, 2n, 0n]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-fmov",
+      true,
+      xavA64Dump("xfn_w6f12", [
+        [sym("lbl"), "xfn_w6f12"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("fmov-dx"), 0n, 1n],
+        [sym("fmov-xd"), 2n, 0n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-scvtf",
+      true,
+      xavA64Dump("xfn_w6f13", [
+        [sym("lbl"), "xfn_w6f13"],
+        [sym("adr-lbl"), 1n, "xclo_w6"],
+        [sym("scvtf-dx"), 0n, 1n],
+        [sym("fadd-d"), 3n, 0n, 4n],
+        [sym("fcvtzs-xd"), 2n, 3n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-fp-reload",
+      true,
+      xavA64W6Framed("xfn_w6f14", [
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("ldur-d"), 0n, 29n, -16n],
+        [sym("fmov-xd"), 2n, 0n],
+        [sym("str-x"), 0n, 2n, 0n]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-fp-spill",
+      true,
+      xavA64W6Framed("xfn_w6f21", [
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("fmov-dx"), 0n, 1n],
+        [sym("stur-d"), 0n, 29n, -16n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("str-x"), 0n, 2n, 0n]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-neon-lane",
+      true,
+      xavA64Dump("xfn_w6f22", [
+        [sym("lbl"), "xfn_w6f22"],
+        [sym("adr-lbl"), 1n, "xjtbl_w6"],
+        [sym("v-dup-gpr"), sym("d2"), 0n, 1n],
+        [sym("v-umov-d"), 2n, 0n, 1n],
+        [sym("str-x"), 0n, 2n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x2"
+    ],
+    [
+      "a64-neg-w6-rv-sa-spill-static-load",
+      true,
+      xavA64W6CloCall("xfn_w6f15", [
+        [sym("adr-lbl-add"), 1n, "xstr_7", 2n],
+        [sym("stur-x"), 1n, 29n, -16n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("ldur-x"), 0n, 2n, 6n]
+      ]),
+      "unvalidated indirect call blr x16"
+    ],
+    [
+      "a64-neg-w6-rv-reinstall-initial-frame",
+      true,
+      xavA64W6Framed("xfn_w6f16", [
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("cbz"), 1n, ".Li"],
+        [sym("b"), ".Lo"],
+        [sym("lbl"), ".Li"],
+        [sym("add-i12"), 2n, 28n, 2n],
+        [sym("add-i"), 2n, 2n, 512n],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lo"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("ldr-x"), 5n, 28n, 208n],
+        [sym("add-i12"), 3n, 28n, 2n],
+        [sym("add-i"), 3n, 3n, 512n],
+        [sym("stp-off"), 5n, 29n, 3n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 3n, 16n],
+        [sym("adr-lbl"), 0n, ".Lo"],
+        [sym("str-x"), 0n, 3n, 24n],
+        [sym("str-x"), 3n, 28n, 208n],
+        [sym("lbl"), ".Lo"]
+      ]),
+      "TC initial catch frame installed while the catch top may be non-null"
+    ],
+    [
+      "a64-neg-w6-rv-reinstall-record",
+      true,
+      xavA64W6InstallThen("xfn_w6f17", [
+        [sym("ldr-x"), 5n, 28n, 208n],
+        [sym("stp-off"), 5n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n]
+      ]),
+      "forbidden store escaping TC/frame/stack pointer to memory"
+    ],
+    [
+      "a64-neg-w6-rv-record-stale-top",
+      true,
+      xavA64W6InstallThen("xfn_w6f18", [
+        [sym("add-i"), 3n, 1n, 32n],
+        [sym("movz"), 12n, 63392n, 0n],
+        [sym("add-r"), 11n, 28n, 12n],
+        [sym("cmp-r"), 3n, 11n],
+        [sym("bcond"), "cs", "rt_err_catch_depth"],
+        [sym("stp-off"), 1n, 29n, 3n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 3n, 16n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("str-x"), 0n, 3n, 24n],
+        [sym("str-x"), 3n, 28n, 208n]
+      ]),
+      "forbidden store escaping TC/frame/stack pointer to memory"
+    ],
+    [
+      "a64-neg-w6-rv-record-from-link",
+      true,
+      xavA64W6Framed("xfn_w6f19", [
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("ldr-x"), 4n, 1n, 0n],
+        [sym("add-i"), 2n, 4n, 32n],
+        [sym("movz"), 12n, 63392n, 0n],
+        [sym("add-r"), 11n, 28n, 12n],
+        [sym("cmp-r"), 2n, 11n],
+        [sym("bcond"), "cs", ".Lo"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lo"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("lbl"), ".Lo"]
+      ]),
+      "forbidden store escaping TC/frame/stack pointer to memory"
+    ],
+    [
+      "a64-neg-w6-rv-initial-frame-after-call",
+      true,
+      xavA64W6Framed("xfn_w6f20", [
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("cbz"), 1n, ".Li"],
+        [sym("b"), ".Lo"],
+        [sym("lbl"), ".Li"],
+        [sym("bl"), "rt_b_car"],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("add-i12"), 2n, 28n, 2n],
+        [sym("add-i"), 2n, 2n, 512n],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("str-x"), 0n, 2n, 16n],
+        [sym("adr-lbl"), 0n, ".Lo"],
+        [sym("str-x"), 0n, 2n, 24n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("lbl"), ".Lo"]
+      ]),
+      "TC initial catch frame installed while the catch top may be non-null"
+    ],
+    [
+      "a64-neg-w6-rv-unwind-sa-gpr",
+      true,
+      xavA64W6CatchFn("xfn_w6f21", [
+        [sym("adr-lbl"), 19n, "xjtbl_w6"],
+        [sym("movz"), 0n, 0n, 0n],
+        [sym("mov-rr"), 1n, 31n],
+        [sym("bl"), "rt_b_error"]
+      ], [[sym("str-x"), 0n, 19n, 0n]]),
+      "forbidden store through static code/data label address x19"
+    ],
+    [
+      "a64-neg-w6-rv-unwind-sa-fp",
+      true,
+      xavA64W6CatchFn("xfn_w6f22", [
+        [sym("adr-lbl"), 0n, "xjtbl_w6"],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("movz"), 0n, 0n, 0n],
+        [sym("mov-rr"), 1n, 31n],
+        [sym("bl"), "rt_b_error"]
+      ], [[sym("fmov-xd"), 1n, 8n], [sym("str-x"), 0n, 1n, 0n]]),
+      "forbidden store through static code/data label address x1"
+    ]
+  ];
+}
+
+/**
+ * Positive W6 fixtures: real closure provenance shapes (spill/reload across a call, static closure, csel with nil,
+ * TC extra argument, verified rt_tail_guard / rt_alloc_clo / rt_b_funcall uses), d8..d15 save/restore, and the
+ * fused multi-value catch-return unwind tail (A8).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64W6PosCases() {
+  return [
+    [
+      "a64-pos-w6-a7-spill-reload",
+      true,
+      xavA64W6CloCall("xfn_w6p1", [[sym("stur-x"), 0n, 29n, -16n], [sym("bl"), "rt_b_cons"], [sym("ldur-x"), 0n, 29n, -16n]])
+    ],
+    [
+      "a64-pos-w6-a7-static-clo",
+      true,
+      xavA64W6CloCall("xfn_w6p2", [[sym("adr-lbl-add"), 0n, "xclo_w6", 4n]])
+    ],
+    [
+      "a64-pos-w6-a7-csel-nil",
+      true,
+      xavA64W6CloCall("xfn_w6p3", [[sym("movz"), 16n, 7n, 0n], [sym("csel"), 0n, 0n, 16n, "gt"]])
+    ],
+    ["a64-pos-w6-a7-tc-extra-arg", true, xavA64W6CloCall("xfn_w6p4", [[sym("ldr-x"), 0n, 28n, 512n]])],
+    ["a64-pos-w6-a7-call-result", true, xavA64W6CloCall("xfn_w6p5", [[sym("bl"), "rt_b_car"]])],
+    [
+      "a64-pos-w6-a7-tail-guard-entry",
+      true,
+      xavA64W6TailGuard("xfn_w6p6", [[sym("adr-lbl"), 10n, "xfn_w6sib"]])
+    ],
+    [
+      "a64-pos-w6-a7-tail-guard-clo",
+      true,
+      xavA64W6TailGuard("xfn_w6p7", [
+        [sym("and-bm"), 17n, 0n, 0n, 2n],
+        [sym("cmp-i"), 17n, 4n],
+        [sym("bcond"), "ne", "rt_err_notfn"],
+        [sym("mov-rr"), 9n, 0n],
+        [sym("ldur-x"), 10n, 9n, 4n]
+      ])
+    ],
+    [
+      "a64-pos-w6-a7-alloc-clo",
+      true,
+      xavA64Dump2("xfn_w6p8", [
+        [sym("lbl"), "xfn_w6p8"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl"), 0n, "xfn_w6sib"],
+        [sym("movz"), 1n, 1n, 0n],
+        [sym("movz"), 2n, 1n, 0n],
+        [sym("movz"), 3n, 7n, 0n],
+        [sym("bl"), "rt_alloc_clo"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w6-a7-funcall-argv",
+      true,
+      xavA64Dump("xfn_w6p9", [
+        [sym("lbl"), "xfn_w6p9"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-x"), 0n, 29n, -16n],
+        [sym("movz"), 0n, 1n, 0n],
+        [sym("sub-i"), 1n, 29n, 16n],
+        [sym("bl"), "rt_b_funcall"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w6-a6-pair-save-restore",
+      true,
+      xavA64Dump("xfn_w6p10", [
+        [sym("lbl"), "xfn_w6p10"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stp-d-off"), 9n, 8n, 29n, -2n],
+        [sym("fmov-dx"), 8n, 0n],
+        [sym("fadd-d"), 9n, 8n, 8n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldp-d-off"), 9n, 8n, 29n, -2n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w6-a6-q-save-restore",
+      true,
+      xavA64Dump("xfn_w6p11", [
+        [sym("lbl"), "xfn_w6p11"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("str-q"), 8n, 31n, 0n],
+        [sym("v-add"), sym("s4"), 8n, 0n, 1n],
+        [sym("v-dup-elt"), sym("s4"), 8n, 8n, 0n],
+        [sym("ldr-q"), 8n, 31n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w6-rv-literal-spill-across-call",
+      true,
+      xavA64W6Framed("xfn_w6p15", [
+        [sym("adr-lbl-add"), 0n, "xstr_7", 2n],
+        [sym("stur-x"), 0n, 29n, -16n],
+        [sym("bl"), "rt_b_car"],
+        [sym("ldur-x"), 0n, 29n, -16n],
+        [sym("bl"), "rt_b_cons"]
+      ])
+    ],
+    ["a64-pos-w6-rv-ldr-rx-heap", true, xavA64W6CloCall("xfn_w6p16", [[sym("ldr-rx"), 0n, 1n, 2n, 1n]])],
+    [
+      "a64-pos-w6-rv-static-f64-scvtf",
+      true,
+      xavA64W6Framed("xfn_w6p18", [
+        [sym("adr-lbl-add"), 0n, "xba_df64_1", 5n],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("bcond"), "ne", ".Lz"],
+        [sym("sbfm"), 0n, 0n, 3n, 63n],
+        [sym("scvtf-dx"), 0n, 0n],
+        [sym("fmov-dd"), 1n, 0n],
+        [sym("lbl"), ".Lz"]
+      ])
+    ],
+    [
+      "a64-pos-w6-rv-str-rx-heap",
+      true,
+      xavA64Dump("xfn_w6p17", [[sym("lbl"), "xfn_w6p17"], [sym("str-rx"), 3n, 1n, 2n, 1n], [sym("ret")]])
+    ],
+    ["a64-pos-w6-catch-fn-call", true, xavA64W6CatchFn("xfn_w6p13", [[sym("bl"), "rt_b_car"]], null)],
+    [
+      "a64-pos-w6-catch-fn-throw",
+      true,
+      xavA64W6CatchFn("xfn_w6p14", [[sym("movz"), 0n, 0n, 0n], [sym("mov-rr"), 1n, 31n], [sym("bl"), "rt_b_error"]], null)
+    ],
+    [
+      "a64-pos-w6-a8-fused-mv-catch-ret",
+      true,
+      xavA64Dump("xfn_w6p12", [
+        [sym("lbl"), "xfn_w6p12"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("ldr-x"), 9n, 28n, 208n],
+        [sym("cbz"), 9n, "rt_unwind_return"],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("str-x"), 16n, 28n, 216n],
+        [sym("ldr-x"), 16n, 9n, 8n],
+        [sym("str-x"), 16n, 28n, 224n],
+        [sym("ldr-x"), 16n, 9n, 0n],
+        [sym("str-x"), 16n, 28n, 208n],
+        [sym("ldp-off"), 29n, 16n, 9n, 1n],
+        [sym("mov-rr"), 31n, 16n],
+        [sym("ldr-x"), 16n, 9n, 24n],
+        [sym("br"), 16n]
+      ])
+    ]
+  ];
+}
+
 /** Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked). */
 // local
 /** @param {readonly unknown[]} cases @param {readonly unknown[]} rtA @param {readonly unknown[]} rtB @param {bigint} cnt @returns {[boolean, bigint, (string | null)]} */
@@ -1792,7 +3464,7 @@ function xavA64RunRealDumps(comp, td, rtA, rtB, verbose) {
 }
 
 /**
- * Run the complete AArch64 MIR verifier self-test suite (positives + 136 negatives + real compiled dumps).
+ * Run the complete AArch64 MIR verifier self-test suite (positives + 246 negatives + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
  */
 /** @param {string} comp @param {string} td @param {readonly unknown[]} rtA @caps (!fs !exec !try) @returns {readonly unknown[]} */
@@ -1806,12 +3478,31 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
         xavA64NegPolicyCases(),
         append(
           xavA64NegHardeningCases(),
-          append(xavA64NegRound2Cases(), append(xavA64NegB4CasesA(), xavA64NegB4CasesB()))
+          append(
+            xavA64NegRound2Cases(),
+            append(
+              xavA64NegB4CasesA(),
+              append(
+                xavA64NegB4CasesB(),
+                append(
+                  xavA64NegW6A7CasesA(),
+                  append(
+                    xavA64NegW6A7CasesB(),
+                    append(
+                      xavA64NegW6A6Cases(),
+                      append(xavA64NegW6BCases(), append(xavA64NegW6CatchCases(), xavA64NegW6ReviewCases()))
+                    )
+                  )
+                )
+              )
+            )
+          )
         )
       )
     )
   );
-  const [okp, np, errp] = xavA64RunPosLoop(append(xavA64PosCases(), xavA64B4PosCases()), rtA, rtB, 0n);
+  const poss = append(xavA64PosCases(), append(xavA64B4PosCases(), xavA64W6PosCases()));
+  const [okp, np, errp] = xavA64RunPosLoop(poss, rtA, rtB, 0n);
   if ((okp === null)) {
     return [null, 0n, np, null, errp];
   } else {
