@@ -1,0 +1,596 @@
+;;; lib/exp/browser/js_vm.aln -- Phase 3 Tier-2 Fuel/Heap-Bounded ES Subset VM & Mediated Core DOM
+;;; 100% pure (--caps none --strict-types), zero !dyn. Unconditionally forbids eval, new Function,
+;;; innerHTML, outerHTML, insertAdjacentHTML, and document.write (fail-closed SecurityError).
+;;; Fuel/heap/depth exhaustion terminates immediately and BYPASSES script catch and finally blocks.
+;;; fetch() returns async JsEffect data mediated by dom:net (never synchronous I/O).
+;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §7.3.
+
+(module exp.browser.js_vm
+  (export JsVal JNum JStr JBool JNull JUndef JArr JObj
+          JsEffect make-jseffect jseffect-p jseffect-kind jseffect-url jseffect-body
+          JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text
+          jsdomnode-attrs jsdomnode-children
+          JsRealm make-jsrealm jsrealm-p jsrealm-vars jsrealm-dom jsrealm-logs jsrealm-effects
+          jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations
+          js-realm-new js-exec-source js-val-to-str)
+
+  (import result :as res)
+  (import exp.browser.limits :as lim)
+
+  ;; Sandboxed ES subset runtime value ADT.
+  (data JsVal
+    (JNum (v f64))
+    (JStr (v str))
+    (JBool (v bool))
+    (JNull)
+    (JUndef)
+    (JArr (vs (vec JsVal)))
+    (JObj (m (map str JsVal))))
+
+  ;; Async network/timer effect returned as data from pure JS VM to the tab driver.
+  (struct JsEffect
+    (kind str)
+    (url str)
+    (body str))
+
+  ;; Mediated mutable DOM node inside a per-tab isolated realm.
+  (struct JsDomNode
+    (id str)
+    (tag str)
+    (text str)
+    (attrs (map str str))
+    (children (list str)))
+
+  ;; Per-tab isolated JS execution realm (zero cross-tab prototype/global sharing).
+  (struct JsRealm
+    (vars (map str JsVal))
+    (dom (map str JsDomNode))
+    (logs (list str))
+    (effects (list JsEffect))
+    (fuel-used i64)
+    (heap-bytes i64)
+    (dom-mutations i64))
+
+  ;; Create a fresh isolated per-tab JS realm with initial DOM map.
+  (def js-realm-new ((dom (map str JsDomNode))) -> JsRealm
+    (make-jsrealm (map) dom nil nil 0 0 0))
+
+  ;; Convert JsVal to display string.
+  (def js-val-to-str ((v JsVal)) -> str
+    (match v
+      ((JNum x) (if (f64= x (f64 (int x))) (str (int x)) (str x)))
+      ((JStr s) s)
+      ((JBool b) (if b "true" "false"))
+      ((JNull) "null")
+      ((JUndef) "undefined")
+      ((JArr xs) (cat "[Array:" (str (len xs)) "]"))
+      ((JObj _) "[object Object]")))
+
+  ;; Truthiness per ES subset.
+  (def- js-truthy? ((v JsVal)) -> bool
+    (match v
+      ((JBool b) b)
+      ((JNum x) (and (not (f64= x 0.0)) (f64= x x)))
+      ((JStr s) (> (len s) 0))
+      ((JNull) nil)
+      ((JUndef) nil)
+      (_ t)))
+
+  ;; Token-level security check rejecting unconditionally forbidden v1 dynamic/DOM XSS sinks
+  ;; (catches whitespace tricks like `eval (1)`, `new  Function`, `innerHTML`, `__proto__`, etc.).
+  (def- check-forbidden-tokens ((toks (vec JTok)) (i i64) (n i64)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (let* ((tk (at toks i)) (kd (jtok-kind tk)) (vl (jtok-val tk)))
+        (cond
+          ((and (equal kd "id")
+                (or (equal vl "eval") (equal vl "Function") (equal vl "innerHTML")
+                    (equal vl "outerHTML") (equal vl "insertAdjacentHTML") (equal vl "__proto__")))
+           (res/Err (cat "SecurityError: forbidden JS identifier " vl)))
+          ((and (equal kd "id") (equal vl "document")
+                (< (+ i 2) n) (equal (jtok-val (at toks (+ i 1))) ".") (equal (jtok-val (at toks (+ i 2))) "write"))
+           (res/Err "SecurityError: document.write is forbidden in v1"))
+          (t (check-forbidden-tokens toks (fx+ i 1) n))))))
+
+  ;; Lexer token struct (kind: "id", "num", "str", "op", "punc", "eof").
+  (struct JTok (kind str) (val str))
+
+  (def- jws? ((b i64)) -> bool (or (= b 32) (= b 9) (= b 10) (= b 13)))
+  (def- jalpha? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95) (= b 36)))
+  (def- jdigit? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+
+  (def- scan-ident ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (or (jalpha? (byte s i)) (jdigit? (byte s i)))) (scan-ident s (+ i 1) n) i))
+
+  (def- scan-num ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (or (jdigit? (byte s i)) (= (byte s i) 46))) (scan-num s (+ i 1) n) i))
+
+  (def- scan-str-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((>= i n) -1)
+      ((= (byte s i) 92) (scan-str-end s (+ i 2) n q))
+      ((= (byte s i) q) i)
+      (t (scan-str-end s (+ i 1) n q))))
+
+  ;; Tokenize ES subset source with token-count cap.
+  (def- lex-loop ((s str) (i i64) (n i64) (cnt i64) (max-toks i64) (acc (list JTok))) -> (res/Result (vec JTok) str)
+    (cond
+      ((>= cnt max-toks) (res/Err "ERR_LIMIT: JS token count exceeded"))
+      ((>= i n) (res/Ok (apply vec (reverse (cons (make-jtok "eof" "") acc)))))
+      ((jws? (byte s i)) (lex-loop s (+ i 1) n cnt max-toks acc))
+      ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 47))
+       (lex-loop s (skip-line s (+ i 2) n) n cnt max-toks acc))
+      ((or (= (byte s i) 34) (= (byte s i) 39))
+       (let ((end (scan-str-end s (+ i 1) n (byte s i))))
+         (if (< end 0)
+           (res/Err "SyntaxError: unterminated JS string")
+           (lex-loop s (+ end 1) n (+ cnt 1) max-toks (cons (make-jtok "str" (sub s (+ i 1) end)) acc)))))
+      ((jalpha? (byte s i))
+       (let ((end (scan-ident s i n)))
+         (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end)) acc))))
+      ((jdigit? (byte s i))
+       (let ((end (scan-num s i n)))
+         (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "num" (sub s i end)) acc))))
+      ((and (< (+ i 2) n) (or (equal (sub s i (+ i 3)) "===") (equal (sub s i (+ i 3)) "!==")))
+       (lex-loop s (+ i 3) n (+ cnt 1) max-toks (cons (make-jtok "op" (sub s i (+ i 3))) acc)))
+      ((and (< (+ i 1) n)
+            (or (equal (sub s i (+ i 2)) "==") (equal (sub s i (+ i 2)) "!=")
+                (equal (sub s i (+ i 2)) "<=") (equal (sub s i (+ i 2)) ">=")
+                (equal (sub s i (+ i 2)) "&&") (equal (sub s i (+ i 2)) "||")
+                (equal (sub s i (+ i 2)) "+=")))
+       (lex-loop s (+ i 2) n (+ cnt 1) max-toks (cons (make-jtok "op" (sub s i (+ i 2))) acc)))
+      (t
+       (let ((ch (sub s i (+ i 1))))
+         (lex-loop s (+ i 1) n (+ cnt 1) max-toks (cons (make-jtok "punc" ch) acc))))))
+
+  (def- skip-line ((s str) (i i64) (n i64)) -> i64
+    (if (or (>= i n) (= (byte s i) 10)) i (skip-line s (+ i 1) n)))
+
+  ;; Uncatchable fatal resource/security error vs catchable script throw.
+  (data JsStep
+    (StepOk (val JsVal) (pos i64) (realm JsRealm))
+    (StepThrow (msg str) (realm JsRealm))
+    (StepFatal (err str)))
+
+  ;; Charge fuel and heap bytes atomically; returns StepFatal bypassing catch/finally on exhaustion!
+  (def- charge-fuel ((r JsRealm) (df i64) (db i64) (lims lim/BrowserLimits)) -> (res/Result JsRealm str)
+    (let ((f1 (+ (jsrealm-fuel-used r) df))
+          (b1 (+ (jsrealm-heap-bytes r) db)))
+      (cond
+        ((> f1 (lim/browserlimits-max-vm-fuel lims)) (res/Err "ERR_VM_FUEL: JS fuel exhausted (uncatchable)"))
+        ((> b1 (lim/browserlimits-max-vm-heap-bytes lims)) (res/Err "ERR_VM_HEAP_BYTES: JS heap bytes exhausted (uncatchable)"))
+        (t (res/Ok (make-jsrealm (jsrealm-vars r) (jsrealm-dom r) (jsrealm-logs r) (jsrealm-effects r)
+                                 f1 b1 (jsrealm-dom-mutations r)))))))
+
+  ;; Pure zero-interning decimal/float number parser (NEVER calls try-parse-lisp — zero symbol-table leak!).
+  (def- parse-dec-int-part ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
+    (if (fx>= i n)
+      (cons acc i)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-dec-int-part s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48))))
+          (cons acc i)))))
+
+  (def- parse-dec-frac-part ((s str) (i i64) (n i64) (acc f64) (scale f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-dec-frac-part s (fx+ i 1) n (f64+ acc (f64* (f64 (fx- b 48)) scale)) (f64* scale 0.1))
+          acc))))
+
+  (def- parse-js-num ((s str)) -> f64
+    (let* ((n (len s))
+           (pr (parse-dec-int-part s 0 n 0.0))
+           (ip (car pr))
+           (idx (cdr pr)))
+      (if (and (< idx n) (= (byte s idx) 46))
+        (parse-dec-frac-part s (+ idx 1) n ip 0.1)
+        ip)))
+
+  ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
+  (def- dom-attr-allowed? ((k str)) -> bool
+    (let ((lo (bytes-ascii-downcase k)))
+      (or (equal lo "id") (equal lo "class") (equal lo "title") (equal lo "alt")
+          (equal lo "aria-label") (equal lo "role") (equal lo "data-value") (equal lo "placeholder"))))
+
+  ;; Safe bounds-checked token lookup returning EOF sentinel on out-of-range index.
+  (def- tok-at ((toks (vec JTok)) (i i64)) -> JTok
+    (if (or (< i 0) (>= i (len toks))) (make-jtok "eof" "") (at toks i)))
+
+  ;; Evaluate primary expression (literals, vars, parenthesized expr, console.log, fetch, document.*).
+  (def- eval-primary ((toks (vec JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (if (> depth 128)
+      (StepFatal "ERR_VM_DEPTH: JS call/expression recursion depth exceeded (>128)")
+      (match (charge-fuel r0 1 0 lims)
+        ((res/Err e) (StepFatal e))
+        ((res/Ok r)
+          (let* ((tk (tok-at toks pos))
+                 (kd (jtok-kind tk))
+                 (vl (jtok-val tk)))
+            (cond
+              ((equal kd "num") (StepOk (JNum (parse-js-num vl)) (+ pos 1) r))
+              ((equal kd "str")
+               (match (charge-fuel r 1 (len vl) lims)
+                 ((res/Err e) (StepFatal e))
+                 ((res/Ok r1) (StepOk (JStr vl) (+ pos 1) r1))))
+              ((and (equal kd "id") (equal vl "true")) (StepOk (JBool t) (+ pos 1) r))
+              ((and (equal kd "id") (equal vl "false")) (StepOk (JBool nil) (+ pos 1) r))
+              ((and (equal kd "id") (equal vl "null")) (StepOk (JNull) (+ pos 1) r))
+              ((and (equal kd "id") (equal vl "undefined")) (StepOk (JUndef) (+ pos 1) r))
+              ((and (equal kd "punc") (equal vl "("))
+               (match (eval-expr toks (+ pos 1) r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                  (if (equal (jtok-val (tok-at toks p1)) ")")
+                    (StepOk v (+ p1 1) r1)
+                    (StepFatal "SyntaxError: expected ')'")))
+                 (other other)))
+              ;; Builtin: fetch(url) -> stages async JsEffect (zero synchronous I/O; capped at 64 effects)
+              ((and (equal kd "id") (equal vl "fetch") (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+               (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                   (cond
+                     ((not (equal (jtok-val (tok-at toks p1)) ")"))
+                      (StepFatal "SyntaxError: fetch() expects 1 argument"))
+                     ((>= (len (jsrealm-effects r1)) 64)
+                      (StepFatal "ERR_LIMIT: JS effect queue exceeds 64"))
+                     (t
+                      (let ((us (js-val-to-str v)))
+                        (match (charge-fuel r1 1 (len us) lims)
+                          ((res/Err e) (StepFatal e))
+                          ((res/Ok r1b)
+                           (let* ((eff (make-jseffect "fetch" us ""))
+                                  (r2 (make-jsrealm (jsrealm-vars r1b) (jsrealm-dom r1b) (jsrealm-logs r1b)
+                                        (append (jsrealm-effects r1b) (list eff))
+                                        (jsrealm-fuel-used r1b) (jsrealm-heap-bytes r1b) (jsrealm-dom-mutations r1b))))
+                             (StepOk (JObj (map "pending" (JBool t))) (+ p1 1) r2))))))))
+                 (other other)))
+              ;; Builtin: console.log(x) (capped at 256 log entries and metered against heap bytes)
+              ((and (equal kd "id") (equal vl "console") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
+                    (equal (jtok-val (tok-at toks (+ pos 2))) "log") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+               (match (eval-expr toks (+ pos 4) r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                   (cond
+                     ((not (equal (jtok-val (tok-at toks p1)) ")"))
+                      (StepFatal "SyntaxError: console.log() expects ')'"))
+                     ((>= (len (jsrealm-logs r1)) 256)
+                      (StepFatal "ERR_LIMIT: console log cap (256) exceeded"))
+                     (t
+                      (let ((msg (js-val-to-str v)))
+                        (match (charge-fuel r1 1 (len msg) lims)
+                          ((res/Err e) (StepFatal e))
+                          ((res/Ok r1b)
+                           (let ((r2 (make-jsrealm (jsrealm-vars r1b) (jsrealm-dom r1b)
+                                       (append (jsrealm-logs r1b) (list msg)) (jsrealm-effects r1b)
+                                       (jsrealm-fuel-used r1b) (jsrealm-heap-bytes r1b) (jsrealm-dom-mutations r1b))))
+                             (StepOk (JUndef) (+ p1 1) r2))))))))
+                 (other other)))
+              ;; Mediated DOM: document.getElementById(id).textContent = val OR getElementById(id)
+              ((and (equal kd "id") (equal vl "document") (equal (jtok-val (tok-at toks (+ pos 1))) ".")
+                    (equal (jtok-val (tok-at toks (+ pos 2))) "getElementById") (equal (jtok-val (tok-at toks (+ pos 3))) "("))
+               (eval-dom-by-id toks (+ pos 4) r lims (+ depth 1)))
+              ;; Variable lookup
+              ((equal kd "id")
+               (StepOk (get-or (jsrealm-vars r) vl (JUndef)) (+ pos 1) r))
+              (t (StepFatal (cat "SyntaxError: unexpected token " vl)))))))))
+
+  ;; Handle mediated document.getElementById(id)[.textContent = v | .setAttribute(k, v) | .textContent].
+  (def- eval-dom-by-id ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (eval-expr toks pos r lims (+ depth 1))
+      ((StepOk vid p1 r1)
+       (if (not (equal (jtok-val (tok-at toks p1)) ")"))
+         (StepFatal "SyntaxError: expected ')' after getElementById")
+         (let* ((id-s (js-val-to-str vid))
+                (p2 (+ p1 1)))
+           (if (not (equal (jtok-val (tok-at toks p2)) "."))
+             (if (has (jsrealm-dom r1) id-s)
+               (StepOk (JStr (jsdomnode-text (get (jsrealm-dom r1) id-s))) p2 r1)
+               (StepOk (JNull) p2 r1))
+             (let ((prop (jtok-val (tok-at toks (+ p2 1)))))
+               (cond
+                 ((and (equal prop "textContent") (equal (jtok-val (tok-at toks (+ p2 2))) "="))
+                  (match (eval-expr toks (+ p2 3) r1 lims (+ depth 1))
+                    ((StepOk nv p3 r2)
+                     (let ((m1 (+ (jsrealm-dom-mutations r2) 1)) (txt (js-val-to-str nv)))
+                       (if (> m1 (lim/browserlimits-max-dom-mutations lims))
+                         (StepFatal "ERR_LIMIT: DOM mutation budget exceeded")
+                         (match (charge-fuel r2 1 (len txt) lims)
+                           ((res/Err e) (StepFatal e))
+                           ((res/Ok r2b)
+                            (let* ((old (get-or (jsrealm-dom r2b) id-s (make-jsdomnode id-s "div" "" (map) nil)))
+                                   (nd2 (make-jsdomnode id-s (jsdomnode-tag old) txt (jsdomnode-attrs old) (jsdomnode-children old)))
+                                   (r3 (make-jsrealm (jsrealm-vars r2b) (put (jsrealm-dom r2b) id-s nd2)
+                                         (jsrealm-logs r2b) (jsrealm-effects r2b) (jsrealm-fuel-used r2b)
+                                         (jsrealm-heap-bytes r2b) m1)))
+                              (StepOk nv p3 r3)))))))
+                    (other other)))
+                 ((equal prop "textContent")
+                  (if (has (jsrealm-dom r1) id-s)
+                    (StepOk (JStr (jsdomnode-text (get (jsrealm-dom r1) id-s))) (+ p2 2) r1)
+                    (StepOk (JUndef) (+ p2 2) r1)))
+                 ((and (equal prop "setAttribute") (equal (jtok-val (tok-at toks (+ p2 2))) "("))
+                  (match (eval-expr toks (+ p2 3) r1 lims (+ depth 1))
+                    ((StepOk vk p3 r2)
+                     (if (not (equal (jtok-val (tok-at toks p3)) ","))
+                       (StepFatal "SyntaxError: setAttribute expects 2 args")
+                       (match (eval-expr toks (+ p3 1) r2 lims (+ depth 1))
+                         ((StepOk vv p4 r3)
+                          (if (not (equal (jtok-val (tok-at toks p4)) ")"))
+                            (StepFatal "SyntaxError: expected ')' after setAttribute")
+                            (let ((ak (js-val-to-str vk)) (av (js-val-to-str vv))
+                                  (m1 (+ (jsrealm-dom-mutations r3) 1)))
+                              (cond
+                                ((not (dom-attr-allowed? ak)) (StepFatal (cat "SecurityError: blocked DOM attribute " ak)))
+                                ((> m1 (lim/browserlimits-max-dom-mutations lims))
+                                 (StepFatal "ERR_LIMIT: DOM mutation budget exceeded"))
+                                (t
+                                 (match (charge-fuel r3 1 (len av) lims)
+                                   ((res/Err e) (StepFatal e))
+                                   ((res/Ok r3b)
+                                    (let* ((old (get-or (jsrealm-dom r3b) id-s (make-jsdomnode id-s "div" "" (map) nil)))
+                                           (nd2 (make-jsdomnode id-s (jsdomnode-tag old) (jsdomnode-text old)
+                                                  (put (jsdomnode-attrs old) ak av) (jsdomnode-children old)))
+                                           (r4 (make-jsrealm (jsrealm-vars r3b) (put (jsrealm-dom r3b) id-s nd2)
+                                                 (jsrealm-logs r3b) (jsrealm-effects r3b) (jsrealm-fuel-used r3b)
+                                                 (jsrealm-heap-bytes r3b) m1)))
+                                      (StepOk (JUndef) (+ p4 1) r4)))))))))
+                         (other other))))
+                    (other other)))
+                 (t (StepFatal (cat "SecurityError: disallowed DOM property " prop)))))))))
+      (other other)))
+
+  ;; Binary additive/multiplicative/comparison expression evaluator.
+  (def- eval-mul ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (eval-primary toks pos r lims (+ depth 1))
+      ((StepOk lhs p1 r1) (eval-mul-tail toks lhs p1 r1 lims depth))
+      (other other)))
+
+  (def- eval-mul-tail ((toks (vec JTok)) (lhs JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let ((op (jtok-val (tok-at toks pos))))
+      (if (not (or (equal op "*") (equal op "/") (equal op "%")))
+        (StepOk lhs pos r)
+        (match (eval-primary toks (+ pos 1) r lims (+ depth 1))
+          ((StepOk rhs p1 r1)
+           (let* ((a (match lhs ((JNum x) x) (_ 0.0)))
+                  (b (match rhs ((JNum x) x) (_ 0.0)))
+                  (res-v (cond ((equal op "*") (JNum (f64* a b)))
+                               ((equal op "/") (JNum (if (f64= b 0.0) 0.0 (f64/ a b))))
+                               (t (JNum (if (= (int b) 0) 0.0 (f64 (mod (int a) (int b)))))))))
+             (eval-mul-tail toks res-v p1 r1 lims depth)))
+          (other other)))))
+
+  (def- eval-add ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (eval-mul toks pos r lims (+ depth 1))
+      ((StepOk lhs p1 r1) (eval-add-tail toks lhs p1 r1 lims depth))
+      (other other)))
+
+  (def- eval-add-tail ((toks (vec JTok)) (lhs JsVal) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let ((op (jtok-val (tok-at toks pos))))
+      (if (not (or (equal op "+") (equal op "-")))
+        (StepOk lhs pos r)
+        (match (eval-mul toks (+ pos 1) r lims (+ depth 1))
+          ((StepOk rhs p1 r1)
+           (if (equal op "+")
+             (match lhs
+               ((JStr sa)
+                (let* ((sb (js-val-to-str rhs)) (out-len (+ (len sa) (len sb))))
+                  ;; CRITICAL H4 FIX: check heap byte cap BEFORE allocating concatenated string!
+                  (match (charge-fuel r1 (+ 1 (/ out-len 16)) out-len lims)
+                    ((res/Err e) (StepFatal e))
+                    ((res/Ok r2) (eval-add-tail toks (JStr (cat sa sb)) p1 r2 lims depth)))))
+               (_
+                (match rhs
+                  ((JStr sb)
+                   (let* ((sa (js-val-to-str lhs)) (out-len (+ (len sa) (len sb))))
+                     (match (charge-fuel r1 (+ 1 (/ out-len 16)) out-len lims)
+                       ((res/Err e) (StepFatal e))
+                       ((res/Ok r2) (eval-add-tail toks (JStr (cat sa sb)) p1 r2 lims depth)))))
+                  (_
+                   (let ((a (match lhs ((JNum x) x) (_ 0.0))) (b (match rhs ((JNum x) x) (_ 0.0))))
+                     (eval-add-tail toks (JNum (f64+ a b)) p1 r1 lims depth))))))
+             (let ((a (match lhs ((JNum x) x) (_ 0.0))) (b (match rhs ((JNum x) x) (_ 0.0))))
+               (eval-add-tail toks (JNum (f64- a b)) p1 r1 lims depth))))
+          (other other)))))
+
+  ;; Strict JS === equality comparing both type tag and value (1 === "1" is false).
+  (def- js-strict-eq? ((a JsVal) (b JsVal)) -> bool
+    (match a
+      ((JNum x) (match b ((JNum y) (f64= x y)) (_ nil)))
+      ((JStr x) (match b ((JStr y) (equal x y)) (_ nil)))
+      ((JBool x) (match b ((JBool y) (eq x y)) (_ nil)))
+      ((JNull) (match b ((JNull) t) (_ nil)))
+      ((JUndef) (match b ((JUndef) t) (_ nil)))
+      (_ nil)))
+
+  (def- eval-expr ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (eval-add toks pos r lims (+ depth 1))
+      ((StepOk lhs p1 r1)
+       (let ((op (jtok-val (tok-at toks p1))))
+         (if (not (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")
+                      (equal op "===") (equal op "!==") (equal op "==") (equal op "!=")))
+           (StepOk lhs p1 r1)
+           (match (eval-add toks (+ p1 1) r1 lims (+ depth 1))
+             ((StepOk rhs p2 r2)
+              (let* ((a (match lhs ((JNum x) x) (_ 0.0)))
+                     (b (match rhs ((JNum x) x) (_ 0.0)))
+                     (bv (cond
+                           ((equal op "<") (f64< a b))
+                           ((equal op ">") (f64> a b))
+                           ((equal op "<=") (or (f64< a b) (f64= a b)))
+                           ((equal op ">=") (or (f64> a b) (f64= a b)))
+                           ((equal op "===") (js-strict-eq? lhs rhs))
+                           ((equal op "!==") (not (js-strict-eq? lhs rhs)))
+                           ((equal op "==") (equal (js-val-to-str lhs) (js-val-to-str rhs)))
+                           (t (not (equal (js-val-to-str lhs) (js-val-to-str rhs)))))))
+                (StepOk (JBool bv) p2 r2)))
+             (other other)))))
+      (other other)))
+
+  ;; Skip balanced `{ ... }` block (for untaken if/while/catch branches).
+  (def- skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64
+    (let ((v (jtok-val (tok-at toks pos))))
+      (cond
+        ((equal (jtok-kind (tok-at toks pos)) "eof") pos)
+        ((equal v "{") (skip-block toks (+ pos 1) (+ depth 1)))
+        ((equal v "}") (if (= depth 1) (+ pos 1) (skip-block toks (+ pos 1) (- depth 1))))
+        (t (skip-block toks (+ pos 1) depth)))))
+
+  ;; Execute a single statement (let/const/var, assign, if, while, throw, try/catch/finally, expr).
+  ;; Note: StepFatal (fuel/heap/depth/SecurityError) ALWAYS propagates directly out of try/catch/finally!
+  (def- exec-stmt ((toks (vec JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (if (> depth 128)
+      (StepFatal "ERR_VM_DEPTH: statement recursion depth exceeded")
+      (match (charge-fuel r0 1 0 lims)
+        ((res/Err e) (StepFatal e))
+        ((res/Ok r)
+          (let* ((tk (tok-at toks pos))
+                 (vl (jtok-val tk)))
+            (cond
+              ((equal vl ";") (StepOk (JUndef) (+ pos 1) r))
+              ((equal vl "{") (exec-block toks (+ pos 1) r lims (+ depth 1)))
+              ((or (equal vl "let") (equal vl "const") (equal vl "var"))
+               (let ((nm (jtok-val (tok-at toks (+ pos 1)))))
+                 (if (not (equal (jtok-val (tok-at toks (+ pos 2))) "="))
+                   (StepFatal "SyntaxError: expected '=' in variable declaration")
+                   (match (eval-expr toks (+ pos 3) r lims (+ depth 1))
+                     ((StepOk v p1 r1)
+                      (let* ((p2 (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1))
+                             (r2 (make-jsrealm (put (jsrealm-vars r1) nm v) (jsrealm-dom r1) (jsrealm-logs r1)
+                                   (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
+                                   (jsrealm-dom-mutations r1))))
+                        (StepOk v p2 r2)))
+                     (other other)))))
+              ((and (equal (jtok-kind tk) "id") (equal (jtok-val (tok-at toks (+ pos 1))) "="))
+               (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                  (let* ((p2 (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1))
+                         (r2 (make-jsrealm (put (jsrealm-vars r1) vl v) (jsrealm-dom r1) (jsrealm-logs r1)
+                               (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1)
+                               (jsrealm-dom-mutations r1))))
+                    (StepOk v p2 r2)))
+                 (other other)))
+              ((equal vl "while")
+               (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+                 (StepFatal "SyntaxError: while expects '('")
+                 (exec-while toks (+ pos 2) r lims (+ depth 1))))
+              ((equal vl "if")
+               (if (not (equal (jtok-val (tok-at toks (+ pos 1))) "("))
+                 (StepFatal "SyntaxError: if expects '('")
+                 (match (eval-expr toks (+ pos 2) r lims (+ depth 1))
+                   ((StepOk cv p1 r1)
+                     (if (not (and (equal (jtok-val (tok-at toks p1)) ")") (equal (jtok-val (tok-at toks (+ p1 1))) "{")))
+                       (StepFatal "SyntaxError: if expects ') {'")
+                       (let ((after-then (skip-block toks (+ p1 2) 1)))
+                         (cond
+                           ((js-truthy? cv)
+                            (match (exec-block toks (+ p1 2) r1 lims (+ depth 1))
+                              ((StepOk v _ r2)
+                               (if (equal (jtok-val (tok-at toks after-then)) "else")
+                                 (StepOk v (skip-block toks (+ after-then 2) 1) r2)
+                                 (StepOk v after-then r2)))
+                              (other other)))
+                           ((equal (jtok-val (tok-at toks after-then)) "else")
+                            (exec-block toks (+ after-then 2) r1 lims (+ depth 1)))
+                           (t (StepOk (JUndef) after-then r1))))))
+                   (other other))))
+              ((equal vl "throw")
+               (match (eval-expr toks (+ pos 1) r lims (+ depth 1))
+                 ((StepOk v _ r1) (StepThrow (js-val-to-str v) r1))
+                 (other other)))
+              ((equal vl "try")
+               (exec-try toks (+ pos 1) r lims (+ depth 1)))
+              (t
+               (match (eval-expr toks pos r lims (+ depth 1))
+                 ((StepOk v p1 r1)
+                  (StepOk v (if (equal (jtok-val (tok-at toks p1)) ";") (+ p1 1) p1) r1))
+                 (other other)))))))))
+
+  ;; Execute try { ... } [catch (e) { ... }] [finally { ... }] — StepFatal BYPASSES BOTH catch AND finally!
+  (def- exec-try ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (if (not (equal (jtok-val (tok-at toks pos)) "{"))
+      (StepFatal "SyntaxError: try expects '{'")
+      (let* ((after-try (skip-block toks (+ pos 1) 1))
+             (has-catch (equal (jtok-val (tok-at toks after-try)) "catch"))
+             (catch-body (if has-catch (+ after-try 5) after-try))
+             (after-catch (if has-catch (skip-block toks catch-body 1) after-try))
+             (has-fin (equal (jtok-val (tok-at toks after-catch)) "finally"))
+             (fin-body (if has-fin (+ after-catch 2) after-catch))
+             (after-all (if has-fin (skip-block toks fin-body 1) after-catch)))
+        (match (exec-block toks (+ pos 1) r lims (+ depth 1))
+          ;; CRITICAL SECURITY INVARIANT: StepFatal (fuel/heap/SecurityError) bypasses catch AND finally!
+          ((StepFatal err) (StepFatal err))
+          ((StepThrow msg r1)
+            (cond
+              (has-catch
+               (let* ((enm (jtok-val (tok-at toks (+ after-try 2))))
+                      (r2 (make-jsrealm (put (jsrealm-vars r1) enm (JStr msg)) (jsrealm-dom r1) (jsrealm-logs r1)
+                            (jsrealm-effects r1) (jsrealm-fuel-used r1) (jsrealm-heap-bytes r1) (jsrealm-dom-mutations r1))))
+                 (match (exec-block toks catch-body r2 lims (+ depth 1))
+                   ((StepFatal err) (StepFatal err))
+                   ((StepThrow m2 r3) (StepThrow m2 r3))
+                   ((StepOk v _ r3)
+                    (if has-fin
+                      (match (exec-block toks fin-body r3 lims (+ depth 1))
+                        ((StepOk _ _ r4) (StepOk v after-all r4))
+                        (other other))
+                      (StepOk v after-all r3))))))
+              (has-fin
+               (match (exec-block toks fin-body r1 lims (+ depth 1))
+                 ((StepFatal err) (StepFatal err))
+                 ((StepOk _ _ r2) (StepThrow msg r2))
+                 (other other)))
+              (t (StepThrow msg r1))))
+          ((StepOk v _ r1)
+           (if has-fin
+             (match (exec-block toks fin-body r1 lims (+ depth 1))
+               ((StepOk _ _ r2) (StepOk v after-all r2))
+               (other other))
+             (StepOk v after-all r1)))))))
+
+  ;; Execute while (cond) { body } loop under strict per-step fuel/heap metering.
+  (def- exec-while ((toks (vec JTok)) (cond-pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (eval-expr toks cond-pos r lims (+ depth 1))
+      ((StepOk cv p1 r1)
+       (if (not (and (equal (jtok-val (tok-at toks p1)) ")") (equal (jtok-val (tok-at toks (+ p1 1))) "{")))
+         (StepFatal "SyntaxError: while expects ') {'")
+         (let ((after-body (skip-block toks (+ p1 2) 1)))
+           (if (not (js-truthy? cv))
+             (StepOk (JUndef) after-body r1)
+             (match (exec-block toks (+ p1 2) r1 lims (+ depth 1))
+               ((StepOk _ _ r2) (exec-while toks cond-pos r2 lims depth))
+               (other other))))))
+      (other other)))
+
+  ;; Execute statements inside `{ ... }` until `}`.
+  (def- exec-block ((toks (vec JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let ((v (jtok-val (tok-at toks pos))))
+      (cond
+        ((equal (jtok-kind (tok-at toks pos)) "eof") (StepFatal "SyntaxError: unterminated '{'"))
+        ((equal v "}") (StepOk (JUndef) (+ pos 1) r))
+        (t
+         (match (exec-stmt toks pos r lims depth)
+           ((StepOk _ p1 r1) (exec-block toks p1 r1 lims depth))
+           (other other))))))
+
+  ;; Execute top-level statements until EOF.
+  (def- exec-top ((toks (vec JTok)) (pos i64) (r JsRealm) (last JsVal) (lims lim/BrowserLimits)) -> (res/Result (pair JsVal JsRealm) str)
+    (if (equal (jtok-kind (tok-at toks pos)) "eof")
+      (res/Ok (cons last r))
+      (match (exec-stmt toks pos r lims 1)
+        ((StepOk v p1 r1) (exec-top toks p1 r1 v lims))
+        ((StepThrow msg _) (res/Err (cat "Uncaught: " msg)))
+        ((StepFatal err) (res/Err err)))))
+
+  ;; Execute an ES subset script inside an isolated per-tab JsRealm with strict security & resource caps.
+  (def js-exec-source ((src str) (realm JsRealm) (limits lim/BrowserLimits))
+      -> (res/Result (pair JsVal JsRealm) str)
+    (let ((lims (lim/browser-clamp-limits limits)))
+      (if (> (len src) (lim/browserlimits-max-doc-bytes lims))
+        (res/Err "ERR_LIMIT: JS source exceeds max_doc_bytes")
+        (match (lex-loop src 0 (len src) 0 65536 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok toks)
+           (match (check-forbidden-tokens toks 0 (len toks))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (exec-top toks 0 realm (JUndef) lims)))))))))
