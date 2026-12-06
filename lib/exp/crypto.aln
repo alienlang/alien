@@ -10,6 +10,7 @@
   (import result :as res)
   (import exp.crypto_hash :as native-hash)
   (import exp.crypto_field25519)
+  (import exp.crypto_scalar25519)
   (export ct-eq
           hex-encode hex-decode
           base64-encode base64-decode
@@ -1340,52 +1341,17 @@
                     (xf (if (fx= xb want) x (fp-sub (fp-small 0) x))))
                (make-edpoint xf y (fp-small 1) (fp-mul xf y)))))))))
 
-  ;; Emit Horner-form arbitrary-precision little-endian decode of n 64-bit limbs from s using radix sym r.
-  (defmacro ed-le-u64 (s r n)
-    (let ((go (lambda (self i acc)
-                (if (< i 0)
-                  acc
-                  (self self (- i 1) (list '+ (list 'bytes-u64-at s (* i 8)) (list '* r acc)))))))
-      (go go (- n 2) (list 'bytes-u64-at s (* (- n 1) 8)))))
-
-  ;; Emit arbitrary-precision modulo-L reduction and 32-byte little-endian serialization for expr (binding r = 2^64).
-  (defmacro ed-mod-l-bytes (expr)
-    (list 'let*
-      (list '(r 18446744073709551616)
-            (list 'm (list 'mod expr 7237005577332262213973186563042994240857116359379907606001950938285454250989))
-            '(h1 (/ m r))
-            '(h2 (/ h1 r)))
-      '(cat (bytes-u64 (mod m r)) (bytes-u64 (mod h1 r))
-            (bytes-u64 (mod h2 r)) (bytes-u64 (/ h2 r)))))
-
-  ;; Reduce a 64-byte little-endian SHA-512 hash modulo the Ed25519 group order L.
+  ;; Reduce a 64-byte little-endian SHA-512 hash modulo the Ed25519 group order L in constant time.
   (def- ed-reduce64 ((h str)) -> str
-    (ed-mod-l-bytes (ed-le-u64 h r 8)))
+    (ed-reduce64-ct h))
 
-  ;; Compute (r-sc + k-sc * a-sc) mod L over 32-byte little-endian scalars.
+  ;; Compute (r-sc + k-sc * a-sc) mod L over 32-byte little-endian scalars in constant time.
   (def- ed-scalar-muladd ((r-sc str) (k-sc str) (a-sc str)) -> str
-    (ed-mod-l-bytes (+ (ed-le-u64 r-sc r 4) (* (ed-le-u64 k-sc r 4) (ed-le-u64 a-sc r 4)))))
+    (ed-scalar-muladd-ct r-sc k-sc a-sc))
 
-  ;; Group order L bytes in little-endian order for strict canonical S < L comparison.
-  (def- ed-l-bytes () -> i64-vec
-    (i64-vec-from-list
-      (list 237 211 245 92 26 99 18 88 214 156 247 162 222 249 222 20
-            0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16)))
-
-  ;; Compare 32-byte little-endian scalar s strictly against L from byte i down to 0.
-  (def- ed-scalar-lt-l-loop ((s str) (lb i64-vec) (i i64)) -> bool
-    (if (fx< i 0)
-      nil
-      (let ((sb (byte s i))
-            (tb (at lb i)))
-        (cond
-          ((fx< sb tb) t)
-          ((fx> sb tb) nil)
-          (t (ed-scalar-lt-l-loop s lb (fx- i 1)))))))
-
-  ;; True iff the 32-byte little-endian scalar s satisfies 0 <= s < L.
+  ;; True iff the 32-byte little-endian scalar s satisfies 0 <= s < L (branch-free constant time).
   (def- ed-scalar-lt-l ((s str)) -> bool
-    (ed-scalar-lt-l-loop s (ed-l-bytes) 31))
+    (ed-scalar-lt-l-ct s))
 
   ;; Expand a 32-byte Ed25519 private seed into clamped scalar a and nonce prefix via SHA-512.
   (def- ed-expand-seed ((seed str)) -> (pair str str)
