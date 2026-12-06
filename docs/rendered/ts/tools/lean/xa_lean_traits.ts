@@ -101,30 +101,33 @@ function xalT9cOperandOpP(hn: string): boolean {
                 (
                   al_equal(hn, "fxshr") ||
                   (
-                    al_equal(hn, "fx=") ||
+                    al_equal(hn, "fxmulhi") ||
                     (
-                      al_equal(hn, "fx<") ||
+                      al_equal(hn, "fx=") ||
                       (
-                        al_equal(hn, "fx>") ||
+                        al_equal(hn, "fx<") ||
                         (
-                          al_equal(hn, "fx<=") ||
+                          al_equal(hn, "fx>") ||
                           (
-                            al_equal(hn, "fx>=") ||
+                            al_equal(hn, "fx<=") ||
                             (
-                              al_equal(hn, "+") ||
+                              al_equal(hn, "fx>=") ||
                               (
-                                al_equal(hn, "-") ||
+                                al_equal(hn, "+") ||
                                 (
-                                  al_equal(hn, "*") ||
+                                  al_equal(hn, "-") ||
                                   (
-                                    al_equal(hn, "<") ||
+                                    al_equal(hn, "*") ||
                                     (
-                                      al_equal(hn, ">") ||
+                                      al_equal(hn, "<") ||
                                       (
-                                        al_equal(hn, "<=") ||
+                                        al_equal(hn, ">") ||
                                         (
-                                          al_equal(hn, ">=") ||
-                                          (al_equal(hn, "cat") || (al_equal(hn, "string-append") || al_equal(hn, "string-length")))
+                                          al_equal(hn, "<=") ||
+                                          (
+                                            al_equal(hn, ">=") ||
+                                            (al_equal(hn, "cat") || (al_equal(hn, "string-append") || al_equal(hn, "string-length")))
+                                          )
                                         )
                                       )
                                     )

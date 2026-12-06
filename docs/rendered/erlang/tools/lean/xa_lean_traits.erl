@@ -35,6 +35,7 @@ xal_t9c_operand_op_p(Hn) ->
         (Hn =:= "fxxor") orelse
         (Hn =:= "fxshl") orelse
         (Hn =:= "fxshr") orelse
+        (Hn =:= "fxmulhi") orelse
         (Hn =:= "fx=") orelse
         (Hn =:= "fx<") orelse
         (Hn =:= "fx>") orelse

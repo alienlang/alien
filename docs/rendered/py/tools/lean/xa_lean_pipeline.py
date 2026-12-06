@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 209 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -925,8 +925,121 @@ def xal_mnorm_needed_p(e: Any, pending: list[Any]) -> bool:
     else:
         return xal_mnorm_needed_p(head(pending), tail(pending))
 
+# Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form.
+# local
+def xal_roots_def_name(f):
+    if (pairp(f) and
+        pairp(tail(f)) and
+        (al_eq(head(f), sym("def")) or
+            al_eq(head(f), sym("def-")) or
+            al_eq(head(f), sym("defun")) or
+            al_eq(head(f), sym("defun-local")))):
+        h = head(tail(f))
+        if symbolp(h):
+            return h
+        elif (pairp(h) and symbolp(head(h))):
+            return head(h)
+        else:
+            return None
+    else:
+        return None
+
+# Indexes the definitions of a flattened program by name.
+# local
+def xal_roots_def_map(forms, acc):
+    if (forms is None):
+        return acc
+    else:
+        nm = xal_roots_def_name(head(forms))
+        return xal_roots_def_map(tail(forms), (acc if (nm is None) else map_put(acc, nm, head(forms))))
+
+# Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
+# local
+def xal_roots_matches(root, keys, acc):
+    if (keys is None):
+        return acc
+    else:
+        k = str(head(keys))
+        hit = (
+            al_equal(k, root) or
+            (
+                al_bool((al_len(k) > al_len(root))) and
+                al_equal(al_sub(k, al_wrap((al_len(k) - al_wrap((al_len(root) + 1)))), al_len(k)), ("/" + root))
+            )
+        )
+        return xal_roots_matches(root, tail(keys), (cons(head(keys), acc) if al_truthy(hit) else acc))
+
+# Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
+# local
+def xal_roots_resolve_all(roots, keys, acc):
+    if (roots is None):
+        return cons(True, reverse(acc))
+    else:
+        ms = xal_roots_matches(head(roots), keys, None)
+        if (ms is None):
+            return cons(None, ("--roots: no definition named " + head(roots)))
+        elif (not (tail(ms) is None)):
+            return cons(None, ("--roots: ambiguous definition name " + head(roots)))
+        else:
+            return xal_roots_resolve_all(tail(roots), keys, cons(head(ms), acc))
+
+# Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+# is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+# local
+def xal_roots_close(stk, defs, keep):
+    if (stk is None):
+        return keep
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if pairp(x):
+            return xal_roots_close(cons(head(x), cons(tail(x), rest)), defs, keep)
+        elif vecp(x):
+            return xal_roots_close(xal_rev_append(reverse(xal_vec_to_list(x)), rest), defs, keep)
+        elif (symbolp(x) and (not (x is None)) and (x in defs) and (not (x in keep))):
+            return xal_roots_close(cons(defs.get(x), rest), defs, map_put(keep, x, True))
+        else:
+            return xal_roots_close(rest, defs, keep)
+
+# Keeps every non-definition form and exactly the definitions reachable from the roots, in source order.
+# local
+def xal_roots_filter(forms, keep, acc):
+    if (forms is None):
+        return reverse(acc)
+    else:
+        nm = xal_roots_def_name(head(forms))
+        return xal_roots_filter(tail(forms), keep, (cons(head(forms), acc) if ((nm is None) or (nm in keep)) else acc))
+
+# `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+# unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+def xal_roots_prune(forms, roots):
+    defs = xal_roots_def_map(forms, {})
+    return xal_let_ok(
+        (resolved(xal_roots_resolve_all(roots, map_keys(defs), None)))(),
+        (
+            lambda keep:
+                (
+                    lambda kept:
+                        (cons(None, xal_non_utf8_msg()) if al_truthy(xal_has_non_utf8_p([kept])) else cons(True, kept))
+                )(xal_roots_filter(forms, keep, None))
+        )(xal_roots_close(xal_list_map((lambda k: defs.get(k)), resolved), defs, xal_roots_mark(resolved, {})))
+    )
+
+# Seeds the reachability set with the resolved roots themselves.
+# local
+def xal_roots_mark(names, acc):
+    if (names is None):
+        return acc
+    else:
+        return xal_roots_mark(tail(names), map_put(acc, head(names), True))
+
 # End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 def xal_translate_program_opts(forms0, mod_name, use_pre):
+    return xal_translate_program_roots(forms0, mod_name, use_pre, None)
+
+# Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+# before the purity audit, so only the named definitions and their callees must have a Lean model.
+def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
     return xal_let_ok_or(
         xal_fail_mv4,
         (nforms(
@@ -939,7 +1052,8 @@ def xal_translate_program_opts(forms0, mod_name, use_pre):
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
             tforms(xal_t9c_desugar(mforms)),
-            forms(xal_expand_thread_forms(tforms)),
+            forms1(xal_expand_thread_forms(tforms)),
+            forms((cons(True, forms1) if (roots is None) else xal_roots_prune(forms1, roots))),
             pinfo(xal_verify_purity_and_parse(forms))
         ),
         (
@@ -3413,7 +3527,8 @@ def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
         al_equal(hn, "fxor") or
         al_equal(hn, "fxxor") or
         al_equal(hn, "fxshl") or
-        al_equal(hn, "fxshr")):
+        al_equal(hn, "fxshr") or
+        al_equal(hn, "fxmulhi")):
         if (al_eq(al_at(ctx, 6), sym("check")) and (not al_truthy(xal_t9c_all_known_p(atys)))):
             return None
         else:

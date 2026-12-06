@@ -1790,7 +1790,7 @@ func xalTypedCaseOneKey(k any, svar any, sk any) any {
 	} else if (alEq(sk, alSym("int")) && numberp(k) && alTruthy(xalSafeConstForCmp(k, nil))) {
 		return alCat("(", svar, " = ", func() any { if (k < 0) { return alCat("(", alStr(k), " : Int)") }; return alCat("(", alStr(k), " : Int)") }(), ")")
 	} else if (alEq(sk, alSym("str")) && stringp(k)) {
-		return alCat("(", svar, " = ", xalLeanStr(k), ")")
+		return alCat("(", svar, " = ", xalLeanBytes(k), ")")
 	} else if (alEq(sk, alSym("bool")) && ((k == nil) || alEq(k, true))) {
 		return alCat("(", svar, " = ", func() any { if (k == nil) { return "false" }; return "true" }(), ")")
 	} else {
@@ -2120,7 +2120,7 @@ func xalTypedMatchPatCore(pat any, expectedK any, bindK any, vt any, tenv any, t
 		}
 	} else if stringp(pat) {
 		if alEqual(expectedK, alSym("str")) {
-			return alCons(true, []any{xalLeanStr(pat), vt})
+			return alCons(true, []any{xalLeanBytesPat(pat), vt})
 		} else {
 			return alCons(nil, nil)
 		}
@@ -2153,7 +2153,7 @@ func xalTypedMatchPatCore(pat any, expectedK any, bindK any, vt any, tenv any, t
 			} else if (numberp(q) && alEqual(expectedK, alSym("int"))) {
 				return alCons(true, []any{xalLeanInt(q), vt})
 			} else if (stringp(q) && alEqual(expectedK, alSym("str"))) {
-				return alCons(true, []any{xalLeanStr(q), vt})
+				return alCons(true, []any{xalLeanBytesPat(q), vt})
 			} else {
 				return alCons(nil, nil)
 			}
@@ -4117,7 +4117,7 @@ func xalTypedExprControl(hd any, args any, len_2 any, vt any, tsigs any, tenv an
 			return nil
 		} else if (alTruthy(xalnTagP(r, alSym("str"))) &&
 			(alEq(hd, alSym("len")) || alEq(hd, alSym("string-length")))) {
-			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").utf8ByteSize)"))
+			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
 		} else if (alEq(hd, alSym("vec-len")) && alEq(alHead(r), alSym("bvec"))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
 		} else if (((alEq(hd, alSym("length")) || alEq(hd, alSym("len"))) && alTruthy(xalListKindP(alHead(r)))) ||
@@ -4295,7 +4295,7 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 			return alCons(alSym("bool"), "false")
 		}
 	} else if stringp(expr) {
-		return alCons(alSym("str"), xalLeanStr(expr))
+		return alCons(alSym("str"), xalLeanBytes(expr))
 	} else if (!(xalT12SymlitName(expr) == nil)) {
 		return alCons(xalT12SymsetKind(expr), alCat("(AVal.sym ", xalLeanStr(xalT12SymlitName(expr)), ")"))
 	} else if symbolp(expr) {

@@ -903,7 +903,7 @@ def xal_contract_term_control(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap
             return None
         elif (al_truthy(xaln_tag_p(r, sym("str"))) and
             (al_eq(hd, sym("len")) or al_eq(hd, sym("string-length")))):
-            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"))
+            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (al_eq(hd, sym("vec-len")) and al_eq(head(r), sym("bvec"))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (((al_eq(hd, sym("length")) or al_eq(hd, sym("len"))) and al_truthy(xal_list_kind_p(head(r)))) or
@@ -1021,7 +1021,7 @@ def xal_contract_term_core(expr, vt, tsigs, tenv, expected_k):
         else:
             return cons(sym("bool"), "false")
     elif stringp(expr):
-        return cons(sym("str"), xal_lean_str(expr))
+        return cons(sym("str"), xal_lean_bytes(expr))
     elif (not (xal_t12_symlit_name(expr) is None)):
         return cons(xal_t12_symset_kind(expr), ("(AVal.sym " + xal_lean_str(xal_t12_symlit_name(expr)) + ")"))
     elif symbolp(expr):
