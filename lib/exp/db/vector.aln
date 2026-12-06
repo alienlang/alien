@@ -14,7 +14,7 @@
     flat-vec-new flat-vec-build flat-vec-insert flat-vec-search flat-vec-search-batch flat-vec-count
     HnswIndex make-hnswindex hnswindex-p
     hnsw-new hnsw-build-batch hnsw-insert hnsw-search hnsw-search-filtered hnsw-delete hnsw-count
-    hnsw-search-batch hnsw-search-batch-dist hnsw-flat hnsw-with-flat
+    hnsw-search-batch hnsw-search-batch-dist hnsw-dim hnsw-flat hnsw-with-flat hnsw-graph hnsw-with-slabs
     IvfSq8Index make-ivfsq8index ivfsq8index-p
     ivfsq8-train ivfsq8-train-vec ivfsq8-add ivfsq8-build ivfsq8-search ivfsq8-search-batch ivfsq8-count
     vec-index-encode vec-index-decode
@@ -831,16 +831,27 @@
            (up (or (fx< ep 0) (fx> lvl maxl))))
       (hnsw-set-graph ix2 graph (if up n ep) (if up lvl maxl))))
 
+  ;; Vector dimensionality of an HNSW index.
+  (def hnsw-dim ((ix HnswIndex)) -> i64 (hnswindex-dim ix))
+
   ;; The augmented vector slab of an index (row u at lanes [u*rw, (u+1)*rw)); with hnsw-with-flat it lets the slab
   ;; travel separately from the rest of the index (actor messages are capped at 64 MiB).
   (def hnsw-flat ((ix HnswIndex)) -> f32-vec (hnswindex-flat ix))
 
   ;; ix with its vector slab replaced by fl (searches over a slab of the wrong size fail closed in the builtins).
   (def hnsw-with-flat ((ix HnswIndex) (fl f32-vec)) -> HnswIndex
+    (hnsw-with-slabs ix fl (hnswindex-graph ix)))
+
+  ;; The adjacency graph slab of an index (layer-0 and upper-layer neighbor blocks); with hnsw-with-slabs it lets
+  ;; both large slabs travel separately across actor boundaries (actor messages are capped at 64 MiB).
+  (def hnsw-graph ((ix HnswIndex)) -> i32-vec (hnswindex-graph ix))
+
+  ;; ix with both its vector slab fl and adjacency graph slab g replaced.
+  (def hnsw-with-slabs ((ix HnswIndex) (fl f32-vec) (g i32-vec)) -> HnswIndex
     (hnsw-mk (hnswindex-metric ix) (hnswindex-dim ix) (hnswindex-m-param ix) (hnswindex-ef-con ix) (hnswindex-max-level ix)
       (hnswindex-entry-point ix) (hnswindex-n ix) (hnswindex-cap ix) (hnswindex-ndel ix) fl (hnswindex-norms ix)
       (hnswindex-levels ix) (hnswindex-deleted ix) (hnswindex-up-off ix) (hnswindex-utot ix) (hnswindex-ucap ix)
-      (hnswindex-graph ix) (hnswindex-prng-state ix)))
+      g (hnswindex-prng-state ix)))
 
   ;; Mark a node as deleted (tombstone): it still routes searches but never appears in results.
   (def hnsw-delete ((idx HnswIndex) (nid i64)) -> HnswIndex
