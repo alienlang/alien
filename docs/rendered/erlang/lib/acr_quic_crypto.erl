@@ -1,8 +1,9 @@
-% [Alien pure view (erlang) | 50 fns, 1 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 1 structs | 0 effectful]
 -module(acr_quic_crypto).
--export([cipher_aes_128_gcm/0, cipher_chacha20_poly1305/0, aes128_ecb_block/2, aes128_hp_mask/2, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, protect_short_raw/7, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1]).
+-export([cipher_aes_128_gcm/0, cipher_aes_256_gcm/0, cipher_chacha20_poly1305/0, group_x25519/0, group_x25519_mlkem768/0, kex_pq_flag/0, kex_pq_only_flag/0, kex_classic_flag/0, aes128_ecb_block/2, aes256_ecb_block/2, aes128_hp_mask/2, aes256_hp_mask/2, quic_key_len/1, quic_hp_mask_for/3, quic_aead_seal/5, quic_aead_open/5, quic_hp_mask/2, quic_aead_encrypt/4, quic_aead_decrypt/4, quic_packet_keys/2, quic_ku_secret/1, protect_short_cipher/9, protect_short_raw/7, protect_long_cipher/11, protect_long_raw/10, unprotect_raw_any/8, unprotect_raw/8, unprotect_cipher/9, quic_ed25519_cert/2, tls_build_ch/5, tls_parse_ch/3, tls_build_sh/4, tls_parse_sh/2, tls_build_ee/2, tls_parse_ee/1, tls_build_cert/1, tls_parse_cert/1, tls_build_cv/1, tls_parse_cv/1, quic_hybrid_client_share/1, quic_srv_kex/2, quic_cli_kex/2, quic_build_ch/5]).
 
 %% Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
+%% peer-pub is the selected key share: a 32-byte X25519 key or a 1216-byte X25519MLKEM768 share.
 -record(tlschparsed, {session_id, cipher, peer_pub, alpn, tp, err}).
 
 % module acr_quic_crypto
@@ -12,10 +13,72 @@
 cipher_aes_128_gcm() ->
     4865.
 
+%% RFC 8446 TLS_AES_256_GCM_SHA384 (0x1302): packet protection helpers only (the handshake does not negotiate it).
+% -spec cipher_aes_256_gcm() -> integer().
+cipher_aes_256_gcm() ->
+    4866.
+
 %% RFC 8446 TLS_CHACHA20_POLY1305_SHA256 (0x1303).
 % -spec cipher_chacha20_poly1305() -> integer().
 cipher_chacha20_poly1305() ->
     4867.
+
+%% TLS 1.3 NamedGroup x25519 (0x001d).
+% -spec group_x25519() -> integer().
+group_x25519() ->
+    29.
+
+%% TLS 1.3 NamedGroup X25519MLKEM768 (0x11EC): ML-KEM-768 share first, then X25519.
+% -spec group_x25519_mlkem768() -> integer().
+group_x25519_mlkem768() ->
+    4588.
+
+%% Preference bit OR-ed into cipher-pref: the client offers X25519MLKEM768 and X25519 key shares.
+% -spec kex_pq_flag() -> integer().
+kex_pq_flag() ->
+    65536.
+
+%% Preference bit: the client offers only X25519MLKEM768 and the server accepts only X25519MLKEM768.
+% -spec kex_pq_only_flag() -> integer().
+kex_pq_only_flag() ->
+    262144.
+
+%% Preference bit: X25519 only (the client offers X25519 alone, the server ignores hybrid shares).
+% -spec kex_classic_flag() -> integer().
+kex_classic_flag() ->
+    131072.
+
+%% Cipher suite part of a combined cipher/key-exchange preference (0 = any).
+% local
+% -spec pref_cipher(integer()) -> integer().
+pref_cipher(Pref) ->
+    (Pref band 65535).
+
+%% True when the preference is restricted to X25519.
+% local
+% -spec pref_classic(integer()) -> boolean().
+pref_classic(Pref) ->
+    ((Pref band 131072) =:= 131072).
+
+%% True when the preference is restricted to X25519MLKEM768 (and not overridden by the classic bit).
+% local
+% -spec pref_pq_only(integer()) -> boolean().
+pref_pq_only(Pref) ->
+    ((not al_truthy(pref_classic(Pref))) andalso ((Pref band 262144) =:= 262144)).
+
+%% True when a client with this preference offers an X25519MLKEM768 key share.
+% local
+% -spec pref_offer_pq(integer()) -> boolean().
+pref_offer_pq(Pref) ->
+    case (not al_truthy(pref_classic(Pref))) of
+        true ->
+            case pref_pq_only(Pref) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((Pref band 65536) =:= 65536)
+            end;
+        false -> nil
+    end.
 
 %% Encode low 16 bits of v big-endian.
 % local
@@ -53,161 +116,22 @@ vec24(S) ->
 tls_ext(Etype, Body) ->
     (u16be(Etype) ++ vec16(Body)).
 
-%% Build a 16-byte string from 16 byte values using two 64-bit little-endian words (2 chunks, not 16).
-% local
-% -spec b16(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-b16(A0, A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15) ->
-    Lo = (A0 bor (al_wrap((A1 bsl 8)) bor (al_wrap((A2 bsl 16)) bor (al_wrap((A3 bsl 24)) bor (al_wrap((A4 bsl 32)) bor (al_wrap((A5 bsl 40)) bor al_wrap((A6 bsl 48)))))))),
-    Hi = (A8 bor (al_wrap((A9 bsl 8)) bor (al_wrap((A10 bsl 16)) bor (al_wrap((A11 bsl 24)) bor (al_wrap((A12 bsl 32)) bor (al_wrap((A13 bsl 40)) bor al_wrap((A14 bsl 48)))))))),
-    (al_sub(bytes_u64(Lo), 0, 7) ++ bytes_byte(A7) ++ al_sub(bytes_u64(Hi), 0, 7) ++ bytes_byte(A15)).
-
-%% FIPS 197 AES forward S-box as a 256-byte string.
-% local
-% -spec aes_sbox() -> string().
-aes_sbox() ->
-    bytes_concat(
-        [
-            b16(99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118),
-            b16(202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192),
-            b16(183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21),
-            b16(4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117),
-            b16(9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132),
-            b16(83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207),
-            b16(208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168),
-            b16(81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210),
-            b16(205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115),
-            b16(96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219),
-            b16(224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121),
-            b16(231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8),
-            b16(186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138),
-            b16(112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158),
-            b16(225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223),
-            b16(140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22)
-        ]
-    ).
-
-%% AES round constant for rounds 1..10.
-% local
-% -spec aes_rcon(integer()) -> integer().
-aes_rcon(R) ->
-    case (R =:= 1) of
-        true -> 1;
-        false -> case (R =:= 2) of
-            true -> 2;
-            false -> case (R =:= 3) of
-                true -> 4;
-                false -> case (R =:= 4) of
-                    true -> 8;
-                    false -> case (R =:= 5) of
-                        true -> 16;
-                        false -> case (R =:= 6) of
-                            true -> 32;
-                            false -> case (R =:= 7) of
-                                true -> 64;
-                                false -> case (R =:= 8) of
-                                    true -> 128;
-                                    false -> case (R =:= 9) of
-                                        true -> 27;
-                                        false -> 54
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Multiply byte b by 2 in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), branch-free.
-% local
-% -spec xtime(integer()) -> integer().
-xtime(B) ->
-    ((al_wrap((B bsl 1)) band 255) bxor (27 band al_wrap((0 - (B bsr 7))))).
-
-%% Apply SubWord(RotWord(w)) XOR (rcon << 24) for one AES-128 key schedule step.
-% local
-% -spec aes_key_core(string(), integer(), integer()) -> integer().
-aes_key_core(Sb, W, R) ->
-    B0 = al_at(Sb, ((W bsr 16) band 255)),
-    B1 = al_at(Sb, ((W bsr 8) band 255)),
-    B2 = al_at(Sb, (W band 255)),
-    B3 = al_at(Sb, ((W bsr 24) band 255)),
-    (al_wrap(((B0 bxor aes_rcon(R)) bsl 24)) bor (al_wrap((B1 bsl 16)) bor (al_wrap((B2 bsl 8)) bor B3))).
-
-%% SubBytes + ShiftRows + MixColumns for one 32-bit state column (rounds 1..9).
-% local
-% -spec aes_mix_col(string(), integer(), integer(), integer(), integer()) -> integer().
-aes_mix_col(Sb, X0, X1, X2, X3) ->
-    A0 = al_at(Sb, ((X0 bsr 24) band 255)),
-    A1 = al_at(Sb, ((X1 bsr 16) band 255)),
-    A2 = al_at(Sb, ((X2 bsr 8) band 255)),
-    A3 = al_at(Sb, (X3 band 255)),
-    T0 = ((A0 bxor A1) bxor (A2 bxor A3)),
-    B0 = (A0 bxor (T0 bxor xtime((A0 bxor A1)))),
-    B1 = (A1 bxor (T0 bxor xtime((A1 bxor A2)))),
-    B2 = (A2 bxor (T0 bxor xtime((A2 bxor A3)))),
-    B3 = (A3 bxor (T0 bxor xtime((A3 bxor A0)))),
-    (al_wrap((B0 bsl 24)) bor (al_wrap((B1 bsl 16)) bor (al_wrap((B2 bsl 8)) bor B3))).
-
-%% SubBytes + ShiftRows without MixColumns for one 32-bit column (final round 10).
-% local
-% -spec aes_fin_col(string(), integer(), integer(), integer(), integer()) -> integer().
-aes_fin_col(Sb, X0, X1, X2, X3) ->
-    A0 = al_at(Sb, ((X0 bsr 24) band 255)),
-    A1 = al_at(Sb, ((X1 bsr 16) band 255)),
-    A2 = al_at(Sb, ((X2 bsr 8) band 255)),
-    A3 = al_at(Sb, (X3 band 255)),
-    (al_wrap((A0 bsl 24)) bor (al_wrap((A1 bsl 16)) bor (al_wrap((A2 bsl 8)) bor A3))).
-
-%% Tail-recursive 10-round AES-128 block encryption in register-sized 32-bit column words.
-% local
-% -spec aes_rounds(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-aes_rounds(Sb, R, C0, C1, C2, C3, K0, K1, K2, K3) ->
-    Nk0 = (K0 bxor aes_key_core(Sb, K3, R)),
-    Nk1 = (K1 bxor Nk0),
-    Nk2 = (K2 bxor Nk1),
-    Nk3 = (K3 bxor Nk2),
-    case (R =:= 10) of
-        true -> (acr_quic_wire:be32((aes_fin_col(Sb, C0, C1, C2, C3) bxor Nk0)) ++ acr_quic_wire:be32((aes_fin_col(Sb, C1, C2, C3, C0) bxor Nk1)) ++ acr_quic_wire:be32((aes_fin_col(Sb, C2, C3, C0, C1) bxor Nk2)) ++ acr_quic_wire:be32((aes_fin_col(Sb, C3, C0, C1, C2) bxor Nk3)));
-        false ->
-            aes_rounds(
-                Sb,
-                al_wrap((R + 1)),
-                (aes_mix_col(Sb, C0, C1, C2, C3) bxor Nk0),
-                (aes_mix_col(Sb, C1, C2, C3, C0) bxor Nk1),
-                (aes_mix_col(Sb, C2, C3, C0, C1) bxor Nk2),
-                (aes_mix_col(Sb, C3, C0, C1, C2) bxor Nk3),
-                Nk0,
-                Nk1,
-                Nk2,
-                Nk3
-            )
-    end.
-
-%% Encrypt one 16-byte block under a 16-byte key using FIPS 197 AES-128-ECB.
+%% AES-128 single block on the bytes-aes128-ecb-block builtin (AES-NI / AArch64 AESE, constant-time portable
+%% fallback under ALIEN_NO_HW_AEAD=1); other key or block lengths are fatal.
 % -spec aes128_ecb_block(string(), string()) -> string().
 aes128_ecb_block(Key, Block) ->
     case ((not (al_len(Key) =:= 16)) orelse (not (al_len(Block) =:= 16))) of
         true -> error("acr_quic_crypto: AES-128-ECB requires 16-byte key and block");
-        false ->
-            Sb = aes_sbox(),
-            K0 = acr_quic_wire:rd32(Key, 0),
-            K1 = acr_quic_wire:rd32(Key, 4),
-            K2 = acr_quic_wire:rd32(Key, 8),
-            K3 = acr_quic_wire:rd32(Key, 12),
-            aes_rounds(
-                Sb,
-                1,
-                (acr_quic_wire:rd32(Block, 0) bxor K0),
-                (acr_quic_wire:rd32(Block, 4) bxor K1),
-                (acr_quic_wire:rd32(Block, 8) bxor K2),
-                (acr_quic_wire:rd32(Block, 12) bxor K3),
-                K0,
-                K1,
-                K2,
-                K3
-            )
+        false -> bytes_aes128_ecb_block(Key, Block)
+    end.
+
+%% AES-256 single block on the constant-time bitsliced exp.crypto_aes_ct (no table lookups, no secret
+%% branches); other key or block lengths are fatal.
+% -spec aes256_ecb_block(string(), string()) -> string().
+aes256_ecb_block(Key, Block) ->
+    case ((not (al_len(Key) =:= 32)) orelse (not (al_len(Block) =:= 16))) of
+        true -> error("acr_quic_crypto: AES-256-ECB requires 32-byte key and 16-byte block");
+        false -> exp_crypto_aes_ct:aes256_ct_block(Key, Block)
     end.
 
 %% RFC 9001 Section 5.4.3 AES-128-ECB header protection mask (5 bytes).
@@ -215,37 +139,116 @@ aes128_ecb_block(Key, Block) ->
 aes128_hp_mask(Hp, Sample) ->
     al_sub(aes128_ecb_block(Hp, Sample), 0, 5).
 
+%% RFC 9001 Section 5.4.3 AES-256-ECB header protection mask (5 bytes).
+% -spec aes256_hp_mask(string(), string()) -> string().
+aes256_hp_mask(Hp, Sample) ->
+    al_sub(aes256_ecb_block(Hp, Sample), 0, 5).
+
+%% Legacy key-length cipher inference used by callers without an explicit suite: 16 B is AES-128-GCM,
+%% anything else ChaCha20-Poly1305 (whose helpers reject non-32-byte keys).
+% local
+% -spec cipher_for_key(string()) -> integer().
+cipher_for_key(Key) ->
+    case (al_len(Key) =:= 16) of
+        true -> cipher_aes_128_gcm();
+        false -> cipher_chacha20_poly1305()
+    end.
+
+%% Packet protection key length of a suite: 16 bytes for AES-128-GCM, 32 for AES-256-GCM and ChaCha20.
+% -spec quic_key_len(integer()) -> integer().
+quic_key_len(Cipher) ->
+    case (Cipher =:= cipher_aes_128_gcm()) of
+        true -> 16;
+        false -> 32
+    end.
+
+%% Header protection mask for an explicit suite: AES-128-ECB, AES-256-ECB or the RFC 9001 Section 5.4.4
+%% ChaCha20 block; an unknown suite is fatal.
+% -spec quic_hp_mask_for(integer(), string(), string()) -> string().
+quic_hp_mask_for(Cipher, Hp, Sample) ->
+    case (Cipher =:= cipher_aes_128_gcm()) of
+        true -> aes128_hp_mask(Hp, Sample);
+        false -> case (Cipher =:= cipher_aes_256_gcm()) of
+            true -> aes256_hp_mask(Hp, Sample);
+            false -> case (Cipher =:= cipher_chacha20_poly1305()) of
+                true -> acr_quic_wire:hp_mask(Hp, Sample);
+                false -> error("acr_quic_crypto: unsupported header protection suite")
+            end
+        end
+    end.
+
+%% AEAD seal for an explicit suite on the hardware builtins, returning ciphertext || 16-byte tag; bad key or
+%% nonce lengths and unknown suites are fatal.
+% -spec quic_aead_seal(integer(), string(), string(), string(), string()) -> string().
+quic_aead_seal(Cipher, Key, Nonce, Aad, Pt) ->
+    case (Cipher =:= cipher_aes_128_gcm()) of
+        true -> acr_tls:aes128_gcm_encrypt(Key, Nonce, Aad, Pt);
+        false -> case (Cipher =:= cipher_chacha20_poly1305()) of
+            true -> acr_tls:aead_encrypt(Key, Nonce, Aad, Pt);
+            false -> case ((Cipher =:= cipher_aes_256_gcm()) andalso (al_len(Key) =:= 32) andalso (al_len(Nonce) =:= 12)) of
+                true -> bytes_aes256_gcm_seal(Key, Nonce, Aad, Pt);
+                false -> error("acr_quic_crypto: unsupported AEAD suite or bad key/nonce length")
+            end
+        end
+    end.
+
+%% AEAD open for an explicit suite: the plaintext, or nil on authentication failure, malformed input or an
+%% unknown suite (the full tag is checked before any plaintext is released).
+% -spec quic_aead_open(integer(), string(), string(), string(), string()) -> string() | nil.
+quic_aead_open(Cipher, Key, Nonce, Aad, Ct) ->
+    case (Cipher =:= cipher_aes_128_gcm()) of
+        true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Aad, Ct);
+        false -> case (Cipher =:= cipher_chacha20_poly1305()) of
+            true -> acr_tls:aead_decrypt(Key, Nonce, Aad, Ct);
+            false -> case ((Cipher =:= cipher_aes_256_gcm()) andalso
+                (al_len(Key) =:= 32) andalso
+                (al_len(Nonce) =:= 12) andalso
+                (al_len(Ct) >= 16)) of
+                true -> bytes_aes256_gcm_open(Key, Nonce, Aad, Ct);
+                false -> nil
+            end
+        end
+    end.
+
 %% Dispatch header protection mask by key length: 16 B -> AES-128-ECB, 32 B -> ChaCha20.
 % -spec quic_hp_mask(string(), string()) -> string().
 quic_hp_mask(Hp, Sample) ->
-    case (al_len(Hp) =:= 16) of
-        true -> aes128_hp_mask(Hp, Sample);
-        false -> acr_quic_wire:hp_mask(Hp, Sample)
-    end.
+    quic_hp_mask_for(cipher_for_key(Hp), Hp, Sample).
 
 %% Dispatch AEAD encryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 % -spec quic_aead_encrypt(string(), string(), string(), string()) -> string().
 quic_aead_encrypt(Key, Nonce, Aad, Pt) ->
-    case (al_len(Key) =:= 16) of
-        true -> acr_tls:aes128_gcm_encrypt(Key, Nonce, Aad, Pt);
-        false -> acr_tls:aead_encrypt(Key, Nonce, Aad, Pt)
-    end.
+    quic_aead_seal(cipher_for_key(Key), Key, Nonce, Aad, Pt).
 
 %% Dispatch AEAD decryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
 % -spec quic_aead_decrypt(string(), string(), string(), string()) -> string() | nil.
 quic_aead_decrypt(Key, Nonce, Aad, Ct) ->
-    case (al_len(Key) =:= 16) of
-        true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Aad, Ct);
-        false -> acr_tls:aead_decrypt(Key, Nonce, Aad, Ct)
-    end.
+    quic_aead_open(cipher_for_key(Key), Key, Nonce, Aad, Ct).
 
-%% Encrypt payload under hdr and apply RFC 9001 header protection.
+%% RFC 9001 Section 5.1 packet protection material (key iv hp) from a traffic secret with the SHA-256
+%% HKDF-Expand-Label schedule; AES-256-GCM keys derived here serve local helper round trips only (the
+%% TLS_AES_256_GCM_SHA384 schedule would use SHA-384).
+% -spec quic_packet_keys(integer(), string()) -> list(string()).
+quic_packet_keys(Cipher, Secret) ->
+    N = quic_key_len(Cipher),
+    [
+        acr_tls:hkdf_expand_label(Secret, "quic key", "", N),
+        acr_tls:hkdf_expand_label(Secret, "quic iv", "", 12),
+        acr_tls:hkdf_expand_label(Secret, "quic hp", "", N)
+    ].
+
+%% RFC 9001 Section 6.1 next-generation traffic secret; the header protection key is never updated.
+% -spec quic_ku_secret(string()) -> string().
+quic_ku_secret(Secret) ->
+    acr_tls:hkdf_expand_label(Secret, "quic ku", "", 32).
+
+%% Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
 % local
-% -spec protect_raw(string(), integer(), integer(), integer(), string(), string(), string(), string(), boolean()) -> string().
-protect_raw(Hdr, Pnoff, Pnlen, Pn, Payload, Key, Iv, Hp, Long) ->
-    Ct = quic_aead_encrypt(Key, acr_quic_wire:pn_nonce(Iv, Pn), Hdr, Payload),
+% -spec protect_raw(integer(), string(), integer(), integer(), integer(), string(), string(), string(), string(), boolean()) -> string().
+protect_raw(Cipher, Hdr, Pnoff, Pnlen, Pn, Payload, Key, Iv, Hp, Long) ->
+    Ct = quic_aead_seal(Cipher, Key, acr_quic_wire:pn_nonce(Iv, Pn), Hdr, Payload),
     Soff = al_wrap((4 - Pnlen)),
-    Mask = quic_hp_mask(Hp, al_sub(Ct, Soff, al_wrap((Soff + 16)))),
+    Mask = quic_hp_mask_for(Cipher, Hp, al_sub(Ct, Soff, al_wrap((Soff + 16)))),
     B0 = (al_at(Hdr, 0) bxor (al_at(Mask, 0) band case al_truthy(Long) of
     true -> 15;
     false -> 31
@@ -256,12 +259,14 @@ end)),
     ),
     (acr_quic_wire:b1(B0) ++ al_sub(Hdr, 1, Pnoff) ++ Pnm ++ Ct).
 
-%% Build a protected 1-RTT short header packet.
-% -spec protect_short_raw(string(), integer(), integer(), string(), string(), string(), string()) -> string().
-protect_short_raw(Dcid, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
+%% Build a protected 1-RTT short header packet for an explicit suite; phase is the RFC 9001 Section 6
+%% Key Phase bit (0 or 1).
+% -spec protect_short_cipher(integer(), integer(), string(), integer(), integer(), string(), string(), string(), string()) -> string().
+protect_short_cipher(Cipher, Phase, Dcid, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
     Pnlen = acr_quic_wire:pn_encode_len(Pn, LargestAcked),
-    Hdr = (acr_quic_wire:b1((64 bor al_wrap((Pnlen - 1)))) ++ Dcid ++ acr_quic_wire:pn_bytes(Pn, Pnlen)),
+    Hdr = (acr_quic_wire:b1((64 bor (al_wrap(((Phase band 1) bsl 2)) bor al_wrap((Pnlen - 1))))) ++ Dcid ++ acr_quic_wire:pn_bytes(Pn, Pnlen)),
     protect_raw(
+        Cipher,
         Hdr,
         al_wrap((1 + al_len(Dcid))),
         Pnlen,
@@ -273,9 +278,14 @@ protect_short_raw(Dcid, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
         nil
     ).
 
-%% Build a protected long header packet (ptype 0 Initial, 2 Handshake).
-% -spec protect_long_raw(integer(), string(), string(), string(), integer(), integer(), string(), string(), string(), string()) -> string().
-protect_long_raw(Ptype, Dcid, Scid, Token, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
+%% Build a protected 1-RTT short header packet (Key Phase 0, suite inferred from the key length).
+% -spec protect_short_raw(string(), integer(), integer(), string(), string(), string(), string()) -> string().
+protect_short_raw(Dcid, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
+    protect_short_cipher(cipher_for_key(Key), 0, Dcid, Pn, LargestAcked, Payload, Key, Iv, Hp).
+
+%% Build a protected long header packet (ptype 0 Initial, 2 Handshake) for an explicit suite.
+% -spec protect_long_cipher(integer(), integer(), string(), string(), string(), integer(), integer(), string(), string(), string(), string()) -> string().
+protect_long_cipher(Cipher, Ptype, Dcid, Scid, Token, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
     Pnlen = acr_quic_wire:pn_encode_len(Pn, LargestAcked),
     Pl = acr_quic_wire:pad_min(Payload, al_wrap((4 - Pnlen))),
     H0 = (acr_quic_wire:b1((192 bor (al_wrap((Ptype bsl 4)) bor al_wrap((Pnlen - 1))))) ++ acr_quic_wire:be32(1) ++ acr_quic_wire:b1(al_len(Dcid)) ++ Dcid ++ acr_quic_wire:b1(al_len(Scid)) ++ Scid ++ case (Ptype =:= 0) of
@@ -284,18 +294,36 @@ protect_long_raw(Ptype, Dcid, Scid, Token, Pn, LargestAcked, Payload, Key, Iv, H
 end),
     Lenv = acr_quic_wire:vlq(al_wrap((Pnlen + al_wrap((al_len(Pl) + 16))))),
     Hdr = (H0 ++ Lenv ++ acr_quic_wire:pn_bytes(Pn, Pnlen)),
-    protect_raw(Hdr, al_wrap((al_len(H0) + al_len(Lenv))), Pnlen, Pn, Pl, Key, Iv, Hp, true).
+    protect_raw(Cipher, Hdr, al_wrap((al_len(H0) + al_len(Lenv))), Pnlen, Pn, Pl, Key, Iv, Hp, true).
 
-%% Remove header protection and authenticate pkt without rejecting reserved header bits (for
-%% RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
-% -spec unprotect_raw_any(string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
-unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
-    case (((not (al_len(Key) =:= 16)) andalso (not (al_len(Key) =:= 32))) orelse
+%% Build a protected long header packet (suite inferred from the key length).
+% -spec protect_long_raw(integer(), string(), string(), string(), integer(), integer(), string(), string(), string(), string()) -> string().
+protect_long_raw(Ptype, Dcid, Scid, Token, Pn, LargestAcked, Payload, Key, Iv, Hp) ->
+    protect_long_cipher(
+        cipher_for_key(Key),
+        Ptype,
+        Dcid,
+        Scid,
+        Token,
+        Pn,
+        LargestAcked,
+        Payload,
+        Key,
+        Iv,
+        Hp
+    ).
+
+%% Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
+%% nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
+% local
+% -spec unprotect_core(integer(), string(), integer(), integer(), boolean(), string(), string(), string(), integer(), boolean()) -> {integer(), {string(), integer()}} | nil.
+unprotect_core(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, KpOk) ->
+    case ((not (al_len(Key) =:= quic_key_len(Cipher))) orelse
         (al_wrap((Pnoff + 20)) > End) orelse
         (End > al_len(Pkt))) of
         true -> nil;
         false ->
-            Mask = quic_hp_mask(Hp, al_sub(Pkt, al_wrap((Pnoff + 4)), al_wrap((Pnoff + 20)))),
+            Mask = quic_hp_mask_for(Cipher, Hp, al_sub(Pkt, al_wrap((Pnoff + 4)), al_wrap((Pnoff + 20)))),
             B0 = (al_at(Pkt, 0) bxor (al_at(Mask, 0) band case al_truthy(Long) of
     true -> 15;
     false -> 31
@@ -310,11 +338,12 @@ end)),
                 acr_quic_wire:be_int(Pnraw, 0, al_len(Pnraw), 0),
                 al_wrap((8 * Pnlen))
             ),
-            case ((not al_truthy(Long)) andalso ((B0 band 4) =:= 4)) of
+            case ((not al_truthy(Long)) andalso (not al_truthy(KpOk)) andalso ((B0 band 4) =:= 4)) of
                 true -> nil;
                 false ->
                     Hdr = (acr_quic_wire:b1(B0) ++ al_sub(Pkt, 1, Pnoff) ++ Pnraw),
-                    Pt = quic_aead_decrypt(
+                    Pt = quic_aead_open(
+                        Cipher,
                         Key,
                         acr_quic_wire:pn_nonce(Iv, Pn),
                         Hdr,
@@ -327,24 +356,46 @@ end)),
             end
     end.
 
+%% True when the unmasked first byte has zero RFC 9001 Section 5.4.1 reserved bits (long 0x0c, short 0x18);
+%% strict additionally rejects a short header Key Phase of 1.
+% local
+% -spec reserved_ok(integer(), boolean()) -> boolean().
+reserved_ok(B0, Strict) ->
+    case (not ((B0 band 128) =:= 0)) of
+        true -> ((B0 band 12) =:= 0);
+        false ->
+            ((B0 band case al_truthy(Strict) of
+    true -> 28;
+    false -> 24
+end) =:= 0)
+    end.
+
+%% Remove header protection and authenticate pkt without rejecting reserved header bits (for
+%% RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
+% -spec unprotect_raw_any(string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
+unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
+    case ((not (al_len(Key) =:= 16)) andalso (not (al_len(Key) =:= 32))) of
+        true -> nil;
+        false -> unprotect_core(cipher_for_key(Key), Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, nil)
+    end.
+
 %% Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
 % -spec unprotect_raw(string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
 unprotect_raw(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
     R = unprotect_raw_any(Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest),
-    case (R =:= nil orelse R =:= []) of
+    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), true)))) of
         true -> nil;
-        false ->
-            B0 = al_cdr(al_cdr(R)),
-            case (not ((B0 band 128) =:= 0)) of
-                true -> case (not ((B0 band 12) =:= 0)) of
-                    true -> nil;
-                    false -> R
-                end;
-                false -> case (not ((B0 band 28) =:= 0)) of
-                    true -> nil;
-                    false -> R
-                end
-            end
+        false -> R
+    end.
+
+%% Explicit-suite unprotect that accepts either Key Phase (bit 0x04 of the returned first byte, RFC 9001
+%% Section 6) and rejects non-zero reserved bits; nil on any failure.
+% -spec unprotect_cipher(integer(), string(), integer(), integer(), boolean(), string(), string(), string(), integer()) -> {integer(), {string(), integer()}} | nil.
+unprotect_cipher(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest) ->
+    R = unprotect_core(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp, Largest, true),
+    case ((R =:= nil orelse R =:= []) orelse (not al_truthy(reserved_ok(al_cdr(al_cdr(R)), nil)))) of
+        true -> nil;
+        false -> R
     end.
 
 %% Encode a DER length field (short form < 128, 1-byte or 2-byte long form).
@@ -407,25 +458,32 @@ tlschparsed_with_tp(Rec, Val) -> Rec#tlschparsed{tp = Val}.
 tlschparsed_err(#tlschparsed{err = Val}) -> Val.
 tlschparsed_with_err(Rec, Val) -> Rec#tlschparsed{err = Val}.
 
-%% Build a standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and quic_transport_parameters (0x0039).
-%% cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
-% -spec tls_build_ch(string(), string(), string(), string(), integer()) -> string().
-tls_build_ch(Random, Pub, Alpn, Tp, CipherPref) ->
-    Suites = case (CipherPref =:= cipher_aes_128_gcm()) of
+%% Assemble a TLS 1.3 ClientHello from key_share entries ks and the supported_groups list groups.
+% local
+% -spec build_ch(string(), string(), string(), string(), string(), integer()) -> string().
+build_ch(Random, Ks, Groups, Alpn, Tp, CipherPref) ->
+    Cp = pref_cipher(CipherPref),
+    Suites = case (Cp =:= cipher_aes_128_gcm()) of
         true -> u16be(cipher_aes_128_gcm());
-        false -> case (CipherPref =:= cipher_chacha20_poly1305()) of
+        false -> case (Cp =:= cipher_chacha20_poly1305()) of
             true -> u16be(cipher_chacha20_poly1305());
             false -> (u16be(cipher_aes_128_gcm()) ++ u16be(cipher_chacha20_poly1305()))
         end
     end,
     EVer = tls_ext(43, (bytes_byte(2) ++ u16be(772))),
-    EGrp = tls_ext(10, vec16(u16be(29))),
+    EGrp = tls_ext(10, vec16(Groups)),
     ESig = tls_ext(13, vec16(u16be(2055))),
-    EKs = tls_ext(51, vec16((u16be(29) ++ vec16(Pub)))),
+    EKs = tls_ext(51, vec16(Ks)),
     EAlpn = tls_ext(16, vec16(acr_quic_wire:alpn_bytes(Alpn))),
     ETp = tls_ext(57, Tp),
     Body = (u16be(771) ++ Random ++ bytes_byte(0) ++ vec16(Suites) ++ bytes_byte(1) ++ bytes_byte(0) ++ vec16((EVer ++ EGrp ++ ESig ++ EKs ++ EAlpn ++ ETp))),
     acr_quic_wire:hs_wrap(1, Body).
+
+%% Build a standard RFC 8446 TLS 1.3 ClientHello with one X25519 key share, ALPN and quic_transport_parameters.
+%% cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+% -spec tls_build_ch(string(), string(), string(), string(), integer()) -> string().
+tls_build_ch(Random, Pub, Alpn, Tp, CipherPref) ->
+    build_ch(Random, (u16be(29) ++ vec16(Pub)), u16be(29), Alpn, Tp, CipherPref).
 
 %% Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
 % local
@@ -484,23 +542,177 @@ has_u16(S, P, End, Want) ->
         end
     end.
 
-%% Scan client key_share entries for X25519 (group 0x001d, 32-byte key), returning the key or "".
+%% Scan client key_share entries for the X25519 (32 B) and X25519MLKEM768 (1216 B) shares as (x25519 hybrid ok);
+%% ok is "0" for truncation, a wrongly sized share of either group or a repeated group (RFC 8446 Section 4.2.8).
 % local
-% -spec find_x25519_share(string(), integer(), integer()) -> string().
-find_x25519_share(S, P, End) ->
-    case (al_wrap((P + 4)) > End) of
-        true -> "";
-        false ->
-            Grp = rd16(S, P),
+% -spec find_shares(string(), integer(), integer(), string(), string()) -> list(string()).
+find_shares(S, P, End, X, H) ->
+    case (P =:= End) of
+        true -> [X, H, "1"];
+        false -> case (al_wrap((P + 4)) > End) of
+            true -> ["", "", "0"];
+            false -> Grp = rd16(S, P),
             Kl = rd16(S, al_wrap((P + 2))),
             Nxt = al_wrap((al_wrap((P + 4)) + Kl)),
             case (Nxt > End) of
-                true -> "";
-                false -> case ((Grp =:= 29) andalso (Kl =:= 32)) of
-                    true -> al_sub(S, al_wrap((P + 4)), Nxt);
-                    false -> find_x25519_share(S, Nxt, End)
+                true -> ["", "", "0"];
+                false -> case (Grp =:= 29) of
+                    true -> case ((not (Kl =:= 32)) orelse (al_len(X) > 0)) of
+                        true -> ["", "", "0"];
+                        false -> find_shares(S, Nxt, End, al_sub(S, al_wrap((P + 4)), Nxt), H)
+                    end;
+                    false -> case (Grp =:= 4588) of
+                        true -> case ((not (Kl =:= 1216)) orelse (al_len(H) > 0)) of
+                            true -> ["", "", "0"];
+                            false -> find_shares(S, Nxt, End, X, al_sub(S, al_wrap((P + 4)), Nxt))
+                        end;
+                        false -> find_shares(S, Nxt, End, X, H)
+                    end
                 end
             end
+        end
+    end.
+
+%% Scan result for a ClientHello rejected with marker m (E decode, I duplicate, S sig_alg, P key share).
+% local
+% -spec ch_err(string()) -> list(string()).
+ch_err(M) ->
+    [M, "", "", "", "0", "", "0"].
+
+%% Walk ClientHello extensions extracting supported_versions, key shares, supported_groups, ALPN, sig_algs and
+%% QUIC TP as (v13 x25519 alpn tp got-tp hybrid hybrid-listed). Rejects duplicate extension types (RFC 8446
+%% Section 4.2), > 64 extensions (DoS cap), malformed key_share or supported_groups and missing Ed25519 sig_alg.
+% local
+% -spec scan_ch_exts(string(), integer(), integer(), string(), #{integer() => boolean()}, integer(), boolean(), string(), string(), string(), boolean(), string(), boolean()) -> list(string()).
+scan_ch_exts(S, P, End, WantAlpn, Seen, Cnt, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghyb) ->
+    case (P >= End) of
+        true -> [
+            case al_truthy(V13) of
+                true -> "1";
+                false -> "0"
+            end,
+            Pub,
+            Alpn,
+            Tp,
+            case al_truthy(GotTp) of
+                true -> "1";
+                false -> "0"
+            end,
+            Hyb,
+            case al_truthy(Ghyb) of
+                true -> "1";
+                false -> "0"
+            end
+        ];
+        false -> case ((al_wrap((P + 4)) > End) orelse (Cnt >= 64)) of
+            true -> ch_err("E");
+            false -> Et = rd16(S, P),
+            El = rd16(S, al_wrap((P + 2))),
+            B0 = al_wrap((P + 4)),
+            Nxt = al_wrap((B0 + El)),
+            Sn = al_put(Seen, Et, true),
+            C1 = al_wrap((Cnt + 1)),
+            case (Nxt > End) of
+                true -> ch_err("E");
+                false -> case maps:is_key(Et, Seen) of
+                    true -> ch_err("I");
+                    false -> case (Et =:= 43) of
+                        true -> Ok = case (El >= 3) of
+                            true ->
+                                case (al_wrap((1 + al_at(S, B0))) =:= El) of
+                                    true ->
+                                        has_u16(S, al_wrap((B0 + 1)), Nxt, 772);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end,
+                        scan_ch_exts(
+                            S,
+                            Nxt,
+                            End,
+                            WantAlpn,
+                            Sn,
+                            C1,
+                            case V13 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Ok end,
+                            Pub,
+                            Alpn,
+                            Tp,
+                            GotTp,
+                            Hyb,
+                            Ghyb
+                        );
+                        false -> case (Et =:= 13) of
+                            true -> case ((El < 4) orelse (not ((El band 1) =:= 0)) orelse (not (al_wrap((2 + rd16(S, B0))) =:= El))) of
+                                true -> ch_err("E");
+                                false -> case (not al_truthy(has_u16(S, al_wrap((B0 + 2)), Nxt, 2055))) of
+                                    true -> ch_err("S");
+                                    false -> scan_ch_exts(S, Nxt, End, WantAlpn, Sn, C1, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghyb)
+                                end
+                            end;
+                            false -> case (Et =:= 10) of
+                                true -> case ((El < 4) orelse (not ((El band 1) =:= 0)) orelse (not (al_wrap((2 + rd16(S, B0))) =:= El))) of
+                                    true -> ch_err("E");
+                                    false ->
+                                        scan_ch_exts(
+                                            S,
+                                            Nxt,
+                                            End,
+                                            WantAlpn,
+                                            Sn,
+                                            C1,
+                                            V13,
+                                            Pub,
+                                            Alpn,
+                                            Tp,
+                                            GotTp,
+                                            Hyb,
+                                            has_u16(S, al_wrap((B0 + 2)), Nxt, 4588)
+                                        )
+                                end;
+                                false -> case (Et =:= 51) of
+                                    true -> K = case ((El >= 2) andalso (al_wrap((2 + rd16(S, B0))) =:= El)) of
+                                        true -> find_shares(S, al_wrap((B0 + 2)), Nxt, "", "");
+                                        false -> ["", "", "0"]
+                                    end,
+                                    case (not (al_nth(2, K) =:= "1")) of
+                                        true -> ch_err("P");
+                                        false -> scan_ch_exts(S, Nxt, End, WantAlpn, Sn, C1, V13, al_nth(0, K), Alpn, Tp, GotTp, al_nth(1, K), Ghyb)
+                                    end;
+                                    false -> case (Et =:= 16) of
+                                        true -> A = case ((El >= 2) andalso (al_wrap((2 + rd16(S, B0))) =:= El)) of
+                                            true -> find_alpn(S, al_wrap((B0 + 2)), Nxt, WantAlpn);
+                                            false -> ""
+                                        end,
+                                        scan_ch_exts(
+                                            S,
+                                            Nxt,
+                                            End,
+                                            WantAlpn,
+                                            Sn,
+                                            C1,
+                                            V13,
+                                            Pub,
+                                            case (al_len(A) > 0) of
+                                                true -> A;
+                                                false -> Alpn
+                                            end,
+                                            Tp,
+                                            GotTp,
+                                            Hyb,
+                                            Ghyb
+                                        );
+                                        false -> case (Et =:= 57) of
+                                            true -> scan_ch_exts(S, Nxt, End, WantAlpn, Sn, C1, V13, Pub, Alpn, al_sub(S, B0, Nxt), true, Hyb, Ghyb);
+                                            false -> scan_ch_exts(S, Nxt, End, WantAlpn, Sn, C1, V13, Pub, Alpn, Tp, GotTp, Hyb, Ghyb)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end.
 
 %% Scan ALPN protocol_name_list for want-alpn, returning want-alpn on match or "".
@@ -521,147 +733,49 @@ find_alpn(S, P, End, Want) ->
             end
     end.
 
-%% Walk ClientHello extensions extracting supported_versions, X25519 key_share, ALPN, sig_algs and QUIC TP.
-%% Rejects duplicate extension types (RFC 8446 Section 4.2), > 64 extensions (DoS cap), and missing Ed25519 sig_alg.
+%% Choose the key share from a scanned ClientHello under the server preference: X25519MLKEM768 when offered
+%% (and listed in supported_groups) unless the preference is classic-only, else X25519; "" when none fits.
 % local
-% -spec scan_ch_exts(string(), integer(), integer(), string(), #{integer() => boolean()}, integer(), boolean(), string(), string(), string(), boolean()) -> list(string()).
-scan_ch_exts(S, P, End, WantAlpn, Seen, Cnt, V13, Pub, Alpn, Tp, GotTp) ->
-    case (P >= End) of
-        true -> [
-            case al_truthy(V13) of
-                true -> "1";
-                false -> "0"
-            end,
-            Pub,
-            Alpn,
-            Tp,
-            case al_truthy(GotTp) of
-                true -> "1";
-                false -> "0"
-            end
-        ];
-        false -> case ((al_wrap((P + 4)) > End) orelse (Cnt >= 64)) of
-            true -> ["E", "", "", "", "0"];
-            false -> Et = rd16(S, P),
-            El = rd16(S, al_wrap((P + 2))),
-            B0 = al_wrap((P + 4)),
-            Nxt = al_wrap((B0 + El)),
-            case (Nxt > End) of
-                true -> ["E", "", "", "", "0"];
-                false -> case maps:is_key(Et, Seen) of
-                    true -> ["I", "", "", "", "0"];
-                    false -> case (Et =:= 43) of
-                        true -> Ok = case (El >= 3) of
-                            true ->
-                                case (al_wrap((1 + al_at(S, B0))) =:= El) of
-                                    true ->
-                                        has_u16(S, al_wrap((B0 + 1)), Nxt, 772);
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end,
-                        scan_ch_exts(
-                            S,
-                            Nxt,
-                            End,
-                            WantAlpn,
-                            al_put(Seen, Et, true),
-                            al_wrap((Cnt + 1)),
-                            case V13 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Ok end,
-                            Pub,
-                            Alpn,
-                            Tp,
-                            GotTp
-                        );
-                        false -> case (Et =:= 13) of
-                            true -> case ((El < 4) orelse (not ((El band 1) =:= 0)) orelse (not (al_wrap((2 + rd16(S, B0))) =:= El))) of
-                                true -> ["E", "", "", "", "0"];
-                                false -> case (not al_truthy(has_u16(S, al_wrap((B0 + 2)), Nxt, 2055))) of
-                                    true -> ["S", "", "", "", "0"];
-                                    false -> scan_ch_exts(
-                                        S,
-                                        Nxt,
-                                        End,
-                                        WantAlpn,
-                                        al_put(Seen, Et, true),
-                                        al_wrap((Cnt + 1)),
-                                        V13,
-                                        Pub,
-                                        Alpn,
-                                        Tp,
-                                        GotTp
-                                    )
-                                end
-                            end;
-                            false -> case (Et =:= 51) of
-                                true -> K = case ((El >= 2) andalso (al_wrap((2 + rd16(S, B0))) =:= El)) of
-                                    true -> find_x25519_share(S, al_wrap((B0 + 2)), Nxt);
-                                    false -> ""
-                                end,
-                                scan_ch_exts(
-                                    S,
-                                    Nxt,
-                                    End,
-                                    WantAlpn,
-                                    al_put(Seen, Et, true),
-                                    al_wrap((Cnt + 1)),
-                                    V13,
-                                    case (al_len(K) =:= 32) of
-                                        true -> K;
-                                        false -> Pub
-                                    end,
-                                    Alpn,
-                                    Tp,
-                                    GotTp
-                                );
-                                false -> case (Et =:= 16) of
-                                    true -> A = case ((El >= 2) andalso (al_wrap((2 + rd16(S, B0))) =:= El)) of
-                                        true -> find_alpn(S, al_wrap((B0 + 2)), Nxt, WantAlpn);
-                                        false -> ""
-                                    end,
-                                    scan_ch_exts(
-                                        S,
-                                        Nxt,
-                                        End,
-                                        WantAlpn,
-                                        al_put(Seen, Et, true),
-                                        al_wrap((Cnt + 1)),
-                                        V13,
-                                        Pub,
-                                        case (al_len(A) > 0) of
-                                            true -> A;
-                                            false -> Alpn
-                                        end,
-                                        Tp,
-                                        GotTp
-                                    );
-                                    false -> case (Et =:= 57) of
-                                        true -> scan_ch_exts(
-                                            S,
-                                            Nxt,
-                                            End,
-                                            WantAlpn,
-                                            al_put(Seen, Et, true),
-                                            al_wrap((Cnt + 1)),
-                                            V13,
-                                            Pub,
-                                            Alpn,
-                                            al_sub(S, B0, Nxt),
-                                            true
-                                        );
-                                        false -> scan_ch_exts(
-                                            S,
-                                            Nxt,
-                                            End,
-                                            WantAlpn,
-                                            al_put(Seen, Et, true),
-                                            al_wrap((Cnt + 1)),
-                                            V13,
-                                            Pub,
-                                            Alpn,
-                                            Tp,
-                                            GotTp
-                                        )
+% -spec select_share(string(), string(), integer()) -> string().
+select_share(Xpub, Hyb, Pref) ->
+    case ((al_len(Hyb) =:= 1216) andalso (not al_truthy(pref_classic(Pref)))) of
+        true -> Hyb;
+        false -> case al_truthy(pref_pq_only(Pref)) of
+            true -> "";
+            false -> Xpub
+        end
+    end.
+
+%% Map a ClientHello extension scan to the parsed result, checking versions, cipher, key share, ALPN and TP.
+% local
+% -spec ch_from_scan(list(string()), string(), integer(), string(), integer()) -> tlschparsed().
+ch_from_scan(Ex, Sid, Cipher, WantAlpn, Pref) ->
+    V13 = al_nth(0, Ex),
+    Hyb = al_nth(5, Ex),
+    Share = select_share(al_nth(1, Ex), Hyb, Pref),
+    Alpn = al_nth(2, Ex),
+    case (V13 =:= "E") of
+        true -> make_tlschparsed("", 0, "", "", "", 306);
+        false -> case (V13 =:= "I") of
+            true -> make_tlschparsed("", 0, "", "", "", 303);
+            false -> case (V13 =:= "P") of
+                true -> make_tlschparsed("", 0, "", "", "", 303);
+                false -> case (V13 =:= "S") of
+                    true -> make_tlschparsed("", 0, "", "", "", 296);
+                    false -> case (not (V13 =:= "1")) of
+                        true -> make_tlschparsed("", 0, "", "", "", 326);
+                        false -> case ((al_len(Hyb) > 0) andalso (not (al_nth(6, Ex) =:= "1"))) of
+                            true -> make_tlschparsed("", 0, "", "", "", 303);
+                            false -> case (Cipher =:= 0) of
+                                true -> make_tlschparsed("", 0, "", "", "", 296);
+                                false -> case (al_len(Share) =:= 0) of
+                                    true -> make_tlschparsed("", 0, "", "", "", 296);
+                                    false -> case (not (Alpn =:= WantAlpn)) of
+                                        true -> make_tlschparsed("", 0, "", "", "", 376);
+                                        false -> case (not (al_nth(4, Ex) =:= "1")) of
+                                            true -> make_tlschparsed("", 0, "", "", "", 365);
+                                            false -> make_tlschparsed(Sid, Cipher, Share, Alpn, al_nth(3, Ex), 0)
+                                        end
                                     end
                                 end
                             end
@@ -673,6 +787,7 @@ scan_ch_exts(S, P, End, WantAlpn, Seen, Cnt, V13, Pub, Alpn, Tp, GotTp) ->
     end.
 
 %% Parse a standard RFC 8446 TLS 1.3 ClientHello body; err != 0 carries the RFC 9001 CRYPTO_ERROR code.
+%% cipher-pref may carry the kex-* preference bits selecting which offered key share the server accepts.
 % -spec tls_parse_ch(string(), string(), integer()) -> tlschparsed().
 tls_parse_ch(Body, WantAlpn, CipherPref) ->
     N = al_len(Body),
@@ -690,7 +805,7 @@ tls_parse_ch(Body, WantAlpn, CipherPref) ->
                     case ((Csl < 2) orelse (not ((Csl band 1) =:= 0)) orelse (al_wrap((P2 + 1)) > N)) of
                         true -> make_tlschparsed("", 0, "", "", "", 306);
                         false ->
-                            Cipher = pick_cipher(Body, al_wrap((P1 + 2)), P2, CipherPref, nil, nil),
+                            Cipher = pick_cipher(Body, al_wrap((P1 + 2)), P2, pref_cipher(CipherPref), nil, nil),
                             Cml = al_at(Body, P2),
                             P3 = al_wrap((al_wrap((P2 + 1)) + Cml)),
                             case ((not (Cml =:= 1)) orelse
@@ -703,57 +818,57 @@ tls_parse_ch(Body, WantAlpn, CipherPref) ->
                                     case (not (al_wrap((E0 + Extl)) =:= N)) of
                                         true -> make_tlschparsed("", 0, "", "", "", 306);
                                         false ->
-                                            Ex = scan_ch_exts(Body, E0, N, WantAlpn, #{}, 0, nil, "", "", "", nil),
-                                            V13 = al_nth(0, Ex),
-                                            Pub = al_nth(1, Ex),
-                                            Alpn = al_nth(2, Ex),
-                                            Tp = al_nth(3, Ex),
-                                            GotTp = (al_nth(4, Ex) =:= "1"),
-                                            case (V13 =:= "E") of
-                                                true -> make_tlschparsed("", 0, "", "", "", 306);
-                                                false -> case (V13 =:= "I") of
-                                                    true -> make_tlschparsed("", 0, "", "", "", 303);
-                                                    false -> case (V13 =:= "S") of
-                                                        true -> make_tlschparsed("", 0, "", "", "", 296);
-                                                        false -> case (not (V13 =:= "1")) of
-                                                            true -> make_tlschparsed("", 0, "", "", "", 326);
-                                                            false -> case (Cipher =:= 0) of
-                                                                true -> make_tlschparsed("", 0, "", "", "", 296);
-                                                                false -> case (not (al_len(Pub) =:= 32)) of
-                                                                    true -> make_tlschparsed("", 0, "", "", "", 296);
-                                                                    false -> case (not (Alpn =:= WantAlpn)) of
-                                                                        true -> make_tlschparsed("", 0, "", "", "", 376);
-                                                                        false -> case (not al_truthy(GotTp)) of
-                                                                            true -> make_tlschparsed("", 0, "", "", "", 365);
-                                                                            false -> make_tlschparsed(Sid, Cipher, Pub, Alpn, Tp, 0)
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
+                                            ch_from_scan(
+                                                scan_ch_exts(Body, E0, N, WantAlpn, #{}, 0, nil, "", "", "", nil, "", nil),
+                                                Sid,
+                                                Cipher,
+                                                WantAlpn,
+                                                CipherPref
+                                            )
                                     end
                             end
                     end
             end
     end.
 
-%% Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and X25519 key_share.
+%% Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and the selected key share: a
+%% 32-byte X25519 key or a 1120-byte X25519MLKEM768 share (ML-KEM-768 ciphertext || X25519 key).
 % -spec tls_build_sh(string(), string(), integer(), string()) -> string().
 tls_build_sh(Random, SessionId, Cipher, Pub) ->
     EVer = tls_ext(43, u16be(772)),
-    EKs = tls_ext(51, (u16be(29) ++ vec16(Pub))),
+    EKs = tls_ext(
+        51,
+        (u16be(
+            case (al_len(Pub) =:= 1120) of
+                true -> 4588;
+                false -> 29
+            end
+        ) ++ vec16(Pub))
+    ),
     Body = (u16be(771) ++ Random ++ bytes_byte(al_len(SessionId)) ++ SessionId ++ u16be(Cipher) ++ bytes_byte(0) ++ vec16((EVer ++ EKs))),
     acr_quic_wire:hs_wrap(2, Body).
 
-%% Walk ServerHello extensions extracting supported_versions (0x0304) and X25519 key_share; rejects duplicates and > 64 extensions.
+%% True when a ServerHello key_share body of el bytes at b0 is a group the client offered with its exact size.
 % local
-% -spec scan_sh_exts(string(), integer(), integer(), #{integer() => boolean()}, integer(), boolean(), string()) -> string() | nil.
-scan_sh_exts(S, P, End, Seen, Cnt, V13, Pub) ->
+% -spec sh_share_ok(string(), integer(), integer(), integer()) -> boolean().
+sh_share_ok(S, B0, El, Pref) ->
+    Grp = rd16(S, B0),
+    Kl = rd16(S, al_wrap((B0 + 2))),
+    case ((El =:= 36) andalso (Grp =:= 29) andalso (Kl =:= 32)) of
+        true -> (not al_truthy(pref_pq_only(Pref)));
+        false -> case ((El =:= 1124) andalso (Grp =:= 4588) andalso (Kl =:= 1120)) of
+            true -> pref_offer_pq(Pref);
+            false -> nil
+        end
+    end.
+
+%% Walk ServerHello extensions extracting supported_versions (0x0304) and the key share; rejects duplicates,
+%% > 64 extensions and a group the client did not offer.
+% local
+% -spec scan_sh_exts(string(), integer(), integer(), #{integer() => boolean()}, integer(), boolean(), string(), integer()) -> string() | nil.
+scan_sh_exts(S, P, End, Seen, Cnt, V13, Pub, Pref) ->
     case (P >= End) of
-        true -> case (al_truthy(V13) andalso (al_len(Pub) =:= 32)) of
+        true -> case (al_truthy(V13) andalso (al_len(Pub) > 0)) of
             true -> Pub;
             false -> nil
         end;
@@ -767,11 +882,11 @@ scan_sh_exts(S, P, End, Seen, Cnt, V13, Pub) ->
                 true -> nil;
                 false -> case (Et =:= 43) of
                     true -> case ((El =:= 2) andalso (rd16(S, B0) =:= 772)) of
-                        true -> scan_sh_exts(S, Nxt, End, al_put(Seen, Et, true), al_wrap((Cnt + 1)), true, Pub);
+                        true -> scan_sh_exts(S, Nxt, End, al_put(Seen, Et, true), al_wrap((Cnt + 1)), true, Pub, Pref);
                         false -> nil
                     end;
                     false -> case (Et =:= 51) of
-                        true -> case ((El =:= 36) andalso (rd16(S, B0) =:= 29) andalso (rd16(S, al_wrap((B0 + 2))) =:= 32)) of
+                        true -> case ((El >= 4) andalso al_truthy(sh_share_ok(S, B0, El, Pref))) of
                             true ->
                                 scan_sh_exts(
                                     S,
@@ -780,11 +895,12 @@ scan_sh_exts(S, P, End, Seen, Cnt, V13, Pub) ->
                                     al_put(Seen, Et, true),
                                     al_wrap((Cnt + 1)),
                                     V13,
-                                    al_sub(S, al_wrap((B0 + 4)), Nxt)
+                                    al_sub(S, al_wrap((B0 + 4)), Nxt),
+                                    Pref
                                 );
                             false -> nil
                         end;
-                        false -> scan_sh_exts(S, Nxt, End, al_put(Seen, Et, true), al_wrap((Cnt + 1)), V13, Pub)
+                        false -> scan_sh_exts(S, Nxt, End, al_put(Seen, Et, true), al_wrap((Cnt + 1)), V13, Pub, Pref)
                     end
                 end
             end
@@ -797,11 +913,13 @@ scan_sh_exts(S, P, End, Seen, Cnt, V13, Pub) ->
 hrr_random() ->
     acr_quic_wire:hexc("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c").
 
-%% Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-x25519-pub), or nil.
+%% Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-share), or nil; the share is a 32-byte
+%% X25519 key or (only when cipher-pref offered it) a 1120-byte X25519MLKEM768 share.
 %% Rejects HelloRetryRequest sentinel random and non-empty legacy_session_id_echo.
 % -spec tls_parse_sh(string(), integer()) -> {integer(), string()} | nil.
 tls_parse_sh(Body, CipherPref) ->
     N = al_len(Body),
+    Cp = pref_cipher(CipherPref),
     case ((N < 40) orelse (not (rd16(Body, 0) =:= 771)) orelse (al_sub(Body, 2, 34) =:= hrr_random())) of
         true -> nil;
         false ->
@@ -815,11 +933,11 @@ tls_parse_sh(Body, CipherPref) ->
                     Extl = rd16(Body, al_wrap((P1 + 3))),
                     E0 = al_wrap((P1 + 5)),
                     CsOk = (((Cs =:= cipher_aes_128_gcm()) orelse (Cs =:= cipher_chacha20_poly1305())) andalso
-                        ((CipherPref =:= 0) orelse (Cs =:= CipherPref))),
+                        ((Cp =:= 0) orelse (Cs =:= Cp))),
                     case ((not al_truthy(CsOk)) orelse (not (Comp =:= 0)) orelse (not (al_wrap((E0 + Extl)) =:= N))) of
                         true -> nil;
                         false ->
-                            Pub = scan_sh_exts(Body, E0, N, #{}, 0, nil, ""),
+                            Pub = scan_sh_exts(Body, E0, N, #{}, 0, nil, "", CipherPref),
                             case (Pub =:= nil orelse Pub =:= []) of
                                 true -> nil;
                                 false -> al_cons(Cs, Pub)
@@ -984,6 +1102,113 @@ tls_parse_cv(Body) ->
                 true -> nil;
                 false -> al_cons(Alg, al_sub(Body, 4, N))
             end
+    end.
+
+%% Per-connection key material from the CSPRNG-derived X25519 private scalar under a distinct label, so
+%% the hybrid's ML-KEM seed, encapsulation message and X25519 scalar are independent of the classic share.
+% local
+% -spec kex_derive(string(), string(), integer()) -> string().
+kex_derive(Priv, Label, N) ->
+    acr_tls:hkdf_expand_label(Priv, Label, "", N).
+
+%% True when a 64-byte hybrid secret ss_mlkem768 || ss_x25519 has a non-zero X25519 half (checked in
+%% constant time; exp.crypto already rejects low-order points, this guards the combined value too).
+% local
+% -spec hybrid_ss_ok(string()) -> boolean().
+hybrid_ss_ok(Ss) ->
+    ((al_len(Ss) =:= 64) andalso
+        (not al_truthy(acr_quic_wire:ct_eq(al_sub(Ss, 32, 64), acr_quic_wire:zeros(32)))) andalso
+        (not al_truthy(acr_quic_wire:ct_eq(al_sub(Ss, 0, 32), acr_quic_wire:zeros(32))))).
+
+%% Client X25519MLKEM768 key share ek_mlkem768 (1184 B) || X25519 public key (32 B) for priv, or "".
+% -spec quic_hybrid_client_share(string()) -> string().
+quic_hybrid_client_share(Priv) ->
+    case exp_crypto_mlkem:x25519_mlkem768_client_share(
+    kex_derive(Priv, "quic mlkem seed", 64),
+    kex_derive(Priv, "quic hybrid x25519", 32)
+) of
+        _ -> s;
+        _ -> "";
+        _ -> nil
+    end.
+
+%% Server key agreement on the selected client share as (server-share . shared-secret): a 32-byte X25519 key
+%% gives the classic share and secret, a 1216-byte hybrid share is validated (FIPS 203 Section 7.2 length and
+%% modulus check, non-zero X25519 output) and encapsulated into a 1120-byte share and 64-byte secret.
+%% Any failure returns ("" . "").
+% -spec quic_srv_kex(string(), string()) -> {string(), string()}.
+quic_srv_kex(Priv, Peer) ->
+    case (al_len(Peer) =:= 32) of
+        true -> Ss = acr_tls:x25519_scalarmult(Priv, Peer),
+        case al_truthy(acr_quic_wire:ct_eq(Ss, acr_quic_wire:zeros(32))) of
+            true -> al_cons("", "");
+            false -> al_cons(acr_tls:x25519_base(Priv), Ss)
+        end;
+        false -> case (al_len(Peer) =:= 1216) of
+            true -> case exp_crypto_mlkem:x25519_mlkem768_server_encaps(
+    Peer,
+    kex_derive(Priv, "quic mlkem m", 32),
+    kex_derive(Priv, "quic hybrid x25519", 32)
+) of
+                _ -> case al_truthy(hybrid_ss_ok(exp_crypto_mlkem:kemenc_ss(enc))) of
+                    true -> al_cons(exp_crypto_mlkem:kemenc_ct(enc), exp_crypto_mlkem:kemenc_ss(enc));
+                    false -> al_cons("", "")
+                end;
+                _ -> al_cons("", "");
+                _ -> nil
+            end;
+            false -> al_cons("", "")
+        end
+    end.
+
+%% Client shared secret from the ServerHello share (32-byte X25519 or 1120-byte hybrid), or "" for a
+%% degenerate X25519 output or a malformed share; a tampered ML-KEM ciphertext yields the FIPS 203 implicit
+%% rejection secret, which then fails the server Finished check.
+% -spec quic_cli_kex(string(), string()) -> string().
+quic_cli_kex(Priv, Peer) ->
+    case (al_len(Peer) =:= 32) of
+        true -> Ss = acr_tls:x25519_scalarmult(Priv, Peer),
+        case al_truthy(acr_quic_wire:ct_eq(Ss, acr_quic_wire:zeros(32))) of
+            true -> "";
+            false -> Ss
+        end;
+        false -> case (al_len(Peer) =:= 1120) of
+            true -> case exp_crypto_mlkem:x25519_mlkem768_client_decaps(
+    kex_derive(Priv, "quic mlkem seed", 64),
+    kex_derive(Priv, "quic hybrid x25519", 32),
+    Peer
+) of
+                _ -> case al_truthy(hybrid_ss_ok(ss)) of
+                    true -> ss;
+                    false -> ""
+                end;
+                _ -> "";
+                _ -> nil
+            end;
+            false -> ""
+        end
+    end.
+
+%% Build the QUIC ClientHello for the X25519 scalar priv under cipher-pref: X25519 alone by default, the
+%% X25519MLKEM768 share followed by X25519 with kex-pq-flag, or the hybrid share alone with kex-pq-only-flag.
+%% The hybrid ClientHello exceeds one 1200-byte Initial and is carried in several CRYPTO frames.
+% -spec quic_build_ch(string(), string(), string(), string(), integer()) -> string().
+quic_build_ch(Random, Priv, Alpn, Tp, CipherPref) ->
+    Xks = (u16be(29) ++ vec16(acr_tls:x25519_base(Priv))),
+    Hyb = case al_truthy(pref_offer_pq(CipherPref)) of
+        true -> quic_hybrid_client_share(Priv);
+        false -> ""
+    end,
+    Hks = case (al_len(Hyb) =:= 1216) of
+        true -> (u16be(4588) ++ vec16(Hyb));
+        false -> ""
+    end,
+    case (al_len(Hks) =:= 0) of
+        true -> build_ch(Random, Xks, u16be(29), Alpn, Tp, CipherPref);
+        false -> case al_truthy(pref_pq_only(CipherPref)) of
+            true -> build_ch(Random, Hks, u16be(4588), Alpn, Tp, CipherPref);
+            false -> build_ch(Random, (Hks ++ Xks), (u16be(4588) ++ u16be(29)), Alpn, Tp, CipherPref)
+        end
     end.
 
 %% Alien semantics helpers

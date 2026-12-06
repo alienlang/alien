@@ -1096,16 +1096,16 @@ def acr_quic__apply_peer_tp(c: AcrQuic__QConn, m: dict[int, str]) -> AcrQuic__QC
 # local
 def acr_quic__client_start(c: AcrQuic__QConn) -> AcrQuic__QConn:
     hs = acr_quic__qconn_hs(c)
-    ch = qc.tls_build_ch(
+    ch = qc.quic_build_ch(
         qhs_random(hs),
-        qhs_pub(hs),
+        qhs_priv(hs),
         acr_quic__quicconfig_alpn(acr_quic__qconn_cfg(c)),
         acr_quic__encode_tp(c),
         qhs_cipher_pref(hs)
     )
     return acr_quic__queue_crypto(acr_quic__qconn_with_hs(c, qhs_with_transcript(hs, ch)), 0, ch)
 
-# Client: ServerHello -> cipher suite, X25519 secret, handshake keys.
+# Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
 # local
 def acr_quic__cli_on_sh(c: AcrQuic__QConn, body: str, raw: str) -> AcrQuic__QConn:
     hs = acr_quic__qconn_hs(c)
@@ -1114,9 +1114,9 @@ def acr_quic__cli_on_sh(c: AcrQuic__QConn, body: str, raw: str) -> AcrQuic__QCon
         return acr_quic__fail(c, 306, "bad ServerHello")
     else:
         cipher = head(sh)
-        shared = tls.x25519_scalarmult(qhs_priv(hs), tail(sh))
-        if al_truthy(ct_eq(shared, zeros(32))):
-            return acr_quic__fail(c, 303, "degenerate X25519 share")
+        shared = qc.quic_cli_kex(qhs_priv(hs), tail(sh))
+        if al_num_eq(al_len(shared), 0):
+            return acr_quic__fail(c, 303, "degenerate key share")
         else:
             tr = (qhs_transcript(hs) + raw)
             sec = hs_secrets(shared, sha256(tr))
@@ -1209,26 +1209,26 @@ def acr_quic__srv_on_ch(c: AcrQuic__QConn, body: str, raw: str) -> AcrQuic__QCon
         return acr_quic__fail(c, qc.tlschparsed_err(ch), "bad ClientHello")
     else:
         tpm = decode_tp(qc.tlschparsed_tp(ch), 0, {})
-        shared = tls.x25519_scalarmult(qhs_priv(hs), qc.tlschparsed_peer_pub(ch))
+        kx = qc.quic_srv_kex(qhs_priv(hs), qc.tlschparsed_peer_pub(ch))
         if (tpm is None):
             return acr_quic__fail(c, 8, "malformed transport parameters")
-        elif al_truthy(ct_eq(shared, zeros(32))):
-            return acr_quic__fail(c, 303, "degenerate X25519 share")
+        elif al_num_eq(al_len(tail(kx)), 0):
+            return acr_quic__fail(c, 303, "degenerate key share")
         else:
-            return acr_quic__srv_flight(acr_quic__apply_peer_tp(c, tpm), hs, shared, ch, raw)
+            return acr_quic__srv_flight(acr_quic__apply_peer_tp(c, tpm), hs, kx, ch, raw)
 
 # Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
 # CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
 # local
-def acr_quic__srv_flight(c0: AcrQuic__QConn, hs: Qhs, shared: str, ch: qc.Tlschparsed, raw: str) -> AcrQuic__QConn:
+def acr_quic__srv_flight(c0: AcrQuic__QConn, hs: Qhs, kx: tuple[str, str], ch: qc.Tlschparsed, raw: str) -> AcrQuic__QConn:
     if al_truthy(acr_quic__conn_done(c0)):
         return c0
     else:
         cfg = acr_quic__qconn_cfg(c0)
         cipher = qc.tlschparsed_cipher(ch)
-        sh = qc.tls_build_sh(qhs_random(hs), qc.tlschparsed_session_id(ch), cipher, qhs_pub(hs))
+        sh = qc.tls_build_sh(qhs_random(hs), qc.tlschparsed_session_id(ch), cipher, kx[0])
         tr1 = (raw + sh)
-        sec = hs_secrets(shared, sha256(tr1))
+        sec = hs_secrets(kx[1], sha256(tr1))
         ee = qc.tls_build_ee(qc.tlschparsed_alpn(ch), acr_quic__encode_tp(c0))
         cert = qc.tls_build_cert(qc.quic_ed25519_cert(acr_quic__quicconfig_seed(cfg), acr_quic__quicconfig_pub(cfg)))
         tr2 = (tr1 + ee + cert)
@@ -3435,7 +3435,7 @@ def acr_quic__listen_opts(host: str, port: int, cfg: AcrQuic__QuicConfig, cipher
         pid = spawn((lambda : acr_quic__ep_start(fd, p, cfg, cipher_pref, no_mig)), None)
         return acr_quic__make_quiclistener(pid, p, fd)
 
-# Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference.
+# Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits.
 # !caps: (!io !actors !fs-ro)
 def acr_quic__quic_listen_cipher(host: str, port: int, cfg: AcrQuic__QuicConfig, cipher_pref: int) -> AcrQuic__QuicListener | None:
     return acr_quic__listen_opts(host, port, cfg, cipher_pref, None)
@@ -3487,7 +3487,7 @@ def acr_quic__quic_listener_close(l: AcrQuic__QuicListener) -> bool:
     send(acr_quic__quiclistener_pid(l), AcrQuic__QStop(self(), tag))
     return acr_quic__quic_await(tag, 60000, AcrQuic__QRBool(tg, ok), ok, None)
 
-# Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20).
+# Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
 # !caps: (!io !actors !fs-ro)
 def acr_quic__quic_connect_cipher(host: str, port: int, cfg: AcrQuic__QuicConfig, tmo: int, cipher_pref: int) -> AcrQuic__QuicConn | None:
     ip = ("127.0.0.1" if al_equal(host, "localhost") else host)
