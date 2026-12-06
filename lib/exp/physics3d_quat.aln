@@ -99,12 +99,20 @@
     (and (fle (fabs (v3-x a)) cap) (fle (fabs (v3-y a)) cap) (fle (fabs (v3-z a)) cap)))
   ;; Bound each component independently, rejecting NaN before any physics arithmetic.
   (def bounded-v? ((a V3) (cap f64)) -> bool (bounded-v-i a cap))
-  ;; Internal unboxed normalization with deterministic fallback.
+  ;; Scale before squaring only for extreme finite vectors that would overflow or underflow norm2.
+  (def- unit-scaled-i ((x f64) (y f64) (z f64) (fallback V3)) -> V3
+    (let ((s (fmax (fabs x) (fmax (fabs y) (fabs z)))))
+      (if (and (ffin? x) (ffin? y) (ffin? z) (f64> s 0.0))
+        (let* ((bx (f64/ x s)) (by (f64/ y s)) (bz (f64/ z s))
+               (inv (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* bx bx) (f64* by by)) (f64* bz bz))))))
+          (make-v3 (f64* bx inv) (f64* by inv) (f64* bz inv)))
+        fallback)))
+  ;; Internal unboxed normalization with scale-safe fallback for extreme finite vectors.
   (def- unit-or-i ((a V3) (fallback V3)) -> V3
     (let* ((x (v3-x a)) (y (v3-y a)) (z (v3-z a)) (n2 (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
       (if (and (f64> n2 1.0e-300) (ffin? n2))
         (let ((s (f64/ 1.0 (f64sqrt n2)))) (make-v3 (f64* x s) (f64* y s) (f64* z s)))
-        fallback)))
+        (unit-scaled-i x y z fallback))))
   ;; Use a deterministic fallback for an undefined or numerically degenerate direction.
   (def unit-or ((a V3) (fallback V3)) -> V3 (unit-or-i a fallback))
   ;; Supported positive size domain keeps inertia and its inverse representable.
@@ -332,7 +340,7 @@
 
   ;; Internal unboxed RK4 rotation integrator (typed Quat/V3 params -> zero float boxing across all 4 stages).
   (def- advance-rot-i ((a Quat) (inv V3) (momentum V3) (dt f64)) -> Quat
-    (if (f64= (norm2-i momentum) 0.0)
+    (if (and (f64= (v3-x momentum) 0.0) (f64= (v3-y momentum) 0.0) (f64= (v3-z momentum) 0.0))
       a
       (let* ((h (f64* dt 0.5))
              (k1 (deriv-u (renorm-s (quat-w a) (quat-x a) (quat-y a) (quat-z a)) inv momentum))
