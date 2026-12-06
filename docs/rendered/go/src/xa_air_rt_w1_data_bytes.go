@@ -13148,6 +13148,17 @@ func xaAirRtW1dF32DotsPub() any {
 					alSym("totb"),
 				},
 				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("p")},
+					0,
+					[]any{
+						alSym("and"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
+						-5,
+					},
+				},
+				[]any{
 					alSym("call-void"),
 					"rt_w1d_f32_dots",
 					[]any{alSym("+"), []any{alSym("val->i64"), alSym("q")}, 11},
@@ -13325,6 +13336,17 @@ func xaAirRtW1dF32DotsPub() any {
 					[]any{alSym("i64->ptr"), alSym("p")},
 					[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 5}},
 					alSym("totb"),
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), alSym("p")},
+					0,
+					[]any{
+						alSym("and"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
+						-5,
+					},
 				},
 				[]any{
 					alSym("call-void"),
