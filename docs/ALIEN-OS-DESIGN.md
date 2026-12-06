@@ -6,6 +6,7 @@
   - Proposed Phase S1 **Typed Alien-S** compiler upgrades (`src/xa_air_rt_expand.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_a64_abi.aln`, `docs/ALIEN-S.md`, `tests/alien_s_*`) directly useful for Alien's own native runtime and low-level systems work.
   - Proposed Phase V1 **`alien-ir-verify` MIR verifier** soundness upgrades (`tools/ir_verify/`, `src/xa_comp_mod_mprelude.aln`, `docs/internals.md`) closing two documented open boundaries: jump-table index bounds (`xjtbl_*`) and unprivileged `call.rt` allowlist + argument provenance checks.
   - Runnable prototype (`examples/alien_os/` + `tests/alien_s_os_selftest.aln`) combining hosted native `Alien-S` Layer-0 kernel primitives (verified on x86-64 and AArch64) with a pure-Alien capability/actor microkernel model and a zero-server interactive **`--target wasm32-web`** browser + Node.js demo.
+- **App API & SDK**: The capability-injected two-tier application interface (Tier 1 `exp.os`, Tier 2 `exp.os_sys` over the 15 Layer-0 syscalls of section 2.2), the portable reference microkernel driver, the stateful kernel-service ABI and the host adapter are specified in [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md); the sample apps `app-cat`, `app-pipe` and `app-monitor` run in the shell and Wasm demo of section 5 via `apps` and `run <app> [args]`.
 - **Core Alien Impact**: No runtime regressions on existing Alien programs (to be measured before merge); zero new external dependencies; strict Wave R0 file/function size caps (`max-waivers 0`); exact Stage-2 == Stage-3 fixed point preserved.
 
 ---
@@ -277,6 +278,7 @@ Modular pure-Alien (`--caps none` functional core, Wave R0 compliant, `<= 2,000`
 - `examples/alien_os/os_shell.aln` (`--caps none`):
   - Pure command parser/evaluator (`help`, `status`, `ps`, `caps`, `grant <cap> <to-dom> <mask>`, `revoke-obj <obj>`, `revoke-slot <cap>`, `frames`, `ipc-send <src> <dst> <msg>`, `uam-demo`, `ls`, `cat <path>`, `write <path> <text>`, `crash <svc>`, `tick [n]`, `mir-demo <case>`, `reset`).
   - `mir-demo` is explicitly labeled in UI and docs as an **educational simulation of the V1 MIR policy rules** (separate from the real native `alien-ir-verify` binary tested in CI).
+  - `apps` and `run <app> [args]` execute the SDK sample apps ([`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln)) over the AlienOS driver ([`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)) with loader-derived capabilities only (see [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) section 11).
 
 ### 5.3 Part C: Zero-Server Interactive Wasm32 Demo (`examples/alien_os/os_wasm.aln` + `web/`)
 - Compiled directly via Alien's native zero-dependency Wasm backend (`build/alien --target wasm32-web -O2 --lib-dir lib --file examples/alien_os/os_wasm.aln --out-obj alien_os.wasm`).
