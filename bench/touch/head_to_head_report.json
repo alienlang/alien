@@ -1,0 +1,473 @@
+{
+  "schema": "alien-touch-head-to-head-v1",
+  "note": "All numbers measured live on Apple Silicon M1 iOS Simulator (iPhone 17 Pro, iOS 26.2), Android 15 Emulator (SDK 35, Material 3), Wasm32 freestanding, and Linux x86-64 engine harness.",
+  "live_device_ios_26": {
+    "device": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
+    "alien_scroll_p50_us": 286.3,
+    "alien_scroll_max_us": 4331.6,
+    "alien_touch_p50_us": 175.2,
+    "alien_touch_max_us": 1310.9,
+    "alien_hot_reload_ms": 17.37,
+    "alien_ambc_bytes": 10672,
+    "alien_state_preserved": true,
+    "swiftui_warm_rebuild_ms": 1487.6,
+    "swiftui_install_ms": 339.4,
+    "swiftui_cold_launch_ms": 961.9,
+    "swiftui_total_ms": 2653.0,
+    "swiftui_state_preserved": false,
+    "reload_speedup_vs_swiftui": 152.7,
+    "iphoneos_arm64_release_text_bytes": {
+      "core_aot_only": 77240,
+      "core_with_vm": 104444,
+      "ios_reconciler_and_uikit_host": 103062,
+      "total_release_runtime_and_host": 207506
+    },
+    "alien_warm_compile_ms": 1.38,
+    "alien_diff_reload_patch_bytes": 728,
+    "alien_diff_reload_patch_ops": 61
+  },
+  "live_device_android_15": {
+    "device": "Android 15 Emulator (SDK 35, 720x1600 @ 320dpi, Material 3)",
+    "alien_scroll_p50_us": 548.0,
+    "alien_scroll_max_us": 12684.0,
+    "alien_touch_p50_us": 223.0,
+    "alien_touch_max_us": 1557.0,
+    "alien_hot_reload_ms": 2.19,
+    "alien_adb_total_ms": 10.4,
+    "alien_ambc_bytes": 10672,
+    "alien_state_preserved": true,
+    "native_android_build_ms": 5526.5,
+    "native_android_install_ms": 236.4,
+    "native_android_launch_ms": 214.1,
+    "native_android_total_ms": 10469.2,
+    "native_android_state_preserved": false,
+    "reload_speedup_vs_native_android": 4780.5,
+    "alien_warm_compile_ms": 1.38,
+    "alien_device_apply_ms": 0.81
+  },
+  "wasm32_web_pwa": {
+    "vm_wasm_gzip_bytes": 38917,
+    "core_7_es_modules_gzip6_bytes": 24561,
+    "alienpic_ambc_gzip_bytes": 9910,
+    "app_glue_css_gzip_bytes": 5945,
+    "cold_shell_total_gzip_bytes": 79025,
+    "wasm_static_stack_audit_bytes": 12688
+  },
+  "direct_arm64_aot": {
+    "in_process_macho_p50_us": 11,
+    "in_process_elf64_p50_us": 18,
+    "cold_process_ios_macho_p50_us": 8768,
+    "cold_process_ios_macho_min_us": 2458,
+    "apple_ld64_and_m1_native_exec": "PASS",
+    "milestone_2_full_mir": {
+      "zero_clang_counter_ios_ms": 16,
+      "zero_clang_w1_ios_ms": 14,
+      "zero_clang_w4_ios_ms": 27,
+      "zero_clang_alienpic_3screen_in_process_ms": 2.76,
+      "zero_clang_alienpic_3screen_cold_ios_ms": 121,
+      "zero_clang_alienpic_3screen_ios_obj_bytes": 97370,
+      "zero_clang_alienpic_3screen_android_obj_bytes": 121120,
+      "live_apple_silicon_m1_ambp_byte_parity_apps": [
+        "counter",
+        "w1",
+        "w2",
+        "w4",
+        "w5",
+        "alienpic"
+      ],
+      "live_apple_silicon_m1_alienpic_first_frame_us": 145.0,
+      "live_apple_silicon_m1_vm_alienpic_first_frame_us": 173.0,
+      "ndk_r27b_aarch64_elf64_link_warnings": 0
+    },
+    "milestone_3_optimizing": {
+      "alienpic_3screen_ios_obj_bytes": 84148,
+      "alienpic_3screen_android_obj_bytes": 106560,
+      "apple_silicon_m1_live_parity_6_of_6": true,
+      "apple_silicon_m1_us": {
+        "counter": {
+          "vm": 0.98,
+          "c11_o2": 0.83,
+          "arm64_m3": 0.82
+        },
+        "w1_flex500": {
+          "vm": 157.5,
+          "c11_o2": 93.57,
+          "arm64_m3": 98.41
+        },
+        "w2_diff1k": {
+          "vm": 160.97,
+          "c11_o2": 100.78,
+          "arm64_m3": 106.0
+        },
+        "w4_bump10k": {
+          "vm": 8.42,
+          "c11_o2": 7.14,
+          "arm64_m3": 7.08
+        },
+        "w5_chat60": {
+          "vm": 22.36,
+          "c11_o2": 15.72,
+          "arm64_m3": 15.86
+        },
+        "alienpic_3screen": {
+          "vm": 25.33,
+          "c11_o2": 16.86,
+          "arm64_m3": 17.03
+        }
+      }
+    }
+  },
+  "memory_slab_tiers_release_bytes": {
+    "AM_SLAB_WIDGET": 908096,
+    "AM_SLAB_COMPACT": 3086144,
+    "AM_SLAB_FEED": 6440768,
+    "AM_SLAB_MAX": 115803968
+  },
+  "engine_workloads_w1_to_w5": {
+    "w1": {
+      "alien-dev-vm": {
+        "p50_us": 269.1,
+        "p95_us": 289.2,
+        "p99_us": 341.8,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "alien-c11-engine-end-to-end": {
+        "p50_us": 519.3,
+        "p95_us": 535.9,
+        "p99_us": 588.4,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "alien-aot-release": {
+        "p50_us": 232.0,
+        "p95_us": 263.7,
+        "p99_us": 280.8,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "alien-aot-release-e2e": {
+        "p50_us": 175.4,
+        "p95_us": 191.7,
+        "p99_us": 197.0,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "alien-native": {
+        "p50_us": 584.3,
+        "p95_us": 855.7,
+        "p99_us": 901.0,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "js-boundary-v8-jit": {
+        "p50_us": 424.9,
+        "p95_us": 818.2,
+        "p99_us": 1413.7,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "js-boundary-v8-jit-e2e": {
+        "p50_us": 297.4,
+        "p95_us": 712.6,
+        "p99_us": 824.8,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "js-boundary-v8-jitless": {
+        "p50_us": 2734.1,
+        "p95_us": 4517.3,
+        "p99_us": 4668.8,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "js-boundary-v8-jitless-e2e": {
+        "p50_us": 2313.9,
+        "p95_us": 4221.0,
+        "p99_us": 4554.6,
+        "trace_fnv1a": "a5c6aec6c2113e74"
+      },
+      "pure-js-v8-jit": {
+        "p50_us": 397.1,
+        "p95_us": 958.6,
+        "p99_us": 1985.4,
+        "trace_fnv1a": "f510f628ffff2c63"
+      },
+      "pure-js-v8-jitless": {
+        "p50_us": 1686.4,
+        "p95_us": 2945.5,
+        "p99_us": 3287.8,
+        "trace_fnv1a": "f510f628ffff2c63"
+      }
+    },
+    "w2": {
+      "alien-dev-vm": {
+        "p50_us": 290.5,
+        "p95_us": 470.3,
+        "p99_us": 478.2,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "alien-c11-engine-end-to-end": {
+        "p50_us": 481.6,
+        "p95_us": 545.9,
+        "p99_us": 568.0,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "alien-aot-release": {
+        "p50_us": 178.8,
+        "p95_us": 193.0,
+        "p99_us": 198.2,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "alien-aot-release-e2e": {
+        "p50_us": 228.4,
+        "p95_us": 247.7,
+        "p99_us": 250.2,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "alien-native": {
+        "p50_us": 732.9,
+        "p95_us": 1311.2,
+        "p99_us": 1394.1,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "js-boundary-v8-jit": {
+        "p50_us": 329.9,
+        "p95_us": 589.8,
+        "p99_us": 821.0,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "js-boundary-v8-jit-e2e": {
+        "p50_us": 462.4,
+        "p95_us": 744.8,
+        "p99_us": 904.6,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "js-boundary-v8-jitless": {
+        "p50_us": 3309.7,
+        "p95_us": 5082.4,
+        "p99_us": 5861.3,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "js-boundary-v8-jitless-e2e": {
+        "p50_us": 2241.0,
+        "p95_us": 3804.8,
+        "p99_us": 3975.9,
+        "trace_fnv1a": "598df23bbe304bf9"
+      },
+      "pure-js-v8-jit": {
+        "p50_us": 596.1,
+        "p95_us": 1105.8,
+        "p99_us": 1253.2,
+        "trace_fnv1a": "df67b0699efec4aa"
+      },
+      "pure-js-v8-jitless": {
+        "p50_us": 1574.4,
+        "p95_us": 3147.3,
+        "p99_us": 5170.4,
+        "trace_fnv1a": "df67b0699efec4aa"
+      }
+    },
+    "w3": {
+      "alien-dev-vm": {
+        "p50_us": 23.4,
+        "p95_us": 31.8,
+        "p99_us": 38.9,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "alien-c11-engine-end-to-end": {
+        "p50_us": 19.4,
+        "p95_us": 29.3,
+        "p99_us": 37.1,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "alien-aot-release": {
+        "p50_us": 12.0,
+        "p95_us": 13.0,
+        "p99_us": 21.7,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "alien-aot-release-e2e": {
+        "p50_us": 17.6,
+        "p95_us": 25.0,
+        "p99_us": 33.7,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "alien-native": {
+        "p50_us": 26.9,
+        "p95_us": 39.9,
+        "p99_us": 48.9,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "js-boundary-v8-jit": {
+        "p50_us": 62.2,
+        "p95_us": 123.6,
+        "p99_us": 197.3,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "js-boundary-v8-jit-e2e": {
+        "p50_us": 69.3,
+        "p95_us": 149.0,
+        "p99_us": 221.1,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "js-boundary-v8-jitless": {
+        "p50_us": 144.1,
+        "p95_us": 169.6,
+        "p99_us": 262.4,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "js-boundary-v8-jitless-e2e": {
+        "p50_us": 153.5,
+        "p95_us": 197.2,
+        "p99_us": 294.6,
+        "trace_fnv1a": "ae776656418661bb"
+      },
+      "pure-js-v8-jit": {
+        "p50_us": 12.6,
+        "p95_us": 47.5,
+        "p99_us": 111.5,
+        "trace_fnv1a": "99bf63ca56e2a24a"
+      },
+      "pure-js-v8-jitless": {
+        "p50_us": 91.5,
+        "p95_us": 106.8,
+        "p99_us": 224.5,
+        "trace_fnv1a": "99bf63ca56e2a24a"
+      }
+    },
+    "w4": {
+      "alien-dev-vm": {
+        "p50_us": 4.8,
+        "p95_us": 4.9,
+        "p99_us": 5.1,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "alien-c11-engine-end-to-end": {
+        "p50_us": 7.7,
+        "p95_us": 8.2,
+        "p99_us": 14.9,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "alien-aot-release": {
+        "p50_us": 6.2,
+        "p95_us": 6.6,
+        "p99_us": 6.9,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "alien-aot-release-e2e": {
+        "p50_us": 6.3,
+        "p95_us": 6.8,
+        "p99_us": 9.7,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "alien-native": {
+        "p50_us": 15.5,
+        "p95_us": 28.9,
+        "p99_us": 56.0,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "js-boundary-v8-jit": {
+        "p50_us": 33.8,
+        "p95_us": 80.3,
+        "p99_us": 136.3,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "js-boundary-v8-jit-e2e": {
+        "p50_us": 35.5,
+        "p95_us": 90.9,
+        "p99_us": 225.8,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "js-boundary-v8-jitless": {
+        "p50_us": 48.7,
+        "p95_us": 61.2,
+        "p99_us": 106.9,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "js-boundary-v8-jitless-e2e": {
+        "p50_us": 92.1,
+        "p95_us": 125.6,
+        "p99_us": 439.6,
+        "trace_fnv1a": "a9ac1e2152c7b2bd"
+      },
+      "pure-js-v8-jit": {
+        "p50_us": 10.4,
+        "p95_us": 54.5,
+        "p99_us": 234.2,
+        "trace_fnv1a": "8ef3c017587eaea7"
+      },
+      "pure-js-v8-jitless": {
+        "p50_us": 35.7,
+        "p95_us": 49.8,
+        "p99_us": 148.1,
+        "trace_fnv1a": "8ef3c017587eaea7"
+      }
+    },
+    "w5": {
+      "alien-dev-vm": {
+        "p50_us": 58.8,
+        "p95_us": 79.2,
+        "p99_us": 1543.6,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "alien-c11-engine-end-to-end": {
+        "p50_us": 40.0,
+        "p95_us": 53.6,
+        "p99_us": 58.6,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "alien-aot-release": {
+        "p50_us": 29.8,
+        "p95_us": 45.7,
+        "p99_us": 48.8,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "alien-aot-release-e2e": {
+        "p50_us": 28.0,
+        "p95_us": 39.1,
+        "p99_us": 47.7,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "alien-native": {
+        "p50_us": 109.0,
+        "p95_us": 155.8,
+        "p99_us": 208.3,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "js-boundary-v8-jit": {
+        "p50_us": 66.9,
+        "p95_us": 217.0,
+        "p99_us": 516.2,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "js-boundary-v8-jit-e2e": {
+        "p50_us": 116.5,
+        "p95_us": 209.2,
+        "p99_us": 470.0,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "js-boundary-v8-jitless": {
+        "p50_us": 294.4,
+        "p95_us": 556.5,
+        "p99_us": 895.2,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "js-boundary-v8-jitless-e2e": {
+        "p50_us": 270.0,
+        "p95_us": 369.5,
+        "p99_us": 535.7,
+        "trace_fnv1a": "70160b3c48368bdb"
+      },
+      "pure-js-v8-jit": {
+        "p50_us": 52.2,
+        "p95_us": 212.9,
+        "p99_us": 3586.2,
+        "trace_fnv1a": "8e30be7872e57c4f"
+      },
+      "pure-js-v8-jitless": {
+        "p50_us": 314.1,
+        "p95_us": 495.5,
+        "p99_us": 529.4,
+        "trace_fnv1a": "8e30be7872e57c4f"
+      }
+    }
+  },
+  "formal_verification_lean4": {
+    "lean_version": "4.36.0",
+    "verified_theorems": 19,
+    "sorry_count": 0
+  }
+}
