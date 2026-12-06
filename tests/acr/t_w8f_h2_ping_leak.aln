@@ -240,4 +240,4 @@
 
 (test-stale-ping-eviction)
 (test-live-64-fail-closed)
-(print "PASS: t_w8f_h2_ping_leak")
+(print "PASS t_w8f_h2_ping_leak")
