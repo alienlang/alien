@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Live differential interop of Alien SHA-3 / SHAKE / ML-KEM / X25519MLKEM768 against host OpenSSL (3.5+).
+"""Alien-First exception: Python is used strictly to call OpenSSL 3.5+ (libcrypto ctypes / CLI) and hashlib as external oracles.
+Live differential interop of Alien SHA-3 / SHAKE / ML-KEM / X25519MLKEM768 against host OpenSSL (3.5+).
 
 Compiles tests/crypto/pqc_mlkem_test.aln once at -O2 (pure, --strict-types --caps none) and drives its `rpc`
 entry point, comparing every output bit for bit with Python hashlib (SHA-3 / SHAKE), the `openssl` CLI (ML-KEM-768
