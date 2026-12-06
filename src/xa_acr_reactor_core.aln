@@ -41,7 +41,7 @@
 
     ;; Return the address of fd's i64 home-shard cell (+16 of its acr_reactor_fdst record), or 0 when fd is out
     ;; of the indexed range or the table is absent. Bits 0..7 hold the worker index + 1 (0 = fallback hash);
-    ;; upper bits count consecutive waits from a foreign shard before a re-home.
+    ;; Bits 8..15 count foreign waits; bit 16 claims a tag-zero fd for its fallback shard.
     (routine "rt_acr_reactor_fdsh_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
       (if (or (< fd 0) (>= fd 65536)) (ret 0))
@@ -53,12 +53,25 @@
     ;; and rt_acr_reactor_del_fd), so the route is re-read once the lock is held and retried if it moved.
     (routine "rt_acr_reactor_lock_home" ((fd i64)) -> (i64)
       (attrs noguard)
-      (while (== 1 1)
-        (let ((sp i64 (call "rt_acr_reactor_shard_ptr" fd)))
-          (call-void "rt_spin_lock" sp)
-          (if (== (call "rt_acr_reactor_shard_ptr" fd) sp) (ret sp))
-          (call-void "rt_spin_unlock" sp)))
+      (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd)))
+        (while (== 1 1)
+          (let ((sp i64 (call "rt_acr_reactor_shard_ptr" fd)))
+            (call-void "rt_spin_lock" sp)
+            (if (and (== (call "rt_acr_reactor_shard_ptr" fd) sp)
+                     (or (!= (load i64 (i64->ptr sp) 64) 0) (!= (call "rt_acr_reactor_claim_fallback" hp) 0)))
+              (ret sp))
+            (call-void "rt_spin_unlock" sp))))
       (ret 0))
+
+    ;; Claim the zero tag under the fallback lock before mutating fd state. The
+    ;; direct worker route races only this CAS, not fallback registration or close.
+    (routine "rt_acr_reactor_claim_fallback" ((hp i64)) -> (i64)
+      (attrs noguard)
+      (if (== hp 0) (ret 1))
+      (let ((cell i64 (load-acq i64 (i64->ptr hp) 0)))
+        (if (!= cell 0) (ret (if (== (and cell 255) 0) 1 0))))
+      (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 65536)
+        (ret (if ok 1 0))))
 
     ;; Home an unregistered owned fd immediately or move an existing fd after two foreign waits,
     ;; provided no waiter is linked. Allow native main to return an empty shard route to fallback
@@ -82,7 +95,7 @@
                           (+ base (shl (- want 1) 7)))))
           ;; A new multishot on the destination samples readiness again. Preserve the
           ;; two-wait hysteresis used by epoll, except for native main leaving a sole worker.
-          (if (and (!= wt 0) (!= want 0) (< (shr cell 8) 1))
+          (if (and (!= wt 0) (!= want 0) (== (and cell 65280) 0))
             (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
           (if (and (!= wt 0) (!= (call "rt_acr_uring_forget_locked" sp fd) 0)) (ret 3))
           ;; Sticky bit 5 makes the final close drain every ring while this one may still pin the file, also once a
@@ -92,15 +105,15 @@
               (store i32 (i64->ptr stp) 0
                 (trunc i32 (or (and st -224) (if (and (!= r 0) (!= (load i64 (i64->ptr r) 296) (load i64 (i64->ptr r) 288))) 32 0))))
               (store-rel i32 (i64->ptr stp) 4 (trunc i32 (+ (zext i64 (load i32 (i64->ptr stp) 4)) 1)))))
-          (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 want) (ret 1)))
+          (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
           (if (== (and st 128) 0)
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
               (if (or (== want 0) (<= nws 1))
-                (progn (store-rel i64 (i64->ptr hp) 0 want) (ret 1)))
+                (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
               (store-rel i64 (i64->ptr hp) 0
                 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
               (ret 2)))
-          (if (and (!= want 0) (< (shr cell 8) 1))
+          (if (and (!= want 0) (== (and cell 65280) 0))
             (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
           ;; Only worker-to-fallback can block: all reverse and worker-to-worker moves try-lock.
           ;; ADD reports current readiness; preserve pending edges and invalidate buffered old events.
@@ -121,7 +134,7 @@
                 (if (< rc 0) (progn (call-void "rt_spin_unlock" nsb) (ret 0))))
               (call "rt_acr_sys_epoll_ctl" (load i64 (i64->ptr sp) 8) 2 fd 0)
               (store i32 (i64->ptr stp) 0 (trunc i32 (or (shl gen 8) (and st 255)))))
-            (store-rel i64 (i64->ptr hp) 0 want)
+            (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want))
             (call-void "rt_spin_unlock" nsb)
             (ret 1)))))
     ))
@@ -136,11 +149,22 @@
       (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd))
             (cw i64 (if (!= persist 0) (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 0))
             (moves i64 0))
+        (if (and (!= cw 0) (!= hp 0) (== (load-acq i64 (i64->ptr hp) 0) 0))
+          (let* ((want i64 (+ (load i64 (i64->ptr cw) 72) 1))
+                 (shs i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
+            (if (and (!= shs 0) (<= want (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
+              (let ((sp i64 (+ shs (shl (- want 1) 7))))
+                (call-void "rt_spin_lock" sp)
+                (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 want)
+                  (if ok (ret sp)))
+                (call-void "rt_spin_unlock" sp)))))
         (while (== 1 1)
           (let* ((tag i64 (if (== hp 0) 0 (and (load-acq i64 (i64->ptr hp) 0) 255)))
                  (shs i64 (if (== tag 0) 0 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
                  (sp i64 (if (== tag 0) (call "rt_acr_reactor_default_shard" fd) (+ shs (shl (- tag 1) 7)))))
             (call-void "rt_spin_lock" sp)
+            (if (and (== tag 0) (== (call "rt_acr_reactor_claim_fallback" hp) 0))
+              (progn (call-void "rt_spin_unlock" sp) (continue)))
             (let ((cell i64 (if (== hp 0) 0 (load-acq i64 (i64->ptr hp) 0))))
               (if (and (== (and cell 255) tag) (== (load i64 (i64->ptr sp) 64) tag))
                 (progn
@@ -343,8 +367,10 @@
                   (remaining i64 (- (load i64 (i64->ptr sb) 32) 1)))
               ;; Advance before unlock can let the detached waiter's stack be reclaimed.
               ;; Only worker shards have an inline ring at +48.
-              (if (and (!= ring 0) (== (load i64 (i64->ptr ring) 280) w))
-                (store i64 (i64->ptr ring) 280 nxt))
+              (if (!= ring 0)
+                (progn
+                  (if (== (load i64 (i64->ptr ring) 280) w) (store i64 (i64->ptr ring) 280 nxt))
+                  (if (== (load i64 (i64->ptr w) 112) 6) (store-rel i64 (i64->ptr ring) 4200 1))))
               (if (== remaining 0) (store-rel i64 (i64->ptr sb) 80 0))
               (store-rel i64 (i64->ptr sb) 32 remaining))))))
 

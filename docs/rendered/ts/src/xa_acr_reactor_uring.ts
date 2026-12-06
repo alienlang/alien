@@ -830,23 +830,7 @@ function xaAcrReactorUringQueueRoutines(): unknown {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
-      [
-        sym("let"),
-        [[sym("cap"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 88n]]],
-        [
-          sym("ret"),
-          [
-            sym("if"),
-            [
-              sym("and"),
-              [sym(">"), sym("cap"), 32n],
-              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4184n], 0n]
-            ],
-            32n,
-            sym("cap")
-          ]
-        ]
-      ]
+      [sym("ret"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 88n]]
     ],
     [
       sym("routine"),
@@ -2057,6 +2041,11 @@ function xaAcrReactorUringHarvestRoutines(): unknown {
           ]
         ],
         [
+          sym("set!"),
+          sym("wake"),
+          [sym("call"), "rt_acr_upb_flush_dirty_locked", sym("sb"), sym("r"), sym("wake")]
+        ],
+        [
           sym("if"),
           [sym("!="), sym("more_count"), 0n],
           [
@@ -2358,47 +2347,51 @@ function xaAcrReactorUringWaitRoutines(): unknown {
         4168n,
         [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4168n], sym("n")]
       ],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4112n, 1n],
+      [sym("call-void"), "rt_spin_unlock", sym("sb")],
       [
-        sym("if"),
-        [sym("=="), sym("ns"), 0n],
-        [sym("call-void"), "rt_acr_uring_submit_wait", sym("r"), sym("n"), 0n],
+        sym("call-void"),
+        "rt_acr_uring_submit_wait",
+        sym("r"),
+        sym("n"),
         [
-          sym("progn"),
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4112n, 1n],
-          [sym("call-void"), "rt_spin_unlock", sym("sb")],
-          [
-            sym("call-void"),
-            "rt_acr_uring_submit_wait",
-            sym("r"),
-            sym("n"),
-            [
-              sym("if"),
-              [sym("or"), [sym("<"), sym("ns"), 0n], [sym(">"), sym("ns"), 1000000n]],
-              1000000n,
-              sym("ns")
-            ]
-          ],
-          [sym("call-void"), "rt_spin_lock", sym("sb")]
+          sym("if"),
+          [sym("or"), [sym("<"), sym("ns"), 0n], [sym(">"), sym("ns"), 1000000n]],
+          1000000n,
+          sym("ns")
         ]
       ],
       [
-        sym("if"),
-        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n],
-        [sym("call"), "rt_acr_uring_flush_locked", sym("r")]
+        sym("let"),
+        [[sym("left"), sym("i64"), [sym("call"), "rt_acr_uring_pending", sym("r")]]],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("!="), sym("left"), 0n],
+            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n]
+          ],
+          [sym("call-void"), "rt_acr_uring_submit_wait", sym("r"), sym("left"), 0n]
+        ]
       ],
+      [sym("call-void"), "rt_spin_lock", sym("sb")],
       [
         sym("if"),
-        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n],
+        [sym("!="), [sym("call"), "rt_acr_uring_pending", sym("r")], 0n],
         [
-          sym("store-rel"),
-          sym("i32"),
-          [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 64n]],
-          0n,
+          sym("progn"),
+          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n, 1n],
           [
-            sym("load-acq"),
+            sym("store-rel"),
             sym("i32"),
-            [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 56n]],
-            0n
+            [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 64n]],
+            0n,
+            [
+              sym("load-acq"),
+              sym("i32"),
+              [sym("i64->ptr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 56n]],
+              0n
+            ]
           ]
         ]
       ],
@@ -2479,37 +2472,55 @@ function xaAcrReactorUringWaitRoutines(): unknown {
             sym("while"),
             [sym("and"), [sym("!="), sym("w"), 0n], [sym("<"), sym("visited"), 64n]],
             [
-              sym("if"),
-              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n], 2n],
+              sym("let"),
+              [[sym("kind"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n]]],
               [
-                sym("let"),
+                sym("if"),
+                [sym("or"), [sym("=="), sym("kind"), 2n], [sym("=="), sym("kind"), 6n]],
                 [
-                  [sym("off"), sym("i64"), [sym("shl"), sym("n"), 3n]],
+                  sym("let"),
                   [
-                    sym("em"),
-                    sym("i64"),
-                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 24n], 65535n]
-                  ]
-                ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("waiters")], sym("off"), sym("w")],
-                [
-                  sym("store"),
-                  sym("i64"),
-                  [sym("i64->ptr"), sym("pfds")],
-                  sym("off"),
-                  [
-                    sym("or"),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 16n],
+                    [sym("off"), sym("i64"), [sym("shl"), sym("n"), 3n]],
                     [
-                      sym("shl"),
-                      [sym("or"), sym("em"), [sym("if"), [sym("!="), [sym("and"), sym("em"), 1n], 0n], 8192n, 0n]],
-                      32n
+                      sym("em"),
+                      sym("i64"),
+                      [
+                        sym("if"),
+                        [sym("=="), sym("kind"), 6n],
+                        1n,
+                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 24n], 65535n]
+                      ]
                     ]
-                  ]
+                  ],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("waiters")], sym("off"), sym("w")],
+                  [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("pfds")],
+                    sym("off"),
+                    [
+                      sym("or"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 16n],
+                      [
+                        sym("shl"),
+                        [
+                          sym("or"),
+                          sym("em"),
+                          [
+                            sym("if"),
+                            [sym("and"), [sym("=="), sym("kind"), 2n], [sym("!="), [sym("and"), sym("em"), 1n], 0n]],
+                            8192n,
+                            0n
+                          ]
+                        ],
+                        32n
+                      ]
+                    ]
+                  ],
+                  [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
                 ],
-                [sym("set!"), sym("n"), [sym("+"), sym("n"), 1n]]
-              ],
-              [sym("set!"), sym("raw"), 1n]
+                [sym("set!"), sym("raw"), 1n]
+              ]
             ],
             [sym("set!"), sym("w"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 0n]],
             [sym("set!"), sym("visited"), [sym("+"), sym("visited"), 1n]]
@@ -2567,7 +2578,12 @@ function xaAcrReactorUringWaitRoutines(): unknown {
                         sym("i64"),
                         [sym("i64->ptr"), sym("ready")],
                         48n,
-                        [sym("if"), [sym("!="), [sym("and"), sym("rev"), 32n], 0n], -9n, sym("rev")]
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ready")], 112n], 6n],
+                          [sym("if"), [sym("!="), [sym("and"), sym("rev"), 1n], 0n], -1000n, -9n],
+                          [sym("if"), [sym("!="), [sym("and"), sym("rev"), 32n], 0n], -9n, sym("rev")]
+                        ]
                       ],
                       [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ready")], 0n, sym("wake")],
                       [sym("set!"), sym("wake"), sym("ready")]
@@ -2645,6 +2661,11 @@ function xaAcrReactorUringInlineRoutines(): unknown {
             [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 176n], 1n],
             [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 392n], 0n],
             [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 312n], 0n],
+            [
+              sym("or"),
+              [sym("=="), sym("ns"), 0n],
+              [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 4200n], 0n]
+            ],
             [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n],
             [
               sym("=="),
@@ -2713,6 +2734,27 @@ function xaAcrReactorUringInlineRoutines(): unknown {
               sym("wake"),
               [sym("call"), "rt_acr_uring_harvest_locked", sym("sb"), sym("r"), sym("wake")]
             ]
+          ],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("!="), sym("own"), 0n],
+              [sym("!="), sym("may_wait"), 0n],
+              [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n]
+            ],
+            [sym("call-void"), "rt_acr_upb_accept_idle_locked", sym("sb"), sym("r")]
+          ],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("!="), sym("own"), 0n],
+              [sym("!="), sym("pass"), 0n],
+              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 4184n], 0n],
+              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 392n], 0n]
+            ],
+            [sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")]
           ],
           [
             sym("if"),
@@ -2792,11 +2834,7 @@ function xaAcrReactorUringInlineRoutines(): unknown {
                   ],
                   [
                     sym("if"),
-                    [
-                      sym("and"),
-                      [sym("=="), sym("pass"), 0n],
-                      [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 392n], 0n]
-                    ],
+                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 392n], 0n],
                     [sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")]
                   ],
                   [
@@ -2996,7 +3034,12 @@ function xaAcrReactorUringInlineRoutines(): unknown {
           0n,
           [
             sym("or"),
-            [sym("if"), [sym("=="), sym("op"), 13n], [sym("or"), sym("op"), [sym("shl"), 1n, 16n]], sym("op")],
+            [
+              sym("if"),
+              [sym("=="), sym("op"), 13n],
+              [sym("or"), sym("op"), [sym("shl"), sym("arg"), 16n]],
+              sym("op")
+            ],
             [sym("shl"), sym("fd"), 32n]
           ]
         ],
