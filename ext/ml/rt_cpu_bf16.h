@@ -1583,6 +1583,30 @@ static inline void rt_hstu_transpose_bf16_tile32(const uint16_t *src, uint16_t *
 
 #define RT_WPB_NR 32
 
+/* Optional fused epilogue of a packed product: called by the worker that owns columns [c0, c1)
+ * once their last K chunk is stored, over all m rows, while that column block is still cache-hot.
+ * GEMM_EPI (rt_cpu_fused_ops.h) passes its bias / residual / activation tile pass here so packed
+ * weights keep the exact unfused GEMM -> add -> act bits with no extra pass over C. */
+typedef void (*RtWpEpiFn)(const void *ctx, int64_t m, int64_t c0, int64_t c1);
+
+/* Asks the kernel to back a freshly allocated, not yet written weight pack with transparent huge
+ * pages (MADV_HUGEPAGE; a no-op where THP is "never" or off Linux). Decode GEMVs stream every pack
+ * once per token: on 4 KiB pages each page boundary stops the hardware streamer and costs a page
+ * walk, which held M = 1 Q8_0 / BF16 decode about 35% below DRAM bandwidth on Genoa hosts whose THP
+ * mode is "madvise". Only the page-aligned interior of packs of at least 4 MiB is advised, so small
+ * buffers never split mappings; the hint changes placement only, never contents. */
+#define RT_WP_HUGE_MIN_BYTES ((size_t)4 << 20)
+static void rt_wp_hugepage_hint(void *p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (!p || bytes < RT_WP_HUGE_MIN_BYTES) return;
+    uintptr_t lo = ((uintptr_t)p + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t hi = ((uintptr_t)p + bytes) & ~(uintptr_t)4095u;
+    if (hi > lo) (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+#else
+    (void)p; (void)bytes;
+#endif
+}
+
 /* Per-thread grow-only scratch for packed-kernel activation staging (bf16 rows, int8 rows and
  * their scales): inference steps reuse one buffer per calling thread instead of mapping and
  * faulting fresh pages on every GEMM. A thread-exit destructor frees it. */
@@ -1692,6 +1716,8 @@ static void rt_wpb_pack_task(void *ctx, int tid, int nt) {
 /* Builds a bf16 pack of src into dst; false when the CPU lacks AVX-512_BF16. */
 static bool rt_wpack_build_bf16(RtState *st, const float *src, uint8_t *dst, int64_t n, int64_t k) {
     if (!rt_wpack_bf16_supported()) return false;
+    int64_t bytes = 0;
+    if (rt_wpack_bf16_bytes(n, k, &bytes)) rt_wp_hugepage_hint(dst, (size_t)bytes);
     RtWpbPackJob j = { src, (uint16_t *)(void *)dst, n, k };
     rt_pool_init(&st->pool);
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
@@ -1755,6 +1781,10 @@ typedef struct {
     const uint16_t *wp;
     float *c;
     int64_t m, n, k, kp, kc;
+    RtWpEpiFn epi;
+    const void *epi_ctx;
+    int64_t chunk;        /* > 0: decode-sized product whose panels workers claim in chunks of this size */
+    _Atomic int64_t next; /* first unclaimed panel when chunk > 0 */
 } RtWpbGemm;
 
 /* Rounds rows [r0, r1) of A to bf16 pairs (zero pad at odd K). */
@@ -1782,40 +1812,59 @@ static void rt_wpb_cvt_task(void *ctx, int tid, int nt) {
     rt_wpb_cvt_rows(g, g->m * tid / nt, g->m * (tid + 1) / nt);
 }
 
-/* One worker's contiguous panel range, K blocked in kc-pair chunks. */
+/* Computes panel p over pairs [k0, k0 + kc) for every row strip, then runs the epilogue hook
+ * on the panel's columns once its last K chunk is stored. */
+static void rt_wpb_panel(const RtWpbGemm *g, int64_t p, int64_t k0, int64_t kc, int64_t strips) {
+    int64_t c0 = p * RT_WPB_NR;
+    int64_t nc = g->n - c0 < RT_WPB_NR ? g->n - c0 : RT_WPB_NR;
+    __mmask16 m0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);
+    __mmask16 m1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0 : (__mmask16)((1u << (nc - 16)) - 1u);
+    const uint16_t *wp = g->wp + ((size_t)p * (size_t)g->kp + (size_t)k0) * RT_WPB_NR * 2u;
+    for (int64_t s = 0; s < strips; ++s) {
+        int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
+        rt_wpb_ukrs[r1 - r0](g->abf + r0 * 2 * g->kp + 2 * k0, 2 * g->kp, wp, g->c + r0 * g->n + c0,
+                             g->n, kc, k0 == 0, m0, m1);
+    }
+    if (g->epi && k0 + kc >= g->kp) g->epi(g->epi_ctx, g->m, c0, c0 + nc);
+}
+
+/* Decode-sized products (M <= 12, one K chunk, chunk > 0) claim panel chunks from a shared counter, so a
+ * worker that starts late or streams slower (the dispatching thread, a busy SMT sibling) takes
+ * fewer panels instead of holding every other worker at the barrier; each panel's bits do not
+ * depend on which worker computes it. Larger products keep one contiguous panel range per worker,
+ * K blocked in kc-pair chunks so the panel chunk stays L2-resident across all row strips. */
 static void rt_wpb_gemm_task(void *ctx, int tid, int nt) {
-    const RtWpbGemm *g = (const RtWpbGemm *)ctx;
+    RtWpbGemm *g = (RtWpbGemm *)ctx;
     int64_t np = rt_wpb_panels(g->n);
-    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
     int64_t strips = (g->m + 11) / 12;
+    if (g->chunk > 0) {
+        for (;;) {
+            int64_t p0 = atomic_fetch_add_explicit(&g->next, g->chunk, memory_order_relaxed);
+            if (p0 >= np) return;
+            int64_t p1 = np - p0 < g->chunk ? np : p0 + g->chunk;
+            for (int64_t p = p0; p < p1; ++p) rt_wpb_panel(g, p, 0, g->kp, strips);
+        }
+    }
+    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
     for (int64_t k0 = 0; k0 < g->kp; k0 += g->kc) {
         int64_t kc = g->kp - k0 < g->kc ? g->kp - k0 : g->kc;
-        for (int64_t p = p0; p < p1; ++p) {
-            int64_t c0 = p * RT_WPB_NR;
-            int64_t nc = g->n - c0 < RT_WPB_NR ? g->n - c0 : RT_WPB_NR;
-            __mmask16 m0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);
-            __mmask16 m1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0 : (__mmask16)((1u << (nc - 16)) - 1u);
-            const uint16_t *wp = g->wp + ((size_t)p * (size_t)g->kp + (size_t)k0) * RT_WPB_NR * 2u;
-            for (int64_t s = 0; s < strips; ++s) {
-                int64_t r0 = g->m * s / strips, r1 = g->m * (s + 1) / strips;
-                rt_wpb_ukrs[r1 - r0](g->abf + r0 * 2 * g->kp + 2 * k0, 2 * g->kp, wp, g->c + r0 * g->n + c0,
-                                     g->n, kc, k0 == 0, m0, m1);
-            }
-        }
+        for (int64_t p = p0; p < p1; ++p) rt_wpb_panel(g, p, k0, kc, strips);
     }
 }
 #endif
 
-/* C[M, N] = bf16(A)[M, K] @ W^T over a bf16 pack; false when the kernels are unavailable. */
-static bool rt_wp_bf16_gemm(RtState *st, const float *a, const uint8_t *wp, float *c,
-                            int64_t m, int64_t n, int64_t k) {
+/* C[M, N] = bf16(A)[M, K] @ W^T over a bf16 pack, then epi (when set) on each finished column
+ * block; false (C untouched) when the kernels or the activation scratch are unavailable. */
+static bool rt_wp_bf16_gemm_epi(RtState *st, const float *a, const uint8_t *wp, float *c,
+                                int64_t m, int64_t n, int64_t k, RtWpEpiFn epi, const void *epi_ctx) {
 #if RT_CPU_HAS_AVX512_BF16
     if (!rt_wpack_bf16_supported()) return false;
     int64_t kp = rt_wp_ceil(k, 2);
     size_t abytes = (size_t)m * (size_t)kp * 4u;
     uint16_t *abf = (uint16_t *)rt_wp_scratch(abytes);
     if (!abf) return false;
-    RtWpbGemm g = { a, abf, (const uint16_t *)(const void *)wp, c, m, n, k, kp, m <= 12 ? kp : 1024 };
+    RtWpbGemm g = { a, abf, (const uint16_t *)(const void *)wp, c, m, n, k, kp, m <= 12 ? kp : 1024,
+                    epi, epi_ctx, 0, 0 };
     rt_pool_init(&st->pool);
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
     double work = (double)m * (double)n * (double)k;
@@ -1824,13 +1873,24 @@ static bool rt_wp_bf16_gemm(RtState *st, const float *a, const uint8_t *wp, floa
     int ct = (double)m * (double)k < 65536.0 ? 1 : (m < nt ? (int)m : nt);
     if (ct > 1) rt_pool_run(&st->pool, ct, rt_wpb_cvt_task, &g);
     else rt_wpb_cvt_rows(&g, 0, m);
+    if (gt > 1 && m <= 12) {
+        int64_t ch = np / ((int64_t)gt * 4);
+        g.chunk = ch < 1 ? 1 : ch > 8 ? 8 : ch;
+        atomic_store_explicit(&g.next, 0, memory_order_relaxed);
+    }
     if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpb_gemm_task, &g);
     else rt_wpb_gemm_task(&g, 0, 1);
     return true;
 #else
-    (void)st; (void)a; (void)wp; (void)c; (void)m; (void)n; (void)k;
+    (void)st; (void)a; (void)wp; (void)c; (void)m; (void)n; (void)k; (void)epi; (void)epi_ctx;
     return false;
 #endif
+}
+
+/* C[M, N] = bf16(A)[M, K] @ W^T over a bf16 pack; false when the kernels are unavailable. */
+static bool rt_wp_bf16_gemm(RtState *st, const float *a, const uint8_t *wp, float *c,
+                            int64_t m, int64_t n, int64_t k) {
+    return rt_wp_bf16_gemm_epi(st, a, wp, c, m, n, k, NULL, NULL);
 }
 
 #endif /* ALIEN_ML_RT_CPU_BF16_H */
