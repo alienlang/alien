@@ -72,12 +72,11 @@
       (res/Err "sse: retry interval must be non-negative")
       (res/Ok (cat "retry: " (str ms) "\n\n"))))
 
-  ;; Return hardened response headers required for Server-Sent Events streams.
+  ;; Return hardened HTTP/2-safe response headers required for Server-Sent Events streams.
   (def sse-resp-headers () -> (list (pair str str))
     (list (cons "content-type" "text/event-stream; charset=utf-8")
           (cons "cache-control" "no-cache, no-store")
-          (cons "x-content-type-options" "nosniff")
-          (cons "connection" "keep-alive")))
+          (cons "x-content-type-options" "nosniff")))
 
   ;; Serialize an HTTP/1.1 200 OK header block for streaming SSE directly over a TCP socket.
   (def sse-resp-head-bytes () -> str
