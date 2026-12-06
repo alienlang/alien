@@ -1,0 +1,129 @@
+;;; tests/mobile/test_ui_v1_dsl.aln -- Golden vector verification for lib/exp/mobile/dsl.aln
+;;; Verifies ALL rgba_signed_i32, pinch_fx/pan_v, and all 13 pinch_translate_delta_vectors
+;;; from tests/mobile/golden_ui_v1_vectors.json (ALIEN-UI-DESIGN §2.2.B.3 & §6).
+
+(import exp.mobile.app :as app)
+(import exp.mobile.codec :as cod)
+(import exp.mobile.dsl :as d)
+(import exp.mobile.proto_ids :as p)
+(import exp.mobile.ui :as ui)
+(import result :as res)
+
+;; Fail immediately with message msg when condition ok is false.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (progn (error (cat "FAIL: " msg)) 1)))
+
+;; Verify one pinch-translate-delta golden vector across all 7 output fields.
+(def- check-pinch ((name str) (t0x i64) (t0y i64) (s0 i64) (rot0 i64)
+                   (scale-q8 i64) (min-s i64) (max-s i64)
+                   (f0x i64) (f0y i64) (dfx i64) (dfy i64)
+                   (w-q4 i64) (h-q4 i64)
+                   (e-seff i64) (e-tx i64) (e-ty i64)
+                   (e-dtx i64) (e-dty i64) (e-cos i64) (e-sin i64)) -> i64
+  (let ((r (d/pinch-translate-delta t0x t0y s0 rot0 scale-q8 min-s max-s
+                                    f0x f0y dfx dfy w-q4 h-q4)))
+    (progn
+      (check (= (d/PinchResult-s-eff r) e-seff) (cat name ": s_eff"))
+      (check (= (d/PinchResult-tx-q4 r) e-tx) (cat name ": tx_q4"))
+      (check (= (d/PinchResult-ty-q4 r) e-ty) (cat name ": ty_q4"))
+      (check (= (d/PinchResult-dtx-q4 r) e-dtx) (cat name ": dtx_q4"))
+      (check (= (d/PinchResult-dty-q4 r) e-dty) (cat name ": dty_q4"))
+      (check (= (d/PinchResult-cos-q16 r) e-cos) (cat name ": cos_q16"))
+      (check (= (d/PinchResult-sin-q16 r) e-sin) (cat name ": sin_q16"))
+      0)))
+
+;; Verify rgba, pt, pinch-fx, pan-vx/vy, and fluent VNode/Style builders.
+(def- check-basics () -> i64
+  (progn
+    (check (= (d/pt 54) 864) "pt(54) == AM_SHEET_TOP_MARGIN_Q4")
+    (check (= (d/rgba 255 255 255 255) -1) "rgba white")
+    (check (= (d/rgba 255 0 128 255) -16744193) "rgba magenta")
+    (check (= (d/rgba 128 0 0 0) -2147483648) "rgba min i32")
+    (check (= (d/rgba 127 255 255 255) 2147483647) "rgba max i32")
+    (check (= (d/rgba 15 23 42 255) 253176575) "rgba slate")
+    (check (= (d/pinch-fx-u32 4294967168) -128) "pinch-fx neg")
+    (check (= (d/pinch-fx-u32 1600) 1600) "pinch-fx pos")
+    (check (= (d/pan-vx-u32 4216324546) -1200) "pan-vx neg")
+    (check (= (d/pan-vy-u32 4216324546) 450) "pan-vy pos")
+    (let* ((st (d/st-pad-xy (d/st-size (d/st-default) (d/pt 200) (d/pt 100)) (d/pt 12) (d/pt 8)))
+           (card (d/on-native
+                   (d/p-anim
+                     (d/p-rotate
+                       (d/p-translate
+                         (d/p-scale (d/ui-native 7 st "alienpic.world_card" "{\"id\":13}") 512)
+                         480 -320)
+                       480)
+                     260 (p/AM-ANIM-CURVE-SPRING-SNAPPY))
+                   13)))
+      (check (= (ui/VNode-kind card) (p/AM-VIEW-NATIVE)) "ui-native kind")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-SCALE-Q8)) 512) "p-scale")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-TRANSLATE-X-Q4)) 480) "p-translate x")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-TRANSLATE-Y-Q4)) -320) "p-translate y")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ROTATE-Q4)) 480) "p-rotate")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ANIM-DURATION-MS)) 260) "p-anim dur")
+      (check (= (ui/vnode-get-i32 card (p/AM-PROP-ANIM-CURVE)) 2) "p-anim curve")
+      (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-KIND)) "alienpic.world_card") "p-native-kind")
+      (check (equal (ui/vnode-get-str card (p/AM-PROP-NATIVE-CONFIG)) "{\"id\":13}") "p-native-config"))
+    ;; Pure Alien codec/app AM_PROFILE_UI_V1 parity checks
+    (check (res/ok-p (cod/validate-eff-native-payload "native.share\n{\"text\":\"hi\"}")) "pure eff_native valid")
+    (check (res/err-p (cod/validate-eff-native-payload "native.share")) "pure eff_native no lf")
+    (check (res/err-p (cod/validate-eff-native-payload "Native.Share\n{}")) "pure eff_native upper")
+    (let* ((spec (app/make-appspec
+                   (lambda () -> i64 0)
+                   (lambda ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+                     (res/Ok (cons s nil)))
+                   (lambda ((s i64)) -> ui/ViewTree
+                     (ui/make-view-tree (res/Some (d/ui-native 1 (d/st-size (d/st-default) (d/pt 100) (d/pt 50)) "ok.card" "")) nil))
+                   (res/None)
+                   (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
+           (bad-p (app/app-init-profile 3 spec))
+           (ok-p (app/app-init-profile (p/AM-PROFILE-UI-V1) spec)))
+      (check (res/err-p bad-p) "pure app-init-profile rejects profile 3")
+      (check (res/ok-p ok-p) "pure app-init-profile accepts UI_V1"))
+    0))
+
+;; Run all 13 frozen pinch_translate_delta_vectors plus basic DSL checks.
+(def main () -> i64 !io
+  (progn
+    (check-basics)
+    (check-pinch "feed_identity_stationary_offcenter"
+                 0 0 256 0 512 256 1024 2400 1200 0 0 3200 1600
+                 512 -800 -400 -800 -400 65536 0)
+    (check-pinch "lightbox_zoomed_s0_512_rot0"
+                 160 -80 512 0 512 16 4096 2000 1000 64 -32 3200 1600
+                 1024 -512 -544 -672 -464 65536 0)
+    (check-pinch "lightbox_rot90_stationary"
+                 0 0 512 1440 384 16 4096 2000 1000 0 0 3200 1600
+                 768 200 -400 200 -400 0 65536)
+    (check-pinch "rot30_moving_focal"
+                 32 -48 256 480 512 16 4096 1800 900 120 -60 3200 1600
+                 512 42 -226 10 -178 56756 32768)
+    (check-pinch "neg_37_5_deg_fractional"
+                 0 0 384 -600 320 16 4096 1500 700 -80 40 3201 1601
+                 480 -5 127 -5 127 51991 -39895)
+    (check-pinch "pos_135_25_deg_odd_dims"
+                 100 200 512 2164 384 16 4096 1111 555 77 -33 3201 1601
+                 768 -483 525 -583 325 -46541 46137)
+    (check-pinch "wraparound_359_5_deg"
+                 0 0 256 5752 512 16 4096 2400 1200 48 -16 3200 1600
+                 512 -755 -409 -755 -409 65531 -572)
+    (check-pinch "neg_360_deg_full_turn"
+                 0 0 256 -5760 512 16 4096 2400 1200 48 -16 3200 1600
+                 512 -752 -416 -752 -416 65536 0)
+    (check-pinch "alienpic_clamp_min_256"
+                 0 0 256 0 128 256 1024 2400 1200 100 -50 3200 1600
+                 256 100 -50 100 -50 65536 0)
+    (check-pinch "alienpic_clamp_max_1024"
+                 0 0 512 0 768 256 1024 2400 1200 100 -50 3200 1600
+                 1024 -1400 -900 -1400 -900 65536 0)
+    (check-pinch "inverted_clamp_bounds_swap"
+                 0 0 256 0 512 1024 256 2400 1200 0 0 3200 1600
+                 512 -800 -400 -800 -400 65536 0)
+    (check-pinch "t0_saturation_max_q4"
+                 536870901 -536870902 256 0 256 16 4096 1600 800 500 -500 3200 1600
+                 256 536870911 -536870912 500 -500 65536 0)
+    (check-pinch "distinguishing_descending_frac"
+                 0 0 256 17 512 16 4096 2400 1200 128 -64 3200 1600
+                 512 -663 -476 -663 -476 65525 1215)
+    (print "[PASS] lib/exp/mobile/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
+    0))

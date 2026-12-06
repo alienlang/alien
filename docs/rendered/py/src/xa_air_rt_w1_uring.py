@@ -8,7 +8,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 
 # Returns static data forms for uring/mmap error strings.
-# The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+# The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
 def xa_air_rt_w1u_data():
     return [
         [sym("data"), "rt_d_w1u_bad_vec", "string", "uring: expected vec"],
@@ -114,7 +114,7 @@ def xa_air_rt_w1u_fd_mmap_ro_routine():
                     [sym("if"), [sym("!="), sym("src"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), -22, 3]]]],
                     [
                         sym("let"),
-                        [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 24]]],
+                        [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8]]],
                         [
                             sym("if"),
                             [

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -111,6 +111,15 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alDel(m map[any]any, k any) map[any]any {
 	out := make(map[any]any, len(m))
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
@@ -3823,5 +3832,54 @@ func xaAirVCheckUniqueBlksUses(blocks any, b any, nb any, inEdgesM any, valtbl a
 // Convenience wrapper invoking xa-air-v-check-unique-blks-uses with an empty use-count map.
 func xaAirVCheckUniqueBlks(blocks any, b any, nb any, inEdgesM any, valtbl any, fnName any, errs any) any {
 	return xaAirVCheckUniqueBlksUses(blocks, b, nb, inEdgesM, valtbl, map[any]any{}, fnName, errs)
+}
+
+// Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+// recent entries to stay linear on pathological identical-content tables, or nil.
+func xaAirLIdentFind(ents any, src any, lim any) any {
+	if ((ents == nil) || (lim <= 0)) {
+		return nil
+	} else if alEq(alHead(alHead(ents)), src) {
+		return alTail(alHead(ents))
+	} else {
+		return xaAirLIdentFind(alTail(ents), src, alWrap((lim - 1)))
+	}
+}
+
+// Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+// O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+func xaAirLIdentBkey(kind any, payload any) any {
+	if alEqual(kind, "vec") {
+		if alTruthy(xaAirLSmallSexpP(payload, nil, 128)) {
+			return alCat("QV:", xaStdFormatSexp(payload))
+		} else {
+			return alCat("QVL:", numberToString(alLen(payload)))
+		}
+	} else if alTruthy(xaAirLSmallSexpP(payload, nil, 128)) {
+		return alCat("QP:", xaStdFormatSexp(payload))
+	} else if symbolp(alHead(payload)) {
+		return alCat("QPL:S:", symbolToString(alHead(payload)))
+	} else {
+		return "QPL:"
+	}
+}
+
+// Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+// content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+func xaAirLIdentData(pfx any, kind any, src any, payload any, st any) any {
+	tbl := xaAirLStDatatbl(st)
+	bkey := xaAirLIdentBkey(kind, payload)
+	ents := alGet(tbl, bkey)
+	hit := xaAirLIdentFind(ents, src, 256)
+	if (!(hit == nil)) {
+		return alCons(hit, st)
+	} else {
+		did := xaAirLStDataid(st)
+		lbl := alCat(pfx, numberToString(did))
+		ntbl := alPut(tbl, bkey, alCons(alCons(src, lbl), ents))
+		ndata := alCons([]any{lbl, kind, payload}, xaAirLStDatarev(st))
+		st1 := xaAirLStSetData(st, ntbl, ndata, alWrap((did + 1)))
+		return alCons(lbl, st1)
+	}
 }
 

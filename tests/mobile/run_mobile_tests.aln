@@ -27,7 +27,7 @@
 ;; All thirteen lib/exp/mobile modules are capability-free and are compiled
 ;; independently under strict types.
 (def- pure-mobile-modules () -> (list str)
-  (list "proto_ids" "ui" "layout" "reconcile" "codec" "app" "fe_sexpr"
+  (list "proto_ids" "ui" "dsl" "layout" "reconcile" "codec" "app" "fe_sexpr"
         "fe_builtins" "fe" "bc_emit" "aot_c11" "verify_mobile" "dev_server"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
@@ -475,6 +475,7 @@
   (append
     (module-paths (pure-mobile-modules))
     (list
+      "examples/mobile/alienpic.aln"
       "examples/mobile/counter.aln"
       "examples/mobile/emit_aot.aln"
       "examples/mobile/emit_bytecode.aln"
@@ -492,6 +493,8 @@
       "tests/mobile/test_wave2_aot_reload.aln"
       "tests/mobile/test_r48_identity_regress.aln"
       "tests/mobile/test_r79_aot_branch_work.aln"
+      "tests/mobile/test_ui_v1_dsl.aln"
+      "lib/exp/mobile/gen_proto_ids.aln"
       "tests/mobile/r15_textfield.aln"
       "tests/mobile/r72_mcache_thrash.aln"
       "bench/mobile/native_bench.aln"
@@ -540,6 +543,7 @@
         (list "tests/mobile/test_r15_regress.c" "-Wframe-larger-than=262144")
         (list "tests/mobile/test_compact_slab.c")
         (list "tests/mobile/test_r72_mcache_thrash.c")
+        (list "tests/mobile/test_ui_v1_core.c")
         (list "bench/mobile/am_napi_addon.c")
         (list "ext/mobile/android/am_jni_bridge.c" "-DALIEN_MOBILE_ANDROID_SHIM")))
 
@@ -678,6 +682,27 @@
              (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture)) 1)))
         (+ f1 (+ f2 f3))))))
 
+;; Slice M1 AM_PROFILE_UI_V1 gate: DSL golden vectors + Core C11 UBSan/Valgrind/Release.
+(def- ui-v1-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((dsl-bin (cat dir "/ui-v1-dsl"))
+         (f1 (run "UI v1 DSL golden compile"
+               (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
+                     "--file" "tests/mobile/test_ui_v1_dsl.aln" "--bin" dsl-bin)))
+         (f2 (if (= f1 0) (run "UI v1 DSL golden vectors" (list dsl-bin "--call" "main")) 1))
+         (clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] UI v1 C11 core suite: clang not found") (+ f1 f2))
+      (let* ((f3 (ubsan-valgrind clang-opt "UI v1 core" (cat dir "/ui-v1-core-ubsan")
+                   (cons "tests/mobile/test_ui_v1_core.c" (core-srcs)) nil nil))
+             (rel (cat dir "/ui-v1-core-release"))
+             (f4 (run "UI v1 core release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core"
+                                 "tests/mobile/test_ui_v1_core.c")
+                           (append (core-srcs) (list "-o" rel)))))
+             (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -725,8 +750,9 @@
          (f14 (r72-mcache-suite r15 assets))
          (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
                 (list "build/alien-run" "--no-cache"
-                      "tests/mobile/test_r79_aot_branch_work.aln" (cat root "/r79")))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+                      "tests/mobile/test_r79_aot_branch_work.aln" (cat root "/r79"))))
+         (f16 (ui-v1-suite r15)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

@@ -12,6 +12,9 @@ const runner = join(root, 'build/alien-run');
 const [UNINIT, NO_CODE, IDLE, MEASURE, PATCH] = [0, 1, 2, 3, 4];
 const [INVALID, STACK, OOM, PENDING, EFFECTS, BUSY] = [-1, -6, -7, -16, -17, -21];
 const [BC, AMEV, AMMR] = [0, 1, 2];
+const [LEGACY, WAVE3, UI] = [0, 1, 2];
+const WIDGET = 0;
+const [DEEP_LINK, PINCH] = [14, 15];
 const bad = 0xffffffff;
 const exportNames = [
   'init', 'destroy', 'turn_state', 'instance_gen', 'out_ptr', 'buf_ptr', 'buf_cap',
@@ -60,7 +63,8 @@ function borrowed(w) {
 function snapshot(w) {
   return [Buffer.from(new Uint8Array(w.memory.buffer, w.am_wasm_out_ptr(), 32)), borrowed(w),
     ...['turn_state', 'instance_gen', 'committed_view_epoch', 'committed_code_epoch',
-      'committed_frame_seq'].map(n => w[`am_wasm_${n}`]()), w.memory.buffer.byteLength];
+      'committed_frame_seq'].map(n => w[`am_wasm_${n}`]()), w.memory.buffer.byteLength,
+    ...[BC, AMEV, AMMR].flatMap(k => [w.am_wasm_buf_ptr(k), w.am_wasm_buf_cap(k)])];
 }
 
 function rejects(w, name, status, ...args) {
@@ -157,12 +161,16 @@ function commit(w) {
   assert.deepEqual(out(w), empty(0));
 }
 
-function exerciseCounter(w, counter, dev) {
+function exerciseCounter(w, counter, dev, profile = LEGACY) {
   assert.equal(w.am_wasm_turn_state(), UNINIT);
   rejects(w, 'init', INVALID, bad, 0, 0);
-  rejects(w, 'init', INVALID, 0, 0, bad);
+  rejects(w, 'init', INVALID, UI + 1, 0, WIDGET);
+  rejects(w, 'init', INVALID, UI + 256, 0, WIDGET); // do not truncate to the core's stored byte
+  rejects(w, 'init', INVALID, profile, 0, bad);
   illegalCalls(w, UNINIT, dev);
-  assert.equal(w.am_wasm_init(0, 0, 0), 0);
+  assert.equal(w.am_wasm_init(profile, 0, WIDGET), 0);
+  assert.equal(w.memory.buffer.byteLength, (dev ? 23 : 22) * 65536);
+  assert.equal(w.am_wasm_buf_cap(BC), 32 * 1024); // AM_SLAB_WIDGET, not the default slab
   assert.equal(w.am_wasm_turn_state(), NO_CODE);
   assert(w.am_wasm_load_bytecode(0) < 0);
   assert.deepEqual(out(w), empty(out(w).status));
@@ -232,6 +240,34 @@ function exerciseCounter(w, counter, dev) {
     assert.equal(w.am_wasm_committed_code_epoch(), epoch + 1);
   }
   return first;
+}
+
+// Request a full reset alongside each event. The profile must admit the
+// wire kind before the core will produce a patch. A malformed PINCH still fails.
+function exerciseProfileEvents(w, profile) {
+  const deepLink = batch(w, DEEP_LINK);
+  const pinch = batch(w, PINCH);
+  pinch.writeUInt32LE(1, 24); // node_id
+  pinch.writeUInt32LE(1, 28); // handler_id (counter has no pinch binding)
+  pinch.writeBigInt64LE(16n, 36); // minimum valid scale
+  const malformed = Buffer.from(pinch);
+  malformed.writeBigInt64LE(15n, 36);
+  const sequence = w.am_wasm_committed_frame_seq();
+  for (const [event, admitted] of [
+    [deepLink, profile !== LEGACY], [pinch, profile === UI], [malformed, false],
+  ]) {
+    event.writeUInt16LE(1, 6); // AM_EV_FLAG_REQUEST_RESET
+    const status = w.am_wasm_step(stage(w, AMEV, event));
+    if (admitted) {
+      assert.equal(untilPatch(w, status).readUInt16LE(6), 1);
+      assert.equal(w.am_wasm_abort(out(w).token, 2), 0);
+    } else {
+      assert.equal(status, INVALID, `profile ${profile}, event ${event[20]}`);
+      assert.deepEqual(out(w), empty(INVALID));
+    }
+    assert.equal(w.am_wasm_turn_state(), IDLE);
+    assert.equal(w.am_wasm_committed_frame_seq(), sequence);
+  }
 }
 
 const effectSource = `
@@ -430,6 +466,12 @@ function checkAuditRejections(tmp, bytes, mod) {
   expectAuditRejection(tmp, replaceBody(bytes, outId, selfCall(outId, 0)), /unaudited recursive edge: am_wasm_out_ptr/u);
   const lay = debugFunctionId(mod, 'lay_fill');
   expectAuditRejection(tmp, replaceBody(bytes, lay, selfCall(lay, functionArity(bytes, lay))), /changed linked recursion witness: lay_fill/u);
+  const children = debugFunctionId(mod, 'lay_fill_children');
+  expectAuditRejection(tmp, replaceBody(bytes, children, Buffer.of(0, 65, 0, 11)),
+    /changed linked recursion witness: lay_fill_children/u);
+  const [genId] = exportEntry(bytes, 'am_wasm_instance_gen');
+  const cycle = replaceBody(replaceBody(bytes, outId, selfCall(genId, 0)), genId, selfCall(outId, 0));
+  expectAuditRejection(tmp, cycle, /call cycle at am_wasm_(?:out_ptr|instance_gen)/u);
   // One i32 local, allocate 16 bytes, return 1 without restoring the stack.
   const leak = Buffer.of(1, 1, 127, 35, 0, 65, 16, 107, 34, 0, 36, 0, 65, 1, 11);
   expectAuditRejection(tmp, replaceBody(bytes, outId, leak), /missing stack restore/u);
@@ -466,17 +508,6 @@ async function memoryLifecycle(bytes, mod, dev) {
     assert.equal(w.am_wasm_init(0, 0, 0), 0);
     assert.equal(w.memory.buffer.byteLength, highWater);
   }
-  const coreHeader = readFileSync(join(root, 'ext/mobile/core/am_runtime.h'), 'utf8');
-  const hasProfiles = /\bam_app_init_with_config_profile\s*\(/u.test(coreHeader);
-  for (const profile of [1, 2]) {
-    const { exports: fresh } = await WebAssembly.instantiate(mod, {});
-    if (hasProfiles) {
-      assert.equal(fresh.am_wasm_init(profile, 0, 0), 0);
-      fresh.am_wasm_destroy();
-    } else {
-      rejects(fresh, 'init', INVALID, profile, 0, 0);
-    }
-  }
   const { instance: { exports: w } } = await WebAssembly.instantiate(limitMemory(bytes), {});
   const g = w.am_wasm_instance_gen();
   const before = w.memory.buffer;
@@ -486,6 +517,8 @@ async function memoryLifecycle(bytes, mod, dev) {
   assert.equal(w.am_wasm_instance_gen(), g);
   assert.deepEqual(out(w), empty(OOM));
   illegalCalls(w, UNINIT, dev); // reject without erasing the OOM record
+  rejects(w, 'init', INVALID, UI + 256, 0, WIDGET);
+  rejects(w, 'init', INVALID, UI, 0, bad);
 }
 
 // Stand-in for the host's terminal exception boundary. In particular, a fault
@@ -641,12 +674,22 @@ try {
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
     assert.deepEqual(WebAssembly.Module.exports(mod).map(e => [e.name, e.kind]).sort(), expected.sort());
     const first = exerciseCounter(instance.exports, counter, dev);
+    exerciseProfileEvents(instance.exports, LEGACY);
     if (dev) assert.deepEqual(first, firstRelease);
     else {
       firstRelease = first;
       checkAuditRejections(tmp, bytes, mod);
     }
     const fresh = async () => (await WebAssembly.instantiate(mod, {})).exports;
+    const ui = await fresh();
+    exerciseCounter(ui, counter, dev, UI);
+    exerciseProfileEvents(ui, UI);
+    ui.am_wasm_destroy();
+    assert.equal(ui.am_wasm_init(WAVE3, 0, WIDGET), 0);
+    assert.equal(ui.am_wasm_load_bytecode(stage(ui, BC, counter)), 0);
+    untilPatch(ui, ui.am_wasm_step(stage(ui, AMEV, batch(ui, 1))));
+    commit(ui);
+    exerciseProfileEvents(ui, WAVE3);
     await memoryLifecycle(bytes, mod, dev);
     exerciseEffects(await fresh(), effects, dev);
     exerciseDepth(await fresh(), edge, 2);
@@ -656,7 +699,7 @@ try {
     process.stdout.write(log);
   }
   nativeParity(tmp, firstRelease);
-  console.log('PASS Slice W Wasm ABI, wire, depth, memory and poison checks');
+  console.log('PASS Slice W Wasm ABI, profiles, preflight, wire, depth, memory and poison checks');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

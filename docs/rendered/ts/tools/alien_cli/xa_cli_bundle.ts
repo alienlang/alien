@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 57 effectful]
+// [Alien pure view (ts) | 159 fns, 0 structs | 57 effectful]
 // effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -634,7 +634,7 @@ function xacMacroContext(opts: XacOpts, compiler: string): unknown {
 /** Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct. */
 // local
 function xacMacroKey(ctx: unknown, kind: string, src: string): string {
-  return xacMacroDigest(((al_equal(kind, "prog") ? "alien-macro-cache-v4\n" : "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src));
+  return xacMacroDigest(((al_equal(kind, "prog") ? "alien-macro-cache-v7\n" : "alien-macro-cache-v5\n") + kind + "\n" + tail(ctx) + "\n" + src));
 }
 
 /** Give an entry's payload and sidecar the same basename. */
@@ -864,14 +864,10 @@ function xacMacroRunSnapshot(runner: unknown, entry: string, src: string): unkno
   }
 }
 
-/**
- * Return the cached whole-program expansion or expand/publish an exact snapshot on a miss. An expansion the
- * compiler marked non-cacheable (a module program whose flattened text drops module privacy) is never published,
- * so a later build compiles the original source instead of reusing privacy-losing text.
- */
+/** Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either. */
 // local
 /** @caps (!fs !exec !try) */
-function xacMacroProgram(runner: unknown, ctx: unknown, path: string, src: string): unknown {
+function xacMacroProgram(runner: unknown, ctx: unknown, path: string, src: string, required: boolean): unknown {
   if ((ctx === null)) {
     return xacMacroRun(runner, "xa-expand-program-source", path);
   } else {
@@ -880,19 +876,27 @@ function xacMacroProgram(runner: unknown, ctx: unknown, path: string, src: strin
     if (stringp(hit)) {
       return [0n, hit, ""];
     } else {
-      const r = xacMacroRunSnapshot(runner, "xa-expand-program-source", src);
-      if (((nth(0n, r) === 0n) && (!(al_truthy(xacMacroNocacheP(nth(1n, r))))))) {
+      const skip = xacMacroEntry(ctx, "skip", xacMacroKey(ctx, "prog-skip", src));
+      const r = (
+        al_equal(xacMacroRead(skip), "skip")
+          ? [1n, "", ""]
+          : xacMacroRunSnapshot(runner, "xa-expand-program-source-cacheable", src)
+      );
+      if (((nth(0n, r) === 0n) && (!(al_truthy(stringEqAt(nth(1n, r), 0n, ";; xa-nocache:")))))) {
         xacMacroPublish(ctx, entry, nth(1n, r));
+        return r;
+      } else {
+        if ((nth(0n, r) === 0n)) {
+          xacMacroPublish(ctx, skip, "skip");
+        }
+        if (al_truthy(required)) {
+          return xacMacroRunSnapshot(runner, "xa-expand-program-source", src);
+        } else {
+          return [1n, "", ""];
+        }
       }
-      return r;
     }
   }
-}
-
-/** Whether an expansion carries the compiler's non-cacheable marker line. */
-// local
-function xacMacroNocacheP(txt: string): boolean {
-  return stringEqAt(txt, 0n, ";; xa-mod-flat:");
 }
 
 /** Release the staging snapshot of an expansion. It never points at a cache entry. */
@@ -939,10 +943,9 @@ function xacExpandedHasDefmacroP(txt: string): boolean {
 function xacExpandMacroInput(opts: XacOpts, runner: unknown, srcPath: string, src: string, bundle: unknown, required: boolean): XacTagged<unknown> {
   const ctx = (al_truthy(bundle) ? al_at(head(bundle), 1n) : xacMacroContext(opts, tail(runner)));
   if ((al_truthy(ctx) || al_truthy(required))) {
-    const r = xacMacroProgram(runner, ctx, srcPath, src);
+    const r = xacMacroProgram(runner, ctx, srcPath, src, required);
     if ((nth(0n, r) === 0n)) {
-      if (((!al_truthy(required)) &&
-        (al_truthy(xacExpandedHasDefmacroP(nth(1n, r))) || al_truthy(xacMacroNocacheP(nth(1n, r)))))) {
+      if (((!al_truthy(required)) && al_truthy(xacExpandedHasDefmacroP(nth(1n, r))))) {
         return cons(sym("direct"), srcPath);
       } else {
         return xacLetOkWith(
@@ -1152,7 +1155,7 @@ export function xacDoExpandMacros(opts: XacOpts, selfDir: string, t0: bigint): b
               (() => {
                 const src = readFile(workPath);
                 const ctx = (al_truthy(bpair) ? al_at(head(bpair), 1n) : (al_truthy(xacMayHaveDefmacroP(src)) ? xacMacroContext(opts, compiler) : null));
-                return xacMacroProgram(cons(null, compiler), ctx, workPath, src);
+                return xacMacroProgram(cons(null, compiler), ctx, workPath, src, true);
               })
             );
             const ex = (al_eq(al_at(probe, 0n), sym("ok")) ? al_at(probe, 1n) : [1n, "", formatSexp(al_at(probe, 1n))]);

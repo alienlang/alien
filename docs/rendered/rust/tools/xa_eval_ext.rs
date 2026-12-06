@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1457 fns, 0 structs | 161 effectful]
+// [Alien pure view (rust) | 1459 fns, 0 structs | 161 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -22285,7 +22285,8 @@ pub fn xae_nfl_pk3(rev: Val, i: Val, ma: Val, mb: Val, mc: Val, stk: Val) -> Val
     if rev.is_none() {
         stk
     } else {
-        xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons((if (i == 0) { ma } else { (if (i == 1) { mb } else { mc }) }), head(rev)), stk))
+        let m = (if (i == 0) { ma } else { (if (i == 1) { mb } else { mc }) });
+        xae_nfl_pk3(tail(rev), al_wrap((i - 1)), ma, mb, mc, cons(cons(m, head(rev)), stk))
     }
 }
 
@@ -22313,6 +22314,30 @@ pub fn xae_nfl_pop_n(n: i64, vals: Vec<Val>, acc: Val) -> (Val, Val) {
         cons(acc, vals)
     } else {
         xae_nfl_pop_n(al_wrap((n - 1)), tail(vals), cons(head(vals), acc))
+    }
+}
+
+/// True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write).
+pub fn xae_nfl_same_p(a: Val, b: Val) -> Val {
+    if al_eq(a, b) {
+        true
+    } else if (pairp(a) && pairp(b) && al_eq(head(a), head(b))) {
+        xae_nfl_same_p(tail(a), tail(b))
+    } else {
+        None
+    }
+}
+
+/// True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`.
+pub fn xae_nfl_vec_same_p(xs: Val, v: Val, i: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        if al_eq(head(xs), al_at(v, i)) {
+            xae_nfl_vec_same_p(tail(xs), v, al_wrap((i + 1)))
+        } else {
+            None
+        }
     }
 }
 
@@ -22369,18 +22394,18 @@ pub fn xae_nfl_visit_qq_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         let n = xae_nfl_list_len(x, 0);
         let dtl = xae_nfl_list_tail(x);
         let stk1 = if (!dtl.is_none()) {
-            cons(cons(kind, dtl), cons(cons(7, n), stk))
+            cons(cons(kind, dtl), cons(cons(7, cons(n, x)), stk))
         } else {
-            cons(cons(2, cons(n, None)), stk)
+            cons(cons(2, vec![n, None, x]), stk)
         };
         xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), kind, kind, kind, stk1), vals)
     } else if (((hn == "unquote") || (hn == "unquote-splicing")) && pairp(tl) && tail(tl).is_none()) {
         let nk = (if (kind == 10) { 1 } else { al_wrap((kind - 1)) });
-        xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        xae_nfl_loop(cons(cons(1, hd), cons(cons(nk, head(tl)), cons(cons(2, vec![2, None, x]), stk))), vals)
     } else if ((hn == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
-        xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, cons(2, None)), stk))), vals)
+        xae_nfl_loop(cons(cons(1, hd), cons(cons(al_wrap((kind + 1)), head(tl)), cons(cons(2, vec![2, None, x]), stk))), vals)
     } else {
-        xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, None), stk))), vals)
+        xae_nfl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, x), stk))), vals)
     }
 }
 
@@ -22394,9 +22419,9 @@ pub fn xae_nfl_visit_pair(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         let hn = (if symbolp(head(x)) { string_downcase(head(x).to_string()) } else { "" });
         let md = xae_nfl_modes(kind, hn);
         let stk1 = if ((!tl.is_none()) && ((kind == 4) || ((kind == 6) && f64p(tl)))) {
-            cons(cons(nth(2, md), tl), cons(cons(7, n), stk))
+            cons(cons(nth(2, md), tl), cons(cons(7, cons(n, x)), stk))
         } else {
-            cons(cons(2, cons(n, tl)), stk)
+            cons(cons(2, vec![n, tl, x]), stk)
         };
         xae_nfl_loop(xae_nfl_pk3(xae_nfl_rev_kids(x, None), al_wrap((n - 1)), head(md), nth(1, md), nth(2, md), stk1), vals)
     }
@@ -22408,7 +22433,7 @@ pub fn xae_nfl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
         xae_nfl_visit_pair(kind, x, stk, vals)
     } else if vecp(x) {
         let n = x.len();
-        xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, n), stk)), vals)
+        xae_nfl_loop(xae_nfl_push_vec_elems(x, al_wrap((n - 1)), xae_nfl_vec_mode(kind), cons(cons(3, cons(n, x)), stk)), vals)
     } else if f64p(x) {
         xae_nfl_loop(stk, cons(xae_nfl_f64_atom(kind, x), vals))
     } else {
@@ -22416,7 +22441,8 @@ pub fn xae_nfl_visit(kind: Val, x: Val, stk: Val, vals: Val) -> Val {
     }
 }
 
-/// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys.
+/// Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+/// reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
 pub fn xae_nfl_loop(stk: Val, vals: Val) -> Val {
     if stk.is_none() {
         head(vals)
@@ -22425,16 +22451,28 @@ pub fn xae_nfl_loop(stk: Val, vals: Val) -> Val {
         let kind = head(fr);
         let x = tail(fr);
         if (kind == 2) {
-            let pr = xae_nfl_pop_n(head(x), vals, tail(x));
-            xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), vals, nth(1, x));
+            xae_nfl_loop(tail(stk), cons(
+                (if al_truthy(&(xae_nfl_same_p(head(pr), nth(2, x)))) { nth(2, x) } else { head(pr) }),
+                tail(pr)
+            ))
         } else if (kind == 3) {
-            let pr = xae_nfl_pop_n(x, vals, None);
-            xae_nfl_loop(tail(stk), cons(apply(vec, head(pr)), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), vals, None);
+            xae_nfl_loop(tail(stk), cons(
+                if al_truthy(&(xae_nfl_vec_same_p(head(pr), tail(x), 0))) {
+                    tail(x)
+                } else {
+                    apply(vec, head(pr))
+                },
+                tail(pr)
+            ))
         } else if (kind == 7) {
-            let pr = xae_nfl_pop_n(x, tail(vals), head(vals));
-            xae_nfl_loop(tail(stk), cons(head(pr), tail(pr)))
+            let pr = xae_nfl_pop_n(head(x), tail(vals), head(vals));
+            xae_nfl_loop(tail(stk), cons((if al_truthy(&(xae_nfl_same_p(head(pr), tail(x)))) { tail(x) } else { head(pr) }), tail(pr)))
         } else if (kind == 8) {
-            xae_nfl_loop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))))
+            let a = head(tail(vals));
+            let d = head(vals);
+            xae_nfl_loop(tail(stk), cons((if (al_eq(a, head(x)) && al_eq(d, tail(x))) { x } else { cons(a, d) }), tail(tail(vals))))
         } else {
             xae_nfl_visit(kind, x, tail(stk), vals)
         }

@@ -370,6 +370,7 @@
       ((equal nm "haptic") (p/AM-CAP-HAPTIC))
       ((equal nm "net") (p/AM-CAP-NET))
       ((equal nm "storage") (p/AM-CAP-STORAGE))
+      ((equal nm "native") (p/AM-CAP-NATIVE))
       (t -1)))
 
   ;; Fold capability symbols into a bitmask, returning -1 on unknown cap.
@@ -496,5 +497,6 @@
                    (append (if (= (fxand mask (p/AM-CAP-LOG)) 0) nil (list "log"))
                      (append (if (= (fxand mask (p/AM-CAP-HAPTIC)) 0) nil (list "haptic"))
                        (append (if (= (fxand mask (p/AM-CAP-NET)) 0) nil (list "net"))
-                               (if (= (fxand mask (p/AM-CAP-STORAGE)) 0) nil (list "storage"))))))))
+                         (append (if (= (fxand mask (p/AM-CAP-STORAGE)) 0) nil (list "storage"))
+                                 (if (= (fxand mask (p/AM-CAP-NATIVE)) 0) nil (list "native")))))))))
       (if (null names) nil (list (cat "(caps " (join-strs names " " nil) ")"))))))

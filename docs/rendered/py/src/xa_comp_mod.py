@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1113 fns, 0 structs | 124 effectful]
+# [Alien pure view (python) | 1112 fns, 0 structs | 123 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4006,9 +4006,9 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    uforms = (head(xa_mod_xao_privmeta(forms0)) if al_truthy(xme_p) else forms0)
-    mforms = xa_expand_program_if(uforms, ifm)
-    privmap = xa_mod_unit_privmap(forms0, ifm, xme_p)
+    unit = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
+    mforms = xa_expand_program_if(head(unit), ifm)
+    privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit))
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -4366,9 +4366,9 @@ def xa_air_xao_x64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod):
 # !caps: (!jit !io !try)
 def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
     ifm = xa_xif_pick_item_metas(ifitems, None)
-    uforms = (head(xa_mod_xao_privmeta(forms0)) if al_truthy(xme_p) else forms0)
-    mforms = xa_expand_program_if(uforms, ifm)
-    privmap = xa_mod_unit_privmap(forms0, ifm, xme_p)
+    unit = (xa_mod_xao_privmeta(forms0) if al_truthy(xme_p) else cons(forms0, None))
+    mforms = xa_expand_program_if(head(unit), ifm)
+    privmap = xa_mod_unit_privmap(head(unit), ifm, tail(unit))
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
@@ -10589,18 +10589,6 @@ def xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str):
 def xa_xao_expand_unit(unit_forms, prelude_items, unit_idx_str):
     return nth(0, xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str))
 
-# Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
-# wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
-# a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
-# !caps: !jit
-def xa_xao_expand_unit_xme(unit_forms, prelude_items, unit_idx_str):
-    res = xa_xao_expand_unit_core(unit_forms, prelude_items, unit_idx_str)
-    hdr = (";; xao-xme-meta: " + (xa_std_format_sexp([nth(1, res), nth(2, res)]) + "\n"))
-    pmf = xa_mod_privmeta_src(nth(3, res))
-    out = (nth(0, res) if (pmf is None) else xa_append_fast(nth(0, res), [pmf]))
-    body = ("" if (out is None) else xa_fmt_src_prog_loop(out, None, xa_std_lparen(), xa_std_rparen()))
-    return (hdr + body)
-
 # Concatenate a list or single AIR verification/lowering error into a semicolon-separated diagnostic string.
 def xa_air_drv_join_errs(errs, acc):
     if (errs is None):
@@ -12696,7 +12684,7 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
         label("rt_proc_tab"),
         zero_bytes(2048),
         label("rt_mmap_tab"),
-        zero_bytes(8200),
+        zero_bytes(8208),
         align8(),
         label("m4b_shani_shuf"),
         xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]),
@@ -19795,6 +19783,11 @@ def xa_expand_module_private_macros_source(forms0):
             ebody = xa_mpm_unwrap("private expansion", xa_try((lambda : xa_mpm_body_post(head(bres), tail(bres)))))
             exps = xa_mpm_export_set(hdrs, None)
             _k = xa_mpm_chk_exports_kept(xa_avl_keys_stk([exps], None), xa_mpm_def_names(body, None), xa_mpm_def_names(ebody, None))
+            _sv = (
+                xa_mpm_reject("macro expansion shares a vector literal")
+                if (al_truthy(xa_esq_loop(ebody, {})) or al_truthy(xa_esq_loop(ref, {})))
+                else True
+            )
             out = cons(sym("module"), cons(mname, xa_append_fast(hdrs, ebody)))
             txt = xa_mpm_unwrap("format", xa_try((lambda : xa_fmt_src_prog_loop([out], None, xa_std_lparen(), xa_std_rparen()))))
             back = xa_mpm_unwrap("re-read", xa_try((lambda : xa_norm_vec_lits(xa_std_parse_lisp(txt)))))
