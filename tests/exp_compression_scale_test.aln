@@ -58,11 +58,28 @@
                               (b/limit-message 67108864) 5 5000000000)))
     (report "zstd" scale bomb declared)))
 
+;; Exercises the packed cursor above 2^27 without shipping a large fixture. The second frame
+;; uses both literal and match extensions; the final literal-only sequences take the unpacking path.
+(def lz4-large-cursor () -> bool
+  (let* ((header (hex "04224d18604082"))
+         (block (cat (hex "ff00") "abcdefghijklmno" (hex "01000050") "pqrst"))
+         (frames (cat header (bytes-u32 6) (bytes-byte 80) "hello" (bytes-u32 0)
+                      header (bytes-u32 (len block)) block (bytes-u32 0)))
+         ((out !strbuf) (strbuf-new (fx+ 134217728 (len frames))))
+         ((skip !strbuf) (strbuf-push-u32! (strbuf-push-u32! out 407710288) 134217720))
+         ((padded !strbuf) (strbuf-push-backref! (strbuf-push-byte! skip 0) 1 134217719))
+         (wire (strbuf-to-str (strbuf-push-str! padded frames)))
+         (want (cat "helloabcdefghijklmno" (b/repeat-byte 111 19) "pqrst")))
+    (match (l/frame-decompress-limit wire (len want))
+      ((r/Ok decoded) (equal decoded want))
+      ((r/Err _) nil))))
+
 ;; A single extended length above 64 MiB must not trigger a write or a runtime string error.
 (def lz4-scale () -> str !io
-  (let* ((n 2097152) (size-msg (b/limit-message 67108864))
-         (scale (best-scale l/block-decompress (lz4-run n) (cat (b/repeat-byte 90 (fx- n 5)) "tail!") 5 5000000000))
-         (bomb (best-bomb l/block-decompress (lz4-run 67108865) size-msg 5 5000000000))
-         (declared (best-bomb l/frame-decompress (hex "04224d186840010000040000000080")
-                              size-msg 5 5000000000)))
-    (report "lz4" scale bomb declared)))
+  (if (not (lz4-large-cursor)) "FAIL lz4: large input cursor"
+    (let* ((n 2097152) (size-msg (b/limit-message 67108864))
+           (scale (best-scale l/block-decompress (lz4-run n) (cat (b/repeat-byte 90 (fx- n 5)) "tail!") 5 5000000000))
+           (bomb (best-bomb l/block-decompress (lz4-run 67108865) size-msg 5 5000000000))
+           (declared (best-bomb l/frame-decompress (hex "04224d186840010000040000000080")
+                                size-msg 5 5000000000)))
+      (report "lz4" scale bomb declared))))
