@@ -34,10 +34,6 @@
     HpackDecodeRes
     HpackOk
     HpackErr
-    H2Val
-    H2VInt
-    H2VStr
-    H2VHdrs
     H2ReqMap
     H2RespMap
     H2Result
@@ -186,17 +182,18 @@
     (HpackOk (headers (list (pair str str))) (ctx HpackCtx))
     (HpackErr (detail str)))
 
-  ;; Tagged union of values stored in HTTP/2 request and response maps.
-  (data H2Val
-    (H2VInt (v i64))
-    (H2VStr (v str))
-    (H2VHdrs (v (map str str))))
+  ;; HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
+  (type H2ReqMap
+    (record (:method str)
+            (:path str)
+            (:scheme str)
+            (:authority str)
+            (:headers (map str str))
+            (:trailers (map str str))
+            (:body str)))
 
-  ;; HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
-  (type H2ReqMap (map sym H2Val))
-
-  ;; HTTP/2 response map containing :status, :headers, :body.
-  (type H2RespMap (map sym H2Val))
+  ;; HTTP/2 response record containing :status, :headers, :body.
+  (type H2RespMap (record (:status i64) (:headers (map str str)) (:body str)))
 
   ;; Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers.
   (data H2Result
@@ -563,82 +560,60 @@
         ((fx> blen need) (H2ExactOk (sub buf 0 need) (sub buf need blen)))
         (t (transport-read-more tr (fx- need blen) timeout-ms (if (fx= blen 0) nil (list buf)))))))
 
-  ;; Build a typed HTTP/2 response map with :status, :headers, and :body.
+  ;; Build a typed HTTP/2 response record with :status, :headers, and :body.
   (def acr-h2-response ((status i64) (headers (map str str)) (body str)) -> H2RespMap
-    (let* ((m0 (map ':status (H2VInt status)))
-           (m1 (put m0 ':headers (H2VHdrs headers)))
-           (m2 (put m1 ':body (H2VStr body))))
-      m2))
+    (map ':status status ':headers headers ':body body))
 
-  ;; Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
-  (defmacro h2-map-field (m k tag fallback)
-    `(if (has ,m ,k)
-       (match (get ,m ,k) ((,tag v) v) (_ ,fallback))
-       ,fallback))
-
-  ;; Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
-  (def- h2-map-str ((m (map sym H2Val)) (k sym) (fallback str)) -> str
-    (h2-map-field m k H2VStr fallback))
-
-  ;; Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
-  (def- h2-map-i64 ((m (map sym H2Val)) (k sym) (fallback i64)) -> i64
-    (h2-map-field m k H2VInt fallback))
-
-  ;; Extract a string-to-string header map from an H2Val map, returning empty map if missing.
-  (def- h2-map-hdrs ((m (map sym H2Val)) (k sym)) -> (map str str)
-    (h2-map-field m k H2VHdrs (map)))
-
-  ;; Return the :method string from an HTTP/2 request map.
+  ;; Return the :method string from an HTTP/2 request record.
   (def acr-h2-req-method ((req H2ReqMap)) -> str
-    (h2-map-str req ':method ""))
+    (get req ':method))
 
-  ;; Return the :path string from an HTTP/2 request map.
+  ;; Return the :path string from an HTTP/2 request record.
   (def acr-h2-req-path ((req H2ReqMap)) -> str
-    (h2-map-str req ':path "/"))
+    (get req ':path))
 
-  ;; Return the :scheme string from an HTTP/2 request map.
+  ;; Return the :scheme string from an HTTP/2 request record.
   (def acr-h2-req-scheme ((req H2ReqMap)) -> str
-    (h2-map-str req ':scheme "http"))
+    (get req ':scheme))
 
-  ;; Return the :authority string from an HTTP/2 request map.
+  ;; Return the :authority string from an HTTP/2 request record.
   (def acr-h2-req-authority ((req H2ReqMap)) -> str
-    (h2-map-str req ':authority ""))
+    (get req ':authority))
 
-  ;; Return the :headers map from an HTTP/2 request map.
+  ;; Return the :headers map from an HTTP/2 request record.
   (def acr-h2-req-headers ((req H2ReqMap)) -> (map str str)
-    (h2-map-hdrs req ':headers))
+    (get req ':headers))
 
-  ;; Return the :body string from an HTTP/2 request map.
+  ;; Return the :body string from an HTTP/2 request record.
   (def acr-h2-req-body ((req H2ReqMap)) -> str
-    (h2-map-str req ':body ""))
+    (get req ':body))
 
-  ;; Return the :status code from an HTTP/2 response map.
+  ;; Return the :status code from an HTTP/2 response record.
   (def acr-h2-resp-status ((resp H2RespMap)) -> i64
-    (h2-map-i64 resp ':status 200))
+    (get resp ':status))
 
-  ;; Return the :headers map from an HTTP/2 response map.
+  ;; Return the :headers map from an HTTP/2 response record.
   (def acr-h2-resp-headers ((resp H2RespMap)) -> (map str str)
-    (h2-map-hdrs resp ':headers))
+    (get resp ':headers))
 
-  ;; Return the :body string from an HTTP/2 response map.
+  ;; Return the :body string from an HTTP/2 response record.
   (def acr-h2-resp-body ((resp H2RespMap)) -> str
-    (h2-map-str resp ':body ""))
+    (get resp ':body))
 
   ;; Return the request trailer fields (kept apart from :headers so trailers never override them).
   (def acr-h2-req-trailers ((req H2ReqMap)) -> (map str str)
-    (h2-map-hdrs req ':trailers))
+    (get req ':trailers))
 
-  ;; Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body.
+  ;; Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
   (def- make-req-map ((method str) (path str) (scheme str) (authority str)
                       (headers (map str str)) (trailers (map str str)) (body str)) -> H2ReqMap
-    (let* ((m0 (map ':method (H2VStr method)))
-           (m1 (put m0 ':path (H2VStr path)))
-           (m2 (put m1 ':scheme (H2VStr scheme)))
-           (m3 (put m2 ':authority (H2VStr authority)))
-           (m4 (put m3 ':headers (H2VHdrs headers)))
-           (m5 (put m4 ':trailers (H2VHdrs trailers)))
-           (m6 (put m5 ':body (H2VStr body))))
-      m6))
+    (map ':method method
+         ':path path
+         ':scheme scheme
+         ':authority authority
+         ':headers headers
+         ':trailers trailers
+         ':body body))
 
   ;; Return the default receive body bound (16 MiB) applied by servers and clients.
   (def acr-h2-default-max-body () -> i64
@@ -985,9 +960,9 @@
   (def- (srv-worker-run !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd))
                              (coord (pid H2SrvCoordMsg)) (sid i64) (req H2ReqMap)) -> bool (!io !actors !e)
     (let* ((resp (funcall handler req))
-           (body (acr-h2-resp-body resp)))
-      (send writer (H2WSendResp sid (acr-h2-resp-status resp) (acr-h2-resp-headers resp) body))
-      (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (acr-h2-req-body req) body)))
+           (body (get resp ':body)))
+      (send writer (H2WSendResp sid (get resp ':status) (get resp ':headers) body))
+      (send coord (H2SrvWorkerDone sid (self) (srv-small-job-p (get req ':body) body)))
       t))
 
   ;; Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;

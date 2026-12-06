@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 4 structs | 11 effectful]
+// [Alien pure view (go) | 112 fns, 4 structs | 11 effectful]
 package acr_tls_msg
 
 // Alien semantics helpers used below
@@ -213,7 +213,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_tls_msg
 
-// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
 
 // import acr_net
 
@@ -1605,9 +1605,74 @@ func httpAccPush(a HttpAcc, data string, maxLen int64) *HttpAcc {
 	}
 }
 
-// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+// Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+type TlsHttpReq = map[any]any /* record {:body string; :method string; :path string; :query string} */
+
+// Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+type TlsHttpResp = map[any]any /* record {:body?: string; :content-type?: string; :status?: any} open */
+
+// Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+// local
+func toTlsResp[R any](m map[AlSym]R) TlsHttpResp {
+	stOk := alOr(
+		(!(alHas(m, alSym(":status")))),
+		func() any {
+			return func() any {
+				s := m[alSym(":status")]
+				return ((numberp(s) && (!f64p(s))) || stringp(s))
+			}()
+		},
+	)
+	bOk := ((!(alHas(m, alSym(":body")))) || stringp(m[alSym(":body")]))
+	ctOk := ((!(alHas(m, alSym(":content-type")))) || stringp(m[alSym(":content-type")]))
+	if (!(alTruthy(stOk) && alTruthy(bOk) && alTruthy(ctOk))) {
+		return map[any]any{alSym(":status"): -1}
+	} else {
+		r0 := func() any {
+			if alHas(m, alSym(":status")) {
+				s := m[alSym(":status")]
+				if stringp(s) {
+					return map[any]any{alSym(":status"): s}
+				} else if (numberp(s) && (!f64p(s)) && (s >= 100) && (s <= 999)) {
+					return map[any]any{alSym(":status"): alInt(s)}
+				} else {
+					return map[any]any{alSym(":status"): -1}
+				}
+			} else {
+				return map[any]any{alSym(":status"): 200}
+			}
+		}()
+		r1 := func() any {
+			if alHas(m, alSym(":body")) {
+				b := m[alSym(":body")]
+				if stringp(b) {
+					return alPut(r0, alSym(":body"), b)
+				} else {
+					return r0
+				}
+			} else {
+				return r0
+			}
+		}()
+		r2 := func() any {
+			if alHas(m, alSym(":content-type")) {
+				c := m[alSym(":content-type")]
+				if stringp(c) {
+					return alPut(r1, alSym(":content-type"), c)
+				} else {
+					return r1
+				}
+			} else {
+				return r1
+			}
+		}()
+		return r2
+	}
+}
+
+// Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
 // !caps: !e
-func callHttpHandler[R any](handler func(map[AlSym]string) map[AlSym]R, data string) map[AlSym]R {
+func callHttpHandler[R any](handler func(TlsHttpReq) map[AlSym]R, data string) TlsHttpResp {
 	nl := stringFind(data, "\r\n", 0)
 	line := func() any { if (nl < 0) { return "" }; return alSub(data, 0, nl) }()
 	sp1 := bytesFindByte(line, 0, 32)
@@ -1619,12 +1684,14 @@ func callHttpHandler[R any](handler func(map[AlSym]string) map[AlSym]R, data str
 	query := func() any { if (qpos < 0) { return "" }; return alSub(fpath, alWrap((qpos + 1)), alLen(fpath)) }()
 	start := findHttpBodyStart(data, 0)
 	body := func() any { if (start < 0) { return "" }; return alSub(data, start, alLen(data)) }()
-	return handler(map[any]any{
-		alSym(":method"): method,
-		alSym(":path"): path,
-		alSym(":query"): query,
-		alSym(":body"): body,
-	})
+	return toTlsResp(
+		handler(map[any]any{
+			alSym(":method"): method,
+			alSym(":path"): path,
+			alSym(":query"): query,
+			alSym(":body"): body,
+		}),
+	)
 }
 
 // Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
@@ -1691,26 +1758,26 @@ func httpRespWire(code int64, ct string, body string) string {
 	return alCat("HTTP/1.1 ", numberToString(code), " ", httpReason(code), "\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", numberToString(alLen(body)), "\r\n", "Connection: close\r\n\r\n", body)
 }
 
-// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-// that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-// request data can never split the response or inject headers.
-func buildHttpResp[V any](resp map[AlSym]V) string {
-	status := func() any { if alHas(resp, alSym(":status")) { return resp[alSym(":status")] }; return 200 }()
-	body := func() any { if alHas(resp, alSym(":body")) { return resp[alSym(":body")] }; return "" }()
-	ct := func() any { if alHas(resp, alSym(":content-type")) { return resp[alSym(":content-type")] }; return "text/plain" }()
+// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+// that is not one header field value becomes a 500, so handler output that echoes request data can never
+// split the response or inject headers.
+func buildHttpResp(resp TlsHttpResp) string {
+	status := func() any { if alHas(resp, alSym(":status")) { return alGet(resp, alSym(":status")) }; return 200 }()
+	body := func() any { if alHas(resp, alSym(":body")) { return alNarrow[*string](alGet(resp, alSym(":body"))) }; return "" }()
+	ct := func() any { if alHas(resp, alSym(":content-type")) { return alNarrow[*string](alGet(resp, alSym(":content-type"))) }; return "text/plain" }()
 	code := func() any {
 		if (numberp(status) && (status >= 100) && (status <= 999)) {
-			return alInt(status)
+			return status
 		} else if (stringp(status) &&
 			(alLen(status) == 3) &&
 			alTruthy(httpDigitsOk(status, 0)) &&
 			(!(alAt(status, 0) == 48))) {
-			return alInt(status)
+			return decimalAt(status, 0, 0)
 		} else {
 			return -1
 		}
 	}()
-	if ((code > 0) && stringp(body) && stringp(ct) && (alLen(ct) > 0) && alTruthy(httpValueOk(ct, 0))) {
+	if ((code > 0) && (alLen(ct) > 0) && alTruthy(httpValueOk(ct, 0))) {
 		return httpRespWire(code, ct, body)
 	} else {
 		return httpRespWire(500, "text/plain", "Internal Server Error")

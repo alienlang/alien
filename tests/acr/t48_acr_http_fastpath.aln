@@ -6,17 +6,19 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t48_acr_http_fastpath: " label))))
 
-;; Echoes normalized field values in declaration order so the public request map is exercised.
-(def- (echo-headers v w) ((req (map sym v))) -> (map sym w)
-  (let* ((rq (if (fx= 0 1) 'request req)) (headers (get rq ':headers)))
-    (http/acr-http-text 200 (cat (get headers "host") "|" (get headers "x-note")))))
+;; Echoes normalized field values in declaration order so the public request record is exercised.
+(def- echo-headers ((req http/HttpReq)) -> http/HttpHandlerOut
+  (let* ((headers (get req ':headers))
+         (h (get headers "host"))
+         (n (get headers "x-note")))
+    (http/acr-http-text 200 (cat (if (stringp h) h "") "|" (if (stringp n) n "")))))
 
 ;; A different response distinguishes the winning prefix route from a later exact match.
-(def- (prefix-handler v w) ((req (map sym v))) -> (map sym w)
+(def- prefix-handler ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-text 200 "prefix"))
 
 ;; The representation is deliberately nonempty so HEAD can check both framing and suppression.
-(def- (json-handler v w) ((req (map sym v))) -> (map sym w)
+(def- json-handler ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-json 200 "{}"))
 
 ;; Reads complete wire bytes, distinguishing EOF from a timeout on a response meant to close.
