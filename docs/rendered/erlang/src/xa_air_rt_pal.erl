@@ -105,6 +105,7 @@ xa_air_rt_pal_data() ->
         [data, "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
         [data, "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
         [data, "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+        [data, "rt_d_ffi_state_thread", "string", "FFI: ffi-state-get/set requires main thread\n"],
         [
             data,
             "rt_d_pow10_16",

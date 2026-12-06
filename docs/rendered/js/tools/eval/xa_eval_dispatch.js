@@ -260,6 +260,8 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-f64-dot-norm-ptr"):
     case sym("ffi-alloc-buf"):
     case sym("ffi-free-buf"):
+    case sym("ffi-state-get"):
+    case sym("ffi-state-set"):
     case sym("ffi-secret-alloc"):
     case sym("ffi-zeroize!"):
     {
@@ -1642,6 +1644,8 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
+    sym("ffi-state-get"),
+    sym("ffi-state-set"),
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
     sym("sys-fd-read-ptr"),
@@ -1764,6 +1768,8 @@ function xaeMakePureEnv() {
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
+    sym("ffi-state-get"),
+    sym("ffi-state-set"),
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
     sym("sys-fd-read-ptr"),

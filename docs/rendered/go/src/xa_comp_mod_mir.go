@@ -1684,6 +1684,8 @@ func xaAirM4bRtDataOpts(bcloRefs any, jitSyms any) any {
 		quadData(7),
 		label("rt_cli_call_args"),
 		quadData(7),
+		label("rt_ffi_state_root"),
+		quadData(7),
 		label("rt_static_roots_end"),
 		label("rt_str_empty"),
 		quadData(6160),

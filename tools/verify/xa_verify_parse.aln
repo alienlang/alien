@@ -600,7 +600,7 @@
           (equal s "ffi-write-f64-vec")
           (equal s "ffi-read-i64-vec") (equal s "ffi-write-i64-vec")
           (equal s "ffi-f64-dot-ptr") (equal s "ffi-f64-dot-norm-ptr")
-          (equal s "ffi-alloc-buf") (equal s "ffi-free-buf") (equal s "ffi-secret-alloc") (equal s "ffi-zeroize!")
+          (equal s "ffi-alloc-buf") (equal s "ffi-free-buf") (equal s "ffi-state-get") (equal s "ffi-state-set") (equal s "ffi-secret-alloc") (equal s "ffi-zeroize!")
           (equal s "sys-fd-read-ptr") (equal s "sys-fd-read-exact-ptr")
           (equal s "sys-fd-write-ptr")
           (equal s "sys-fd-read-bytes") (equal s "sys-fd-write-bytes")))))

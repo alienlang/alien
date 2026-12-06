@@ -118,6 +118,12 @@ pub fn xa_air_rt_pal_data() -> Val {
         vec![sym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
         vec![
             sym("data"),
+            "rt_d_ffi_state_thread",
+            "string",
+            "FFI: ffi-state-get/set requires main thread\n"
+        ],
+        vec![
+            sym("data"),
             "rt_d_pow10_16",
             "raw",
             xa_air_rt_pal_u64s_bytes(vec![

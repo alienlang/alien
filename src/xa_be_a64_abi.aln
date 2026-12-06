@@ -201,12 +201,12 @@
        (t -1)))
     (16
      (cond
-       ((or (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_b_sys_time_ns")) 0)
+       ((or (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_b_sys_time_ns") (equal rt-name "rt_ffi_state_get")) 0)
        ((or (equal rt-name "rt_b_f32_vec_len") (equal rt-name "rt_b_f32_vec_sum") (equal rt-name "rt_b_f64_vec_len")
             (equal rt-name "rt_b_f64_vec_sum") (equal rt-name "rt_b_format_sexp") (equal rt-name "rt_b_i32_vec_len")
             (equal rt-name "rt_b_i32_vec_sum") (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_i64_vec_sum")
             (equal rt-name "rt_b_sys_readdir") (equal rt-name "rt_b_unix_accept") (equal rt-name "rt_b_unix_listen")
-            (equal rt-name "rt_unwind_return"))
+            (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_unwind_return"))
         1)
        ((or (equal rt-name "rt_b_append_file") (equal rt-name "rt_b_f32_vec_add") (equal rt-name "rt_b_f32_vec_dot")
             (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_f64_vec_add") (equal rt-name "rt_b_f64_vec_dot")
