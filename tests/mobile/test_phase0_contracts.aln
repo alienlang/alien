@@ -33,6 +33,7 @@
     (assert-true (= (p/AM-PROP-SCROLL-CONTENT-H) 17) "AM-PROP-SCROLL-CONTENT-H")
     (assert-true (= (p/AM-PROP-TEST-ID) 105) "AM-PROP-TEST-ID")
     (assert-true (= (p/AM-OP-COUNT) 36) "AM-OP-COUNT")
+    (assert-true (= (p/AM-MAX-PRESENT-DEPTH) 8) "AM-MAX-PRESENT-DEPTH")
     (assert-true (= (p/am-lazy-phys-surface-q4 16) 67108864) "s_phys@1x")
     (assert-true (= (p/am-lazy-max-rows 16 16) 256) "max_rows@1x,1pt")
     (assert-true (= (p/am-lazy-max-rows 128 65536) 64) "max_rows@8x,4096pt")
