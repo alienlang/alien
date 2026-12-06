@@ -5024,7 +5024,10 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 		} else {
 			return xaAirOk(
 				xaAirLLoopOptApply(
-					xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod), cmod),
+					xaAirLStdGetorApply(
+						xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(alTail(sr), cmod, tfn), cmod), cmod),
+						cmod,
+					),
 					cmod,
 				),
 			)

@@ -877,6 +877,12 @@
      ((and (pairp (xa-air-l-nth-or-nil data 8)) (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 1))
       (let ((r (xa-air-l-emit-sacc-inline fname (xa-air-l-nth-or-nil data 8) (car vnames) st0)))
         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+     ;; Call to the unshadowed stdlib `get-or`/`map-get-or` (`xa-air-l-std-getor-p`): a plain call marked `std-getor`
+     ;; (even in tail position: the callee is a non-recursive leaf) that H->L lowers to an inline HAMT lookup.
+     ((and (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 3)
+           (xa-air-l-std-getor-call-p fname (xa-air-l-st-fnsigs st0)))
+      (let ((r (xa-air-l-emit1-attrs "r" "val" "call" (cons (list 'imm-sym fname) vargs) (list (list "std-getor" t)) st0)))
+        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
      ((and eff-tail (not has-rg) rty-ok
            (or (fx= retcnt (xa-air-l-st-retcnt st0))
                (and (fx>= retcnt 0)
