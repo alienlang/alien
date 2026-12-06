@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,20 +161,24 @@ func main() {
 		fail(usage)
 	}
 
-	nshards := (n + shardCap - 1) / shardCap
+	// Same even split as bench_w5_live.aln: at least one broker per scheduler worker
+	// (GOMAXPROCS clamped to 1..16), never more brokers than subscribers, at most shardCap each.
+	k0 := max((n+shardCap-1)/shardCap, min(n, max(1, min(runtime.GOMAXPROCS(0), 16))))
+	per := (n + k0 - 1) / k0
+	nshards := (n + per - 1) / per
 	done := make(chan result, n)
 	complete := make(chan int, nshards)
 	brokers := make([]*broker, nshards)
 	var ready sync.WaitGroup
 	ready.Add(n)
 	for s := range brokers {
-		size := min(shardCap, n-s*shardCap)
+		size := min(per, n-s*per)
 		b := &broker{pub: make(chan commit, 1)}
 		brokers[s] = b
 		acks := make(chan int, size)
 		go aggregate(size, commits, acks, complete)
 		for local := range size {
-			go subscriber(s*shardCap+local+1, s, commits, b.subscribe(), acks, done, &ready)
+			go subscriber(s*per+local+1, s, commits, b.subscribe(), acks, done, &ready)
 		}
 		go b.run()
 	}

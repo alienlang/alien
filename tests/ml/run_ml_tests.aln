@@ -1684,6 +1684,8 @@
       (run-modes repo-dir alien "m13_llm_scale_bench_smoke_test" "tests/ml/m13_llm_scale_bench_smoke_test.aln"
         nil "M13_LLM_SCALE_SMOKE_OK" (ml-modes))
       (run-serve-gpu-modes repo-dir alien "--no-gpu" (ml-modes))
+      (run-modes-entry repo-dir alien "m13_serve_gpu_r68_test" "tests/ml/m13_serve_gpu_r68_test.aln"
+        nil "xa-cli-main" "M13_SERVE_GPU_R68_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m13_pt_import_test" "tests/ml/m13_pt_import_test.aln"
         nil "xa-cli-main" "M13_PT_IMPORT_NATIVE_OK" (ml-modes))
       (run-modes repo-dir alien "m13_fx_import_test" "tests/ml/m13_fx_import_test.aln"

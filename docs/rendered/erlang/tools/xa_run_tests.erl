@@ -2891,7 +2891,14 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_tsdb_hostile_test.aln",
         "tests/exp_tsdb_regress_test.aln",
         "tests/exp_search_test.aln",
-        "tests/exp_search_hostile_test.aln"
+        "tests/exp_search_hostile_test.aln",
+        "tests/exp_geo_test.aln",
+        "tests/exp_geo_hostile_test.aln",
+        "tests/exp_geo_regress_test.aln",
+        "tests/exp_xlsx_test.aln",
+        "tests/exp_xlsx_regress_test.aln",
+        "tests/exp_xlsx_hostile_test.aln",
+        "tests/exp_xlsx_oracle_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3557,6 +3564,22 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-search-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["search"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-geo-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geo"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-xlsx-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["xlsx"]),
             EnvS,
             Wd,
             nil
