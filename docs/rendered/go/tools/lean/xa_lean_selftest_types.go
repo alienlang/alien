@@ -1099,7 +1099,7 @@ func xalStT9aKernelNegs() any {
 // Checks that no interpretation is baked into extraction: concrete callers can supply distinct models.
 // local
 func xalStT9aModelObligations() string {
-	return alCat("\nopen T9AParityTest\n", "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n", "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n", "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n", "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n", "    @aIsBoolMember (testModel false) (.str \"not a bool\") = false := ⟨rfl, rfl⟩\n", "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
+	return alCat("\nopen T9AParityTest\n", "private abbrev testModel (b : Bool) : AValModel := ⟨fun _ _ => aBool b, fun _ => b, fun _ _ => b⟩\n", "theorem st_pid_models : @pidp_check (testModel true) (.int 5) = .int 1 ∧\n", "    @pidp_check (testModel false) (.int 5) = .int 0 := ⟨rfl, rfl⟩\n", "theorem st_unknown_models : @aUnmodelled (testModel true) \"test\" .nil = aTrue ∧\n", "    @aIsBoolMember (testModel false) (.str [110, 111]) = false := ⟨rfl, rfl⟩\n", "#print axioms st_pid_models\n#print axioms st_unknown_models\n")
 }
 
 // Prepares the Wave-T9A `(pid M)`, `(or ...)`, and `&rest` parity self-test (positive file, rejections, and kernel negatives).
@@ -2639,6 +2639,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), nil, usePre)
 		k27 := xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), nil, usePre)
 		k28 := xalStNativePrimReject()
+		k29 := xalStFinishBytes(leanBin, tmpDir, xalStPrepBytes(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2717,7 +2718,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																				return alAnd(
 																																																					k25,
 																																																					func() any {
-																																																						return alAnd(k26, func() any { return alAnd(k27, func() any { return k28 }) })
+																																																						return alAnd(
+																																																							k26,
+																																																							func() any {
+																																																								return alAnd(k27, func() any { return alAnd(k28, func() any { return k29 }) })
+																																																							},
+																																																						)
 																																																					},
 																																																				)
 																																																			},
@@ -2822,6 +2828,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p25 := xalStPrepScannerLiveBypasses(leanBin, tmpDir, true)
 		p26 := xalStPrepT11Intnum(leanBin, tmpDir, true)
 		p27 := xalStPrepT12(leanBin, tmpDir, true)
+		p29 := xalStPrepBytes(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
 			[]any{
 				p9,
@@ -2846,6 +2853,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 				p18,
 				p24,
 				p25,
+				p29,
 			},
 			nil,
 		)
@@ -2878,6 +2886,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, p26, resMap, true)
 		k27 := xalStFinishT12(leanBin, tmpDir, p27, resMap, true)
 		k28 := xalStNativePrimReject()
+		k29 := xalStFinishBytes(leanBin, tmpDir, p29, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2956,7 +2965,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																				return alAnd(
 																																																					k25,
 																																																					func() any {
-																																																						return alAnd(k26, func() any { return alAnd(k27, func() any { return k28 }) })
+																																																						return alAnd(
+																																																							k26,
+																																																							func() any {
+																																																								return alAnd(k27, func() any { return alAnd(k28, func() any { return k29 }) })
+																																																							},
+																																																						)
 																																																					},
 																																																				)
 																																																			},

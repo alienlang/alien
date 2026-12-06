@@ -1384,7 +1384,7 @@ def xal_typed_case_one_key(k, svar, sk):
     elif (al_eq(sk, sym("int")) and numberp(k) and al_truthy(xal_safe_const_for_cmp(k, None))):
         return ("(" + svar + " = " + (("(" + str(k) + " : Int)") if (k < 0) else ("(" + str(k) + " : Int)")) + ")")
     elif (al_eq(sk, sym("str")) and stringp(k)):
-        return ("(" + svar + " = " + xal_lean_str(k) + ")")
+        return ("(" + svar + " = " + xal_lean_bytes(k) + ")")
     elif (al_eq(sk, sym("bool")) and ((k is None) or al_eq(k, True))):
         return ("(" + svar + " = " + ("false" if (k is None) else "true") + ")")
     else:
@@ -1665,7 +1665,7 @@ def xal_typed_match_pat_core(pat, expected_k, bind_k, vt, tenv, top_p, is_last):
             return cons(None, None)
     elif stringp(pat):
         if al_equal(expected_k, sym("str")):
-            return cons(True, [xal_lean_str(pat), vt])
+            return cons(True, [xal_lean_bytes_pat(pat), vt])
         else:
             return cons(None, None)
     elif symbolp(pat):
@@ -1696,7 +1696,7 @@ def xal_typed_match_pat_core(pat, expected_k, bind_k, vt, tenv, top_p, is_last):
             elif (numberp(q) and al_equal(expected_k, sym("int"))):
                 return cons(True, [xal_lean_int(q), vt])
             elif (stringp(q) and al_equal(expected_k, sym("str"))):
-                return cons(True, [xal_lean_str(q), vt])
+                return cons(True, [xal_lean_bytes_pat(q), vt])
             else:
                 return cons(None, None)
         elif ((not (vmap is None)) and (hd in vmap)):
@@ -3304,7 +3304,7 @@ def xal_typed_expr_control(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_
             return None
         elif (al_truthy(xaln_tag_p(r, sym("str"))) and
             (al_eq(hd, sym("len")) or al_eq(hd, sym("string-length")))):
-            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"))
+            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (al_eq(hd, sym("vec-len")) and al_eq(head(r), sym("bvec"))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (((al_eq(hd, sym("length")) or al_eq(hd, sym("len"))) and al_truthy(xal_list_kind_p(head(r)))) or
@@ -3471,7 +3471,7 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
         else:
             return cons(sym("bool"), "false")
     elif stringp(expr):
-        return cons(sym("str"), xal_lean_str(expr))
+        return cons(sym("str"), xal_lean_bytes(expr))
     elif (not (xal_t12_symlit_name(expr) is None)):
         return cons(xal_t12_symset_kind(expr), ("(AVal.sym " + xal_lean_str(xal_t12_symlit_name(expr)) + ")"))
     elif symbolp(expr):

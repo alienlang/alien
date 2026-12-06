@@ -1535,7 +1535,7 @@ pub fn xal_typed_case_one_key(k: Val, svar: Val, sk: Val) -> Val {
             concat("(", k.to_string(), " : Int)")
         }, ")")
     } else if (al_eq(sk, sym("str")) && stringp(k)) {
-        concat("(", svar, " = ", xal_lean_str(k), ")")
+        concat("(", svar, " = ", xal_lean_bytes(k), ")")
     } else if (al_eq(sk, sym("bool")) && (k.is_none() || al_eq(k, true))) {
         concat("(", svar, " = ", (if k.is_none() { "false" } else { "true" }), ")")
     } else {
@@ -1865,7 +1865,7 @@ pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val,
         }
     } else if stringp(pat) {
         if (expected_k == sym("str")) {
-            cons(true, vec![xal_lean_str(pat), vt])
+            cons(true, vec![xal_lean_bytes_pat(pat), vt])
         } else {
             cons(None, None)
         }
@@ -1898,7 +1898,7 @@ pub fn xal_typed_match_pat_core(pat: Val, expected_k: Val, bind_k: Val, vt: Val,
             } else if (numberp(q) && (expected_k == sym("int"))) {
                 cons(true, vec![xal_lean_int(q), vt])
             } else if (stringp(q) && (expected_k == sym("str"))) {
-                cons(true, vec![xal_lean_str(q), vt])
+                cons(true, vec![xal_lean_bytes_pat(q), vt])
             } else {
                 cons(None, None)
             }
@@ -3633,7 +3633,7 @@ fn xal_typed_expr_control(hd: Val, args: Val, len_2: Val, vt: Val, tsigs: Val, t
             None
         } else if (al_truthy(&(xaln_tag_p(r, sym("str")))) &&
             (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length")))) {
-            cons(sym("int"), concat("(Int.ofNat (", tail(r), ").utf8ByteSize)"))
+            cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
         } else if (al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec"))) {
             cons(sym("int"), concat("(Int.ofNat (", tail(r), ").length)"))
         } else if (((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(&(xal_list_kind_p(head(r))))) ||
@@ -3815,7 +3815,7 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             cons(sym("bool"), "false")
         }
     } else if stringp(expr) {
-        cons(sym("str"), xal_lean_str(expr))
+        cons(sym("str"), xal_lean_bytes(expr))
     } else if (!xal_t12_symlit_name(expr).is_none()) {
         cons(xal_t12_symset_kind(expr), concat("(AVal.sym ", xal_lean_str(xal_t12_symlit_name(expr)), ")"))
     } else if symbolp(expr) {

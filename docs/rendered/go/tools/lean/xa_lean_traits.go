@@ -180,6 +180,7 @@ func xalT9cOperandOpP(hn string) bool {
 		alEqual(hn, "fxxor") ||
 		alEqual(hn, "fxshl") ||
 		alEqual(hn, "fxshr") ||
+		alEqual(hn, "fxmulhi") ||
 		alEqual(hn, "fx=") ||
 		alEqual(hn, "fx<") ||
 		alEqual(hn, "fx>") ||

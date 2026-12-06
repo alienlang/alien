@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1088,15 +1088,161 @@ function xalMnormNeededP(e: unknown, pending: readonly unknown[]): boolean {
   }
 }
 
+/** Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form. */
+// local
+function xalRootsDefName(f: unknown): unknown {
+  if ((pairp(f) &&
+    pairp(tail(f)) &&
+    (al_eq(head(f), sym("def")) ||
+      al_eq(head(f), sym("def-")) ||
+      al_eq(head(f), sym("defun")) ||
+      al_eq(head(f), sym("defun-local"))))) {
+    const h = head(tail(f));
+    if (symbolp(h)) {
+      return h;
+    } else if ((pairp(h) && symbolp(head(h)))) {
+      return head(h);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Indexes the definitions of a flattened program by name. */
+// local
+function xalRootsDefMap(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const nm = xalRootsDefName(head(forms));
+    return xalRootsDefMap(tail(forms), ((nm === null) ? acc : mapPut(acc, nm, head(forms))));
+  }
+}
+
+/** Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`. */
+// local
+function xalRootsMatches(root: unknown, keys: unknown, acc: unknown): unknown {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k = al_str(head(keys));
+    const hit = (
+      al_equal(k, root) ||
+      (
+        al_bool((al_len(k) > al_len(root))) &&
+        al_equal(al_sub(k, al_wrap((al_len(k) - al_wrap((al_len(root) + 1n)))), al_len(k)), ("/" + root))
+      )
+    );
+    return xalRootsMatches(root, tail(keys), (al_truthy(hit) ? cons(head(keys), acc) : acc));
+  }
+}
+
+/** Resolves every root to exactly one definition, failing closed on a missing or ambiguous name. */
+// local
+function xalRootsResolveAll(roots: unknown, keys: unknown, acc: unknown): unknown {
+  if ((roots === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const ms = xalRootsMatches(head(roots), keys, null);
+    if ((ms === null)) {
+      return cons(null, ("--roots: no definition named " + head(roots)));
+    } else if ((!(tail(ms) === null))) {
+      return cons(null, ("--roots: ambiguous definition name " + head(roots)));
+    } else {
+      return xalRootsResolveAll(tail(roots), keys, cons(head(ms), acc));
+    }
+  }
+}
+
+/**
+ * Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+ * is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+ */
+// local
+function xalRootsClose(stk: unknown, defs: unknown, keep: unknown): unknown {
+  if ((stk === null)) {
+    return keep;
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if (pairp(x)) {
+      return xalRootsClose(cons(head(x), cons(tail(x), rest)), defs, keep);
+    } else if (vecp(x)) {
+      return xalRootsClose(xalRevAppend(reverse(xalVecToList(x)), rest), defs, keep);
+    } else if ((symbolp(x) && (!(x === null)) && defs.has(x) && (!keep.has(x)))) {
+      return xalRootsClose(cons(defs.get(x), rest), defs, mapPut(keep, x, true));
+    } else {
+      return xalRootsClose(rest, defs, keep);
+    }
+  }
+}
+
+/** Keeps every non-definition form and exactly the definitions reachable from the roots, in source order. */
+// local
+function xalRootsFilter(forms: unknown, keep: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const nm = xalRootsDefName(head(forms));
+    return xalRootsFilter(tail(forms), keep, (((nm === null) || keep.has(nm)) ? cons(head(forms), acc) : acc));
+  }
+}
+
+/**
+ * `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+ * unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+ */
+export function xalRootsPrune(forms: unknown, roots: unknown): unknown {
+  const defs = xalRootsDefMap(forms, new Map());
+  return xalLetOk(
+    (resolved(xalRootsResolveAll(roots, mapKeys(defs), null)))(),
+    (() => {
+      const keep = xalRootsClose(xalListMap(
+        ((k) => {
+          return defs.get(k);
+        }),
+        resolved
+      ), defs, xalRootsMark(resolved, new Map()));
+      const kept = xalRootsFilter(forms, keep, null);
+      if (al_truthy(xalHasNonUtf8P([kept]))) {
+        return cons(null, xalNonUtf8Msg());
+      } else {
+        return cons(true, kept);
+      }
+    })()
+  );
+}
+
+/** Seeds the reachability set with the resolved roots themselves. */
+// local
+function xalRootsMark(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xalRootsMark(tail(names), mapPut(acc, head(names), true));
+  }
+}
+
 /** End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test). */
 export function xalTranslateProgramOpts(forms0: unknown, modName: unknown, usePre: unknown): unknown {
+  return xalTranslateProgramRoots(forms0, modName, usePre, null);
+}
+
+/**
+ * Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+ * before the purity audit, so only the named definitions and their callees must have a Lean model.
+ */
+export function xalTranslateProgramRoots(forms0: unknown, modName: unknown, usePre: unknown, roots: unknown): unknown {
   return xalLetOkOr(
     xalFailMv4,
     (nforms((al_truthy(xalMnormNeededP(forms0, null)) ? xalMnormEval(forms0, null) : cons(true, forms0))))(
       _pc(xalT9cPrecheckRaw(nforms)),
       mforms(xalExpandModules(nforms)),
       tforms(xalT9cDesugar(mforms)),
-      forms(xalExpandThreadForms(tforms)),
+      forms1(xalExpandThreadForms(tforms)),
+      forms(((roots === null) ? cons(true, forms1) : xalRootsPrune(forms1, roots))),
       pinfo(xalVerifyPurityAndParse(forms))
     ),
     (() => {
@@ -3976,7 +4122,8 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
     al_equal(hn, "fxor") ||
     al_equal(hn, "fxxor") ||
     al_equal(hn, "fxshl") ||
-    al_equal(hn, "fxshr"))) {
+    al_equal(hn, "fxshr") ||
+    al_equal(hn, "fxmulhi"))) {
     if ((al_eq(al_at(ctx, 6n), sym("check")) && (!al_truthy(xalT9cAllKnownP(atys))))) {
       return null;
     } else {

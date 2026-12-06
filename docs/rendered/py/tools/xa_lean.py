@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 14 fns, 0 structs | 6 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -46,6 +46,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -143,6 +146,7 @@ def xal_print_help():
     print("  --file <in.aln>      Input pure Alien source file to translate")
     print("  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
+    print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
     print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
     print("  --stats              Print LEAN stats line")
@@ -199,6 +203,8 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
             return xal_take_str(a, rest, opts, "out")
         elif al_equal(a, "--module"):
             return xal_take_str(a, rest, opts, "module")
+        elif al_equal(a, "--roots"):
+            return xal_take_str(a, rest, opts, "roots")
         elif al_equal(a, "--lean"):
             return xal_take_str(a, rest, opts, "lean")
         elif al_equal(a, "--jobs"):
@@ -216,6 +222,30 @@ def xal_parse_args_loop(args: XalStrlist, opts: dict[str, Any]) -> XalRespair:
 def xal_format_stats(dcnt, pure_ok, lcnt, ms):
     return ("LEAN defuns=" + str(dcnt) + " pure_ok=" + ("t" if al_truthy(pure_ok) else "nil") + " lean_lines=" + str(lcnt) + " ms=" + str(ms))
 
+# Splits a `--roots` value at commas, dropping empty segments.
+# local
+def xal_split_commas(s: str, i: int, start: int, acc: list[str]) -> list[str]:
+    if al_num_eq(i, al_len(s)):
+        return reverse((cons(al_sub(s, start, i), acc) if (i > start) else acc))
+    elif al_num_eq(al_at(s, i), 44):
+        return xal_split_commas(s, al_wrap((i + 1)), al_wrap((i + 1)), (cons(al_sub(s, start, i), acc) if (i > start) else acc))
+    else:
+        return xal_split_commas(s, al_wrap((i + 1)), start, acc)
+
+# Parses for `--roots` slicing: the f64 check runs now, the non-UTF-8 check after pruning (xal-roots-prune).
+# local
+def xal_parse_lisp_for_roots(src: str) -> XalRespair:
+    r = try_parse_lisp(src)
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return cons(None, ("parse error: " + str(al_at(r, 1))))
+    elif al_truthy(xal_has_f64_p([al_at(r, 1)])):
+        return cons(
+            None,
+            "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)"
+        )
+    else:
+        return cons(True, al_at(r, 1))
+
 # Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
 # !caps: (!io !fs)
 def xal_run_extract_file(opts: dict[str, Any]) -> int:
@@ -226,14 +256,17 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
         return xal_err(("input file not found: " + in_path))
     else:
         t0 = sys_time_ns()
-        pres = xal_parse_lisp_guarded(read_file(in_path))
+        roots_s = al_map_get_or(opts, "roots", None)
+        roots = (None if (roots_s is None) else xal_split_commas(roots_s, 0, 0, None))
+        src = read_file(in_path)
+        pres = (cons(None, "--roots needs at least one name") if ((not (roots_s is None)) and (roots is None)) else (xal_parse_lisp_guarded(src) if (roots is None) else xal_parse_lisp_for_roots(src)))
         if (head(pres) is None):
             return xal_err(("parse error in " + in_path + ": " + tail(pres)))
         else:
             mod_name = al_map_get_or(opts, "module", "AlienExtracted")
             out_path = al_map_get_or(opts, "out", None)
             want_stats = al_map_get_or(opts, "stats", None)
-            ok, res, dcnt, lcnt = xal_translate_program(tail(pres), mod_name)
+            ok, res, dcnt, lcnt = xal_translate_program_roots(tail(pres), mod_name, None, roots)
             if (ok is None):
                 return xal_err(res)
             else:

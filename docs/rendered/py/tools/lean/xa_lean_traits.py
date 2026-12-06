@@ -84,30 +84,33 @@ def xal_t9c_operand_op_p(hn: str) -> bool:
                                 (
                                     al_equal(hn, "fxshr") or
                                     (
-                                        al_equal(hn, "fx=") or
+                                        al_equal(hn, "fxmulhi") or
                                         (
-                                            al_equal(hn, "fx<") or
+                                            al_equal(hn, "fx=") or
                                             (
-                                                al_equal(hn, "fx>") or
+                                                al_equal(hn, "fx<") or
                                                 (
-                                                    al_equal(hn, "fx<=") or
+                                                    al_equal(hn, "fx>") or
                                                     (
-                                                        al_equal(hn, "fx>=") or
+                                                        al_equal(hn, "fx<=") or
                                                         (
-                                                            al_equal(hn, "+") or
+                                                            al_equal(hn, "fx>=") or
                                                             (
-                                                                al_equal(hn, "-") or
+                                                                al_equal(hn, "+") or
                                                                 (
-                                                                    al_equal(hn, "*") or
+                                                                    al_equal(hn, "-") or
                                                                     (
-                                                                        al_equal(hn, "<") or
+                                                                        al_equal(hn, "*") or
                                                                         (
-                                                                            al_equal(hn, ">") or
+                                                                            al_equal(hn, "<") or
                                                                             (
-                                                                                al_equal(hn, "<=") or
+                                                                                al_equal(hn, ">") or
                                                                                 (
-                                                                                    al_equal(hn, ">=") or
-                                                                                    (al_equal(hn, "cat") or (al_equal(hn, "string-append") or al_equal(hn, "string-length")))
+                                                                                    al_equal(hn, "<=") or
+                                                                                    (
+                                                                                        al_equal(hn, ">=") or
+                                                                                        (al_equal(hn, "cat") or (al_equal(hn, "string-append") or al_equal(hn, "string-length")))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

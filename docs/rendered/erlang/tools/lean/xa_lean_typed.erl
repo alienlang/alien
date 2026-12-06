@@ -1763,7 +1763,7 @@ xal_typed_case_one_key(K, Svar, Sk) ->
     false -> ("(" ++ al_str(K) ++ " : Int)")
 end ++ ")");
             false -> case ((Sk =:= str) andalso is_list(K)) of
-                true -> ("(" ++ Svar ++ " = " ++ xal_lean_str(K) ++ ")");
+                true -> ("(" ++ Svar ++ " = " ++ xal_lean_bytes(K) ++ ")");
                 false -> case ((Sk =:= bool) andalso ((K =:= nil orelse K =:= []) orelse (K =:= true))) of
                     true -> ("(" ++ Svar ++ " = " ++ case (K =:= nil orelse K =:= []) of
     true -> "false";
@@ -2131,7 +2131,7 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                         end;
                         false -> case is_list(Pat) of
                             true -> case (ExpectedK =:= str) of
-                                true -> al_cons(true, al_vec([xal_lean_str(Pat), Vt]));
+                                true -> al_cons(true, al_vec([xal_lean_bytes_pat(Pat), Vt]));
                                 false -> [nil]
                             end;
                             false -> case is_atom(Pat) of
@@ -2165,7 +2165,7 @@ xal_typed_match_pat_core(Pat, ExpectedK, BindK, Vt, Tenv, TopP, IsLast) ->
                                                 false -> case (is_number(Q) andalso (ExpectedK =:= int)) of
                                                     true -> al_cons(true, al_vec([xal_lean_int(Q), Vt]));
                                                     false -> case (is_list(Q) andalso (ExpectedK =:= str)) of
-                                                        true -> al_cons(true, al_vec([xal_lean_str(Q), Vt]));
+                                                        true -> al_cons(true, al_vec([xal_lean_bytes_pat(Q), Vt]));
                                                         false -> [nil]
                                                     end
                                                 end
@@ -4184,7 +4184,7 @@ end);
             case (R_1 =:= nil orelse R_1 =:= []) of
                 true -> nil;
                 false -> case (al_truthy(xaln_tag_p(R_1, str)) andalso ((Hd =:= len) orelse (Hd =:= 'string-length'))) of
-                    true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").utf8ByteSize)"));
+                    true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
                     false -> case ((Hd =:= 'vec-len') andalso (al_car(R_1) =:= bvec)) of
                         true -> al_cons(int, ("(Int.ofNat (" ++ al_cdr(R_1) ++ ").length)"));
                         false -> case ((((Hd =:= length) orelse (Hd =:= len)) andalso al_truthy(xal_list_kind_p(al_car(R_1)))) orelse
@@ -4384,7 +4384,7 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                     false -> al_cons(bool, "false")
                 end;
                 false -> case is_list(Expr) of
-                    true -> al_cons(str, xal_lean_str(Expr));
+                    true -> al_cons(str, xal_lean_bytes(Expr));
                     false -> case (not al_null(xal_t12_symlit_name(Expr))) of
                         true -> al_cons(xal_t12_symset_kind(Expr), ("(AVal.sym " ++ xal_lean_str(xal_t12_symlit_name(Expr)) ++ ")"));
                         false -> case is_atom(Expr) of

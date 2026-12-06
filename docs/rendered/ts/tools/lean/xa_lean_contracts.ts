@@ -1059,7 +1059,7 @@ function xalContractTermControl(hd: unknown, args: unknown, len_2: unknown, vt: 
       return null;
     } else if ((al_truthy(xalnTagP(r, sym("str"))) &&
       (al_eq(hd, sym("len")) || al_eq(hd, sym("string-length"))))) {
-      return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"));
+      return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
     } else if ((al_eq(hd, sym("vec-len")) && al_eq(head(r), sym("bvec")))) {
       return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"));
     } else if ((((al_eq(hd, sym("length")) || al_eq(hd, sym("len"))) && al_truthy(xalListKindP(head(r)))) ||
@@ -1186,7 +1186,7 @@ export function xalContractTermCore(expr: unknown, vt: unknown, tsigs: unknown, 
       return cons(sym("bool"), "false");
     }
   } else if (stringp(expr)) {
-    return cons(sym("str"), xalLeanStr(expr));
+    return cons(sym("str"), xalLeanBytes(expr));
   } else if ((!(xalT12SymlitName(expr) === null))) {
     return cons(xalT12SymsetKind(expr), ("(AVal.sym " + xalLeanStr(xalT12SymlitName(expr)) + ")"));
   } else if (symbolp(expr)) {
