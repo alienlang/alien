@@ -176,11 +176,47 @@
 ;; -g checks
 ;; ---------------------------------------------------------------------------
 
+;; True when `ln` is a readelf `DW_AT_name` attribute line whose value equals `want`
+;; (agnostic to binutils readelf column padding between `DW_AT_name` and `:`).
+(def- dw-name-line-p ((ln str) (want str)) -> bool
+  (let ((k (string-find ln "DW_AT_name" 0)))
+    (if (or (fx< k 0) (and (fx> k 0) (not (equal (s/trim (sub ln (fx- k 1) k)) ""))))
+      nil
+      (let ((c (string-find ln ":" (fx+ k 10))))
+        (if (or (fx< c 0) (not (equal (s/trim (sub ln (fx+ k 10) c)) "")))
+          nil
+          (let ((rest (s/trim (sub ln (fx+ c 1) (len ln)))))
+            (or (equal rest want)
+                (and (s/starts-with rest "(") (s/ends-with rest (cat "): " want))))))))))
+
+;; True when any line of `lines` carries `DW_AT_name` equal to `want`.
+(def- has-dw-name-p ((lines StrList) (want str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((dw-name-line-p (car lines) want) t)
+    (t (has-dw-name-p (cdr lines) want))))
+
+;; True when every name in `wants` appears as a `DW_AT_name` line in `lines`.
+(def- all-dw-names-p ((lines StrList) (wants StrList)) -> bool
+  (cond
+    ((null wants) t)
+    ((has-dw-name-p lines (car wants)) (all-dw-names-p lines (cdr wants)))
+    (t nil)))
+
+;; First few `DW_AT_name` lines from `lines` for concise failure diagnostics.
+(def- dw-name-sample ((lines StrList) (lim i64) (acc StrList)) -> str
+  (cond
+    ((or (null lines) (fx<= lim 0)) (string-join (reverse acc) " | "))
+    ((s/contains (car lines) "DW_AT_name")
+     (dw-name-sample (cdr lines) (fx- lim 1) (cons (s/trim (car lines)) acc)))
+    (t (dw-name-sample (cdr lines) lim acc))))
+
 ;; readelf checks of a `-g` ACR binary: CU, subprograms with formal parameters, statement lines, CFI, location lists
 ;; (x86-64), and runtime + program `.symtab` entries.
 (def- dwarf-checks ((tly Tally) (ctx Ctx) (tag str) (bin str) (src str)) -> Tally (!io !fs-ro !exec)
   (let* ((a64-p (equal tag "a64"))
          (info (readelf ctx (list "--debug-dump=info") bin))
+         (info-lines (s/split-lines info))
          (line (readelf ctx (list "--debug-dump=decodedline") bin))
          (frames (readelf ctx (list "--debug-dump=frames") bin))
          (loc (readelf ctx (list "--debug-dump=loc") bin))
@@ -188,10 +224,11 @@
          (tramp (if a64-p "rt_acr_a64_ctx_trampoline" "rt_acr_ctx_trampoline"))
          (t1 (chk tly (cat "-g .debug_info: program CU, worker-sum / worker-loop" (if a64-p "" " with formal parameters")
                            ", runtime rt_acr_spawn [" tag "]")
-               (and (all-in-p info (list (cat "DW_AT_name        : " src) "DW_AT_name        : worker-sum"
-                                         "DW_AT_name        : worker-loop" "DW_AT_name        : rt_acr_spawn"))
-                    (or a64-p (all-in-p info (list "DW_TAG_formal_parameter" ": lo" ": hi" ": acc" ": parent" ": scale"))))
-               (s/trunc info 300 "...")))
+               (and (all-dw-names-p info-lines (list src "worker-sum" "worker-loop" "rt_acr_spawn"))
+                    (or a64-p
+                        (and (s/contains info "DW_TAG_formal_parameter")
+                             (all-dw-names-p info-lines (list "lo" "hi" "acc" "parent" "scale")))))
+               (cat (dw-name-sample info-lines 6 nil) " || " (s/trunc info 160 "..."))))
          (t2 (chk t1 (cat "-g .debug_line: program rows (statement lines on x86-64) [" tag "]")
                (fx>= (count-in line (cat src " ") 0 0) (if a64-p 3 8))
                (s/trunc line 300 "...")))
@@ -263,12 +300,13 @@
          (t2 (chk t1 "--acr --acr-rt-qos -O2 -g builds and runs"
                (and (fx= (at rq 0) 0) (equal (s/trim (at (run-bin ctx nil b) 1)) "sum=2550")) (both rq)))
          (rm (build ctx (list "-g" "--debug-prefix-map" (cat (at ctx 2) "=/t64src")) src b))
-         (info (if (and (fx= (at rm 0) 0) (not (null (at ctx 3)))) (readelf ctx (list "--debug-dump=info") b) "")))
+         (info (if (and (fx= (at rm 0) 0) (not (null (at ctx 3)))) (readelf ctx (list "--debug-dump=info") b) ""))
+         (info-lines (s/split-lines info)))
     (if (null (at ctx 3))
       (skip t2 "--acr -g --debug-prefix-map remaps the CU name" "readelf")
       (chk t2 "--acr -g --debug-prefix-map remaps the CU name"
-        (and (s/contains info "DW_AT_name        : /t64src/act.aln") (not (s/contains info src)))
-        (both rm)))))
+        (and (has-dw-name-p info-lines "/t64src/act.aln") (not (s/contains info src)))
+        (cat (dw-name-sample info-lines 4 nil) " || " (both rm))))))
 
 ;; ---------------------------------------------------------------------------
 ;; --caps and --check-contracts
