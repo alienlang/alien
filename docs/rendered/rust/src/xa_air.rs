@@ -1645,6 +1645,8 @@ pub fn xa_air_op_info_l_fl(op: Val) -> Val {
         vec!["l", "op", 1, 1, 0, 0]
     } else if (op == "l.fma") {
         vec!["l", "op", 3, 3, 0, 0]
+    } else if (op == "l.fmsub") {
+        vec!["l", "op", 3, 3, 0, 0]
     } else if (op == "l.fcmp") {
         vec!["l", "op", 2, 3, 0, 0]
     } else if (op == "l.fence") {
@@ -1846,8 +1848,6 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
     } else if (op == "v.broadcast") {
         vec!["l", "op", 1, 2, 0, 0]
     } else if (op == "v.cmpeq") {
-        vec!["l", "op", 2, 2, 0, 0]
-    } else if (op == "v.cmpgt") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.movemask") {
         vec!["l", "op", 1, 2, 0, 0]

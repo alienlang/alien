@@ -212,12 +212,16 @@ public final class AlienJniBridge {
     public static final int SLAB_TIER_COMPACT = 1;
     /** Feed slab (<8 MiB) for virtualized lists up to 2^24 logical rows. */
     public static final int SLAB_TIER_FEED    = 2;
+    /** Widget slab (<1 MiB, ALIEN-UI-DESIGN §3.1) for embedded widgets/cards. */
+    public static final int SLAB_TIER_WIDGET  = 3;
 
     /* 12 core EXP-MOBILE §5.2 JNI methods */
     public static native long    nativeCreate(int hostPolicyMask);
     /** feat-compact-slab: create with an explicit slab tier (see SLAB_TIER_*).
      * Unknown tier values fall back to SLAB_TIER_MAX. */
     public static native long    nativeCreateWithTier(int hostPolicyMask, int tier);
+    /** AM_PROFILE_UI_V1: create with explicit slab tier and profile (0=LEGACY, 1=WAVE3, 2=UI_V1). */
+    public static native long    nativeCreateWithTierProfile(int hostPolicyMask, int tier, int profile);
     public static native int     nativeLoadBytecode(long handle, byte[] ambc);
     public static native int     nativeRegisterAot(long handle, String moduleName);
     public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev,

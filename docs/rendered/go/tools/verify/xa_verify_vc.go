@@ -386,7 +386,8 @@ func xanIdsKey(ids any, acc any) any {
 }
 
 // Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
-func xanStApp(st any, opKey any, op any, argIds any, kind any) any {
+func xanStApp(st any, opKey any, op any, argIds any, kind0 any) any {
+	kind := xanT12TermKindView(kind0)
 	key := alCat(opKey, ":", formatSexp(kind), "(", xanIdsKey(argIds, nil), ")")
 	return xanStAllocCached(st, key, []any{alSym("app"), op, argIds, kind})
 }
@@ -1084,8 +1085,9 @@ func xanBindTparams(tps any, ks any, m any) any {
 
 // Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
 // binds through its validated shape; trust is tracked on values, never inside type arguments).
-func xanUnifyOne(fty any, ak0 any, tpSet any, bind any) any {
+func xanUnifyOne(fty0 any, ak0 any, tpSet any, bind any) any {
 	ak := xanStripUtd(ak0)
+	fty := xanT12FtyBase(fty0)
 	if (symbolp(fty) && alHas(tpSet, fty)) {
 		if alHas(bind, fty) {
 			prev := alGet(bind, fty)
@@ -1869,6 +1871,8 @@ func xanKindDecidableEqP(k any, smap any, dmap any, seen any) any {
 		alEq(k, alSym("i32vec")) ||
 		alEq(k, alSym("u8vec"))) {
 		return true
+	} else if alTruthy(xanT12SymsetKP(k)) {
+		return true
 	} else if (alEq(k, alSym("float")) ||
 		alEq(k, alSym("num")) ||
 		alEq(k, alSym("f32vec")) ||
@@ -1931,13 +1935,32 @@ func xanKindRuntimeEqualP(k any) any {
 	return alOr(
 		xanIntKP(k),
 		func() any {
-			return (alEq(k, alSym("bool")) ||
-				alEq(k, alSym("str")) ||
-				alEq(k, alSym("sym")) ||
-				alEq(k, alSym("empty-list")) ||
-				alEq(k, alSym("i64vec")) ||
-				alEq(k, alSym("i32vec")) ||
-				alEq(k, alSym("u8vec")))
+			return alOr(
+				alEq(k, alSym("bool")),
+				func() any {
+					return alOr(
+						alEq(k, alSym("str")),
+						func() any {
+							return alOr(
+								alEq(k, alSym("sym")),
+								func() any {
+									return alOr(
+										alEq(k, alSym("empty-list")),
+										func() any {
+											return alOr(
+												xanT12SymsetKP(k),
+												func() any {
+													return (alEq(k, alSym("i64vec")) || alEq(k, alSym("i32vec")) || alEq(k, alSym("u8vec")))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 }
@@ -2009,7 +2032,7 @@ func xanVcCondEqBrs(brs any, tacc any, facc any) any {
 			)
 		} else if (((alEq(ka, alSym("bool")) || alEq(ka, alSym("null"))) &&
 				(alEq(kb, alSym("bool")) || alEq(kb, alSym("null")))) ||
-			(alEq(ka, alSym("sym")) && alEq(kb, alSym("sym")))) {
+			(alEq(xanT12SymView(ka), alSym("sym")) && alEq(xanT12SymView(kb), alSym("sym")))) {
 			return xanVcCondEqBrs(
 				alTail(brs),
 				alCons(xanStAddTeq(st0, a, v2), tacc),
@@ -2034,7 +2057,9 @@ func xanAllNonnullValidatedP(ks any) any {
 
 // Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 func xanNonnullValidatedKindP(k any) any {
-	if (alTruthy(xanIntKP(k)) ||
+	if alTruthy(xanT12SymsetKP(k)) {
+		return true
+	} else if (alTruthy(xanIntKP(k)) ||
 		alEq(k, alSym("num")) ||
 		alEq(k, alSym("float")) ||
 		alEq(k, alSym("str")) ||
@@ -2236,6 +2261,8 @@ func xanPredKindMatch(op any, k any) any {
 	} else if alEq(op, alSym("symbolp")) {
 		if alEq(k, alSym("sym")) {
 			return alSym("yes")
+		} else if alTruthy(xanT12SymsetKP(k)) {
+			return alSym("yes")
 		} else if alEq(k, alSym("bool")) {
 			return alSym("maybe")
 		} else {
@@ -2405,6 +2432,8 @@ func xanKindDisjointTag(k any) any {
 	} else if alEq(k, alSym("str")) {
 		return 2
 	} else if alEq(k, alSym("sym")) {
+		return 3
+	} else if alTruthy(xanT12SymsetKP(k)) {
 		return 3
 	} else if alEq(k, alSym("float")) {
 		return 4
@@ -3946,7 +3975,7 @@ func xanVcAllocAdtFields(pats any, fks any, st any, acc any) any {
 		return alCons(reverse(acc), st)
 	} else {
 		fk := alHead(fks)
-		ar := xanStAllocFresh(st, []any{alSym("var"), "__adt_f", fk})
+		ar := xanStAllocFresh(st, []any{alSym("var"), "__adt_f", xanT12TermKindView(fk)})
 		return xanVcAllocAdtFields(alTail(pats), alTail(fks), alTail(ar), alCons(alHead(ar), acc))
 	}
 }

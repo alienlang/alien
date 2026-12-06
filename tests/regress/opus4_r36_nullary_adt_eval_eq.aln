@@ -1,7 +1,8 @@
 ;; regress: modes=o1,o2,gc64k,eval,notc
 ;; Opus-4 R36: a 0-field ADT constructor yields one shared singleton per variant in compiled code (fae45d4a lowers it
 ;; to a static vector literal), so alien-eval must return the same object too: `eq` on two `(Public)` calls is t in
-;; every mode, distinct variants and field-carrying variants stay distinct, and a vec-set copy never aliases it.
+;; every mode, distinct variants and field-carrying variants stay distinct, and a vec-set copy never aliases it
+;; (the copy goes through `r36-hide`, since Wave-T12 seals writes into a statically typed ADT value).
 
 (data r36-verdict (r36-public) (r36-private) (r36-unknown))
 (data r36-opt (r36-some x) (r36-none))
@@ -13,7 +14,7 @@
 (def main ()
   (let* ((p (r36-public))
          (q (r36-hide (r36-public)))
-         (c (vec-set p 0 7)))
+         (c (vec-set (r36-hide p) 0 7)))
     (list (eq p q) (eq (r36-none) (r36-hide (r36-none))) (eq (r36-unknown) (r36-unknown))
           (eq (r36-public) (r36-private)) (eq (r36-some 1) (r36-some 1)) (equal (r36-some 1) (r36-some 1))
           (eq c p) (fx= (vec-ref c 0) 7) (r36-public-p (r36-hide (r36-public))) (r36-public-p c))))

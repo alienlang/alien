@@ -181,8 +181,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 48))
-                (xar-err (cat "invalid --st-case index (expected 1..48): " sidx)))
+               ((or (fx< idx 1) (fx> idx 49))
+                (xar-err (cat "invalid --st-case index (expected 1..49): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

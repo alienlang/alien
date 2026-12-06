@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: a `t` catch-all still covers the members no arm names.
+(def route ((m (or 'get 'post 'put))) -> i64 (case m ((get) 1) (t 0)))
+(def main () -> i64 (+ (route 'get) (+ (route 'post) (route 'put))))

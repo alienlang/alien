@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 110 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 57 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -268,6 +268,17 @@ def xac_air_full_prof_args(opts: XacOpts) -> str:
     trace_enc = ("nil" if (trace_raw is None) else xac_lisp_str(trace_raw))
     return ("(" + xac_lisp_str(al_map_get_or(opts, "caps", "all")) + " " + ("nil " if al_truthy(opts.get("no-shake")) else "t ") + ("t " if al_truthy(opts.get("profile")) else "nil ") + "t " + ("t " if al_truthy(opts.get("o2")) else "nil ") + ("t " if al_truthy(opts.get("check-contracts")) else "nil ") + trace_enc + ")")
 
+# Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
+# local
+def xac_a64_lse_flag(opts: XacOpts) -> Any:
+    v = opts.get("a64-lse")
+    if al_equal(v, "on"):
+        return "--a64-lse"
+    elif al_equal(v, "off"):
+        return "--no-a64-lse"
+    else:
+        return None
+
 # Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 # the `*-full-prof` entry with the flag argument list.
 # !caps: !exec
@@ -296,7 +307,9 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             if al_truthy(xac_pos_uint_str(gcsz_s))
             else ["--out-elf", bin_path]
         )
-        tail_2 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else (append(tail0, ["--strict-types"]) if al_truthy(opts.get("strict-types")) else tail0))
+        tail1 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else (append(tail0, ["--strict-types"]) if al_truthy(opts.get("strict-types")) else tail0))
+        lse_f = (xac_a64_lse_flag(opts) if al_truthy(is_a64) else None)
+        tail_2 = (append(tail1, ["--", lse_f]) if (not (lse_f is None)) else tail1)
         cmd = ((
             lambda coop:
                 (
@@ -602,7 +615,9 @@ def xac_apple_acr_obj_argv(opts: XacOpts, compiler: str, obj_path: str) -> XacSt
     r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"))
     r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"))
     r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"))
-    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2c)
+    lse_f = (xac_a64_lse_flag(opts) if al_truthy(xac_any_a64_target_p(opts)) else None)
+    r2d = (cons(lse_f, r2c) if (not (lse_f is None)) else r2c)
+    r3 = cons(("-O2" if al_truthy(opts.get("o2")) else "-O1"), r2d)
     r4 = xac_push_opt_kv(r3, "--file", opts.get("file"))
     return reverse(r4)
 
@@ -639,11 +654,13 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     r8 = (cons("--no-typecheck", r7) if al_truthy(opts.get("no-typecheck")) else (cons("--strict-types", r7) if al_truthy(opts.get("strict-types")) else r7))
     r9 = cons(("--no-shake" if al_truthy(opts.get("no-shake")) else "--shake"), r8)
     r10 = xac_push_opt_flag(r9, "--check-contracts", opts.get("check-contracts"))
+    lse_f = xac_a64_lse_flag(opts)
+    r10a = (cons(lse_f, r10) if (not (lse_f is None)) else r10)
     man = opts.get("manifest")
     r11 = (
-        xac_push_opt_kv(r10, "--aln-manifest", man)
+        xac_push_opt_kv(r10a, "--aln-manifest", man)
         if (not (man is None))
-        else xac_push_opt_kv(r10, "--file", opts.get("file"))
+        else xac_push_opt_kv(r10a, "--file", opts.get("file"))
     )
     return reverse(r11)
 

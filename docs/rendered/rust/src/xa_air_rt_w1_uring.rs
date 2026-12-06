@@ -124,12 +124,16 @@ pub fn xa_air_rt_w1u_fd_mmap_ro_routine() -> Val {
                         vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -22, 3]]]
                     ],
                     vec![
-                        sym("let"),
-                        vec![vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 8]]],
+                        sym("let*"),
+                        vec![
+                            vec![sym("st_mode"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 0]],
+                            vec![sym("st_size"), sym("i64"), vec![sym("load"), sym("i64"), sym("st"), 8]]
+                        ],
                         vec![
                             sym("if"),
                             vec![
                                 sym("or"),
+                                vec![sym("!="), vec![sym("and"), sym("st_mode"), 61440], 32768],
                                 vec![sym("<="), sym("st_size"), 0],
                                 vec![sym("u>"), sym("moff"), sym("st_size")],
                                 vec![sym("u>"), sym("mlen"), vec![sym("-"), sym("st_size"), sym("moff")]]

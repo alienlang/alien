@@ -1,0 +1,16 @@
+;; regress: modes=notc
+;; Wave-T12 merge review Core-C2: closed-world elision replaces a proven struct parameter's type with
+;; untyped `0` before rebuilding the body. A closed-world proof covers a value's KIND and never its length
+;; (`(S tup nil)` and `(O . "f64-vec")` carry no count at all), so zeroing a type that carries a shared
+;; symbolic length would erase that parameter's entry length guard and the anchor every later parameter of
+;; the group compares against. Such a type is now never zeroed. `--no-typecheck` is the tier that reaches a
+;; `def-` call site whose argument kind is provable while its length is not, so it is the tier that pins it.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def- (pick N) ((a (vec i64 N)) (b (vec i64 N))) -> i64 (fx+ (at a 0) (at b 0)))
+(def- (dotn N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+(def main () !try
+  (list (pick (vec 1 2) (vec 3 4))
+        (rt-msg (xa-try (lambda () (pick (vec 1 2) (vec 1 2 3 4)))))
+        (dotn (f64-vec-from-list (list 1.0 2.0)) (f64-vec-from-list (list 3.0 4.0)))
+        (rt-msg (xa-try (lambda () (dotn (f64-vec-from-list (list 1.0 2.0))
+                                         (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))))))

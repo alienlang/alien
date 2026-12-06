@@ -1293,7 +1293,11 @@ function xarIsTypeExprListCtxP(xs, stbl, tpset, modCtx) {
  * compound, or user type).
  */
 function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
-  if (symbolp(ty)) {
+  if (al_truthy(xarT12SymLitP(ty))) {
+    return true;
+  } else if (al_truthy(xarT12RefineP(ty, stbl, modCtx))) {
+    return true;
+  } else if (symbolp(ty)) {
     const [isb, nm] = xarStripBang(stringDowncase(al_str(ty)));
     if (al_truthy(isb)) {
       return al_or(
@@ -1320,19 +1324,39 @@ function xarIsTypeExprCtxP(ty, stbl, tpset, modCtx) {
     const n = xarProperListLen(args);
     if ((al_truthy(isb) && al_equal(hn, "vec"))) {
       return (
-        ((n === 1n) || ((n === 2n) && (xarVecTailLen(args) >= 0n)))
+        al_truthy((
+          (n === 1n)
+            ? true
+            : (
+              (n === 2n)
+                ? ((xarVecTailLen(args) >= 0n) ? true : xarT12LenVarP(head(tail(args)), stbl, tpset))
+                : null
+            )
+        ))
           ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx)
           : null
       );
     } else if ((al_truthy(isb) && al_equal(hn, "map"))) {
       return ((n === 2n) ? xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) : null);
     } else if (al_truthy(xarPrimVecHeadP(hn))) {
-      return (al_bool((n === 1n)) && al_bool((xarPrimVecLen(args) >= 0n)));
+      return (
+        (n === 1n)
+          ? ((xarPrimVecLen(args) >= 0n) ? true : xarT12LenVarP(head(args), stbl, tpset))
+          : null
+      );
     } else if (al_truthy(isb)) {
       return null;
     } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
       return (
-        ((n === 1n) || ((n === 2n) && (xarVecTailLen(args) >= 0n)))
+        al_truthy((
+          (n === 1n)
+            ? true
+            : (
+              (n === 2n)
+                ? ((xarVecTailLen(args) >= 0n) ? true : xarT12LenVarP(head(tail(args)), stbl, tpset))
+                : null
+            )
+        ))
           ? xarIsTypeExprCtxP(head(args), stbl, tpset, modCtx)
           : null
       );
@@ -1794,6 +1818,10 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
         : xarRenderTypeIn(sym("any"), lang, kw, env, stblSub)
     );
     const vlen = (al_equal(hn, "list") ? -1n : xarVecTailLen(args));
+    const slen = xarT12LenIdent(
+      (al_equal(hn, "list") ? "" : xarT12VecTailLenSym(args, stbl, xarEffTpset(null, stbl))),
+      kw
+    );
     const tsArr = (
       ((al_truthy(xarStrContainsP(elem, "=>")) ||
           al_truthy(xarStrContainsP(elem, " | ")) ||
@@ -1803,7 +1831,9 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
         ? ("readonly (" + elem + ")[]")
         : ("readonly " + elem + "[]")
     );
-    if ((vlen < 0n)) {
+    if ((al_len(slen) > 0n)) {
+      return xarT12SymLenStr("", elem, tsArr, slen, lang, null);
+    } else if ((vlen < 0n)) {
       return xarLangCase(lang, ("list[" + elem + "]"), tsArr, ("Vec<" + elem + ">"));
     } else if (al_equal(lang, "py")) {
       return ("Annotated[list[" + elem + "], " + al_str(vlen) + "]");
@@ -1816,8 +1846,11 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
     }
   } else if (al_truthy(xarPrimVecHeadP(hn))) {
     const vlen = xarPrimVecLen(args);
+    const slen = xarT12LenIdent(xarT12PrimVecLenSym(args, stbl, xarEffTpset(null, stbl)), kw);
     const base = xarRenderTypeIn(head(ty), lang, kw, env, stbl);
-    if ((vlen < 0n)) {
+    if ((al_len(slen) > 0n)) {
+      return xarT12SymLenStr(base, "", "", slen, lang, true);
+    } else if ((vlen < 0n)) {
       return base;
     } else if (al_equal(lang, "py")) {
       return ("Annotated[" + base + ", " + al_str(vlen) + "]");
@@ -1899,20 +1932,7 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
       return xarRenderTypeIn(sym("any"), lang, kw, env, stbl);
     }
   } else if (al_equal(hn, "or")) {
-    const ts = xarDedupStrs(xarRenderTypeListIn(xarFlattenOrArgs(args), lang, kw, env, stblSub, null));
-    if ((ts === null)) {
-      return xarRenderTypeIn(sym("any"), lang, kw, env, stblSub);
-    } else if ((tail(ts) === null)) {
-      return head(ts);
-    } else if (al_equal(lang, "py")) {
-      return stringJoin(ts, " | ");
-    } else if (al_equal(lang, "js")) {
-      return ("(" + stringJoin(ts, " | ") + ")");
-    } else if (al_equal(lang, "ts")) {
-      return stringJoin(ts, " | ");
-    } else {
-      return ("AlienVal<(" + stringJoin(ts, ", ") + ")>");
-    }
+    return xarT12OrStr(args, lang, kw, env, stblSub);
   } else if (al_equal(hn, "pid")) {
     if (pairp(args)) {
       const m = xarRenderTypeIn(head(args), lang, kw, env, stblSub);
@@ -1944,7 +1964,15 @@ function xarRenderTypeApplication(ty, lang, kw, env, stbl) {
 /** Normalize Alien type syntax and select the shared target's atomic or applied type renderer. */
 function xarRenderTypeIn(ty0, lang, kw, env, stbl) {
   const ty = xarCanonOrNilTy(ty0);
-  if (symbolp(ty)) {
+  if (al_truthy(xarT12SymLitP(ty))) {
+    return xarT12SymUnionStr([xarT12SymLitName(ty)], lang);
+  } else if (al_truthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env)))) {
+    return xarT12RefineDecorate(
+      xarRenderTypeIn(xarT12RefineBase(ty), lang, kw, env, stbl),
+      xarT12RefineNote(ty),
+      lang
+    );
+  } else if (symbolp(ty)) {
     return xarRenderTypeSymbol(ty, lang, kw, env, stbl);
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     return xarRenderTypeApplication(ty, lang, kw, env, stbl);
@@ -4027,10 +4055,13 @@ function xarSizedVecFormP(f, stbl, tpset) {
                         const [_isb, hn] = xarStripBang(stringDowncase(al_str(head(f))));
                         const args = tail(f);
                         if (al_truthy(xarPrimVecHeadP(hn))) {
-                          return al_bool((xarPrimVecLen(args) >= 0n));
+                          return (
+                            al_bool((xarPrimVecLen(args) >= 0n)) ||
+                            al_bool((al_len(xarT12PrimVecLenSym(args, stbl, tpset)) > 0n))
+                          );
                         } else if ((al_equal(hn, "vec") || al_equal(hn, "pvec"))) {
                           return (
-                            (xarVecTailLen(args) >= 0n)
+                            ((xarVecTailLen(args) >= 0n) || (al_len(xarT12VecTailLenSym(args, stbl, tpset)) > 0n))
                               ? xarIsTypeExprCtxP(head(args), stbl, ((tpset === null) ? new Map() : tpset), null)
                               : null
                           );
@@ -4083,7 +4114,8 @@ function xarPrescanTopLoop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases) {
   const s3 = xarPrescanVarfnsLoop(forms, s2, null);
   const s4 = xarPrescanLamvarsLoop(forms, s3);
   const s5 = xarPrescanSizedVecLoop([cons(forms, null)], s4);
-  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, new Map(), null);
+  const s6 = xarT12PrescanFlags(forms, s5);
+  return xarPrescanTopLoopMod(forms, df, st, ef, sx, jt, sp, pm, io, s6, cases, new Map(), null);
 }
 
 /** Pre-scan parsed forms using a pre-extracted raw-source declaration casing table. */
@@ -4165,19 +4197,30 @@ function xarRenderBanner(stats, lang) {
       : ""
   );
   const pyAnn = (
-    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_sized_vec"))
+    (al_equal(lang, "py") &&
+      (!(stbl === null)) &&
+      (stbl.has("__has_sized_vec") || stbl.has("__has_refine")))
       ? ((((st > 0n) || al_truthy(hasGen)) ? "" : "from __future__ import annotations\n") + "from typing import Annotated\n")
+      : ""
+  );
+  const pyLit = (
+    (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_sym_lit"))
+      ? ((
+        ((st > 0n) || al_truthy(hasGen) || (al_len(pyAnn) > 0n))
+          ? ""
+          : "from __future__ import annotations\n"
+      ) + "from typing import Literal\n")
       : ""
   );
   const pyTr = (
     (al_equal(lang, "py") && (!(stbl === null)) && stbl.has("__has_trait_decl"))
       ? ((
-        ((st > 0n) || al_truthy(hasGen) || (al_len(pyAnn) > 0n))
+        ((st > 0n) || al_truthy(hasGen) || (al_len(pyAnn) > 0n) || (al_len(pyLit) > 0n))
           ? ""
           : "from __future__ import annotations\n"
       ) + "from typing import Protocol\n")
       : ""
   );
-  return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn + pyTr);
+  return (head_2 + effLine + intLine + pyDc + pyGen + pyAnn + pyLit + pyTr);
 }
 

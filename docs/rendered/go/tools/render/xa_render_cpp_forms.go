@@ -2119,7 +2119,9 @@ func xarCppExprValuesArity(e any) any {
 // Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
 func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
-	tparams, evars := xarPartitionTparams(tparams0)
+	tparamsAll, evars := xarPartitionTparams(tparams0)
+	lenvs := xarT12LenTparams(form, tparamsAll)
+	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
@@ -2129,7 +2131,8 @@ func xarCppRenderDefunProto(form any, kindTag any, env0 any, stbl any) any {
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return ""
 	} else {
-		tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
+		tvars, tpset0 := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
+		tpset := xarT12TpsetWithLens(tpset0, lenvs)
 		bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
 		tdecl := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil) }; return xarCppFmtTparamsDeclOpts(tvars, true, nil) }()
 		evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
@@ -2395,7 +2398,9 @@ func xarCppCollectFwdDeclsLoop(forms any, idx any, lastVal any, wantFns any, see
 // Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
 func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
-	tparams, evars := xarPartitionTparams(tparams0)
+	tparamsAll, evars := xarPartitionTparams(tparams0)
+	lenvs := xarT12LenTparams(form, tparamsAll)
+	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
@@ -2404,7 +2409,8 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 	modCtx := xarEnvToModCtx(env0)
 	fwdFns := alGet(stbl, "__cpp_fwd_fns")
 	wasFwd := ((!(fwdFns == nil)) && alHas(fwdFns, fnName))
-	tvars, tpset := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
+	tvars, tpset0 := xarCppDisambigTparams(tparams, kw, env0, stbl, nil)
+	tpset := xarT12TpsetWithLens(tpset0, lenvs)
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
 	tdecl := func() any { if alTruthy(xarAnyBoundsP(bounds)) { return xarCppTparamsDeclB(tvars, bounds, env0, stbl, kw, nil, nil) }; return xarCppFmtTparamsDeclOpts(tvars, (!alTruthy(wasFwd)), nil) }()
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()

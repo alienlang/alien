@@ -199,7 +199,9 @@ func xalTaExpandTypeBudget(ty any, taenv any, subst any, active any, depth any, 
 		n := xalProperListLen(args)
 		s := xalUnbangTypeStr(hd)
 		b1 := alWrap((budget - 1))
-		if alEqual(s, "?") {
+		if alEq(hd, alSym("quote")) {
+			return alCons(true, alCons(ty, b1))
+		} else if alEqual(s, "?") {
 			if (!(n == 1)) {
 				return alCons(nil, alCat("Type error: nullable type ? expects 1 type argument, got ", alStr(n)))
 			} else {
@@ -1079,7 +1081,7 @@ func xalModeledNameConflict(names any) any {
 // Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records.
 func xalVerifyPurityAndParse(forms0 any) any {
 	return xalLetOk(
-		forms(xalExpandTypeAliases(forms0))(),
+		t12forms(xalT12DesugarForms(forms0))(forms(xalExpandTypeAliases(t12forms))),
 		func() any {
 			tmap := xalCollectTypeNamesLoop(forms, map[any]any{})
 			ae := xalCollectAllowedOpsLoop(forms, tmap, map[any]any{}, map[any]any{}, nil)

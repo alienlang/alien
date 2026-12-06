@@ -3171,7 +3171,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 						}
 					}
 				}
-			case alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
+			case alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
 				d0ty := func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "f64" }()
 				ok, vals := xaireEvalOps(args, env, mdata, vt)
 				if (ok == nil) {
@@ -3606,7 +3606,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		return xaireExecHCalls(inst, st)
 	case alSym("l.add"), alSym("l.sub"), alSym("l.mul"), alSym("l.and"), alSym("l.or"), alSym("l.xor"), alSym("l.shl"), alSym("l.shr"), alSym("l.sar"), alSym("l.sdiv"), alSym("l.udiv"), alSym("l.srem"), alSym("l.urem"), alSym("l.mulh"), alSym("l.umulh"), alSym("l.rotr32"), alSym("l.add.ovf"), alSym("l.sub.ovf"), alSym("l.mul.ovf"), alSym("l.add.c"), alSym("l.sub.c"), alSym("l.not"), alSym("l.neg"), alSym("l.popcnt"), alSym("l.clz"), alSym("l.ctz"), alSym("l.bswap"), alSym("l.eq"), alSym("l.ne"), alSym("l.lt"), alSym("l.le"), alSym("l.gt"), alSym("l.ge"), alSym("l.ult"), alSym("l.ule"), alSym("l.ugt"), alSym("l.uge"), alSym("l.select"), alSym("l.zext"), alSym("l.sext"), alSym("l.trunc"):
 		return xaireExecLInt(inst, st)
-	case alSym("l.bitcast"), alSym("l.val.bits"), alSym("l.fix.word"), alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
+	case alSym("l.bitcast"), alSym("l.val.bits"), alSym("l.fix.word"), alSym("l.fadd"), alSym("l.fsub"), alSym("l.fmul"), alSym("l.fdiv"), alSym("l.fsqrt"), alSym("l.fma"), alSym("l.fmsub"), alSym("l.cvt.i64.f64"), alSym("l.cvt.f64.i64"), alSym("l.cvt.f32.f64"), alSym("l.cvt.f64.f32"):
 		return xaireExecLConv(inst, st)
 	case alSym("l.fcmp"), alSym("l.cycles"), alSym("l.clo.self"), alSym("l.cpu.has"), alSym("l.ptr.to.i64"), alSym("l.i64.to.ptr"), alSym("l.ptr.add"), alSym("l.val.from.i64"):
 		return xaireExecLWord(inst, st)
@@ -3614,7 +3614,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 		return xaireExecLRt(inst, st)
 	case alSym("l.alloc"), alSym("l.alloc.fill"), alSym("l.tag"), alSym("l.addr"), alSym("l.load"), alSym("l.load.imm"), alSym("l.load.vol"), alSym("l.store"), alSym("l.loadx"), alSym("l.storex"), alSym("l.store.wb"), alSym("l.memcpy"), alSym("l.memset"), alSym("l.tc.load"), alSym("l.tc.store"), alSym("l.load.acq"), alSym("l.load.sc"), alSym("l.store.rel"), alSym("l.store.sc"), alSym("l.cas"), alSym("l.xchg"), alSym("l.xadd"):
 		return xaireEvalLMem(inst, st)
-	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.mul"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.cmpgt"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
+	case alSym("v.load"), alSym("v.store"), alSym("v.add"), alSym("v.mul"), alSym("v.fma"), alSym("v.broadcast"), alSym("v.cmpeq"), alSym("v.movemask"), alSym("v.reduce"), alSym("v.or"), alSym("v.widen"), alSym("v.extract"), alSym("v.zeroupper"):
 		return xaireEvalSimd(inst, st)
 	default:
 		return alValues(nil, []any{alSym("trap"), "user", alCat("unsupported instruction: ", nth(2, inst))})

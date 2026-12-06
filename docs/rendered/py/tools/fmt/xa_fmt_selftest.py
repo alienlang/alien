@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 36 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 42 effectful]
 # effects: sys-exec=15
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1773,6 +1773,124 @@ def xaf_st_core_reader():
         )
     )
 
+# Wave-T12 part 1: singleton symbol literal types keep `'ok` shorthand across all type positions,
+# wrap long `(or ...)` unions past 88 columns, and preserve inline and trailing comments.
+# local
+# !caps: (!io !fs !exec)
+def xaf_st_t12_singletons():
+    all = [True, True, True, True, None, None]
+    return xaf_all_pass(
+        xaf_st_case("t12-singleton-all-type-positions", ("(type OkTag 'ok)\n" + "(type Method (or 'get 'post 'put 'delete))\n" + "(type Mixed (or 'ok str))\n" + "(type Nested (tuple (? 'ok) (list 'ok) (vec 'ok) (pvec 'ok) (map 'ok (future 'ok))))\n" + "(type FnTy (fn ((or 'get 'post)) (values 'ok (or 'err str))))\n" + "(struct Req (method (or 'get 'post 'put 'delete)) (status 'ok))\n" + "(data Resp (Done (tag 'ok)) (Verb (m (or 'get 'post 'put 'delete))))\n" + "(def handle ((m (or 'get 'post 'put 'delete)) (t0 'ok)) -> (or 'ok str)\n" + "  (let (((k 'ok) t0))\n" + "    (let ((code (case m\n" + "                  ((get) 200)\n" + "                  ((post put) 201)\n" + "                  ((delete) 204))))\n" + "      (bind ((r 'ok) (v (or 'ok str))) (values k (if (> code 0) 'ok \"bad\"))\n" + "        (funcall (lambda ((x (or 'get 'post 'put 'delete))) -> 'ok r) m)))))\n" + "(def- priv-ok ((x 'ok)) -> 'ok x)\n" + "(defun old-ok ((x (or 'ok 'err))) -> (or 'ok 'err) x)\n" + "(defun-local loc-ok ((x 'ok)) -> 'ok x)\n"), ("(type OkTag 'ok)\n" + "(type Method (or 'get 'post 'put 'delete))\n" + "(type Mixed (or 'ok str))\n" + "(type Nested (tuple (? 'ok) (list 'ok) (vec 'ok) (pvec 'ok) (map 'ok (future 'ok))))\n" + "(type FnTy (fn ((or 'get 'post)) (values 'ok (or 'err str))))\n" + "(struct Req (method (or 'get 'post 'put 'delete)) (status 'ok))\n" + "(data Resp (Done (tag 'ok)) (Verb (m (or 'get 'post 'put 'delete))))\n" + "(def handle ((m (or 'get 'post 'put 'delete)) (t0 'ok)) -> (or 'ok str)\n" + "  (let* (((k 'ok) t0)\n" + "         (code (case m\n" + "                 ((get) 200)\n" + "                 ((post put) 201)\n" + "                 ((delete) 204))))\n" + "    (bind ((r 'ok) (v (or 'ok str))) (values k (if (> code 0) 'ok \"bad\"))\n" + "      (funcall (lambda ((x (or 'get 'post 'put 'delete))) -> 'ok r) m))))\n" + "(def- priv-ok ((x 'ok)) -> 'ok x)\n" + "(defun old-ok ((x (or 'ok 'err))) -> (or 'ok 'err) x)\n" + "(defun-local loc-ok ((x 'ok)) -> 'ok x)\n"), all),
+        xaf_st_case("t12-singleton-long-union-wraps", ("(type ShortMethod (or 'get 'post 'put 'delete))\n" + "(type LongMethod (or 'get 'post 'put 'delete 'patch 'head 'options 'connect 'trace 'purge 'lock 'unlock 'mkcol))\n" + "(def long-ret ((x i64)) -> (or 'get 'post 'put 'delete 'patch 'head 'options 'connect 'trace 'purge 'lock 'unlock 'mkcol)\n" + "  'get)\n" + "(struct LongReq (method (or 'get 'post 'put 'delete 'patch 'head 'options 'connect 'trace 'purge 'lock 'unlock 'mkcol)))\n"), ("(type ShortMethod (or 'get 'post 'put 'delete))\n" + "(type LongMethod\n" + "  (or 'get\n" + "    'post\n" + "    'put\n" + "    'delete\n" + "    'patch\n" + "    'head\n" + "    'options\n" + "    'connect\n" + "    'trace\n" + "    'purge\n" + "    'lock\n" + "    'unlock\n" + "    'mkcol))\n" + "(def long-ret ((x i64))\n" + "  -> (or 'get\n" + "       'post\n" + "       'put\n" + "       'delete\n" + "       'patch\n" + "       'head\n" + "       'options\n" + "       'connect\n" + "       'trace\n" + "       'purge\n" + "       'lock\n" + "       'unlock\n" + "       'mkcol)\n" + "  'get)\n" + "(struct LongReq\n" + "  (method\n" + "    (or 'get\n" + "      'post\n" + "      'put\n" + "      'delete\n" + "      'patch\n" + "      'head\n" + "      'options\n" + "      'connect\n" + "      'trace\n" + "      'purge\n" + "      'lock\n" + "      'unlock\n" + "      'mkcol)))\n"), all),
+        xaf_st_cmt_ok("t12-singleton-comments-preserved", (";; HTTP verbs\n" + "(type Verbs ; closed singleton union\n" + "  (or 'get ; read\n" + "    'post ; write\n" + "    'put 'delete)) ; eol\n" + "(def ping ((m (or 'get 'post))) ; method param\n" + "  -> 'ok ; fixed reply\n" + "  (let ((x m))\n" + "    (let ((y x))\n" + "      'ok)))\n"), all)
+    )
+
+# Wave-T12 part 2: polymorphic length-indexed vectors format like literal-length vectors and
+# ordinary generics, preserve uniqueness threading rules, and keep comments intact.
+# local
+# !caps: (!io !fs !exec)
+def xaf_st_t12_poly_vecs():
+    all = [True, True, True, True, None, None]
+    return xaf_all_pass(
+        xaf_st_case("t12-poly-vec-dot-and-families", ("(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64\n" + "  (let ((s 0.0))\n" + "    (let ((n (len a)))\n" + "      (+ s n))))\n" + "(def (sum-i64 N) ((xs (i64-vec N))) -> i64\n" + "  (let ((n (len xs)))\n" + "    (let ((k (+ n 1)))\n" + "      k)))\n" + "(def (copy-vec a N) ((xs (vec a N)) (ys (u8-vec N)) (zs (f32-vec N)) (ws (i32-vec N))) -> (vec a N)\n" + "  xs)\n" + "(def (upd-uniq N) ((v (!f64-vec N)) (u (!vec i64 N))) -> (!f64-vec N)\n" + "  v)\n"), ("(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64\n" + "  (let* ((s 0.0)\n" + "         (n (len a)))\n" + "    (+ s n)))\n" + "(def (sum-i64 N) ((xs (i64-vec N))) -> i64\n" + "  (let* ((n (len xs))\n" + "         (k (+ n 1)))\n" + "    k))\n" + "(def (copy-vec a N) ((xs (vec a N)) (ys (u8-vec N)) (zs (f32-vec N)) (ws (i32-vec N))) -> (vec a N)\n" + "  xs)\n" + "(def (upd-uniq N) ((v (!f64-vec N)) (u (!vec i64 N))) -> (!f64-vec N)\n" + "  v)\n"), all),
+        xaf_st_thread_typing("t12-poly-vec-uniq-threading-safety", all, "(import ext)\n", ("(def (f-f64 N) ((v (f64-vec N))) -> (f64-vec N)")("v", "a", "b", None), ("(def (f-gen a N) ((v (vec a N))) -> (vec a N)")("v", "a", "b", None), ("(def (f-uniq-f64 N) ((v (!f64-vec N))) -> (!f64-vec N)")("v", "a", "b", True), ("(def (f-uniq-vec a N) ((v (!vec a N))) -> (!vec a N)")("v", "a", "b", True)),
+        xaf_st_cmt_ok("t12-poly-vec-comments-preserved", (";; Dot product over length-N vectors\n" + "(def (dot N) ; length parameter\n" + "  ((a (f64-vec N)) ; lhs\n" + "   (b (f64-vec N))) ; rhs\n" + "  ;; result\n" + "  -> f64\n" + "  (let ((s 0.0)) ; acc\n" + "    (let ((n (len a))) ; length\n" + "      (+ s n))))\n"), all)
+    )
+
+# Wave-T12 part 3: refinement aliases, struct/ADT field invariants, predicate expression formatting,
+# disambiguation against parameterized types, uniqueness safety, and comment preservation.
+# local
+# !caps: (!io !fs !exec)
+def xaf_st_t12_refinements():
+    all = [True, True, True, True, None, None]
+    return xaf_all_pass(
+        xaf_st_unchanged(
+            "t12-refinement-aliases-and-fields-inline",
+            ("(type Port (i64 p (and (>= p 1) (<= p 65535))))\n" + "(type PrivPort (Port p (<= p 1023)))\n" + "(type Even (i64 n (>= n 0) (= (mod n 2) 0)))\n" + "(struct Endpoint (host NonEmptyStr) (port Port))\n" + "(struct Interval (lo i64) (hi (i64 h (>= h 0))))\n" + "(data Range (Closed (lo i64) (hi (i64 h (>= h 0)))))\n" + "(def clamp ((x (i64 n (>= n 0)))) -> (i64 r (>= r 0))\n" + "  x)\n"),
+            all
+        ),
+        xaf_st_case("t12-refinement-predicate-expr-formatting", ("(type Port (i64 p (and (>= p 1) (and (<= p 65535) (not (= p 0))))))\n" + "(type PortLet (i64 p (let ((lo 1)) (let ((hi 65535)) (and (>= p lo) (<= p hi))))))\n" + "(type LongRef (i64 code (and (>= code 100) (<= code 599)) (not (= code 418)) (not (= code 451))))\n" + "(struct Interval (lo i64) (hi (i64 h (if (>= h 0) (if (<= h 100) t nil) nil))))\n" + "(data Range (Closed (lo i64) (hi (i64 h (and (>= h 0) (and (<= h 100) (not (= h 50))))))))\n" + "(def f ((p (i64 x (and (>= x 1) (and (<= x 100) t))))) -> (i64 r (let ((z 0)) (let ((ok (>= r z))) ok)))\n" + "  p)\n"), ("(type Port (i64 p (and (>= p 1) (<= p 65535) (not (= p 0)))))\n" + "(type PortLet\n" + "  (i64 p\n" + "    (let* ((lo 1)\n" + "           (hi 65535))\n" + "      (and (>= p lo) (<= p hi)))))\n" + "(type LongRef\n" + "  (i64 code\n" + "    (and (>= code 100) (<= code 599))\n" + "    (not (= code 418))\n" + "    (not (= code 451))))\n" + "(struct Interval\n" + "  (lo i64)\n" + "  (hi\n" + "    (i64 h\n" + "      (if (and (>= h 0) (<= h 100))\n" + "        t\n" + "        nil))))\n" + "(data Range\n" + "  (Closed (lo i64) (hi (i64 h (and (>= h 0) (<= h 100) (not (= h 50)))))))\n" + "(def f ((p (i64 x (and (>= x 1) (<= x 100) t))))\n" + "  -> (i64 r\n" + "       (let* ((z 0)\n" + "              (ok (>= r z)))\n" + "         ok))\n" + "  p)\n"), all),
+        xaf_st_thread_typing("t12-refinement-disambig-and-uniq-safety", all, ("(import ext)\n" + "(struct (MyPair a b) (fst a) (snd b))\n" + "(type Port (i64 p (!= p 0)))\n" + "(type U (!vec i64))\n" + "(type NonEmptyU (U v (> (len v) 0)))\n"), ("(def f-port ((p Port)) -> Port")("p", "a", "b", None), ("(def f-inline ((p (i64 x (!= x 0)))) -> i64")("p", "a", "b", None), ("(def f-pair ((p (MyPair i64 (list str)))) -> i64")("p", "a", "b", None), ("(def f-uniq-ref ((v NonEmptyU)) -> NonEmptyU")("v", "a", "b", True)),
+        xaf_st_unchanged(
+            "t12-refinement-binder-shadows-specials",
+            ("(type KeepAnd (i64 and (and (>= and 0) (and (<= and 10) t))))\n" + "(type KeepT (i64 t (if (>= t 0) t (if (= t -1) t nil))))\n"),
+            all
+        ),
+        xaf_st_cmt_ok("t12-refinement-comments-preserved", ("(type PortCmt\n" + "  (i64 p ; port num\n" + "    ;; bounds check\n" + "    (and (>= p 1) ; lower\n" + "      (and (<= p 65535) ; upper\n" + "        (not (= p 0))))))\n" + "(struct IntervalCmt\n" + "  (lo i64) ; min\n" + "  (hi (i64 h ; max\n" + "        (let ((z 0)) (let ((ok (>= h z))) ok)))))\n" + "(data RangeCmt\n" + "  (Closed (lo i64) ; start\n" + "    (hi (i64 h (>= h 0))))) ; end\n"), all)
+    )
+
+# Wave-T12 part 4: Tier-2 folding accepts static singleton/poly-vec/refinement annotations,
+# discovery emits zero false candidates from Wave-T12 types, and stream mode matches full mode.
+# local
+# !caps: (!io !fs !exec)
+def xaf_st_t12_fold_discover_stream():
+    all = [True, True, True, True, None, None]
+    all_fold = [True, True, True, True, True, None]
+    dcfg_low = [True, "auto-mac-", 1, 15, None]
+    dcfg_ho = [True, "auto-mac-", 1, 15, True]
+    s_combined = ("(type Method (or 'get 'post 'put 'delete))\n" + "(type LongMethod (or 'get 'post 'put 'delete 'patch 'head 'options 'connect 'trace 'purge 'lock 'unlock 'mkcol))\n" + "(type Port (i64 p (and (>= p 1) (and (<= p 65535) (not (= p 0))))))\n" + "(type PrivPort (Port p (<= p 1023)))\n" + "(type Even (i64 n (>= n 0) (= (mod n 2) 0)))\n" + "(struct Endpoint (host NonEmptyStr) (port Port))\n" + "(struct Interval (lo i64) (hi (i64 h (>= h 0))))\n" + "(data Range (Closed (lo i64) (hi (i64 h (>= h 0)))))\n" + "(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64\n" + "  (let ((s 0.0)) (let ((n (len a))) (+ s n))))\n" + "(def route ((m Method) (p Port)) -> (or 'ok 'err)\n" + "  (case m ((get) 'ok) ((post put) 'ok) ((delete) 'err)))\n")
+    return xaf_all_pass(
+        xaf_st_case("t12-t2-fold-static-types", ("(defmacro mk-ok (v) `(lambda ((m (or 'get 'post))) -> 'ok (if (eq m 'get) 'ok ,v)))\n" + "(defmacro mk-ref (v) `(lambda ((p (i64 x (>= x 1)))) -> i64 (+ (+ p 1) (+ ,v 2))))\n" + "(def f (q)\n" + "  (list\n" + "    (lambda ((m (or 'get 'post))) -> 'ok (if (eq m 'get) 'ok q))\n" + "    (lambda ((p (i64 x (>= x 1)))) -> i64 (+ (+ p 1) (+ 9 2)))))\n"), ("(defmacro mk-ok (v) `(lambda ((m (or 'get 'post))) -> 'ok (if (eq m 'get) 'ok ,v)))\n" + "(defmacro mk-ref (v) `(lambda ((p (i64 x (>= x 1)))) -> i64 (+ (+ p 1) (+ ,v 2))))\n" + "(def f (q)\n" + "  (list (mk-ok q) (mk-ref 9)))\n"), all_fold),
+        (
+            lambda s_disc:
+                xaf_st_no_type_candidates("t12-no-false-discover-macros-and-ho", "t12.aln", s_disc, dcfg_low, dcfg_ho)
+        )(("(type M1 (or 'get 'post 'put 'delete))\n" + "(type M2 (or 'get 'post 'put 'delete))\n" + "(type M3 (or 'get 'post 'put 'delete))\n" + "(type P1 (i64 p (and (>= p 1) (<= p 65535))))\n" + "(type P2 (i64 p (and (>= p 1) (<= p 65535))))\n" + "(type P3 (i64 p (and (>= p 1) (<= p 65535))))\n" + "(def (f1 N) ((a (f64-vec N)) (m (or 'get 'post))) -> 'ok 'ok)\n" + "(def (f2 N) ((a (f64-vec N)) (m (or 'get 'post))) -> 'ok 'ok)\n" + "(def (f3 N) ((a (f64-vec N)) (m (or 'get 'post))) -> 'ok 'ok)\n")),
+        (
+            lambda pad:
+                (
+                    lambda big_src:
+                        (
+                            lambda ok1, chg1, out1:
+                                (
+                                    lambda ok2, chg2, out2:
+                                        (
+                                            lambda ok_sm, _cs, out_sm:
+                                                (
+                                                    (print("  [PASS] t12-stream-mode-parity-and-idempotence"), True)[-1]
+                                                    if (al_truthy(ok1) and
+                                                        al_truthy(chg1) and
+                                                        al_truthy(ok2) and
+                                                        (not al_truthy(chg2)) and
+                                                        al_truthy(ok_sm) and
+                                                        al_equal(out1, (pad + out_sm)) and
+                                                        al_equal(out2, out1))
+                                                    else (print(("[FAIL] t12-stream-mode-parity-and-idempotence:\n" + out1)), None)[-1]
+                                                )
+                                        )(*(xaf_format_source(s_combined, all)))
+                                )(*(xaf_format_source(out1, all)))
+                        )(*(xaf_format_source(big_src, all)))
+                )((pad + s_combined))
+        )(xaf_st_repeat(60, ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", None))
+    )
+
+# Wave-T12 part 5: regression coverage for shift-across-88 idempotence (`let` -> `let*`),
+# unknown parameterized type non-misclassification, and keeping the 88-col union budget out of expressions.
+# local
+# !caps: (!io !fs !exec)
+def xaf_st_t12_review_regress():
+    all = [True, True, True, True, None, None]
+    return xaf_all_pass(
+        xaf_st_cmt_ok("t12-letstar-shift-across-88-idempotent", ("(def h3 ((q i64)) -> i64\n" + "  (let (((v3 (f64 pxxxxxxxxx (let ((z0 6)) (!= pxxxxxxxxx 28135)) (>= pxxxxxxxxx 21986))) q))\n" + "    (let ((w 1))\n" + "      1)))\n" + "(def h4 ((m (or 'get 'post))) -> i64\n" + "  (let (((u (or 'aaaaaaaaaaaaaaaaaa 'bbbbbbbbbbbbbbbbbb 'cccccccccccccccccc 'ddddddddddd)) m))\n" + "    (let ((w 1))\n" + "      1)))\n"), all),
+        xaf_st_unchanged(
+            "t12-unknown-param-type-not-refinement",
+            ("(struct (MyPair a b) (fst a) (snd b))\n" + "(def retp ((qqqqqqqqqqqqqqqqqqqqqqqqq i64)) -> (MyPair someverylongtypename (list anotherlongtypename))\n" + "  1)\n" + "(def retp2 ((qqqqqqqqqqqqqqqqqqqqqqqqq i64)) -> (Unknown someverylongtypename (list anotherlongtypename))\n" + "  1)\n"),
+            all
+        ),
+        xaf_st_case("t12-expr-or-keeps-80-col-budget", ("(def f ((x i64)) -> i64\n" + "  (if (or 'qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (or 'r 's))\n" + "    1\n" + "    2))\n"), ("(def f ((x i64)) -> i64\n" + "  (if (or\n" + "        'qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" + "        'r\n" + "        's)\n" + "    1\n" + "    2))\n"), all)
+    )
+
+# Self-test suite covering Wave-T12 surface syntax: singleton symbol types, polymorphic
+# length-indexed vectors, and refinement type aliases and field invariants.
+# !caps: (!io !fs !exec)
+def xaf_run_wave_t12_self_tests():
+    return xaf_all_pass(
+        xaf_st_t12_singletons(),
+        xaf_st_t12_poly_vecs(),
+        xaf_st_t12_refinements(),
+        xaf_st_t12_fold_discover_stream(),
+        xaf_st_t12_review_regress()
+    )
+
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
 def xaf_run_self_test():
@@ -1792,10 +1910,11 @@ def xaf_run_self_test():
         xaf_run_wave_t9a_self_tests(),
         xaf_run_wave_t9b_self_tests(),
         xaf_run_wave_t9c_self_tests(),
-        xaf_run_wave_t11_self_tests()
+        xaf_run_wave_t11_self_tests(),
+        xaf_run_wave_t12_self_tests()
     )
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 242/242 cases passed")
+        print("[PASS] alien-fmt self-test: 259/259 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")

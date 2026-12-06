@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1178,6 +1178,13 @@ pub fn xaire_f64_fma(a: f64, b: f64, c: f64) -> f64 {
 /// Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
 pub fn xaire_f32_fma(a: f64, b: f64, c: f64) -> f64 {
     xaire_fma_core(a, b, c, true)
+}
+
+/// Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs).
+pub fn xaire_f64_neg_bits(x: f64) -> f64 {
+    let u = xaire_f64_to_bits(x);
+    let h = xaire_i64_half();
+    xaire_bits_to_f64((if (u >= h) { (u - h) } else { (u + h) }))
 }
 
 /// Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.

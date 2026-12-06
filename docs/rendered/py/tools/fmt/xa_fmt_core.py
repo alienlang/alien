@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1134,8 +1134,16 @@ def xaf_collect_scope_types(items, owner, acc):
                 ))
             elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")) and
                 pairp(tail(xs))):
-                sname = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
-                return xaf_collect_scope_types(tail(items), owner, (acc if ((sname is None) or (sname in acc)) else map_put(acc, sname, sym("nominal"))))
+                hdr_nd = xaf_item_node(head(tail(xs)))
+                sname = xaf_type_hdr_name(hdr_nd)
+                tag = (
+                    sym("nominal-param")
+                    if (al_eq(al_at(hdr_nd, 0), sym("list")) and
+                        pairp(al_at(hdr_nd, 1)) and
+                        pairp(tail(al_at(hdr_nd, 1))))
+                    else sym("nominal")
+                )
+                return xaf_collect_scope_types(tail(items), owner, (acc if ((sname is None) or (sname in acc)) else map_put(acc, sname, tag)))
             else:
                 return xaf_collect_scope_types(tail(items), owner, acc)
         else:
@@ -1806,6 +1814,281 @@ def xaf_push_type_items(items, tmap, tps, top_p, stk):
     else:
         return xaf_push_type_items(tail(items), tmap, tps, top_p, cons([xaf_item_node(head(items)), tmap, tps, top_p], stk))
 
+# Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+def xaf_nominal_entry_p(ent):
+    return (al_eq(ent, sym("nominal")) or al_eq(ent, sym("nominal-param")))
+
+# Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+def xaf_is_singleton_type_p(nd):
+    k = al_at(nd, 0)
+    if al_eq(k, sym("quote")):
+        return (xaf_is_sym_node(xaf_item_node(al_at(nd, 2))) if al_equal(al_at(nd, 1), "'") else None)
+    elif al_eq(k, sym("list")):
+        items = al_at(nd, 1)
+        return (
+            (
+                (
+                    (
+                        xaf_is_sym_node(xaf_item_node(head(tail(items))))
+                        if al_equal(xaf_sym_low(xaf_item_node(head(items))), "quote")
+                        else None
+                    )
+                    if (tail(tail(items)) is None)
+                    else None
+                )
+                if pairp(tail(items))
+                else None
+            )
+            if pairp(items)
+            else None
+        )
+    else:
+        return None
+
+# Check whether any item in a union type arm list is a singleton symbol literal type.
+def xaf_items_have_singleton_type_p(items: list[list[Any]]) -> bool:
+    return xaf_any_p(items, (lambda it: xaf_is_singleton_type_p(xaf_item_node(it))))
+
+# Recognize built-in non-parameterized atomic base types valid as refinement bases.
+def xaf_is_atomic_base_type_p(s):
+    return (
+        al_equal(s, "i64") or
+        (
+            al_equal(s, "int") or
+            (
+                al_equal(s, "fixnum") or
+                (
+                    al_equal(s, "f64") or
+                    (
+                        al_equal(s, "float") or
+                        (
+                            al_equal(s, "num") or
+                            (
+                                al_equal(s, "number") or
+                                (
+                                    al_equal(s, "str") or
+                                    (
+                                        al_equal(s, "string") or
+                                        (
+                                            al_equal(s, "bool") or
+                                            (
+                                                al_equal(s, "boolean") or
+                                                (
+                                                    al_equal(s, "sym") or
+                                                    (
+                                                        al_equal(s, "symbol") or
+                                                        (al_equal(s, "bytes") or (al_equal(s, "slice") or al_equal(s, "any")))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+def xaf_is_type_ctor_head_p(s):
+    return (
+        al_equal(s, "?") or
+        (
+            al_equal(s, "list") or
+            (
+                al_equal(s, "vec") or
+                (
+                    al_equal(s, "vector") or
+                    (
+                        al_equal(s, "pvec") or
+                        (
+                            al_equal(s, "map") or
+                            (
+                                al_equal(s, "pair") or
+                                (
+                                    al_equal(s, "tuple") or
+                                    (
+                                        al_equal(s, "future") or
+                                        (
+                                            al_equal(s, "fn") or
+                                            (
+                                                al_equal(s, "function") or
+                                                (
+                                                    al_equal(s, "values") or
+                                                    (
+                                                        al_equal(s, "pid") or
+                                                        (
+                                                            al_equal(s, "chan") or
+                                                            (
+                                                                al_equal(s, "f64-vec") or
+                                                                (
+                                                                    al_equal(s, "i64-vec") or
+                                                                    (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+def xaf_is_refinement_base_sym_p(s, tmap):
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                lambda ent:
+                                    (True if al_eq(ent, sym("nominal")) else (None if al_eq(ent, sym("nominal-param")) else al_bool(al_num_eq(al_len(al_at(ent, 0)), 0))))
+                            )(tmap.get(s))
+                            if ((not (tmap is None)) and (s in tmap))
+                            else True
+                        )
+                        if (not (al_equal(s, "or") or
+                            al_truthy(xaf_is_type_ctor_head_p(s)) or
+                            al_equal(s, "quote") or
+                            al_equal(s, "quasiquote") or
+                            al_equal(s, "unquote") or
+                            al_equal(s, "unquote-splicing") or
+                            al_equal(s, "struct") or
+                            al_equal(s, "defstruct") or
+                            al_equal(s, "data") or
+                            al_equal(s, "type") or
+                            al_equal(s, "module") or
+                            al_equal(s, "import") or
+                            al_equal(s, "trait") or
+                            al_equal(s, "impl") or
+                            al_equal(s, "->") or
+                            al_equal(s, "nil") or
+                            al_equal(s, "t") or
+                            al_equal(s, "_")))
+                        else None
+                    )
+                    if (not al_num_eq(al_at(s, 0), 33))
+                    else None
+                )
+                if (not al_num_eq(al_at(s, 0), 58))
+                else None
+            )
+            if (al_len(s) > 0)
+            else None
+        )
+        if (not (s is None))
+        else None
+    )
+
+# Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+# non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+# heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+def xaf_is_refinement_type_p(nd, tmap):
+    return (
+        (
+            lambda items:
+                (
+                    (
+                        (
+                            (
+                                lambda base, binder, preds:
+                                    (
+                                        (
+                                            lambda bs:
+                                                (
+                                                    (
+                                                        (
+                                                            lambda bnm:
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            al_or(
+                                                                                xaf_is_atomic_base_type_p(bs),
+                                                                                lambda: (
+                                                                                    True
+                                                                                    if ((not (tmap is None)) and (bs in tmap))
+                                                                                    else (
+                                                                                        xaf_all_p(preds, (lambda it: (
+                                                                                            lambda ph:
+                                                                                                (al_bool((ph is None)) or al_bool((not al_truthy(xaf_is_type_ctor_head_p(ph)))))
+                                                                                        )(xaf_list_head_low(xaf_item_node(it)))))
+                                                                                        if al_truthy(xaf_items_mention_sym(preds, bnm))
+                                                                                        else None
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                            if al_truthy(xaf_all_p(preds, (lambda it: (lambda pnd: (al_eq(al_at(pnd, 0), sym("list")) and pairp(al_at(pnd, 1))))(xaf_item_node(it)))))
+                                                                            else None
+                                                                        )
+                                                                        if (not al_truthy(xaf_is_kw_sym_p(binder)))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_equal(bnm, "nil"))
+                                                                    else None
+                                                                )
+                                                        )(al_at(binder, 2))
+                                                        if al_truthy(xaf_is_sym_node(binder))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xaf_is_refinement_base_sym_p(bs, tmap))
+                                                    else None
+                                                )
+                                        )(al_at(base, 2))
+                                        if al_truthy(xaf_is_sym_node(base))
+                                        else None
+                                    )
+                            )(xaf_item_node(head(items)), xaf_item_node(head(tail(items))), tail(tail(items)))
+                            if pairp(tail(tail(items)))
+                            else None
+                        )
+                        if pairp(tail(items))
+                        else None
+                    )
+                    if pairp(items)
+                    else None
+                )
+        )(al_at(nd, 1))
+        if al_eq(al_at(nd, 0), sym("list"))
+        else None
+    )
+
+# Check whether an untouched single-line CST node extends past the given column budget.
+def xaf_node_over_col_p(nd, src, limit):
+    st = xaf_node_start(nd)
+    return (
+        (
+            (
+                lambda en:
+                    (
+                        lambda col:
+                            (
+                                lambda nl:
+                                    (
+                                        (al_bool((nl < 0)) or al_bool((nl >= en))) and
+                                        al_bool((al_wrap((col + al_wrap((en - st)))) > limit))
+                                    )
+                            )(bytes_find_byte(src, st, 10))
+                    )(xaf_node_col(nd))
+            )(xaf_node_end(nd))
+            if (not (src is None))
+            else None
+        )
+        if (st >= 0)
+        else None
+    )
+
 # Return true when a parameterized type alias body can expose a type argument at top-level position.
 def xaf_type_alias_arg_top_p(ebody, etps, ntmap):
     if al_truthy(xaf_is_sym_node(ebody)):
@@ -1820,7 +2103,7 @@ def xaf_type_alias_arg_top_p(ebody, etps, ntmap):
                 al_equal(hs, "or") or
                 (
                     al_bool((not al_truthy(xaf_is_builtin_type_name_p(hs)))) and
-                    al_bool((not ((not (ntmap is None)) and al_eq(ntmap.get(hs), sym("nominal")))))
+                    al_bool((not ((not (ntmap is None)) and al_truthy(xaf_nominal_entry_p(ntmap.get(hs))))))
                 )
             )
     else:
@@ -1855,7 +2138,7 @@ def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, evars, seen):
                 return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
             elif ((not (tmap is None)) and (s in tmap)):
                 ent = tmap.get(s)
-                if (al_eq(ent, sym("nominal")) or (al_len(al_at(ent, 0)) > 0)):
+                if (al_truthy(xaf_nominal_entry_p(ent)) or (al_len(al_at(ent, 0)) > 0)):
                     return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
                 else:
                     eowner = al_at(ent, 2)
@@ -1882,11 +2165,16 @@ def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, evars, seen):
                     hs = al_at(hd_nd, 2)
                     if al_truthy(xaf_bang_type_sym_p(hs)):
                         return True
-                    elif (al_equal(hs, "struct") or al_equal(hs, "fn") or al_equal(hs, "function")):
+                    elif (al_equal(hs, "struct") or
+                        al_equal(hs, "fn") or
+                        al_equal(hs, "function") or
+                        al_equal(hs, "quote")):
                         return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                    elif al_truthy(xaf_is_refinement_type_p(nd, tmap)):
+                        return xaf_node_has_bang_type_loop(cons([hd_nd, tmap, tps, top_p], rem), all_tmaps, has_ext_imp, evars, seen)
                     elif ((not ((not (tps is None)) and (hs in tps))) and (not (tmap is None)) and (hs in tmap)):
                         ent = tmap.get(hs)
-                        if al_eq(ent, sym("nominal")):
+                        if al_truthy(xaf_nominal_entry_p(ent)):
                             return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, evars, seen)
                         else:
                             etps = al_at(ent, 0)
@@ -2034,6 +2322,10 @@ def xaf_mk_sym_item(name):
 # Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
 def xaf_mk_list_node(items, trail):
     return [sym("list"), items, trail, -1, -1, -1]
+
+# Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+def xaf_mk_type_or_node(items, trail):
+    return [sym("list"), items, trail, -1, -1, -1, sym("type-or")]
 
 # Split a non-empty list into its leading prefix elements and its final element.
 def xaf_split_last_loop[A](xs: list[A], acc: list[A]):

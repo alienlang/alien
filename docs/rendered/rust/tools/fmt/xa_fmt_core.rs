@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1226,12 +1226,16 @@ pub fn xaf_collect_scope_types(items: Val, owner: Val, acc: Val) -> Val {
                     map_put(acc, tname, vec![xaf_type_hdr_tparams(hdr_nd), xaf_item_node(nth(2, xs)), owner, tname])
                 })
             } else if (((hn == "struct") || (hn == "defstruct") || (hn == "data")) && pairp(tail(xs))) {
-                let sname = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
-                xaf_collect_scope_types(tail(items), owner, if (sname.is_none() || acc.contains_key(sname)) {
-                    acc
+                let hdr_nd = xaf_item_node(head(tail(xs)));
+                let sname = xaf_type_hdr_name(hdr_nd);
+                let tag = if (al_eq(al_at(hdr_nd, 0), sym("list")) &&
+                        pairp(al_at(hdr_nd, 1)) &&
+                        pairp(tail(al_at(hdr_nd, 1)))) {
+                    sym("nominal-param")
                 } else {
-                    map_put(acc, sname, sym("nominal"))
-                })
+                    sym("nominal")
+                };
+                xaf_collect_scope_types(tail(items), owner, (if (sname.is_none() || acc.contains_key(sname)) { acc } else { map_put(acc, sname, tag) }))
             } else {
                 xaf_collect_scope_types(tail(items), owner, acc)
             }
@@ -1996,6 +2000,287 @@ pub fn xaf_push_type_items(items: Val, tmap: Val, tps: Val, top_p: Val, stk: Val
     }
 }
 
+/// Recognize nominal `struct`/`data` entries (0-arity or parameterized) in a scope type table.
+pub fn xaf_nominal_entry_p(ent: Val) -> Val {
+    (al_eq(ent, sym("nominal")) || al_eq(ent, sym("nominal-param")))
+}
+
+/// Recognize a singleton symbol literal type (`'ok` or `(quote ok)`).
+pub fn xaf_is_singleton_type_p(nd: Val) -> Val {
+    let k = al_at(nd, 0);
+    if al_eq(k, sym("quote")) {
+        (if (al_at(nd, 1) == "'") { xaf_is_sym_node(xaf_item_node(al_at(nd, 2))) } else { None })
+    } else if al_eq(k, sym("list")) {
+        let items = al_at(nd, 1);
+        if pairp(items) {
+            if pairp(tail(items)) {
+                if tail(tail(items)).is_none() {
+                    if (xaf_sym_low(xaf_item_node(head(items))) == "quote") {
+                        xaf_is_sym_node(xaf_item_node(head(tail(items))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Check whether any item in a union type arm list is a singleton symbol literal type.
+pub fn xaf_items_have_singleton_type_p(items: Vec<Vec<Val>>) -> bool {
+    xaf_any_p(items, (|it| {
+        xaf_is_singleton_type_p(xaf_item_node(it))
+    }))
+}
+
+/// Recognize built-in non-parameterized atomic base types valid as refinement bases.
+pub fn xaf_is_atomic_base_type_p(s: Val) -> Val {
+    (
+        (s == "i64") ||
+        (
+            (s == "int") ||
+            (
+                (s == "fixnum") ||
+                (
+                    (s == "f64") ||
+                    (
+                        (s == "float") ||
+                        (
+                            (s == "num") ||
+                            (
+                                (s == "number") ||
+                                (
+                                    (s == "str") ||
+                                    (
+                                        (s == "string") ||
+                                        (
+                                            (s == "bool") ||
+                                            (
+                                                (s == "boolean") ||
+                                                ((s == "sym") || ((s == "symbol") || ((s == "bytes") || ((s == "slice") || (s == "any")))))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Recognize built-in parameterized type constructor heads (used to reject non-predicate type arguments).
+pub fn xaf_is_type_ctor_head_p(s: Val) -> Val {
+    (
+        (s == "?") ||
+        (
+            (s == "list") ||
+            (
+                (s == "vec") ||
+                (
+                    (s == "vector") ||
+                    (
+                        (s == "pvec") ||
+                        (
+                            (s == "map") ||
+                            (
+                                (s == "pair") ||
+                                (
+                                    (s == "tuple") ||
+                                    (
+                                        (s == "future") ||
+                                        (
+                                            (s == "fn") ||
+                                            (
+                                                (s == "function") ||
+                                                (
+                                                    (s == "values") ||
+                                                    (
+                                                        (s == "pid") ||
+                                                        (
+                                                            (s == "chan") ||
+                                                            (
+                                                                (s == "f64-vec") ||
+                                                                ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Reject parameterized type constructors, keywords, and parameterized user types as refinement bases.
+pub fn xaf_is_refinement_base_sym_p(s: Val, tmap: Val) -> Val {
+    if (!s.is_none()) {
+        if (s.len() > 0) {
+            if (!(al_at(s, 0) == 58)) {
+                if (!(al_at(s, 0) == 33)) {
+                    if (!((s == "or") ||
+                            al_truthy(&(xaf_is_type_ctor_head_p(s))) ||
+                            (s == "quote") ||
+                            (s == "quasiquote") ||
+                            (s == "unquote") ||
+                            (s == "unquote-splicing") ||
+                            (s == "struct") ||
+                            (s == "defstruct") ||
+                            (s == "data") ||
+                            (s == "type") ||
+                            (s == "module") ||
+                            (s == "import") ||
+                            (s == "trait") ||
+                            (s == "impl") ||
+                            (s == "->") ||
+                            (s == "nil") ||
+                            (s == "t") ||
+                            (s == "_"))) {
+                        if ((!tmap.is_none()) && tmap.contains_key(s)) {
+                            {
+                                let ent = tmap.get(s);
+                                if al_eq(ent, sym("nominal")) {
+                                    true
+                                } else if al_eq(ent, sym("nominal-param")) {
+                                    None
+                                } else {
+                                    ((al_at(ent, 0)).len() == 0)
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Disambiguate a Wave-T12 refinement type `(Base b p1 p2 ...)`: length >= 3, allowed base symbol,
+/// non-nil symbol binder, and all predicate elements are non-empty pair expressions; unknown imported
+/// heads additionally require the binder to occur in the predicates and reject type-constructor arms.
+pub fn xaf_is_refinement_type_p(nd: Val, tmap: Val) -> Val {
+    if al_eq(al_at(nd, 0), sym("list")) {
+        {
+            let items = al_at(nd, 1);
+            if pairp(items) {
+                if pairp(tail(items)) {
+                    if pairp(tail(tail(items))) {
+                        {
+                            let base = xaf_item_node(head(items));
+                            let binder = xaf_item_node(head(tail(items)));
+                            let preds = tail(tail(items));
+                            if al_truthy(&(xaf_is_sym_node(base))) {
+                                {
+                                    let bs = al_at(base, 2);
+                                    if al_truthy(&(xaf_is_refinement_base_sym_p(bs, tmap))) {
+                                        if al_truthy(&(xaf_is_sym_node(binder))) {
+                                            {
+                                                let bnm = al_at(binder, 2);
+                                                if (!(bnm == "nil")) {
+                                                    if (!al_truthy(&(xaf_is_kw_sym_p(binder)))) {
+                                                        if al_truthy(&(xaf_all_p(preds, (|it| {
+                                                                let pnd = xaf_item_node(it);
+                                                                (al_eq(al_at(pnd, 0), sym("list")) && pairp(al_at(pnd, 1)))
+                                                            })))) {
+                                                            al_or(
+                                                                xaf_is_atomic_base_type_p(bs),
+                                                                || if ((!tmap.is_none()) && tmap.contains_key(bs)) {
+                                                                    true
+                                                                } else {
+                                                                    if al_truthy(&(xaf_items_mention_sym(preds, bnm))) {
+                                                                        xaf_all_p(preds, (|it| {
+                                                                            let ph = xaf_list_head_low(xaf_item_node(it));
+                                                                            (ph.is_none() || (!al_truthy(&(xaf_is_type_ctor_head_p(ph)))))
+                                                                        }))
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                }
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Check whether an untouched single-line CST node extends past the given column budget.
+pub fn xaf_node_over_col_p(nd: Val, src: Val, limit: Val) -> Val {
+    let st = xaf_node_start(nd);
+    if (st >= 0) {
+        if (!src.is_none()) {
+            {
+                let en = xaf_node_end(nd);
+                let col = xaf_node_col(nd);
+                let nl = bytes_find_byte(src, st, 10);
+                (((nl < 0) || (nl >= en)) && (al_wrap((col + al_wrap((en - st)))) > limit))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Return true when a parameterized type alias body can expose a type argument at top-level position.
 pub fn xaf_type_alias_arg_top_p(ebody: Val, etps: Val, ntmap: Val) -> Val {
     if al_truthy(&(xaf_is_sym_node(ebody))) {
@@ -2010,7 +2295,7 @@ pub fn xaf_type_alias_arg_top_p(ebody: Val, etps: Val, ntmap: Val) -> Val {
                 (hs == "or") ||
                 (
                     (!al_truthy(&(xaf_is_builtin_type_name_p(hs)))) &&
-                    (!((!ntmap.is_none()) && al_eq(ntmap.get(hs), sym("nominal"))))
+                    (!((!ntmap.is_none()) && al_truthy(&(xaf_nominal_entry_p(ntmap.get(hs))))))
                 )
             )
         }
@@ -2050,7 +2335,7 @@ pub fn xaf_node_has_bang_type_loop(stk: Val, all_tmaps: Val, has_ext_imp: Val, e
                 xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
             } else if ((!tmap.is_none()) && tmap.contains_key(s)) {
                 let ent = tmap.get(s);
-                if (al_eq(ent, sym("nominal")) || ((al_at(ent, 0)).len() > 0)) {
+                if (al_truthy(&(xaf_nominal_entry_p(ent))) || ((al_at(ent, 0)).len() > 0)) {
                     xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
                 } else {
                     let eowner = al_at(ent, 2);
@@ -2082,11 +2367,13 @@ pub fn xaf_node_has_bang_type_loop(stk: Val, all_tmaps: Val, has_ext_imp: Val, e
                     let hs = al_at(hd_nd, 2);
                     if al_truthy(&(xaf_bang_type_sym_p(hs))) {
                         true
-                    } else if ((hs == "struct") || (hs == "fn") || (hs == "function")) {
+                    } else if ((hs == "struct") || (hs == "fn") || (hs == "function") || (hs == "quote")) {
                         xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                    } else if al_truthy(&(xaf_is_refinement_type_p(nd, tmap))) {
+                        xaf_node_has_bang_type_loop(cons(vec![hd_nd, tmap, tps, top_p], rem), all_tmaps, has_ext_imp, evars, seen)
                     } else if ((!((!tps.is_none()) && tps.contains_key(hs))) && (!tmap.is_none()) && tmap.contains_key(hs)) {
                         let ent = tmap.get(hs);
-                        if al_eq(ent, sym("nominal")) {
+                        if al_truthy(&(xaf_nominal_entry_p(ent))) {
                             xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, evars, seen)
                         } else {
                             let etps = al_at(ent, 0);
@@ -2264,6 +2551,11 @@ pub fn xaf_mk_sym_item(name: Val) -> Val {
 /// Create a synthetic list CST node (start=-1) that will be formatted by the emitter.
 pub fn xaf_mk_list_node(items: Val, trail: Val) -> Val {
     vec![sym("list"), items, trail, -1, -1, -1]
+}
+
+/// Create a synthetic type-position singleton `(or ...)` list node tagged for 88-column layout.
+pub fn xaf_mk_type_or_node(items: Val, trail: Val) -> Val {
+    vec![sym("list"), items, trail, -1, -1, -1, sym("type-or")]
 }
 
 /// Split a non-empty list into its leading prefix elements and its final element.

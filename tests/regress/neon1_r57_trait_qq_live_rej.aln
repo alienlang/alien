@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; An inner unquote can cross the remaining quasiquote level. The live
+;; call in this vector template still captures the trait method.
+(trait (Scorer a) (score ((value a)) -> i64))
+(impl (Scorer i64) (def score ((value i64)) -> i64 (+ value 1)))
+
+(module audit.quasiquote
+  (export live-call)
+  (def- score ((value i64)) -> i64 (+ value 100))
+  (def live-call () -> any
+    (quasiquote (quasiquote #((unquote (unquote (score 1))))))))
+
+(import audit.quasiquote :as q)
+
+;; The scope checker must reject the program rather than call the wrong score.
+(def main () -> any (q/live-call))

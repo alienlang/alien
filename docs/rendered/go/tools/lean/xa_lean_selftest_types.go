@@ -2637,6 +2637,7 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 			usePre,
 		)
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), nil, usePre)
+		k27 := xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), nil, usePre)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2709,7 +2710,12 @@ func xalRunSelfTestSerial(leanBin any, tmpDir any) any {
 																																																return alAnd(
 																																																	k23,
 																																																	func() any {
-																																																		return alAnd(k24, func() any { return alAnd(k25, func() any { return k26 }) })
+																																																		return alAnd(
+																																																			k24,
+																																																			func() any {
+																																																				return alAnd(k25, func() any { return alAnd(k26, func() any { return k27 }) })
+																																																			},
+																																																		)
 																																																	},
 																																																)
 																																															},
@@ -2809,6 +2815,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		p24 := xalStPrepDepIfReq(leanBin, tmpDir, true)
 		p25 := xalStPrepScannerLiveBypasses(leanBin, tmpDir, true)
 		p26 := xalStPrepT11Intnum(leanBin, tmpDir, true)
+		p27 := xalStPrepT12(leanBin, tmpDir, true)
 		jobs := xalStCollectJobs(
 			[]any{
 				p9,
@@ -2821,6 +2828,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 				p21,
 				p22,
 				p26,
+				p27,
 				p15,
 				p4,
 				p7,
@@ -2862,6 +2870,7 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 		k24 := xalStFinishDepIfReq(leanBin, tmpDir, p24, resMap, true)
 		k25 := xalStFinishScannerLiveBypasses(leanBin, tmpDir, p25, resMap, true)
 		k26 := xalStFinishT11Intnum(leanBin, tmpDir, p26, resMap, true)
+		k27 := xalStFinishT12(leanBin, tmpDir, p27, resMap, true)
 		return alAnd(
 			xalStCallgraphCycles(),
 			func() any {
@@ -2934,7 +2943,12 @@ func xalRunSelfTestParallel(leanBin any, tmpDir any, njobs any, threads any) any
 																																																return alAnd(
 																																																	k23,
 																																																	func() any {
-																																																		return alAnd(k24, func() any { return alAnd(k25, func() any { return k26 }) })
+																																																		return alAnd(
+																																																			k24,
+																																																			func() any {
+																																																				return alAnd(k25, func() any { return alAnd(k26, func() any { return k27 }) })
+																																																			},
+																																																		)
 																																																	},
 																																																)
 																																															},

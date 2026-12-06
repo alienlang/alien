@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: returning a vector of a fixed literal length from a function whose return type is the
+;; rigid `(f64-vec N)` is rejected; nothing proves the caller asked for exactly 4 lanes.
+(def (bad N) ((v (f64-vec N))) -> (f64-vec N) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+(def main () -> i64 1)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1035,6 +1035,12 @@ def xaire_f64_fma(a: float, b: float, c: float) -> float:
 # Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding.
 def xaire_f32_fma(a: float, b: float, c: float) -> float:
     return xaire_fma_core(a, b, c, True)
+
+# Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs).
+def xaire_f64_neg_bits(x: float) -> float:
+    u = xaire_f64_to_bits(x)
+    h = xaire_i64_half()
+    return xaire_bits_to_f64(((u - h) if (u >= h) else (u + h)))
 
 # Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
 def xaire_fcmp(pred: str, a: float, b: float) -> bool:

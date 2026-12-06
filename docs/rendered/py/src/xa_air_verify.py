@@ -2151,14 +2151,17 @@ def xa_air_v_typing_cmp_op_p(opstr) -> bool:
                                                                         (
                                                                             al_equal(opstr, "l.fma") or
                                                                             (
-                                                                                al_equal(opstr, "l.cvt.i64.f64") or
+                                                                                al_equal(opstr, "l.fmsub") or
                                                                                 (
-                                                                                    al_equal(opstr, "l.cvt.f64.i64") or
+                                                                                    al_equal(opstr, "l.cvt.i64.f64") or
                                                                                     (
-                                                                                        al_equal(opstr, "l.cvt.f32.f64") or
+                                                                                        al_equal(opstr, "l.cvt.f64.i64") or
                                                                                         (
-                                                                                            al_equal(opstr, "l.cvt.f64.f32") or
-                                                                                            (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                                                                                            al_equal(opstr, "l.cvt.f32.f64") or
+                                                                                            (
+                                                                                                al_equal(opstr, "l.cvt.f64.f32") or
+                                                                                                (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -2248,7 +2251,8 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
         al_equal(opstr, "l.fmul") or
         al_equal(opstr, "l.fdiv") or
         al_equal(opstr, "l.fsqrt") or
-        al_equal(opstr, "l.fma")):
+        al_equal(opstr, "l.fma") or
+        al_equal(opstr, "l.fmsub")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_float_type_p(d0ty)))
@@ -2679,10 +2683,7 @@ def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
                         al_equal(opstr, "v.fma") or
                         (
                             al_equal(opstr, "v.cmpeq") or
-                            (
-                                al_equal(opstr, "v.cmpgt") or
-                                (al_equal(opstr, "v.or") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
-                            )
+                            (al_equal(opstr, "v.or") or (al_equal(opstr, "v.broadcast") or al_equal(opstr, "v.widen")))
                         )
                     )
                 )
@@ -2756,7 +2757,6 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.fma") or
         al_equal(opstr, "v.cmpeq") or
-        al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.or")):
         e1 = (
             errs

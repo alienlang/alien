@@ -248,6 +248,7 @@ public final class AlienViewReconciler {
     private final AmProtocol.LongSet committedTextFieldIds = new AmProtocol.LongSet(8);
     private final AmProtocol.LongSet committedToggleIds = new AmProtocol.LongSet(8);
     private final AmProtocol.LongSet committedPresentRoots = new AmProtocol.LongSet(8);
+    private final int profile;
     private long committedRootId = 0L;
     private List<AlienViewBackend.PresentationEntry> committedPresentStack =
         new ArrayList<AlienViewBackend.PresentationEntry>(0);
@@ -256,6 +257,21 @@ public final class AlienViewReconciler {
     private int nextIncarnation = 1;
     private long shadowRevision;
     private boolean applying;
+
+    public AlienViewReconciler() {
+        this(AmProtocol.PROFILE_LEGACY_V1);
+    }
+
+    public AlienViewReconciler(int profile) {
+        if (!AmProtocol.isValidProfile(profile)) {
+            throw new IllegalArgumentException("Invalid profile: " + profile);
+        }
+        this.profile = profile;
+    }
+
+    public int getProfile() {
+        return profile;
+    }
 
     /* Reusable Pass 2 scratch lists (applyValidated is owner-thread synchronous). */
     private final List<ParsedOp> pass2FrameOps = new ArrayList<ParsedOp>(32);
@@ -476,7 +492,7 @@ public final class AlienViewReconciler {
                         throw new PatchValidationException(
                             "OP_CREATE: cannot reuse pre-existing node_id " + nodeId + " within same view epoch");
                     }
-                    if (!isSupportedViewKind(kind)) {
+                    if (!AmProtocol.isProfileViewAdmitted(profile, kind)) {
                         throw new PatchValidationException(
                             "OP_CREATE: invalid view kind " + AmProtocol.viewKindName(kind));
                     }
@@ -800,7 +816,7 @@ public final class AlienViewReconciler {
                     int val = AmProtocol.rdI32(bytes, pos + 6);
                     pos += 10;
                     ShadowNode node = requireOverlayNode(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_I32");
-                    if (!isSupportedI32Prop(propId)) {
+                    if (!AmProtocol.isProfileI32Prop(profile, propId)) {
                         throw new PatchValidationException("OP_SET_PROP_I32: unsupported prop_id " + propId);
                     }
                     if (!AmProtocol.isValidI32PropValue(propId, val)) {
@@ -872,7 +888,7 @@ public final class AlienViewReconciler {
                     int len = AmProtocol.rdU16(bytes, pos + 6);
                     pos += 8;
                     ShadowNode node = requireOverlayNode(baseNodes, stagedNodes, nodeId, "OP_SET_PROP_STR");
-                    if (!isSupportedStrProp(propId)) {
+                    if (!AmProtocol.isProfileStrProp(profile, propId)) {
                         throw new PatchValidationException("OP_SET_PROP_STR: unsupported prop_id " + propId);
                     }
                     requireBytes(length, pos, len, "OP_SET_PROP_STR utf8");
@@ -906,8 +922,13 @@ public final class AlienViewReconciler {
                     int propId = AmProtocol.rdU16(bytes, pos + 4);
                     pos += 6;
                     ShadowNode node = requireOverlayNode(baseNodes, stagedNodes, nodeId, "OP_UNSET_PROP");
-                    if (!isSupportedI32Prop(propId) && !isSupportedStrProp(propId)) {
+                    if (!AmProtocol.isProfileI32Prop(profile, propId)
+                            && !AmProtocol.isProfileStrProp(profile, propId)) {
                         throw new PatchValidationException("OP_UNSET_PROP: unsupported prop_id " + propId);
+                    }
+                    if (node.kind == AmProtocol.VIEW_NATIVE && propId == AmProtocol.PROP_NATIVE_KIND) {
+                        throw new PatchValidationException(
+                            "OP_UNSET_PROP: forbidden for immutable PROP_NATIVE_KIND on VIEW_NATIVE " + nodeId);
                     }
                     if (node.kind == AmProtocol.VIEW_TEXT_FIELD) {
                         if (propId == AmProtocol.PROP_TEXT || propId == AmProtocol.PROP_TEXT_REV) {
@@ -952,8 +973,7 @@ public final class AlienViewReconciler {
                         stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(Math.min(opCount + 4, 64));
                     }
                     ShadowNode node = requireOverlayNodeMut(baseNodes, stagedNodes, nodeId, "OP_BIND_EVENT");
-                    /* Sol H-3: Strictly enforce wire AMBP event kinds 1..EV_KIND_MAX (9). */
-                    if (evKind < 1 || evKind > AmProtocol.EV_KIND_MAX) {
+                    if (!AmProtocol.isProfileEventBindable(profile, node.kind, evKind)) {
                         throw new PatchValidationException("OP_BIND_EVENT: invalid ev_kind " + evKind);
                     }
                     if (handlerId == 0L) {

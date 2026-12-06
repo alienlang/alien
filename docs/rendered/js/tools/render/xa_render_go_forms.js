@@ -638,7 +638,9 @@ xarCgeMTwin(
 /** Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant. */
 function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
   const [_fnSym, fnRaw, tparams0] = xarSplitFnHdr(head(tail(form)));
-  const [tparams, evars] = xarPartitionTparams(tparams0);
+  const [tparamsAll, evars] = xarPartitionTparams(tparams0);
+  const lenvs = xarT12LenTparams(form, tparamsAll);
+  const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
   const params = head(tail(tail(form)));
   const rest = tail(tail(tail(form)));
   const kw = xarEnvKw(env0);
@@ -650,7 +652,8 @@ function xarGoRenderDefunEnv(form, kindTag, env0, stbl) {
       : baseFn
   );
   const modCtx = xarEnvToModCtx(env0);
-  const [tvars, tpset] = xarDisambigTparams(tparams, kw, true);
+  const [tvars, tpset0] = xarDisambigTparams(tparams, kw, true);
+  const tpset = xarT12TpsetWithLens(tpset0, lenvs);
   const bounds = xarTparamBounds(tparams, xarHdrConstraints(head(tail(form))), null);
   const tdecl = xarGoFmtTparamsDecl(tvars, null);
   const reqNote = (

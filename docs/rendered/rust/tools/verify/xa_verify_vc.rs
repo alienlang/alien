@@ -248,7 +248,8 @@ pub fn xan_ids_key(ids: Val, acc: Val) -> Val {
 }
 
 /// Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
-pub fn xan_st_app(st: Val, op_key: Val, op: Val, arg_ids: Val, kind: Val) -> Val {
+pub fn xan_st_app(st: Val, op_key: Val, op: Val, arg_ids: Val, kind0: Val) -> Val {
+    let kind = xan_t12_term_kind_view(kind0);
     let key = concat(op_key, ":", format_sexp(kind), "(", xan_ids_key(arg_ids, None), ")");
     xan_st_alloc_cached(st, key, vec![sym("app"), op, arg_ids, kind])
 }
@@ -932,8 +933,9 @@ pub fn xan_bind_tparams(tps: Val, ks: Val, m: Val) -> Val {
 
 /// Unify formal type expression against actual kind to infer polymorphic type parameters (an unvalidated actual
 /// binds through its validated shape; trust is tracked on values, never inside type arguments).
-pub fn xan_unify_one(fty: Val, ak0: Val, tp_set: Val, bind: Val) -> Val {
+pub fn xan_unify_one(fty0: Val, ak0: Val, tp_set: Val, bind: Val) -> Val {
     let ak = xan_strip_utd(ak0);
+    let fty = xan_t12_fty_base(fty0);
     if (symbolp(fty) && tp_set.contains_key(fty)) {
         if bind.contains_key(fty) {
             let prev = bind.get(fty);
@@ -1666,6 +1668,8 @@ pub fn xan_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val, seen: Val) -> Val {
         al_eq(k, sym("i32vec")) ||
         al_eq(k, sym("u8vec"))) {
         true
+    } else if al_truthy(&(xan_t12_symset_k_p(k))) {
+        true
     } else if (al_eq(k, sym("float")) ||
         al_eq(k, sym("num")) ||
         al_eq(k, sym("f32vec")) ||
@@ -1725,19 +1729,26 @@ pub fn xan_kind_decidable_eq_p(k: Val, smap: Val, dmap: Val, seen: Val) -> Val {
 pub fn xan_kind_runtime_equal_p(k: Val) -> Val {
     al_or(
         xan_int_k_p(k),
-        || (
-            al_eq(k, sym("bool")) ||
-            (
-                al_eq(k, sym("str")) ||
-                (
-                    al_eq(k, sym("sym")) ||
-                    (
-                        al_eq(k, sym("empty-list")) ||
-                        (al_eq(k, sym("i64vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
-                    )
-                )
-            )
-        )
+        || if al_eq(k, sym("bool")) {
+            true
+        } else {
+            if al_eq(k, sym("str")) {
+                true
+            } else {
+                if al_eq(k, sym("sym")) {
+                    true
+                } else {
+                    if al_eq(k, sym("empty-list")) {
+                        true
+                    } else {
+                        al_or(
+                            xan_t12_symset_k_p(k),
+                            || (al_eq(k, sym("i64vec")) || (al_eq(k, sym("i32vec")) || al_eq(k, sym("u8vec"))))
+                        )
+                    }
+                }
+            }
+        }
     )
 }
 
@@ -1795,7 +1806,7 @@ pub fn xan_vc_cond_eq_brs(brs: Val, tacc: Val, facc: Val) -> Val {
             )
         } else if (((al_eq(ka, sym("bool")) || al_eq(ka, sym("null"))) &&
                 (al_eq(kb, sym("bool")) || al_eq(kb, sym("null")))) ||
-            (al_eq(ka, sym("sym")) && al_eq(kb, sym("sym")))) {
+            (al_eq(xan_t12_sym_view(ka), sym("sym")) && al_eq(xan_t12_sym_view(kb), sym("sym")))) {
             xan_vc_cond_eq_brs(tail(brs), cons(xan_st_add_teq(st0, a, v2), tacc), cons(xan_st_add_tne(st0, a, v2), facc))
         } else {
             cons(
@@ -1819,7 +1830,9 @@ pub fn xan_all_nonnull_validated_p(ks: Val) -> Val {
 
 /// Return true if a validated kind can never hold runtime nil (so (null x) is always false).
 pub fn xan_nonnull_validated_kind_p(k: Val) -> Val {
-    if (al_truthy(&(xan_int_k_p(k))) ||
+    if al_truthy(&(xan_t12_symset_k_p(k))) {
+        true
+    } else if (al_truthy(&(xan_int_k_p(k))) ||
         al_eq(k, sym("num")) ||
         al_eq(k, sym("float")) ||
         al_eq(k, sym("str")) ||
@@ -2008,6 +2021,8 @@ pub fn xan_pred_kind_match(op: Val, k: Val) -> Val {
     } else if al_eq(op, sym("symbolp")) {
         if al_eq(k, sym("sym")) {
             sym("yes")
+        } else if al_truthy(&(xan_t12_symset_k_p(k))) {
+            sym("yes")
         } else if al_eq(k, sym("bool")) {
             sym("maybe")
         } else {
@@ -2171,6 +2186,8 @@ pub fn xan_kind_disjoint_tag(k: Val) -> Val {
     } else if al_eq(k, sym("str")) {
         2
     } else if al_eq(k, sym("sym")) {
+        3
+    } else if al_truthy(&(xan_t12_symset_k_p(k))) {
         3
     } else if al_eq(k, sym("float")) {
         4
@@ -3622,7 +3639,7 @@ pub fn xan_vc_alloc_adt_fields(pats: Val, fks: Val, st: Val, acc: Val) -> Val {
         cons(reverse(acc), st)
     } else {
         let fk = head(fks);
-        let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__adt_f", fk]);
+        let ar = xan_st_alloc_fresh(st, vec![sym("var"), "__adt_f", xan_t12_term_kind_view(fk)]);
         xan_vc_alloc_adt_fields(tail(pats), tail(fks), tail(ar), cons(head(ar), acc))
     }
 }

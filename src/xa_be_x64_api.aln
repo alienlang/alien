@@ -1593,6 +1593,20 @@
     (xa-obj-write-file (cadr args) (xa-obj-elf-emit obj))
     0))
 
+;; Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
+(def xa-be-x64-emit-air-raw-elf (forms)
+  (let* ((pr (xa-air-parse-mod (car forms)))
+         (cr (if (car pr)
+               (xa-be-x64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)
+               (xa-air-err (cat "parse: " (str (cdr pr)))))))
+    (if (xa-air-err-p cr)
+      (error (cat "xa-be-x64-emit-air-raw-elf: " (str (cdr cr))))
+      (let* ((drv (xa-norm-insts (cadr forms)))
+             (dat (xa-append-fast (xa-norm-insts (nth 2 forms))
+                    (xa-norm-insts (reverse (xa-cmod-xcmdata (nth 1 (cdr cr)))))))
+             (code (xa-append-fast drv (xa-norm-insts (xa-obj-flatten-irs-rev (nth 0 (cdr cr)) nil)))))
+        (xa-emit-elf-packed code dat 0)))))
+
 ;;; ============================================================================
 ;;; 8b. x86-64 In-Process W^X AIR JIT Emitter & Entrypoints
 ;;; ============================================================================

@@ -835,12 +835,29 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("stlxr-h"):
     case sym("ldaxr-b"):
     case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
     case sym("fadd-d"):
     case sym("fsub-d"):
     case sym("fmul-d"):
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fcmp-d"):
     case sym("fmov-dd"):
     case sym("fmov-dx"):
@@ -853,6 +870,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcmp-s"):
     case sym("fmov-ss"):
     case sym("fmov-sx"):
@@ -1417,6 +1435,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fcmp-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
@@ -1425,6 +1444,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcmp-s"):
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
@@ -1654,6 +1674,22 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("stlxr-w"):
     case sym("stlxr-h"):
     case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
     {
       return [
         op,
@@ -1806,6 +1842,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("fdiv-d"):
     case sym("fsqrt-d"):
     case sym("fmadd-d"):
+    case sym("fmsub-d"):
     case sym("fcmp-d"):
     case sym("fmov-dd"):
     case sym("fadd-s"):
@@ -1814,6 +1851,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("fdiv-s"):
     case sym("fsqrt-s"):
     case sym("fmadd-s"):
+    case sym("fmsub-s"):
     case sym("fcmp-s"):
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
@@ -1953,6 +1991,22 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     }
     case sym("stp-off"):
     case sym("ldp-off"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
     {
       return (
         al_bool((nth(1n, ins) === 29n)) ||

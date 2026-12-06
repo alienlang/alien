@@ -189,47 +189,6 @@ pub fn xa_be_x64_load_op_xmm_typed(op: Val, ety: Val, xreg: Val, loc_map: Val, v
     }
 }
 
-/// Encode SSE2 `pcmpgtb xmm_dst, xmm_src` (`66 [REX] 0F 64 ModRM`) padded to 8 bytes with a recommended
-/// 3- or 4-byte NOP (`0F 1F 00` / `0F 1F 40 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
-/// Using opcode 46 pushes packed integers onto `cacc` (compatible with parallel chunk packing) and keeps ELF == GAS.
-// local
-fn xa_be_x64_pcmpgtb_q64(dst: Val, src: Val) -> Val {
-    let modrm = (192 | (al_wrap(((dst & 7) << 3)) | (src & 7)));
-    if ((dst >= 8) || (src >= 8)) {
-        let rex = (64 | ((if (dst >= 8) { 4 } else { 0 }) | (if (src >= 8) { 1 } else { 0 })));
-        let lo = (102 | (al_wrap((rex << 8)) | (al_wrap((15 << 16)) | al_wrap((100 << 24)))));
-        let hi = (modrm | 2035456);
-        (lo | al_wrap((hi << 32)))
-    } else {
-        let lo = (6557542 | al_wrap((modrm << 24)));
-        (lo | al_wrap((4202255 << 32)))
-    }
-}
-
-/// Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
-/// (`0F 1F 00`) as a positive 56-bit fixnum for opcode 46 (`quad-data`).
-// local
-fn xa_be_x64_vpcmpgtb_q64(dst: Val, src1: Val, src2: Val) -> Val {
-    let rb = (if (dst >= 8) { 0 } else { 1 });
-    let bb = (if (src2 >= 8) { 0 } else { 1 });
-    let b1 = (al_wrap((rb << 7)) | (64 | (al_wrap((bb << 5)) | 1)));
-    let b2 = (al_wrap((al_wrap((15 - src1)) << 3)) | 5);
-    let modrm = (192 | (al_wrap(((dst & 7) << 3)) | (src2 & 7)));
-    let lo = (196 | (al_wrap((b1 << 8)) | (al_wrap((b2 << 16)) | al_wrap((100 << 24)))));
-    let hi = (modrm | 2035456);
-    (lo | al_wrap((hi << 32)))
-}
-
-/// Emit a 2-address SSE XMM binop, routing `'pcmpgtb` through opcode 46 so parallel workers and ELF == GAS work.
-// local
-fn xa_be_x64_emit_xx_op(xx_op: Val, r_d: Val, r_s: Val, st: Val) -> Val {
-    if al_eq(xx_op, sym("pcmpgtb")) {
-        xa_be_x64_emit(vec![46, xa_be_x64_pcmpgtb_q64(r_d, r_s)], st)
-    } else {
-        xa_be_x64_emit(vec![xx_op, r_d, r_s], st)
-    }
-}
-
 /// Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
 pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val, ety: Val, f32_cvt_p: Val, simd16_p: Val) -> Val {
     let dx = xa_be_x64_op_xmm_id(dst_xloc);
@@ -272,11 +231,11 @@ pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: V
                 let __th_1 = s1;
                 let __th_2 = xa_be_x64_emit(vec![116, r_d, r_d], __th_1);
                 let __th_3 = xa_be_x64_emit(vec![116, t1, t1], __th_2);
-                let __th_4 = xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3);
+                let __th_4 = xa_be_x64_emit(vec![xx_op, r_d, t1], __th_3);
                 xa_be_x64_emit(vec![117, r_d, r_d], __th_4)
             }
         } else {
-            xa_be_x64_emit_xx_op(xx_op, r_d, t1, s1)
+            xa_be_x64_emit(vec![xx_op, r_d, t1], s1)
         };
         let s3 = {
             let __th_1 = s2;
@@ -291,14 +250,14 @@ pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: V
     } else {
         let st1 = xa_be_x64_load_op_xmm_typed(op_a, ety, r_d, loc_map, vmap, fr, data_map, st0);
         let st2 = if (bx >= 0) {
-            xa_be_x64_emit_xx_op(xx_op, r_d, bx, st1)
+            xa_be_x64_emit(vec![xx_op, r_d, bx], st1)
         } else {
             {
                 let t1 = xa_be_x64_pick_xmm_temp(vec![r_d]);
                 let __th_1 = st1;
                 let __th_2 = xa_be_x64_emit(vec![st_op, 5, tmp1, t1], __th_1);
                 let __th_3 = xa_be_x64_load_op_xmm_typed(op_b, ety, t1, loc_map, vmap, fr, data_map, __th_2);
-                let __th_4 = xa_be_x64_emit_xx_op(xx_op, r_d, t1, __th_3);
+                let __th_4 = xa_be_x64_emit(vec![xx_op, r_d, t1], __th_3);
                 xa_be_x64_emit(vec![ld_op, t1, 5, tmp1], __th_4)
             }
         };
@@ -953,25 +912,6 @@ pub fn xa_be_x64_const_bcast_rep64(ety: Val, imm: Val) -> Val {
     }
 }
 
-/// Emit a 16-byte static data constant and load it into `tx` via RIP-relative `lea r11` + `movdqu`,
-/// avoiding 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq` on constant integer `v.broadcast`.
-// local
-fn xa_be_x64_emit_const_v16_load(rep64: Val, tx: Val, st: Val) -> Val {
-    let lp = xa_be_x64_new_data_lbl("xbx_vb16_", st);
-    let lbl = head(lp);
-    let st1 = tail(lp);
-    let cm1 = {
-        let __th_1 = nth(2, st1);
-        let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
-        let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
-        let __th_4 = xa_cmod_emit_data(vec![46, rep64], __th_3);
-        xa_cmod_emit_data(vec![46, rep64], __th_4)
-    };
-    let __th_1 = vec![nth(0, st1), nth(1, st1), cm1];
-    let __th_2 = xa_be_x64_emit(vec![15, 11, lbl], __th_1);
-    xa_be_x64_emit(vec![81, tx, 11, 0], __th_2)
-}
-
 /// Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vi = xa_be_x64_vec_info(d0_ty);
@@ -1006,7 +946,12 @@ pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map
     } } else { (if (!const_rep.is_none()) { if (const_rep == 0) {
         xa_be_x64_emit(vec![168, tx, tx], s0)
     } else {
-        xa_be_x64_emit_const_v16_load(const_rep, tx, s0)
+        {
+            let __th_1 = s0;
+            let __th_2 = xa_be_x64_emit(vec![4, 11, const_rep], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![79, tx, 11], __th_2);
+            xa_be_x64_emit(vec![85, tx, tx], __th_3)
+        }
     } } else { (if (ety == "i64") { {
         let __th_1 = s0;
         let __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, data_map, __th_1);
@@ -1046,28 +991,6 @@ pub fn xa_be_x64_emit_v_broadcast(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map
     }
 }
 
-/// Sign-extend rax (0) and r11 (11) to lane width `ety` and compute signed `rax > r11` as -1 / 0 in rax.
-// local
-fn xa_be_x64_simd_int_cmpgt(ety: Val, st: Val) -> Val {
-    let sh = (if (ety == "i8") { 56 } else { (if (ety == "i16") { 48 } else { (if (ety == "i32") { 32 } else { 0 }) }) });
-    let s0 = if (sh > 0) {
-        {
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit(vec![34, 0, sh], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![36, 0, sh], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![34, 11, sh], __th_3);
-            xa_be_x64_emit(vec![36, 11, sh], __th_4)
-        }
-    } else {
-        st
-    };
-    let __th_1 = s0;
-    let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
-    let __th_3 = xa_be_x64_emit(vec![4, 0, 0], __th_2);
-    let __th_4 = xa_be_x64_emit(vec![4, 11, -1], __th_3);
-    xa_be_x64_emit(vec![76, "g", 0, 11], __th_4)
-}
-
 /// Emit scalar emulation for one SIMD lane (f32 or integer i8/i16/i32/i64) operating in tmp0/tmp1/tmp2.
 pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1: Val, tmp2: Val, tx: Val, t2: Val, st: Val) -> Val {
     let d_a = al_wrap((tmp0 + off));
@@ -1105,30 +1028,20 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
             let lf = head(lf_r);
             let ldn_r = xa_be_x64_new_lbl(".Lvf32cd_", tail(lf_r));
             let ldn = head(ldn_r);
-            let s0 = {
-                let __th_1 = tail(ldn_r);
-                let __th_2 = xa_be_x64_emit(vec![114, tx, 5, d_a], __th_1);
-                let __th_3 = xa_be_x64_emit(vec![114, t2, 5, d_b], __th_2);
-                let __th_4 = xa_be_x64_emit(vec![116, tx, tx], __th_3);
-                let __th_5 = xa_be_x64_emit(vec![116, t2, t2], __th_4);
-                xa_be_x64_emit(vec![91, tx, t2], __th_5)
-            };
-            let s1 = if (opstr == "v.cmpgt") {
-                xa_be_x64_emit(vec![5, "be", lf], s0)
-            } else {
-                {
-                    let __th_1 = s0;
-                    let __th_2 = xa_be_x64_emit(vec![5, "b", lf], __th_1);
-                    xa_be_x64_emit(vec![5, "ne", lf], __th_2)
-                }
-            };
-            let __th_1 = s1;
-            let __th_2 = xa_be_x64_emit(vec![4, 11, -1], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![7, ldn], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![0, lf], __th_3);
-            let __th_5 = xa_be_x64_emit(vec![4, 11, 0], __th_4);
-            let __th_6 = xa_be_x64_emit(vec![0, ldn], __th_5);
-            xa_be_x64_emit(vec![136, 5, d_a, 11], __th_6)
+            let __th_1 = tail(ldn_r);
+            let __th_2 = xa_be_x64_emit(vec![114, tx, 5, d_a], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![114, t2, 5, d_b], __th_2);
+            let __th_4 = xa_be_x64_emit(vec![116, tx, tx], __th_3);
+            let __th_5 = xa_be_x64_emit(vec![116, t2, t2], __th_4);
+            let __th_6 = xa_be_x64_emit(vec![91, tx, t2], __th_5);
+            let __th_7 = xa_be_x64_emit(vec![5, "b", lf], __th_6);
+            let __th_8 = xa_be_x64_emit(vec![5, "ne", lf], __th_7);
+            let __th_9 = xa_be_x64_emit(vec![4, 11, -1], __th_8);
+            let __th_10 = xa_be_x64_emit(vec![7, ldn], __th_9);
+            let __th_11 = xa_be_x64_emit(vec![0, lf], __th_10);
+            let __th_12 = xa_be_x64_emit(vec![4, 11, 0], __th_11);
+            let __th_13 = xa_be_x64_emit(vec![0, ldn], __th_12);
+            xa_be_x64_emit(vec![136, 5, d_a, 11], __th_13)
         }
     } else {
         let ld_ins = (if (ety == "i8") { 38 } else { (if (ety == "i32") { 135 } else { 2 }) });
@@ -1170,13 +1083,13 @@ pub fn xa_be_x64_simd_lane_step(opstr: Val, ety: Val, off: Val, tmp0: Val, tmp1:
                 let __th_2 = xa_be_x64_emit(vec![ld_ins, 11, 5, d_c], __th_1);
                 xa_be_x64_emit(vec![23, 0, 11], __th_2)
             }
-        } } else { (if (opstr == "v.cmpgt") { xa_be_x64_simd_int_cmpgt(ety, s2) } else { {
+        } } else { {
             let __th_1 = s2;
             let __th_2 = xa_be_x64_emit(vec![22, 0, 11], __th_1);
             let __th_3 = xa_be_x64_emit(vec![4, 0, 0], __th_2);
             let __th_4 = xa_be_x64_emit(vec![4, 11, -1], __th_3);
             xa_be_x64_emit(vec![76, "e", 0, 11], __th_4)
-        } }) }) }) });
+        } }) }) });
         if (ety == "i8") {
             xa_be_x64_emit(vec![39, 5, d_a, 0], s3)
         } else if (ety == "i16") {
@@ -1198,34 +1111,24 @@ pub fn xa_be_x64_simd_lane_loop(opstr: Val, ety: Val, idx: Val, lanes: Val, eb: 
         st
     } else {
         let off = al_wrap((idx * eb));
-        let st1 = if ((ety == "f64") && ((opstr == "v.cmpeq") || (opstr == "v.cmpgt"))) {
+        let st1 = if ((ety == "f64") && (opstr == "v.cmpeq")) {
             {
                 let lf_r = xa_be_x64_new_lbl(".Lvf64cf_", st);
                 let lf = head(lf_r);
                 let ldn_r = xa_be_x64_new_lbl(".Lvf64cd_", tail(lf_r));
                 let ldn = head(ldn_r);
-                let s0 = {
-                    let __th_1 = tail(ldn_r);
-                    let __th_2 = xa_be_x64_emit(vec![95, tx, 5, al_wrap((tmp0 + off))], __th_1);
-                    let __th_3 = xa_be_x64_emit(vec![95, t2, 5, al_wrap((tmp1 + off))], __th_2);
-                    xa_be_x64_emit(vec![91, tx, t2], __th_3)
-                };
-                let s1 = if (opstr == "v.cmpgt") {
-                    xa_be_x64_emit(vec![5, "be", lf], s0)
-                } else {
-                    {
-                        let __th_1 = s0;
-                        let __th_2 = xa_be_x64_emit(vec![5, "b", lf], __th_1);
-                        xa_be_x64_emit(vec![5, "ne", lf], __th_2)
-                    }
-                };
-                let __th_1 = s1;
-                let __th_2 = xa_be_x64_emit(vec![4, 11, -1], __th_1);
-                let __th_3 = xa_be_x64_emit(vec![7, ldn], __th_2);
-                let __th_4 = xa_be_x64_emit(vec![0, lf], __th_3);
-                let __th_5 = xa_be_x64_emit(vec![4, 11, 0], __th_4);
-                let __th_6 = xa_be_x64_emit(vec![0, ldn], __th_5);
-                xa_be_x64_emit(vec![3, 5, al_wrap((tmp0 + off)), 11], __th_6)
+                let __th_1 = tail(ldn_r);
+                let __th_2 = xa_be_x64_emit(vec![95, tx, 5, al_wrap((tmp0 + off))], __th_1);
+                let __th_3 = xa_be_x64_emit(vec![95, t2, 5, al_wrap((tmp1 + off))], __th_2);
+                let __th_4 = xa_be_x64_emit(vec![91, tx, t2], __th_3);
+                let __th_5 = xa_be_x64_emit(vec![5, "b", lf], __th_4);
+                let __th_6 = xa_be_x64_emit(vec![5, "ne", lf], __th_5);
+                let __th_7 = xa_be_x64_emit(vec![4, 11, -1], __th_6);
+                let __th_8 = xa_be_x64_emit(vec![7, ldn], __th_7);
+                let __th_9 = xa_be_x64_emit(vec![0, lf], __th_8);
+                let __th_10 = xa_be_x64_emit(vec![4, 11, 0], __th_9);
+                let __th_11 = xa_be_x64_emit(vec![0, ldn], __th_10);
+                xa_be_x64_emit(vec![3, 5, al_wrap((tmp0 + off)), 11], __th_11)
             }
         } else {
             xa_be_x64_simd_lane_step(opstr, ety, off, tmp0, tmp1, tmp2, tx, t2, st)
@@ -1311,8 +1214,6 @@ pub fn xa_be_x64_emit_v_binop(opstr: Val, d0_xloc: Val, args: Val, valtbl: Val, 
         xa_be_x64_emit_xmm_binop_ex(179, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else if ((opstr == "v.cmpeq") && (ety == "i8") && (lanes == 16)) {
         xa_be_x64_emit_xmm_binop_ex(82, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
-    } else if ((opstr == "v.cmpgt") && (ety == "i8") && (lanes == 16)) {
-        xa_be_x64_emit_xmm_binop_ex(sym("pcmpgtb"), d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else {
         xa_be_x64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
     }
@@ -1327,9 +1228,10 @@ pub fn xa_be_x64_op_xmm_reg(op: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
     }
 }
 
-/// Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
-pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Emit the SSE2 fallback for `l.fma` (`neg-b-p = nil`, `c + a*b`) or `l.fmsub` (`neg-b-p = t`, `c - a*b`).
+pub fn xa_be_x64_emit_soft_fma_ex(simd16_p: Val, neg_b_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let f32_p = (ety == "f32");
+    let add_op = (if al_truthy(&(neg_b_p)) { 87 } else { 86 });
     let dx = xa_be_x64_op_xmm_id(d0_xloc);
     let r_d = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(None) });
     let bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr);
@@ -1354,12 +1256,12 @@ pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val,
         let __th_3 = xa_be_x64_emit(vec![116, t2, t2], __th_2);
         let __th_4 = xa_be_x64_emit(vec![116, r_d, r_d], __th_3);
         let __th_5 = xa_be_x64_emit(vec![88, t1, t2], __th_4);
-        let __th_6 = xa_be_x64_emit(vec![86, r_d, t1], __th_5);
+        let __th_6 = xa_be_x64_emit(vec![add_op, r_d, t1], __th_5);
         xa_be_x64_emit(vec![117, r_d, r_d], __th_6)
     } } else { (if (!al_truthy(&(simd16_p))) { {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_emit(vec![88, t1, t2], __th_1);
-        xa_be_x64_emit(vec![86, r_d, t1], __th_2)
+        xa_be_x64_emit(vec![add_op, r_d, t1], __th_2)
     } } else { {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_emit(vec![100, t1, t2], __th_1);
@@ -1378,9 +1280,25 @@ pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val,
     }
 }
 
-/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
-/// Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
-pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Emit the SSE2 fallback with private temporaries for its destructive multiply/add.
+pub fn xa_be_x64_emit_soft_fma(simd16_p: Val, ety: Val, d0_xloc: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_soft_fma_ex(simd16_p, None, ety, d0_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
+/// Flip the IEEE-754 sign bit of scalar XMM `rb` (bit 31 for f32, bit 63 for f64) using r11 and saved r10.
+pub fn xa_be_x64_neg_xmm_sign(rb: Val, ety: Val, tmp3: Val, st: Val) -> Val {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![3, 5, tmp3, 10], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![80, 11, rb], __th_2);
+    let __th_4 = xa_be_x64_emit(vec![4, 10, 1], __th_3);
+    let __th_5 = xa_be_x64_emit(vec![34, 10, (if (ety == "f32") { 31 } else { 63 })], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![27, 11, 10], __th_5);
+    let __th_7 = xa_be_x64_emit(vec![79, rb, 11], __th_6);
+    xa_be_x64_emit(vec![2, 10, 5, tmp3], __th_7)
+}
+
+/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for `l.fma` (`neg-b-p = nil`) or `l.fmsub` (`neg-b-p = t`).
+pub fn xa_be_x64_emit_hw_fma_ex(packed_p: Val, neg_b_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let dx = xa_be_x64_op_xmm_id(dst);
     let ax = xa_be_x64_op_xmm_reg(op_a, loc_map, vmap, fr);
     let bx = xa_be_x64_op_xmm_reg(op_b, loc_map, vmap, fr);
@@ -1389,12 +1307,21 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     let forbid = vec![rd, ax, bx, cx];
     let save_a = ((ax < 0) || ((ax == rd) && (!(cx == rd))));
     let ra = (if al_truthy(&(save_a)) { xa_be_x64_pick_xmm_temp(forbid) } else { ax });
-    let same_ab = (if al_truthy(&(save_a)) { (op_a == op_b) } else { None });
-    let save_b = ((!al_truthy(&(same_ab))) && ((bx < 0) || ((bx == rd) && (!(cx == rd)))));
+    let same_ab = if (!al_truthy(&(neg_b_p))) {
+        (if al_truthy(&(save_a)) { (op_a == op_b) } else { None })
+    } else {
+        None
+    };
+    let save_b = if al_truthy(&(neg_b_p)) {
+        neg_b_p
+    } else {
+        ((!al_truthy(&(same_ab))) && ((bx < 0) || ((bx == rd) && (!(cx == rd)))))
+    };
     let rb = (if al_truthy(&(same_ab)) { ra } else { (if al_truthy(&(save_b)) { xa_be_x64_pick_xmm_temp(cons(ra, forbid)) } else { bx }) });
     let tmp0 = xa_be_x64_fr_tmp0(fr);
     let tmp1 = xa_be_x64_fr_tmp1(fr);
     let tmp2 = xa_be_x64_fr_tmp2(fr);
+    let tmp3 = xa_be_x64_fr_tmp3(fr);
     let s0 = (if (dx < 0) { xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp0, rd), st) } else { st });
     let s1 = if al_truthy(&(save_a)) {
         {
@@ -1414,9 +1341,10 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     } else {
         s1
     };
+    let s2b = (if al_truthy(&(neg_b_p)) { xa_be_x64_neg_xmm_sign(rb, ety, tmp3, s2) } else { s2 });
     let opc = (if al_truthy(&(packed_p)) { (if (ety == "f32") { 125 } else { 110 }) } else { (if (ety == "f32") { 162 } else { 161 }) });
     let s3 = {
-        let __th_1 = s2;
+        let __th_1 = s2b;
         let __th_2 = xa_be_x64_load_op_xmm_typed(op_c, ety, rd, loc_map, vmap, fr, data_map, __th_1);
         xa_be_x64_emit(vec![opc, rd, ra, rb], __th_2)
     };
@@ -1439,8 +1367,13 @@ pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b:
     }
 }
 
-/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
-pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+pub fn xa_be_x64_emit_hw_fma(packed_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_hw_fma_ex(packed_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
+/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path (`neg-b-p` for `l.fmsub`).
+pub fn xa_be_x64_emit_hw_fma_core_ex(simd16_p: Val, neg_b_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let ls = xa_be_x64_new_lbl(".Lfmasf_", st);
     let ld = xa_be_x64_new_lbl(".Lfmadn_", tail(ls));
     let s0 = {
@@ -1448,16 +1381,21 @@ pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, 
         let __th_2 = xa_be_x64_emit(vec![16, 11, "rt_has_avx2_fma"], __th_1);
         let __th_3 = xa_be_x64_emit(vec![28, 11, 11], __th_2);
         let __th_4 = xa_be_x64_emit(vec![5, "e", head(ls)], __th_3);
-        let __th_5 = xa_be_x64_emit_hw_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4);
+        let __th_5 = xa_be_x64_emit_hw_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, __th_4);
         xa_be_x64_emit(vec![0, head(ld)], __th_5)
     };
     let s1 = vec![vec![vec![0, head(ls)]], None, nth(2, s0)];
     let s2 = if (al_truthy(&(simd16_p)) && (ety == "f32")) {
         xa_be_x64_emit_v_lane_op("v.fma", dst, vec![sym("vec"), sym("f32"), 4], op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     } else {
-        xa_be_x64_emit_soft_fma(simd16_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
+        xa_be_x64_emit_soft_fma_ex(simd16_p, neg_b_p, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, s1)
     };
     vec![nth(0, s0), xa_append_fast(cons(vec![7, head(ld)], nth(0, s2)), nth(1, s0)), nth(2, s2)]
+}
+
+/// Guard FMA3 with the existing CPU/OS feature flag and keep the SSE2 fallback out of the hot path.
+pub fn xa_be_x64_emit_hw_fma_core(simd16_p: Val, ety: Val, dst: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    xa_be_x64_emit_hw_fma_core_ex(simd16_p, None, ety, dst, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 }
 
 /// Lower v.fma using runtime-checked FMA3 for (vec f64 2) and (vec f32 4), or lane emulation for other vector types.
@@ -2021,12 +1959,6 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             } else {
                 None
             }
-        } else if (opstr == "v.cmpgt") {
-            if (ety == "i8") {
-                sym("vpcmpgtb")
-            } else {
-                None
-            }
         } else if (opstr == "v.or") {
             174
         } else {
@@ -2059,12 +1991,6 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             } else {
                 None
             }
-        } else if (opstr == "v.cmpgt") {
-            if (ety == "i8") {
-                sym("pcmpgtb")
-            } else {
-                None
-            }
         } else if (opstr == "v.or") {
             83
         } else {
@@ -2093,21 +2019,17 @@ pub fn xa_be_x64_v_fast_binop(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, v
     if (opc.is_none() || (dx < 0) || (ax < 0) || (bx < 0)) {
         None
     } else if (tb == 32) {
-        if al_eq(opc, sym("vpcmpgtb")) {
-            xa_be_x64_emit(vec![46, xa_be_x64_vpcmpgtb_q64(dx, ax, bx)], st)
-        } else {
-            xa_be_x64_emit(vec![opc, dx, ax, bx], st)
-        }
+        xa_be_x64_emit(vec![opc, dx, ax, bx], st)
     } else if (dx == ax) {
-        xa_be_x64_emit_xx_op(opc, dx, bx, st)
+        xa_be_x64_emit(vec![opc, dx, bx], st)
     } else if (!(dx == bx)) {
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit(vec![152, dx, ax], __th_1);
-        xa_be_x64_emit_xx_op(opc, dx, bx, __th_2)
-    } else if ((opstr == "v.cmpgt") || (al_truthy(&(xa_be_x64_v_float_p(ety))) && (!(opstr == "v.or")))) {
+        xa_be_x64_emit(vec![opc, dx, bx], __th_2)
+    } else if (al_truthy(&(xa_be_x64_v_float_p(ety))) && (!(opstr == "v.or"))) {
         None
     } else {
-        xa_be_x64_emit_xx_op(opc, dx, ax, st)
+        xa_be_x64_emit(vec![opc, dx, ax], st)
     }
 }
 
@@ -2267,11 +2189,7 @@ pub fn xa_be_x64_emit_v_fast(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, va
         } else {
             xa_be_x64_emit(vec![opc, nth(0, ad), nth(1, ad), sx], nth(2, ad))
         }
-    } else if ((opstr == "v.add") ||
-        (opstr == "v.mul") ||
-        (opstr == "v.cmpeq") ||
-        (opstr == "v.cmpgt") ||
-        (opstr == "v.or")) {
+    } else if ((opstr == "v.add") || (opstr == "v.mul") || (opstr == "v.cmpeq") || (opstr == "v.or")) {
         xa_be_x64_v_fast_binop(opstr, args, d0_xloc, d0_ty, valtbl, loc_map, vmap, fr, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st)
@@ -3023,6 +2941,12 @@ pub fn xa_be_x64_emit_fma(dst_xloc: Val, d0_ty: Val, op_a: Val, op_b: Val, op_c:
     xa_be_x64_emit_hw_fma_core(None, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
 }
 
+/// Exact hardware fused multiply-subtract (`c - a*b` via sign-flipped `b` + FMA3) + clean scalar SSE2 fallback.
+pub fn xa_be_x64_emit_fmsub(dst_xloc: Val, d0_ty: Val, op_a: Val, op_b: Val, op_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let ety = (if (d0_ty.to_string() == "f32") { "f32" } else { "f64" });
+    xa_be_x64_emit_hw_fma_core_ex(None, true, ety, dst_xloc, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st)
+}
+
 /// `l.r*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 pub fn xa_be_x64_lower_inst_op_lr(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val, c2: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, has_d0: Val, d0: Val, d0_ty: Val, d0_xloc: Val) -> Val {
     if (opstr == "l.rotr32") {
@@ -3358,8 +3282,12 @@ pub fn xa_be_x64_lower_inst_op_lf(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
         } else {
             s5
         }
-    } else if (opstr == "l.fma") {
-        xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+    } else if ((opstr == "l.fma") || (opstr == "l.fmsub")) {
+        if (opstr == "l.fmsub") {
+            xa_be_x64_emit_fmsub(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+        } else {
+            xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+        }
     } else if (opstr == "l.fcmp") {
         xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "l.fence") {
@@ -4071,7 +3999,7 @@ pub fn xa_be_x64_lower_inst_op_v(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st:
             xa_air_v_op_type(nth(2, rem), valtbl)
         };
         xa_be_x64_emit_v_store(vty, rem, loc_map, vmap, fr, data_map, st)
-    } else if ((opstr == "v.add") || (opstr == "v.mul") || (opstr == "v.cmpeq") || (opstr == "v.cmpgt")) {
+    } else if ((opstr == "v.add") || (opstr == "v.mul") || (opstr == "v.cmpeq")) {
         xa_be_x64_emit_v_binop(opstr, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     } else if (opstr == "v.fma") {
         xa_be_x64_emit_v_fma(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)

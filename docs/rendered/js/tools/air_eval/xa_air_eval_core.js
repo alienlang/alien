@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1284,6 +1284,14 @@ function xaireF64Fma(a, b, c) {
 /** @param {number} a @param {number} b @param {number} c @returns {number} */
 function xaireF32Fma(a, b, c) {
   return xaireFmaCore(a, b, c, true);
+}
+
+/** Flip the IEEE-754 sign bit of `x` without rounding (exact for signed zeros, subnormals, Infs, and NaNs). */
+/** @param {number} x @returns {number} */
+function xaireF64NegBits(x) {
+  const u = xaireF64ToBits(x);
+  const h = xaireI64Half();
+  return xaireBitsToF64(((u >= h) ? (u - h) : (u + h)));
 }
 
 /** Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp. */

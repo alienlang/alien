@@ -3931,7 +3931,11 @@ pub fn xan_prepare_forms(raw_forms0: Val) -> Val {
             threaded(xan_expand_thread_forms(flat)),
             forms(xan_t9c_desugar(threaded)),
             tav(xan_collect_type_arities(forms, HashMap::new(), HashMap::new(), None, HashMap::new())),
-            norm_amap(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1))),
+            rr(xan_t12_collect_refines(al_at(tav, 2), al_at(tav, 0), al_at(tav, 1), HashMap::new())),
+            rawmap(xan_t12_inherit_refines(al_at(tav, 2), xan_t12_max_ref_depth(), tail(rr), head(rr))),
+            _ar(xan_t12_check_alias_refines(al_at(tav, 2), tail(rr), rawmap)),
+            namap0(xan_validate_and_norm_aliases(al_at(tav, 2), al_at(tav, 0), tail(rr))),
+            norm_amap(xan_t12_attach_refines(al_at(tav, 2), rawmap, namap0, HashMap::new())),
             dv(
                 xan_collect_decls(
                     forms,
@@ -4012,24 +4016,28 @@ pub fn xan_verify_forms(raw_forms: Val) -> Val {
             let tmap = al_at(p, 10);
             let norm_amap = al_at(p, 11);
             xan_let_ok(
-                (vd(
-                    xan_verify_all_defuns(
-                        defuns,
-                        smap,
-                        dmap,
-                        vmap,
-                        fnmap,
-                        tsigs,
-                        cg,
-                        sopmap,
-                        al_at(p, 9),
-                        tmap,
-                        norm_amap,
-                        0,
-                        0,
-                        0
-                    )
-                ))(vl(xan_verify_all_laws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, norm_amap, 0, 0, 0))),
+                (_cv(xan_t12_check_call_vlens(defuns, fnmap)))(
+                    _ec(xan_t12_check_eff_ctors(defuns, sopmap, vmap)),
+                    vd(
+                        xan_verify_all_defuns(
+                            defuns,
+                            smap,
+                            dmap,
+                            vmap,
+                            fnmap,
+                            tsigs,
+                            cg,
+                            sopmap,
+                            al_at(p, 9),
+                            tmap,
+                            norm_amap,
+                            0,
+                            0,
+                            0
+                        )
+                    ),
+                    vl(xan_verify_all_laws(laws, smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, norm_amap, 0, 0, 0))
+                ),
                 cons(
                     true,
                     vec![

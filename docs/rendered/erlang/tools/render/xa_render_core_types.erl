@@ -1216,122 +1216,142 @@ xar_is_type_expr_list_ctx_p(Xs, Stbl, Tpset, ModCtx) ->
 %% Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 %% compound, or user type).
 xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
-    case is_atom(Ty) of
-        true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-        case al_truthy(Isb) of
-            true ->
-                case xar_known_prim_type_p(Nm) of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
-                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+        true -> true;
+        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, ModCtx)) of
+            true -> true;
+            false -> case is_atom(Ty) of
+                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                case al_truthy(Isb) of
+                    true ->
+                        case xar_known_prim_type_p(Nm) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                             _ ->
-                                xar_all_tparams_has_p(Nm, Stbl)
-                        end
-                end;
-            false ->
-                case xar_known_prim_type_p(Nm) of
-                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                    _ ->
-                        case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
-                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                            _ ->
-                                case xar_all_tparams_has_p(Nm, Stbl) of
-                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                     _ ->
-                                        xar_has_zero_type_in_ctx_p(Nm, Stbl, ModCtx)
+                                        xar_all_tparams_has_p(Nm, Stbl)
+                                end
+                        end;
+                    false ->
+                        case xar_known_prim_type_p(Nm) of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    _ ->
+                                        case xar_all_tparams_has_p(Nm, Stbl) of
+                                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                            _ ->
+                                                xar_has_zero_type_in_ctx_p(Nm, Stbl, ModCtx)
+                                        end
                                 end
                         end
-                end
-        end;
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
-            al_truthy(xar_proper_list_p(Ty)) andalso
-            is_atom(al_car(Ty)) andalso
-            (not al_null(al_car(Ty))) andalso
-            (not (al_car(Ty) =:= true))) of
-            true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-            Args = al_cdr(Ty),
-            N = xar_proper_list_len(Args),
-            case (al_truthy(Isb_1) andalso (Hn =:= "vec")) of
-                true -> case ((N =:= 1) orelse ((N =:= 2) andalso (xar_vec_tail_len(Args) >= 0))) of
-                    true ->
-                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
-                    false -> nil
                 end;
-                false -> case (al_truthy(Isb_1) andalso (Hn =:= "map")) of
-                    true -> case (N =:= 2) of
-                        true ->
-                            xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
-                        false -> nil
-                    end;
-                    false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                        true -> ((N =:= 1) andalso (xar_prim_vec_len(Args) >= 0));
-                        false -> case al_truthy(Isb_1) of
-                            true -> nil;
-                            false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                                true -> case ((N =:= 1) orelse ((N =:= 2) andalso (xar_vec_tail_len(Args) >= 0))) of
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                    al_truthy(xar_proper_list_p(Ty)) andalso
+                    is_atom(al_car(Ty)) andalso
+                    (not al_null(al_car(Ty))) andalso
+                    (not (al_car(Ty) =:= true))) of
+                    true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                    Args = al_cdr(Ty),
+                    N = xar_proper_list_len(Args),
+                    case (al_truthy(Isb_1) andalso (Hn =:= "vec")) of
+                        true -> case ((N =:= 1) orelse
+                            ((N =:= 2) andalso
+                                ((xar_vec_tail_len(Args) >= 0) orelse
+                                    al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
+                            true ->
+                                xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                            false -> nil
+                        end;
+                        false -> case (al_truthy(Isb_1) andalso (Hn =:= "map")) of
+                            true -> case (N =:= 2) of
+                                true ->
+                                    xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                false -> nil
+                            end;
+                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                true -> case (N =:= 1) of
                                     true ->
-                                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                                        case (xar_prim_vec_len(Args) >= 0) of
+                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                            _ ->
+                                                xar_t12_len_var_p(al_car(Args), Stbl, Tpset)
+                                        end;
                                     false -> nil
                                 end;
-                                false -> case ((Hn =:= "list") orelse (Hn =:= "?") orelse (Hn =:= "future")) of
-                                    true -> case (N =:= 1) of
-                                        true ->
-                                            xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
-                                        false -> nil
-                                    end;
-                                    false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
-                                        true -> case (N =:= 2) of
+                                false -> case al_truthy(Isb_1) of
+                                    true -> nil;
+                                    false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
+                                        true -> case ((N =:= 1) orelse
+                                            ((N =:= 2) andalso
+                                                ((xar_vec_tail_len(Args) >= 0) orelse
+                                                    al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
                                             true ->
-                                                xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                             false -> nil
                                         end;
-                                        false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
-                                            true -> xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
-                                            false -> case (Hn =:= "struct") of
-                                                true -> case (N =:= 1) of
+                                        false -> case ((Hn =:= "list") orelse (Hn =:= "?") orelse (Hn =:= "future")) of
+                                            true -> case (N =:= 1) of
+                                                true ->
+                                                    xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                                                false -> nil
+                                            end;
+                                            false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
+                                                true -> case (N =:= 2) of
                                                     true ->
-                                                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                                                        xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
                                                     false -> nil
                                                 end;
-                                                false -> case (Hn =:= "or") of
-                                                    true -> case (N >= 2) of
-                                                        true ->
-                                                            xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
-                                                        false -> nil
-                                                    end;
-                                                    false -> case (Hn =:= "pid") of
+                                                false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
+                                                    true -> xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                    false -> case (Hn =:= "struct") of
                                                         true -> case (N =:= 1) of
                                                             true ->
                                                                 xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                             false -> nil
                                                         end;
-                                                        false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                                            true -> case ((N =:= 2) orelse
-                                                                ((N =:= 3) andalso al_truthy(xar_eff_spec_valid_p(al_car(al_cdr(al_cdr(Args))))))) of
+                                                        false -> case (Hn =:= "or") of
+                                                            true -> case (N >= 2) of
                                                                 true ->
-                                                                    case al_truthy(xar_proper_list_p(al_car(Args))) of
+                                                                    xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                                false -> nil
+                                                            end;
+                                                            false -> case (Hn =:= "pid") of
+                                                                true -> case (N =:= 1) of
+                                                                    true ->
+                                                                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                                                                    false -> nil
+                                                                end;
+                                                                false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                                                    true -> case ((N =:= 2) orelse
+                                                                        ((N =:= 3) andalso al_truthy(xar_eff_spec_valid_p(al_car(al_cdr(al_cdr(Args))))))) of
                                                                         true ->
-                                                                            case al_truthy(xar_is_type_expr_list_ctx_p(al_car(Args), Stbl, Tpset, ModCtx)) of
+                                                                            case al_truthy(xar_proper_list_p(al_car(Args))) of
                                                                                 true ->
-                                                                                    xar_is_type_expr_ctx_p(al_car(al_cdr(Args)), Stbl, Tpset, ModCtx);
+                                                                                    case al_truthy(xar_is_type_expr_list_ctx_p(al_car(Args), Stbl, Tpset, ModCtx)) of
+                                                                                        true ->
+                                                                                            xar_is_type_expr_ctx_p(al_car(al_cdr(Args)), Stbl, Tpset, ModCtx);
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil
                                                                     end;
-                                                                false -> nil
-                                                            end;
-                                                            false -> Lowhd = string:lowercase(al_str(al_car(Ty))),
-                                                            Tps = xar_resolve_type_tparams(Lowhd, Stbl, ModCtx),
-                                                            Vargs = xar_strip_eff_type_args(Args, Lowhd, Stbl, ModCtx),
-                                                            case (not (Tps =:= nil orelse Tps =:= [])) of
-                                                                true ->
-                                                                    case (xar_proper_list_len(Vargs) =:= xar_proper_list_len(xar_value_tparams(Tps))) of
+                                                                    false -> Lowhd = string:lowercase(al_str(al_car(Ty))),
+                                                                    Tps = xar_resolve_type_tparams(Lowhd, Stbl, ModCtx),
+                                                                    Vargs = xar_strip_eff_type_args(Args, Lowhd, Stbl, ModCtx),
+                                                                    case (not (Tps =:= nil orelse Tps =:= [])) of
                                                                         true ->
-                                                                            xar_is_type_expr_list_ctx_p(Vargs, Stbl, Tpset, ModCtx);
+                                                                            case (xar_proper_list_len(Vargs) =:= xar_proper_list_len(xar_value_tparams(Tps))) of
+                                                                                true ->
+                                                                                    xar_is_type_expr_list_ctx_p(Vargs, Stbl, Tpset, ModCtx);
+                                                                                false -> nil
+                                                                            end;
                                                                         false -> nil
-                                                                    end;
-                                                                false -> nil
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -1342,10 +1362,10 @@ xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
                                 end
                             end
                         end
-                    end
+                    end;
+                    false -> nil
                 end
-            end;
-            false -> nil
+            end
         end
     end.
 
@@ -1791,6 +1811,13 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
                         true -> -1;
                         false -> xar_vec_tail_len(Args)
                     end,
+                    Slen = xar_t12_len_ident(
+                        case (Hn =:= "list") of
+                            true -> "";
+                            false -> xar_t12_vec_tail_len_sym(Args, Stbl, xar_eff_tpset(nil, Stbl))
+                        end,
+                        Kw
+                    ),
                     TsArr = case ((al_truthy(xar_str_contains_p(Elem_1, "=>")) orelse
                             al_truthy(xar_str_contains_p(Elem_1, " | ")) orelse
                             al_truthy(xar_str_contains_p(Elem_1, "/*")) orelse
@@ -1799,31 +1826,38 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
                         true -> ("readonly (" ++ Elem_1 ++ ")[]");
                         false -> ("readonly " ++ Elem_1 ++ "[]")
                     end,
-                    case (Vlen < 0) of
-                        true -> xar_lang_case(Lang, ("list[" ++ Elem_1 ++ "]"), TsArr, ("Vec<" ++ Elem_1 ++ ">"));
-                        false -> case (Lang =:= "py") of
-                            true -> ("Annotated[list[" ++ Elem_1 ++ "], " ++ al_str(Vlen) ++ "]");
-                            false -> case (Lang =:= "js") of
-                                true -> ("Array<" ++ Elem_1 ++ ">");
-                                false -> case (Lang =:= "ts") of
-                                    true -> (TsArr ++ xar_len_cmt(Vlen));
-                                    false -> ("[" ++ Elem_1 ++ "; " ++ al_str(Vlen) ++ "]")
+                    case (al_len(Slen) > 0) of
+                        true -> xar_t12_sym_len_str("", Elem_1, TsArr, Slen, Lang, nil);
+                        false -> case (Vlen < 0) of
+                            true -> xar_lang_case(Lang, ("list[" ++ Elem_1 ++ "]"), TsArr, ("Vec<" ++ Elem_1 ++ ">"));
+                            false -> case (Lang =:= "py") of
+                                true -> ("Annotated[list[" ++ Elem_1 ++ "], " ++ al_str(Vlen) ++ "]");
+                                false -> case (Lang =:= "js") of
+                                    true -> ("Array<" ++ Elem_1 ++ ">");
+                                    false -> case (Lang =:= "ts") of
+                                        true -> (TsArr ++ xar_len_cmt(Vlen));
+                                        false -> ("[" ++ Elem_1 ++ "; " ++ al_str(Vlen) ++ "]")
+                                    end
                                 end
                             end
                         end
                     end;
                     false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
                         true -> Vlen_1 = xar_prim_vec_len(Args),
+                        Slen_1 = xar_t12_len_ident(xar_t12_prim_vec_len_sym(Args, Stbl, xar_eff_tpset(nil, Stbl)), Kw),
                         Base = xar_render_type_in(al_car(Ty), Lang, Kw, Env, Stbl),
-                        case (Vlen_1 < 0) of
-                            true -> Base;
-                            false -> case (Lang =:= "py") of
-                                true -> ("Annotated[" ++ Base ++ ", " ++ al_str(Vlen_1) ++ "]");
-                                false -> case (Lang =:= "js") of
-                                    true -> Base;
-                                    false -> case (Lang =:= "ts") of
-                                        true -> (Base ++ xar_len_cmt(Vlen_1));
-                                        false -> ("[" ++ xar_prim_vec_elem(Hn, Lang) ++ "; " ++ al_str(Vlen_1) ++ "]")
+                        case (al_len(Slen_1) > 0) of
+                            true -> xar_t12_sym_len_str(Base, "", "", Slen_1, Lang, true);
+                            false -> case (Vlen_1 < 0) of
+                                true -> Base;
+                                false -> case (Lang =:= "py") of
+                                    true -> ("Annotated[" ++ Base ++ ", " ++ al_str(Vlen_1) ++ "]");
+                                    false -> case (Lang =:= "js") of
+                                        true -> Base;
+                                        false -> case (Lang =:= "ts") of
+                                            true -> (Base ++ xar_len_cmt(Vlen_1));
+                                            false -> ("[" ++ xar_prim_vec_elem(Hn, Lang) ++ "; " ++ al_str(Vlen_1) ++ "]")
+                                        end
                                     end
                                 end
                             end
@@ -1908,23 +1942,7 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
                                                 false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
                                             end;
                                             false -> case (Hn =:= "or") of
-                                                true -> Ts_2 = xar_dedup_strs(xar_render_type_list_in(xar_flatten_or_args(Args), Lang, Kw, Env, StblSub, nil)),
-                                                case (Ts_2 =:= nil orelse Ts_2 =:= []) of
-                                                    true -> xar_render_type_in(any, Lang, Kw, Env, StblSub);
-                                                    false -> case al_null(al_cdr(Ts_2)) of
-                                                        true -> al_car(Ts_2);
-                                                        false -> case (Lang =:= "py") of
-                                                            true -> string_join(Ts_2, " | ");
-                                                            false -> case (Lang =:= "js") of
-                                                                true -> ("(" ++ string_join(Ts_2, " | ") ++ ")");
-                                                                false -> case (Lang =:= "ts") of
-                                                                    true -> string_join(Ts_2, " | ");
-                                                                    false -> ("AlienVal<(" ++ string_join(Ts_2, ", ") ++ ")>")
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end;
+                                                true -> xar_t12_or_str(Args, Lang, Kw, Env, StblSub);
                                                 false -> case (Hn =:= "pid") of
                                                     true -> case (is_list(Args) andalso Args =/= []) of
                                                         true ->
@@ -1939,12 +1957,12 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
                                                         true -> xar_lookup_pascal(al_str(al_car(Ty)), Stbl, Kw);
                                                         false -> xar_lookup_pascal_in(al_str(al_car(Ty)), Env, Stbl, Kw, Lang)
                                                     end,
-                                                    Ts_3 = xar_render_type_list_in(Args, Lang, Kw, Env, StblSub, nil),
-                                                    case (Ts_3 =:= nil orelse Ts_3 =:= []) of
+                                                    Ts_2 = xar_render_type_list_in(Args, Lang, Kw, Env, StblSub, nil),
+                                                    case (Ts_2 =:= nil orelse Ts_2 =:= []) of
                                                         true -> Cname;
                                                         false -> case (Lang =:= "py") of
-                                                            true -> (Cname ++ "[" ++ string_join(Ts_3, ", ") ++ "]");
-                                                            false -> (Cname ++ "<" ++ string_join(Ts_3, ", ") ++ ">")
+                                                            true -> (Cname ++ "[" ++ string_join(Ts_2, ", ") ++ "]");
+                                                            false -> (Cname ++ "<" ++ string_join(Ts_2, ", ") ++ ">")
                                                         end
                                                     end
                                                 end
@@ -1963,11 +1981,21 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
 %% Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 xar_render_type_in(Ty0, Lang, Kw, Env, Stbl) ->
     Ty = xar_canon_or_nil_ty(Ty0),
-    case is_atom(Ty) of
-        true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
-        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-            true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
-            false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+        true -> xar_t12_sym_union_str([xar_t12_sym_lit_name(Ty)], Lang);
+        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+            true -> xar_t12_refine_decorate(
+                xar_render_type_in(xar_t12_refine_base(Ty), Lang, Kw, Env, Stbl),
+                xar_t12_refine_note(Ty),
+                Lang
+            );
+            false -> case is_atom(Ty) of
+                true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                    true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
+                    false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+                end
+            end
         end
     end.
 
@@ -4609,9 +4637,9 @@ xar_sized_vec_form_p(F, Stbl, Tpset) ->
                                                 {values, _Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(F)))),
                                                 Args = al_cdr(F),
                                                 case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                                    true -> (xar_prim_vec_len(Args) >= 0);
+                                                    true -> ((xar_prim_vec_len(Args) >= 0) orelse (al_len(xar_t12_prim_vec_len_sym(Args, Stbl, Tpset)) > 0));
                                                     false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                                                        true -> case (xar_vec_tail_len(Args) >= 0) of
+                                                        true -> case ((xar_vec_tail_len(Args) >= 0) orelse (al_len(xar_t12_vec_tail_len_sym(Args, Stbl, Tpset)) > 0)) of
                                                             true ->
                                                                 xar_is_type_expr_ctx_p(
                                                                     al_car(Args),
@@ -4670,7 +4698,8 @@ xar_prescan_top_loop(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases) ->
     S3 = xar_prescan_varfns_loop(Forms, S2, nil),
     S4 = xar_prescan_lamvars_loop(Forms, S3),
     S5 = xar_prescan_sized_vec_loop([[Forms]], S4),
-    xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, S5, Cases, #{}, nil).
+    S6 = xar_t12_prescan_flags(Forms, S5),
+    xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, S6, Cases, #{}, nil).
 
 %% Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 xar_prescan_with_cases(Forms, Cases) ->
@@ -4769,7 +4798,7 @@ end ++ "from typing import Generic, TypeVar\n" ++ xar_render_py_tvar_names(Vs, n
     end,
     PyAnn = case ((Lang =:= "py") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
-        maps:is_key("__has_sized_vec", Stbl)) of
+        (maps:is_key("__has_sized_vec", Stbl) orelse maps:is_key("__has_refine", Stbl))) of
         true ->
             (case ((St > 0) orelse al_truthy(HasGen)) of
     true -> "";
@@ -4777,17 +4806,27 @@ end ++ "from typing import Generic, TypeVar\n" ++ xar_render_py_tvar_names(Vs, n
 end ++ "from typing import Annotated\n");
         false -> ""
     end,
+    PyLit = case ((Lang =:= "py") andalso
+        (not (Stbl =:= nil orelse Stbl =:= [])) andalso
+        maps:is_key("__has_sym_lit", Stbl)) of
+        true ->
+            (case ((St > 0) orelse al_truthy(HasGen) orelse (al_len(PyAnn) > 0)) of
+    true -> "";
+    false -> "from __future__ import annotations\n"
+end ++ "from typing import Literal\n");
+        false -> ""
+    end,
     PyTr = case ((Lang =:= "py") andalso
         (not (Stbl =:= nil orelse Stbl =:= [])) andalso
         maps:is_key("__has_trait_decl", Stbl)) of
         true ->
-            (case ((St > 0) orelse al_truthy(HasGen) orelse (al_len(PyAnn) > 0)) of
+            (case ((St > 0) orelse al_truthy(HasGen) orelse (al_len(PyAnn) > 0) orelse (al_len(PyLit) > 0)) of
     true -> "";
     false -> "from __future__ import annotations\n"
 end ++ "from typing import Protocol\n");
         false -> ""
     end,
-    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyTr).
+    (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyLit ++ PyTr).
 
 %% Alien semantics helpers
 
