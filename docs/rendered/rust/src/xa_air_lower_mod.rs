@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1029,15 +1029,16 @@ pub fn xa_air_l_cmod_param_descs(params: Val, ptypes: Val, cmod: Val, acc: Val) 
     }
 }
 
-/// Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
-/// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+/// Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
+/// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
+/// whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
 pub fn xa_air_l_cmod_raw_struct_params(params: Val, ptypes: Val, cmod: Val, acc: Val) -> Val {
     if (params.is_none() || (!pairp(ptypes))) {
         reverse(acc)
     } else {
         let d = xa_air_l_cmod_struct_ret_guard(head(ptypes), cmod);
         let pn = (if symbolp(head(params)) { symbol_to_string(head(params)) } else { head(params) });
-        xa_air_l_cmod_raw_struct_params(tail(params), tail(ptypes), cmod, (if (!(pairp(d) && stringp(pn))) { acc } else { (if al_eq(head(d), sym("raw-f64-struct")) { cons(vec![pn, 120, nth(1, d)], acc) } else { (if al_eq(head(d), sym("raw-i64-struct")) { cons(vec![pn, 152, nth(1, d)], acc) } else { acc }) }) }))
+        xa_air_l_cmod_raw_struct_params(tail(params), tail(ptypes), cmod, (if (!(pairp(d) && stringp(pn))) { acc } else { (if al_eq(head(d), sym("raw-f64-struct")) { cons(vec![pn, 120, nth(1, d)], acc) } else { (if al_eq(head(d), sym("raw-i64-struct")) { cons(vec![pn, 152, nth(1, d)], acc) } else { (if al_eq(head(d), sym("struct")) { cons(vec![pn, sym("st"), cons(nth(1, d), nth(2, d))], acc) } else { acc }) }) }) }))
     }
 }
 
@@ -3106,7 +3107,8 @@ pub fn xa_air_l_cw_opt_refine_kind(inner: Val) -> Val {
     }
 }
 
-/// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`) and optional (`(pn 'opt kind)`) parameters.
+/// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
+/// struct) and optional (`(pn 'opt kind)`) parameters.
 pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> Val {
     if (rnames.is_none() || cg.is_none()) {
         acc
@@ -3120,7 +3122,12 @@ pub fn xa_air_l_cw_dropped_kst(rnames: Val, cg: Val, proofs: Val, acc: Val) -> V
         } else {
             None
         };
-        let nacc = (if numberp(pl) { cons(vec![pn, 104, pl], acc) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { acc }) });
+        let sacc = if (numberp(pl) && al_eq(head(g), sym("s")) && al_eq(nth(1, g), sym("struct"))) {
+            vec![vec![pn, sym("st"), cons(nth(2, g), nth(3, g))]]
+        } else {
+            None
+        };
+        let nacc = (if numberp(pl) { cons(vec![pn, 104, pl], xa_append_fast(sacc, acc)) } else { (if (!oknd.is_none()) { cons(vec![pn, sym("opt"), oknd], acc) } else { acc }) });
         xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (if pairp(proofs) { tail(proofs) } else { None }), nacc)
     }
 }
@@ -3991,6 +3998,132 @@ pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
     }
 }
 
+/// True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
+/// scalar kind, or an exact boxed struct.
+pub fn xa_air_l_sacc_rg_ok_p(rgs: Val) -> Val {
+    if rgs.is_none() {
+        true
+    } else if (!pairp(rgs)) {
+        None
+    } else if (!tail(rgs).is_none()) {
+        None
+    } else if stringp(head(rgs)) {
+        xa_air_l_kind_testable_p(head(rgs))
+    } else {
+        (pairp(head(rgs)) && al_eq(head(head(rgs)), sym("struct")))
+    }
+}
+
+/// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
+/// `p` (the builtin, unshadowed by a definition of that name), else nil.
+pub fn xa_air_l_sacc_body_slot(params: Val, body: Val, fn_sigs: Val) -> Val {
+    if ((!pairp(params)) || (!tail(params).is_none()) || (!pairp(body)) || (!tail(body).is_none())) {
+        None
+    } else {
+        let e = head(body);
+        if (al_truthy(&(xa_air_proper_list_p(e))) &&
+            (xa_list_len(e) == 3) &&
+            symbolp(head(e)) &&
+            symbolp(nth(1, e)) &&
+            al_eq(nth(1, e), head(params)) &&
+            numberp(nth(2, e)) &&
+            (!(f64p(nth(2, e))))) {
+            let hn = symbol_to_string(head(e));
+            if (((hn == "vec-ref") && (!(al_truthy(&(xa_sb_has_p(hn, fn_sigs)))))) ||
+                (al_truthy(&(xa_bi_alias_p(hn))) && (xa_bi_name(hn) == "vec-ref"))) {
+                nth(2, e)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+/// field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
+pub fn xa_air_l_sacc_entry(d: Val, fn_sigs: Val, cmod: Val) -> Val {
+    let fname = nth(0, d);
+    let fhit = xa_sb_get(fname, xa_cmod_xcmfuns(cmod));
+    let ftypes = head(xa_cmod_typtbl(cmod));
+    let thit = (if ftypes.is_none() { None } else { xa_sb_get(fname, ftypes) });
+    let sig = xa_sb_get_val(fname, fn_sigs);
+    let k = if fhit.is_none() {
+        None
+    } else {
+        xa_air_l_sacc_body_slot(nth(2, tail(fhit)), nth(3, tail(fhit)), fn_sigs)
+    };
+    let pts = (if thit.is_none() { None } else { head(tail(thit)) });
+    let desc = if (pairp(pts) && tail(pts).is_none()) {
+        xa_air_l_cmod_struct_ret_guard(head(pts), cmod)
+    } else {
+        None
+    };
+    if (numberp(k) &&
+        pairp(desc) &&
+        al_eq(head(desc), sym("struct")) &&
+        (k >= 1) &&
+        (k <= nth(1, desc)) &&
+        (nth(5, d)).is_none() &&
+        (xa_list_len(nth(1, d)) == 1) &&
+        (nth(2, d) == 1) &&
+        pairp(sig) &&
+        (xa_list_len(sig) <= 6) &&
+        (nth(1, sig) == 1) &&
+        (nth(2, sig) == 0) &&
+        (xa_air_l_nth_or_nil(sig, 5)).is_none() &&
+        al_truthy(&(xa_air_l_sacc_rg_ok_p(nth(7, d))))) {
+        vec![k, nth(1, desc), nth(2, desc), nth(7, d)]
+    } else {
+        None
+    }
+}
+
+/// Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+pub fn xa_air_l_sacc_sigs(defs: Val, fn_sigs: Val, cmod: Val) -> Val {
+    if defs.is_none() {
+        fn_sigs
+    } else {
+        let e = xa_air_l_sacc_entry(head(defs), fn_sigs, cmod);
+        let nm = nth(0, head(defs));
+        let sig = (if e.is_none() { None } else { xa_sb_get_val(nm, fn_sigs) });
+        xa_air_l_sacc_sigs(tail(defs), if e.is_none() {
+            fn_sigs
+        } else {
+            xa_sb_put(
+                nm,
+                vec![
+                    nth(0, sig),
+                    nth(1, sig),
+                    nth(2, sig),
+                    nth(3, sig),
+                    xa_air_l_nth_or_nil(sig, 4),
+                    None,
+                    sym("sacc"),
+                    e
+                ],
+                fn_sigs
+            )
+        }, cmod)
+    }
+}
+
+/// Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
+/// instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+pub fn xa_air_l_sacc_apply(sd: Val, cmod: Val) -> Val {
+    if ((!al_truthy(&(xa_cmod_o2_p(cmod)))) ||
+        xa_cmod_typtbl(cmod).is_none() ||
+        (!xa_cmod_trace_fn(cmod).is_none()) ||
+        al_truthy(&(xa_cmod_no_typecheck_p(cmod))) ||
+        (!xa_cmod_xcmprof(cmod).is_none()) ||
+        al_truthy(&(xa_cmod_contracts_p(cmod)))) {
+        sd
+    } else {
+        vec![xa_air_l_sacc_sigs(nth(1, sd), nth(0, sd), cmod), nth(1, sd)]
+    }
+}
+
 /// Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 /// and resolve return arities.
 pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
@@ -4023,7 +4156,7 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
         if al_truthy(&(xa_air_err_p(sr))) {
             sr
         } else {
-            xa_air_ok(xa_air_l_cw_apply(tail(sr), cmod, tfn))
+            xa_air_ok(xa_air_l_sacc_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod))
         }
     }
 }

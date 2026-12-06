@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1051,8 +1051,9 @@ export function xaAirLCmodParamDescs(params: unknown, ptypes: unknown, cmod: unk
 }
 
 /**
- * Raw f64/i64 struct parameters `(pname sub nf)` of a definition: each one's struct guard wraps the whole body, so its
- * fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`).
+ * Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
+ * fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
+ * whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
  */
 export function xaAirLCmodRawStructParams(params: unknown, ptypes: unknown, cmod: unknown, acc: unknown): unknown {
   if (((params === null) || (!pairp(ptypes)))) {
@@ -1060,7 +1061,7 @@ export function xaAirLCmodRawStructParams(params: unknown, ptypes: unknown, cmod
   } else {
     const d = xaAirLCmodStructRetGuard(head(ptypes), cmod);
     const pn = (symbolp(head(params)) ? symbolToString(head(params)) : head(params));
-    return xaAirLCmodRawStructParams(tail(params), tail(ptypes), cmod, ((!(pairp(d) && stringp(pn))) ? acc : (al_eq(head(d), sym("raw-f64-struct")) ? cons([pn, 120n, nth(1n, d)], acc) : (al_eq(head(d), sym("raw-i64-struct")) ? cons([pn, 152n, nth(1n, d)], acc) : acc))));
+    return xaAirLCmodRawStructParams(tail(params), tail(ptypes), cmod, ((!(pairp(d) && stringp(pn))) ? acc : (al_eq(head(d), sym("raw-f64-struct")) ? cons([pn, 120n, nth(1n, d)], acc) : (al_eq(head(d), sym("raw-i64-struct")) ? cons([pn, 152n, nth(1n, d)], acc) : (al_eq(head(d), sym("struct")) ? cons([pn, sym("st"), cons(nth(1n, d), nth(2n, d))], acc) : acc)))));
   }
 }
 
@@ -3220,7 +3221,10 @@ export function xaAirLCwOptRefineKind(inner: unknown): unknown {
   }
 }
 
-/** Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`) and optional (`(pn 'opt kind)`) parameters. */
+/**
+ * Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
+ * struct) and optional (`(pn 'opt kind)`) parameters.
+ */
 export function xaAirLCwDroppedKst(rnames: unknown, cg: unknown, proofs: unknown, acc: unknown): unknown {
   if (((rnames === null) || (cg === null))) {
     return acc;
@@ -3230,7 +3234,12 @@ export function xaAirLCwDroppedKst(rnames: unknown, cg: unknown, proofs: unknown
     const ok = (stringp(pn) ? (pairp(proofs) ? head(proofs) : null) : null);
     const pl = (al_truthy(ok) ? xaAirLCwStPlainLen(g) : null);
     const oknd = ((al_truthy(ok) && al_truthy(xaAirLCwOptP(g))) ? xaAirLCwOptRefineKind(tail(g)) : null);
-    const nacc = (numberp(pl) ? cons([pn, 104n, pl], acc) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : acc));
+    const sacc = (
+      (numberp(pl) && al_eq(head(g), sym("s")) && al_eq(nth(1n, g), sym("struct")))
+        ? [[pn, sym("st"), cons(nth(2n, g), nth(3n, g))]]
+        : null
+    );
+    const nacc = (numberp(pl) ? cons([pn, 104n, pl], xaAppendFast(sacc, acc)) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : acc));
     return xaAirLCwDroppedKst(tail(rnames), tail(cg), (pairp(proofs) ? tail(proofs) : null), nacc);
   }
 }
@@ -4122,6 +4131,132 @@ export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown
 }
 
 /**
+ * True for a single return guard descriptor the inline accessor can test without trapping: none, an `h.is`-testable
+ * scalar kind, or an exact boxed struct.
+ */
+export function xaAirLSaccRgOkP(rgs: unknown): unknown {
+  if ((rgs === null)) {
+    return true;
+  } else if ((!pairp(rgs))) {
+    return null;
+  } else if ((!(tail(rgs) === null))) {
+    return null;
+  } else if (stringp(head(rgs))) {
+    return xaAirLKindTestableP(head(rgs));
+  } else {
+    return (pairp(head(rgs)) && al_eq(head(head(rgs)), sym("struct")));
+  }
+}
+
+/**
+ * Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
+ * `p` (the builtin, unshadowed by a definition of that name), else nil.
+ */
+export function xaAirLSaccBodySlot(params: unknown, body: unknown, fnSigs: unknown): unknown {
+  if (((!pairp(params)) || (!(tail(params) === null)) || (!pairp(body)) || (!(tail(body) === null)))) {
+    return null;
+  } else {
+    const e = head(body);
+    if ((al_truthy(xaAirProperListP(e)) &&
+      (xaListLen(e) === 3n) &&
+      symbolp(head(e)) &&
+      symbolp(nth(1n, e)) &&
+      al_eq(nth(1n, e), head(params)) &&
+      numberp(nth(2n, e)) &&
+      (!(f64p(nth(2n, e)))))) {
+      const hn = symbolToString(head(e));
+      if (((al_equal(hn, "vec-ref") && (!(al_truthy(xaSbHasP(hn, fnSigs))))) ||
+        (al_truthy(xaBiAliasP(hn)) && al_equal(xaBiName(hn), "vec-ref")))) {
+        return nth(2n, e);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Accessor descriptor `(k nf tag rguards)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
+ * field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
+ */
+export function xaAirLSaccEntry(d: unknown, fnSigs: unknown, cmod: unknown): unknown {
+  const fname = nth(0n, d);
+  const fhit = xaSbGet(fname, xaCmodXcmfuns(cmod));
+  const ftypes = head(xaCmodTyptbl(cmod));
+  const thit = ((ftypes === null) ? null : xaSbGet(fname, ftypes));
+  const sig = xaSbGetVal(fname, fnSigs);
+  const k = ((fhit === null) ? null : xaAirLSaccBodySlot(nth(2n, tail(fhit)), nth(3n, tail(fhit)), fnSigs));
+  const pts = ((thit === null) ? null : head(tail(thit)));
+  const desc = ((pairp(pts) && (tail(pts) === null)) ? xaAirLCmodStructRetGuard(head(pts), cmod) : null);
+  if ((numberp(k) &&
+    pairp(desc) &&
+    al_eq(head(desc), sym("struct")) &&
+    (k >= 1n) &&
+    (k <= nth(1n, desc)) &&
+    (nth(5n, d) === null) &&
+    (xaListLen(nth(1n, d)) === 1n) &&
+    al_equal(nth(2n, d), 1n) &&
+    pairp(sig) &&
+    (xaListLen(sig) <= 6n) &&
+    al_equal(nth(1n, sig), 1n) &&
+    al_equal(nth(2n, sig), 0n) &&
+    (xaAirLNthOrNil(sig, 5n) === null) &&
+    al_truthy(xaAirLSaccRgOkP(nth(7n, d))))) {
+    return [k, nth(1n, desc), nth(2n, desc), nth(7n, d)];
+  } else {
+    return null;
+  }
+}
+
+/** Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor. */
+export function xaAirLSaccSigs(defs: unknown, fnSigs: unknown, cmod: unknown): unknown {
+  if ((defs === null)) {
+    return fnSigs;
+  } else {
+    const e = xaAirLSaccEntry(head(defs), fnSigs, cmod);
+    const nm = nth(0n, head(defs));
+    const sig = ((e === null) ? null : xaSbGetVal(nm, fnSigs));
+    return xaAirLSaccSigs(tail(defs), (
+      (e === null)
+        ? fnSigs
+        : xaSbPut(
+          nm,
+          [
+            nth(0n, sig),
+            nth(1n, sig),
+            nth(2n, sig),
+            nth(3n, sig),
+            xaAirLNthOrNil(sig, 4n),
+            null,
+            sym("sacc"),
+            e
+          ],
+          fnSigs
+        )
+    ), cmod);
+  }
+}
+
+/**
+ * Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
+ * instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+ */
+export function xaAirLSaccApply(sd: unknown, cmod: unknown): unknown {
+  if (((!al_truthy(xaCmodO2P(cmod))) ||
+    (xaCmodTyptbl(cmod) === null) ||
+    (!(xaCmodTraceFn(cmod) === null)) ||
+    al_truthy(xaCmodNoTypecheckP(cmod)) ||
+    (!(xaCmodXcmprof(cmod) === null)) ||
+    al_truthy(xaCmodContractsP(cmod)))) {
+    return sd;
+  } else {
+    return [xaAirLSaccSigs(nth(1n, sd), nth(0n, sd), cmod), nth(1n, sd)];
+  }
+}
+
+/**
  * Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
  * and resolve return arities.
  */
@@ -4155,7 +4290,7 @@ export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown)
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
-      return xaAirOk(xaAirLCwApply(tail(sr), cmod, tfn));
+      return xaAirOk(xaAirLSaccApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod));
     }
   }
 }
