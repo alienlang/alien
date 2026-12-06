@@ -409,10 +409,12 @@
         (t (chk-compare op a b)))))
 
   ;; Evaluates the closed CHECK AST subset sql_render renders (integer literals, column refs, = != < <= > >= + -,
-  ;; and, or, not) over one row; DbNull is SQL unknown, and Err names an unsupported or ill-typed form.
+  ;; and, or, not, plus string and f64 literals) over one row; DbNull is SQL unknown, Err names an unsupported form.
   (def- chk-eval ((e any) (cols (list dbt/ColDef)) (vs (vec dbt/DbVal))) -> (res/Result dbt/DbVal str)
     (cond
       ((numberp e) (if (dbt/db-i61-valid-p e) (res/Ok (dbt/DbInt e)) (res/Err "CHECK literal outside 61 bits")))
+      ((stringp e) (res/Ok (dbt/DbText e)))
+      ((f64p e) (res/Ok (dbt/DbReal e)))
       ((symbolp e) (chk-col-ref (string-downcase (str e)) cols vs 0))
       ((and (pairp e) (symbolp (car e)) (eq (car e) 'not) (pairp (cdr e)) (null (cdr (cdr e))))
        (match (chk-eval (car (cdr e)) cols vs)
@@ -480,7 +482,14 @@
     (if (null rows)
       (res/Ok (cons tx seen))
       (match (coerce-row-loop cols (car rows) nil)
-        ((res/Err e) (res/Err e))
+        ((res/Err e)
+         ;; A row exp.sql returns verbatim is a pre-existing native row this statement did not touch: keep it as is.
+         (let ((raw (apply vec (car rows))))
+           (match (if (fx< pk-pos (len raw)) (at raw pk-pos) (dbt/DbNull))
+             ((dbt/DbInt pk) (if (row-unchanged-p old-rows pk raw)
+                               (sync-table-puts tx tid pk-pos cols old-rows (cdr rows) (put seen pk t))
+                               (res/Err e)))
+             (_ (res/Err e)))))
         ((res/Ok vvec)
          (match (at vvec pk-pos)
            ((dbt/DbInt pk)
