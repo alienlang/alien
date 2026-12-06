@@ -1,0 +1,113 @@
+;;; Adaptive exact signs and exact dyadic volume integration.
+(module exp.geom3d_orient
+  (import result :as r)
+  (import exp.geom3d_core :as g)
+  (import exp.stats_num :as num)
+  (import exp.assign_dyadic :as dyadic)
+  (export sign3 orient3d collinear? signed-volume surface-area)
+  (type Point3 g/Point3)
+
+  ;; Decode binary64 as a signed integer in units of 2^-1074.
+  (def- lift ((x f64)) -> int
+    (let* ((u (f64->bits x)) (raw (/ u 4503599627370496)) (top (if (fixnump raw) raw 0)) (e (fxand top 2047))
+           (frac (mod u 4503599627370496)) (m (if (fx= e 0) frac (+ frac 4503599627370496)))
+           (s (if (fx= (fxand top 2048) 0) m (- 0 m))))
+      (if (or (fx<= e 1) (= s 0)) s (* s (power2 (fx- e 1) 2 1)))))
+  ;; Build a dyadic scale using logarithmically many exact multiplications.
+  (def- power2 ((n i64) (x int) (a int)) -> int
+    (cond ((fx= n 0) a) ((fx= n 1) (* a x))
+          (t (power2 (fxshr n 1) (* x x) (if (fx= (fxand n 1) 0) a (* a x))))))
+  ;; Adaptive fallback uses the original points, not rounded differences.
+  (struct Exact (x int) (y int) (z int))
+  ;; Integer displacement; shared coordinate units cancel when comparing signs.
+  (def- exact-sub ((a Point3) (b Point3)) -> Exact
+    (make-exact (- (lift (g/point3-x a)) (lift (g/point3-x b)))
+                (- (lift (g/point3-y a)) (lift (g/point3-y b)))
+                (- (lift (g/point3-z a)) (lift (g/point3-z b)))))
+  ;; Form an exact cross product for both the determinant and collinearity tests.
+  (def- exact-cross ((a Exact) (b Exact)) -> Exact
+    (let ((x (exact-x a)) (y (exact-y a)) (z (exact-z a)) (u (exact-x b)) (v (exact-y b)) (w (exact-z b)))
+      (make-exact (- (* y w) (* z v)) (- (* z u) (* x w)) (- (* x v) (* y u)))))
+  ;; Integer triple product sign is independent of the common scale.
+  (def- exact-orient ((a Point3) (b Point3) (c Point3) (d Point3)) -> i64
+    (let* ((n (exact-cross (exact-sub b a) (exact-sub c a))) (w (exact-sub d a))
+           (det (+ (+ (* (exact-x n) (exact-x w)) (* (exact-y n) (exact-y w))) (* (exact-z n) (exact-z w)))))
+      (cond ((< det 0) -1) ((> det 0) 1) (t 0))))
+  ;; Keep all nonzero monomials far from binary64 overflow and underflow in the floating filter.
+  (def- filtered-lane? ((x f64)) -> bool
+    (or (f64= x 0.0) (and (g/fge (g/absf x) 1.0e-90) (g/fle (g/absf x) 1.0e90))))
+  ;; Filter against a conservative bound on subtraction, product and summation roundoff.
+  (def- filter-sign ((u Point3) (v Point3) (w Point3)) -> i64
+    (let* ((x (g/point3-x u)) (y (g/point3-y u)) (z (g/point3-z u))
+           (a (g/point3-x v)) (b (g/point3-y v)) (c (g/point3-z v))
+           (d (g/point3-x w)) (e (g/point3-y w)) (f (g/point3-z w))
+           (bc (f64* b f)) (cb (f64* c e)) (ca (f64* c d)) (ac (f64* a f)) (ab (f64* a e)) (ba (f64* b d))
+           (det (f64+ (f64+ (f64* x (f64- bc cb)) (f64* y (f64- ca ac))) (f64* z (f64- ab ba))))
+           (perm (f64+ (f64+ (f64* (g/absf x) (f64+ (g/absf bc) (g/absf cb)))
+                         (f64* (g/absf y) (f64+ (g/absf ca) (g/absf ac))))
+                   (f64* (g/absf z) (f64+ (g/absf ab) (g/absf ba)))))
+           (bound (f64* 1.0e-14 perm)))
+      (cond
+        ((not (and (filtered-lane? x) (filtered-lane? y) (filtered-lane? z)
+                   (filtered-lane? a) (filtered-lane? b) (filtered-lane? c)
+                   (filtered-lane? d) (filtered-lane? e) (filtered-lane? f))) 2)
+        ((f64= perm 0.0) 0)
+        ((f64> det bound) 1)
+        ((f64< det (f64- 0.0 bound)) -1)
+        (t 2))))
+  ;; Positive means d lies outside an outward face (a, b, c).
+  (def sign3 ((a Point3) (b Point3) (c Point3) (d Point3)) -> i64
+    (let ((s (filter-sign (g/point- b a) (g/point- c a) (g/point- d a))))
+      (if (fx= s 2) (exact-orient a b c d) s)))
+  ;; Exact sign on finite binary64 inputs, with an error for non-finite coordinates.
+  (def orient3d ((a Point3) (b Point3) (c Point3) (d Point3)) -> (r/Result int str)
+    (if (and (g/finite-point? a) (g/finite-point? b) (g/finite-point? c) (g/finite-point? d))
+      (r/Ok (sign3 a b c d)) (r/Err "geom3d: non-finite orientation point")))
+  ;; Exact collinearity, including coincident points and subnormal displacements.
+  (def collinear? ((a Point3) (b Point3) (c Point3)) -> bool
+    (let ((n (exact-cross (exact-sub b a) (exact-sub c a))))
+      (and (= (exact-x n) 0) (= (exact-y n) 0) (= (exact-z n) 0))))
+
+  ;; Accumulate translated tetrahedral determinants in a shared integer domain.
+  (def- volume-sum ((p f64-vec) (f i32-vec) (o Point3) (j i64) (s int)) -> int
+    (if (fx= j (len f)) s
+      (let* ((a (exact-sub (g/point-at p (i32-vec-ref f j)) o))
+             (b (exact-sub (g/point-at p (i32-vec-ref f (fx+ j 1))) o))
+             (c (exact-sub (g/point-at p (i32-vec-ref f (fx+ j 2))) o))
+             (n (exact-cross b c))
+             (d (+ (+ (* (exact-x a) (exact-x n)) (* (exact-y a) (exact-y n))) (* (exact-z a) (exact-z n)))))
+        (volume-sum p f o (fx+ j 3) (+ s d)))))
+
+  ;; Compute the positive magnitude's exact bit length without float conversion.
+  (def- bitlen ((x int) (bits i64)) -> i64
+    (cond ((>= x 4294967296) (bitlen (/ x 4294967296) (fx+ bits 32)))
+          ((> x 0) (bitlen (/ x 2) (fx+ bits 1))) (t bits)))
+
+  ;; Divide by six and round once to the nearest binary64 volume, including subnormals.
+  (def- round-volume ((s int)) -> f64
+    (let* ((neg (< s 0)) (v (if neg (- 0 s) s)) (b (fx- (bitlen (/ v 6) 0) 53))
+           (drop (if (fx> b 2148) b 2148)) (u (* 6 (power2 drop 2 1)))
+           (q (/ v u)) (twice (* 2 (mod v u)))
+           (m (if (or (> twice u) (and (= twice u) (= (mod q 2) 1))) (+ q 1) q))
+           (x (num/scale2 (f64 m) (fx- drop 3222))))
+      (if neg (f64- 0.0 x) x)))
+
+  ;; Integrate a checked nonempty oriented triangle mesh with exact accumulation.
+  (def signed-volume ((p f64-vec) (f i32-vec)) -> f64
+    (round-volume (volume-sum p f (g/point-at p 0) 0 0)))
+
+  ;; Convert exact cross-product components before taking their Euclidean length.
+  (def- face-area ((a Point3) (b Point3) (c Point3)) -> f64
+    (let ((n (exact-cross (exact-sub b a) (exact-sub c a))))
+      (g/norm (g/make-point3 (dyadic/rounded (exact-x n) -2149)
+                             (dyadic/rounded (exact-y n) -2149)
+                             (dyadic/rounded (exact-z n) -2149)))))
+  ;; Integrate per-triangle areas without rounded cross-product cancellation.
+  (def- area-loop ((p f64-vec) (f i32-vec) (j i64) (acc f64)) -> f64
+    (if (fx= j (len f)) acc
+      (let ((a (g/point-at p (i32-vec-ref f j))) (b (g/point-at p (i32-vec-ref f (fx+ j 1))))
+            (c (g/point-at p (i32-vec-ref f (fx+ j 2)))))
+        (area-loop p f (fx+ j 3) (f64+ acc (face-area a b c))))))
+  ;; Sum the Euclidean areas of a checked packed mesh.
+  (def surface-area ((p f64-vec) (f i32-vec)) -> f64 (area-loop p f 0 0.0))
+)
