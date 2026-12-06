@@ -32,69 +32,50 @@
   (def- ht-size-for ((n i64)) -> i64
     (next-pow2-loop (fx* (if (fx< n 32) 32 n) 2) 64))
 
-  ;; Insert one (uid -> seg) into flat open-addressed build table (tail-calling back to build loop).
-  (def- q4-build-probe ((sbbf-t i64-vec) (seed i64) (uk i64-vec) (us i32-vec) (ut i32-vec)
-                        (min-tier i64) (i i64) (n i64) (uid i64) (seg i64)
-                        (slot i64) (mask i64)
-                        (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec)
-                        (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
-    (let ((u (u8-vec-ref bused slot)))
-      (if (or (fx= u 0) (fx= (i64-vec-ref bkeys slot) uid))
-        (let* (((bk1 !i64-vec) (i64-vec-set bkeys slot uid))
-               ((bs1 !i32-vec) (i32-vec-set bsegs slot seg))
-               ((bu1 !u8-vec) (u8-vec-set bused slot 1))
-               (mn2
-                 (cond
-                   ((fx= bcnt 0) uid)
-                   ((< uid mn) uid)
-                   (t mn)))
-               (mx2
-                 (cond
-                   ((fx= bcnt 0) uid)
-                   ((> uid mx) uid)
-                   (t mx))))
-          (q4-build-chunk sbbf-t seed uk us ut min-tier (fx+ i 1) n mask bk1 bs1 bu1 mn2 mx2 (fx+ bcnt 1)))
-        (q4-build-probe sbbf-t seed uk us ut min-tier i n uid seg (fxand (fx+ slot 1) mask) mask
-                        bkeys bsegs bused mn mx bcnt))))
-
-  ;; Insert qualifying build rows [i..n) from one users chunk into flat hash table.
-  (def- q4-build-chunk ((sbbf-t i64-vec) (seed i64) (uk i64-vec) (us i32-vec) (ut i32-vec)
-                        (min-tier i64) (i i64) (n i64) (mask i64)
-                        (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec)
-                        (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
+  ;; Count qualifying build rows (non-NULL uid/seg/tier && tier >= min_tier) so HT sizes to exact qualifying count!
+  (def- q4-count-qual-row ((uk-bm (? i64-vec)) (us-bm (? i64-vec)) (ut i32-vec) (ut-bm (? i64-vec))
+                           (min-tier i64) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((fx>= i n) (vec bkeys bsegs bused mn mx bcnt))
-      ((fx>= (i32-vec-ref ut i) min-tier)
-       (let* ((uid (i64-vec-ref uk i))
-              (seg (i32-vec-ref us i))
-              (h (s/dw-query-hash-i64 sbbf-t seed uid)))
-         (q4-build-probe sbbf-t seed uk us ut min-tier i n uid seg (fxand h mask) mask
-                         bkeys bsegs bused mn mx bcnt)))
-      (t
-       (q4-build-chunk sbbf-t seed uk us ut min-tier (fx+ i 1) n mask bkeys bsegs bused mn mx bcnt))))
+      ((fx>= i n) acc)
+      ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i) (fx>= (i32-vec-ref ut i) min-tier))
+       (q4-count-qual-row uk-bm us-bm ut ut-bm min-tier (fx+ i 1) n (fx+ acc 1)))
+      (t (q4-count-qual-row uk-bm us-bm ut ut-bm min-tier (fx+ i 1) n acc))))
 
-  ;; Build across all chunks of users table honoring validity bitmaps on uid, seg & tier!
-  (def- q4-build-all-probe ((sbbf-t i64-vec) (seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                            (u-k i64) (u-s i64) (u-t i64) (min-tier i64)
-                            (uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
-                            (ut i32-vec) (ut-bm (? i64-vec)) (i i64) (n i64)
-                            (uid i64) (seg i64) (slot i64) (mask i64)
-                            (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec)
-                            (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
-    (let ((u (u8-vec-ref bused slot)))
-      (if (or (fx= u 0) (fx= (i64-vec-ref bkeys slot) uid))
-        (let* (((bk1 !i64-vec) (i64-vec-set bkeys slot uid))
-               ((bs1 !i32-vec) (i32-vec-set bsegs slot seg))
-               ((bu1 !u8-vec) (u8-vec-set bused slot 1))
-               (mn2 (cond ((fx= bcnt 0) uid) ((< uid mn) uid) (t mn)))
-               (mx2 (cond ((fx= bcnt 0) uid) ((> uid mx) uid) (t mx))))
-          (q4-build-all-row sbbf-t seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
-                            bk1 bs1 bu1 mn2 mx2 (fx+ bcnt 1)))
-        (q4-build-all-probe sbbf-t seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm i n uid seg
-                            (fxand (fx+ slot 1) mask) mask bkeys bsegs bused mn mx bcnt))))
+  ;; Count qualifying build rows across flattened users chunks [ci..nc).
+  (def- q4-count-qual-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                              (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (acc i64)) -> i64
+    (if (fx>= ci nc)
+      acc
+      (let* ((ch (pvec-ref chs ci))
+             (cols (c/dwchunk-cols ch))
+             (tc (pvec-ref cols u-t))
+             (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
+        (q4-count-qual-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier
+                              (q4-count-qual-row (c/dw-col-valid (pvec-ref cols u-k))
+                                                 (c/dw-col-valid (pvec-ref cols u-s))
+                                                 ut (c/dw-col-valid tc) min-tier 0 (c/dwchunk-rows ch) acc)))))
 
-  ;; Row step inside users chunk ci (skips NULL uid, seg, or tier!).
-  (def- q4-build-all-row ((sbbf-t i64-vec) (seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+  ;; Collision-only build tail helper (only entered on ~8% of build rows after probe 0 collides!).
+  (def- q4-build-collide ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                          (u-k i64) (u-s i64) (u-t i64) (min-tier i64)
+                          (uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
+                          (ut i32-vec) (ut-bm (? i64-vec)) (i i64) (n i64)
+                          (uid i64) (seg i64) (slot i64) (mask i64)
+                          (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec)
+                          (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
+    (if (or (fx= (u8-vec-ref bused slot) 0) (fx= (i64-vec-ref bkeys slot) uid))
+      (let* (((bk1 !i64-vec) (i64-vec-set bkeys slot uid))
+             ((bs1 !i32-vec) (i32-vec-set bsegs slot seg))
+             ((bu1 !u8-vec) (u8-vec-set bused slot 1))
+             (mn2 (cond ((fx= bcnt 0) uid) ((< uid mn) uid) (t mn)))
+             (mx2 (cond ((fx= bcnt 0) uid) ((> uid mx) uid) (t mx))))
+        (q4-build-all-row seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
+                          bk1 bs1 bu1 mn2 mx2 (fx+ bcnt 1)))
+      (q4-build-collide seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm i n uid seg
+                        (fxand (fx+ slot 1) mask) mask bkeys bsegs bused mn mx bcnt)))
+
+  ;; Self-tail-recursive build row step inside users chunk ci (inlines 1st probe; zero mutual tail-call on ~85%!).
+  (def- q4-build-all-row ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
                           (u-k i64) (u-s i64) (u-t i64) (min-tier i64)
                           (uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
                           (ut i32-vec) (ut-bm (? i64-vec)) (i i64) (n i64) (mask i64)
@@ -102,20 +83,28 @@
                           (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
     (cond
       ((fx>= i n)
-       (q4-build-all-chunks sbbf-t seed chs (fx+ ci 1) nc u-k u-s u-t min-tier mask bkeys bsegs bused mn mx bcnt))
+       (q4-build-all-chunks seed chs (fx+ ci 1) nc u-k u-s u-t min-tier mask bkeys bsegs bused mn mx bcnt))
       ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i)
             (fx>= (i32-vec-ref ut i) min-tier))
        (let* ((uid (i64-vec-ref uk i))
               (seg (i32-vec-ref us i))
-              (h (s/dw-query-hash-i64 sbbf-t seed uid)))
-         (q4-build-all-probe sbbf-t seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm i n uid seg
-                             (fxand h mask) mask bkeys bsegs bused mn mx bcnt)))
+              (s0 (fxand (s/dw-fast-hash-i64 seed uid) mask)))
+         (if (or (fx= (u8-vec-ref bused s0) 0) (fx= (i64-vec-ref bkeys s0) uid))
+           (let* (((bk1 !i64-vec) (i64-vec-set bkeys s0 uid))
+                  ((bs1 !i32-vec) (i32-vec-set bsegs s0 seg))
+                  ((bu1 !u8-vec) (u8-vec-set bused s0 1))
+                  (mn2 (cond ((fx= bcnt 0) uid) ((< uid mn) uid) (t mn)))
+                  (mx2 (cond ((fx= bcnt 0) uid) ((> uid mx) uid) (t mx))))
+             (q4-build-all-row seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
+                               bk1 bs1 bu1 mn2 mx2 (fx+ bcnt 1)))
+           (q4-build-collide seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm i n uid seg
+                             (fxand (fx+ s0 1) mask) mask bkeys bsegs bused mn mx bcnt))))
       (t
-       (q4-build-all-row sbbf-t seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
+       (q4-build-all-row seed chs ci nc u-k u-s u-t min-tier uk uk-bm us us-bm ut ut-bm (fx+ i 1) n mask
                          bkeys bsegs bused mn mx bcnt))))
 
   ;; Chunk step across flattened build chunks.
-  (def- q4-build-all-chunks ((sbbf-t i64-vec) (seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+  (def- q4-build-all-chunks ((seed i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
                              (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (mask i64)
                              (bkeys !i64-vec) (bsegs !i32-vec) (bused !u8-vec)
                              (mn i64) (mx i64) (bcnt i64)) -> (tuple i64-vec i32-vec u8-vec i64 i64 i64)
@@ -129,7 +118,7 @@
              (uk (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (us (match sc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
              (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
-        (q4-build-all-row sbbf-t seed chs ci nc u-k u-s u-t min-tier
+        (q4-build-all-row seed chs ci nc u-k u-s u-t min-tier
                           uk (c/dw-col-valid kc) us (c/dw-col-valid sc) ut (c/dw-col-valid tc)
                           0 (c/dwchunk-rows ch) mask bkeys bsegs bused mn mx bcnt))))
 
@@ -152,102 +141,326 @@
       ((fx= (i64-vec-ref bkeys slot) uid) (i32-vec-ref bsegs slot))
       (t (q4-lookup bkeys bsegs bused uid (fxand (fx+ slot 1) mask) mask (fx- rem 1)))))
 
-  ;; Inner zero-alloc probe + DirectArray accumulate loop over one events chunk honoring ALL validity bitmaps!
-  (def- q4-probe-chunk ((sbbf-t i64-vec) (seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
-                        (mask i64) (mn i64) (mx i64)
-                        (tsv i64-vec) (ts-bm (? i64-vec)) (uidv i64-vec) (uid-bm (? i64-vec))
-                        (amtv f64-vec) (amt-bm (? i64-vec)) (t0 i64)
-                        (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
-    (cond
-      ((fx>= i n) (cons cnts sums))
-      ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i) (fx>= (i64-vec-ref tsv i) t0))
-       (let ((uid (i64-vec-ref uidv i)))
-         (if (and (>= uid mn) (<= uid mx))
-           (let* ((h (s/dw-query-hash-i64 sbbf-t seed uid))
-                  (seg (q4-lookup bkeys bsegs bused uid (fxand h mask) mask (fx+ mask 1))))
-             (if (and (fx>= seg 0) (fx< seg (i64-vec-len cnts)))
+  ;; Compact outer context for Q4 probe hot loop (reduces 24 loop params -> 12 register-resident params!).
+  (struct Q4Ctx
+    (seed i64)
+    (stripes (pvec c/DwStripe))
+    (si i64)
+    (ns i64)
+    (chs (pvec c/DwChunk))
+    (ci i64)
+    (nc i64)
+    (all-ts-ge bool)
+    (e-ts i64)
+    (e-uid i64)
+    (e-amt i64)
+    (t0 i64)
+    (mn i64)
+    (mx i64)
+    (seg-cap i64)
+    (bsegs i32-vec)
+    (amtv f64-vec))
+
+  ;; Interior non-null probe loop (10 params in GPRs; inlines 1st-probe hit/miss -> kills 90% of q4-lookup calls!).
+  (def- q4-probe-chunk-in-nn ((ctx Q4Ctx) (bkeys i64-vec) (bused u8-vec) (mask i64)
+                              (uidv i64-vec) (i i64) (n i64)
+                              (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= i n)
+      (q4-probe-chunks (q4ctx-seed ctx) bkeys (q4ctx-bsegs ctx) bused mask (q4ctx-mn ctx) (q4ctx-mx ctx)
+                       (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
+                       (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) t
+                       (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx) (q4ctx-seg-cap ctx)
+                       cnts sums)
+      (let* ((uid (i64-vec-ref uidv i))
+             (s0 (fxand (s/dw-fast-hash-i64 (q4ctx-seed ctx) uid) mask))
+             (u0 (u8-vec-ref bused s0)))
+        (cond
+          ((fx= u0 0)
+           (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n cnts sums))
+          ((fx= (i64-vec-ref bkeys s0) uid)
+           (let ((seg (i32-vec-ref (q4ctx-bsegs ctx) s0)))
+             (if (and (fx>= seg 0) (fx< seg (q4ctx-seg-cap ctx)))
                (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
-                      (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref amtv i) 0.0))
-                      ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) a-add))))
-                 (q4-probe-chunk sbbf-t seed bkeys bsegs bused mask mn mx tsv ts-bm uidv uid-bm amtv amt-bm t0 (fx+ i 1) n c1 s1))
-               (q4-probe-chunk sbbf-t seed bkeys bsegs bused mask mn mx tsv ts-bm uidv uid-bm amtv amt-bm t0 (fx+ i 1) n cnts sums)))
-           (q4-probe-chunk sbbf-t seed bkeys bsegs bused mask mn mx tsv ts-bm uidv uid-bm amtv amt-bm t0 (fx+ i 1) n cnts sums))))
+                      ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref (q4ctx-amtv ctx) i)))))
+                 (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n c1 s1))
+               (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n cnts sums))))
+          (t
+           (let ((seg (q4-lookup bkeys (q4ctx-bsegs ctx) bused uid (fxand (fx+ s0 1) mask) mask mask)))
+             (if (and (fx>= seg 0) (fx< seg (q4ctx-seg-cap ctx)))
+               (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                      ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref (q4ctx-amtv ctx) i)))))
+                 (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n c1 s1))
+               (q4-probe-chunk-in-nn ctx bkeys bused mask uidv (fx+ i 1) n cnts sums))))))))
+
+  ;; General probe loop (boundary stripe or nullable columns; compact Q4Ctx + inlined 1st probe!).
+  (def- q4-probe-chunk ((ctx Q4Ctx) (bkeys i64-vec) (bused u8-vec) (mask i64)
+                        (tsv i64-vec) (ts-bm (? i64-vec)) (uidv i64-vec) (uid-bm (? i64-vec))
+                        (amt-bm (? i64-vec)) (i i64) (n i64)
+                        (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (cond
+      ((fx>= i n)
+       (q4-probe-chunks (q4ctx-seed ctx) bkeys (q4ctx-bsegs ctx) bused mask (q4ctx-mn ctx) (q4ctx-mx ctx)
+                        (q4ctx-stripes ctx) (q4ctx-si ctx) (q4ctx-ns ctx)
+                        (q4ctx-chs ctx) (fx+ (q4ctx-ci ctx) 1) (q4ctx-nc ctx) (q4ctx-all-ts-ge ctx)
+                        (q4ctx-e-ts ctx) (q4ctx-e-uid ctx) (q4ctx-e-amt ctx) (q4ctx-t0 ctx) (q4ctx-seg-cap ctx)
+                        cnts sums))
+      ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i) (fx>= (i64-vec-ref tsv i) (q4ctx-t0 ctx)))
+       (let* ((uid (i64-vec-ref uidv i))
+              (s0 (fxand (s/dw-fast-hash-i64 (q4ctx-seed ctx) uid) mask))
+              (u0 (u8-vec-ref bused s0))
+              (seg (cond
+                     ((fx= u0 0) -1)
+                     ((fx= (i64-vec-ref bkeys s0) uid) (i32-vec-ref (q4ctx-bsegs ctx) s0))
+                     (t (q4-lookup bkeys (q4ctx-bsegs ctx) bused uid (fxand (fx+ s0 1) mask) mask mask)))))
+         (if (and (fx>= seg 0) (fx< seg (q4ctx-seg-cap ctx)))
+           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                  (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref (q4ctx-amtv ctx) i) 0.0))
+                  ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) a-add))))
+             (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n c1 s1))
+           (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
       (t
-       (q4-probe-chunk sbbf-t seed bkeys bsegs bused mask mn mx tsv ts-bm uidv uid-bm amtv amt-bm t0 (fx+ i 1) n cnts sums))))
+       (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
 
-  ;; Merge i64-vec direct arrays into fresh young vector.
-  (def- q4-merge-i64 ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) out (q4-merge-i64 a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
-
-  ;; Merge f64-vec direct arrays into fresh young list.
-  (def- q4-merge-f64-rev ((a f64-vec) (b f64-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (q4-merge-f64-rev a b (fx- i 1) (cons (f64+ (f64-vec-ref a i) (f64-vec-ref b i)) acc))))
-
-  ;; Probe chunks [ci..nc) of one surviving events stripe.
-  (def- q4-probe-chunks ((sbbf-t i64-vec) (seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
+  ;; Probe chunks [ci..nc) of one surviving events stripe keeping affine accumulators across all chunks!
+  (def- q4-probe-chunks ((seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
                          (mask i64) (mn i64) (mx i64)
-                         (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                         (stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                         (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool)
                          (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64) (seg-cap i64)
-                         (tc i64-vec) (ts f64-vec)) -> (pair i64-vec f64-vec)
+                         (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= ci nc)
-      (cons tc ts)
+      (q4-probe-stripes seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns e-ts e-uid e-amt t0 seg-cap tc ts)
       (let* ((ch (pvec-ref chs ci))
              (cols (c/dwchunk-cols ch))
              (tsc (pvec-ref cols e-ts))
              (uidc (pvec-ref cols e-uid))
              (amtc (pvec-ref cols e-amt))
-             (tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+             (ts-bm (c/dw-col-valid tsc))
+             (uid-bm (c/dw-col-valid uidc))
+             (amt-bm (c/dw-col-valid amtc))
              (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             ((lc !i64-vec) (i64-vec-make seg-cap 0))
-             ((ls !f64-vec) (s/dw-make-f64-vec-mut seg-cap 0.0))
-             (pr (q4-probe-chunk sbbf-t seed bkeys bsegs bused mask mn mx
-                                 tsv (c/dw-col-valid tsc) uidv (c/dw-col-valid uidc) amtv (c/dw-col-valid amtc)
-                                 t0 0 (c/dwchunk-rows ch) lc ls)))
-        (q4-probe-chunks sbbf-t seed bkeys bsegs bused mask mn mx chs (fx+ ci 1) nc e-ts e-uid e-amt t0 seg-cap
-                         (q4-merge-i64 tc (car pr) (i64-vec-make seg-cap 0) 0 seg-cap)
-                         (f64-vec-from-list (q4-merge-f64-rev ts (cdr pr) (fx- seg-cap 1) nil))))))
+             (ctx (make-q4ctx seed stripes si ns chs ci nc all-ts-ge e-ts e-uid e-amt t0 mn mx seg-cap bsegs amtv)))
+        (if (and all-ts-ge (null ts-bm) (null uid-bm) (null amt-bm))
+          (q4-probe-chunk-in-nn ctx bkeys bused mask uidv 0 (c/dwchunk-rows ch) tc ts)
+          (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+            (q4-probe-chunk ctx bkeys bused mask tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts))))))
 
-  ;; Probe stripes [si..ns) of events with zone-map pruning on BOTH ts >= t0 AND uid in [mn, mx]!
-  (def- q4-probe-stripes ((sbbf-t i64-vec) (seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
+  ;; True when an integer/timestamp zone map proves all rows in stripe have ts >= t0 with 0 NULLs.
+  (def- q4-zone-all-ge ((zm c/DwZoneMap) (t0 i64)) -> bool
+    (match zm ((c/IntZone mn _ nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn t0))) (_ nil)))
+
+  ;; Probe stripes [si..ns) of events with zone-map pruning & full-inclusion detection!
+  (def- q4-probe-stripes ((seed i64) (bkeys i64-vec) (bsegs i32-vec) (bused u8-vec)
                           (mask i64) (mn i64) (mx i64)
                           (stripes (pvec c/DwStripe)) (si i64) (ns i64)
                           (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64) (seg-cap i64)
-                          (tc i64-vec) (ts f64-vec)) -> (pair i64-vec f64-vec)
+                          (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= si ns)
       (cons tc ts)
       (let* ((st (pvec-ref stripes si))
              (zms (c/dwstripe-zones st))
-             (keep (and (c/dw-zone-may-match (pvec-ref zms e-ts) (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
+             (zt (pvec-ref zms e-ts))
+             (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
                         (c/dw-zone-may-match (pvec-ref zms e-uid) (c/ZmBetween) (s/DwValI64 mn) (s/DwValI64 mx)))))
         (if keep
-          (let ((pr (q4-probe-chunks sbbf-t seed bkeys bsegs bused mask mn mx
-                                     (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
-                                     e-ts e-uid e-amt t0 seg-cap tc ts)))
-            (q4-probe-stripes sbbf-t seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns
-                              e-ts e-uid e-amt t0 seg-cap (car pr) (cdr pr)))
-          (q4-probe-stripes sbbf-t seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns
+          (let ((chs (c/dwstripe-chunks st)))
+            (q4-probe-chunks seed bkeys bsegs bused mask mn mx stripes si ns chs 0 (pvec-len chs)
+                             (q4-zone-all-ge zt t0) e-ts e-uid e-amt t0 seg-cap tc ts))
+          (q4-probe-stripes seed bkeys bsegs bused mask mn mx stripes (fx+ si 1) ns
                             e-ts e-uid e-amt t0 seg-cap tc ts)))))
 
+  ;; Check build-side [mn, mx] span across users stripes for PerfectHashJoin (span <= 262144, non-empty, 0 NULLs!).
+  (def- q4-users-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (u-uid i64) (has bool) (mn i64) (mx i64))
+                        -> (tuple i64 i64 bool)
+    (if (fx>= si ns)
+      (vec mn mx (and has (<= (- mx mn) 262143)))
+      (match (pvec-ref (c/dwstripe-zones (pvec-ref stripes si)) u-uid)
+        ((c/IntZone zmn zmx znn znl _)
+         (cond
+           ((fx> znl 0) (vec 0 0 nil))
+           ((fx<= znn 0) (q4-users-bounds stripes (fx+ si 1) ns u-uid has mn mx))
+           (t
+            (let ((mn2 (if (or (not has) (< zmn mn)) zmn mn))
+                  (mx2 (if (or (not has) (> zmx mx)) zmx mx)))
+              (if (> (- mx2 mn2) 262143)
+                (vec 0 0 nil)
+                (q4-users-bounds stripes (fx+ si 1) ns u-uid t mn2 mx2))))))
+        (_ (vec 0 0 nil)))))
+
+  ;; Build PerfectHashJoin L2-resident segment LUT (`lut[uid - base] = seg`, -1 = not qualifying) across users chunks.
+  (def- q4-dense-build-row ((uk i64-vec) (uk-bm (? i64-vec)) (us i32-vec) (us-bm (? i64-vec))
+                            (ut i32-vec) (ut-bm (? i64-vec)) (min-tier i64) (base i64) (seg-cap i64)
+                            (i i64) (n i64) (lut !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= i n) lut)
+      ((and (c/dw-valid-get uk-bm i) (c/dw-valid-get us-bm i) (c/dw-valid-get ut-bm i)
+            (fx>= (i32-vec-ref ut i) min-tier))
+       (let* ((seg (i32-vec-ref us i))
+              (sv (if (and (fx>= seg 0) (fx< seg seg-cap)) seg -1)))
+         (q4-dense-build-row uk uk-bm us us-bm ut ut-bm min-tier base seg-cap (fx+ i 1) n
+                             (i32-vec-set lut (- (i64-vec-ref uk i) base) sv))))
+      (t (q4-dense-build-row uk uk-bm us us-bm ut ut-bm min-tier base seg-cap (fx+ i 1) n lut))))
+
+  ;; Build PerfectHashJoin LUT across all users chunks [ci..nc).
+  (def- q4-dense-build-chunks ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                               (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
+                               (lut !i32-vec)) -> i32-vec
+    (if (fx>= ci nc)
+      lut
+      (let* ((ch (pvec-ref chs ci))
+             (cols (c/dwchunk-cols ch))
+             (kc (pvec-ref cols u-k))
+             (sc (pvec-ref cols u-s))
+             (tc (pvec-ref cols u-t))
+             (uk (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+             (us (match sc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+             (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
+             ((lut1 !i32-vec) (q4-dense-build-row uk (c/dw-col-valid kc) us (c/dw-col-valid sc)
+                                                  ut (c/dw-col-valid tc) min-tier base seg-cap 0 (c/dwchunk-rows ch) lut)))
+        (q4-dense-build-chunks chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap lut1))))
+
+  ;; Compact context for PerfectHashJoin probe loop (9 params in GPRs, 1 L2-cache load per row!).
+  (struct Q4DenseCtx
+    (stripes (pvec c/DwStripe))
+    (si i64)
+    (ns i64)
+    (chs (pvec c/DwChunk))
+    (ci i64)
+    (nc i64)
+    (all-ts-ge bool)
+    (e-ts i64)
+    (e-uid i64)
+    (e-amt i64)
+    (t0 i64)
+    (base i64)
+    (span i64)
+    (amtv f64-vec))
+
+  ;; Interior non-null PerfectHashJoin probe loop (8 register-resident params; zone map proved uid in [base..base+span)!).
+  (def- q4-dense-probe-in0 ((ctx Q4DenseCtx) (lut i32-vec) (uidv i64-vec) (amtv f64-vec)
+                            (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= i n)
+      (q4-dense-probe-chunks lut (q4densectx-base ctx) (q4densectx-span ctx)
+                             (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
+                             (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx) t t
+                             (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx) (q4densectx-t0 ctx)
+                             cnts sums)
+      (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
+        (if (fx>= seg 0)
+          (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                 ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
+            (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n c1 s1))
+          (q4-dense-probe-in0 ctx lut uidv amtv (fx+ i 1) n cnts sums)))))
+
+  ;; General PerfectHashJoin probe loop (checks ts >= t0, uid in [base, base+span), & nullable bitmaps!).
+  (def- q4-dense-probe-gen ((ctx Q4DenseCtx) (lut i32-vec) (tsv i64-vec) (ts-bm (? i64-vec))
+                            (uidv i64-vec) (uid-bm (? i64-vec)) (amt-bm (? i64-vec))
+                            (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (cond
+      ((fx>= i n)
+       (q4-dense-probe-chunks lut (q4densectx-base ctx) (q4densectx-span ctx)
+                              (q4densectx-stripes ctx) (q4densectx-si ctx) (q4densectx-ns ctx)
+                              (q4densectx-chs ctx) (fx+ (q4densectx-ci ctx) 1) (q4densectx-nc ctx)
+                              (q4densectx-all-ts-ge ctx) nil
+                              (q4densectx-e-ts ctx) (q4densectx-e-uid ctx) (q4densectx-e-amt ctx) (q4densectx-t0 ctx)
+                              cnts sums))
+      ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get uid-bm i)
+            (or (q4densectx-all-ts-ge ctx) (fx>= (i64-vec-ref tsv i) (q4densectx-t0 ctx))))
+       (let* ((uid (i64-vec-ref uidv i))
+              (base (q4densectx-base ctx))
+              (hi (+ base (- (q4densectx-span ctx) 1))))
+         (if (and (>= uid base) (<= uid hi))
+           (let ((seg (i32-vec-ref lut (- uid base))))
+             (if (fx>= seg 0)
+               (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                      (a-add (if (c/dw-valid-get amt-bm i) (f64-vec-ref (q4densectx-amtv ctx) i) 0.0))
+                      ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) a-add))))
+                 (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n c1 s1))
+               (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums)))
+           (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
+      (t
+       (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm (fx+ i 1) n cnts sums))))
+
+  ;; Chunk driver for PerfectHashJoin probe.
+  (def- q4-dense-probe-chunks ((lut i32-vec) (base i64) (span i64)
+                               (stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                               (chs (pvec c/DwChunk)) (ci i64) (nc i64) (all-ts-ge bool) (all-uid-in bool)
+                               (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64)
+                               (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= ci nc)
+      (q4-dense-probe-stripes lut base span stripes (fx+ si 1) ns e-ts e-uid e-amt t0 tc ts)
+      (let* ((ch (pvec-ref chs ci))
+             (cols (c/dwchunk-cols ch))
+             (tsc (pvec-ref cols e-ts))
+             (uidc (pvec-ref cols e-uid))
+             (amtc (pvec-ref cols e-amt))
+             (ts-bm (c/dw-col-valid tsc))
+             (uid-bm (c/dw-col-valid uidc))
+             (amt-bm (c/dw-col-valid amtc))
+             (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+             (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+             (ctx (make-q4densectx stripes si ns chs ci nc all-ts-ge e-ts e-uid e-amt t0 base span amtv)))
+        (if (and all-ts-ge all-uid-in (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
+          (q4-dense-probe-in0 ctx lut uidv amtv 0 (c/dwchunk-rows ch) tc ts)
+          (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+            (q4-dense-probe-gen ctx lut tsv ts-bm uidv uid-bm amt-bm 0 (c/dwchunk-rows ch) tc ts))))))
+
+  ;; True when an integer zone map proves all rows lie in [lo, hi] with 0 NULLs.
+  (def- q4-zone-all-in ((zm c/DwZoneMap) (lo i64) (hi i64)) -> bool
+    (match zm ((c/IntZone mn mx nn nl _) (and (fx> nn 0) (fx= nl 0) (>= mn lo) (<= mx hi))) (_ nil)))
+
+  ;; Stripe driver for PerfectHashJoin probe with zone-map pruning & full-inclusion detection!
+  (def- q4-dense-probe-stripes ((lut i32-vec) (base i64) (span i64)
+                                (stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                                (e-ts i64) (e-uid i64) (e-amt i64) (t0 i64)
+                                (tc !i64-vec) (ts !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= si ns)
+      (cons tc ts)
+      (let* ((st (pvec-ref stripes si))
+             (zms (c/dwstripe-zones st))
+             (zt (pvec-ref zms e-ts))
+             (zu (pvec-ref zms e-uid))
+             (hi (fx- (fx+ base span) 1))
+             (keep (and (c/dw-zone-may-match zt (c/ZmGe) (s/DwValI64 t0) (s/DwValNull))
+                        (c/dw-zone-may-match zu (c/ZmBetween) (s/DwValI64 base) (s/DwValI64 hi)))))
+        (if keep
+          (let ((chs (c/dwstripe-chunks st)))
+            (q4-dense-probe-chunks lut base span stripes si ns chs 0 (pvec-len chs)
+                                   (q4-zone-all-ge zt t0) (q4-zone-all-in zu base hi)
+                                   e-ts e-uid e-amt t0 tc ts))
+          (q4-dense-probe-stripes lut base span stripes (fx+ si 1) ns e-ts e-uid e-amt t0 tc ts)))))
+
   ;; Execute Q4 star-schema hash join (events JOIN users ON uid WHERE tier >= min_tier AND ts >= t0 GROUP BY segment).
-  (def dw-exec-q4-star-join ((sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
+  ;; Uses L2-resident PerfectHashJoinExecutor when build-side key span <= 262144, else flat open-addressed HashJoin!
+  (def dw-exec-q4-star-join ((_sbbf-t i64-vec) (cfg s/DwExecConfig) (events c/DwTable) (users c/DwTable)
                              (e-ts i64) (e-uid i64) (e-amt i64)
                              (u-uid i64) (u-seg i64) (u-tier i64)
                              (min-tier i64) (t0 i64) (seg-cap i64)) -> (pair i64-vec f64-vec)
-    (let* ((u-chs (flatten-stripe-chunks (c/dwtable-stripes users) 0 (pvec-len (c/dwtable-stripes users)) (pvec-empty)))
-           (ht-sz (ht-size-for (c/dwtable-total-rows users)))
-           (mask (fx- ht-sz 1))
-           (seed (s/dwexecconfig-hash-seed cfg))
-           (built (q4-build-all-chunks sbbf-t seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
-                                       (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0))
-           (bcnt (vec-ref built 5)))
-      (if (fx= bcnt 0)
+    (let* ((ust (c/dwtable-stripes users))
+           (u-chs (flatten-stripe-chunks ust 0 (pvec-len ust) (pvec-empty)))
+           (n-qual (q4-count-qual-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0)))
+      (if (fx= n-qual 0)
         (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
-        (q4-probe-stripes sbbf-t seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2)
-                          mask (vec-ref built 3) (vec-ref built 4)
-                          (c/dwtable-stripes events) 0 (pvec-len (c/dwtable-stripes events))
-                          e-ts e-uid e-amt t0 seg-cap
-                          (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0)))))
+        (let ((bnds (q4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0)))
+          (if (vec-ref bnds 2)
+            (let* ((base (vec-ref bnds 0))
+                   (span (fx+ (fx- (vec-ref bnds 1) base) 1))
+                   (lut (q4-dense-build-chunks u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier base seg-cap
+                                               (i32-vec-make span -1))))
+              (q4-dense-probe-stripes lut base span (c/dwtable-stripes events) 0 (pvec-len (c/dwtable-stripes events))
+                                      e-ts e-uid e-amt t0
+                                      (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0)))
+            (let* ((ht-sz (ht-size-for n-qual))
+                   (mask (fx- ht-sz 1))
+                   (seed (s/dwexecconfig-hash-seed cfg))
+                   (built (q4-build-all-chunks seed u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier mask
+                                               (i64-vec-make ht-sz 0) (i32-vec-make ht-sz 0) (u8-vec-make ht-sz 0) 0 0 0)))
+              (q4-probe-stripes seed (vec-ref built 0) (vec-ref built 1) (vec-ref built 2)
+                                mask (vec-ref built 3) (vec-ref built 4)
+                                (c/dwtable-stripes events) 0 (pvec-len (c/dwtable-stripes events))
+                                e-ts e-uid e-amt t0 seg-cap
+                                (i64-vec-make seg-cap 0) (s/dw-make-f64-vec-mut seg-cap 0.0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. General 5-Kind Row HashJoin (Inner, Left, Semi, Anti, NullAwareAnti + residual_on)
@@ -756,7 +969,7 @@
              (_ (res/Err (s/DwErrTypeError "Q6 label ts column must be ChunkI64")))))
           (_ (res/Err (s/DwErrTypeError "Q6 label uid column must be ChunkI64")))))))
 
-  ;; Count non-NULL (uid, ts) events per user (skipping NULL uid or NULL ts — zero backfill/unknown-time leakage!).
+  ;; Count non-NULL (uid, ts) events per user (skipping NULL uid or NULL ts -- zero backfill/unknown-time leakage!).
   (def- q6-count-users-chunk ((uidv i64-vec) (u-bm (? i64-vec)) (ts-bm (? i64-vec))
                               (i i64) (n i64) (ucap i64) (cnts !i64-vec)) -> !i64-vec
     (cond
@@ -921,35 +1134,234 @@
           nil
           (q6-check-all-sorted offs o-ts (fx+ u 1) ucap)))))
 
-  ;; Execute Q6 PIT LEFT ASOF JOIN validating physical types, NULL semantics, uid bounds & ts order!
+  ;; Check O(stripes) whether all stripes have non-null monotonic timestamp zone maps & in-bounds uids!
+  (def- q6-stripes-streamable ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (ts-c i64) (uid-c i64)
+                               (ucap i64) (has-prev bool) (prev-mx i64)) -> bool
+    (if (fx>= si ns)
+      t
+      (let* ((st (pvec-ref stripes si))
+             (zms (c/dwstripe-zones st))
+             (zt (pvec-ref zms ts-c))
+             (zu (pvec-ref zms uid-c)))
+        (match zt
+          ((c/IntZone tmn tmx tnn tnl _)
+           (match zu
+             ((c/IntZone umn umx unn unl _)
+              (if (and (fx> tnn 0) (fx= tnl 0) (fx> unn 0) (fx= unl 0)
+                       (fx>= umn 0) (fx< umx ucap) (or (not has-prev) (>= tmn prev-mx)))
+                (q6-stripes-streamable stripes (fx+ si 1) ns ts-c uid-c ucap t tmx)
+                nil))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Check chunk-level non-null physical types for streaming merge-ASOF (fast O(chunks) metadata check!).
+  (def- q6-events-chunks-nn ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                             (ts-c i64) (uid-c i64) (amt-c i64) (prc-c i64) (qty-c i64)) -> bool
+    (if (fx>= ci nc)
+      t
+      (let ((cols (c/dwchunk-cols (pvec-ref chs ci))))
+        (match (pvec-ref cols ts-c)
+          ((c/ChunkI64 _ tbm)
+           (match (pvec-ref cols uid-c)
+             ((c/ChunkI64 _ ubm)
+              (match (pvec-ref cols amt-c)
+                ((c/ChunkF64 _ abm)
+                 (match (pvec-ref cols prc-c)
+                   ((c/ChunkF64 _ pbm)
+                    (match (pvec-ref cols qty-c)
+                      ((c/ChunkI32 _ qbm)
+                       (if (and (null tbm) (null ubm) (null abm) (null pbm) (null qbm))
+                         (q6-events-chunks-nn chs (fx+ ci 1) nc ts-c uid-c amt-c prc-c qty-c)
+                         nil))
+                      (_ nil)))
+                   (_ nil)))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Check label chunk-level non-null physical types for streaming merge-ASOF.
+  (def- q6-labels-chunks-nn ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (l-uid i64) (l-ts i64)) -> bool
+    (if (fx>= ci nc)
+      t
+      (let ((cols (c/dwchunk-cols (pvec-ref chs ci))))
+        (match (pvec-ref cols l-uid)
+          ((c/ChunkI64 _ ubm)
+           (match (pvec-ref cols l-ts)
+             ((c/ChunkI64 _ tbm)
+              (if (and (null ubm) (null tbm))
+                (q6-labels-chunks-nn chs (fx+ ci 1) nc l-uid l-ts)
+                nil))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Verify remaining trailing events after last label still have monotonic ts & uid in [0, ucap).
+  (def- q6-stream-drain-ev ((echs (pvec c/DwChunk)) (eci i64) (enc i64) (ei i64) (en i64)
+                            (ets i64-vec) (euid i64-vec) (ts-c i64) (uid-c i64) (ucap i64)
+                            (has-ev bool) (prev-et i64)) -> i64
+    (cond
+      ((fx< ei en)
+       (let ((et (i64-vec-ref ets ei))
+             (eu (i64-vec-ref euid ei)))
+         (cond
+           ((or (fx< eu 0) (fx>= eu ucap)) -1)
+           ((and has-ev (< et prev-et)) -2)
+           (t (q6-stream-drain-ev echs eci enc (fx+ ei 1) en ets euid ts-c uid-c ucap t et)))))
+      ((fx>= (fx+ eci 1) enc) 1)
+      (t
+       (let* ((ch (pvec-ref echs (fx+ eci 1)))
+              (cols (c/dwchunk-cols ch))
+              (ets2 (match (pvec-ref cols ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+              (euid2 (match (pvec-ref cols uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+         (q6-stream-drain-ev echs (fx+ eci 1) enc 0 (c/dwchunk-rows ch) ets2 euid2 ts-c uid-c ucap has-ev prev-et)))))
+
+  ;; Single-pass streaming merge-ASOF inner step: advances event cursor while ev.ts <= label.ts updating
+  ;; compact per-user last_seen[u] in O(1), then emits label features directly into flat [N, 4] f32-vec!
+  ;; Returns (vec out matched status): status 1 = OK, -1 = uid OOB Err, -2 = unsorted -> fallback to CSR!
+  (def- q6-stream-merge ((lchs (pvec c/DwChunk)) (lci i64) (lnc i64) (li i64) (ln i64)
+                         (luid i64-vec) (lts i64-vec) (l-uid-c i64) (l-ts-c i64) (has-l bool) (prev-lt i64)
+                         (echs (pvec c/DwChunk)) (eci i64) (enc i64) (ei i64) (en i64)
+                         (ets i64-vec) (euid i64-vec) (eamt f64-vec) (eprc f64-vec) (eqty i32-vec)
+                         (e-ts-c i64) (e-uid-c i64) (e-amt-c i64) (e-prc-c i64) (e-qty-c i64)
+                         (has-e bool) (prev-et i64) (ucap i64) (g-row i64) (matched i64)
+                         (last-ts !i64-vec) (last-amt !f32-vec) (last-prc !f32-vec) (last-qty !f32-vec)
+                         (seen !u8-vec) (out !f32-vec)) -> (tuple f32-vec i64 i64)
+    (cond
+      ((fx>= li ln)
+       (if (fx>= (fx+ lci 1) lnc)
+         (let ((st (q6-stream-drain-ev echs eci enc ei en ets euid e-ts-c e-uid-c ucap has-e prev-et)))
+           (vec out matched st))
+         (let* ((lch (pvec-ref lchs (fx+ lci 1)))
+                (lcols (c/dwchunk-cols lch))
+                (lu2 (match (pvec-ref lcols l-uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                (lt2 (match (pvec-ref lcols l-ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+           (q6-stream-merge lchs (fx+ lci 1) lnc 0 (c/dwchunk-rows lch) lu2 lt2 l-uid-c l-ts-c has-l prev-lt
+                            echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                            has-e prev-et ucap g-row matched last-ts last-amt last-prc last-qty seen out))))
+      (t
+       (let ((lt (i64-vec-ref lts li))
+             (lu (i64-vec-ref luid li)))
+         (cond
+           ((or (fx< lu 0) (fx>= lu ucap)) (vec out matched -1))
+           ((and has-l (< lt prev-lt)) (vec out matched -2))
+           ((fx>= ei en)
+            (cond
+              ((fx< (fx+ eci 1) enc)
+               (let* ((ech (pvec-ref echs (fx+ eci 1)))
+                      (ecols (c/dwchunk-cols ech))
+                      (ets2 (match (pvec-ref ecols e-ts-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                      (euid2 (match (pvec-ref ecols e-uid-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                      (eamt2 (match (pvec-ref ecols e-amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                      (eprc2 (match (pvec-ref ecols e-prc-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+                      (eqty2 (match (pvec-ref ecols e-qty-c) ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0)))))
+                 (q6-stream-merge lchs lci lnc li ln luid lts l-uid-c l-ts-c has-l prev-lt
+                                  echs (fx+ eci 1) enc 0 (c/dwchunk-rows ech) ets2 euid2 eamt2 eprc2 eqty2
+                                  e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                  has-e prev-et ucap g-row matched last-ts last-amt last-prc last-qty seen out)))
+              ;; Events exhausted: emit label from last_seen[lu]!
+              ((fx= (u8-vec-ref seen lu) 1)
+               (let* ((base (fxshl g-row 2))
+                      ((o1 !f32-vec) (f32-vec-set out base (f32-vec-ref last-amt lu)))
+                      ((o2 !f32-vec) (f32-vec-set o1 (fx+ base 1) (f32-vec-ref last-prc lu)))
+                      ((o3 !f32-vec) (f32-vec-set o2 (fx+ base 2) (f32-vec-ref last-qty lu)))
+                      ((o4 !f32-vec) (f32-vec-set o3 (fx+ base 3) (f64* (f64 (- lt (i64-vec-ref last-ts lu))) 1e-6))))
+                 (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
+                                  echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                  has-e prev-et ucap (fx+ g-row 1) (fx+ matched 1)
+                                  last-ts last-amt last-prc last-qty seen o4)))
+              (t
+               (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
+                                echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                has-e prev-et ucap (fx+ g-row 1) matched
+                                last-ts last-amt last-prc last-qty seen out))))
+           (t
+            (let ((et (i64-vec-ref ets ei)))
+              (cond
+                ((and has-e (< et prev-et)) (vec out matched -2))
+                ((<= et lt)
+                 (let ((eu (i64-vec-ref euid ei)))
+                   (if (or (fx< eu 0) (fx>= eu ucap))
+                     (vec out matched -1)
+                     (let* (((lt1 !i64-vec) (i64-vec-set last-ts eu et))
+                            ((la1 !f32-vec) (f32-vec-set last-amt eu (f64-vec-ref eamt ei)))
+                            ((lp1 !f32-vec) (f32-vec-set last-prc eu (f64-vec-ref eprc ei)))
+                            ((lq1 !f32-vec) (f32-vec-set last-qty eu (f64 (i32-vec-ref eqty ei))))
+                            ((sn1 !u8-vec) (u8-vec-set seen eu 1)))
+                       (q6-stream-merge lchs lci lnc li ln luid lts l-uid-c l-ts-c has-l prev-lt
+                                        echs eci enc (fx+ ei 1) en ets euid eamt eprc eqty
+                                        e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                        t et ucap g-row matched lt1 la1 lp1 lq1 sn1 out)))))
+                (t
+                 (if (fx= (u8-vec-ref seen lu) 1)
+                   (let* ((base (fxshl g-row 2))
+                          ((o1 !f32-vec) (f32-vec-set out base (f32-vec-ref last-amt lu)))
+                          ((o2 !f32-vec) (f32-vec-set o1 (fx+ base 1) (f32-vec-ref last-prc lu)))
+                          ((o3 !f32-vec) (f32-vec-set o2 (fx+ base 2) (f32-vec-ref last-qty lu)))
+                          ((o4 !f32-vec) (f32-vec-set o3 (fx+ base 3) (f64* (f64 (- lt (i64-vec-ref last-ts lu))) 1e-6))))
+                     (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
+                                      echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                      has-e prev-et ucap (fx+ g-row 1) (fx+ matched 1)
+                                      last-ts last-amt last-prc last-qty seen o4))
+                   (q6-stream-merge lchs lci lnc (fx+ li 1) ln luid lts l-uid-c l-ts-c t lt
+                                    echs eci enc ei en ets euid eamt eprc eqty e-ts-c e-uid-c e-amt-c e-prc-c e-qty-c
+                                    has-e prev-et ucap (fx+ g-row 1) matched
+                                    last-ts last-amt last-prc last-qty seen out)))))))))))
+
+  ;; Exact validated CSR binary-search path for Q6 (handles NULLs, unsorted labels & per-user ts check!).
+  (def- q6-exec-csr-fallback ((labels c/DwTable) (echs (pvec c/DwChunk)) (lchs (pvec c/DwChunk))
+                              (l-uid i64) (l-ts i64)
+                              (e-ts i64) (e-uid i64) (e-amt i64) (e-prc i64) (e-qty i64)
+                              (user-cap i64)) -> (res/Result (pair f32-vec i64) s/DwErr)
+    (match (q6-validate-events-all echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty user-cap)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (q6-validate-labels-all lchs 0 (pvec-len lchs) l-uid l-ts user-cap)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let* ((tot-l (c/dwtable-total-rows labels))
+                 (cnts (q6-count-users-all echs 0 (pvec-len echs) e-ts e-uid user-cap (i64-vec-make user-cap 0)))
+                 (offs (q6-prefix-sum cnts 0 user-cap 0 (i64-vec-make (fx+ user-cap 1) 0)))
+                 (tot-in (i64-vec-ref offs user-cap))
+                 ((cur !i64-vec) (q6-copy-i64 offs (i64-vec-make user-cap 0) 0 user-cap))
+                 (scat (q6-scatter-all echs 0 (pvec-len echs) user-cap e-ts e-uid e-amt e-prc e-qty
+                                       cur (i64-vec-make tot-in 0) (f32-vec-make tot-in 0.0)
+                                       (f32-vec-make tot-in 0.0) (f32-vec-make tot-in 0.0)))
+                 (o-ts (vec-ref scat 0)))
+            (if (not (q6-check-all-sorted offs o-ts 0 user-cap))
+              (res/Err (s/DwErrInvalidArg "Q6 events must be sorted ascending by ts per user"))
+              (let* ((pr (q6-probe-all-chunks lchs 0 (pvec-len lchs) l-uid l-ts offs
+                                              o-ts (vec-ref scat 1) (vec-ref scat 2) (vec-ref scat 3)
+                                              (pvec-empty) 0))
+                     (fchs (car pr))
+                     (flat (concat-f32-chunks fchs 0 (pvec-len fchs) 0 (f32-vec-make (fxshl tot-l 2) 0.0))))
+                (res/Ok (cons flat (cdr pr)))))))))))
+
+  ;; Execute Q6 PIT LEFT ASOF JOIN: uses O(N + M) single-pass streaming merge-ASOF when stripe zone maps
+  ;; and columns are non-null monotonic, seamlessly falling back to exact CSR binary search otherwise!
   (def dw-exec-q6-asof-features ((labels c/DwTable) (events c/DwTable)
                                  (l-uid i64) (l-ts i64)
                                  (e-ts i64) (e-uid i64) (e-amt i64) (e-prc i64) (e-qty i64)
                                  (user-cap i64)) -> (res/Result (pair f32-vec i64) s/DwErr)
     (if (or (fx<= user-cap 0) (fx> user-cap 1048576))
       (res/Err (s/DwErrInvalidArg "Q6 user-cap must be in 1..1048576"))
-      (let* ((echs (flatten-stripe-chunks (c/dwtable-stripes events) 0 (pvec-len (c/dwtable-stripes events)) (pvec-empty)))
-             (lchs (flatten-stripe-chunks (c/dwtable-stripes labels) 0 (pvec-len (c/dwtable-stripes labels)) (pvec-empty))))
-        (match (q6-validate-events-all echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty user-cap)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _)
-           (match (q6-validate-labels-all lchs 0 (pvec-len lchs) l-uid l-ts user-cap)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _)
-              (let* ((tot-l (c/dwtable-total-rows labels))
-                     (cnts (q6-count-users-all echs 0 (pvec-len echs) e-ts e-uid user-cap (i64-vec-make user-cap 0)))
-                     (offs (q6-prefix-sum cnts 0 user-cap 0 (i64-vec-make (fx+ user-cap 1) 0)))
-                     (tot-in (i64-vec-ref offs user-cap))
-                     ((cur !i64-vec) (q6-copy-i64 offs (i64-vec-make user-cap 0) 0 user-cap))
-                     (scat (q6-scatter-all echs 0 (pvec-len echs) user-cap e-ts e-uid e-amt e-prc e-qty
-                                           cur (i64-vec-make tot-in 0) (f32-vec-make tot-in 0.0)
-                                           (f32-vec-make tot-in 0.0) (f32-vec-make tot-in 0.0)))
-                     (o-ts (vec-ref scat 0)))
-                (if (not (q6-check-all-sorted offs o-ts 0 user-cap))
-                  (res/Err (s/DwErrInvalidArg "Q6 events must be sorted ascending by ts per user"))
-                  (let* ((pr (q6-probe-all-chunks lchs 0 (pvec-len lchs) l-uid l-ts offs
-                                                  o-ts (vec-ref scat 1) (vec-ref scat 2) (vec-ref scat 3)
-                                                  (pvec-empty) 0))
-                         (fchs (car pr))
-                         (flat (concat-f32-chunks fchs 0 (pvec-len fchs) 0 (f32-vec-make (fxshl tot-l 2) 0.0))))
-                    (res/Ok (cons flat (cdr pr))))))))))))))
+      (let* ((est (c/dwtable-stripes events))
+             (lst (c/dwtable-stripes labels))
+             (echs (flatten-stripe-chunks est 0 (pvec-len est) (pvec-empty)))
+             (lchs (flatten-stripe-chunks lst 0 (pvec-len lst) (pvec-empty)))
+             (tot-l (c/dwtable-total-rows labels)))
+        (if (and (fx> tot-l 0) (fx> (pvec-len lchs) 0)
+                 (q6-stripes-streamable est 0 (pvec-len est) e-ts e-uid user-cap nil 0)
+                 (q6-stripes-streamable lst 0 (pvec-len lst) l-ts l-uid user-cap nil 0)
+                 (q6-events-chunks-nn echs 0 (pvec-len echs) e-ts e-uid e-amt e-prc e-qty)
+                 (q6-labels-chunks-nn lchs 0 (pvec-len lchs) l-uid l-ts))
+          (let ((r (q6-stream-merge lchs -1 (pvec-len lchs) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) l-uid l-ts nil 0
+                                    echs -1 (pvec-len echs) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                    (s/dw-make-f64-vec 0 0.0) (s/dw-make-f64-vec 0 0.0) (i32-vec-make 0 0)
+                                    e-ts e-uid e-amt e-prc e-qty nil 0 user-cap 0 0
+                                    (i64-vec-make user-cap 0) (f32-vec-make user-cap 0.0)
+                                    (f32-vec-make user-cap 0.0) (f32-vec-make user-cap 0.0)
+                                    (u8-vec-make user-cap 0) (f32-vec-make (fxshl tot-l 2) 0.0))))
+            (cond
+              ((fx= (vec-ref r 2) 1) (res/Ok (cons (vec-ref r 0) (vec-ref r 1))))
+              ((fx= (vec-ref r 2) -1) (res/Err (s/DwErrInvalidArg "Q6 user_id out of [0, user_cap) range")))
+              (t (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))
+          (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))))
