@@ -8,7 +8,7 @@
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-json-lines sdh-check-bench-jsons
-          sdh-ci-contains)
+          sdh-ci-contains sdh-has-local-home-leak-p)
   (import exp.str :as s)
   (import exp.sh :as sh)
   (import exp.fs_safe :as fs)
@@ -21,6 +21,16 @@
   ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
   (def- sdh-lower-byte ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Tail-recursively lowercases ASCII bytes in txt[i..n) into a reversed chunk list.
+  (def- sdh-ascii-lower-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (sdh-ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte (byte txt i))) acc))))
+
+  ;; Returns an ASCII-lowercased copy of txt.
+  (def- sdh-ascii-lower ((txt str)) -> str
+    (sdh-ascii-lower-loop txt 0 (len txt) nil))
 
   ;; Tests whether hay[pos..pos+nlen) matches lowercase needle[0..nlen) ASCII case-insensitively.
   (def- sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
@@ -47,24 +57,21 @@
            pos
            (sdh-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
 
-  ;; Tests whether hay contains lowercase needle anywhere (ASCII case-insensitive).
-  (def sdh-ci-contains ((hay str) (needle str)) -> bool
+  ;; Finds the first ASCII case-insensitive match of lowercase needle in hay at or after start, or -1.
+  (def- sdh-ci-find-from ((hay str) (start i64) (needle str)) -> i64
     (let ((nlen (len needle))
           (hlen (len hay)))
       (cond
-        ((fx= nlen 0) t)
-        ((fx> nlen hlen) nil)
+        ((fx= nlen 0) start)
+        ((fx> (fx+ start nlen) hlen) -1)
         (t
          (let* ((b0 (byte needle 0))
                 (b0u (if (and (fx>= b0 97) (fx<= b0 122)) (fx- b0 32) b0)))
-           (fx>= (sdh-ci-find-loop hay 0 (fx- hlen nlen) needle nlen b0 b0u) 0))))))
+           (sdh-ci-find-loop hay start (fx- hlen nlen) needle nlen b0 b0u))))))
 
-  ;; Counts leading ASCII space bytes (0x20) capped at 4 for CommonMark fence detection.
-  (def- sdh-count-spaces ((txt str) (i i64) (n i64)) -> i64
-    (cond
-      ((or (fx>= i n) (fx>= i 4)) i)
-      ((fx= (byte txt i) 32) (sdh-count-spaces txt (fx+ i 1) n))
-      (t i)))
+  ;; Tests whether hay contains lowercase needle anywhere (ASCII case-insensitive).
+  (def sdh-ci-contains ((hay str) (needle str)) -> bool
+    (fx>= (sdh-ci-find-from hay 0 needle) 0))
 
   ;; Advances past consecutive bytes equal to ch in txt[i..n).
   (def- sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
@@ -100,7 +107,7 @@
           (bytes-concat (reverse acc))
           (sdh-fence-lang-loop info (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte b)) acc))))))
 
-  ;; Returns t when a fenced code block's info string indicates shell commands or an untagged snippet.
+  ;; Returns t when a fenced code block's info string indicates shell/make commands or an untagged snippet.
   (def- sdh-shell-fence-p ((info str)) -> bool
     (let* ((n (len info))
            (i (sdh-skip-htab info 0 n))
@@ -110,13 +117,15 @@
           (equal lang "bash")
           (equal lang "shell")
           (equal lang "zsh")
-          (equal lang "console"))))
+          (equal lang "console")
+          (equal lang "make")
+          (equal lang "makefile"))))
 
-  ;; Detects a CommonMark opening/closing fence (0..3 spaces followed by 3+ backticks or tildes).
+  ;; Detects a fenced code block delimiter (including indented fences inside list items) with 3+ backticks or tildes.
   (def- sdh-fence-marker ((line str))
     (let* ((n (len line))
-           (i (sdh-count-spaces line 0 n)))
-      (if (or (fx> i 3) (fx>= i n))
+           (i (sdh-skip-htab line 0 n)))
+      (if (fx>= i n)
         nil
         (let ((c (byte line i)))
           (if (or (fx= c 96) (fx= c 126))
@@ -148,38 +157,188 @@
   ;; Pure Core: Em-Dash, OSS IP, Stale Path & Orphan Doc Guards
   ;; ===========================================================================
 
-  ;; Checks whether an em dash (U+2014) at byte offset pos occupies an empty Markdown table cell (`| U+2014 |` or trailing `| U+2014`).
+  ;; Finds the closing backtick run of exact length run-len starting at i, returning end offset or -1.
+  (def- sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((hit (bytes-find-byte line i 96)))
+        (if (fx< hit 0)
+          -1
+          (let ((end (sdh-skip-byte-run line hit n 96)))
+            (if (fx= (fx- end hit) run-len)
+              end
+              (sdh-find-closing-backticks line end n run-len)))))))
+
+  ;; Counts ASCII pipe bytes ('|') across line[i..n), stopping early once at least two pipes are seen.
+  (def- sdh-has-two-pipes-p ((line str) (i i64) (n i64) (cnt i64)) -> bool
+    (cond
+      ((fx>= cnt 2) t)
+      ((fx>= i n) nil)
+      (t
+       (let ((hit (bytes-find-byte line i 124)))
+         (if (fx< hit 0)
+           nil
+           (sdh-has-two-pipes-p line (fx+ hit 1) n (fx+ cnt 1)))))))
+
+  ;; Checks whether a U+2014 em dash at pos occupies an empty Markdown table cell bounded by table pipes.
   (def- sdh-empty-table-mdash-p ((line str) (pos i64) (n i64)) -> bool
-    (let ((li (sdh-rskip-htab line (fx- pos 1))))
-      (if (or (fx< li 0) (not (fx= (byte line li) 124)))
-        nil
-        (let ((ri (sdh-skip-htab line (fx+ pos 3) n)))
-          (or (fx>= ri n)
-              (fx= (byte line ri) 124)
-              (and (fx= (byte line ri) 13) (fx= (fx+ ri 1) n)))))))
+    (let* ((li (sdh-rskip-htab line (fx- pos 1)))
+           (ri (sdh-skip-htab line (fx+ pos 3) n))
+           (left-pipe (and (fx>= li 0) (fx= (byte line li) 124)))
+           (left-start (fx< li 0))
+           (right-pipe (and (fx< ri n) (fx= (byte line ri) 124)))
+           (right-end (or (fx>= ri n)
+                          (and (fx= (byte line ri) 13) (fx= (fx+ ri 1) n)))))
+      (cond
+        ((and left-pipe right-pipe) t)
+        ((and left-pipe right-end) (sdh-has-two-pipes-p line 0 n 0))
+        ((and left-start right-pipe) (sdh-has-two-pipes-p line 0 n 0))
+        (t nil))))
 
-  ;; Scans line[pos..n) for any prose em dash (\xE2\x80\x94) outside empty Markdown table cells.
-  (def- sdh-line-prose-mdash-loop ((line str) (pos i64) (n i64)) -> bool
-    (if (fx> (fx+ pos 3) n)
+  ;; Matches case-insensitive &mdash;, &#0*8212;, or &#x0*2014; starting at '&' offset i, returning end offset or -1.
+  (def- sdh-mdash-entity-end ((line str) (i i64) (n i64)) -> i64
+    (let ((semi (bytes-find-byte line (fx+ i 1) 59)))
+      (if (fx< semi 0)
+        -1
+        (let ((bstart (fx+ i 1))
+              (blen (fx- semi (fx+ i 1))))
+          (cond
+            ((and (fx= blen 5) (sdh-ci-match-at line bstart "mdash" 0 5))
+             (fx+ semi 1))
+            ((and (fx>= blen 2) (fx= (byte line bstart) 35))
+             (let ((c1 (byte line (fx+ bstart 1))))
+               (if (or (fx= c1 120) (fx= c1 88))
+                 (let ((p (sdh-skip-byte-run line (fx+ bstart 2) semi 48)))
+                   (if (and (fx= (fx- semi p) 4) (sdh-ci-match-at line p "2014" 0 4))
+                     (fx+ semi 1)
+                     -1))
+                 (let ((p (sdh-skip-byte-run line (fx+ bstart 1) semi 48)))
+                   (if (and (fx= (fx- semi p) 4) (string-eq-at line p "8212"))
+                     (fx+ semi 1)
+                     -1)))))
+            (t -1))))))
+
+  ;; Scans line[i..n) for any prose U+2014 em dash or HTML em-dash entity outside inline code spans and empty table cells.
+  (def- sdh-line-prose-mdash-loop ((line str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
       nil
-      (let ((hit (bytes-find-byte line pos 226)))
+      (let ((b (byte line i)))
         (cond
-          ((or (fx< hit 0) (fx> (fx+ hit 3) n)) nil)
-          ((and (fx= (byte line (fx+ hit 1)) 128)
-                (fx= (byte line (fx+ hit 2)) 148))
-           (if (sdh-empty-table-mdash-p line hit n)
-             (sdh-line-prose-mdash-loop line (fx+ hit 3) n)
+          ((and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 96))
+           (sdh-line-prose-mdash-loop line (fx+ i 2) n))
+          ((fx= b 96)
+           (let* ((end-run (sdh-skip-byte-run line i n 96))
+                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+             (sdh-line-prose-mdash-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
+          ((and (fx= b 226)
+                (fx<= (fx+ i 3) n)
+                (fx= (byte line (fx+ i 1)) 128)
+                (fx= (byte line (fx+ i 2)) 148))
+           (if (sdh-empty-table-mdash-p line i n)
+             (sdh-line-prose-mdash-loop line (fx+ i 3) n)
              t))
-          (t (sdh-line-prose-mdash-loop line (fx+ hit 1) n))))))
+          ((and (fx= b 38) (fx>= (sdh-mdash-entity-end line i n) 0))
+           t)
+          (t (sdh-line-prose-mdash-loop line (fx+ i 1) n))))))
 
-  ;; Returns t when line contains any prose em dash (U+2014) outside allowed empty table cells.
+  ;; Returns t when line contains a prose em dash (U+2014 or HTML entity) outside inline code spans and empty table cells.
   (def- sdh-line-has-prose-mdash-p ((line str)) -> bool
-    (sdh-line-prose-mdash-loop line 0 (len line)))
+    (if (and (fx< (bytes-find-byte line 0 226) 0)
+             (fx< (bytes-find-byte line 0 38) 0))
+      nil
+      (sdh-line-prose-mdash-loop line 0 (len line))))
+
+  ;; Tests whether byte b terminates a path or URL token around a /home/ segment.
+  (def- sdh-home-delim-byte-p ((b i64)) -> bool
+    (or (fx<= b 32)
+        (fx= b 34) (fx= b 39) (fx= b 96)
+        (fx= b 40) (fx= b 41) (fx= b 91) (fx= b 93)
+        (fx= b 60) (fx= b 62)
+        (fx= b 44) (fx= b 59) (fx= b 124) (fx= b 92)))
+
+  ;; Scans an angle-bracketed placeholder like <user> starting after '<', returning offset after '>' or stop index.
+  (def- sdh-home-angle-end ((hay str) (j i64) (n i64)) -> i64
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (cond
+          ((fx= b 62) (fx+ j 1))
+          ((or (fx= b 47) (sdh-home-delim-byte-p b)) j)
+          (t (sdh-home-angle-end hay (fx+ j 1) n))))))
+
+  ;; Scans the path segment immediately after /home/ until '/', whitespace, or a delimiter.
+  (def- sdh-home-seg-end ((hay str) (j i64) (n i64)) -> i64
+    (if (fx>= j n)
+      j
+      (let ((b (byte hay j)))
+        (if (or (fx= b 47) (sdh-home-delim-byte-p b))
+          j
+          (sdh-home-seg-end hay (fx+ j 1) n)))))
+
+  ;; Walks backward from index i to find the start of the enclosing non-delimiter token.
+  (def- sdh-url-tok-start ((hay str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) 0)
+      ((sdh-home-delim-byte-p (byte hay i)) (fx+ i 1))
+      (t (sdh-url-tok-start hay (fx- i 1)))))
+
+  ;; Returns t when /home/ at hit sits inside a non-file:// URL token (such as http:// or https://).
+  (def- sdh-preceded-by-http-url-p ((hay str) (hit i64)) -> bool
+    (let* ((ts (sdh-url-tok-start hay (fx- hit 1)))
+           (pfx (sdh-ascii-lower (sub hay ts hit))))
+      (and (fx>= (string-find pfx "://" 0) 0)
+           (not (s/contains pfx "file://")))))
+
+  ;; Matches generic placeholder or web-route segments allowed under /home/<seg>/<subpath>.
+  (def- sdh-home-placeholder-p ((lseg str)) -> bool
+    (or (equal lseg "<user>")
+        (equal lseg "<name>")
+        (equal lseg "{user}")
+        (equal lseg "user")
+        (equal lseg "alice")
+        (equal lseg "bob")
+        (equal lseg "ubuntu")
+        (equal lseg "runner")
+        (equal lseg "app")
+        (equal lseg "workspace")
+        (equal lseg "docs")
+        (equal lseg "feed")
+        (equal lseg "page")
+        (equal lseg "index")))
+
+  ;; Inspects every case-insensitive /home/ occurrence in hay[pos..n) for local developer home-path leaks.
+  (def- sdh-has-local-home-leak-loop ((hay str) (pos i64) (n i64)) -> bool
+    (let ((hit (sdh-ci-find-from hay pos "/home/")))
+      (if (fx< hit 0)
+        nil
+        (let ((s0 (fx+ hit 6)))
+          (if (fx>= s0 n)
+            nil
+            (let* ((s1 (if (fx= (byte hay s0) 60)
+                         (sdh-home-angle-end hay (fx+ s0 1) n)
+                         (sdh-home-seg-end hay s0 n)))
+                   (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
+              (cond
+                ((fx<= s1 s0) (sdh-has-local-home-leak-loop hay s0 n))
+                ((equal lseg "yariv") t)
+                ((sdh-preceded-by-http-url-p hay hit)
+                 (sdh-has-local-home-leak-loop hay s0 n))
+                ((and (fx< s1 n)
+                      (fx= (byte hay s1) 47)
+                      (fx< (fx+ s1 1) n)
+                      (not (sdh-home-delim-byte-p (byte hay (fx+ s1 1))))
+                      (not (sdh-home-placeholder-p lseg)))
+                 t)
+                (t (sdh-has-local-home-leak-loop hay s0 n)))))))))
+
+  ;; Returns t when hay contains a leaked local /home/ path (always /home/yariv, or non-URL non-placeholder /home/<user>/<subpath>).
+  (def sdh-has-local-home-leak-p ((hay str)) -> bool
+    (sdh-has-local-home-leak-loop hay 0 (len hay)))
 
   ;; Internal OSS IP tokens disallowed across all public Markdown docs and benchmark JSONs.
   (def- sdh-md-ip-tokens () -> (list str)
     (list "devvm" "facebook.com" "internalmeta" "/usr/local/fbcode"
-          "fwdproxy" "/home/" "agent:yariv."))
+          "fwdproxy" "agent:yariv."))
 
   ;; Internal OSS IP tokens disallowed in benchmark result JSON files (adds +meta toolchain suffix).
   (def- sdh-json-ip-tokens () -> (list str)
@@ -197,15 +356,29 @@
                    errs-rev)))
         (sdh-check-ip-tokens-loop rel ln line (cdr toks) e2))))
 
-  ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md so they are not flagged.
+  ;; Runs both blunt OSS IP token checks and structured /home/ leak detection on one line.
+  (def- sdh-check-ip-line ((rel str) (ln i64) (line str) (toks (list str))
+                           (errs-rev (list str))) -> (list str)
+    (let ((e1 (sdh-check-ip-tokens-loop rel ln line toks errs-rev)))
+      (if (sdh-has-local-home-leak-p line)
+        (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/home/'") e1)
+        e1)))
+
+  ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md (allowing padded cells).
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
     (if (not (equal doc-rel "AGENTS.md"))
       nil
       (let ((tr (s/trim-left line)))
-        (or (s/starts-with tr "| `scripts/` |")
-            (s/starts-with tr "| `bootstrap/` |")
-            (s/starts-with tr "| `src_rendered/` |")
-            (s/starts-with tr "| `verify/acr/` |")))))
+        (if (or (fx= (len tr) 0) (not (fx= (byte tr 0) 124)))
+          nil
+          (let ((p2 (bytes-find-byte tr 1 124)))
+            (if (fx< p2 0)
+              nil
+              (let ((cell1 (s/trim (sub tr 1 p2))))
+                (or (equal cell1 "`scripts/`")
+                    (equal cell1 "`bootstrap/`")
+                    (equal cell1 "`src_rendered/`")
+                    (equal cell1 "`verify/acr/`")))))))))
 
   ;; Scans line[pos..) for a bare "verify/acr/" occurrence not directly preceded by "bench/".
   (def- sdh-has-bare-verify-acr-loop ((line str) (pos i64)) -> bool
@@ -216,20 +389,28 @@
          (sdh-has-bare-verify-acr-loop line (fx+ hit 11)))
         (t t))))
 
+  ;; Returns t when doc-rel is a root doc (README.md, AGENTS.md) or lives under docs/.
+  (def- sdh-root-or-docs-p ((doc-rel str)) -> bool
+    (or (equal doc-rel "README.md")
+        (equal doc-rel "AGENTS.md")
+        (s/starts-with doc-rel "docs/")))
+
   ;; Accumulates [STALE-PATH] diagnostics for pre-migration CLI paths on one Markdown line.
   (def- sdh-check-stale-paths ((doc-rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
     (if (sdh-agents-migration-row-p doc-rel line)
       errs-rev
-      (let* ((e1 (if (fx>= (string-find line "./scripts/" 0) 0)
+      (let* ((chk-root (sdh-root-or-docs-p doc-rel))
+             (e1 (if (and chk-root (fx>= (string-find line "./scripts/" 0) 0))
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path './scripts/'") errs-rev)
                    errs-rev))
-             (e2 (if (fx>= (string-find line "./bootstrap/" 0) 0)
+             (e2 (if (and chk-root (fx>= (string-find line "./bootstrap/" 0) 0))
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path './bootstrap/'") e1)
                    e1))
              (e3 (if (fx>= (string-find line "src_rendered/" 0) 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'src_rendered/'") e2)
                    e2)))
-        (if (sdh-has-bare-verify-acr-loop line 0)
+        (if (and (not (s/starts-with doc-rel "bench/"))
+                 (sdh-has-bare-verify-acr-loop line 0))
           (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
           e3))))
 
@@ -247,7 +428,7 @@
                    (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
                          errs-rev)
                    errs-rev))
-             (e2 (sdh-check-ip-tokens-loop doc-rel ln line ip-toks e1))
+             (e2 (sdh-check-ip-line doc-rel ln line ip-toks e1))
              (e3 (if (or (not in-fence) in-shell)
                    (sdh-check-stale-paths doc-rel ln line e2)
                    e2)))
@@ -262,7 +443,7 @@
                                    (errs-rev (list str))) -> (list str)
     (if (null lines)
       (reverse errs-rev)
-      (let ((e1 (sdh-check-ip-tokens-loop rel ln (car lines) toks errs-rev)))
+      (let ((e1 (sdh-check-ip-line rel ln (car lines) toks errs-rev)))
         (sdh-check-json-lines-loop rel (cdr lines) (fx+ ln 1) toks e1))))
 
   ;; Pure entry point auditing one benchmark JSON file's lines for forbidden internal tokens.
@@ -402,51 +583,65 @@
                      r2
                      (sdh-maybe-add-doc root "README.md" (at r2 1))))))))))))
 
-  ;; Matches benchmark result JSON filenames (results*.json and *_results.json).
+  ;; Matches all benchmark JSON filenames under bench/.
   (def- sdh-bench-json-name-p ((name str)) -> bool
-    (and (s/ends-with name ".json")
-         (or (s/starts-with name "results")
-             (s/ends-with name "_results.json"))))
+    (s/ends-with name ".json"))
 
-  ;; Walks directory entries under bench/ collecting regular non-symlink benchmark result JSON files.
+  ;; Walks directory entries under bench/ collecting regular JSON files and failing closed on JSON symlinks.
   (def- sdh-walk-json-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
-                               (acc (list str))) -> (list str) (!fs-ro !try)
+                               (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
     (if (null ents)
       acc
       (let ((e (car ents)))
         (if (s/starts-with e ".")
           (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc)
           (let* ((rel (cat rel-dir "/" e))
-                 (raw-p (sh/path-join abs-dir e)))
+                 (raw-p (sh/path-join abs-dir e))
+                 (files (car acc))
+                 (errs (cdr acc)))
             (cond
               ((fs/symlink-p raw-p)
-               (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc))
+               (let ((errs2 (if (sdh-bench-json-name-p e)
+                              (cons (cat "[SYMLINK] " rel ": refusing symlinked benchmark JSON file") errs)
+                              errs)))
+                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) (cons files errs2))))
               ((and (sdh-bench-json-name-p e) (sh/file-p raw-p))
                (let ((vr (sdh-verify-direct-file root rel)))
                  (sdh-walk-json-entries root rel-dir abs-dir (cdr ents)
-                   (if (eq (car vr) 'ok) (cons rel acc) acc))))
+                   (if (eq (car vr) 'ok)
+                     (cons (cons rel files) errs)
+                     (cons files (cons (cat "[SYMLINK] " rel ": " (cdr vr)) errs))))))
               ((and (not (sdh-skip-dir-name-p e)) (sh/dir-p raw-p))
                (let ((acc2 (sdh-walk-json-dir root rel raw-p acc)))
                  (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc2)))
               (t (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc))))))))
 
-  ;; Lists and walks one non-symlink directory under bench/ collecting benchmark result JSON files.
-  (def- sdh-walk-json-dir ((root str) (rel-dir str) (abs-dir str) (acc (list str))) -> (list str) (!fs-ro !try)
+  ;; Lists and walks one non-symlink directory under bench/ collecting JSON files and symlink diagnostics.
+  (def- sdh-walk-json-dir ((root str) (rel-dir str) (abs-dir str)
+                           (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
     (let ((ents (sys-readdir abs-dir)))
       (if (null ents)
         acc
         (sdh-walk-json-entries root rel-dir abs-dir ents acc))))
 
-  ;; Discovers all bench/**/results*.json (and *_results.json) files under root in sorted order.
-  (def sdh-discover-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
+  ;; Discovers all bench/**/*.json files under root alongside any symlink-rejection diagnostics.
+  (def- sdh-discover-bench-jsons-checked ((root str)) -> (pair (list str) (list str)) (!fs-ro !try)
     (let* ((bdir (path/normalize-lexical (sh/path-join root "bench")))
            (bcr (fs/resolve-canonical root "bench")))
-      (if (or (fs/symlink-p bdir)
-              (not (sh/dir-p bdir))
-              (null (car bcr))
-              (not (equal (cdr bcr) bdir)))
-        nil
-        (s/sort-strings (sdh-walk-json-dir root "bench" bdir nil)))))
+      (cond
+        ((fs/symlink-p bdir)
+         (cons nil (list "[SYMLINK] bench: refusing symlinked bench/ directory")))
+        ((not (sh/dir-p bdir))
+         (cons nil nil))
+        ((or (null (car bcr)) (not (equal (cdr bcr) bdir)))
+         (cons nil (list "[SYMLINK] bench: refusing bench/ directory traversing symlink")))
+        (t
+         (let ((res (sdh-walk-json-dir root "bench" bdir (cons nil nil))))
+           (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))
+
+  ;; Discovers all bench/**/*.json files under root in sorted order.
+  (def sdh-discover-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
+    (car (sdh-discover-bench-jsons-checked root)))
 
   ;; Reads one file via mmap-file with fallback to sh/read-file-or, returning nil on failure.
   (def- sdh-read-file-fast ((abs-path str)) -> (? str) (!fs-ro !try)
@@ -455,7 +650,7 @@
         (at r 1)
         (sh/read-file-or abs-path nil))))
 
-  ;; Audits a list of discovered benchmark result JSON files under root, accumulating diagnostics.
+  ;; Audits a list of discovered benchmark JSON files under root, accumulating diagnostics.
   (def- sdh-check-jsons-loop ((root str) (jsons (list str)) (errs-rev (list str))) -> (list str) (!fs-ro !try)
     (if (null jsons)
       (reverse errs-rev)
@@ -466,6 +661,7 @@
                       (sdh-check-json-lines rel (s/split-lines raw)))))
         (sdh-check-jsons-loop root (cdr jsons) (append (reverse jerrs) errs-rev)))))
 
-  ;; Discovers and audits all benchmark result JSON files under root for OSS IP leaks.
+  ;; Discovers and audits all bench/**/*.json files under root for OSS IP leaks and symlink escapes.
   (def sdh-check-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
-    (sdh-check-jsons-loop root (sdh-discover-bench-jsons root) nil)))
+    (let ((res (sdh-discover-bench-jsons-checked root)))
+      (append (cdr res) (sdh-check-jsons-loop root (car res) nil)))))
