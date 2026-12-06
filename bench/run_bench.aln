@@ -932,21 +932,31 @@
         "static (0 libc)"
         (cat "dynamic (" (str (count-ldd-libs (s/split-lines out) 0)) " libs)")))))
 
-;; Advance past non-whitespace, non-')' bytes of a '+' build metadata suffix starting at i.
+;; Check whether byte c is an ASCII alphanumeric character ([A-Za-z0-9]).
+(def- alnum-p (c)
+  (or (alpha-p c) (digit-p c)))
+
+;; Check whether byte c terminates a '+' build metadata suffix (whitespace, ')', ',', or ';').
+(def- build-meta-stop-p (c)
+  (or (ws-p c) (fx= c 41) (fx= c 44) (fx= c 59)))
+
+;; Advance past non-delimiter bytes of a '+' build metadata suffix starting at i.
 (def- scan-build-meta-end (src i n)
-  (if (and (fx< i n) (not (ws-p (byte src i))) (not (fx= (byte src i) 41)))
+  (if (and (fx< i n) (not (build-meta-stop-p (byte src i))))
     (scan-build-meta-end src (fx+ i 1) n)
     i))
 
-;; Tail-recursively strip '+<suffix>' vendor build metadata tokens from version strings.
+;; Tail-recursively strip '+<suffix>' vendor build metadata tokens without mangling '++' tokens (g++, C++20).
 (def- strip-build-meta-loop (src i n seg acc)
   (cond
     ((fx>= i n)
      (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc))))
     ((and (fx= (byte src i) 43)
+          (fx> i 0)
+          (alnum-p (byte src (fx- i 1)))
           (fx< (fx+ i 1) n)
-          (not (ws-p (byte src (fx+ i 1))))
-          (not (fx= (byte src (fx+ i 1)) 41)))
+          (not (fx= (byte src (fx+ i 1)) 43))
+          (not (build-meta-stop-p (byte src (fx+ i 1)))))
      (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
            (nxt (scan-build-meta-end src (fx+ i 1) n)))
        (strip-build-meta-loop src nxt n nxt acc2)))

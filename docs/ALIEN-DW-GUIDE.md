@@ -27,8 +27,8 @@ For full binary format layouts, commit/recovery state machines, arithmetic speci
 Run the full AlienDW test suite, Zero-ETL HTAP benchmark, and verification gates directly from the repository root:
 
 ```bash
-# 1. Full AlienDW M1-M3 + Waves 5A-6B test, differential parity, out-of-core, Arrow/Parquet/Iceberg,
-#    Raft/S3/TCP, multimodal, PTX/GPU, full SQL engine, wire fuzzer, and GC64K suite (19/19 suites)
+# 1. Full AlienDW M1-M3 + Waves 5A-6C test, differential parity, out-of-core, Arrow/Parquet/Iceberg,
+#    Raft/S3/TCP, multimodal, PTX/GPU, full SQL engine, PG v3 wire server, wire fuzzer, and GC64K suite (20/20 suites, M1a-W6C)
 build/alien -O2 --lib-dir lib --file tests/dw/run_dw_tests.aln --run main
 
 # 2. Zero-ETL AlienDB -> AlienDW handoff (50k rows) + live concurrent ACR HTAP benchmark
@@ -112,14 +112,14 @@ Both the compile-time staged query (`rev-by-region`) and the SQL-99 frontend (`d
 
 ## 3. Core Capabilities & Module Map
 
-All **33** checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore, streaming I/O, distributed lakehouse networking, and GPU execution:
+All **35** checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore, streaming I/O, distributed lakehouse networking, and GPU execution:
 
 | Group | Modules (`lib/exp/dw/`) | Purity / Effects | Responsibility |
 |---|---|---|---|
 | **Schema, Storage & Open Formats (8)** | `schema.aln`, `column.aln`, `format.aln`, `codec_csv.aln`, `codec_arrow.aln`, `codec_parquet.aln`, `codec_iceberg.aln`, `storage.aln` | Pure (`--caps none`); `storage.aln` `!fs !fs-ro !io !try` | `DwType`/`DwSchema`/`DwVal`, exact 117-bit `IntSum117`, checked `DwDec64`, `SafeNeumaier`, `2,048`-row `DwChunk` + zone maps + 256-bit SBBF, `ALNDW1` (`NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA`) + `ALNDVD1` + `ALNDWC1`, RFC-4180 CSV, Arrow IPC (File & Stream), Parquet, Iceberg v2 metadata + safe S3 GC planner, and M1 lockdir / M2 `fd-flock` + online-lease MVCC catalog. |
 | **Planner, Staged DSL & Vectorized / Streaming Execution (9)** | `plan.aln`, `query_dsl.aln`, `exec_scan.aln`, `exec_agg.aln`, `exec_join.aln`, `exec_window.aln`, `ref_eval.aln`, `exec_par.aln`, `exec_stream.aln` | Pure (`--caps none`); `exec_par.aln` `!actors`; `exec_stream.aln` `!fs !fs-ro !actors !try` | `DwPlan` 3VL/bag optimizer, staged `(deftable)`/`(defquery-*)` + UDF JIT macros, `2,048`-row vectorized scan/filter/dict LUT, `GlobalScalar`/`DirectArray`/`RadixHash`/`TopN`, 5 hash-join kinds + `ASOF JOIN`, partitioned window functions (incl. Van Herk O(N) moving AVG) + HLL/t-digest/CMS sketches + CBO join planner, reference oracle, `pmap` morsel parallelism, and out-of-core `fd-pread` / `mmap` / persistent `io_uring` streaming. |
 | **Full SQL Engine (4)** | `sql_parser.aln`, `sql_bridge.aln`, `sql_engine.aln`, `sql_engine_util.aln` | Pure (`--caps none`) | Bounded SQL-99 lexer/parser, `DwPlan` binder, and Wave 6A full analytical SQL engine (`WITH` CTEs, `UNION`/`INTERSECT`/`EXCEPT`, `DISTINCT`, `HAVING`, `OVER` windows, `APPROX_COUNT_DISTINCT`/`APPROX_QUANTILE`, `ASOF JOIN`, `IN`/`NOT IN` subqueries, constant `SELECT`, `EXPLAIN [ANALYZE]`). |
-| **Distributed Lakehouse, Wire Servers & Bridges (7)** | `lakehouse.aln`, `dist_exec.aln`, `dist_net.aln`, `server_wire.aln`, `db_bridge.aln`, `db_cdc_actor.aln`, `ml_bridge.aln` | Pure (`db_bridge`, `ml_bridge`); `!actors !net !fs !try` for ACR/distributed | 3-node `acr_raft` catalog + SigV4 S3 client, distributed ACR exchange shuffle + `acr_chaos` DST, multi-socket TCP/`ALNX1` + Arrow Flight exchange + Iceberg v2 I/O + S3 GC executor, multi-protocol ACR wire server (ALNR, HTTP/Arrow, PG v3), AlienDB zero-ETL snapshot/CDC bridge + durable HTAP CDC actor, and Alien-ML `f32` chunk sharing / filtered `ANN_TOPK`. |
+| **Distributed Lakehouse, Wire Servers & Bridges (9)** | `lakehouse.aln`, `dist_exec.aln`, `dist_net.aln`, `server_wire.aln`, `pgwire_codec.aln`, `pgwire_server.aln`, `db_bridge.aln`, `db_cdc_actor.aln`, `ml_bridge.aln` | Pure (`pgwire_codec`, `db_bridge`, `ml_bridge`); `!actors !net !fs !try` for ACR/distributed | 3-node `acr_raft` catalog + SigV4 S3 client, distributed ACR exchange shuffle + `acr_chaos` DST, multi-socket TCP/`ALNX1` + Arrow Flight exchange + Iceberg v2 I/O + S3 GC executor, multi-protocol ACR wire server (ALNR, HTTP/Arrow, PG v3), Wave 6C standalone PostgreSQL v3.0 wire protocol codec & loopback ACR TCP server (`pgwire_codec.aln`, `pgwire_server.aln`), AlienDB zero-ETL snapshot/CDC bridge + durable HTAP CDC actor, and Alien-ML `f32` chunk sharing / filtered `ANN_TOPK`. |
 | **Multimodal & Native GPU OLAP (4)** | `multimodal.aln`, `gpu_kernels.aln`, `gpu_exec.aln`, `gpu_multi.aln` | Pure (`multimodal`, `gpu_kernels`); `!io !fs !exec !try` (`gpu_exec`, `gpu_multi`) | Unified structured + BM25/HNSW hybrid search + Gorilla TSDB/ASOF (`multimodal.aln`), 9 statically verified Alien-S-GPU `sm_80`/`sm_90` PTX OLAP kernels (`gpu_kernels.aln`), single-GPU A100 executor (`gpu_exec.aln`), and 1..8x A100 multi-GPU billion-row sharded OLAP & exact radix Top-K (`gpu_multi.aln`). |
 | **Formal Contracts (1)** | `verify_dw.aln` | Pure (`--caps none`) | Executable contract-verified invariants (`--verify-native`) mirroring the Lean 4 proof suite. |
 
@@ -200,9 +200,9 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
 
 <a id="upcoming-benchmarks-m2--m3-placeholders"></a>
-### Landed M2, M3 & Waves 5A-6B Suites (Out-of-Core, Open Formats, Distributed, GPU & Full SQL)
+### Landed M2, M3 & Waves 5A-6C Suites (Out-of-Core, Open Formats, Distributed, GPU, Full SQL & PG Wire)
 
-All M2a/M2b, M3, and Waves 5A-6B milestones are now landed on `main` (covered by 19 test suites in [`tests/dw/run_dw_tests.aln`](../tests/dw/run_dw_tests.aln) and reproducible benchmarks under [`bench/dw/`](../bench/dw/)):
+All M2a/M2b, M3, and Waves 5A-6C milestones are now landed on `main` (covered by 20 test suites in [`tests/dw/run_dw_tests.aln`](../tests/dw/run_dw_tests.aln), `M1a-W6C`, and reproducible benchmarks under [`bench/dw/`](../bench/dw/)):
 
 | Milestone / Wave | Benchmark / Engine | Verified Highlights (Pinned Cores `0-7` / A100 GPUs, Bit-Exact Parity) |
 |---|---|---|
